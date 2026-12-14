@@ -250,6 +250,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // Only the group's own records are walked.
         uint before;
         InterlockedOr(budget[0], 0, before);
+#if FITS
+        // Wait-free single-atomic fast path for normal groups (`total <= 1M` work units):
+        // avoids L2 CAS spin-loop contention across concurrent clamp groups while remaining
+        // strictly u32 wrap-proof (`before < BUDGET = 2^29`, max 65,535 groups * 2^20 cannot wrap).
+        if (before < BUDGET && total > 0u && total <= 0x00100000u) {
+            InterlockedAdd(budget[0], total, before);
+            all_fit = (before < BUDGET) && (total <= BUDGET - before);
+        } else if (before < BUDGET && total == 0u) {
+            all_fit = true;
+        } else
+#endif
         while (before < BUDGET) {
             uint next = before;
 #if FITS

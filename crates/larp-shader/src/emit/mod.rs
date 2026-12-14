@@ -351,7 +351,9 @@ pub fn selective_skips_enabled() -> bool {
 
 /// `LARP_LOOP_FOLD` (also accepts `JAXE_LOOP_FOLD`): fold loop iteration-limit checks into
 /// a dominating natural loop exit instead of branching to `abort_block` (`04-jaxe` `251ce4f`).
-/// Unset / `lights`: the 32 `Gather_Classified_*` shaders; `all` / `1`: every program; `0` / `off`: none.
+/// Default `all` (every program with a dominating natural exit, unlocking dynamic mesh counts
+/// and cutting VGPR pressure across compute/graphics loops); `lights` restricts to the 32
+/// `Gather_Classified_*` shaders; `0` / `off` disables.
 pub fn loop_fold() -> bool {
     static ASKED: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -360,8 +362,9 @@ pub fn loop_fold() -> bool {
             .or_else(|| std::env::var("JAXE_LOOP_FOLD").ok());
         match val.as_deref().map(str::trim) {
             Some("0") | Some("off") => 0,
-            Some("all") | Some("1") => 2,
-            _ => 1,
+            Some("lights") => 1,
+            Some("all") | Some("1") | None => 2,
+            _ => 2,
         }
     });
     match asked {
@@ -369,6 +372,23 @@ pub fn loop_fold() -> bool {
         2 => true,
         _ => FOLDED_PROGRAMS.binary_search(&by_hash::current_hash()).is_ok(),
     }
+}
+
+/// `LARP_BUFFER_BOUND_CLAMP`: whether `Shader::op` injects `UMin(offset, 0x7fff_ffc0 / 0x07ff_ffff)`
+/// on every buffer load/store/atomic. Native Windows D3D12 hardware bounds-checks every SRV/UAV
+/// descriptor natively (returning 0 on OOB reads and dropping OOB writes), whereas `vkd3d-proton`
+/// under Wine lowers raw buffers to unbounded Vulkan BDA on NVIDIA. Default: `on_wine()` (OFF on
+/// native Windows, ON under Wine); set `LARP_BUFFER_BOUND_CLAMP=1|0` to force explicitly.
+pub fn buffer_bound_clamp() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *ASKED.get_or_init(|| {
+        std::env::var("LARP_BUFFER_BOUND_CLAMP")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .map(|v| !matches!(v.as_str(), "0" | "off" | "false" | "no"))
+    });
+    explicit.unwrap_or_else(on_wine)
 }
 
 /// The 32 `Gather_Classified_*` light-gather shaders (`04-jaxe` `251ce4f`, sorted).

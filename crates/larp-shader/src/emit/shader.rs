@@ -664,12 +664,18 @@ impl Shader {
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
-            // the first coordinate.
-            139 | 140 | 68 | 69 | 79 | 78 => {
+            // the first coordinate. Only required under Wine/vkd3d-proton (or when
+            // `LARP_BUFFER_BOUND_CLAMP=1`); native Windows D3D12 hardware bounds-checks
+            // all buffer descriptors natively. Constants already `<= most` skip clamping too.
+            139 | 140 | 68 | 69 | 79 | 78 if super::buffer_bound_clamp() => {
                 let at = if opcode == 78 { 2 } else { 1 };
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
-                if args.len() > at && self.m.type_of(args[at]) == i32t {
+                let already_bounded = args
+                    .get(at)
+                    .and_then(|&v| self.m.int_k(v))
+                    .is_some_and(|(_, k)| k <= u64::from(most));
+                if !already_bounded && args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
                     if args.len() <= bounded_stack.len() {
@@ -1367,9 +1373,8 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        let mut exact_view_id: Option<Vec<u32>> = None;
         if graphics {
-            // shortcut: every output is declared to depend on every input; the
-            // exact sets need a dependence pass. Drivers read this state.
             let scalars = |els: &[SigElement]| {
                 els.iter()
                     .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
@@ -1382,14 +1387,24 @@ impl Shader {
             if self.mesh.is_some() {
                 view.push(scalars(&self.prims));
             }
-            for _ in 0..ni {
-                for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+            // Compute tight sound input->output dependency matrix for VS/PS so host
+            // drivers can strip dead VS->PS interpolators; fall back to all-ones for GS/unknown.
+            if self.mesh.is_none()
+                && self.geometry.is_none()
+                && let Some(exact) = self.m.view_id_deps(&self.inputs, &self.outputs, ni, no)
+            {
+                view.extend_from_slice(&exact);
+                exact_view_id = Some(exact);
+            } else {
+                for _ in 0..ni {
+                    for k in 0..no.div_ceil(32) {
+                        let bits = (no - 32 * k).min(32);
+                        view.push(if bits == 32 {
+                            u32::MAX
+                        } else {
+                            (1 << bits) - 1
+                        });
+                    }
                 }
             }
             // A geometry shader lists four streams: the other three have
@@ -1635,6 +1650,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
+            view_id: exact_view_id.as_deref(),
         });
         let hash = [0u8; 20];
         let psg1 = program_signature(&self.prims, false);
@@ -1794,9 +1810,8 @@ mod tests {
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+                // Constant offsets `step * 4 <= 0x7fff_ffc0` never emit a redundant UMin clamp.
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
@@ -1810,9 +1825,7 @@ mod tests {
         if use_fast {
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
@@ -1821,6 +1834,84 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn view_id_state_computes_tight_independent_dependencies_and_validates() {
+        use crate::emit::validator::Validator;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let f32t = s.t.f32;
+        let voidt = s.t.void;
+        let undef_i32 = s.m.undef(s.t.i32);
+        // Two independent float4 inputs (row 0 = POS, row 1 = UV) -> two independent outputs.
+        s.inputs.push(SigElement {
+            name: "POSITION".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        s.inputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 2,
+            usage: 0x3,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        });
+        s.outputs.push(SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 0,
+            row: Some(1),
+            col: 0,
+            cols: 2,
+            usage: 0x3,
+            half: false,
+        });
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        for c in 0..4u32 {
+            let col = s.m.i8(c as u8);
+            let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[zero, zero, col, undef_i32]);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[zero, zero, col, v]);
+        }
+        for c in 0..2u32 {
+            let col = s.m.i8(c as u8);
+            let v = s.op(b, "loadInput.f32", Attr::ReadNone, f32t, 4, &[one, zero, col, undef_i32]);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, voidt, 5, &[one, zero, col, v]);
+        }
+        s.m.terminate(b, Term::Ret);
+        let deps = s.m.view_id_deps(&s.inputs, &s.outputs, 6, 6).expect("exact deps");
+        assert_eq!(deps, vec![1, 2, 4, 8, 16, 32], "each scalar depends solely on its matching input");
+        let mut container = s.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut container).expect("exact dx.viewIdState failed dxil.dll validation!");
+        }
     }
 }
 
