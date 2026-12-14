@@ -101,7 +101,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "System",
         &[
             ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
-            ("Menu & Language", &["language", "*style", "*see", "*text"]),
+            ("Menu & Language", &["language", "+overlay_theme", "*style", "*see", "*text"]),
             ("Session", &["exit_game", "*restart", "*quit"]),
         ],
     ),
@@ -289,6 +289,7 @@ fn start_label(key: &str) -> String {
         "panel_opacity" => "F9 panel opacity",
         "panel_color" => "F9 panel color",
         "panel_small_detail" => "F9 bar detail",
+        "overlay_theme" => "Menu & overlay theme",
         "nr_enabled" => "DLSS 5 Neural Rendering (F6)",
         "nr_style" => "NR style preset",
         "nr_intensity" => "NR intensity",
@@ -314,6 +315,7 @@ fn start_about(key: &str) -> String {
         "panel_opacity" => "Adjusts the backdrop opacity behind the painted F9 performance bar. Takes effect immediately.",
         "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
+        "overlay_theme" => "Switches the color palette across both F10 settings menus, the F9 performance panel, and the shader compile banner live.",
         "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
         "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic).",
         "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini.",
@@ -836,7 +838,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let live_start = matches!(o.key, "display_mode" | "prompts")
+            let live_start = matches!(o.key, "display_mode" | "prompts" | "overlay_theme")
                 || o.key.starts_with("panel_")
                 || o.key.starts_with("nr_");
             let mut notes = if live_start { Vec::new() } else { vec![t("look.console.next").to_owned()] };
@@ -1056,16 +1058,116 @@ pub(super) fn show(s: &State) -> bool {
 
 type Rgb = (u8, u8, u8);
 
-const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
-const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
-const PLUM_TR: Rgb = (0x92, 0x4D, 0x8A);
-const PLUM_BR: Rgb = (0x5B, 0x25, 0x65);
-const WHITE: Rgb = (0xFF, 0xFF, 0xFF);
-const IVORY: Rgb = (0xFB, 0xF3, 0xED);
-const LILAC: Rgb = (0xD5, 0xA2, 0xD4);
-const INK: Rgb = (0x24, 0x00, 0x38);
-const PINK: Rgb = (0xFD, 0x74, 0xAF);
-const DIM: Rgb = (0xB8, 0x9C, 0xC0);
+/// Theme-driven painted F10 palette derived live from [`larp_gpu::overlay::palette()`].
+#[derive(Clone, Copy)]
+struct LookPalette {
+    bg_tl: Rgb,
+    bg_bl: Rgb,
+    bg_tr: Rgb,
+    bg_br: Rgb,
+    modal_bg: Rgb,
+    card_bg: Rgb,
+    card_border: Rgb,
+    fg: Rgb,
+    fg_muted: Rgb,
+    dim: Rgb,
+    accent: Rgb,
+    accent_light: Rgb,
+    accent_2: Rgb,
+    accent_fg: Rgb,
+    warn: Rgb,
+    switch_off: Rgb,
+    switch_off_picked: Rgb,
+    knob: Rgb,
+}
+
+impl LookPalette {
+    fn from_overlay(p: larp_gpu::overlay::OverlayPalette) -> Self {
+        let rgb = |c: [u8; 3]| (c[0], c[1], c[2]);
+        let bg = rgb(p.bg);
+        let bg_elev = rgb(p.bg_elevated);
+        let surf = rgb(p.surface);
+        let surf_hov = rgb(p.surface_hover);
+        let fg = rgb(p.fg);
+        let fg_muted = rgb(p.fg_muted);
+        let accent = rgb(p.accent);
+        let accent_2 = rgb(p.accent_2);
+        let accent_fg = rgb(p.accent_fg);
+        let is_light = (u16::from(p.bg[0]) + u16::from(p.bg[1]) + u16::from(p.bg[2])) > 384;
+        Self {
+            bg_tl: bg_elev,
+            bg_bl: bg,
+            bg_tr: mix_rgb(surf_hov, accent_2, if is_light { 0.08 } else { 0.14 }),
+            bg_br: surf,
+            modal_bg: bg_elev,
+            card_bg: bg_elev,
+            card_border: rgb(p.border_strong),
+            fg,
+            fg_muted,
+            dim: rgb(p.fg_subtle),
+            accent,
+            accent_light: if is_light {
+                mix_rgb(accent, accent_2, 0.25)
+            } else {
+                mix_rgb(accent, fg, 0.35)
+            },
+            accent_2,
+            accent_fg,
+            warn: rgb(p.warn),
+            switch_off: mix_rgb(surf_hov, rgb(p.border_strong), 0.55),
+            switch_off_picked: mix_rgb(rgb(p.border_strong), accent_fg, 0.28),
+            knob: if is_light { bg_elev } else { fg },
+        }
+    }
+}
+
+/// Draws the original anti-aliased vector ButterCreme Cupcake emblem centered at `(cx, cy)` with radius `r`.
+fn draw_cupcake_icon(c: &mut Canvas, cx: f32, cy: f32, r: f32, lp: &LookPalette) {
+    // Circular dark-espresso badge frame with thin gold ring so the emblem pops on any backdrop.
+    c.disc(cx, cy, r, (0x12, 0x0E, 0x0C));
+    c.ring(cx, cy, r - r * 0.06, (r * 0.11).max(1.4), lp.accent);
+
+    // 1. Fluted trapezoid wrapper cup (lower half of icon).
+    let cup_top = cy + r * 0.06;
+    let cup_bot = cy + r * 0.66;
+    let top_hw = r * 0.50;
+    let bot_hw = r * 0.34;
+    let cup_base: Rgb = (0x66, 0x51, 0x42);
+    let cup_rib: Rgb = (0x8C, 0x6A, 0x50);
+    c.shape((cx - top_hw, cup_top, cx + top_hw, cup_bot), cup_base, 1.0, true, |px, py| {
+        let t = ((py - cup_top) / (cup_bot - cup_top).max(1.0)).clamp(0.0, 1.0);
+        let hw = top_hw + (bot_hw - top_hw) * t;
+        (px - cx).abs().sub_or_zero(hw).max(cup_top - py).max(py - cup_bot)
+    });
+    // Vertical caramel pleat ribs inside the wrapper cup.
+    for rib in [-0.26f32, 0.0, 0.26] {
+        let tx = cx + rib * r;
+        let bx = cx + rib * r * 0.70;
+        c.line((tx, cup_top + r * 0.05), (bx, cup_bot - r * 0.05), (r * 0.075).max(1.0), cup_rib);
+    }
+
+    // 2. Layered whipped Buttercreme frosting swirls (base gold swirl + upper vanilla cream swirl).
+    let swirl_y = cy - r * 0.06;
+    c.capsule(cx - r * 0.56, swirl_y - r * 0.16, r * 1.12, r * 0.34, lp.accent);
+    c.capsule(cx - r * 0.42, swirl_y - r * 0.36, r * 0.84, r * 0.30, lp.accent_light);
+    c.disc(cx, swirl_y - r * 0.32, r * 0.24, (0xFF, 0xF5, 0xE4));
+
+    // 3. Glossy Berry Frosting cherry perched on top + tiny cream specular highlight.
+    let cherry_y = cy - r * 0.56;
+    c.disc(cx, cherry_y, r * 0.18, lp.accent_2);
+    c.disc(cx - r * 0.06, cherry_y - r * 0.06, (r * 0.055).max(1.0), (0xFF, 0xFA, 0xF4));
+}
+
+trait SubOrZero {
+    fn sub_or_zero(self, rhs: Self) -> Self;
+}
+
+impl SubOrZero for f32 {
+    #[inline]
+    fn sub_or_zero(self, rhs: Self) -> Self {
+        self - rhs
+    }
+}
 
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
@@ -1487,6 +1589,7 @@ impl Geo {
 fn draw_control(
     c: &mut Canvas,
     geo: Geo,
+    lp: &LookPalette,
     control: Control,
     value: &str,
     values: &[String],
@@ -1498,17 +1601,23 @@ fn draw_control(
     label_end: f32,
     yes_no: (&str, &str),
 ) {
-    let ink = if picked { INK } else if dim { DIM } else { WHITE };
+    let ink = if picked { lp.accent_fg } else if dim { lp.dim } else { lp.fg };
     let chevron_h = geo.s(17.0);
     match control {
         Control::Switch(on) => {
             // The word, then the switch at the right.
             let (x, wd, ht) = (geo.x(875.0), geo.s(61.0), geo.s(28.0));
-            let track = if on { PINK } else if picked { (0xB9, 0xA6, 0xBE) } else { (0x8F, 0x7B, 0x96) };
+            let track = if on {
+                if picked { lp.accent_2 } else { lp.accent }
+            } else if picked {
+                lp.switch_off_picked
+            } else {
+                lp.switch_off
+            };
             c.capsule(x, mid - ht / 2.0, wd, ht, track);
             let r = ht / 2.0 - geo.s(3.0);
             let cx = if on { x + wd - ht / 2.0 } else { x + ht / 2.0 };
-            c.disc(cx, mid, r, IVORY);
+            c.disc(cx, mid, r, lp.knob);
             c.text_right(geo.x(855.0), mid, if on { yes_no.0 } else { yes_no.1 }, font, ink);
         }
         Control::Choice => {
@@ -1535,26 +1644,26 @@ fn draw_control(
 
 /// A button's word and its key at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
-fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
+fn foot_button(c: &mut Canvas, geo: Geo, lp: &LookPalette, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
     let r = geo.s(17.0) * geo.text;
     let gap = geo.s(14.0) * geo.text;
     let key_font = (HEAD_FACE, geo.px(19.0), 400);
     let boxed = |c: &mut Canvas, k: &str| {
         let kw = c.width(k, key_font);
         let key_w = kw + geo.s(22.0);
-        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), WHITE, 1.0);
-        c.text(right - key_w + geo.s(11.0), mid, k, key_font, WHITE);
+        c.outline(right - key_w, mid - r, right, mid + r, geo.s(2.0).max(1.0), lp.accent, 0.9);
+        c.text(right - key_w + geo.s(11.0), mid, k, key_font, lp.fg);
         key_w
     };
     let key_w = if key == 'T' {
         boxed(c, if pad { "LB / RB" } else { "Q / E" })
     } else if pad {
         let cx = right - r;
-        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
+        c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), lp.accent);
         let k = key.to_string();
         let kf = (HEAD_FACE, geo.px(22.0), 400);
         let kw = c.width(&k, kf);
-        c.text(cx - kw / 2.0, mid, &k, kf, WHITE);
+        c.text(cx - kw / 2.0, mid, &k, kf, lp.fg);
         2.0 * r
     } else {
         boxed(
@@ -1570,19 +1679,19 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
     let font = (HEAD_FACE, px, 400);
     let ww = c.width(word, font);
     let x = right - key_w - gap - ww;
-    c.text(x, mid, word, font, WHITE);
+    c.text(x, mid, word, font, lp.fg);
     x
 }
 
-/// Paints the plum gradient background into `px` (BGRA, `w` x `h`), copying
+/// Paints the 4-corner gradient background into `px` (BGRA, `w` x `h`), copying
 /// rows whose endpoints match the previous row (`#5165`).
-fn background(px: &mut [u8], w: u32, h: u32, alpha: u8) {
+fn background(px: &mut [u8], w: u32, h: u32, alpha: u8, lp: &LookPalette) {
     let (fw, fh) = ((w.max(2) - 1) as f32, (h.max(2) - 1) as f32);
     let row = w as usize * 4;
     let mut above = None;
     for y in 0..h as usize {
         let t = y as f32 / fh;
-        let ends = (mix_rgb(PLUM_TL, PLUM_BL, t), mix_rgb(PLUM_TR, PLUM_BR, t));
+        let ends = (mix_rgb(lp.bg_tl, lp.bg_bl, t), mix_rgb(lp.bg_tr, lp.bg_br, t));
         if above == Some(ends) {
             px.copy_within((y - 1) * row..y * row, y * row);
             continue;
@@ -1598,14 +1707,14 @@ fn background(px: &mut [u8], w: u32, h: u32, alpha: u8) {
 }
 
 /// Paints the full-screen opaque reset confirmation without painting the menu underneath (`#5165`).
-fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
+fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, lp: &LookPalette, w: u32, h: u32) {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let (foot_mid, foot_px) = (geo.y(1036.0), geo.px(30.0));
-    c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+    c.rect(0.0, 0.0, w as f32, h as f32, lp.modal_bg, 1.0, true);
     let big = (HEAD_FACE, geo.px(80.0), 400);
     let mut yy = 448.0;
     for l in c.wrap(&v.words.reset_title, big, geo.s(900.0)) {
-        c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
+        c.text(geo.x(480.0), geo.y(yy), &l, big, lp.fg);
         yy += 86.0;
     }
     let ly = yy - 86.0 + 53.0;
@@ -1613,26 +1722,26 @@ fn paint_reset(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
         geo.x(480.0),
         geo.y(ly),
         geo.x(1130.0),
-        geo.y(ly) + geo.s(2.0).max(1.0),
-        PINK,
-        mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8),
+        geo.y(ly) + geo.s(3.0).max(2.0),
+        lp.accent,
+        lp.accent_2,
     );
     let mut ty = ly + 45.0;
     for l in c.wrap(&v.words.reset_text, help_font, geo.s(620.0)) {
-        c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+        c.text(geo.x(480.0), geo.y(ty), &l, help_font, lp.fg_muted);
         ty += 39.0;
     }
     let mut right = geo.x(1884.0);
-    right = foot_button(c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+    right = foot_button(c, geo, lp, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
     right -= geo.s(36.0);
-    foot_button(c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+    foot_button(c, geo, lp, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
 }
 
 /// Paints the full-screen opaque Apply / Discard / Stay modal when closing F10 with staged changes.
-fn paint_close(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
+fn paint_close(c: &mut Canvas, v: &View, geo: Geo, lp: &LookPalette, w: u32, h: u32) {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let (foot_mid, foot_px) = (geo.y(1036.0), geo.px(30.0));
-    c.rect(0.0, 0.0, w as f32, h as f32, (0x72, 0x3A, 0x60), 1.0, true);
+    c.rect(0.0, 0.0, w as f32, h as f32, lp.modal_bg, 1.0, true);
     let big = (HEAD_FACE, geo.px(80.0), 400);
     let title = "APPLY STAGED CHANGES?";
     let body = format!(
@@ -1641,7 +1750,7 @@ fn paint_close(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
     );
     let mut yy = 448.0;
     for l in c.wrap(title, big, geo.s(960.0)) {
-        c.text(geo.x(480.0), geo.y(yy), &l, big, WHITE);
+        c.text(geo.x(480.0), geo.y(yy), &l, big, lp.fg);
         yy += 86.0;
     }
     let ly = yy - 86.0 + 53.0;
@@ -1649,21 +1758,21 @@ fn paint_close(c: &mut Canvas, v: &View, geo: Geo, w: u32, h: u32) {
         geo.x(480.0),
         geo.y(ly),
         geo.x(1130.0),
-        geo.y(ly) + geo.s(2.0).max(1.0),
-        PINK,
-        mix_rgb(PINK, (0x72, 0x3A, 0x60), 0.8),
+        geo.y(ly) + geo.s(3.0).max(2.0),
+        lp.accent,
+        lp.accent_2,
     );
     let mut ty = ly + 45.0;
     for l in c.wrap(&body, help_font, geo.s(660.0)) {
-        c.text(geo.x(480.0), geo.y(ty), &l, help_font, WHITE);
+        c.text(geo.x(480.0), geo.y(ty), &l, help_font, lp.fg_muted);
         ty += 39.0;
     }
     let mut right = geo.x(1884.0);
-    right = foot_button(c, geo, right, foot_mid, "STAY", 'B', v.pad, foot_px);
+    right = foot_button(c, geo, lp, right, foot_mid, "STAY", 'B', v.pad, foot_px);
     right -= geo.s(36.0);
-    right = foot_button(c, geo, right, foot_mid, "DISCARD", 'X', v.pad, foot_px);
+    right = foot_button(c, geo, lp, right, foot_mid, "DISCARD", 'X', v.pad, foot_px);
     right -= geo.s(36.0);
-    foot_button(c, geo, right, foot_mid, "APPLY", 'A', v.pad, foot_px);
+    foot_button(c, geo, lp, right, foot_mid, "APPLY", 'A', v.pad, foot_px);
 }
 
 /// The picture of `v` for an output `w` x `h`.
@@ -1671,19 +1780,22 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
+    let lp = LookPalette::from_overlay(larp_gpu::overlay::palette());
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     if v.ask_reset {
-        paint_reset(&mut c, v, geo, w, h);
+        paint_reset(&mut c, v, geo, &lp, w, h);
         return Some((w, h, c.finish()));
     }
     if v.ask_close {
-        paint_close(&mut c, v, geo, w, h);
+        paint_close(&mut c, v, geo, &lp, w, h);
         return Some((w, h, c.finish()));
     }
-    // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
-    background(c.px(), w, h, (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8);
+    // Warm Espresso -> Mocha gradient backdrop (theme-driven, see-through).
+    background(c.px(), w, h, (255.0 * (1.0 - f32::from(v.see) / 100.0)).round() as u8, &lp);
+    // Signature 3px top horizontal accent -> accent_2 gradient rule across the full screen.
+    c.gradient(0.0, 0.0, w as f32, geo.s(3.0).max(2.0), lp.accent, lp.accent_2);
     let line_t = geo.s(1.5).max(1.0);
     let tab_font = (TITLE_FACE, geo.px(27.0), 400);
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
@@ -1691,12 +1803,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
-    // The title and the tabs.
-    c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
-    // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
-    // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
-    // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
-    // is in sight. The keys that turn the tabs at both ends.
+    // Header: mini anti-aliased ButterCreme Cupcake emblem + two-tone title ("BUTTERCREME" gold + rest vanilla).
+    draw_cupcake_icon(&mut c, geo.x(50.0), geo.y(45.0), geo.s(18.0), &lp);
+    let title_font = (TITLE_FACE, geo.px(37.0), 400);
+    if let Some((brand, rest)) = v.title.split_once(' ') {
+        c.text(geo.x(76.0), geo.y(45.0), brand, title_font, lp.accent);
+        let bw = c.width(brand, title_font);
+        c.text(geo.x(76.0) + bw, geo.y(45.0), &format!(" {rest}"), title_font, lp.fg);
+    } else {
+        c.text(geo.x(76.0), geo.y(45.0), &v.title, title_font, lp.accent);
+    }
+    // Tab bar: slanted translucent blocks, active tab in Buttercreme Gold with Deep Espresso ink.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
     let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
@@ -1735,12 +1852,18 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
         // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
-            let off = s * ((py - ty0) / hh - 0.5);
-            (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
-        });
+        c.shape(
+            (x0 - s, ty0, x1 + s, ty1),
+            if active { lp.accent } else { lp.fg },
+            if active { 1.0 } else { 0.14 },
+            !active,
+            |px, py| {
+                let off = s * ((py - ty0) / hh - 0.5);
+                (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
+            },
+        );
         let tw = c.width(name, tab_font);
-        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
+        c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { lp.accent_fg } else { lp.fg });
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1775,8 +1898,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
-        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
-        c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, lp.accent, 1.0, true);
+        c.text(kx - kw / 2.0, tmid, kname, kf, lp.accent_fg);
     }
 
     // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
@@ -1824,22 +1947,23 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
         let mid = geo.y((y0 + y1) / 2.0);
         match l {
-            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, WHITE),
+            Line::Heading(title) => c.text(geo.x(lx0), geo.y(y0 + 35.0), title, heading_font, lp.accent),
             Line::Row { label, value, values, control, dim, pending } => {
                 let picked = i == v.picked;
-                let ink = if picked { INK } else if *dim { DIM } else { WHITE };
+                let ink = if picked { lp.accent_fg } else if *dim { lp.dim } else { lp.fg };
                 if picked {
-                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), IVORY, LILAC);
+                    c.gradient(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx1), geo.y(y1 - 2.0), lp.accent, lp.accent_light);
+                    c.rect(geo.x(lx0), geo.y(y0 + 2.0), geo.x(lx0 + 4.0), geo.y(y1 - 2.0), lp.accent_2, 1.0, true);
                 } else {
-                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), WHITE, 0.18, false);
+                    c.rect(geo.x(lx0), geo.y(y1) - line_t, geo.x(950.0), geo.y(y1), lp.card_border, 0.32, false);
                 }
                 if *pending {
-                    c.disc(geo.x(lx0 + 7.0), mid, geo.s(3.5), PINK);
+                    c.disc(geo.x(lx0 + 11.0), mid, geo.s(3.8), lp.accent_2);
                 }
-                let label = c.fitted(label, label_font, geo.s(520.0));
-                c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
-                let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
-                draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                let label = c.fitted(label, label_font, geo.s(510.0));
+                c.text(geo.x(lx0 + 20.0), mid, &label, label_font, ink);
+                let label_end = geo.x(lx0 + 20.0) + c.width(&label, label_font);
+                draw_control(&mut c, geo, &lp, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
             }
         }
     }
@@ -1848,9 +1972,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let (cf, cy) = ((BODY_FACE, geo.px(23.0), 400), geo.y(879.0));
         let here = counter.0.to_string();
         let rest = format!("  /  {}", counter.1);
-        c.text(geo.x(lx0), cy, &here, cf, WHITE);
+        c.text(geo.x(lx0), cy, &here, cf, lp.accent);
         let hw = c.width(&here, cf);
-        c.text(geo.x(lx0) + hw, cy, &rest, cf, DIM);
+        c.text(geo.x(lx0) + hw, cy, &rest, cf, lp.fg_muted);
     }
     // More above or below: a thin light bar at the list's right, as long as the part shown.
     let total = content_end - top;
@@ -1859,45 +1983,59 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let shown = (bottom - top) / total;
         let t0 = top + (bottom - top) * (scroll / total);
         let t1 = (t0 + (bottom - top) * shown).min(bottom);
-        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), WHITE, 0.3, true);
+        c.rect(bx0, geo.y(t0), bx1, geo.y(t1), lp.accent, 0.45, true);
     }
 
-    // The help on the right: the title level with the first heading, a pink line under it,
-    // then the text 39 a line.
+    // Right-side structured help card: subtle translucent Mocha card + 1px Caramel Edge outline + 2px Gold->Berry divider.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
+    c.rect(geo.x(hx0 - 26.0), geo.y(top - 12.0), geo.x(hx1 + 22.0), geo.y(978.0), lp.card_bg, 0.45, false);
+    c.outline(geo.x(hx0 - 26.0), geo.y(top - 12.0), geo.x(hx1 + 22.0), geo.y(978.0), geo.s(1.5).max(1.0), lp.card_border, 0.65);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
-    c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, lp.fg);
+    c.gradient(
+        geo.x(hx0),
+        geo.y(hy + 63.0),
+        geo.x(hx1),
+        geo.y(hy + 63.0) + geo.s(2.0).max(1.5),
+        lp.accent,
+        lp.accent_2,
+    );
     hy += 109.0;
     let step = 39.0;
     for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, WHITE);
+        c.text(geo.x(hx0), geo.y(hy), &l, help_font, lp.fg_muted);
         hy += step;
     }
     if v.options.len() > 1 {
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, WHITE);
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, lp.fg);
         hy += 40.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 960.0 {
+            if hy > 955.0 {
                 break;
             }
             if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), WHITE, 0.25, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), lp.accent, 0.22, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), lp.accent_2, 1.0, true);
             }
-            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
+            c.text(
+                geo.x(hx0 + 26.0),
+                geo.y(hy),
+                o,
+                if *current { help_strong } else { help_font },
+                if *current { lp.accent } else { lp.fg },
+            );
             hy += 38.0;
         }
     }
     if !v.notes.is_empty() {
         hy += 18.0;
         for note in &v.notes {
-            // A line after a tab: plain help under the pink warning, in white.
+            // A line after a tab: plain help under the accented warning.
             let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, PINK, (BODY_FACE, geo.px(23.0), 400)), (plain, WHITE, help_font)] {
+            for (part, ink, f) in [(warn, lp.accent_2, (BODY_FACE, geo.px(23.0), 400)), (plain, lp.fg_muted, help_font)] {
                 for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
+                    if hy > 970.0 {
                         break;
                     }
                     c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
@@ -1912,7 +2050,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        right = foot_button(&mut c, geo, &lp, right, foot_mid, word, *key, v.pad, foot_px);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1920,7 +2058,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let beside = right - geo.x(33.0);
         let (mid, room) = if c.width(note, f) <= beside { (foot_mid, beside) } else { (geo.y(990.0), geo.s(1851.0)) };
         let note = c.fitted(note, f, room);
-        c.text(geo.x(33.0), mid, &note, f, PINK);
+        c.text(geo.x(33.0), mid, &note, f, lp.warn);
     }
 
     Some((w, h, c.finish()))
@@ -1987,7 +2125,7 @@ mod tests {
         };
         View {
             chinese: false,
-            title: "LARP SETTINGS".into(),
+            title: "BUTTERCREME SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
@@ -2038,5 +2176,152 @@ mod tests {
             ppm.extend_from_slice(&p[..3]);
         }
         std::fs::write(path, ppm).unwrap();
+    }
+
+    /// Writes multi-theme ButterCreme F10 preview PPMs into `LARP_BRAND_SHOT_DIR` for visual QA.
+    #[test]
+    #[ignore = "writes preview PPMs; run with LARP_BRAND_SHOT_DIR"]
+    fn brand_ui_gallery() {
+        let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let mut realistic = View {
+            chinese: false,
+            title: "BUTTERCREME SETTINGS".into(),
+            tabs: vec![
+                "GRAPHICS".into(),
+                "PERFORMANCE".into(),
+                "DISPLAY".into(),
+                "CONTROLS".into(),
+                "SYSTEM".into(),
+            ],
+            tab: 0,
+            lines: vec![
+                Line::Heading("RAY TRACING & LIGHTING".into()),
+                Line::Row {
+                    label: "Ray tracing quality".into(),
+                    value: "Full".into(),
+                    values: vec!["Off".into(), "Medium".into(), "Full".into()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Line::Row {
+                    label: "DLSS Super Resolution".into(),
+                    value: "Quality (0.67x)".into(),
+                    values: vec!["Off".into(), "Performance".into(), "Quality (0.67x)".into()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: true,
+                },
+                Line::Row {
+                    label: "NVIDIA Reflex Low Latency".into(),
+                    value: "On".into(),
+                    values: vec!["Off".into(), "On".into()],
+                    control: Control::Switch(true),
+                    dim: false,
+                    pending: false,
+                },
+                Line::Row {
+                    label: "RT Local Shadows".into(),
+                    value: "Off".into(),
+                    values: vec!["Off".into(), "On".into()],
+                    control: Control::Switch(false),
+                    dim: false,
+                    pending: true,
+                },
+                Line::Heading("WORLD & STREAMING".into()),
+                Line::Row {
+                    label: "Menu theme".into(),
+                    value: "ButterCreme".into(),
+                    values: vec![
+                        "ButterCreme".into(),
+                        "Red Velvet".into(),
+                        "Vice Night".into(),
+                        "Obsidian".into(),
+                        "Light Frosting".into(),
+                    ],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Line::Row {
+                    label: "Field of View (On Foot)".into(),
+                    value: "+10 deg".into(),
+                    values: vec!["0".into(), "+10 deg".into()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+            ],
+            picked: 2,
+            help_title: "DLSS SUPER RESOLUTION".into(),
+            help_text: "Renders the 3D scene at a lower internal resolution and reconstructs crisp native output with AI temporal upscaling. Staged changes apply together when you close F10.".into(),
+            options: vec![
+                ("Off (Native)".into(), false),
+                ("Performance (0.50x)".into(), false),
+                ("Quality (0.67x)".into(), true),
+            ],
+            choosing: None,
+            notes: vec![
+                "Staged\tApplies in a single batch when you close this menu.".into(),
+                "Tip\tPress M to switch between Painted and Classic F10 styles.".into(),
+            ],
+            foot_note: Some("2 staged changes pending — close F10 to Apply or Discard".into()),
+            pad: false,
+            ask_reset: false,
+            ask_close: false,
+            staged: 2,
+            see: 12,
+            text: 1.0,
+            words: Words {
+                options: "Options".into(),
+                buttons: [
+                    ('Y', "RESET ALL"),
+                    ('X', "RESET"),
+                    ('T', "TAB"),
+                    ('A', "SELECT"),
+                    ('B', "BACK"),
+                ]
+                .map(|(k, w)| (w.to_owned(), k)),
+                reset_title: "RESET ALL?".into(),
+                reset_text: "Restore default ButterCreme settings.".into(),
+                yes: "YES".into(),
+                no: "NO".into(),
+            },
+        };
+        let write_ppm = |name: &str, v: &View| {
+            let (w, h, px) = paint(v, 1920, 1080).unwrap();
+            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+            // Composite semi-transparent pixels over a dark night-city synthetic backdrop so alpha looks true-to-game.
+            for (idx, p) in px.iter().enumerate() {
+                let x = (idx as u32) % w;
+                let y = (idx as u32) / w;
+                let bg = [
+                    (28 + (x * 40 / w)) as u8,
+                    (24 + (y * 36 / h)) as u8,
+                    (42 + ((w - x) * 45 / w)) as u8,
+                ];
+                let a = f32::from(p[3]) / 255.0;
+                for ch in 0..3 {
+                    let out = (f32::from(p[ch]) * a + f32::from(bg[ch]) * (1.0 - a)).round() as u8;
+                    ppm.push(out);
+                }
+            }
+            std::fs::write(dir.join(name), ppm).unwrap();
+        };
+
+        larp_gpu::overlay::set_theme("buttercreme");
+        write_ppm("01-f10-painted-buttercreme.ppm", &realistic);
+
+        larp_gpu::overlay::set_theme("frosting");
+        write_ppm("03-f10-painted-frosting.ppm", &realistic);
+
+        larp_gpu::overlay::set_theme("velvet");
+        write_ppm("04-f10-painted-velvet.ppm", &realistic);
+
+        larp_gpu::overlay::set_theme("buttercreme");
+        realistic.ask_close = true;
+        write_ppm("02-f10-painted-close-modal.ppm", &realistic);
     }
 }
