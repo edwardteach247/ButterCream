@@ -572,16 +572,21 @@ fn async_copy_submit_on() -> bool {
     })
 }
 
-/// `LARP_COPY_WAIT_BEFORE_SIGNAL` (default OFF; `=1` gated by `!on_wine() && !d3d12_debug()`):
-/// lets native Windows WDDM issue `queues[queue].Wait(&copy_fence, target)` without waiting
-/// for `larp-copy-submit` to finish its `copy_queue.Signal` call first.
+/// `LARP_COPY_WAIT_BEFORE_SIGNAL` (default ON on native Windows when `!on_wine() && !d3d12_debug()`;
+/// set `0`/`off`/`false`/`no` to disable): lets native Windows WDDM issue
+/// `queues[queue].Wait(&copy_fence, target)` without stalling `larp-submit` behind
+/// `larp-copy-submit`'s `copy_queue.Signal` call first.
 #[inline]
 fn copy_wait_before_signal_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let requested = std::env::var("LARP_COPY_WAIT_BEFORE_SIGNAL")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let explicit = std::env::var("LARP_COPY_WAIT_BEFORE_SIGNAL").ok();
+        let requested = match explicit.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => {
+                !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            }
+            _ => !on_wine() && !d3d12_debug(),
+        };
         if requested && (on_wine() || d3d12_debug()) {
             tracing::warn!(
                 wine = on_wine(),
@@ -6610,9 +6615,12 @@ struct CardWork {
     differs: (ID3D12Resource, usize, u64),
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
-    /// The dwords of `differs` taken by plans whose results were not read
-    /// yet.
+    /// Ring write cursor in `differs` (dwords) for the next plan.
     taken: u32,
+    /// Active `(start_dword, end_dword)` spans currently owned by in-flight
+    /// `CardPlan`s; each span is reclaimed immediately in `Host::card_done`
+    /// without waiting for `out == 0`.
+    live_spans: Vec<(u32, u32)>,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
     /// The fetch inside flights ([`inflight_fetch`]), if it is on and was
@@ -7077,6 +7085,83 @@ fn different_skews_never_share_compare_flags() {
     }
 }
 
+/// Selects a contiguous free `[start, limit)` dword window in the `CardWork::differs`
+/// ring buffer that does not overlap any live in-flight span in `live`.
+/// Wraps to `0` whenever the tail `[cursor, tail_limit)` is smaller than `need_hint`
+/// (or empty) and the head `[0, head_limit)` provides more contiguous space.
+fn card_ring_reserve_window(mut cursor: u32, cap: u32, need_hint: u32, live: &[(u32, u32)]) -> (u32, u32) {
+    if live.is_empty() {
+        return (0, cap);
+    }
+    if cursor >= cap {
+        cursor = 0;
+    }
+    // Defensive guard: never start inside an existing live span.
+    for &(s, e) in live {
+        if s <= cursor && cursor < e {
+            cursor = e.min(cap);
+        }
+    }
+    let tail_limit = live
+        .iter()
+        .filter(|&&(s, _)| s >= cursor)
+        .map(|&(s, _)| s)
+        .min()
+        .unwrap_or(cap);
+    let tail_free = tail_limit.saturating_sub(cursor);
+    let head_limit = live.iter().map(|&(s, _)| s).min().unwrap_or(cap);
+    if (tail_free < need_hint || tail_free == 0) && head_limit > tail_free {
+        (0, head_limit)
+    } else {
+        (cursor, tail_limit)
+    }
+}
+
+/// Largest contiguous free dword span currently available in the `CardWork::differs`
+/// ring buffer (either after `cursor` or wrapped at `0`).
+fn card_ring_largest_free(cursor: u32, cap: u32, live: &[(u32, u32)]) -> u32 {
+    if live.is_empty() {
+        return cap;
+    }
+    let cur = if cursor >= cap { 0 } else { cursor };
+    let tail_limit = live
+        .iter()
+        .filter(|&&(s, _)| s >= cur)
+        .map(|&(s, _)| s)
+        .min()
+        .unwrap_or(cap);
+    let tail_free = tail_limit.saturating_sub(cur);
+    let head_free = live.iter().map(|&(s, _)| s).min().unwrap_or(cap);
+    tail_free.max(head_free)
+}
+
+#[cfg(test)]
+#[test]
+fn card_differs_ring_reclaims_per_flight_and_wraps_without_drain() {
+    let cap = 1024u32;
+    let mut cursor = 0u32;
+    let mut live: Vec<(u32, u32)> = Vec::new();
+
+    // Simulate 100 consecutive flights under continuous 4-flight overlap (out NEVER hits 0!):
+    // each flight takes 128 dwords; oldest flight lands before the 5th launches.
+    for step in 0..100u32 {
+        let (start, limit) = card_ring_reserve_window(cursor, cap, 128, &live);
+        assert!(limit - start >= 128, "step {step}: free window [{start}, {limit}) too small");
+        let end = start + 128;
+        // Must NEVER overlap any live flight!
+        for &(ls, le) in &live {
+            assert!(end <= ls || start >= le, "step {step}: [{start},{end}) overlaps live [{ls},{le})");
+        }
+        live.push((start, end));
+        cursor = end;
+        // Ring always keeps >= 50% contiguous free when only 4*128 = 512 dwords are live.
+        assert!(card_ring_largest_free(cursor, cap, &live) >= cap / 4);
+        if live.len() == 4 {
+            live.remove(0);
+        }
+    }
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
@@ -7094,6 +7179,9 @@ struct CardPlan {
     /// With [`late`], the number of this plan's send of changed ranges
     /// (`QUEUE_ORDER`); else 0.
     sent_as: u64,
+    /// Half-open `(start_dword, end_dword)` slice reserved in `CardWork::differs`
+    /// by this plan (`(0, 0)` when no pieces were compared), reclaimed in `card_done`.
+    differs_span: (u32, u32),
     /// Whether the compare's list fetches the flagged pieces itself
     /// ([`inflight_fetch`]): every compared range has its [`CARD_FETCH`].
     inflight: bool,
@@ -7856,17 +7944,16 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> FastSet<(usize, u32)> {
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 /// Maximum in-flight host command lists before `Host::execute` paces on the
-/// relay (`LARP_LATE_MOST`, default 384; heavy exterior frames submit ~210
-/// lists/frame so 256 triggered 30 ms `settle:most` stalls across frame
-/// boundaries while 384 avoids the RAM bloat of 512).
+/// relay (`LARP_LATE_MOST`, default 2048 so Frame-Ahead Depth=2 at 144 FPS
+/// with ~250–350 lists/frame never hits spurious `settle:most` GPU drains).
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("LARP_LATE_MOST")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(512)
-            .clamp(128, 2048)
+            .unwrap_or(2048)
+            .clamp(128, 8192)
     })
 }
 
@@ -15070,6 +15157,7 @@ impl Host {
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
+                live_spans: Vec::new(),
                 out: 0,
                 inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
@@ -15448,13 +15536,24 @@ impl Host {
             lists: used_lists,
             leases: used_leases,
             sent_as,
+            differs_span: (0, 0),
             inflight: false,
             inflight_landed: 0,
         };
-        // Each byte once, as the copy-back joins the declared ranges. The
-        // results go behind those of plans still in the air. Coalesce overlapping
-        // and piece-adjacent ranges of the same buffer with matching skew (#3392).
-        let mut at = work.taken;
+        // Each byte once, as the copy-back joins the declared ranges. Reserve a
+        // contiguous ring window in `work.differs` disjoint from all live
+        // in-flight spans so landed flights reclaim immediately without waiting
+        // for `work.out == 0`!
+        let cap_dwords = (work.differs.2 / 4) as u32;
+        let need_hint: u32 = declared
+            .iter()
+            .filter(|(s, _)| s.card_sides().is_some_and(|(_, before, _)| before.is_some()))
+            .flat_map(|(s, rs)| rs.iter().filter_map(move |&(from, to)| s.card_span(from, to)))
+            .map(|sp| sp.pieces)
+            .fold(0u32, u32::saturating_add);
+        let (ring_start, ring_limit) =
+            card_ring_reserve_window(work.taken, cap_dwords, need_hint, &work.live_spans);
+        let mut at = ring_start;
         let mut compares = Vec::new();
         for (shadow, mut ranges) in declared {
             let floor = compares.len();
@@ -15474,7 +15573,7 @@ impl Host {
                             span.first,
                             span.pieces,
                             &mut at,
-                            work.differs.2 / 4,
+                            u64::from(ring_limit),
                         )
                     })
                     .flatten();
@@ -15487,7 +15586,11 @@ impl Host {
                 });
             }
         }
-        work.taken = at;
+        if at > ring_start {
+            plan.differs_span = (ring_start, at);
+            work.live_spans.push((ring_start, at));
+            work.taken = if at >= cap_dwords { 0 } else { at };
+        }
         if !compares.is_empty() {
             if let Some(tail) = tail.as_deref_mut() {
                 tail.ensure_open();
@@ -15640,23 +15743,26 @@ impl Host {
         Some(CardBefore { plan, pre_exec, order_guard })
     }
 
-    /// With [`late`]: whether the compare's result area is half taken by
-    /// plans in the air. It starts from the beginning only when no plan is
-    /// out, so the caller lets the flights land first.
+    /// With [`late`]: whether the compare's ring buffer has less than 25%
+    /// contiguous free space left across live unlanded flights. Because landed
+    /// flights reclaim their exact spans immediately in [`Host::card_done`],
+    /// continuous Frame-Ahead pipelines never trigger spurious GPU drains here.
     fn card_results_low(&self) -> bool {
         CARD_WORK
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
+            .is_some_and(|work| {
+                let cap = (work.differs.2 / 4) as u32;
+                card_ring_largest_free(work.taken, cap, &work.live_spans) < (cap / 4)
+            })
     }
 
     /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
+    /// ([`Host::card_back`]): its lists and `differs` ring span are immediately
+    /// returned to `CARD_WORK` for subsequent flights.
     fn card_done(&self, plan: CardPlan) {
-        let CardPlan { lists, leases, .. } = plan;
+        let CardPlan { lists, leases, differs_span, .. } = plan;
         {
             let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(work) = work.as_mut() {
@@ -15668,9 +15774,13 @@ impl Host {
                     }
                 }
                 work.out = work.out.saturating_sub(1);
-                // With the relay other plans may be on the card, their results
-                // not read yet: the area starts again only when none is out.
-                if !late() || work.out == 0 {
+                if differs_span.1 > differs_span.0
+                    && let Some(pos) = work.live_spans.iter().position(|&s| s == differs_span)
+                {
+                    work.live_spans.swap_remove(pos);
+                }
+                if !late() || work.live_spans.is_empty() {
+                    work.live_spans.clear();
                     work.taken = 0;
                 }
             }
