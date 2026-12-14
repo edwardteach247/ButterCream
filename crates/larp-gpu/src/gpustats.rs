@@ -93,6 +93,17 @@ fn shared() -> MutexGuard<'static, Shared> {
 
 static THREAD: OnceLock<Option<Thread>> = OnceLock::new();
 
+/// Keeps the 1 Hz GPU temperature/stats thread awake when the sleek F9 bar is showing.
+pub(crate) fn poll_temps() {
+    {
+        let mut s = shared();
+        s.asked = Some(Instant::now());
+    }
+    if let Some(thread) = THREAD.get_or_init(start) {
+        thread.unpark();
+    }
+}
+
 pub(crate) fn lines() -> Vec<(&'static str, String)> {
     let now = Instant::now();
     let reading = {
@@ -131,25 +142,52 @@ fn start() -> Option<Thread> {
     }
 }
 
+enum Backend {
+    Nvml(Nvml, Device),
+    Adl(AdlTemps),
+}
+
 fn run() {
-    let (nvml, device) = match Nvml::open(adapter()) {
-        Ok(found) => found,
+    let mut backend = match Nvml::open(adapter()) {
+        Ok((nvml, device)) => Backend::Nvml(nvml, device),
         Err(why) => {
-            tracing::info!("card stats: {why}; NVML rows disabled");
-            shared().card = Card::Absent;
-            return;
+            if let Some(adl) = AdlTemps::open() {
+                tracing::info!("card stats: F9 overlay reading AMD GPU edge/hotspot temps via ADL2");
+                Backend::Adl(adl)
+            } else {
+                tracing::info!("card stats: {why}; NVML/ADL2 telemetry disabled");
+                shared().card = Card::Absent;
+                return;
+            }
         }
     };
-    shared().card = Card::Read(None);
+    if matches!(backend, Backend::Nvml(..)) {
+        shared().card = Card::Read(None);
+    } else {
+        shared().card = Card::Absent;
+    }
     loop {
         let asked = shared().asked;
         if asked.is_none_or(|at| at.elapsed() >= IDLE) {
             std::thread::park();
             continue;
         }
-        let reading = nvml.read(device);
-        if let Card::Read(last) = &mut shared().card {
-            *last = Some((Instant::now(), reading));
+        match &mut backend {
+            Backend::Nvml(nvml, device) => {
+                let reading = nvml.read(*device);
+                crate::overlay::perf::set_gpu_temps(
+                    reading.temperature.map(|t| t as i32),
+                    None,
+                );
+                if let Card::Read(last) = &mut shared().card {
+                    *last = Some((Instant::now(), reading));
+                }
+            }
+            Backend::Adl(adl) => {
+                if let Some((edge, hotspot)) = adl.read() {
+                    crate::overlay::perf::set_gpu_temps(edge, hotspot);
+                }
+            }
         }
         std::thread::sleep(EVERY);
     }
@@ -347,6 +385,101 @@ impl Nvml {
             graphics_mhz: of(self.clock, CLOCK_GRAPHICS),
             memory_mhz: of(self.clock, CLOCK_MEM),
         }
+    }
+}
+
+/// Optional AMD ADL2 GPU temperature reader (`atiadlxx.dll`, System32-only).
+/// Dynamically loaded so non-AMD systems omit AMD temperature sensors cleanly.
+struct AdlTemps {
+    ctx: *mut c_void,
+    adapter: i32,
+    query_pm_log: unsafe extern "C" fn(*mut c_void, i32, *mut AdlPmLogOutput) -> i32,
+}
+
+// SAFETY: `ctx` is an opaque ADL2 handle owned solely by the dedicated `larp-gpu-stats` thread.
+unsafe impl Send for AdlTemps {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AdlSingleSensor {
+    supported: i32,
+    value: i32,
+}
+
+#[repr(C)]
+struct AdlPmLogOutput {
+    size: i32,
+    sensors: [AdlSingleSensor; 256],
+}
+
+unsafe extern "C" fn adl_malloc(size: i32) -> *mut c_void {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapAlloc};
+    // SAFETY: allocates from the process heap with a positive byte size.
+    unsafe { HeapAlloc(GetProcessHeap(), 0, size.max(1) as usize) }
+}
+
+impl AdlTemps {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        let name: Vec<u16> = "atiadlxx.dll\0".encode_utf16().collect();
+        // SAFETY: NUL-terminated DLL name searched in System32 only.
+        unsafe {
+            let dll = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if dll.is_null() {
+                return None;
+            }
+            type CreateFn = unsafe extern "C" fn(
+                unsafe extern "C" fn(i32) -> *mut c_void,
+                i32,
+                *mut *mut c_void,
+            ) -> i32;
+            type NumAdaptersFn = unsafe extern "C" fn(*mut c_void, *mut i32) -> i32;
+            type ActiveFn = unsafe extern "C" fn(*mut c_void, i32, *mut i32) -> i32;
+            type QueryPmFn = unsafe extern "C" fn(*mut c_void, i32, *mut AdlPmLogOutput) -> i32;
+
+            let create: CreateFn = std::mem::transmute(GetProcAddress(dll, c"ADL2_Main_Control_Create".as_ptr().cast())?);
+            let num_fn: NumAdaptersFn =
+                std::mem::transmute(GetProcAddress(dll, c"ADL2_Adapter_NumberOfAdapters_Get".as_ptr().cast())?);
+            let active_fn: ActiveFn =
+                std::mem::transmute(GetProcAddress(dll, c"ADL2_Adapter_Active_Get".as_ptr().cast())?);
+            let query_pm_log: QueryPmFn =
+                std::mem::transmute(GetProcAddress(dll, c"ADL2_New_QueryPMLogData_Get".as_ptr().cast())?);
+
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            if create(adl_malloc, 1, &mut ctx) != 0 || ctx.is_null() {
+                return None;
+            }
+            let mut count = 0i32;
+            if num_fn(ctx, &mut count) != 0 || count <= 0 {
+                return None;
+            }
+            for idx in 0..count {
+                let mut active = 0i32;
+                if active_fn(ctx, idx, &mut active) == 0 && active != 0 {
+                    return Some(Self { ctx, adapter: idx, query_pm_log });
+                }
+            }
+            None
+        }
+    }
+
+    fn read(&mut self) -> Option<(Option<i32>, Option<i32>)> {
+        const EDGE_IDX: usize = 8;
+        const HOTSPOT_IDX: usize = 9;
+        let mut out = AdlPmLogOutput {
+            size: size_of::<AdlPmLogOutput>() as i32,
+            sensors: [AdlSingleSensor { supported: 0, value: 0 }; 256],
+        };
+        // SAFETY: `ctx` and `adapter` validated in `open()`; `out.size` matches struct size.
+        if unsafe { (self.query_pm_log)(self.ctx, self.adapter, &mut out) } != 0 {
+            return None;
+        }
+        let valid = |s: AdlSingleSensor| (s.supported != 0 && (1..=150).contains(&s.value)).then_some(s.value);
+        let edge = valid(out.sensors[EDGE_IDX]);
+        let hotspot = valid(out.sensors[HOTSPOT_IDX]);
+        (edge.is_some() || hotspot.is_some()).then_some((edge, hotspot))
     }
 }
 
