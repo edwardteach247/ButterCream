@@ -19,13 +19,22 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const MB: u64 = 1 << 20;
+const GB: u64 = 1 << 30;
 const MIN_GAP: Duration = Duration::from_secs(10);
+const MAX_BACKOFF_GAP: Duration = Duration::from_secs(120);
+const MIN_PRODUCTIVE_BYTES: u64 = 16 * MB;
 const CAP: u64 = 128 * MB;
-const PASS_MS: Duration = Duration::from_millis(250);
+const PRESSURE_PASS_MS: Duration = Duration::from_millis(20);
+const RED_PASS_MS: Duration = Duration::from_millis(50);
 const SHADER_CAP: u64 = 32 * MB;
 const SHADER_ITEMS: u64 = 1024;
 const SHADER_MS: Duration = Duration::from_millis(100);
 const COLD_S: u32 = 60;
+/// Only run last-resort `HeapOptimizeResources` / allocator trimming under true
+/// imminent-OOM physical RAM (`< 768 MiB` free) so `32+ GB` hosts never suffer
+/// periodic 100-270 ms process-heap lock stalls during gameplay.
+const EMERGENCY_HEAP_FREE: u64 = 768 * MB;
+const SLOW_HEAP_OPT_US: u64 = 10_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -59,13 +68,33 @@ pub(crate) fn now_s() -> u32 {
     START.get_or_init(Instant::now).elapsed().as_secs() as u32 + 1
 }
 
+fn default_lines_for(total_ram: Option<u64>) -> [u64; 3] {
+    // 24+ GiB hosts keep headroom for normal multi-app 1440p gameplay without
+    // tripping Red band every 10 s; <= 16 GiB hosts keep the tighter OOM guard.
+    if total_ram.is_some_and(|t| t >= 24 * GB) {
+        [1536, 3072, 768]
+    } else {
+        [3000, 4500, 1500]
+    }
+}
+
+fn backoff_gap(low_gain_streak: u32) -> Duration {
+    let mult: u64 = match low_gain_streak {
+        0 => 1,
+        1 => 3,
+        2 => 6,
+        _ => 12,
+    };
+    Duration::from_secs(MIN_GAP.as_secs().saturating_mul(mult)).min(MAX_BACKOFF_GAP)
+}
+
 fn lines() -> [u64; 3] {
-    const DEFAULT: [u64; 3] = [3000, 4500, 1500];
-    let Ok(v) = std::env::var("LARP_MEM_LINES") else { return DEFAULT };
+    let default = default_lines_for(crate::host::total_physical_ram());
+    let Ok(v) = std::env::var("LARP_MEM_LINES") else { return default };
     let n: Vec<u64> = v.trim().split(':').filter_map(|s| s.trim().parse().ok()).collect();
     match n[..] {
         [enter, leave, red] if red < enter && enter < leave => [enter, leave, red],
-        _ => DEFAULT,
+        _ => default,
     }
 }
 
@@ -186,7 +215,7 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
     let target = (enter + leave) / 2;
     let mut band = Band::Normal;
     let mut last_pass: Option<Instant> = None;
-    let mut slow_give_back = 0u32;
+    let mut low_gain_streak = 0u32;
     let mut give_back_off = false;
 
     loop {
@@ -212,53 +241,77 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         };
         if band != was {
             tracing::info!(?was, now = ?band, free_mb = free / MB, "LARP_MEM: memory band changed");
+            if band == Band::Red || band == Band::Normal {
+                low_gain_streak = 0;
+            }
         }
         if band == Band::Normal || mode == Mode::Report {
             continue;
         }
-        if last_pass.is_some_and(|p| p.elapsed() < MIN_GAP) {
+        if last_pass.is_some_and(|p| p.elapsed() < backoff_gap(low_gain_streak)) {
             continue;
         }
         last_pass = Some(Instant::now());
         let verify = mode == Mode::Verify;
+        let pass_budget = if band == Band::Red { RED_PASS_MS } else { PRESSURE_PASS_MS };
         let t0 = Instant::now();
         let mut released = 0u64;
 
         // 1. Driver shader-cache working set (strictly time-budgeted in 4 MiB slices
         //    so `WorkingSetMutex` never stalls mid-gameplay; re-sweeps trimmed views only in Red).
-        if free < target && t0.elapsed() < PASS_MS {
-            let rem = PASS_MS.saturating_sub(t0.elapsed());
+        if free < target && t0.elapsed() < pass_budget {
+            let rem = pass_budget.saturating_sub(t0.elapsed());
             released += crate::drivercache::trim_now(rem, band == Band::Red);
         }
-        // 2. Process heap optimization
-        if !give_back_off && released < CAP && t0.elapsed() < PASS_MS {
+        // 2. Process heap optimization: only under true imminent OOM (`Red` & `< 768 MiB` free),
+        //    auto-disabled after the first slow heap (`> 10 ms`) because `HeapOptimizeResources`
+        //    locks D3D12Core / driver / process heap critical sections across all threads.
+        if !give_back_off
+            && band == Band::Red
+            && free < EMERGENCY_HEAP_FREE
+            && released < CAP
+            && t0.elapsed() < pass_budget
+        {
             let longest_us = give_back_heaps();
-            slow_give_back = if longest_us > 30_000 { slow_give_back + 1 } else { 0 };
-            if slow_give_back >= 2 {
+            if longest_us > SLOW_HEAP_OPT_US {
                 give_back_off = true;
             }
         }
         // 3. Extra empty PC placed-buffer heaps + kept freed write-combined pages
-        if released < CAP && t0.elapsed() < PASS_MS {
+        if released < CAP && t0.elapsed() < pass_budget {
             let (bytes, _) = crate::heaps::ram_release_spare_pc();
             released += bytes;
         }
-        if released < CAP && t0.elapsed() < PASS_MS {
-            let keep_target = if band == Band::Red { 0 } else { (64 * MB) as usize };
-            released += crate::wcdemand::ram_trim_keep(keep_target);
+        if released < CAP && t0.elapsed() < pass_budget {
+            let keep_target = if band == Band::Red && free < 512 * MB {
+                0
+            } else if band == Band::Red {
+                (16 * MB) as usize
+            } else {
+                (64 * MB) as usize
+            };
+            let wc_budget = Duration::from_millis(4).min(pass_budget.saturating_sub(t0.elapsed()));
+            released += crate::wcdemand::ram_trim_keep(keep_target, 16 * MB, wc_budget);
         }
-        // 4. Snapshot pool + spare command allocators
-        if released < CAP && t0.elapsed() < PASS_MS {
+        // 4. Snapshot pool + spare command allocators (offloaded to `larp-reaper` in Red only)
+        if released < CAP && t0.elapsed() < pass_budget {
             released += crate::shadow::ram_trim_pool();
-            let _ = crate::allocators::ram_trim_free(2);
+            if band == Band::Red && free < EMERGENCY_HEAP_FREE {
+                let _ = crate::allocators::ram_trim_free(4);
+            }
         }
         // 5. Cold shader containers
-        if released < CAP && t0.elapsed() < PASS_MS {
+        if released < CAP && t0.elapsed() < pass_budget {
             released += spill_cold(Kind::Container, CAP - released, verify);
         }
         // 6. Red only: cold DXIL translations
-        if band == Band::Red && released < CAP && t0.elapsed() < PASS_MS {
+        if band == Band::Red && released < CAP && t0.elapsed() < pass_budget {
             released += spill_cold(Kind::Dxil, CAP - released, verify);
+        }
+        if released < MIN_PRODUCTIVE_BYTES {
+            low_gain_streak = low_gain_streak.saturating_add(1);
+        } else {
+            low_gain_streak = 0;
         }
         if released > 0 {
             tracing::info!(
@@ -268,5 +321,23 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
                 "LARP_MEM: reclaimed host RAM"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_lines_scale_with_total_ram_and_backoff_grows() {
+        assert_eq!(default_lines_for(Some(16 * GB)), [3000, 4500, 1500]);
+        assert_eq!(default_lines_for(None), [3000, 4500, 1500]);
+        assert_eq!(default_lines_for(Some(32 * GB)), [1536, 3072, 768]);
+        assert_eq!(default_lines_for(Some(64 * GB)), [1536, 3072, 768]);
+        assert_eq!(backoff_gap(0), Duration::from_secs(10));
+        assert_eq!(backoff_gap(1), Duration::from_secs(30));
+        assert_eq!(backoff_gap(2), Duration::from_secs(60));
+        assert_eq!(backoff_gap(3), Duration::from_secs(120));
+        assert_eq!(backoff_gap(10), Duration::from_secs(120));
     }
 }

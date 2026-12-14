@@ -495,14 +495,20 @@ fn keep_range(live: &BTreeMap<usize, (usize, usize)>, from: usize, to: usize) {
 
 /// Decommits oldest kept write-combined pages down to `target_budget` bytes
 /// under OS memory pressure (`crate::memman`), returning bytes released.
-pub(crate) fn ram_trim_keep(target_budget: usize) -> u64 {
-    if !keep_on() || RANGE[0].load(Relaxed) == 0 {
+/// Releases `live()`/`kept()` locks between ranges and respects `max_bytes`
+/// and `budget` so title threads never block behind a `VirtualFree` storm.
+pub(crate) fn ram_trim_keep(target_budget: usize, max_bytes: u64, budget: std::time::Duration) -> u64 {
+    if !keep_on() || RANGE[0].load(Relaxed) == 0 || max_bytes == 0 {
         return 0;
     }
-    let live = live();
-    let mut k = kept();
+    let t0 = std::time::Instant::now();
     let mut released = 0u64;
-    while k.bytes > target_budget {
+    while released < max_bytes && t0.elapsed() < budget {
+        let live = live();
+        let mut k = kept();
+        if k.bytes <= target_budget {
+            break;
+        }
         let Some((s, e)) = k.oldest() else { break };
         if live.range(..e).next_back().is_some_and(|(&a, &(n, _))| (a + n).next_multiple_of(PAGE) > s) {
             tracing::error!(

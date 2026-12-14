@@ -89,7 +89,12 @@ fn warmer_count() -> usize {
 /// - `92–97%`: `3` spares (`2 non-RTDS + 1 RTDS`, strictly gated by `may_grow(block)`).
 /// - `>= 98%`: `1` emergency non-RT/DS spare (`0` when over target by `>= 2 * block`).
 #[inline]
-fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, avail_ram: Option<u64>) -> usize {
+fn adaptive_spare_target_for(
+    env_override: Option<usize>,
+    used_pct: Option<u32>,
+    avail_ram: Option<u64>,
+    is_uma: bool,
+) -> usize {
     const MIB: u64 = 1024 * 1024;
     let base = match env_override {
         Some(0) => return 0,
@@ -102,11 +107,22 @@ fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, ava
             _ => 12,
         },
     };
+    // `D3D12_HEAP_TYPE_DEFAULT` texture heaps reside in dedicated VRAM on discrete
+    // GPUs (governed by `used_pct` / `may_grow`), not host RAM. Only taper aggressively
+    // on host RAM at 512/1024 MiB on UMA APUs; discrete GPUs use 256/512 MiB emergency
+    // thresholds so brief world-entry RAM dips don't cause synchronous `CreateHeap` convoys.
+    let (zero_floor, cap2_floor) = if is_uma { (512 * MIB, 1024 * MIB) } else { (256 * MIB, 512 * MIB) };
     match avail_ram {
-        Some(avail) if avail < 512 * MIB => 0,
-        Some(avail) if avail < 1024 * MIB => base.min(2),
+        Some(avail) if avail < zero_floor => 0,
+        Some(avail) if avail < cap2_floor => base.min(2),
         _ => base,
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn adaptive_spare_target(env_override: Option<usize>, used_pct: Option<u32>, avail_ram: Option<u64>) -> usize {
+    adaptive_spare_target_for(env_override, used_pct, avail_ram, true)
 }
 
 /// 256 MiB hysteresis band on spare-target lowering (`27-cnf-kittygasm 99a6382`)
@@ -120,6 +136,7 @@ fn apply_spare_hysteresis(
     figures: Option<crate::cardmem::Figures>,
     env_override: Option<usize>,
     avail_ram: Option<u64>,
+    is_uma: bool,
 ) -> usize {
     if env_override.is_some() || raw >= previous {
         return raw;
@@ -131,11 +148,11 @@ fn apply_spare_hysteresis(
     if f.used > target || target == 0 {
         return raw;
     }
-    // Re-evaluate `adaptive_spare_target` with 256 MiB of hysteresis headroom;
+    // Re-evaluate `adaptive_spare_target_for` with 256 MiB of hysteresis headroom;
     // only drop `previous` once even the padded percentage crosses the threshold.
     let padded_used = f.used.saturating_sub(SPARE_HYSTERESIS_BYTES);
     let padded_pct = ((padded_used.saturating_mul(100)) / target).min(u32::MAX as u64) as u32;
-    let padded = adaptive_spare_target(None, Some(padded_pct), avail_ram);
+    let padded = adaptive_spare_target_for(None, Some(padded_pct), avail_ram, is_uma);
     if padded < previous { padded } else { previous }
 }
 
@@ -144,16 +161,18 @@ fn effective_spare_target() -> usize {
     let figures = crate::cardmem::cached_figures();
     let used_pct = crate::cardmem::used_target_percent();
     let avail_ram = crate::host::available_physical_ram();
-    let mut base = adaptive_spare_target(env, used_pct, avail_ram);
+    let is_uma = crate::host::host().and_then(|h| h.uma_classification()).unwrap_or(false);
+    let mut base = adaptive_spare_target_for(env, used_pct, avail_ram, is_uma);
     let vram_headroom_2g = figures.is_some_and(|f| f.budget.saturating_sub(f.used) >= (2u64 << 30));
+    let runway_ram_floor = if is_uma { 1024 * 1024 * 1024 } else { 512 * 1024 * 1024 };
     // Keep initial world-entry streaming runway warm (>= 10 spares) during the
-    // first 30 world frames while VRAM < 80% and physical RAM >= 1 GiB so the
+    // first 30 world frames while VRAM < 80% and physical RAM >= floor so the
     // first world-entry texture burst never stalls on a synchronous 50 ms CreateHeap.
     if env.is_none()
         && (!crate::cardmem::settling() || vram_headroom_2g)
         && crate::hitch::world_frames_drawn() < 30
         && used_pct.is_none_or(|pct| pct < 80)
-        && avail_ram.is_none_or(|avail| avail >= 1024 * 1024 * 1024)
+        && avail_ram.is_none_or(|avail| avail >= runway_ram_floor)
     {
         base = base.max(10);
     }
@@ -168,7 +187,7 @@ fn effective_spare_target() -> usize {
     }
     let prev = LAST_SPARE_TARGET.load(Ordering::Relaxed);
     let next = if env.is_none() && !crate::cardmem::settling() && TRIM_EXCESS.load(Ordering::Acquire) == 0 {
-        apply_spare_hysteresis(base, prev, figures, env, avail_ram)
+        apply_spare_hysteresis(base, prev, figures, env, avail_ram, is_uma)
     } else {
         base
     };
@@ -288,7 +307,9 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
         // pre-warmed spare per bucket while headroom allows (`effective_base >= 6`).
         return usize::from(effective_base >= 6);
     }
-    let rtds_share = if effective_base >= 6 {
+    let rtds_share = if effective_base >= 10 {
+        3
+    } else if effective_base >= 6 {
         2
     } else if effective_base >= 2 {
         1
@@ -1215,8 +1236,8 @@ mod tests {
         };
         assert!(super::is_rtds(rtds));
         assert!(!super::is_rtds(non_rtds));
-        assert_eq!(super::bucket_target_for(rtds, 10, true, BLOCK_LOW_VRAM), 2);
-        assert_eq!(super::bucket_target_for(non_rtds, 10, true, BLOCK_LOW_VRAM), 8);
+        assert_eq!(super::bucket_target_for(rtds, 10, true, BLOCK_LOW_VRAM), 3);
+        assert_eq!(super::bucket_target_for(non_rtds, 10, true, BLOCK_LOW_VRAM), 7);
         assert_eq!(super::bucket_target_for(rtds, 5, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(non_rtds, 5, true, BLOCK_LOW_VRAM), 4);
         assert_eq!(super::bucket_target_for(rtds, 4, true, BLOCK_LOW_VRAM), 1);
@@ -1249,6 +1270,11 @@ mod tests {
         assert_eq!(super::adaptive_spare_target(Some(6), Some(90), Some(8 * GIB)), 6);
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(768 << 20)), 2);
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(256 << 20)), 0);
+        // Discrete GPU (`is_uma = false`): default texture heaps live in dedicated VRAM,
+        // so 768 MiB free host RAM still keeps full spares; only emergency <512/<256 MiB tapers.
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(768 << 20), false), 12);
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(400 << 20), false), 2);
+        assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(200 << 20), false), 0);
 
         // Large/MSAA spare buckets (> regular_block) cap at 1 when effective_base >= 6, else 0.
         let large_non_rtds = super::SpareSpec {
