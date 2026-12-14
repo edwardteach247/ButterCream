@@ -145,18 +145,22 @@ fn effective_spare_target() -> usize {
     let used_pct = crate::cardmem::used_target_percent();
     let avail_ram = crate::host::available_physical_ram();
     let mut base = adaptive_spare_target(env, used_pct, avail_ram);
+    let vram_headroom_2g = figures.is_some_and(|f| f.budget.saturating_sub(f.used) >= (2u64 << 30));
     // Keep initial world-entry streaming runway warm (>= 10 spares) during the
     // first 30 world frames while VRAM < 80% and physical RAM >= 1 GiB so the
     // first world-entry texture burst never stalls on a synchronous 50 ms CreateHeap.
     if env.is_none()
-        && !crate::cardmem::settling()
+        && (!crate::cardmem::settling() || vram_headroom_2g)
         && crate::hitch::world_frames_drawn() < 30
         && used_pct.is_none_or(|pct| pct < 80)
         && avail_ram.is_none_or(|avail| avail >= 1024 * 1024 * 1024)
     {
         base = base.max(10);
     }
-    if env.is_none() && crate::cardmem::settling() {
+    // Only clamp spares to 2 during the 60 s startup settling window when VRAM
+    // headroom is genuinely tight (< 2 GiB free); high-headroom GPUs (12–32 GB)
+    // keep their spare runway so world entry doesn't hit 50–120 ms CreateHeap stalls!
+    if env.is_none() && crate::cardmem::settling() && !vram_headroom_2g {
         base = base.min(2);
     }
     if env.is_none() && (TRIM_EXCESS.load(Ordering::Acquire) > 0 || crate::cardmem::over_target()) {

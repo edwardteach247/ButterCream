@@ -401,8 +401,8 @@ pub(crate) fn fence_set(fence: usize, value: u64) {
     if fence == 0 || fence != present() {
         return;
     }
-    let _ = LANDED.try_update(Relaxed, Relaxed, |landed| (!reached(landed, value)).then_some(value));
-    LANDED_KNOWN.store(true, Relaxed);
+    let _ = LANDED.try_update(Release, Relaxed, |landed| (!reached(landed, value)).then_some(value));
+    LANDED_KNOWN.store(true, Release);
 }
 
 pub(crate) fn relay_landed() {
@@ -411,15 +411,15 @@ pub(crate) fn relay_landed() {
 }
 
 fn check_fence() {
-    if !LANDED_KNOWN.load(Relaxed) {
+    if !LANDED_KNOWN.load(Acquire) {
         return;
     }
-    let (Some(now), landed) = (present_value(), LANDED.load(Relaxed)) else { return };
+    let (Some(now), landed) = (present_value(), LANDED.load(Acquire)) else { return };
     if now != landed && !reached(landed, now) {
-        let landed = LANDED.load(Relaxed);
+        let landed = LANDED.load(Acquire);
         if now != landed && !reached(landed, now) {
             hazard(Z_FENCE, format_args!("present fence {now:#x} moved ahead of landed {landed:#x}"));
-            LANDED.store(now, Relaxed);
+            LANDED.store(now, Release);
         }
     }
 }

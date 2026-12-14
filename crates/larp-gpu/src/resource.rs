@@ -2037,9 +2037,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// gone by now (whoever found it holds nothing of it): it is looked up
 /// under the table's lock, which a texture leaves before it is freed.
 pub(crate) fn host_copy_stated(resource: This) -> bool {
-    let all = textures();
-    all.contains(&(resource as usize))
-        && crate::descriptor::waits(resource as usize)
+    // Pin a COM reference under `TEXTURES` and immediately DROP the global mutex
+    // BEFORE `hosted_ref(resource, true)` allocates D3D12 textures or detiles!
+    let Some(_held) = held_texture(resource as usize) else {
+        return false;
+    };
+    crate::descriptor::waits(resource as usize)
         && host_waits(resource)
         && hosted_ref(resource, true).is_some()
 }

@@ -5562,12 +5562,16 @@ impl Picks {
         #[cfg(feature = "diagnostics")]
         all_ptrs.reserve(n);
         let mut direct_bufobjs = Vec::new();
+        let mut slab_buffers = crate::host::FastSet::default();
         let mut total_bytes = 0u64;
         for span in &self.spans {
             let Some((from, to)) = span.ends.bounds() else {
                 continue;
             };
             let shadow = &span.shadow;
+            if shadow.is_slab() {
+                slab_buffers.insert(shadow.buffer.as_raw() as usize);
+            }
             total_bytes += if matches!(span.ends, SpanEnds::CountOnly(_)) {
                 shadow.span().1
             } else {
@@ -5596,6 +5600,7 @@ impl Picks {
             direct_bufobjs,
             refresh,
             only_held_ptrs,
+            slab_buffers,
             #[cfg(feature = "diagnostics")]
             all_ptrs,
             total_bytes,
