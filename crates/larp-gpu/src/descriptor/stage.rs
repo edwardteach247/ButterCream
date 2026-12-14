@@ -1543,6 +1543,14 @@ impl PlaceEntries {
     }
 }
 
+/// Chunk granularity (`2^18 = 256 KiB`) for [`Named::by_chunk`]: turns
+/// `by_place` point inserts/removals and all <= 16 MiB range invalidations
+/// (`stage::left`) from `O(log N)` B-tree walks (`~51M` PGO blocks) into `O(1)`
+/// hash lookups.
+const PLACE_CHUNK_SHIFT: u32 = 18;
+static PLACE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MIP_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Which records name which entries of [`PLACED_TABLE`].
 #[derive(Default)]
 struct Named {
@@ -1554,8 +1562,12 @@ struct Named {
     /// instead of B-tree search/rebalance.
     by_mip: Map<PlaceEntries>,
     /// By title memory address (placed textures and streamed buffer pieces):
-    /// ordered map supporting range removals in [`left`].
-    by_place: std::collections::BTreeMap<u64, PlaceEntries>,
+    /// O(1) hash map paired with 256 KiB chunk index [`Self::by_chunk`] for
+    /// fast exact-point and range removals in [`left`] / [`left_batch`].
+    by_place: Map<PlaceEntries>,
+    /// 256 KiB chunk (`place >> PLACE_CHUNK_SHIFT`) -> distinct addresses live
+    /// in [`Self::by_place`] within that chunk.
+    by_chunk: Map<Vec<u64>>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
@@ -1592,6 +1604,7 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
         match named.by_mip.entry(place) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(PlaceEntries::One((i, key)));
+                MIP_COUNT.fetch_add(1, Release);
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 o.get_mut().push((i, key));
@@ -1599,16 +1612,119 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
         }
     } else {
         match named.by_place.entry(place) {
-            std::collections::btree_map::Entry::Vacant(v) => {
+            std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(PlaceEntries::One((i, key)));
+                named.by_chunk.entry(place >> PLACE_CHUNK_SHIFT).or_default().push(place);
+                PLACE_COUNT.fetch_add(1, Release);
             }
-            std::collections::btree_map::Entry::Occupied(mut o) => {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
                 o.get_mut().push((i, key));
             }
         }
     }
     count(N::Named);
     Some((i, generation))
+}
+
+#[inline]
+fn retire_named_entries(by_record: &mut Map<(u32, u32)>, free: &mut Vec<u32>, entries: PlaceEntries) {
+    entries.for_each(|(i, key)| {
+        by_record.remove(&key);
+        if let Some(e) = PLACED_TABLE.made(i) {
+            // The generation first: a making that stores its view after
+            // this looks at it again and clears what it stored
+            // ([`take_entry`]).
+            let generation = e.generation.load(Acquire);
+            e.generation
+                .store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
+            let was = e.key.swap(0, AcqRel);
+            if was != 0 {
+                bump_slot_gen_index(was as u32);
+                moved_placed_now();
+            }
+        }
+        free.push(i);
+        count(N::NamedEnded);
+    });
+}
+
+fn left_one(named: &mut Named, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    // Exact-point fast path (mip handles & single-address removals): O(1) hash.
+    if end == start.saturating_add(1) {
+        if crate::mips::is_handle(start) {
+            if let Some(entries) = named.by_mip.remove(&start) {
+                MIP_COUNT.fetch_sub(1, Release);
+                retire_named_entries(&mut named.by_record, &mut named.free, entries);
+            }
+        } else if let Some(entries) = named.by_place.remove(&start) {
+            PLACE_COUNT.fetch_sub(1, Release);
+            let chunk = start >> PLACE_CHUNK_SHIFT;
+            if let std::collections::hash_map::Entry::Occupied(mut o) = named.by_chunk.entry(chunk) {
+                let v = o.get_mut();
+                if let Some(pos) = v.iter().position(|&p| p == start) {
+                    v.swap_remove(pos);
+                }
+                if v.is_empty() {
+                    o.remove();
+                }
+            }
+            retire_named_entries(&mut named.by_record, &mut named.free, entries);
+        }
+        return;
+    }
+    if crate::mips::is_handle(start) {
+        let keys: Vec<u64> = named.by_mip.keys().copied().filter(|&p| p >= start && p < end).collect();
+        for p in keys {
+            if let Some(entries) = named.by_mip.remove(&p) {
+                MIP_COUNT.fetch_sub(1, Release);
+                retire_named_entries(&mut named.by_record, &mut named.free, entries);
+            }
+        }
+        return;
+    }
+    if named.by_place.is_empty() {
+        return;
+    }
+    let c0 = start >> PLACE_CHUNK_SHIFT;
+    let c1 = (end - 1) >> PLACE_CHUNK_SHIFT;
+    let mut matched: Vec<u64> = Vec::new();
+    let drain_chunk = |by_chunk: &mut Map<Vec<u64>>, c: u64, matched: &mut Vec<u64>| {
+        if let std::collections::hash_map::Entry::Occupied(mut o) = by_chunk.entry(c) {
+            let v = o.get_mut();
+            let mut i = 0;
+            while i < v.len() {
+                let p = v[i];
+                if p >= start && p < end {
+                    matched.push(p);
+                    v.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if v.is_empty() {
+                o.remove();
+            }
+        }
+    };
+    if c1.saturating_sub(c0) <= 64 {
+        for c in c0..=c1 {
+            drain_chunk(&mut named.by_chunk, c, &mut matched);
+        }
+    } else {
+        let chunks: Vec<u64> = named.by_chunk.keys().copied().filter(|&c| c >= c0 && c <= c1).collect();
+        for c in chunks {
+            drain_chunk(&mut named.by_chunk, c, &mut matched);
+        }
+    }
+    for place in matched {
+        if let Some(entries) = named.by_place.remove(&place) {
+            PLACE_COUNT.fetch_sub(1, Release);
+            retire_named_entries(&mut named.by_record, &mut named.free, entries);
+        }
+    }
 }
 
 /// What lay in `[start, end)` lies there no more (`crate::texevents`: the
@@ -1620,70 +1736,34 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
-    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(named) = named.as_mut() else { return };
-    let retire_entries = |by_record: &mut Map<(u32, u32)>, free: &mut Vec<u32>, entries: PlaceEntries| {
-        entries.for_each(|(i, key)| {
-            by_record.remove(&key);
-            if let Some(e) = PLACED_TABLE.made(i) {
-                // The generation first: a making that stores its view after
-                // this looks at it again and clears what it stored
-                // ([`take_entry`]).
-                let generation = e.generation.load(Acquire);
-                e.generation.store(if generation >= super::GENERATIONS { 1 } else { generation + 1 }, Release);
-                let was = e.key.swap(0, AcqRel);
-                if was != 0 {
-                    bump_slot_gen_index(was as u32);
-                    moved_placed_now();
-                }
-            }
-            free.push(i);
-            count(N::NamedEnded);
-        });
-    };
-    // Exact-point fast path (mip handles & single-address removals): O(1) hash for mip handles.
-    if end == start.saturating_add(1) {
-        let removed = if crate::mips::is_handle(start) {
-            named.by_mip.remove(&start)
-        } else {
-            named.by_place.remove(&start)
-        };
-        if let Some(entries) = removed {
-            retire_entries(&mut named.by_record, &mut named.free, entries);
-        }
+    if start >= end {
         return;
     }
     if crate::mips::is_handle(start) {
-        let keys: Vec<u64> = named.by_mip.keys().copied().filter(|&p| p >= start && p < end).collect();
-        for p in keys {
-            if let Some(entries) = named.by_mip.remove(&p) {
-                retire_entries(&mut named.by_record, &mut named.free, entries);
-            }
+        if MIP_COUNT.load(Acquire) == 0 {
+            return;
         }
+    } else if PLACE_COUNT.load(Acquire) == 0 {
         return;
     }
-    let mut range_iter = named.by_place.range(start..end);
-    let Some((&first_place, _)) = range_iter.next() else { return };
-    let mut places: Vec<u64> = Vec::new();
-    let single = match range_iter.next() {
-        None => Some(first_place),
-        Some((&second_place, _)) => {
-            places.push(first_place);
-            places.push(second_place);
-            places.extend(range_iter.map(|(&p, _)| p));
-            None
-        }
-    };
-    if let Some(place) = single {
-        if let Some(entries) = named.by_place.remove(&place) {
-            retire_entries(&mut named.by_record, &mut named.free, entries);
-        }
-    } else {
-        for place in places {
-            if let Some(entries) = named.by_place.remove(&place) {
-                retire_entries(&mut named.by_record, &mut named.free, entries);
-            }
-        }
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(named) = named.as_mut() else { return };
+    left_one(named, start, end);
+}
+
+/// Batched [`left`] for `crate::pieces::finish_released`: acquires `NAMED`
+/// once for all released pieces instead of locking per item.
+pub(crate) fn left_batch(items: &[(u64, u64, u64)]) {
+    if items.is_empty() {
+        return;
+    }
+    if PLACE_COUNT.load(Acquire) == 0 && MIP_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(named) = named.as_mut() else { return };
+    for &(start, end, _) in items {
+        left_one(named, start, end);
     }
 }
 
@@ -1997,19 +2077,25 @@ impl StageLookupCtx {
     #[inline(always)]
     pub(crate) fn capture(moved_val: [u64; 3]) -> Self {
         let frame_now = crate::frame::current();
-        let tls = if stage_tls_cache_enabled() {
+        let (tls, heap_base, heap_slots) = if stage_tls_cache_enabled() {
             let bucket = frame_now & STAGE_TLS_FRAME_MASK;
             STAGE_TLS.with(|slot| {
                 let cache = slot.get_mut();
                 cache.sync_epoch(moved_val, bucket);
-                cache as *mut StageTlsCache
+                if cache.heap_slots == 0
+                    && let Some(h) = REGION.get()
+                {
+                    cache.heap_base = h.base;
+                    cache.heap_slots = h.slots;
+                }
+                (cache as *mut StageTlsCache, cache.heap_base, cache.heap_slots)
             })
         } else {
-            std::ptr::null_mut()
-        };
-        let (heap_base, heap_slots) = match REGION.get() {
-            Some(h) => (h.base, h.slots),
-            None => (0, 0),
+            let (base, slots) = match REGION.get() {
+                Some(h) => (h.base, h.slots),
+                None => (0, 0),
+            };
+            (std::ptr::null_mut(), base, slots)
         };
         Self {
             moved: moved_val,
@@ -2120,6 +2206,8 @@ struct StageTlsCache {
     table_epoch: u32,
     placed_epoch: u32,
     shared_epoch: u32,
+    heap_base: u32,
+    heap_slots: u32,
     sets: [TlsSet; STAGE_TLS_SETS],
     shared: [SharedSet; STAGE_TLS_SHARED_SETS],
 }
@@ -5117,5 +5205,65 @@ mod ranged_tests {
         assert_eq!(page.active[63].load(Acquire), 1u64 << 63);
         page.clear_active(63);
         assert_eq!(page.active[0].load(Acquire), 1);
+    }
+
+    #[test]
+    fn named_by_place_chunk_index_handles_exact_small_and_large_ranges() {
+        use super::{Named, PLACE_CHUNK_SHIFT, PLACE_COUNT, PlaceEntries, left_one};
+        use std::sync::atomic::Ordering::Acquire;
+
+        let mut n = Named::default();
+        let before_count = PLACE_COUNT.load(Acquire);
+        let add_place = |n: &mut Named, place: u64, entry: (u32, u64)| {
+            n.by_record.insert(entry.1, (entry.0, 1));
+            match n.by_place.entry(place) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(PlaceEntries::One(entry));
+                    n.by_chunk.entry(place >> PLACE_CHUNK_SHIFT).or_default().push(place);
+                    PLACE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                std::collections::hash_map::Entry::Occupied(mut o) => {
+                    o.get_mut().push(entry);
+                }
+            }
+        };
+
+        let p0 = 0x1_0000_1000u64;
+        let p1 = 0x1_0004_2000u64; // next 256 KiB chunk
+        let p2 = 0x1_0008_3000u64;
+        let p3 = 0x1_0800_4000u64; // >16 MiB away (triggers large-range chunk scan)
+        let p4 = 0x2_0000_5000u64; // survives
+        add_place(&mut n, p0, (0, 0xA0));
+        add_place(&mut n, p0, (1, 0xA1)); // second entry at same address
+        add_place(&mut n, p1, (2, 0xA2));
+        add_place(&mut n, p2, (3, 0xA3));
+        add_place(&mut n, p3, (4, 0xA4));
+        add_place(&mut n, p4, (5, 0xA5));
+        assert_eq!(n.by_place.len(), 5);
+
+        // Exact-point removal retires both entries at p0 and cleans its chunk.
+        left_one(&mut n, p0, p0 + 1);
+        assert!(!n.by_place.contains_key(&p0));
+        assert!(!n.by_record.contains_key(&0xA0));
+        assert!(!n.by_record.contains_key(&0xA1));
+        assert!(!n.by_chunk.contains_key(&(p0 >> PLACE_CHUNK_SHIFT)));
+
+        // Small range removal (<= 64 chunks): removes p1 only.
+        left_one(&mut n, p1 - 0x1000, p1 + 0x1000);
+        assert!(!n.by_place.contains_key(&p1));
+        assert!(n.by_place.contains_key(&p2));
+
+        // Large range removal (> 64 chunks = > 16 MiB): removes p2 and p3, leaves p4.
+        left_one(&mut n, 0x1_0000_0000, 0x1_1000_0000);
+        assert!(!n.by_place.contains_key(&p2));
+        assert!(!n.by_place.contains_key(&p3));
+        assert!(n.by_place.contains_key(&p4));
+        assert_eq!(n.by_place.len(), 1);
+
+        // Clean up p4 so global `PLACE_COUNT` returns to its starting value.
+        left_one(&mut n, p4, p4 + 1);
+        assert!(n.by_place.is_empty());
+        assert!(n.by_chunk.is_empty());
+        assert_eq!(PLACE_COUNT.load(Acquire), before_count);
     }
 }

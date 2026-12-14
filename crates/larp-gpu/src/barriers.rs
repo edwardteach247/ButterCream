@@ -2261,6 +2261,8 @@ pub(crate) struct Read {
     copy_zero_back: Vec<Texture>,
     /// Index into `copies` matching each entry in `copy_zero_there`.
     copy_zero_copies: Vec<usize>,
+    /// Reusable per-resource multiplicity table for O(N) `copied_batch_into` (`res -> (last_idx, state)`).
+    copy_zero_seen: crate::host::FastMap<usize, (usize, u8)>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -3600,6 +3602,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 &mut read.copy_zero_there,
                 &mut read.copy_zero_back,
                 &mut read.copy_zero_copies,
+                &mut read.copy_zero_seen,
             );
         }
         if !is_compute
@@ -3982,16 +3985,55 @@ fn copied_batch_into(
     there: &mut Vec<Texture>,
     back: &mut Vec<Texture>,
     copy_indices: &mut Vec<usize>,
+    seen: &mut crate::host::FastMap<usize, (usize, u8)>,
 ) {
     there.clear();
     back.clear();
     copy_indices.clear();
-    for &(i, copy_idx) in copied {
-        let Some(last) = chain_end(textures, i) else { continue };
-        let t = textures[last];
-        if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
-            continue;
+    if copied.is_empty() {
+        return;
+    }
+    // O(N) fast path when a barrier batch has > 4 texture transitions: most
+    // resources appear once in `textures`, avoiding O(N * M) `chain_end` +
+    // `there.iter().any(...)` scans (`~145M` PGO blocks in large discard batches).
+    let use_index = textures.len() > 4;
+    if use_index {
+        seen.clear();
+        for (idx, tex) in textures.iter().enumerate() {
+            let res = tex.resource as usize;
+            seen.entry(res).and_modify(|e| e.1 = 2).or_insert((idx, 0));
         }
+    }
+    for &(i, copy_idx) in copied {
+        let last = if use_index {
+            let res = textures[i].resource as usize;
+            match seen.get_mut(&res) {
+                Some(&mut (idx, ref mut state @ 0)) => {
+                    *state = 1;
+                    if textures[idx].layout[1] == LAYOUT_UNDEFINED {
+                        continue;
+                    }
+                    idx
+                }
+                Some(&mut (_, 1)) => continue,
+                _ => {
+                    let Some(last) = chain_end(textures, i) else { continue };
+                    let t = textures[last];
+                    if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
+                        continue;
+                    }
+                    last
+                }
+            }
+        } else {
+            let Some(last) = chain_end(textures, i) else { continue };
+            let t = textures[last];
+            if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
+                continue;
+            }
+            last
+        };
+        let t = textures[last];
         there.push(Texture {
             sync: [SYNC_ALL, SYNC_COPY],
             access: [t.access[1], ACCESS_COPY_DEST],
@@ -4014,7 +4056,8 @@ fn copied_batch_into(
 fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
     let pairs: Vec<(usize, usize)> = copied.iter().copied().enumerate().map(|(c, i)| (i, c)).collect();
     let (mut there, mut back, mut idxs) = (Vec::new(), Vec::new(), Vec::new());
-    copied_batch_into(textures, &pairs, &mut there, &mut back, &mut idxs);
+    let mut seen = crate::host::FastMap::default();
+    copied_batch_into(textures, &pairs, &mut there, &mut back, &mut idxs, &mut seen);
     (there, back)
 }
 
@@ -5729,5 +5772,33 @@ mod scoped_copy_tests {
         assert_eq!(there[0].resource as usize, 0x1000);
         assert_eq!(there[0].layout, [LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST]);
         assert_eq!(back[0].layout, [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]);
+    }
+
+    #[test]
+    fn copied_batch_large_unique_and_multi_resources_match_exact_chain() {
+        let mk = |res: usize, sub: [u32; 6], from: u32, to: u32, flags: u32| Texture {
+            sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [from, to],
+            resource: res as *mut core::ffi::c_void,
+            sub,
+            flags,
+        };
+        let textures = [
+            mk(0x1000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            mk(0x2000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ, 1),
+            mk(0x3000, WHOLE, LAYOUT_UNDEFINED, LAYOUT_UNDEFINED, 1), // ends undefined -> skip
+            mk(0x4000, [0, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            mk(0x4000, [0, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0),
+            mk(0x5000, [0, 0, 0, 0, 0, 0], LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1),
+            mk(0x5000, WHOLE, LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, 0), // overlapping -> skip
+        ];
+        let (there, back) = copied_batch(&textures, &[0, 0, 1, 2, 3, 5]);
+        assert_eq!((there.len(), back.len()), (3, 3));
+        assert_eq!(there[0].resource as usize, 0x1000);
+        assert_eq!(there[1].resource as usize, 0x2000);
+        assert_eq!(there[2].resource as usize, 0x4000);
+        assert_eq!(there[2].layout, [LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST]);
+        assert_eq!(back[2].layout, [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]);
     }
 }

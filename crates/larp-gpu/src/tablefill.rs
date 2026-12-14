@@ -267,6 +267,34 @@ pub(crate) fn matches_transient(layout: u64, expected_count: u32, existing: &[u3
     true
 }
 
+#[cold]
+#[inline(never)]
+fn reserve_u32_cold(dst: &mut Vec<u32>, extra: usize) {
+    dst.reserve(extra);
+}
+
+/// Fast-path `Vec<u32>::extend_from_slice` for warm reused scratch buffers:
+/// keeps the capacity check + `copy_nonoverlapping` inline and outlines
+/// `Vec::reserve` as `#[cold]` so hot draw/tablefill loops avoid millions of
+/// out-of-line `Vec<u32>::reserve` calls when capacity is already sufficient.
+#[inline(always)]
+pub(crate) fn extend_u32_fast(dst: &mut Vec<u32>, src: &[u32]) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    let len = dst.len();
+    if dst.capacity() - len < n {
+        reserve_u32_cold(dst, n);
+    }
+    // SAFETY: `dst` has capacity for at least `len + n` elements, `src` is valid
+    // for `n` `u32`s and does not alias `dst`'s uninitialized tail.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().add(len), n);
+        dst.set_len(len + n);
+    }
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
@@ -287,12 +315,12 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                     cache.resize_with(LAYOUT_CACHE_SLOTS, CachedLayout::default);
                 }
                 if cache[base].layout == layout && cache[base].hdr == hdr {
-                    out.extend_from_slice(&cache[base].entries);
+                    extend_u32_fast(out, &cache[base].entries);
                     return Some(cache[base].count);
                 }
                 if cache[base + 1].layout == layout && cache[base + 1].hdr == hdr {
                     cache.swap(base, base + 1);
-                    out.extend_from_slice(&cache[base].entries);
+                    extend_u32_fast(out, &cache[base].entries);
                     return Some(cache[base].count);
                 }
                 // Evict LRU way (`base + 1`) and promote new entry to MRU (`base`).
@@ -303,13 +331,13 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                 slot.layout = layout;
                 slot.hdr = hdr;
                 slot.count = count;
-                out.extend_from_slice(&slot.entries);
+                extend_u32_fast(out, &slot.entries);
                 Some(count)
             })
         }
         Described::Persistent(i) => {
             let parsed = persistent()?.parsed.get(i as usize)?.as_ref()?;
-            out.extend_from_slice(&parsed.entries);
+            extend_u32_fast(out, &parsed.entries);
             Some(parsed.count)
         }
     }
