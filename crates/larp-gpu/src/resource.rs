@@ -2256,10 +2256,10 @@ pub(crate) fn census() -> Census {
         let (width, height, slices, mips, format) = r.desc.brief();
         let start = r.data() as usize;
         let in_pool = matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e);
-        let twin = r
-            .host
-            .made
-            .get()
+        let made_ptr = r.host.made.load(std::sync::atomic::Ordering::Acquire);
+        // SAFETY: live `Box<Made>` if non-null, held under the `textures()` lock.
+        let twin = (!made_ptr.is_null())
+            .then(|| unsafe { &*made_ptr })
             .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
