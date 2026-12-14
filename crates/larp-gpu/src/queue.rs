@@ -1335,7 +1335,7 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
 }
 
 /// Bounded grace wait at `PresentX` before forcing unmet `Held::Value` waits
-/// (`LARP_PRESENT_WAIT_MS`, default `2` ms, `0` disables grace polling, max `20` ms).
+/// (`LARP_PRESENT_WAIT_MS`, default `1` ms, `0` disables grace polling, max `20` ms).
 fn present_wait_grace() -> std::time::Duration {
     static GRACE: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
     *GRACE.get_or_init(|| {

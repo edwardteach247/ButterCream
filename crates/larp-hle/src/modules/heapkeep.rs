@@ -1,4 +1,4 @@
-//! `LARP_HEAPL_KEEP=1` (opt-in, off by default): lock-light deferral of the
+//! `LARP_HEAPL_KEEP` (default ON; set `0`/`off` to disable): lock-light deferral of the
 //! title's once-per-frame `Mem_HeapLReleaseEmptyPages` sweep so recently freed
 //! 64 KiB heap-L physical pages stay mapped for immediate reuse instead of
 //! thrashing `MapViewOfFile3`/`UnmapViewOfFile2` every frame.

@@ -10140,18 +10140,23 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_compute_work();
-        let native = crate::native::any_on() && self.native_dispatch(list, p, x, y, z);
+        let (dx, dy, dz) = if infinite_gpu_sim() == InfiniteGpuSim::Tiny {
+            (1, 1, 1)
+        } else {
+            (x, y, z)
+        };
+        let native = crate::native::any_on() && self.native_dispatch(list, p, dx, dy, dz);
         if !native {
             match group_base(p) {
-                Some((param, dword)) if x > crate::indirect::PART => {
+                Some((param, dword)) if dx > crate::indirect::PART => {
                     // More than the host runs in one dimension: in parts.
                     // SAFETY: an open list with everything set; the parameter
                     // and dword are the pipeline's.
                     unsafe {
                         let mut base = 0;
-                        while base < x {
+                        while base < dx {
                             list.list.SetComputeRoot32BitConstant(param, base, dword);
-                            list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                            list.list.Dispatch((dx - base).min(crate::indirect::PART), dy, dz);
                             base += crate::indirect::PART;
                         }
                         list.list.SetComputeRoot32BitConstant(param, 0, dword);
@@ -10159,7 +10164,7 @@ impl State {
                     self.sent.forget(true, param);
                 }
                 // SAFETY: an open list with everything set.
-                _ => unsafe { list.list.Dispatch(x, y, z) },
+                _ => unsafe { list.list.Dispatch(dx, dy, dz) },
             }
         }
         // Upscaler off: frame generation and sharpening from the game's TAA pass.
@@ -11305,7 +11310,8 @@ impl State {
             }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             crate::barriers::loom_work(list);
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            let mx = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { 1 } else { x };
+            unsafe { list.list7.DispatchMesh(mx, 1, 1) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -15411,6 +15417,16 @@ impl State {
             crate::native::Indirect::No
         };
         let mut exec = || -> bool {
+            if infinite_gpu_sim() == InfiniteGpuSim::Tiny {
+                if kind == DISPATCH {
+                    unsafe { list.list.Dispatch(1, 1, 1) };
+                    return true;
+                }
+                if kind == MESH {
+                    unsafe { list.list7.DispatchMesh(1, 1, 1) };
+                    return true;
+                }
+            }
             unsafe {
                 let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
                     return false;
@@ -15601,7 +15617,11 @@ impl State {
             let src_buf = &self.mdei_run.bufs[usize::from(d0.src_buf_idx)];
             // SAFETY: open list, immortal plain signature, live source buffer held by `mdei_run.bufs` & `list.hold_copy`.
             unsafe {
-                if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+                if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
+                    list.list.Dispatch(1, 1, 1);
+                } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
+                    list.list7.DispatchMesh(1, 1, 1);
+                } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
                     list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
                 }
             }
@@ -15646,15 +15666,23 @@ impl State {
         // SAFETY: open list, immortal plain signature, live source buffers.
         unsafe {
             if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+                let tiny_dispatch = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2;
+                let tiny_mesh = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10;
                 let d0 = &self.mdei_run.draws[0];
-                list.list.ExecuteIndirect(
-                    sig,
-                    1,
-                    &self.mdei_run.bufs[usize::from(d0.src_buf_idx)],
-                    d0.src_at,
-                    None,
-                    0,
-                );
+                if tiny_dispatch {
+                    list.list.Dispatch(1, 1, 1);
+                } else if tiny_mesh {
+                    list.list7.DispatchMesh(1, 1, 1);
+                } else {
+                    list.list.ExecuteIndirect(
+                        sig,
+                        1,
+                        &self.mdei_run.bufs[usize::from(d0.src_buf_idx)],
+                        d0.src_at,
+                        None,
+                        0,
+                    );
+                }
                 for idx in 1..n {
                     let d = &self.mdei_run.draws[idx];
                     for &(param, base_val) in &touched_srvs[..touched_srv_n] {
@@ -15673,14 +15701,20 @@ impl State {
                             });
                         self.sent.constants(list, compute, u32::from(param), slice);
                     }
-                    list.list.ExecuteIndirect(
-                        sig,
-                        1,
-                        &self.mdei_run.bufs[usize::from(d.src_buf_idx)],
-                        d.src_at,
-                        None,
-                        0,
-                    );
+                    if tiny_dispatch {
+                        list.list.Dispatch(1, 1, 1);
+                    } else if tiny_mesh {
+                        list.list7.DispatchMesh(1, 1, 1);
+                    } else {
+                        list.list.ExecuteIndirect(
+                            sig,
+                            1,
+                            &self.mdei_run.bufs[usize::from(d.src_buf_idx)],
+                            d.src_at,
+                            None,
+                            0,
+                        );
+                    }
                 }
             }
         }
@@ -15866,8 +15900,14 @@ impl State {
             let Some(mdei_sig) = ID3D12CommandSignature::from_raw_borrowed(&mdei_sig_raw) else {
                 return false;
             };
-            list.list
-                .ExecuteIndirect(mdei_sig, n as u32, &dst_buf, dst_off, None, 0);
+            if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
+                list.list.Dispatch(1, 1, 1);
+            } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
+                list.list7.DispatchMesh(1, 1, 1);
+            } else {
+                list.list
+                    .ExecuteIndirect(mdei_sig, n as u32, &dst_buf, dst_off, None, 0);
+            }
         }
 
         // 5. D3D12 spec: root arguments modified by `ExecuteIndirect` are UNDEFINED
@@ -16724,6 +16764,41 @@ impl CastUse {
     }
 }
 
+/// Synthetic Infinite-GPU / RTX 5090 simulator mode (`LARP_INFINITE_GPU_SIM`).
+/// Test-only CPU/submit ceiling instrument (zero overhead when unset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfiniteGpuSim {
+    Off,
+    /// `tiny`: runs 100% of Guest RAGE, BVH/TLAS CPU assembly, `draw: bind`, barriers,
+    /// `D3D12Core` + driver encoding, `ExecuteCommandLists`, and `Present`, while clamping
+    /// scissor rects to <=64x64, clamping large screen/RT compute dispatches (>64 groups)
+    /// to <=2x2x1, and skipping DLSS/FSR upscaler passes (~1 ms GPU time on a 3080 Ti).
+    Tiny,
+    /// `null_exec`: records & closes all lists identically but skips `ExecuteCommandLists`
+    /// on graphics/compute queues (signaling fences immediately) to isolate pure CPU ceiling.
+    NullExec,
+}
+
+#[inline]
+pub fn infinite_gpu_sim() -> InfiniteGpuSim {
+    static MODE: std::sync::OnceLock<InfiniteGpuSim> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_INFINITE_GPU_SIM").unwrap_or_default();
+        let mode = match raw.trim().to_ascii_lowercase().as_str() {
+            "tiny" | "1" | "on" | "true" => InfiniteGpuSim::Tiny,
+            "null_exec" | "nullexec" | "null" => InfiniteGpuSim::NullExec,
+            _ => InfiniteGpuSim::Off,
+        };
+        if mode != InfiniteGpuSim::Off {
+            tracing::warn!(
+                ?mode,
+                "INFINITE-GPU SIMULATOR ACTIVE (LARP_INFINITE_GPU_SIM) — TEST-ONLY CPU CEILING MODE; visuals intentionally clipped"
+            );
+        }
+        mode
+    })
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
@@ -16731,6 +16806,21 @@ pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
+    if infinite_gpu_sim() == InfiniteGpuSim::Tiny && !rects.is_empty() {
+        let mut clamped = [RECT::default(); 16];
+        let n = rects.len().min(clamped.len());
+        for (dst, src) in clamped[..n].iter_mut().zip(&rects[..n]) {
+            *dst = RECT {
+                left: src.left,
+                top: src.top,
+                right: src.left + (src.right - src.left).clamp(0, 64),
+                bottom: src.top + (src.bottom - src.top).clamp(0, 64),
+            };
+        }
+        // SAFETY: an open list with clamped test-only scissor rects.
+        unsafe { list.list.RSSetScissorRects(&clamped[..n]) };
+        return;
+    }
     // SAFETY: an open list.
     unsafe { list.list.RSSetScissorRects(rects) };
 }

@@ -249,6 +249,7 @@ pub fn install(
     let (mode_tag, mod_name, dll_path, config) = match &mode {
         Mode::Off => return Ok(()),
         Mode::Bench { tour_path, dll_path, phases_out, auto_exit } => {
+            larp_hle::bench_ipc::set_profile_trigger(larp_hle::profile::key);
             larp_hle::bench_ipc::init(tour_path, phases_out.clone(), *auto_exit)
                 .map_err(anyhow::Error::msg)?;
             println!(

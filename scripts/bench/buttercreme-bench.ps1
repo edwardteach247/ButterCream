@@ -16,7 +16,7 @@ param(
     [string]$Tour = "",
     [ValidateSet("release", "diag", "fast-rel", "diag-fast")]
     [string]$Profile = "release",
-    [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
+    [ValidateSet("maxfps", "ultrahighfps", "infgpu", "1440p", "default")]
     [string]$Mode = "maxfps",
     [int]$Cycle = 0,
     [string]$Label = "run",
@@ -29,6 +29,7 @@ param(
     [string]$OutRoot = "C:\projects\GTAVI CL\runs\buttercreme-bench",
     [hashtable]$ExtraEnv = @{},
     [string[]]$ExtraArgs = @(),
+    [string]$ProfileScene = "",
     [switch]$CaptureWorld
 )
 
@@ -245,9 +246,22 @@ $envMap = @{
 }
 if ($Mode -eq "maxfps") {
     $envMap["LARP_RESOLUTION"] = "1280x720"
-    $envMap["LARP_FRAME_RATE"] = "60"
+    $envMap["LARP_FRAME_RATE"] = "1000"
     $envMap["LARP_UPSCALER"] = "dlss"
     $envMap["LARP_UPSCALER_SCALE"] = "0.333"
+    $envMap["LARP_REFLEX"] = "off"
+} elseif ($Mode -eq "infgpu") {
+    # Synthetic Infinite-GPU / RTX 5090 Simulator (TEST-ONLY): runs 100% of Guest RAGE, BVH/TLAS CPU
+    # assembly, draw:bind, barriers, D3D12Core + driver command list encoding, larp-submit prep,
+    # fence Signal, and Present, while skipping hardware GPU ExecuteCommandLists (`null_exec`, or
+    # `tiny` if explicitly set via $env:LARP_INFINITE_GPU_SIM) so GPU time drops to ~0 ms and
+    # exposes the exact 100% CPU/submit/driver 144 FPS ceiling.
+    $envMap["LARP_INFINITE_GPU_SIM"] = if ($env:LARP_INFINITE_GPU_SIM) { $env:LARP_INFINITE_GPU_SIM } else { "null_exec" }
+    $envMap["LARP_ULTRA_HIGH_FPS_TEST"] = "1"
+    $envMap["LARP_RESOLUTION"] = "1280x720"
+    $envMap["LARP_FRAME_RATE"] = "1000"
+    $envMap["LARP_UPSCALER"] = "off"
+    $envMap["LARP_RAY_TRACING"] = "reduced"
     $envMap["LARP_REFLEX"] = "off"
 } elseif ($Mode -eq "ultrahighfps") {
     # TEST-ONLY CPU-ceiling mode: keeps RT enabled in reduced mode (RTGI + RT reflections + BVH/TLAS/BLAS ON),
@@ -280,7 +294,10 @@ if ($CaptureWorld) {
     $capDir = Join-Path $runDir "captures"
     New-Item -ItemType Directory -Path $capDir -Force | Out-Null
     $envMap["LARP_CAPTURE"] = $capDir
-    $envMap["LARP_CAPTURE_WORLD"] = "1"
+    $envMap["LARP_CAPTURE_WORLD"] = if ($tourMode) { "checkpoint" } else { "1" }
+}
+if (-not [string]::IsNullOrWhiteSpace($ProfileScene)) {
+    $envMap["LARP_BENCH_PROFILE_SCENE"] = $ProfileScene.Trim()
 }
 if ($tourMode) {
     $envMap["LARP_BENCH"] = $tourPath
@@ -300,7 +317,7 @@ foreach ($k in $envMap.Keys) {
 }
 
 $cliArgs = @("run", ('"{0}"' -f $gameExe), "--execute")
-if ($Mode -eq "maxfps" -or $Mode -eq "ultrahighfps") {
+if ($Mode -eq "maxfps" -or $Mode -eq "ultrahighfps" -or $Mode -eq "infgpu") {
     $cliArgs += @("--console", "series-s")
 } elseif ($Mode -eq "1440p") {
     $cliArgs += @("--console", "series-x")

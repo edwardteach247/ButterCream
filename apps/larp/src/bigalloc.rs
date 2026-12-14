@@ -39,7 +39,7 @@ mod mi_tune {
     // `mi_option_e` indices from `libmimalloc-sys` v2 (`mimalloc.h`):
     const MI_OPTION_ARENA_EAGER_COMMIT: c_int = 4;
     const MI_OPTION_PURGE_DELAY: c_int = 15;
-    const DEFAULT_PURGE_DELAY_MS: c_long = 30_000;
+    const DEFAULT_PURGE_DELAY_MS: c_long = 2_000;
 
     unsafe extern "C" {
         fn mi_option_set(option: c_int, value: c_long);
@@ -94,15 +94,17 @@ mod mi_tune {
     }
 
     /// Tunes `mimalloc` before first allocation: extend purge delay from 10 ms to
-    /// 30 s (`LARP_MIMALLOC_PURGE_MS` overrides) so freed pages are not decommitted
-    /// mid-frame and re-faulted on the next frame's allocations, and preserve
-    /// `mi_option_arena_eager_commit = 2`.
+    /// 2 s (`LARP_MIMALLOC_PURGE_MS` overrides) so freed pages are not decommitted
+    /// mid-frame while still releasing idle arenas quickly (keeping Peak Private RAM
+    /// tight), and set `mi_option_arena_eager_commit = 0` so unused arenas do not
+    /// pre-commit gigabytes of Private Commit.
     pub(super) fn configure() {
         let purge_ms = env_long("LARP_MIMALLOC_PURGE_MS").unwrap_or(DEFAULT_PURGE_DELAY_MS);
+        let eager_commit = env_long("LARP_MIMALLOC_EAGER_COMMIT").unwrap_or(0);
         // SAFETY: `mi_option_set` writes static option slots with no allocation or locks.
         unsafe {
             mi_option_set(MI_OPTION_PURGE_DELAY, purge_ms);
-            mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 2);
+            mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, eager_commit);
         }
     }
 }
@@ -169,7 +171,7 @@ fn class(size: usize) -> usize {
     size.div_ceil(step) * step
 }
 
-const KEPT_BYTES: usize = 256 << 20;
+const KEPT_BYTES: usize = 64 << 20;
 const KEPT_LARGEST: usize = 64 << 20;
 const KEPT_PLACES: usize = 128;
 

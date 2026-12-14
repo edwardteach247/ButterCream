@@ -1972,8 +1972,12 @@ pub mod low_room {
 mod working_set_tests {
     use super::*;
 
+    /// Serializes tests that mutate process-global `XMem` page-table / reservation state.
+    static XMEM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn working_set_respects_era_80b_and_gdkx_120b_abi_and_tracks_allocs() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Guard against any 80-byte ERA overwrite using a 120-byte buffer with canary bytes.
         let mut buf = [0xA5u8; 120];
         let ok = XMemGetWorkingSetStatistics(1, buf.as_mut_ptr().cast::<WorkingSet>());
@@ -2077,6 +2081,7 @@ mod working_set_tests {
 
     #[test]
     fn split_lock_isolates_reservations_and_keeps_pages_table_unblocked() {
+        let _guard = XMEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Reserve two distinct 64 KiB placeholder reservations via `XMemVirtualAlloc`.
         let size = 4 * PAGE;
         let a_ptr = XMemVirtualAlloc(std::ptr::null_mut(), size, PAGES_64K, GRAPHICS, PAGE_NOACCESS);

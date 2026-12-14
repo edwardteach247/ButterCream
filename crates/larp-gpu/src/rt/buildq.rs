@@ -1,4 +1,5 @@
-//! `LARP_RT_BUILD_QUEUE=compute` (opt-in, off by default): runs movable bottom-level
+//! `LARP_RT_BUILD_QUEUE` (default ON / `compute` when late submissions are active;
+//! set `0`/`off` to force inline): runs movable bottom-level
 //! ray-tracing acceleration structure builds/refits/rehydrates on a dedicated
 //! `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue so they overlap with graphics work
 //! between the build call and the first trace/TLAS/copy reader.

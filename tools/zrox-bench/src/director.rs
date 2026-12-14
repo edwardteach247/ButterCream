@@ -345,7 +345,7 @@ impl Director {
         if self.chaos.cars_spawned >= chaos_spec.car_count {
             return;
         }
-        if now.saturating_sub(self.chaos.last_spawn_ms) < 120 {
+        if now.saturating_sub(self.chaos.last_spawn_ms) < 90 {
             return;
         }
         self.refresh_loaded_car_models(g);
@@ -606,6 +606,12 @@ impl Director {
                     None
                 };
                 self.cleanup_chaos(g, prev_id.as_deref());
+                // Reset per-scene hook timing stats so chaos spawns never poison later scenes.
+                self.hook_calls = 0;
+                self.hook_total_us = 0;
+                self.hook_max_us = 0;
+                share.hook_mean_us.store(0, Ordering::Relaxed);
+                share.hook_max_us.store(0, Ordering::Relaxed);
 
                 let scene = self.scenes[self.scene_idx].clone();
                 let sc = self.scenes.len() as u32;
@@ -764,14 +770,14 @@ impl Director {
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
                 self.ensure_camera_rendering(g, &scene);
-                // Stage initial chaos vehicle pileup smoothly during StreamingBurst (up to 2 cars/tick).
+                // Stage initial chaos vehicle pileup smoothly during StreamingBurst (1 car/tick).
                 if let Some(cs) = scene.chaos {
                     let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
                         ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
                     } else {
                         cs
                     };
-                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 2);
+                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 1);
                 }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.burst_s) * 1000 {
                     self.phase_start_ms = now;
@@ -793,7 +799,7 @@ impl Director {
                     } else {
                         cs
                     };
-                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 2);
+                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 1);
                 }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.settle_s) * 1000 {
                     self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
@@ -816,7 +822,7 @@ impl Director {
                     } else {
                         cs
                     };
-                    self.spawn_chaos_cars_step(g, cap, self.chaos.center, now, 2);
+                    self.spawn_chaos_cars_step(g, cap, self.chaos.center, now, 1);
                     self.trigger_chaos_wave_if_due(g, cs, self.chaos.center, now);
                 }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.steady_s) * 1000 {
@@ -875,7 +881,7 @@ impl Director {
                                 self.chaos.center = active_chaos_center;
                             }
                             if self.chaos.glide_ambush_done {
-                                self.spawn_chaos_cars_step(g, cs, self.chaos.center, now, 2);
+                                self.spawn_chaos_cars_step(g, cs, self.chaos.center, now, 1);
                             }
                         }
                     }

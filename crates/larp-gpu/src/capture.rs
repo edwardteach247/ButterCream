@@ -211,7 +211,43 @@ const RING_LINES: usize = 6000;
 /// Whether `LARP_CAPTURE_WORLD` is set.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| {
+        std::env::var("LARP_CAPTURE_WORLD").is_ok_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && !t.eq_ignore_ascii_case("0") && !t.eq_ignore_ascii_case("off") && !t.eq_ignore_ascii_case("false")
+        })
+    })
+}
+
+/// Whether `LARP_CAPTURE_WORLD` should use zero-stall async scene checkpoints (one non-blocking
+/// PNG per tour scene via `screenshot::ask_checkpoint`) instead of synchronous every-8th-frame
+/// GPU readback drains. Automatically active whenever `LARP_BENCH` is set (unless the caller
+/// explicitly specifies `LARP_CAPTURE_WORLD_EVERY=<n>` for frame-by-frame forensics), or when
+/// `LARP_CAPTURE_WORLD=checkpoint`.
+pub(crate) fn checkpoint_mode() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !world_on() {
+            return false;
+        }
+        let explicit_every = std::env::var("LARP_CAPTURE_WORLD_EVERY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|n| n != 0);
+        if explicit_every {
+            return false;
+        }
+        let explicit_cp = std::env::var("LARP_CAPTURE_WORLD")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("checkpoint"));
+        let in_bench = std::env::var("LARP_BENCH").ok().is_some_and(|v| !v.trim().is_empty());
+        explicit_cp || in_bench
+    })
+}
+
+/// Output folder configured via `LARP_CAPTURE` (if any).
+pub(crate) fn output_folder() -> Option<&'static PathBuf> {
+    folder()
 }
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
@@ -230,14 +266,17 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
         #[cfg(feature = "diagnostics")]
         if let Some(folder) = folder() {
             let lines: Vec<String> = std::mem::take(&mut *RING.lock().unwrap_or_else(|e| e.into_inner())).into();
-            let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("
-"));
+            let _ = std::fs::write(folder.join("before-world-ops.txt"), lines.join("\n"));
         }
     }
 }
 
-/// Whether frame `n` is saved.
+/// Whether frame `n` is saved synchronously.
+/// Returns `false` in `checkpoint_mode()` so benchmark runs NEVER trigger every-8th-frame sync GPU drains!
 pub(crate) fn wanted(n: u64) -> bool {
+    if checkpoint_mode() {
+        return false;
+    }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;

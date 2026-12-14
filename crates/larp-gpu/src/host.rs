@@ -16526,6 +16526,9 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<()> {
+        if crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::NullExec {
+            return Ok(());
+        }
         use crate::queues::{COMPUTE, GRAPHICS};
         if queue != COMPUTE || !crate::queues::compute_queue() {
             let _qlock = if queue == GRAPHICS { lock_graphics_queue() } else { None };
