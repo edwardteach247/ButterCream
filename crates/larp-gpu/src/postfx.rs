@@ -444,18 +444,18 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// first target, viewed as `view`) was recorded into `list`: the pass is
 /// recorded behind it (module comment). True if it was: the caller sets
 /// the title's state again (`crate::draw::State::after_foreign`).
-pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D12_RENDER_TARGET_VIEW_DESC>) -> bool {
+pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<bool> {
     if !on() {
-        return false;
+        return None;
     }
     crate::barriers::loom_work(list);
-    let Some(host) = crate::host::host() else { return false };
-    let Some(pass) = pass(&host.device) else { return false };
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
     // SAFETY: a live resource.
     let desc = unsafe { target.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
         give_up(format!("the composite's target is no plain 2D texture ({desc:?})"));
-        return false;
+        return None;
     }
     // The view's format (a typeless texture's typed view), of mip 0 and
     // slice 0 alone: what the copy holds.
@@ -467,19 +467,27 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     });
     if !first {
         give_up(format!("the composite draws into a view other than the first of a 2D texture ({:?})", view.map(|v| v.ViewDimension)));
-        return false;
+        return None;
     }
     if !usable(&host.device, format) {
         give_up(format!("the composite's target format {} cannot be loaded and drawn by shaders on this host", format.0));
-        return false;
+        return None;
     }
-    let Some(pipeline) = pass.pipeline(&host.device, format) else { return false };
-    let Some(copy) = pass.copy(&host.device, &desc) else { return false };
+    let pipeline = pass.pipeline(&host.device, format)?;
+    let copy = pass.copy(&host.device, &desc)?;
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = constants(settings(), width, height);
-    let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let bound_slot = list.alloc_bound_heap_slots(1);
+    let kept_heaps = bound_slot.is_some();
+    let (cpu, gpu) = if let Some((c, g, _)) = bound_slot {
+        (c, g)
+    } else {
+        let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
+        (
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize },
+            D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) },
+        )
+    };
     let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -510,7 +518,10 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
         crate::barriers::record_textures(l, &[target_there, copy_there]);
         l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(target), None);
         crate::barriers::record_textures(l, &[target_back, copy_back]);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if !kept_heaps {
+            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            list.set_bound_view_heap(0);
+        }
         l.SetGraphicsRootSignature(&pass.root);
         l.SetPipelineState(&pipeline);
         l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
@@ -530,7 +541,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     }
     list.keep(&copy);
     PASSES.fetch_add(1, Relaxed);
-    true
+    Some(kept_heaps)
 }
 
 /// The report's line (diagnostics builds), once the pass has run.

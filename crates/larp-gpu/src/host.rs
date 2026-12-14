@@ -20273,6 +20273,32 @@ impl HostList {
     /// Notes the title CBV/SRV/UAV view heap currently bound on this host list
     /// via `SetDescriptorHeaps` so `record_plane_pass` can reuse it directly.
     #[inline]
+    /// Allocates `needed` consecutive dynamic slots from the title view heap
+    /// currently bound on `self` (reusing `plane_slots` lifetime tracking) so
+    /// mid-frame internal passes (`vrs`, `postfx`, `record_plane_pass`) run with
+    /// ZERO `SetDescriptorHeaps` GPU pipeline flushes!
+    pub(crate) fn alloc_bound_heap_slots(
+        &self,
+        needed: u32,
+    ) -> Option<(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
+        if !twin_same_heap_enabled() {
+            return None;
+        }
+        let h = self.bound_view_heap.load(Ordering::Relaxed);
+        if h == 0 {
+            return None;
+        }
+        let hh = crate::descriptor::heap(h as crate::object::This).host()?;
+        let first = hh.dynamic(needed)?;
+        self.plane_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push((h, first, needed));
+        self.has_plane_slots.store(true, Ordering::Relaxed);
+        Some((hh.cpu(first), hh.gpu_handle(first), hh.step()))
+    }
+
     pub(crate) fn set_bound_view_heap(&self, heap: usize) {
         self.bound_view_heap.store(heap, Ordering::Relaxed);
     }

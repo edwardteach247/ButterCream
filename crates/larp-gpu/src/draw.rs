@@ -2572,6 +2572,10 @@ const ENTRY_BYTES: u32 = 1 << 25;
 /// time because no stage read it (`17-revive` `d64150f` / `port-gellhorn`
 /// `0.8.2`, GPL-3.0). Built lazily on first stage read (`LARP_UNBUILT=0` disables).
 const UNBUILT: u32 = 1 << 24;
+/// In an entry of [`Built::entries`]: slot word carries a packed raw-view shift
+/// or `TABLE_STRUCTURE` tag (eliminates the O(N) `has_packed_shift` second scan
+/// on every transient table bind!).
+const ENTRY_PACKED_SHIFT: u32 = 1 << 23;
 const LASTS_MASK_COUNTS: u8 = 1 << 0;
 const LASTS_MASK_OPENING: u8 = 1 << 1;
 
@@ -2588,7 +2592,7 @@ fn unbuilt_on() -> bool {
 
 #[inline(always)]
 fn mark_unbuilt(entry: u32) -> u32 {
-    entry & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES) | OWED | UNBUILT
+    entry & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES | ENTRY_PACKED_SHIFT) | OWED | UNBUILT
 }
 
 /// How long the work of making an entry's memory readable stands in its
@@ -7927,13 +7931,15 @@ impl State {
             }
             crate::resource::host_copy(image)
         };
-        let (downsampled, bound) =
+        let (downsampled, kept_heaps, bound) =
             crate::vrs::set_shading_rate_image(list, copy.as_ref(), self.target_size());
         self.vrs_bound = bound;
         self.ff_host_set |= FF_SHADING_RATE_IMG;
         if downsampled {
-            self.host_heaps_staged = false;
-            self.host_heaps = [0; 2];
+            if !kept_heaps {
+                self.host_heaps_staged = false;
+                self.host_heaps = [0; 2];
+            }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
             self.bump_draw_state();
@@ -8068,8 +8074,12 @@ impl State {
             .is_some_and(|p| p.stages.iter().any(|s| s.shader.composite));
         let Some(record) = self.target_views.first().copied().filter(|_| composite) else { return };
         let Some(target) = crate::resource::host_resource(record.resource) else { return };
-        if crate::postfx::record(list, target, record.desc()) {
-            self.after_foreign(list);
+        if let Some(kept_heaps) = crate::postfx::record(list, target, record.desc()) {
+            if kept_heaps {
+                self.set_again_after_plane_pass();
+            } else {
+                self.after_foreign(list);
+            }
         }
     }
 
@@ -12351,6 +12361,7 @@ impl State {
                 let mut lasts_mask = 0u8;
                 let mut owing_lo = usize::MAX;
                 let mut owing_hi = 0usize;
+                let mut has_packed_shift = false;
                 let n_entries = built.entries.len().min(built.records.len());
                 debug_assert_eq!(built.records.len(), built.entries.len());
                 let hv_range = host.heap_view_range();
@@ -12372,6 +12383,9 @@ impl State {
                         if crate::perf_flags::diag_checks() {
                             let was_bytes = (old & ENTRY_BYTES) != 0;
                             self.carry_checked(list, in_range, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        }
+                        if pack_t252 && (old & ENTRY_PACKED_SHIFT) != 0 {
+                            has_packed_shift = true;
                         }
                         if counts_clean && (old & OWED) == 0 {
                             lasts_mask |= Lasts::mask_bit_of(old);
@@ -12535,15 +12549,14 @@ impl State {
                         lasts_mask |= entry.lasts.mask_bit();
                     }
                     let packed = pack_table_word(host, entry.word, pack_t252);
+                    let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
+                    has_packed_shift |= entry_packed_shift;
                     changed |= packed != built.words[k as usize];
                     built.words[k as usize] = packed;
                     built.records[i] = record;
-                    built.entries[i] = walked(old, &entry, is_bytes);
+                    built.entries[i] = walked(old, &entry, is_bytes, entry_packed_shift);
                 }
-                built.has_packed_shift = pack_t252
-                    && built.entries.iter().any(|&e| {
-                        (e & UNBUILT) == 0 && word_has_packed_shift(built.words[(e & tablefill::INDEX) as usize])
-                    });
+                built.has_packed_shift = has_packed_shift;
                 if bytes_dirty {
                     built.clear_bytes();
                     for idx in 0..built.entries.len() {
@@ -12742,11 +12755,12 @@ impl State {
                         lasts_mask |= entry.lasts.mask_bit();
                     }
                     let packed = pack_table_word(host, entry.word, pack_t252);
-                    has_packed_shift |= word_has_packed_shift(packed);
+                    let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
+                    has_packed_shift |= entry_packed_shift;
                     built.words[k as usize] = packed;
                     built.at[k as usize] = i as u16 + 1;
                     built.records.push(record);
-                    built.entries[i] = walked(e, &entry, is_bytes);
+                    built.entries[i] = walked(e, &entry, is_bytes, entry_packed_shift);
                 }
                 built.has_packed_shift = has_packed_shift;
                 built.lasts_mask = lasts_mask;
@@ -12853,10 +12867,11 @@ impl State {
                 };
                 new_domains |= entry.domain;
                 let packed = pack_table_word(host, entry.word, pack_t252);
-                has_packed_shift |= word_has_packed_shift(packed);
+                let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
+                has_packed_shift |= entry_packed_shift;
                 changed |= packed != *word;
                 *word = packed;
-                let next_e = walked(*e, &entry, false);
+                let next_e = walked(*e, &entry, false, entry_packed_shift);
                 *e = next_e;
                 if next_e & OWED != 0 {
                     let w = k as usize / 64;
@@ -13025,11 +13040,12 @@ impl State {
                     };
                     touched_counts |= entry_touched;
                     let packed = pack_table_word(host, entry.word, pack_t252);
+                    let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
                     rebuilt |= packed != built.words[k as usize];
                     built.words[k as usize] = packed;
-                    built.has_packed_shift |= word_has_packed_shift(packed);
+                    built.has_packed_shift |= entry_packed_shift;
                     built.stage_domains |= entry.domain;
-                    let next_e = walked(e, &entry, false);
+                    let next_e = walked(e, &entry, false, entry_packed_shift);
                     built.entries[i] = next_e;
                     if (next_e & OWED) == 0 {
                         built.lasts_mask |= Lasts::mask_bit_of(next_e);
@@ -13083,11 +13099,12 @@ impl State {
                     };
                     touched_counts |= entry_touched;
                     let packed = pack_table_word(host, entry.word, pack_t252);
+                    let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
                     rebuilt |= packed != built.words[k as usize];
                     built.words[k as usize] = packed;
-                    built.has_packed_shift |= word_has_packed_shift(packed);
+                    built.has_packed_shift |= entry_packed_shift;
                     built.stage_domains |= entry.domain;
-                    let next_e = walked(e, &entry, false);
+                    let next_e = walked(e, &entry, false, entry_packed_shift);
                     built.entries[i] = next_e;
                     if (next_e & OWED) == 0 {
                         built.lasts_mask |= Lasts::mask_bit_of(next_e);
@@ -16241,16 +16258,17 @@ fn bytes_word_from_range_ctx(
 /// word is ([`Own`]), whether its work is owed again ([`OWED`]), how long
 /// the work done stands ([`Lasts`]), and precomputed carry/bytes flags.
 #[inline(always)]
-fn walked(entry: u32, found: &Entry, is_bytes: bool) -> u32 {
+fn walked(entry: u32, found: &Entry, is_bytes: bool, packed_shift: bool) -> u32 {
     let carries = matches!(found.own, Own::None)
         || (matches!(found.own, Own::Place)
             && (is_bytes || (found.word & larp_shader::emit::CONSTANTS_IN_HEAP) != 0));
-    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES | UNBUILT)
+    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES | UNBUILT | ENTRY_PACKED_SHIFT)
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
         | if carries { ENTRY_CARRIABLE } else { 0 }
         | if is_bytes { ENTRY_BYTES } else { 0 }
+        | if packed_shift { ENTRY_PACKED_SHIFT } else { 0 }
 }
 
 impl Built {
