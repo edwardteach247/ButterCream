@@ -570,15 +570,18 @@ struct PieceTlsEntry {
     end: u64,
     used: u64,
     system: u64,
+    id: u64,
     written: u8,
 }
 
-const PIECE_TLS_EMPTY: PieceTlsEntry = PieceTlsEntry { addr: 0, end: 0, used: 0, system: 0, written: 0 };
+const PIECE_TLS_EMPTY: PieceTlsEntry = PieceTlsEntry { addr: 0, end: 0, used: 0, system: 0, id: 0, written: 0 };
+const PIECE_TLS_SLOTS: usize = 16;
 
 struct PieceTlsCache {
     epoch: u64,
     len: u8,
-    slots: [PieceTlsEntry; 8],
+    victim: u8,
+    slots: [PieceTlsEntry; PIECE_TLS_SLOTS],
 }
 
 thread_local! {
@@ -586,36 +589,73 @@ thread_local! {
         std::cell::UnsafeCell::new(PieceTlsCache {
             epoch: 0,
             len: 0,
-            slots: [PIECE_TLS_EMPTY; 8],
+            victim: 1,
+            slots: [PIECE_TLS_EMPTY; PIECE_TLS_SLOTS],
         })
     };
 }
 
-#[inline]
-fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
-    let epoch = PIECES_GEN.load(Ordering::Acquire);
-    let hit = PIECE_TLS.with(|cell| {
+#[inline(always)]
+fn tls_get_piece(at: u64, epoch: u64) -> Option<PieceTlsEntry> {
+    PIECE_TLS.with(|cell| {
         // SAFETY: leaf TLS access, never re-entered.
         let c = unsafe { &mut *cell.get() };
         if c.epoch != epoch {
             c.epoch = epoch;
             c.len = 0;
+            c.victim = 1;
             return None;
         }
         let n = c.len as usize;
-        for i in 0..n {
+        if n == 0 {
+            return None;
+        }
+        let e0 = c.slots[0];
+        if at >= e0.addr && at < e0.end {
+            return Some(e0);
+        }
+        for i in 1..n {
             let e = c.slots[i];
             if at >= e.addr && at < e.end {
-                if i > 0 {
-                    c.slots.swap(0, i);
-                }
+                c.slots.swap(0, i);
                 return Some(e);
             }
         }
         None
+    })
+}
+
+#[inline(always)]
+fn tls_put_piece(found: PieceTlsEntry, epoch: u64) {
+    PIECE_TLS.with(|cell| {
+        // SAFETY: leaf TLS access, never re-entered.
+        let c = unsafe { &mut *cell.get() };
+        if c.epoch != epoch {
+            c.epoch = epoch;
+            c.len = 0;
+            c.victim = 1;
+        }
+        let n = c.len as usize;
+        if n < PIECE_TLS_SLOTS {
+            c.slots[n] = found;
+            c.len = (n + 1) as u8;
+            if n > 0 {
+                c.slots.swap(0, n);
+            }
+        } else {
+            let v = (c.victim as usize).clamp(1, PIECE_TLS_SLOTS - 1);
+            c.victim = if v + 1 < PIECE_TLS_SLOTS { (v + 1) as u8 } else { 1 };
+            c.slots[v] = c.slots[0];
+            c.slots[0] = found;
+        }
     });
-    if hit.is_some() {
-        return hit;
+}
+
+#[inline]
+fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
+    let epoch = PIECES_GEN.load(Ordering::Acquire);
+    if let Some(hit) = tls_get_piece(at, epoch) {
+        return Some(hit);
     }
     let found = {
         let g = state_read();
@@ -625,31 +665,12 @@ fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
             end: *a + p.len.max(UNIT),
             used: p.used as u64,
             system: p.system as u64,
+            id: p.id,
             written: u8::from(p.written),
         }
     };
-    let epoch_after = PIECES_GEN.load(Ordering::Acquire);
-    if epoch_after == epoch {
-        PIECE_TLS.with(|cell| {
-            // SAFETY: leaf TLS access, never re-entered.
-            let c = unsafe { &mut *cell.get() };
-            if c.epoch != epoch {
-                c.epoch = epoch;
-                c.len = 0;
-            }
-            let n = c.len as usize;
-            if n < 8 {
-                c.slots[n] = found;
-                c.len = (n + 1) as u8;
-                if n > 0 {
-                    c.slots.swap(0, n);
-                }
-            } else {
-                // Evict oldest (slot 7) and place MRU at slot 0.
-                c.slots.copy_within(0..7, 1);
-                c.slots[0] = found;
-            }
-        });
+    if PIECES_GEN.load(Ordering::Acquire) == epoch {
+        tls_put_piece(found, epoch);
     }
     Some(found)
 }
@@ -665,10 +686,12 @@ static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 const LARGE_SLOTS: usize = 128;
 static LARGE_SHADOWS: [OnceLock<Arc<Shadow>>; LARGE_SLOTS] = [const { OnceLock::new() }; LARGE_SLOTS];
 
+#[inline(always)]
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }
 
+#[inline(always)]
 fn slot_address(slot: u32) -> u64 {
     RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
 }
@@ -1708,9 +1731,8 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state_read();
-    let (a, p) = g.as_ref()?.at(address)?;
-    Some(p.system as u64 + (address - a))
+    let e = lookup_piece_cached(address)?;
+    Some(e.system + (address - e.addr))
 }
 
 /// Who reads at an address it was given ([`readable`]).
@@ -1761,16 +1783,15 @@ pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<
     if !holds(at, len) {
         return (at, None);
     }
-    let g = STATE.read().unwrap_or_else(|e| e.into_inner());
-    let Some((&base, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some(e) = lookup_piece_cached(at) else {
         add(READ_NO_PIECE, 1);
         return (at, None);
     };
     add(READS + reader as usize, 1);
-    if p.written {
+    if e.written != 0 {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    (p.system as u64 + (at - base), Some(PieceRead { base, id: p.id }))
+    (e.system + (at - e.addr), Some(PieceRead { base: e.addr, id: e.id }))
 }
 
 /// Where the layer reads `[at, at + len)` (an address it was given): a
@@ -1864,17 +1885,33 @@ pub(crate) fn read_unwritten_into(at: u64, from: u64, dst: &mut [u8]) -> Unwritt
         };
     }
     let g = state_read();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
-        return UnwrittenRead::Unreadable;
+    let epoch = PIECES_GEN.load(Ordering::Acquire);
+    let e = match tls_get_piece(at, epoch) {
+        Some(hit) => hit,
+        None => {
+            let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+                return UnwrittenRead::Unreadable;
+            };
+            let entry = PieceTlsEntry {
+                addr: *a,
+                end: *a + p.len.max(UNIT),
+                used: p.used as u64,
+                system: p.system as u64,
+                id: p.id,
+                written: u8::from(p.written),
+            };
+            tls_put_piece(entry, epoch);
+            entry
+        }
     };
-    if p.written {
+    if e.written != 0 {
         return UnwrittenRead::Owned;
     }
-    let rel = (at - a).saturating_add(from);
-    if rel.saturating_add(len) > p.used as u64 {
+    let rel = (at - e.addr).saturating_add(from);
+    if rel.saturating_add(len) > e.used {
         return UnwrittenRead::Unreadable;
     }
-    let src = (p.system as u64).wrapping_add(rel);
+    let src = e.system.wrapping_add(rel);
     if crate::host::read_into(src as *const u8, dst) {
         UnwrittenRead::Ok
     } else {

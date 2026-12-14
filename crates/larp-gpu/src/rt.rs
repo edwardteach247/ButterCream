@@ -115,8 +115,13 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+/// Fast relaxed flag mirrored from `READY.get().is_some_and(Option::is_some)`
+/// so ~143M `rt::active()` calls compile to a single relaxed byte load.
+static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline(always)]
 pub(crate) fn active() -> bool {
-    made().is_some()
+    ACTIVE.load(Ordering::Relaxed)
 }
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
@@ -219,7 +224,9 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_some() {
+                ACTIVE.store(true, Ordering::Release);
+            } else {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -231,7 +238,11 @@ fn ready() -> Option<&'static Ready> {
 }
 
 /// [`Ready`] if it is made, without making it.
+#[inline(always)]
 fn made() -> Option<&'static Ready> {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
     READY.get().and_then(Option::as_ref)
 }
 
