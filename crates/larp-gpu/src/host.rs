@@ -23272,6 +23272,22 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Swap-chain `(SyncInterval, Flags)` for presentation (`30-port-gellhorn 9786974`):
+/// defaults VSync ON (`interval=1, flags=0`) during active FSR/MVFG frame generation
+/// to prevent torn generated/real frame boundaries (`LARP_FG_VSYNC=0` disables).
+pub(crate) fn present_args() -> (u32, DXGI_PRESENT) {
+    static FG_VSYNC: OnceLock<bool> = OnceLock::new();
+    let fg_vsync = *FG_VSYNC.get_or_init(|| {
+        !std::env::var("LARP_FG_VSYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
+    if fg_vsync && crate::dlssfg::generated_each() != 0 {
+        (1, DXGI_PRESENT(0))
+    } else {
+        (0, present_flags())
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -24363,7 +24379,8 @@ impl Host {
                 }
                 let result = {
                     let _qlock = lock_graphics_queue();
-                    p.swap_chain.Present(0, present_flags())
+                    let (interval, flags) = if streamline || xefg_live { (0, present_flags()) } else { present_args() };
+                    p.swap_chain.Present(interval, flags)
                 };
                 presented(result);
                 if xefg_live {
