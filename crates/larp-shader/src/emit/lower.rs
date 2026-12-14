@@ -10359,11 +10359,12 @@ impl<'a> Lower<'a> {
     }
 
     /// Console fused f32 multiply-add `a * b + c` (`v_fma_f32`, `v_fmaak_f32`,
-    /// `v_fmamk_f32`, `v_fmac_f32`): under [`super::levers::fma_split`]
-    /// (`LARP_FMA_SPLIT`), emits separate multiply + add kept strict under
-    /// `FAST_FP` so the host driver cannot re-fuse them (`05-larp-dilih`).
+    /// `v_fmamk_f32`, `v_fmac_f32`): under [`super::levers::fma_split_for_current`]
+    /// (`LARP_FMA_SPLIT`, default `scoped` to tiled shadow cascade shaders), emits
+    /// separate multiply + add kept strict under `FAST_FP` so the host driver cannot
+    /// re-fuse them (`05-larp-dilih`), and native single-op `FMad` everywhere else.
     fn fused(&mut self, a: V, b: V, c: V) -> V {
-        if !super::levers::fma_split() {
+        if !super::levers::fma_split_for_current() {
             return self.fmad(a, b, c);
         }
         let blk = self.cur;

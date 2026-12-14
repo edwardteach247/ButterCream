@@ -656,6 +656,10 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// All 30 `R32_UINT` shadow-tile / tiled-cascade compute shaders (`08-victory-xmem` `0eb13b2`).
     pub cascade_tiles: Option<super::cascade_tiles::Kind>,
+    /// Tiled shadow cascade compute shaders whose normal-reconstruction FMAs need strict
+    /// split `fmul` + `fadd` under default `LARP_FMA_SPLIT=scoped` (`0xab5455fc6abb804f`
+    /// and its 17 `CASCADE_SHADERS` siblings; independent of `LARP_CASCADE_TILES_U32`).
+    pub fma_split: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -669,6 +673,7 @@ fn cascade_tiles_enabled() -> bool {
 }
 
 fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
+    let raw_cascade = super::cascade_tiles::kind_of(raw);
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -680,9 +685,8 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_point_samples: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        cascade_tiles: cascade_tiles_enabled()
-            .then(|| super::cascade_tiles::kind_of(raw))
-            .flatten(),
+        cascade_tiles: cascade_tiles_enabled().then_some(raw_cascade).flatten(),
+        fma_split: raw_cascade == Some(super::cascade_tiles::Kind::Cascade),
     }
 }
 
@@ -701,6 +705,7 @@ thread_local! {
             rounded_point_samples: false,
             bounded_scalar_reads: false,
             cascade_tiles: None,
+            fma_split: false,
         }) };
 }
 
@@ -880,6 +885,7 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
             rounded_point_samples,
             bounded_scalar_reads,
             cascade_tiles,
+            fma_split,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -906,6 +912,9 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
                 super::cascade_tiles::Kind::TileList => 0,
                 super::cascade_tiles::Kind::Cascade => 1,
             });
+        }
+        if fma_split {
+            f.u64(12);
         }
         any = true;
     }
