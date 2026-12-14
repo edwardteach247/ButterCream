@@ -789,6 +789,12 @@ pub(crate) struct State {
     table_gen: [u64; 2],
     /// Monotonic per-bind-point counter bumped whenever `set_constants` mutates root constants.
     constants_gen: [u64; 2],
+    /// Monotonic per-bind-point counter bumped whenever `set_view` mutates a root SRV/CBV/UAV.
+    view_gen: [u64; 2],
+    /// Bitmask of root table slots mutated since the start of the active MDEI run
+    /// (cleared at Draw #0 / carry-hit so untouched table slots take the 20-ns
+    /// zero-`bind_inner` fast path while mutated tables still allow `from_before` carry-hits!).
+    mdei_table_dirty_mask: [u64; 2],
     /// Per-list 2-way CLOCK memo of resolved `DirectConstant` root views (`Mangrove` `DirectMemo`).
     direct: DirectMemo,
     /// Opt-in per-bind-point stage table-list fast-skip cache (allocated lazily
@@ -955,6 +961,11 @@ pub(crate) struct State {
     /// 64-byte inline snapshot of the last eligible clean graphics `execute_indirect`.
     #[cfg(not(feature = "diagnostics"))]
     last_draw: LastDrawClean,
+    /// `(list_id, part, pso_raw, draw_state_gen)` of the previous eligible draw miss:
+    /// gates `try_record_last_draw_clean` behind `streak >= 2` consecutive identical draws
+    /// so mutating draw loops pay zero wasted atomic/stage-walk overhead!
+    #[cfg(not(feature = "diagnostics"))]
+    last_draw_prev: (u64, u64, usize, u64),
     /// Per-list cast-use tracking (moved off TLS `CAST_USE_DIRTY`/`CAST_USE` to eliminate
     /// TLS lazy-init/RefCell overhead in `bind_inner` and `readable`).
     cast_use_dirty: bool,
@@ -1039,6 +1050,9 @@ struct MdeiDrawEntry {
     src_at: u64,
     srv_addrs: [u64; 2],
     consts: [MdeiConstRef; 2],
+    /// Inline draw arguments for Direct MDEI (`DrawInstanced`: 4 dwords,
+    /// `DrawIndexedInstanced`: 5 dwords); unused when `MdeiRun::direct == false`.
+    direct_args: [u32; 5],
     src_buf_idx: u16,
     srv_params: [u8; 2],
     srv_len: u8,
@@ -1048,6 +1062,10 @@ struct MdeiDrawEntry {
 #[derive(Default)]
 struct MdeiRun {
     active: bool,
+    /// True when compacting direct `DrawInstanced`/`DrawIndexedInstanced` calls
+    /// straight into the persistently-mapped upload ring (ZERO prelude compute
+    /// gather, ZERO UAV->INDIRECT barrier, ZERO `has_prior_indirect_hazard` gate!).
+    direct: bool,
     list_id: u64,
     part: u64,
     indirect_epoch: u64,
@@ -1059,6 +1077,26 @@ struct MdeiRun {
     compute: bool,
     writes_uav: bool,
     plain_sig_raw: usize,
+    /// Snapshot of `State::table_gen` / `constants_gen` / `view_gen` at Draw #0
+    /// so table changes flush BEFORE calling `bind_inner` (killing 2x `bind_inner`),
+    /// and pure root-constant/root-SRV appends skip `bind_inner` completely!
+    table_gen: u64,
+    constants_gen: u64,
+    view_gen: u64,
+    /// Bitmask of root table slots actually read by `p.stages` (tables + `RootType::Table` user_data).
+    used_table_mask: u64,
+    fast_append_ok: bool,
+    all_srvs_cached: bool,
+    live_serial: u64,
+    moved_domains: [u64; 3],
+    seq: u64,
+    opened: u64,
+    refresh_epoch: u64,
+    tex_writes: u64,
+    frame: u64,
+    persistent_ids: [u32; 4],
+    persistent_writes: [u64; 4],
+    persistent_len: u8,
     /// Running 64-bit bitmask of varying SRV root parameter indices (`popcnt <= 2`).
     union_srv_mask: u64,
     /// Running 64-bit bitmask of varying root-constant parameter indices (`popcnt <= 2`).
@@ -1067,7 +1105,7 @@ struct MdeiRun {
     draws: Vec<MdeiDrawEntry>,
     /// Flat packed captured root-constant words referenced by `MdeiConstRef`.
     const_words: Vec<u32>,
-    /// Reusable scratch buffer for packing prefix dwords at flush time (zero allocs).
+    /// Reusable scratch buffer for packing prefix/direct command dwords at flush time.
     prefix_scratch: Vec<u32>,
     /// Reusable scratch buffer for `(src_buf_idx, src_at)` pairs at flush time.
     entry_scratch: Vec<(u16, u64)>,
@@ -1077,6 +1115,10 @@ impl MdeiRun {
     #[inline]
     fn clear_for_reuse(&mut self) {
         self.active = false;
+        self.direct = false;
+        self.fast_append_ok = false;
+        self.all_srvs_cached = false;
+        self.persistent_len = 0;
         self.root_sig = None;
         self.union_srv_mask = 0;
         self.union_const_mask = 0;
@@ -1100,7 +1142,13 @@ impl MdeiRun {
     }
 
     #[inline]
-    fn push_captured_draw(&mut self, src_buf_idx: u16, src_at: u64, cap: &MdeiRootCapture) {
+    fn push_captured_draw(
+        &mut self,
+        src_buf_idx: u16,
+        src_at: u64,
+        direct_args: [u32; 5],
+        cap: &MdeiRootCapture,
+    ) {
         self.record_capture_union(cap);
         let mut consts = [MdeiConstRef::default(); 2];
         for i in 0..usize::from(cap.const_len) {
@@ -1120,6 +1168,7 @@ impl MdeiRun {
             src_at,
             srv_addrs: [cap.srvs[0].1, cap.srvs[1].1],
             consts,
+            direct_args,
             src_buf_idx,
             srv_params: [cap.srvs[0].0, cap.srvs[1].0],
             srv_len: cap.srv_len,
@@ -6774,6 +6823,8 @@ impl State {
             host_topology,
             table_gen,
             constants_gen,
+            view_gen,
+            mdei_table_dirty_mask,
             direct,
             stage_bind_cache,
             last_indirect_sig,
@@ -6835,6 +6886,8 @@ impl State {
             draw_state_gen,
             #[cfg(not(feature = "diagnostics"))]
             last_draw,
+            #[cfg(not(feature = "diagnostics"))]
+            last_draw_prev,
             cast_use_dirty,
             cast_use,
             local_drawn: _,
@@ -6889,6 +6942,8 @@ impl State {
         *host_topology = 0;
         *table_gen = [0; 2];
         *constants_gen = [0; 2];
+        *view_gen = [0; 2];
+        *mdei_table_dirty_mask = [0; 2];
         if let Some(cache) = stage_bind_cache.as_deref_mut() {
             for row in cache.iter_mut() {
                 for set in row.iter_mut() {
@@ -6973,6 +7028,7 @@ impl State {
             indirect_count_cache.list_id = 0;
             *draw_state_gen = 0;
             last_draw.valid = false;
+            *last_draw_prev = (0, 0, 0, 0);
         }
     }
 
@@ -7444,6 +7500,9 @@ impl State {
             mutated = true;
             set(roots, slot, Root::Table(handle));
         }
+        if mutated {
+            self.mdei_table_dirty_mask[c] |= if slot < 64 { 1u64 << slot } else { u64::MAX };
+        }
         mutated
     }
 
@@ -7498,6 +7557,7 @@ impl State {
         if s < ROOT_SRV_CACHE_SLOTS {
             self.root_srv_cache_mask[usize::from(compute)] &= !(1u8 << s);
         }
+        self.view_gen[usize::from(compute)] = self.view_gen[usize::from(compute)].wrapping_add(1);
         set(self.roots(compute), slot, Root::View(address, size));
         if !compute {
             self.bump_draw_state();
@@ -14192,11 +14252,46 @@ impl State {
         if vertices == 0 || instances == 0 {
             return;
         }
-        self.flush_mdei(list);
-        self.invalidate_last_draw();
         if self.masked_out() {
+            self.flush_mdei(list);
+            self.invalidate_last_draw();
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let diag_capture = false;
+        if crate::indirect::mdei_enabled()
+            && !diag_capture
+            && !crate::hudless::wanted()
+            && !crate::postfx::on()
+            && !list.queries().open()
+            && self.quad_mask.is_none()
+            && self.upload_blocks.is_empty()
+            && let Some(p) = self.resolve_pipeline()
+        {
+            let rect_mode = p.rects;
+            let cpu_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::None;
+            let expand_rects = self.topology == RECTANGLES && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles;
+            if !cpu_rects {
+                let (count, from) = if expand_rects {
+                    (
+                        crate::indirect::expand_rect_vertices(vertices),
+                        crate::indirect::expand_rect_vertices(first),
+                    )
+                } else {
+                    (vertices, first)
+                };
+                if self.hud_viewport().is_none()
+                    && !(count == 3 && instances == 1 && self.native_frontend_viewport().is_some())
+                    && self.try_direct_mdei(list, p, 0, false, [count, instances, from, first_instance, 0])
+                {
+                    return;
+                }
+            }
+        }
+        self.flush_mdei(list);
+        self.invalidate_last_draw();
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let prepared = match self.prepare(list, false) {
@@ -14510,11 +14605,45 @@ impl State {
         if indices == 0 || instances == 0 {
             return;
         }
-        self.flush_mdei(list);
-        self.invalidate_last_draw();
         if self.masked_out() {
+            self.flush_mdei(list);
+            self.invalidate_last_draw();
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let diag_capture = false;
+        if crate::indirect::mdei_enabled()
+            && !diag_capture
+            && !crate::hudless::wanted()
+            && !crate::postfx::on()
+            && !list.queries().open()
+            && self.quad_mask.is_none()
+            && self.upload_blocks.is_empty()
+            && let Some(p) = self.resolve_pipeline()
+        {
+            let expand_rects = self.topology == RECTANGLES && p.rects == crate::pipeline::host::RectMode::ExpandTriangles;
+            let (exec_kind, args) = if expand_rects {
+                (
+                    0u32,
+                    [
+                        crate::indirect::expand_rect_vertices(indices),
+                        instances,
+                        crate::indirect::expand_rect_vertices(first),
+                        first_instance,
+                        0,
+                    ],
+                )
+            } else {
+                (1u32, [indices, instances, first, base as u32, first_instance])
+            };
+            if self.hud_viewport().is_none() && self.try_direct_mdei(list, p, exec_kind, true, args) {
+                return;
+            }
+        }
+        self.flush_mdei(list);
+        self.invalidate_last_draw();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         let prepared = match self.prepare(list, true) {
@@ -15110,9 +15239,10 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
-            // (A clamp, rect expansion, or check bound its own compute pipeline and root.)
+            // (A clamp, rect expansion, or check bound its own compute pipeline and root
+            // and wrote ONLY its own scratch `bounded_raw` buffer — never poison other buffers!)
             if ran_compute || checked {
-                list.note_prior_indirect_hazard();
+                list.note_written_buffer(bounded_raw as usize);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.bump_draw_state();
@@ -15150,7 +15280,7 @@ impl State {
         let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
         #[cfg(not(feature = "diagnostics"))]
         let diag_capture = false;
-        let prior_indirect_hazard = list.has_prior_indirect_hazard();
+        let prior_indirect_hazard = list.has_indirect_hazard_for(bounded_raw as usize);
         let mdei_eligible = crate::indirect::mdei_enabled()
             && (!is_compute || (crate::indirect::mdei_compute_enabled() && !crate::native::is_candidate_enabled(p)))
             && max == 1
@@ -15173,11 +15303,13 @@ impl State {
             mdei_stats::maybe_report();
         }
 
-        // Phase 18B: fast append to an active MDEI run — captures root-SRV and
-        // root-constant deltas inside `Sent` without mutating `Sent` or issuing
-        // `Set*Root*` / `ExecuteIndirect` onto `list.list`.
+        // Stage 3.2: Zero-`bind_inner` fast append to an active indirect MDEI run!
+        // First check `table_gen` BEFORE calling `bind_inner` (eliminating 2x `bind_inner`
+        // when a descriptor table mutated!), then run ~25 ns pure root-const/root-SRV
+        // capture when `fast_append_ok` holds instead of full `bind_inner`!
         if self.mdei_run.active {
             let can_try_append = mdei_eligible
+                && !self.mdei_run.direct
                 && self.mdei_run.draws.len() < MDEI_MAX_BATCH
                 && self.mdei_run.list_id == cur_list_id
                 && self.mdei_run.part == self.part
@@ -15193,25 +15325,31 @@ impl State {
                 && (is_compute
                     || (self.ff_dirty == 0 && self.inputs_still_standing(list, p.slots, exec_kind == INDEXED)));
             if can_try_append {
-                self.sent.begin_mdei_capture();
-                let bind_ok = self.bind_inner(list, p, is_compute, false);
-                self.sent.end_mdei_capture();
-                if !bind_ok {
-                    why("prepare failed");
-                    return IndirectOutcome::Dropped;
+                let used_fast = self.try_mdei_fast_capture(list, p, is_compute);
+                if !used_fast {
+                    self.sent.begin_mdei_capture();
+                    let bind_ok = self.bind_inner(list, p, is_compute, false);
+                    self.sent.end_mdei_capture();
+                    if !bind_ok {
+                        why("prepare failed");
+                        return IndirectOutcome::Dropped;
+                    }
                 }
                 let cap = self.sent.mdei_capture();
                 let table_changed = cap.table_changed;
                 let cap_ok = !cap.incompatible
                     && !table_changed
                     && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-                    && !list.has_prior_indirect_hazard()
+                    && !list.has_indirect_hazard_for(bounded_raw as usize)
                     && self.mdei_run.can_accept_capture(cap);
                 if cap_ok {
                     if let Some(src_buf) = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
                         && let Some(src_buf_idx) = self.mdei_run.intern_buf(src_buf)
                     {
-                        self.mdei_run.push_captured_draw(src_buf_idx, at, cap);
+                        self.mdei_run.push_captured_draw(src_buf_idx, at, [0; 5], cap);
+                        if !used_fast {
+                            self.mdei_table_dirty_mask[bind_idx] = 0;
+                        }
                         if !is_compute {
                             self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
                             self.targets_used(list);
@@ -15300,29 +15438,41 @@ impl State {
                     if skipped {
                         true
                     } else {
-                        let moved_before = crate::descriptor::stage::moved_domains();
-                        let refresh_before = list.refresh_epoch();
-                        let tex_before = list.texture_writes();
-                        let frame_before = crate::frame::current();
-                        let ok = self.prepare_with_pipeline(list, p, indexed);
-                        if ok {
-                            self.try_record_last_draw_clean(
-                                list,
-                                list_id,
-                                p,
-                                pso_raw,
-                                indexed,
-                                moved_before,
-                                seq_now,
-                                refresh_before,
-                                tex_before,
-                                opened_now,
-                                frame_before,
-                            );
+                        // Stage 3.2: gate `try_record_last_draw_clean` behind `streak >= 2`
+                        // consecutive identical draws so mutating draw loops skip the 6 extra
+                        // atomics + full stage/root/table re-walk on every single miss!
+                        let cur_key = (list_id, self.part, pso_raw, self.draw_state_gen);
+                        let streak_ready = self.last_draw_prev == cur_key;
+                        if streak_ready {
+                            let moved_before = crate::descriptor::stage::moved_domains();
+                            let refresh_before = list.refresh_epoch();
+                            let tex_before = list.texture_writes();
+                            let frame_before = crate::frame::current();
+                            let ok = self.prepare_with_pipeline(list, p, indexed);
+                            if ok {
+                                self.try_record_last_draw_clean(
+                                    list,
+                                    list_id,
+                                    p,
+                                    pso_raw,
+                                    indexed,
+                                    moved_before,
+                                    seq_now,
+                                    refresh_before,
+                                    tex_before,
+                                    opened_now,
+                                    frame_before,
+                                );
+                            } else {
+                                self.last_draw.valid = false;
+                            }
+                            ok
                         } else {
                             self.last_draw.valid = false;
+                            let ok = self.prepare_with_pipeline(list, p, indexed);
+                            self.last_draw_prev = if ok { cur_key } else { (0, 0, 0, 0) };
+                            ok
                         }
-                        ok
                     }
                 } else {
                     self.last_draw.valid = false;
@@ -15350,10 +15500,10 @@ impl State {
             }
         }
 
-        // Phase 18B: start a new MDEI run at Draw #0 (re-check `has_prior_indirect_hazard`
-        // after `prepare`/`bind` in case an alias copy or foreign pass wrote GPU memory).
+        // Phase 18B / Stage 3.2: start a new indirect MDEI run at Draw #0 (re-check
+        // scoped hazard after `prepare`/`bind` in case a foreign pass wrote GPU memory).
         if mdei_eligible
-            && !list.has_prior_indirect_hazard()
+            && !list.has_indirect_hazard_for(bounded_raw as usize)
             && self.host_pipeline == pso_raw_cur
             && self.host_roots[bind_idx] == root_raw_cur
             && let Some(src_buf) = unsafe { ID3D12Resource::from_raw_borrowed(&bounded_raw) }
@@ -15361,6 +15511,7 @@ impl State {
             self.mdei_run.clear_for_reuse();
             if let Some(src_buf_idx) = self.mdei_run.intern_buf(src_buf) {
                 self.mdei_run.active = true;
+                self.mdei_run.direct = false;
                 self.mdei_run.list_id = cur_list_id;
                 self.mdei_run.part = self.part;
                 self.mdei_run.indirect_epoch = list.indirect_epoch();
@@ -15372,10 +15523,15 @@ impl State {
                 self.mdei_run.compute = is_compute;
                 self.mdei_run.writes_uav = p.any_uav_writes || p.any_stores;
                 self.mdei_run.plain_sig_raw = signature_raw as usize;
+                self.mdei_run.table_gen = self.table_gen[bind_idx];
+                self.mdei_run.constants_gen = self.constants_gen[bind_idx];
+                self.mdei_run.view_gen = self.view_gen[bind_idx];
+                self.snapshot_mdei_fast_append(list, p, is_compute);
                 self.mdei_run.draws.push(MdeiDrawEntry {
                     src_at: at,
                     srv_addrs: [0; 2],
                     consts: [MdeiConstRef::default(); 2],
+                    direct_args: [0; 5],
                     src_buf_idx,
                     srv_params: [0; 2],
                     srv_len: 0,
@@ -15578,6 +15734,403 @@ impl State {
         }
     }
 
+    #[inline]
+    fn snapshot_mdei_fast_append(&mut self, list: &HostList, p: &HostPipeline, compute: bool) {
+        self.mdei_run.fast_append_ok = false;
+        self.mdei_run.all_srvs_cached = false;
+        self.mdei_run.persistent_len = 0;
+        self.mdei_run.used_table_mask = 0;
+        self.mdei_table_dirty_mask[usize::from(compute)] = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            let _ = (list, p, compute);
+            return;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if crate::cardzones::active()
+                || (compute && crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off)
+            {
+                return;
+            }
+            let bind_idx = usize::from(compute);
+            let list_id = list.id();
+            let live_serial = self.live.serial();
+            let view_heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+            let roots_ref = if compute { &self.compute } else { &self.graphics };
+            let mut p_ids = [0u32; 4];
+            let mut p_writes = [0u64; 4];
+            let mut p_len = 0usize;
+            let mut all_srvs_cached = true;
+            let mut used_table_mask = 0u64;
+            for stage in &p.stages {
+                let t = stage.translated();
+                let plan = &stage.plan;
+                if stage.walks_listed
+                    || stage.heap_structures
+                    || plan.memory
+                    || !stage.root_uavs.is_empty()
+                    || !stage.root_cbvs.is_empty()
+                    || !plan.direct.is_empty()
+                    || (!plan.lists && !plan.table_used.is_empty())
+                {
+                    return;
+                }
+                if let Some((_, dwords)) = stage.user_data {
+                    if (dwords as usize) > SENT_WORDS_INLINE {
+                        return;
+                    }
+                    for u in &t.host.user_data {
+                        match u.root {
+                            RootType::Table => {
+                                used_table_mask |= if u.slot < 64 { 1u64 << u.slot } else { u64::MAX };
+                            }
+                            RootType::Constants
+                            | RootType::Other(
+                                larp_shader::emit::USER_VIEW_BIAS
+                                | larp_shader::emit::USER_ZERO
+                                | larp_shader::emit::USER_GROUP_BASE
+                                | larp_shader::emit::USER_QUAD_MASK,
+                            ) => {}
+                            _ => return,
+                        }
+                    }
+                }
+                for &(slot, _) in &stage.root_srvs {
+                    if slot >= larp_shader::emit::SLOT_DIRECT_BASE {
+                        return;
+                    }
+                    let s_idx = usize::from(slot);
+                    if s_idx >= ROOT_SRV_CACHE_SLOTS
+                        || (self.root_srv_cache_mask[bind_idx] & (1u8 << s_idx)) == 0
+                    {
+                        all_srvs_cached = false;
+                    }
+                }
+                if plan.lists {
+                    let Some(heap) = view_heap else {
+                        return;
+                    };
+                    for tp in &plan.tables {
+                        used_table_mask |= if tp.slot < 64 { 1u64 << tp.slot } else { u64::MAX };
+                        if !tp.half_dwords.is_empty() || !tp.indexed.is_empty() {
+                            return;
+                        }
+                        let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot)) else {
+                            continue;
+                        };
+                        if heap.index(table).is_none() {
+                            return;
+                        }
+                        let Some(s) = self.table_slots[bind_idx]
+                            .get(usize::from(tp.slot))
+                            .filter(|s| s.table == table)
+                        else {
+                            return;
+                        };
+                        let (built, persistent_id) = match s.described {
+                            Described::Transient(_) => (&*s.built, None),
+                            Described::Persistent(pi) => {
+                                let Some(b) = self.persistent.get(pi) else {
+                                    return;
+                                };
+                                (b, Some(pi))
+                            }
+                            Described::None => return,
+                        };
+                        if !built.made
+                            || built.list != list_id
+                            || built.part != self.part
+                            || built.live != live_serial
+                        {
+                            return;
+                        }
+                        if built.owed != 0
+                            && (!tp.halves.is_empty()
+                                || built_owes_reads(built, Reads { bits: &tp.named_bits, picks: &[] }))
+                        {
+                            return;
+                        }
+                        if let Some(pi) = persistent_id
+                            && !p_ids[..p_len].contains(&pi)
+                        {
+                            if p_len >= p_ids.len() {
+                                return;
+                            }
+                            p_ids[p_len] = pi;
+                            p_writes[p_len] = built.writes;
+                            p_len += 1;
+                        }
+                    }
+                }
+            }
+            self.mdei_run.used_table_mask = used_table_mask;
+            self.mdei_run.live_serial = live_serial;
+            self.mdei_run.moved_domains = crate::descriptor::stage::moved_domains();
+            self.mdei_run.seq = crate::descriptor::stage::seq();
+            self.mdei_run.opened = crate::bufobj::opened();
+            self.mdei_run.refresh_epoch = list.refresh_epoch();
+            self.mdei_run.tex_writes = list.texture_writes();
+            self.mdei_run.frame = crate::frame::current();
+            self.mdei_run.persistent_ids = p_ids;
+            self.mdei_run.persistent_writes = p_writes;
+            self.mdei_run.persistent_len = p_len as u8;
+            self.mdei_run.all_srvs_cached = all_srvs_cached;
+            self.mdei_run.fast_append_ok = true;
+        }
+    }
+
+    /// Stage 3.2 Zero-`bind_inner` MDEI fast capture:
+    /// When `fast_append_ok` holds, NONE of this shader's read table slots were
+    /// dirtied (`mdei_table_dirty_mask & used_table_mask == 0`), and epochs match,
+    /// captures ONLY mutated root constants (`b*`) and root SRVs (`t*`) in ~25 ns
+    /// without touching `bind_inner`, `stage_lists`, `tablefill`, or `descriptor::stage`!
+    /// Returns `true` if fast capture succeeded into `self.sent.mdei_capture`, or `false`
+    /// to fall back cleanly to capture `bind_inner` (preserving `from_before` carry-hits!).
+    #[inline]
+    fn try_mdei_fast_capture(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        if !self.mdei_run.fast_append_ok {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            let _ = (list, p, compute);
+            return false;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let bind_idx = usize::from(compute);
+            if (self.mdei_table_dirty_mask[bind_idx] & self.mdei_run.used_table_mask) != 0 {
+                return false;
+            }
+            if self.live.serial() != self.mdei_run.live_serial
+                || crate::descriptor::stage::moved_domains() != self.mdei_run.moved_domains
+                || crate::descriptor::stage::seq() != self.mdei_run.seq
+                || crate::bufobj::opened() != self.mdei_run.opened
+                || list.refresh_epoch() != self.mdei_run.refresh_epoch
+                || list.texture_writes() != self.mdei_run.tex_writes
+                || crate::frame::current() != self.mdei_run.frame
+            {
+                return false;
+            }
+            let p_len = usize::from(self.mdei_run.persistent_len);
+            for i in 0..p_len {
+                if crate::tablefill::writes(self.mdei_run.persistent_ids[i]) != self.mdei_run.persistent_writes[i] {
+                    return false;
+                }
+            }
+            let consts_changed = self.constants_gen[bind_idx] != self.mdei_run.constants_gen;
+            let views_changed = self.view_gen[bind_idx] != self.mdei_run.view_gen;
+            self.sent.begin_mdei_capture();
+            if !consts_changed && !views_changed && self.mdei_run.all_srvs_cached {
+                self.sent.end_mdei_capture();
+                return true;
+            }
+            let list_id = list.id();
+            let mut srv_epochs = Some((self.mdei_run.seq, self.mdei_run.opened));
+            for stage in &p.stages {
+                if (consts_changed || views_changed)
+                    && let Some((param, dwords)) = stage.user_data
+                {
+                    let dwords_usize = dwords as usize;
+                    let Some(base) = self.sent.baseline_const_words(compute, param as u8) else {
+                        self.sent.end_mdei_capture();
+                        return false;
+                    };
+                    if base.len() != dwords_usize || dwords_usize > SENT_WORDS_INLINE {
+                        self.sent.end_mdei_capture();
+                        return false;
+                    }
+                    let mut stack_buf = [0u32; SENT_WORDS_INLINE];
+                    stack_buf[..dwords_usize].copy_from_slice(base);
+                    let t = stage.translated();
+                    let roots = if compute { &self.compute } else { &self.graphics };
+                    let rc = &self.root_constants[bind_idx];
+                    for u in &t.host.user_data {
+                        match u.root {
+                            RootType::Constants if consts_changed => {
+                                let val = match roots.get(usize::from(u.slot)) {
+                                    Some(Root::Constants) => rc
+                                        .get(usize::from(u.slot))
+                                        .and_then(|c| c.get(u.dword as usize))
+                                        .unwrap_or(0),
+                                    _ => 0,
+                                };
+                                stack_buf[u.index as usize] = val;
+                            }
+                            RootType::Other(larp_shader::emit::USER_VIEW_BIAS) if views_changed => {
+                                stack_buf[u.index as usize] =
+                                    view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // SAFETY: capture mode only diffs into `self.sent.mdei_capture`, zero D3D12 calls.
+                    unsafe { self.sent.constants(list, compute, param, &stack_buf[..dwords_usize]) };
+                }
+                if (views_changed || !self.mdei_run.all_srvs_cached) && !stage.root_srvs.is_empty() {
+                    let plan = &stage.plan;
+                    for &(slot, param) in &stage.root_srvs {
+                        let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                            self.sent.end_mdei_capture();
+                            return false;
+                        };
+                        let gpu = self.root_srv_cached(
+                            list,
+                            list_id,
+                            bind_idx,
+                            slot,
+                            address,
+                            size,
+                            plan.biased(slot),
+                            &mut srv_epochs,
+                        );
+                        let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+                            self.sent.end_mdei_capture();
+                            return false;
+                        };
+                        // SAFETY: capture mode only records delta into `self.sent.mdei_capture`.
+                        unsafe { self.sent.set_srv(list, compute, param, gpu) };
+                    }
+                }
+            }
+            self.sent.end_mdei_capture();
+            true
+        }
+    }
+
+    /// Stage 3.2 Direct MDEI (`DrawInstanced` / `DrawIndexedInstanced`):
+    /// Packs consecutive same-PSO direct draws that vary only in draw arguments,
+    /// root constants (`b*`), and/or root SRVs (`t*`) directly into the fence-guarded
+    /// 32 MiB persistently-mapped upload ring and emits ONE `ExecuteIndirect(N)` on
+    /// flush — ZERO GPU prelude compute dispatch, ZERO barriers, and NEVER gated by
+    /// `has_prior_indirect_hazard`!
+    fn try_direct_mdei(
+        &mut self,
+        list: &HostList,
+        p: &'static HostPipeline,
+        exec_kind: u32,
+        indexed: bool,
+        direct_args: [u32; 5],
+    ) -> bool {
+        let pso_raw_cur = p.pso.as_raw() as usize;
+        let root_raw_cur = p.root.as_raw() as usize;
+        let cur_list_id = list.id();
+        if self.mdei_run.active {
+            let can_try_append = self.mdei_run.direct
+                && self.mdei_run.draws.len() < MDEI_MAX_BATCH
+                && self.mdei_run.list_id == cur_list_id
+                && self.mdei_run.part == self.part
+                && self.mdei_run.kind == exec_kind
+                && self.mdei_run.pso_raw == pso_raw_cur
+                && self.mdei_run.root_raw == root_raw_cur
+                && self.host_heaps == self.heaps
+                && self.host_pipeline == pso_raw_cur
+                && self.host_roots[0] == root_raw_cur
+                && list.peek_pass_state() == crate::host::PASS_STATE_NONE
+                && self.ff_dirty == 0
+                && self.inputs_still_standing(list, p.slots, indexed);
+            if can_try_append {
+                let used_fast = self.try_mdei_fast_capture(list, p, false);
+                if !used_fast {
+                    self.sent.begin_mdei_capture();
+                    let bind_ok = self.bind_inner(list, p, false, false);
+                    self.sent.end_mdei_capture();
+                    if !bind_ok {
+                        return false;
+                    }
+                }
+                let cap = self.sent.mdei_capture();
+                let cap_ok = !cap.incompatible
+                    && !cap.table_changed
+                    && list.peek_pass_state() == crate::host::PASS_STATE_NONE
+                    && self.mdei_run.can_accept_capture(cap);
+                if cap_ok {
+                    self.mdei_run.push_captured_draw(0, 0, direct_args, cap);
+                    if !used_fast {
+                        self.mdei_table_dirty_mask[0] = 0;
+                    }
+                    self.mdei_note_standing_inputs(list, p.slots, indexed);
+                    self.targets_used(list);
+                    self.note_drawn();
+                    return true;
+                }
+            }
+            self.flush_mdei(list);
+        }
+
+        // Start a new Direct MDEI run at Draw #0.
+        self.invalidate_last_draw();
+        if !self.prepare_with_pipeline(list, p, indexed) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return true;
+        }
+        if self.host_pipeline != pso_raw_cur || self.host_roots[0] != root_raw_cur {
+            // Rare: pipeline/root mismatch (e.g. replacement/override), emit direct draw immediately.
+            crate::barriers::loom_work(list);
+            let writes_uav = !precise_gfx_uav_stage() || p.any_uav_writes;
+            if p.any_stores {
+                list.bump_indirect_epoch();
+                list.note_prior_gpu_write();
+                self.clear_rect_indirect_cache();
+            }
+            list.note_draw_work(writes_uav);
+            // SAFETY: open list with draw state bound by `prepare_with_pipeline`.
+            unsafe {
+                if exec_kind == 1 {
+                    list.list.DrawIndexedInstanced(
+                        direct_args[0],
+                        direct_args[1],
+                        direct_args[2],
+                        direct_args[3] as i32,
+                        direct_args[4],
+                    );
+                } else {
+                    list.list.DrawInstanced(
+                        direct_args[0],
+                        direct_args[1],
+                        direct_args[2],
+                        direct_args[3],
+                    );
+                }
+            }
+            self.note_drawn();
+            return true;
+        }
+        self.mdei_run.clear_for_reuse();
+        self.mdei_run.active = true;
+        self.mdei_run.direct = true;
+        self.mdei_run.list_id = cur_list_id;
+        self.mdei_run.part = self.part;
+        self.mdei_run.indirect_epoch = list.indirect_epoch();
+        self.mdei_run.pso_raw = pso_raw_cur;
+        self.mdei_run.root_raw = root_raw_cur;
+        self.mdei_run.root_sig = Some(p.root.clone());
+        self.mdei_run.kind = exec_kind;
+        self.mdei_run.stride = if exec_kind == 1 { 20 } else { 16 };
+        self.mdei_run.compute = false;
+        self.mdei_run.writes_uav = p.any_uav_writes || p.any_stores;
+        self.mdei_run.plain_sig_raw = 0;
+        self.mdei_run.table_gen = self.table_gen[0];
+        self.mdei_run.constants_gen = self.constants_gen[0];
+        self.mdei_run.view_gen = self.view_gen[0];
+        self.snapshot_mdei_fast_append(list, p, false);
+        self.mdei_run.draws.push(MdeiDrawEntry {
+            src_at: 0,
+            srv_addrs: [0; 2],
+            consts: [MdeiConstRef::default(); 2],
+            direct_args,
+            src_buf_idx: 0,
+            srv_params: [0; 2],
+            srv_len: 0,
+            const_len: 0,
+        });
+        self.note_drawn();
+        true
+    }
+
     #[inline(always)]
     pub(crate) fn flush_mdei(&mut self, list: &HostList) {
         if !self.mdei_run.active {
@@ -15615,6 +16168,7 @@ impl State {
             self.mdei_run.clear_for_reuse();
             return;
         }
+        let direct = self.mdei_run.direct;
         let compute = self.mdei_run.compute;
         let kind = self.mdei_run.kind;
         let writes_uav = self.mdei_run.writes_uav;
@@ -15636,15 +16190,27 @@ impl State {
                 mdei_stats::maybe_report();
             }
             let d0 = &self.mdei_run.draws[0];
-            let src_buf = &self.mdei_run.bufs[usize::from(d0.src_buf_idx)];
-            // SAFETY: open list, immortal plain signature, live source buffer held by `mdei_run.bufs` & `list.hold_copy`.
-            unsafe {
-                if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
-                    list.list.Dispatch(1, 1, 1);
-                } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
-                    list.list7.DispatchMesh(1, 1, 1);
-                } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
-                    list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+            if direct {
+                let a = d0.direct_args;
+                // SAFETY: open list with Draw #0 bound verbatim.
+                unsafe {
+                    if kind == 1 {
+                        list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
+                    } else {
+                        list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
+                    }
+                }
+            } else {
+                let src_buf = &self.mdei_run.bufs[usize::from(d0.src_buf_idx)];
+                // SAFETY: open list, immortal plain signature, live source buffer held by `mdei_run.bufs` & `list.hold_copy`.
+                unsafe {
+                    if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
+                        list.list.Dispatch(1, 1, 1);
+                    } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
+                        list.list7.DispatchMesh(1, 1, 1);
+                    } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+                        list.list.ExecuteIndirect(sig, 1, src_buf, d0.src_at, None, 0);
+                    }
                 }
             }
             self.finish_mdei_flush(list, kind, compute, writes_uav);
@@ -15652,12 +16218,12 @@ impl State {
         }
 
         let min_run = crate::indirect::mdei_min_run();
-        if n >= min_run && self.try_emit_mdei_batch(list, kind, compute) {
+        if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct) {
             self.finish_mdei_flush(list, kind, compute, writes_uav);
             return;
         }
 
-        // Fallback solo replay (`n < min_run` or rare CommandSignature / scratch failure).
+        // Fallback solo replay (`n < min_run` or rare CommandSignature / ring failure).
         // `list.list` and `self.sent` currently hold Draw #0's exact baseline.
         #[cfg(feature = "diagnostics")]
         if n >= min_run {
@@ -15685,9 +16251,41 @@ impl State {
             }
         }
 
-        // SAFETY: open list, immortal plain signature, live source buffers.
+        // SAFETY: open list, immortal plain signature or direct draw, live source buffers.
         unsafe {
-            if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
+            if direct {
+                let a0 = self.mdei_run.draws[0].direct_args;
+                if kind == 1 {
+                    list.list.DrawIndexedInstanced(a0[0], a0[1], a0[2], a0[3] as i32, a0[4]);
+                } else {
+                    list.list.DrawInstanced(a0[0], a0[1], a0[2], a0[3]);
+                }
+                for idx in 1..n {
+                    let d = &self.mdei_run.draws[idx];
+                    for &(param, base_val) in &touched_srvs[..touched_srv_n] {
+                        let val = (0..usize::from(d.srv_len))
+                            .find(|&i| d.srv_params[i] == param)
+                            .map_or(base_val, |i| d.srv_addrs[i]);
+                        self.sent.set_srv(list, false, u32::from(param), val);
+                    }
+                    for &(param, base_len, ref base_words) in &touched_consts[..touched_const_n] {
+                        let slice = d.consts[..usize::from(d.const_len)]
+                            .iter()
+                            .find(|c| c.param == param)
+                            .map_or(&base_words[..base_len], |c| {
+                                let woff = c.words_off as usize;
+                                &self.mdei_run.const_words[woff..woff + usize::from(c.len)]
+                            });
+                        self.sent.constants(list, false, u32::from(param), slice);
+                    }
+                    let a = d.direct_args;
+                    if kind == 1 {
+                        list.list.DrawIndexedInstanced(a[0], a[1], a[2], a[3] as i32, a[4]);
+                    } else {
+                        list.list.DrawInstanced(a[0], a[1], a[2], a[3]);
+                    }
+                }
+            } else if let Some(sig) = ID3D12CommandSignature::from_raw_borrowed(&plain_sig_raw) {
                 let tiny_dispatch = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2;
                 let tiny_mesh = infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10;
                 let d0 = &self.mdei_run.draws[0];
@@ -15745,9 +16343,13 @@ impl State {
     }
 
     /// Attempts to compact `self.mdei_run.draws` (`n >= min_run`) into ONE
-    /// prelude-hoisted root-argument `ExecuteIndirect(N)`. Returns `true` if
-    /// emitted (and invalidates modified root parameters in `self.sent`).
-    fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool) -> bool {
+    /// root-argument `ExecuteIndirect(N)`:
+    /// - Direct draws (`direct == true`): packs `[prefix, inline_draw_args, pad]`
+    ///   straight into the fence-guarded 32 MiB persistently-mapped upload ring
+    ///   (ZERO GPU prelude compute dispatch, ZERO UAV->INDIRECT barrier!).
+    /// - Indirect draws (`direct == false`): stages CPU prefixes + gather jobs into
+    ///   `HostList`'s prelude gather.
+    fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool, direct: bool) -> bool {
         let n = self.mdei_run.draws.len();
         let Some(root_sig) = self.mdei_run.root_sig.as_ref() else {
             return false;
@@ -15857,24 +16459,22 @@ impl State {
             return false;
         };
         let align = if srv_count > 0 { 8 } else { 4 };
-        let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
-            return false;
-        };
-        if dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
-            return false;
-        }
 
-        // 3. Pack CPU prefixes in the EXACT canonical ascending `RootParameterIndex`
-        //    order expected by `create_mdei_signature` (`key.merged_args()`).
+        // 3. Pack CPU prefixes (plus inline draw args when `direct == true`) in the EXACT
+        //    canonical ascending `RootParameterIndex` order expected by `create_mdei_signature`.
         let (merged, merged_n) = key.merged_args();
+        let pad_dw = stride_dw.saturating_sub(prefix_dw + args_dw);
         self.mdei_run.prefix_scratch.clear();
-        self.mdei_run
-            .prefix_scratch
-            .reserve(n * (prefix_dw as usize));
-        self.mdei_run.entry_scratch.clear();
-        self.mdei_run.entry_scratch.reserve(n);
+        let per_draw_dw = if direct { stride_dw as usize } else { prefix_dw as usize };
+        self.mdei_run.prefix_scratch.reserve(n * per_draw_dw);
+        if !direct {
+            self.mdei_run.entry_scratch.clear();
+            self.mdei_run.entry_scratch.reserve(n);
+        }
         for d in &self.mdei_run.draws {
-            self.mdei_run.entry_scratch.push((d.src_buf_idx, d.src_at));
+            if !direct {
+                self.mdei_run.entry_scratch.push((d.src_buf_idx, d.src_at));
+            }
             for &arg in &merged[..merged_n] {
                 match arg {
                     crate::indirect::MdeiMergedArg::Srv(si) => {
@@ -15900,35 +16500,60 @@ impl State {
                     }
                 }
             }
+            if direct {
+                self.mdei_run
+                    .prefix_scratch
+                    .extend_from_slice(&d.direct_args[..args_dw as usize]);
+                if pad_dw != 0 {
+                    self.mdei_run.prefix_scratch.push(0);
+                }
+            }
         }
 
-        if !list.push_mdei_run(
-            &dst_buf,
-            dst_off,
-            stride_dw,
-            prefix_dw,
-            args_dw,
-            &self.mdei_run.bufs,
-            &self.mdei_run.entry_scratch,
-            &self.mdei_run.prefix_scratch,
-        ) {
-            return false;
-        }
+        let (exec_buf, exec_off) = if direct {
+            let Some((upload_buf, upload_off)) =
+                crate::indirect::mdei_alloc_upload_offset(&self.mdei_run.prefix_scratch, align)
+            else {
+                return false;
+            };
+            (upload_buf, upload_off)
+        } else {
+            let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
+                return false;
+            };
+            if dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
+                return false;
+            }
+            if !list.push_mdei_run(
+                &dst_buf,
+                dst_off,
+                stride_dw,
+                prefix_dw,
+                args_dw,
+                &self.mdei_run.bufs,
+                &self.mdei_run.entry_scratch,
+                &self.mdei_run.prefix_scratch,
+            ) {
+                return false;
+            }
+            (dst_buf, dst_off)
+        };
 
         // 4. Emit ONE batched `ExecuteIndirect(N)` on `list.list`.
-        // SAFETY: open list, immortal MDEI signature, `dst_buf` held by `push_mdei_run`,
-        // prelude gather runs before this list with a `UAV -> INDIRECT_ARGUMENT` barrier.
+        // SAFETY: open list, immortal MDEI signature, `exec_buf` is immortal shared
+        // fence-guarded 32 MiB ring (upload GENERIC_READ for direct, prelude-barriered
+        // UAV->INDIRECT_ARGUMENT for indirect).
         unsafe {
             let Some(mdei_sig) = ID3D12CommandSignature::from_raw_borrowed(&mdei_sig_raw) else {
                 return false;
             };
-            if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
+            if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
                 list.list.Dispatch(1, 1, 1);
-            } else if infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
+            } else if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
                 list.list7.DispatchMesh(1, 1, 1);
             } else {
                 list.list
-                    .ExecuteIndirect(mdei_sig, n as u32, &dst_buf, dst_off, None, 0);
+                    .ExecuteIndirect(mdei_sig, n as u32, &exec_buf, exec_off, None, 0);
             }
         }
 

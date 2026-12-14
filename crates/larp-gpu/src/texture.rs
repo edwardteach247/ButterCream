@@ -351,7 +351,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     crate::barriers::loom_work(list);
     crate::list::uses(list, placed, COPY_DEST);
-    list.note_prior_indirect_hazard();
+    // Texture-to-texture alias copy never writes any indirect-argument buffer.
     crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));

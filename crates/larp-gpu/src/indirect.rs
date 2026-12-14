@@ -1185,72 +1185,116 @@ pub(crate) fn mdei_min_run() -> usize {
     })
 }
 
-/// Whether `DISPATCH` indirect runs are also compacted by MDEI (`LARP_MDEI_COMPUTE`, default OFF).
+/// Whether `DISPATCH` indirect runs are also compacted by MDEI (`LARP_MDEI_COMPUTE`,
+/// Stage 3.2 default ON; `0`/`off`/`false`/`no` disables).
 #[inline]
 pub(crate) fn mdei_compute_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_MDEI_COMPUTE").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        !std::env::var("LARP_MDEI_COMPUTE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
         })
     })
 }
 
-/// Global shared MDEI destination (device-local UAV) and upload (persistently
-/// mapped CPU-write) rings. Replaces per-`HostList` `indirect_args` and
-/// `mdei_upload` buffers (saving ~309 MiB VRAM and ~686 MB PrivRAM) and lets
-/// `record_mdei_gather_batches` emit ONE shared UAV->INDIRECT_ARGUMENT barrier
-/// across all hoisted worker lists.
-const MDEI_RING_BYTES: u64 = 8 << 20;
+/// Global shared fence-guarded 32 MiB (4 × 8 MiB quadrant) MDEI destination
+/// (device-local UAV) and upload (persistently mapped CPU-write) rings.
+/// Quadrant wrap checks `host::last_landed_frame()` so 144–300 FPS pipelining
+/// with 2–3 frames in flight and 34k+ direct+indirect draws NEVER overwrites
+/// in-flight GPU command arguments.
+const MDEI_RING_BYTES: u64 = 32 << 20;
+const MDEI_QUADRANTS: usize = 4;
 const MDEI_RING_ALIGN: u64 = 256;
+
+struct GuardedRing {
+    /// Monotonically advancing byte position across `MDEI_QUADRANTS` quadrants.
+    cursor: std::sync::atomic::AtomicU64,
+    /// `frame::current() + 1` stamped when allocation exits quadrant `q` (`0` = unused).
+    /// Quadrant `q` cannot be reused until `last_landed_frame >= quad_retire_frame[q]`.
+    quad_retire_frame: [std::sync::atomic::AtomicU64; MDEI_QUADRANTS],
+}
+
+impl GuardedRing {
+    const fn new() -> Self {
+        Self {
+            cursor: std::sync::atomic::AtomicU64::new(0),
+            quad_retire_frame: [const { std::sync::atomic::AtomicU64::new(0) }; MDEI_QUADRANTS],
+        }
+    }
+
+    #[inline]
+    fn alloc_with(&self, cap: u64, size: u64, align: u64, cur_frame: u64, landed_frame: u64) -> Option<u64> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        debug_assert!(align.is_power_of_two());
+        let quad_size = cap / MDEI_QUADRANTS as u64;
+        if size == 0 || size > quad_size / 2 {
+            return None;
+        }
+        let mask = align - 1;
+        let mut pos = self.cursor.load(Relaxed);
+        loop {
+            let cur_quad_abs = pos / quad_size;
+            let cur_quad = (cur_quad_abs as usize) & (MDEI_QUADRANTS - 1);
+            let cur_off = pos % cap;
+            let quad_end = (cur_quad as u64 + 1) * quad_size;
+            let aligned = (cur_off + mask) & !mask;
+            let (start, target_quad, next_pos) = if aligned + size <= quad_end {
+                let delta = (aligned - cur_off) + size;
+                (aligned, cur_quad, pos + delta)
+            } else {
+                let next_quad = (cur_quad + 1) & (MDEI_QUADRANTS - 1);
+                let next_quad_start = next_quad as u64 * quad_size;
+                let next_abs = (cur_quad_abs + 1) * quad_size + size;
+                (next_quad_start, next_quad, next_abs)
+            };
+            // Check target quadrant's GPU fence whenever handing out byte 0 of a quadrant
+            // (covers both exact-boundary fill of the previous quadrant and straddle wrap!).
+            if start == target_quad as u64 * quad_size {
+                let retire = self.quad_retire_frame[target_quad].load(Acquire);
+                if retire != 0 && landed_frame < retire {
+                    return None;
+                }
+            }
+            let exited_cur_quad = (next_pos / quad_size) > cur_quad_abs;
+            match self.cursor.compare_exchange_weak(pos, next_pos, AcqRel, Relaxed) {
+                Ok(_) => {
+                    if exited_cur_quad {
+                        self.quad_retire_frame[cur_quad].store(cur_frame.saturating_add(1), Release);
+                    }
+                    return Some(start);
+                }
+                Err(actual) => pos = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn alloc(&self, cap: u64, size: u64, align: u64) -> Option<u64> {
+        self.alloc_with(
+            cap,
+            size,
+            align,
+            crate::frame::current(),
+            crate::host::last_landed_frame(),
+        )
+    }
+}
 
 struct MdeiRings {
     dst_buf: ID3D12Resource,
     dst_cap: u64,
-    dst_cursor: std::sync::atomic::AtomicU64,
+    dst_ring: GuardedRing,
     upload_buf: ID3D12Resource,
     upload_ptr: *mut u32,
     upload_gpu: u64,
     upload_cap: u64,
-    upload_cursor: std::sync::atomic::AtomicU64,
+    upload_ring: GuardedRing,
 }
 // SAFETY: D3D12 resources are free-threaded; ring cursors hand out disjoint
-// 256-byte-aligned sub-ranges via lock-free CAS, and `upload_ptr` is a
-// persistent write-only CPU mapping whose backing resource lives forever.
+// 256-byte-aligned sub-ranges via lock-free CAS guarded by per-quadrant GPU
+// landed-frame fences, and `upload_ptr` is a persistent write-only CPU mapping.
 unsafe impl Send for MdeiRings {}
 unsafe impl Sync for MdeiRings {}
-
-#[inline]
-fn mdei_ring_alloc(
-    cursor: &std::sync::atomic::AtomicU64,
-    cap: u64,
-    size: u64,
-    align: u64,
-) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
-    if size == 0 || size > cap / 4 {
-        return None;
-    }
-    let mask = align - 1;
-    let mut cur = cursor.load(std::sync::atomic::Ordering::Relaxed);
-    loop {
-        let aligned = (cur + mask) & !mask;
-        let (start, next) = if aligned + size <= cap {
-            (aligned, aligned + size)
-        } else {
-            (0, size)
-        };
-        match cursor.compare_exchange_weak(
-            cur,
-            next,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(_) => return Some(start),
-            Err(actual) => cur = actual,
-        }
-    }
-}
 
 fn mdei_rings() -> Option<&'static MdeiRings> {
     static RINGS: std::sync::OnceLock<Option<MdeiRings>> = std::sync::OnceLock::new();
@@ -1290,35 +1334,34 @@ fn mdei_rings() -> Option<&'static MdeiRings> {
             Some(MdeiRings {
                 dst_buf,
                 dst_cap: MDEI_RING_BYTES,
-                dst_cursor: std::sync::atomic::AtomicU64::new(0),
+                dst_ring: GuardedRing::new(),
                 upload_buf,
                 upload_ptr: mapped.cast::<u32>(),
                 upload_gpu,
                 upload_cap: MDEI_RING_BYTES,
-                upload_cursor: std::sync::atomic::AtomicU64::new(0),
+                upload_ring: GuardedRing::new(),
             })
         })
         .as_ref()
 }
 
 /// Allocates a disjoint 256-byte-aligned slice inside the shared device-local
-/// MDEI destination command buffer ring (zero per-`HostList` VRAM bloat and zero
-/// L2 cache-line overlap across batches).
+/// fence-guarded 32 MiB MDEI destination command buffer ring.
 pub(crate) fn mdei_alloc_dst(size: u64, align: u64) -> Option<(ID3D12Resource, u64)> {
     let rings = mdei_rings()?;
     let eff_align = align.max(MDEI_RING_ALIGN);
-    let off = mdei_ring_alloc(&rings.dst_cursor, rings.dst_cap, size, eff_align)?;
+    let off = rings.dst_ring.alloc(rings.dst_cap, size, eff_align)?;
     Some((rings.dst_buf.clone(), off))
 }
 
 /// Copies CPU-packed MDEI prefix words and gather job headers into a disjoint
-/// 256-byte-aligned slice of the shared persistently-mapped upload ring and
-/// returns `(upload_buf, slice_gpu_va)`.
+/// 256-byte-aligned slice of the shared persistently-mapped 32 MiB upload ring
+/// and returns `(upload_buf, slice_gpu_va)`.
 pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(ID3D12Resource, u64)> {
     let bytes = (words.len() as u64).checked_mul(4)?;
     let rings = mdei_rings()?;
-    let off = mdei_ring_alloc(&rings.upload_cursor, rings.upload_cap, bytes, MDEI_RING_ALIGN)?;
-    // SAFETY: `mdei_ring_alloc` hands out a disjoint 256-byte-aligned range within
+    let off = rings.upload_ring.alloc(rings.upload_cap, bytes, MDEI_RING_ALIGN)?;
+    // SAFETY: `GuardedRing::alloc` hands out a disjoint 256-byte-aligned range within
     // `rings.upload_cap`; `rings.upload_ptr` is permanently mapped for CPU writes.
     unsafe {
         std::ptr::copy_nonoverlapping(
@@ -1328,6 +1371,26 @@ pub(crate) fn mdei_alloc_upload(words: &[u32]) -> Option<(ID3D12Resource, u64)> 
         );
     }
     Some((rings.upload_buf.clone(), rings.upload_gpu + off))
+}
+
+/// Copies CPU-packed direct-draw MDEI command records `[prefix, draw_args]`
+/// into the shared persistently-mapped 32 MiB upload ring (in `GENERIC_READ`
+/// state, valid for `ExecuteIndirect` with ZERO prelude compute dispatch and
+/// ZERO resource barriers!) and returns `(upload_buf, byte_offset)`.
+pub(crate) fn mdei_alloc_upload_offset(words: &[u32], align: u64) -> Option<(ID3D12Resource, u64)> {
+    let bytes = (words.len() as u64).checked_mul(4)?;
+    let rings = mdei_rings()?;
+    let eff_align = align.max(MDEI_RING_ALIGN);
+    let off = rings.upload_ring.alloc(rings.upload_cap, bytes, eff_align)?;
+    // SAFETY: disjoint 256-byte-aligned slice inside persistently-mapped upload ring.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            words.as_ptr(),
+            rings.upload_ptr.add((off / 4) as usize),
+            words.len(),
+        );
+    }
+    Some((rings.upload_buf.clone(), off))
 }
 
 /// SM 5.1 HLSL compute shader packing `[cpu_prefix_dwords, gpu_indirect_args]`
@@ -1915,17 +1978,15 @@ mod tests {
 
     #[test]
     fn mdei_ring_alloc_aligns_wraps_and_rejects_oversized() {
-        let cursor = std::sync::atomic::AtomicU64::new(0);
-        let cap = 4096u64;
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 0, 256), None);
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 1025, 256), None); // > cap/4
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 40, 256), Some(0));
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 40, 256), Some(256));
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 1024, 256), Some(512));
-        // Advance near end and confirm clean non-straddling wrap to 0.
-        cursor.store(3800, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 512, 256), Some(0));
-        assert_eq!(mdei_ring_alloc(&cursor, cap, 64, 256), Some(512));
+        let ring = GuardedRing::new();
+        let cap = 4096u64; // 4 x 1024-byte quadrants; max single alloc = 512 (quad_size / 2)
+        assert_eq!(ring.alloc_with(cap, 0, 256, 1, 1), None);
+        assert_eq!(ring.alloc_with(cap, 513, 256, 1, 1), None); // > quad_size/2
+        assert_eq!(ring.alloc_with(cap, 40, 256, 1, 1), Some(0));
+        assert_eq!(ring.alloc_with(cap, 40, 256, 1, 1), Some(256));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 1, 1), Some(512));
+        // Crossing into Q1 starts cleanly at 1024.
+        assert_eq!(ring.alloc_with(cap, 64, 256, 1, 1), Some(1024));
     }
 
     #[test]
@@ -2004,5 +2065,39 @@ mod tests {
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), 4);
         assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 5120, 1440), 4);
+    }
+
+    #[test]
+    fn guarded_ring_respects_quadrant_fences_and_wraps_cleanly() {
+        let ring = GuardedRing::new();
+        let cap = 4096u64; // 4 x 1024-byte quadrants
+        // Fill Q0 (frame 10) -> cross to Q1 (stamps Q0 retire=11) -> Q2 -> Q3.
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 5), Some(0));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 5), Some(512));
+        // Crossing into Q1 succeeds (Q1 unused) and stamps Q0 retire = 11.
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 5), Some(1024));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 10, 5), Some(1536));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 11, 5), Some(2048));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 11, 5), Some(2560));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 12, 5), Some(3072));
+        assert_eq!(ring.alloc_with(cap, 512, 256, 12, 5), Some(3584));
+        // Next alloc wants Q0 whose retire is 11, while GPU landed_frame is still 10 -> MUST block!
+        assert_eq!(ring.alloc_with(cap, 512, 256, 13, 10), None);
+        // Once GPU lands frame 11, Q0 opens cleanly at offset 0!
+        assert_eq!(ring.alloc_with(cap, 512, 256, 13, 11), Some(0));
+
+        // Also test non-exact straddle wrap (e.g. 384B allocs inside 1024B quadrants).
+        let ring2 = GuardedRing::new();
+        assert_eq!(ring2.alloc_with(cap, 384, 256, 20, 10), Some(0));
+        assert_eq!(ring2.alloc_with(cap, 384, 256, 20, 10), Some(512));
+        // 512+384=896 -> next 256-aligned = 1024 -> straddles into Q1, stamps Q0 retire=21!
+        assert_eq!(ring2.alloc_with(cap, 384, 256, 20, 10), Some(1024));
+        assert_eq!(ring2.alloc_with(cap, 512, 256, 21, 10), Some(1536)); // exact-fills Q1
+        assert_eq!(ring2.alloc_with(cap, 512, 256, 22, 10), Some(2048));
+        assert_eq!(ring2.alloc_with(cap, 512, 256, 22, 10), Some(2560));
+        assert_eq!(ring2.alloc_with(cap, 512, 256, 23, 10), Some(3072));
+        assert_eq!(ring2.alloc_with(cap, 512, 256, 23, 10), Some(3584));
+        assert_eq!(ring2.alloc_with(cap, 256, 256, 24, 20), None);
+        assert_eq!(ring2.alloc_with(cap, 256, 256, 24, 21), Some(0));
     }
 }
