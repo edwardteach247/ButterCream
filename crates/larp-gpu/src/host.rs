@@ -52,6 +52,39 @@ pub(crate) fn fence_reached(fence: &ID3D12Fence, target: u64) -> bool {
     fence_completed_value(fence) >= target
 }
 
+/// Whether `LARP_UMA` explicitly opted out of AMD APU UMA optimizations.
+pub(crate) fn parse_uma_off(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Cached UMA flag published once `Host::new` resolves `D3D12_FEATURE_ARCHITECTURE1`.
+static HOST_UMA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the live D3D12 host adapter is unified-memory (APU), lock-free once `Host` exists.
+#[inline]
+pub(crate) fn is_uma_if_ready() -> bool {
+    HOST_UMA.load(Ordering::Acquire)
+}
+
+/// Whether the AMD APU UMA optimization stack (`17-revive` `53ba261..8236357`,
+/// GPL-3.0) is active: strictly AMD UMA on native Windows unless `LARP_UMA=0`.
+/// Always `false` on discrete GPUs (zero discrete overhead).
+#[inline]
+pub(crate) fn uma_opt() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    let opted_out = *OFF.get_or_init(|| parse_uma_off(std::env::var("LARP_UMA").ok().as_deref()));
+    !opted_out && is_uma_if_ready() && crate::vendor::vendor() == crate::vendor::AMD && !on_wine()
+}
+
+/// Whether UMA direct write-back L0 uploads are active (`uma_opt()` + GPU upload support).
+#[inline]
+pub(crate) fn wb_uploads() -> bool {
+    uma_opt() && host().is_some_and(|h| h.gpu_upload_supported())
+}
+
 /// Whether the host adapter is an Intel GPU (`VendorId == 0x8086`), native Windows or Wine.
 #[inline]
 pub(crate) fn is_intel_vendor() -> bool {
@@ -4262,6 +4295,7 @@ fn create() -> windows::core::Result<Host> {
         if let Some(ref adapter) = adapter {
             reserve_video_memory(adapter, "startup");
         }
+        HOST_UMA.store(uma.unwrap_or(false), Ordering::Release);
         tracing::info!(uma = uma.unwrap_or(false), "host device: D3D12 device made");
         Ok(Host {
             dynamic_depth_bias,
@@ -22564,6 +22598,8 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // consumers are told when this is dropped, at the function's end,
     // whichever way below the bytes went in.
     let _written = title_dst.then(|| {
+        // Ensure any decommitted GPU-owned WC pages are recommitted before kernel write (`17-revive 8236357`).
+        crate::wcdemand::ensure_committed(dst as usize, len);
         // A title copy carried out in title memory: buffer objects of
         // `crate::bufobj`'s class there leave it.
         crate::bufobj::layer_writes(dst as usize, len);
@@ -23120,6 +23156,7 @@ pub(crate) fn on_wine() -> bool {
 /// wrote), leaving pages that are not mapped alone. Returns whether every byte
 /// was written.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    crate::wcdemand::ensure_committed(dst as usize, len);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // Under Wine, writes into our own process (`NtWriteVirtualMemory`,
@@ -24924,6 +24961,24 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// The host adapter's shared system memory in bytes, or 0 where unknown.
+    pub(crate) fn adapter_shared_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.SharedSystemMemory as u64)
+    }
+
+    /// Effective GPU memory pool: `dedicated + shared / 2` on UMA APUs, else `dedicated`.
+    pub(crate) fn effective_gpu_memory(&self) -> u64 {
+        let dedicated = self.adapter_memory();
+        if self.uma == Some(true) {
+            dedicated.saturating_add(self.adapter_shared_memory() / 2)
+        } else {
+            dedicated
+        }
+    }
+
     /// The resolved host memory architecture (`Some(true)` UMA/APU, `Some(false)` discrete,
     /// `None` unknown) (`#6282`).
     pub(crate) fn uma_classification(&self) -> Option<bool> {
@@ -25312,6 +25367,52 @@ impl Host {
             }
         }
         self.uav_buffer_direct(pool, size).map(|(b, p)| (b, p, true))
+    }
+
+    /// Creates a persistently CPU-mapped `D3D12_HEAP_TYPE_CUSTOM` `WRITE_BACK` `L0`
+    /// buffer for AMD APU UMA direct diff-copy uploads (`17-revive` `1e63a6f`, GPL-3.0).
+    pub(crate) fn uav_buffer_wb_l0(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !uma_opt() {
+            return None;
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            CreationNodeMask: 0,
+            VisibleNodeMask: 0,
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed resource creation on a live D3D12 device.
+        let hr = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut resource,
+            )
+        };
+        let resource = hr.ok().and(resource)?;
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: CPU-accessible custom write-back L0 resource; persistent map.
+        if unsafe { resource.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+            return None;
+        }
+        crate::hostmem::committed(pool, &heap, &resource);
+        Some((resource, mapped.cast()))
     }
 
     /// Committed `D3D12_HEAP_TYPE_GPU_UPLOAD` UAV buffer, persistently mapped

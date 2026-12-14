@@ -750,6 +750,9 @@ pub(crate) fn block_size() -> u64 {
         let env_mb = std::env::var("LARP_TEXHEAP_BLOCK_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok());
+        if env_mb.is_none() && crate::host::uma_opt() {
+            return 16 << 20;
+        }
         let budget = crate::cardmem::figures().map(|f| f.budget);
         let (w, h) = crate::output_mode::selected().unwrap_or((0, 0));
         let pixels = u64::from(w).saturating_mul(u64::from(h));

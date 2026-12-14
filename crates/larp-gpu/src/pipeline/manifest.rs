@@ -303,6 +303,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PSO_PREBIND",
     "GELLHORN_VIDEO_STAGE",
     "GELLHORN_FG_BESIDE",
+    "LARP_UMA",
     "LARP_CLZERO_PTR_LOOP",
     "LARP_THIN_FAR",
 ];

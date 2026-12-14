@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
 
@@ -43,8 +43,12 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Live allocations by address: `(length, interior bytes decommitted via `decommit_owned`)`.
+static LIVE: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// Set once [`decommit_owned`] has ever decommitted a live GPU-owned range on
+/// AMD APU UMA (`17-revive` `8236357`). Keeps [`ensure_committed`] a single
+/// relaxed atomic load on discrete GPUs.
+static EVER_DECOMMITTED: AtomicBool = AtomicBool::new(false);
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -90,8 +94,111 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whole interior pages strictly inside `[at, at + len)` that no neighbouring
+/// live allocation in `live` shares (`17-revive` `8236357`, GPL-3.0).
+fn unshared_interior_pages(
+    live: &BTreeMap<usize, (usize, usize)>,
+    at: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
+    let above = live
+        .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(usize::MAX, |(&a, _)| a);
+    let from = at.next_multiple_of(PAGE).max(below.next_multiple_of(PAGE));
+    let to = ((at + len) & !(PAGE - 1)).min(above & !(PAGE - 1));
+    (from < to).then_some((from, to))
+}
+
+/// On AMD APU UMA: decommits the unshared interior pages of a live GPU-owned
+/// allocation (`wcheap::create_ended`) that has no initial data and is not a
+/// ring buffer so system RAM is not held twice (`17-revive` `8236357`, GPL-3.0).
+pub(crate) fn decommit_owned(start: usize) {
+    if start == 0 || !in_range(start) {
+        return;
+    }
+    let mut live = live();
+    let Some(&(len, given)) = live.get(&start) else {
+        return;
+    };
+    if given != 0 {
+        return;
+    }
+    let Some((from, to)) = unshared_interior_pages(&live, start, len) else {
+        return;
+    };
+    let bytes = to - from;
+    let started = std::time::Instant::now();
+    // SAFETY: whole interior pages of a live GPU-owned allocation in our heap
+    // reservation that no neighbouring allocation shares.
+    let ok = unsafe { VirtualFree(from as *mut _, bytes, MEM_DECOMMIT) } != 0;
+    COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+    if !ok {
+        return;
+    }
+    if keep_on() {
+        kept().mark(from, to, false);
+    }
+    if let Some(entry) = live.get_mut(&start) {
+        entry.1 = bytes;
+    }
+    COUNTS[0].fetch_sub(bytes as u64, Relaxed);
+    EVER_DECOMMITTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Ensures any live allocation overlapping `[start, start + len)` that was
+/// previously decommitted by [`decommit_owned`] is re-committed before a CPU
+/// lock or kernel write touches it (`17-revive` `8236357`, GPL-3.0).
+///
+/// Fast-path on discrete GPUs: a single relaxed atomic load returns immediately.
+#[inline]
+pub(crate) fn ensure_committed(start: usize, len: usize) {
+    if !EVER_DECOMMITTED.load(Relaxed) || len == 0 || !in_range(start) {
+        return;
+    }
+    let end = start.saturating_add(len).min(RANGE[1].load(Relaxed));
+    if end <= start {
+        return;
+    }
+    let mut live = live();
+    let scan_start = live.range(..=start).next_back().map_or(start, |(&a, _)| a);
+    let mut to_commit: Vec<(usize, usize, usize)> = Vec::new();
+    for (&a, &(n, given)) in live.range(scan_start..end) {
+        if a + n > start && given > 0 {
+            to_commit.push((a, n, given));
+        }
+    }
+    if to_commit.is_empty() {
+        return;
+    }
+    let protect = PROTECT.load(Relaxed) as u32;
+    for (a, n, given) in to_commit {
+        let from = a & !(PAGE - 1);
+        let to = (a + n).next_multiple_of(PAGE);
+        let started = std::time::Instant::now();
+        // SAFETY: pages of the heap's reservation; committing committed pages is a no-op.
+        let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, protect) };
+        COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[COMMITS].fetch_add(1, Relaxed);
+        if done.is_null() {
+            COUNTS[3].fetch_add(1, Relaxed);
+            continue;
+        }
+        if keep_on() {
+            kept().mark(from, to, true);
+        }
+        if let Some(entry) = live.get_mut(&a) {
+            entry.1 = 0;
+        }
+        let now = COUNTS[0].fetch_add(given as u64, Relaxed) + given as u64;
+        COUNTS[1].fetch_max(now, Relaxed);
+    }
 }
 
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
@@ -103,7 +210,7 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
+    live.insert(at, (len, 0));
     let keep = keep_on();
     if keep && kept_take(from, to) {
         let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
@@ -136,17 +243,18 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some((len, given)) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
     // What the commit counted and this does not give back stays counted
     // with the neighbours that share it: the figure is pages, not bytes
     // asked for, and a page two allocations share was counted by each.
-    COUNTS[0].fetch_sub(((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))) as u64, Relaxed);
+    let still_counted = ((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))).saturating_sub(given);
+    COUNTS[0].fetch_sub(still_counted as u64, Relaxed);
     if from < to {
         if keep_on() {
             keep_range(&live, from, to);
@@ -362,13 +470,13 @@ fn kept_take(from: usize, to: usize) -> bool {
     k.all(from, to)
 }
 
-fn keep_range(live: &BTreeMap<usize, usize>, from: usize, to: usize) {
+fn keep_range(live: &BTreeMap<usize, (usize, usize)>, from: usize, to: usize) {
     let budget = keep_budget();
     let mut k = kept();
     k.keep(from, to);
     while k.bytes > budget {
         let Some((s, e)) = k.oldest() else { break };
-        if live.range(..e).next_back().is_some_and(|(&a, &n)| (a + n).next_multiple_of(PAGE) > s) {
+        if live.range(..e).next_back().is_some_and(|(&a, &(n, _))| (a + n).next_multiple_of(PAGE) > s) {
             tracing::error!(
                 start = format_args!("{s:#x}"),
                 end = format_args!("{e:#x}"),
@@ -403,5 +511,18 @@ mod tests {
         assert_eq!(k.oldest(), Some((0x8000, 0xa000)));
         assert_eq!(k.oldest(), None);
         assert_eq!(k.bytes, 0);
+    }
+
+    #[test]
+    fn unshared_interior_pages_excludes_partial_and_neighbor_pages() {
+        let mut m = BTreeMap::new();
+        m.insert(0x1000, (0x800, 0)); // below neighbor ending at 0x1800
+        m.insert(0x1800, (0x3000, 0)); // [0x1800, 0x4800) -> interior [0x2000, 0x4000)
+        m.insert(0x4800, (0x1000, 0)); // above neighbor starting at 0x4800
+        assert_eq!(unshared_interior_pages(&m, 0x1800, 0x3000), Some((0x2000, 0x4000)));
+        assert_eq!(unshared_interior_pages(&m, 0x1000, 0x800), None);
+        // Page-aligned allocation gets all its own pages.
+        m.insert(0x10000, (0x4000, 0));
+        assert_eq!(unshared_interior_pages(&m, 0x10000, 0x4000), Some((0x10000, 0x14000)));
     }
 }
