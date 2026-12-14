@@ -115,10 +115,12 @@ impl Title {
         }
     }
 
-    /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
+    /// Where game saves live: `LARP_SAVES_DIR` when set (for sharing saves
+    /// across multiple builds), otherwise `saves` next to persistent local
+    /// storage under the data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
-        self.storage.with_file_name("saves")
+        let env_dir = std::env::var("LARP_SAVES_DIR").ok();
+        saves_path(&self.storage, env_dir.as_deref())
     }
 
     /// The layer's settings file for the title (`crate::settings`): beside
@@ -248,5 +250,30 @@ pub fn use_console_timers() {
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+fn saves_path(storage: &std::path::Path, env_override: Option<&str>) -> PathBuf {
+    if let Some(dir) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(dir)
+    } else {
+        storage.with_file_name("saves")
+    }
+}
+
+#[cfg(test)]
+mod saves_path_tests {
+    use super::saves_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn saves_path_honors_override_or_falls_back_beside_storage() {
+        let storage = Path::new(r"C:\data\7952987A\storage");
+        assert_eq!(saves_path(storage, None), PathBuf::from(r"C:\data\7952987A\saves"));
+        assert_eq!(saves_path(storage, Some("   ")), PathBuf::from(r"C:\data\7952987A\saves"));
+        assert_eq!(
+            saves_path(storage, Some(r"D:\shared-saves")),
+            PathBuf::from(r"D:\shared-saves")
+        );
     }
 }

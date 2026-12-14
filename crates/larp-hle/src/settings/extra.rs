@@ -60,6 +60,53 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "ds_triggers", store: Store::Menu, values: OFF_ON, first: Some("LARP_DS_TRIGGERS") },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
+    Start {
+        key: "panel_style",
+        store: Store::Menu,
+        values: &[("sleek", "Sleek bar"), ("classic", "Classic text")],
+        first: Some("LARP_PANEL_STYLE"),
+    },
+    Start {
+        key: "panel_corner",
+        store: Store::Menu,
+        values: &[
+            ("top-left", "Top left"),
+            ("top-right", "Top right"),
+            ("bottom-left", "Bottom left"),
+            ("bottom-right", "Bottom right"),
+        ],
+        first: Some("LARP_PANEL_CORNER"),
+    },
+    Start {
+        key: "panel_scale",
+        store: Store::Menu,
+        values: &[("100", "100%"), ("75", "75%"), ("125", "125%"), ("150", "150%")],
+        first: Some("LARP_PANEL_SCALE"),
+    },
+    Start {
+        key: "panel_opacity",
+        store: Store::Menu,
+        values: &[("50", "50%"), ("0", "0%"), ("25", "25%"), ("75", "75%"), ("90", "90%")],
+        first: Some("LARP_PANEL_OPACITY"),
+    },
+    Start {
+        key: "panel_color",
+        store: Store::Menu,
+        values: &[
+            ("black", "Black"),
+            ("plum", "Plum"),
+            ("graphite", "Graphite"),
+            ("navy", "Navy"),
+            ("petrol", "Petrol"),
+            ("forest", "Forest"),
+            ("wine", "Wine"),
+            ("violet", "Violet"),
+            ("brown", "Brown"),
+            ("midnight", "Midnight"),
+        ],
+        first: Some("LARP_PANEL_COLOR"),
+    },
+    Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "display_mode",
@@ -151,7 +198,22 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
-    };
+    }
+    .or_else(|| {
+        if !super::sync::enabled() {
+            return None;
+        }
+        let var = o.first.filter(|f| !f.starts_with("--"))?;
+        let raw = std::env::var(var).ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if o.key == "advisor" {
+            return Some(if trimmed == "1" { "0" } else { "1" }.to_owned());
+        }
+        Some(trimmed.to_ascii_lowercase())
+    });
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or(0)
 }
 
@@ -159,7 +221,11 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => {
+            !super::sync::enabled()
+                && std::env::var_os(var).is_some_and(|v| !v.is_empty())
+                && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var)
+        }
         None => false,
     }
 }
@@ -183,6 +249,24 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
+    }
+    s.sync.record(o.key, value);
+    if o.key == "panel_style" {
+        larp_gpu::overlay::perf::set_panel_style(value);
+        println!("settings       menu: panel_style -> {}", name(o.values[to].1));
+        return;
+    }
+    if matches!(
+        o.key,
+        "panel_corner" | "panel_scale" | "panel_opacity" | "panel_color" | "panel_small_detail"
+    ) {
+        larp_gpu::overlay::panels::set(o.key, value);
+        if o.key == "panel_corner" {
+            let (r, b) = larp_gpu::overlay::panels::sides();
+            larp_gpu::overlay::perf::set_corner(r, b);
+        }
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.

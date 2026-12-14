@@ -24,6 +24,7 @@ mod handback;
 mod look;
 mod menu;
 pub mod pause;
+mod sync;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -58,6 +59,8 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    /// Modified while the F10 menu is open and queued to apply in one batch on close.
+    staged: bool,
 }
 
 impl Opt {
@@ -157,6 +160,8 @@ struct State {
     live: bool,
     /// The title's first apply was seen.
     applied: bool,
+    /// Two-way Launcher <-> F10 sync log (`LARP_LAUNCHER_SYNC=1`, `f10-sync.json`).
+    sync: sync::SyncLog,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -861,6 +866,7 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
+    let sync_log = sync::SyncLog::new(&path, sync::enabled());
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -872,6 +878,7 @@ pub fn load(path: PathBuf) {
             env: env(def)
                 .or_else(|| max_setting_env(def))
                 .or_else(|| ultra_high_fps_test_env(def)),
+            staged: false,
         })
         .collect();
     for line in file.strays() {
@@ -903,6 +910,22 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
+        // When two-way Launcher <-> F10 sync is active (`LARP_LAUNCHER_SYNC=1`),
+        // launcher-passed env vars seed the option cleanly without locking it read-only in F10.
+        if sync_log.active()
+            && let Some((ref text, val)) = o.env
+        {
+            if let Some(pick) = parse(o.def, text).or_else(|| {
+                o.def
+                    .choices
+                    .iter()
+                    .position(|c| (c.value - val).abs() < 1e-4)
+                    .map(Some)
+            }) {
+                o.wanted = pick;
+                o.env = None;
+            }
+        }
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -979,6 +1002,7 @@ pub fn load(path: PathBuf) {
         manager: None,
         live: false,
         applied: false,
+        sync: sync_log,
     });
 }
 

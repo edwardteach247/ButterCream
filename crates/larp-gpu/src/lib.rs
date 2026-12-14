@@ -39,7 +39,7 @@ mod aftermath;
 mod allocators;
 mod affinity;
 mod askwhy;
-mod background;
+pub mod background;
 mod bgidle;
 mod cacheprune;
 mod fgresume;
