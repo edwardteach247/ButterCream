@@ -1155,6 +1155,7 @@ impl<'a> Lanes<'a> {
         }
         let mut execs: Vec<Vec<Option<Bool>>> =
             p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
+        let mut exit_exec: Vec<Option<Bool>> = vec![None; p.blocks.len()];
         for n in 0..self.order.len() {
             let b = self.order[n];
             let mut c = if n == 0 { Bool::TRUE } else { Bool::FALSE };
@@ -1167,13 +1168,33 @@ impl<'a> Lanes<'a> {
             }
             self.first[b] = c;
             // EXEC joined at the block's entry holds the lanes that arrive.
+            let mut has_exec_phi = false;
             for phi in &p.blocks[b].phis {
                 if phi.reg == Reg::S(EXEC) {
                     self.active.insert(phi.value);
+                    has_exec_phi = true;
+                } else if p.wave64 && phi.reg == Reg::S(EXEC + 1) {
+                    has_exec_phi = true;
                 }
             }
-            // EXEC where known in this block (read or written so far).
-            let mut now = None;
+            // EXEC where known in this block: propagate across blocks without an EXEC phi
+            // when every predecessor was already visited and exited with the same EXEC mask
+            // (e.g. straight-line code split by an unconditional jump trampoline from `tiles.rs`).
+            let mut now = if n == 0 {
+                Some(Bool::TRUE)
+            } else if !has_exec_phi
+                && !p.blocks[b].preds.is_empty()
+                && p.blocks[b].preds.iter().all(|&q| self.index[q] < n)
+            {
+                let first = exit_exec[p.blocks[b].preds[0]];
+                first.filter(|&e| {
+                    p.blocks[b].preds[1..]
+                        .iter()
+                        .all(|&q| exit_exec[q] == Some(e))
+                })
+            } else {
+                None
+            };
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 if inst.read(Reg::S(EXEC)).is_some() {
                     let e = self.exec(inst);
@@ -1185,6 +1206,7 @@ impl<'a> Lanes<'a> {
                     now = self.masks.get(&k).or(self.other.get(&k)).copied();
                 }
             }
+            exit_exec[b] = now;
             if let Exit::Branch { .. } = p.blocks[b].exit
                 && let Some(last) = p.blocks[b].insts.last()
             {
@@ -2201,5 +2223,44 @@ mod given_tests {
             let padded: Vec<u32> = work[3..3 + len].iter().copied().chain([0]).collect();
             assert!(!seen.none.contains(&padded[..]), "length {len} and a zero");
         }
+    }
+
+    #[test]
+    fn exec_propagates_across_unconditional_trampoline_blocks() {
+        // Mirrors a `tiles.rs` trampoline splitting a block between `v_cmp_eq_u32` (writes VCC)
+        // and `s_and_b32 s10, vcc, s14` (runs before the split block's next EXEC-reading inst):
+        //   0x00: v_cmp_eq_u32 vcc_lo, s0, v0        (0x7D84_0000)
+        //   0x04: s_and_b32 s14, s1, exec_lo         (0x870E_7E01)
+        //   0x08: s_branch +2 (-> 0x14 trampoline)   (0xBF82_0002)
+        //   0x0c: s_and_b32 s10, vcc_lo, s14         (0x870A_0E6A)
+        //   0x10: s_endpgm                           (0xBF81_0000)
+        //   0x14: s_nop 0                            (0xBF80_0000)
+        //   0x18: s_branch -4 (-> 0x0c return)       (0xBF82_FFFC)
+        let words: &[u32] = &[
+            0x7D84_0000,
+            0x870E_7E01,
+            0xBF82_0002,
+            0x870A_0E6A,
+            0xBF81_0000,
+            0xBF80_0000,
+            0xBF82_FFFC,
+        ];
+        let mut code = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            code.extend_from_slice(&w.to_le_bytes());
+        }
+        let p = crate::ir::build(&code, false, 4).expect("build ir");
+        let st = structure(&p).expect("structure");
+        let and_val = p
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .find(|i| i.machine.offset == 0x0c)
+            .and_then(|i| i.write(Reg::S(10)))
+            .expect("s_and_b32 at 0x0c writes s10");
+        assert!(
+            st.active.contains(&and_val),
+            "s10 from s_and_b32 after trampoline jump must stay in st.active"
+        );
     }
 }
