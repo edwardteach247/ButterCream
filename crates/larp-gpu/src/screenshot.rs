@@ -42,10 +42,12 @@ const MODE_NONE: u8 = 0;
 const MODE_FILE: u8 = 1;
 const MODE_PHOTO: u8 = 2;
 const MODE_CLIPBOARD: u8 = 3;
+const MODE_CHECKPOINT: u8 = 4;
 
 static ASKED: AtomicU8 = AtomicU8::new(MODE_NONE);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+static CHECKPOINT_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
 static JOB_READY: Condvar = Condvar::new();
 static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
@@ -93,6 +95,17 @@ pub fn ask_photo() -> PathBuf {
 /// Shift+2: copy next frame to Windows clipboard (`CF_DIB`).
 pub fn ask_clipboard() {
     ask_mode(MODE_CLIPBOARD, "Shift+2 clipboard");
+}
+
+/// Non-blocking visual verification checkpoint: saves the next presented frame directly
+/// to `path` via the async `larp-screenshot` fence thread (ZERO GPU drain / sync stall!).
+pub fn ask_checkpoint(path: PathBuf) {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        tracing::debug!(path = %path.display(), "screenshot: checkpoint skipped (previous shot in progress)");
+        return;
+    }
+    *CHECKPOINT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    ASKED.store(MODE_CHECKPOINT, Ordering::Release);
 }
 
 /// Checks and claims any pending screenshot request for the frame being presented.
@@ -270,27 +283,40 @@ fn save(job: Job) {
         return;
     }
 
-    let folder = if mode == MODE_PHOTO {
-        photo_folder()
+    let (png, jxr, show_banner) = if mode == MODE_CHECKPOINT {
+        let Some(target) = CHECKPOINT_PATH.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        if let Some(parent) = target.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(error = %e, folder = %parent.display(), "screenshot: cannot create checkpoint folder");
+            return;
+        }
+        let jxr = target.with_extension("jxr");
+        (target, jxr, false)
     } else {
-        FOLDER
-            .get()
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from("screenshots"))
+        let folder = if mode == MODE_PHOTO {
+            photo_folder()
+        } else {
+            FOLDER
+                .get()
+                .cloned()
+                .unwrap_or_else(|| PathBuf::from("screenshots"))
+        };
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            tracing::warn!(error = %e, folder = %folder.display(), "screenshot: cannot create folder");
+            return;
+        }
+        let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+        // SAFETY: fills local time struct.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+        let prefix = if mode == MODE_PHOTO { "photo" } else { "larp" };
+        let stem = free_stem(&stem(prefix, &now), |s| {
+            ["png", "jxr"].iter().any(|ext| folder.join(format!("{s}.{ext}")).exists())
+        });
+        (folder.join(format!("{stem}.png")), folder.join(format!("{stem}.jxr")), true)
     };
-    if let Err(e) = std::fs::create_dir_all(&folder) {
-        tracing::warn!(error = %e, folder = %folder.display(), "screenshot: cannot create folder");
-        return;
-    }
-    let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-    // SAFETY: fills local time struct.
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
-    let prefix = if mode == MODE_PHOTO { "photo" } else { "larp" };
-    let stem = free_stem(&stem(prefix, &now), |s| {
-        ["png", "jxr"].iter().any(|ext| folder.join(format!("{s}.{ext}")).exists())
-    });
-    let png = folder.join(format!("{stem}.png"));
-    let jxr = folder.join(format!("{stem}.jxr"));
     let factory = match wic() {
         Ok(factory) => factory,
         Err(e) => {
@@ -329,7 +355,9 @@ fn save(job: Job) {
     match (png_saved, jxr_saved) {
         (true, None) => {
             tracing::info!(path = %png.display(), width = size[0], height = size[1], "screenshot saved");
-            show_note(if mode == MODE_PHOTO { "Photo saved" } else { "Screenshot saved" });
+            if show_banner {
+                show_note(if mode == MODE_PHOTO { "Photo saved" } else { "Screenshot saved" });
+            }
         }
         (true, Some(true)) => {
             tracing::info!(

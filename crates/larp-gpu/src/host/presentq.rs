@@ -1,4 +1,5 @@
-//! `LARP_PRESENT_QUEUE=1` (opt-in, off by default): dedicated direct queue
+//! `LARP_PRESENT_QUEUE` (default `auto`: live when Frame Generation is active,
+//! else off; set `1`/`verify`/`0` to override): dedicated direct queue
 //! for swap-chain `Present` (part `present`) and optionally a third direct
 //! queue for first-fill texture event uploads (part `own`).
 //!

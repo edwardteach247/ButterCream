@@ -62,7 +62,10 @@ use crate::object::This;
 /// hooks live for F10 toggling).
 pub fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_UPSCALER_UNHOOK").as_deref() != Ok("1"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_UPSCALER_UNHOOK").as_deref() != Ok("1")
+            && crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::Off
+    })
 }
 
 /// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, DLSS Ray Reconstruction, Intel XeSS.

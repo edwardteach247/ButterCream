@@ -1,5 +1,6 @@
-//! The title's WASAPI stream, hooked in-process for opt-in `LARP_AUDIO_LOCK`
-//! and `LARP_AUDIO_DEVICE_MS` (nothing here runs unless one of them is set).
+//! The title's WASAPI stream, hooked in-process (default ON for automatic WASAPI
+//! recovery via `LARP_AUDIO_WASAPI_HOOK=0` opt-out, plus opt-in `LARP_AUDIO_LOCK`
+//! and `LARP_AUDIO_DEVICE_MS`).
 //!
 //! A background probe thread creates one temporary shared-mode render client,
 //! pins the DLL holding the COM vtables, and patches `IAudioClient`

@@ -135,11 +135,20 @@ struct Recorder {
     auto_exit: bool,
     last_seq: u32,
     written: bool,
+    profile_scene: Option<String>,
+    profile_active: bool,
     events: Vec<PhaseEvent>,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDER: OnceLock<Mutex<Recorder>> = OnceLock::new();
+static PROFILE_TRIGGER: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the host `F11` profiler toggle callback (`larp_hle::profile::key`)
+/// so `LARP_BENCH_PROFILE_SCENE=<scene_id>` can trigger an automated capture on a target scene.
+pub fn set_profile_trigger(cb: fn()) {
+    let _ = PROFILE_TRIGGER.set(cb);
+}
 
 fn c_str_bytes(buf: &[u8]) -> String {
     let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -201,12 +210,18 @@ pub fn init(tour_path: &Path, phases_out: PathBuf, auto_exit: bool) -> Result<()
         copy_c_str(&mut s.tour_path, &tour_str);
     }
 
+    let profile_scene = std::env::var("LARP_BENCH_PROFILE_SCENE")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("0") && !s.eq_ignore_ascii_case("off"));
     let _ = RECORDER.set(Mutex::new(Recorder {
         tour_path: tour_str.clone(),
         phases_out: phases_out.clone(),
         auto_exit,
         last_seq: 0,
         written: false,
+        profile_scene,
+        profile_active: false,
         events: Vec::new(),
     }));
     ACTIVE.store(true, Ordering::Release);
@@ -258,6 +273,8 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
 
     let ev = snapshot_share(share, seq, now_unix_ms);
     let phase = ev.phase;
+    let scene_id = ev.scene_id.clone();
+    let scene_idx = ev.scene_index;
     tracing::info!(
         seq = ev.seq,
         scene = %ev.scene_id,
@@ -273,6 +290,37 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
         "bench_ipc: phase transition"
     );
     rec.events.push(ev);
+
+    // Zero-stall async checkpoint screenshot on entering SteadyHold (or CameraPan for pan-only scenes).
+    if matches!(phase, BenchPhase::SteadyHold)
+        && crate::capture::checkpoint_mode()
+        && let Some(dir) = crate::capture::output_folder()
+    {
+        let safe_id: String = scene_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let path = dir.join(format!("scene-{scene_idx:02}-{safe_id}.png"));
+        crate::screenshot::ask_checkpoint(path);
+    }
+
+    // Automated F11 profiler trigger for `LARP_BENCH_PROFILE_SCENE=<scene_id|*>`.
+    let mut toggle_profile = false;
+    if let Some(target) = rec.profile_scene.as_deref() {
+        let matches_scene = target == "*" || scene_id.eq_ignore_ascii_case(target);
+        if matches_scene && phase == BenchPhase::SteadyHold && !rec.profile_active {
+            rec.profile_active = true;
+            toggle_profile = true;
+        } else if rec.profile_active
+            && matches!(phase, BenchPhase::SetupEnv | BenchPhase::TourComplete | BenchPhase::Error)
+        {
+            rec.profile_active = false;
+            toggle_profile = true;
+        }
+    }
+    if toggle_profile && let Some(cb) = PROFILE_TRIGGER.get() {
+        cb();
+    }
 
     if matches!(phase, BenchPhase::TourComplete | BenchPhase::Error) && !rec.written {
         write_phases_json(&rec);
