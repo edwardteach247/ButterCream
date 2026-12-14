@@ -348,16 +348,23 @@ pub(crate) fn is_direct() -> bool {
 const COPY_MASK_FH: u8 = 1 << 0;
 const COPY_MASK_OTHER: u8 = 1 << 1;
 
+/// Copy-queue fence sentinel values for asymmetric Dekker synchronization:
+/// - `< FENCE_BLOCKED_UNFLUSHED`: idle (`0`) or signaled copy-queue fence value.
+/// - `FENCE_BLOCKED_UNFLUSHED` (`u64::MAX - 1`): fallback active, `FlushProcessWriteBuffers()` in progress.
+/// - `FENCE_BLOCKED_FLUSHED` (`u64::MAX`): fallback active and all core store buffers already drained.
+const FENCE_BLOCKED_UNFLUSHED: u64 = u64::MAX - 1;
+const FENCE_BLOCKED_FLUSHED: u64 = u64::MAX;
+
 /// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
-/// touching verified Frame Heaps 1–3 (`0` = idle, `u64::MAX` = queued or
-/// unsignaled). Checked by selective Frame Heap 1–3 direct ReBAR writes even
-/// while `ahead::is_outstanding()`, and by general direct ReBAR writes.
+/// touching verified Frame Heaps 1–3 (`0` = idle, `>= FENCE_BLOCKED_UNFLUSHED` =
+/// queued or unsignaled). Checked by selective Frame Heap 1–3 direct ReBAR writes
+/// even while `ahead::is_outstanding()`, and by general direct ReBAR writes.
 static FRAME_HEAP_COPY_FENCE: AtomicU64 = AtomicU64::new(0);
 /// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
 /// touching non-Frame-Heap ranges (`TransientPool`, `Material`, `RecordPool`,
-/// `InstanceLists`, `gpupool`, `<3`-buffered heaps; `0` = idle, `u64::MAX` =
-/// queued or unsignaled). Never stalls verified Frame Heap 1–3 selective ReBAR
-/// writes while `ahead::is_outstanding()`.
+/// `InstanceLists`, `gpupool`, `<3`-buffered heaps; `0` = idle,
+/// `>= FENCE_BLOCKED_UNFLUSHED` = queued or unsignaled). Never stalls verified
+/// Frame Heap 1–3 selective ReBAR writes while `ahead::is_outstanding()`.
 static OTHER_COPY_FENCE: AtomicU64 = AtomicU64::new(0);
 /// Monotonic generations bumped on copy-queue fallback per domain while
 /// `DIRECT_PTR != 0`, preventing an older [`copy_signaled`] from overwriting a
@@ -874,7 +881,7 @@ fn fence_idle(fence: &AtomicU64) -> bool {
     if target == 0 {
         return true;
     }
-    if target == u64::MAX {
+    if target >= FENCE_BLOCKED_UNFLUSHED {
         return false;
     }
     if crate::host::copy_completed_at_least(target) {
@@ -882,6 +889,39 @@ fn fence_idle(fence: &AtomicU64) -> bool {
         return true;
     }
     false
+}
+
+/// Arms a domain copy fence for fallback copy-queue ingestion without issuing
+/// redundant `FlushProcessWriteBuffers()` IPIs when the domain fence is already
+/// blocked and flushed (`FENCE_BLOCKED_FLUSHED`).
+///
+/// Returns:
+/// - `0`: fence is already `FENCE_BLOCKED_FLUSHED` (no IPI needed);
+/// - `1`: caller transitioned `< FENCE_BLOCKED_UNFLUSHED -> FENCE_BLOCKED_UNFLUSHED`
+///   and MUST issue `FlushProcessWriteBuffers()` then promote to `FENCE_BLOCKED_FLUSHED`;
+/// - `2`: another thread is currently executing the IPI for `FENCE_BLOCKED_UNFLUSHED`.
+#[inline]
+fn arm_fallback_fence(fence: &AtomicU64, epoch: &AtomicU64, lockless: bool) -> u8 {
+    epoch.fetch_add(1, Ordering::AcqRel);
+    if !lockless {
+        fence.store(FENCE_BLOCKED_FLUSHED, Ordering::SeqCst);
+        return 0;
+    }
+    loop {
+        let cur = fence.load(Ordering::Acquire);
+        if cur == FENCE_BLOCKED_FLUSHED {
+            return 0;
+        }
+        if cur == FENCE_BLOCKED_UNFLUSHED {
+            return 2;
+        }
+        if fence
+            .compare_exchange(cur, FENCE_BLOCKED_UNFLUSHED, Ordering::SeqCst, Ordering::Acquire)
+            .is_ok()
+        {
+            return 1;
+        }
+    }
 }
 
 #[inline]
@@ -1650,7 +1690,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                 )
             };
             let fh_idle = fh_target == 0
-                || (fh_target != u64::MAX && crate::host::copy_completed_at_least(fh_target));
+                || (fh_target < FENCE_BLOCKED_UNFLUSHED && crate::host::copy_completed_at_least(fh_target));
             // Re-verify `ahead::is_outstanding()`, selective Frame Heap range,
             // and domain copy fence(s) AFTER entering `DirectFlight` (Dekker!).
             let can_direct = if fh_only {
@@ -1659,7 +1699,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                     && is_safe_frame_heap_ahead_range(from, to, event)
             } else {
                 let other_idle = other_target == 0
-                    || (other_target != u64::MAX && crate::host::copy_completed_at_least(other_target));
+                    || (other_target < FENCE_BLOCKED_UNFLUSHED && crate::host::copy_completed_at_least(other_target));
                 if !crate::queue::ahead::is_outstanding() && fh_idle && other_idle {
                     true
                 } else {
@@ -1783,23 +1823,54 @@ pub fn written(address: usize, len: usize, event: Event) {
         };
         if has_direct && fallback_mask != 0 {
             // Dekker handshake OUTSIDE `FEED.lock()`: bump ONLY the touched
-            // domain generation(s), block new direct writes ONLY in the touched
-            // domain(s), and drain only conflicting direct-write counters
-            // without holding `FEED.lock()`.
-            if fallback_mask & COPY_MASK_FH != 0 {
-                FRAME_HEAP_COPY_GEN.fetch_add(1, Ordering::Relaxed);
-                FRAME_HEAP_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
-            }
-            if fallback_mask & COPY_MASK_OTHER != 0 {
-                OTHER_COPY_GEN.fetch_add(1, Ordering::Relaxed);
-                OTHER_COPY_FENCE.store(u64::MAX, Ordering::SeqCst);
-            }
-            if lockless_direct_enabled() {
+            // domain generation(s), transition each touched fence to
+            // `FENCE_BLOCKED_UNFLUSHED`, fire `FlushProcessWriteBuffers()` ONLY
+            // on an actual `< FENCE_BLOCKED_UNFLUSHED -> FENCE_BLOCKED_UNFLUSHED`
+            // transition (at most once per copy batch instead of once per
+            // announcement!), then promote to `FENCE_BLOCKED_FLUSHED`.
+            let lockless = lockless_direct_enabled();
+            let fh_state = if fallback_mask & COPY_MASK_FH != 0 {
+                arm_fallback_fence(&FRAME_HEAP_COPY_FENCE, &FRAME_HEAP_COPY_GEN, lockless)
+            } else {
+                0
+            };
+            let other_state = if fallback_mask & COPY_MASK_OTHER != 0 {
+                arm_fallback_fence(&OTHER_COPY_FENCE, &OTHER_COPY_GEN, lockless)
+            } else {
+                0
+            };
+            if fh_state == 1 || other_state == 1 {
                 #[cfg(windows)]
                 // SAFETY: asymmetric Dekker barrier — forces store buffers on all
                 // active cores of this process to drain before scanning `DIRECT_SLOTS`.
                 unsafe {
                     windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
+                }
+                if fh_state == 1 {
+                    let _ = FRAME_HEAP_COPY_FENCE.compare_exchange(
+                        FENCE_BLOCKED_UNFLUSHED,
+                        FENCE_BLOCKED_FLUSHED,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                }
+                if other_state == 1 {
+                    let _ = OTHER_COPY_FENCE.compare_exchange(
+                        FENCE_BLOCKED_UNFLUSHED,
+                        FENCE_BLOCKED_FLUSHED,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            if fh_state == 2 || other_state == 2 {
+                let mut flush_spins = 0u32;
+                while (fh_state == 2
+                    && FRAME_HEAP_COPY_FENCE.load(Ordering::Acquire) == FENCE_BLOCKED_UNFLUSHED)
+                    || (other_state == 2
+                        && OTHER_COPY_FENCE.load(Ordering::Acquire) == FENCE_BLOCKED_UNFLUSHED)
+                {
+                    wait_backoff(&mut flush_spins);
                 }
             }
             let wait_fh = fallback_mask & COPY_MASK_FH != 0;
@@ -1816,9 +1887,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         let held = std::time::Instant::now();
         if has_direct && fallback_mask != 0 {
             let fh_cleared = (fallback_mask & COPY_MASK_FH != 0)
-                && FRAME_HEAP_COPY_FENCE.load(Ordering::Relaxed) != u64::MAX;
+                && FRAME_HEAP_COPY_FENCE.load(Ordering::Relaxed) != FENCE_BLOCKED_FLUSHED;
             let other_cleared = (fallback_mask & COPY_MASK_OTHER != 0)
-                && OTHER_COPY_FENCE.load(Ordering::Relaxed) != u64::MAX;
+                && OTHER_COPY_FENCE.load(Ordering::Relaxed) != FENCE_BLOCKED_FLUSHED;
             if fh_cleared || other_cleared {
                 // A concurrent `copy_signaled()` cleared a touched fence before we
                 // entered `FEED.lock()`; drop lock and re-run Dekker handshake.
@@ -3521,5 +3592,39 @@ mod tests {
         assert_eq!(fh_fence.load(Ordering::Acquire), 55);
         assert_eq!(other_fence.load(Ordering::Acquire), 42);
         assert_eq!(in_send, 0);
+    }
+
+    #[test]
+    fn arm_fallback_fence_elides_redundant_ipis() {
+        let fence = AtomicU64::new(42);
+        let epoch = AtomicU64::new(10);
+
+        // First transition (< UNFLUSHED -> UNFLUSHED) must request exactly ONE IPI (`1`).
+        assert_eq!(arm_fallback_fence(&fence, &epoch, true), 1);
+        assert_eq!(fence.load(Ordering::Acquire), FENCE_BLOCKED_UNFLUSHED);
+        assert_eq!(epoch.load(Ordering::Acquire), 11);
+
+        // Concurrent caller while first IPI is in flight gets `2` (wait, no second IPI).
+        assert_eq!(arm_fallback_fence(&fence, &epoch, true), 2);
+        assert_eq!(epoch.load(Ordering::Acquire), 12);
+
+        // First caller completes IPI and promotes UNFLUSHED -> FLUSHED.
+        assert!(
+            fence
+                .compare_exchange(FENCE_BLOCKED_UNFLUSHED, FENCE_BLOCKED_FLUSHED, Ordering::Release, Ordering::Relaxed)
+                .is_ok()
+        );
+
+        // All subsequent announcements while FLUSHED take the wait-free `0` path (ZERO IPIs!).
+        for _ in 0..100 {
+            assert_eq!(arm_fallback_fence(&fence, &epoch, true), 0);
+        }
+        assert_eq!(fence.load(Ordering::Acquire), FENCE_BLOCKED_FLUSHED);
+
+        // After `copy_signaled` clears the fence back to a signaled value, the next
+        // fallback transitions `< UNFLUSHED -> UNFLUSHED` again (`1`).
+        fence.store(99, Ordering::Release);
+        assert_eq!(arm_fallback_fence(&fence, &epoch, true), 1);
+        assert_eq!(fence.load(Ordering::Acquire), FENCE_BLOCKED_UNFLUSHED);
     }
 }
