@@ -249,6 +249,11 @@ struct Key {
     flags: i32,
 }
 
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` (`0x400`, Agility SDK 1.616+): added
+/// transparently inside `d3d12ma/shim.cpp` during `CreatePlacedResource`, so
+/// `ID3D12Resource::GetDesc().Flags` carries it while the caller's `desc` does not.
+const USE_TIGHT_ALIGNMENT_FLAG: i32 = 0x400;
+
 fn key(d: &D3D12_RESOURCE_DESC) -> Key {
     Key {
         dim: d.Dimension.0,
@@ -258,7 +263,7 @@ fn key(d: &D3D12_RESOURCE_DESC) -> Key {
         mips: d.MipLevels,
         format: d.Format.0,
         samples: d.SampleDesc.Count,
-        flags: d.Flags.0,
+        flags: d.Flags.0 & !USE_TIGHT_ALIGNMENT_FLAG,
     }
 }
 
@@ -1023,5 +1028,24 @@ mod tests {
         for (idx, shard) in shards.iter().enumerate() {
             assert_eq!(!shard.is_empty(), (mask & (1u64 << idx)) != 0);
         }
+    }
+
+    #[test]
+    fn key_masks_tight_alignment_flag() {
+        let mut plain = D3D12_RESOURCE_DESC::default();
+        plain.Dimension = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        plain.Width = 256;
+        plain.Height = 256;
+        plain.DepthOrArraySize = 1;
+        plain.MipLevels = 5;
+        plain.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_BC7_UNORM;
+        plain.SampleDesc.Count = 1;
+        plain.Flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(0);
+
+        let mut tight = plain;
+        tight.Flags = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS(USE_TIGHT_ALIGNMENT_FLAG);
+
+        assert_eq!(key(&plain), key(&tight));
+        assert_eq!(key(&tight).flags, 0);
     }
 }

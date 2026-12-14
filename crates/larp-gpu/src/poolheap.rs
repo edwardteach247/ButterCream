@@ -485,7 +485,7 @@ fn ensure_layout(s: &mut State, range: (usize, usize), placement: u64) -> Option
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
-    if !crate::cardmem::share_pool() {
+    if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -593,6 +593,16 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             twin: m.twin,
         });
     }
+    let own_total: u64 = ones.iter().map(|o| o.size).sum();
+    let budget = crate::cardmem::figures().map(|f| f.budget);
+    if !crate::cardmem::share_pool_of(own_total, budget) {
+        tracing::debug!(
+            own_mb = own_total >> 20,
+            budget_mb = budget.map_or(0, |b| b >> 20),
+            "alias pool: pool stays under 25% of budget; keeping private host copies (#6272)"
+        );
+        return Err(Why::NoHeap);
+    }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     let mut common: Vec<Vec<u64>> = vec![vec![0; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -607,50 +617,79 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
     }
     let limit_overlap = alias_overlap_limit();
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it (and, when `LARP_ALIAS_OVERLAP_LIMIT` is on, overlaps by no more
-    // host bytes than the title's shared physical bytes allow).
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
     let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| {
-                there.iter().all(|&(from, to, j)| {
-                    if to <= at || from >= at + one.size {
-                        return true;
-                    }
-                    if !shares[i][j] {
-                        return false;
-                    }
-                    // PR #443 (01-vodka f66e98a, rison1337): keep partially overlapping
-                    // shoreline RGBA32F UAV and R11G11B10_FLOAT RT+UAV strictly disjoint
-                    // so incompatible opaque D3D12 layouts never leave blue water fringes.
-                    if incompatible_float_alias((&one.desc, one.bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
-                        return false;
-                    }
-                    if !limit_overlap {
-                        return true;
-                    }
-                    let overlap = to.min(at + one.size) - from.max(at);
-                    overlap <= allowed_overlap(common[i][j], one.bytes, one.size, ones[j].bytes, ones[j].size)
+    if limit_overlap {
+        // Overlap-limited packer: checks exact host byte overlap <= allowed_overlap().
+        let mut order: Vec<usize> = (0..ones.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+        for &i in &order {
+            let one = &ones[i];
+            let there = &mut placed[one.heap];
+            let at = ends[one.heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| {
+                    there.iter().all(|&(from, to, j)| {
+                        if to <= at || from >= at + one.size {
+                            return true;
+                        }
+                        if !shares[i][j] {
+                            return false;
+                        }
+                        if incompatible_float_alias((&one.desc, one.bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
+                            return false;
+                        }
+                        let overlap = to.min(at + one.size) - from.max(at);
+                        overlap <= allowed_overlap(common[i][j], one.bytes, one.size, ones[j].bytes, ones[j].size)
+                    })
                 })
-            })
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
+                .unwrap_or(0);
+            offsets[i] = at;
+            there.push((at, at + one.size, i));
+            let end = at + one.size;
+            let ends = &mut ends[one.heap];
+            if let Err(spot) = ends.binary_search(&end) {
+                ends.insert(spot, end);
+            }
+        }
+    } else {
+        // `18-larpcity-neo` O(n)-per-member BitMatrix packer (`FirstFit` default, or
+        // `LARP_POOLHEAP_FIT=smallest` portfolio with `BestFitGap` + `heavy_clique` +
+        // weighted DSATUR + vertex/chain promotion). Preserves `#443` `incompatible_float_alias`.
+        let smallest = poolheap_fit_smallest();
+        for heap_idx in 0..heaps_n {
+            let of: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == heap_idx).collect();
+            let m = of.len();
+            if m == 0 {
+                continue;
+            }
+            let items: Vec<(u64, u64)> = of.iter().map(|&i| (ones[i].size, ones[i].alignment)).collect();
+            let mut conflict = BitMatrix::new(m);
+            for a in 0..m {
+                let ia = of[a];
+                for b in (a + 1)..m {
+                    let ib = of[b];
+                    let apart = !shares[ia][ib]
+                        || incompatible_float_alias(
+                            (&ones[ia].desc, ones[ia].bytes),
+                            (&ones[ib].desc, ones[ib].bytes),
+                            common[ia][ib],
+                        );
+                    if apart {
+                        conflict.set(a, b);
+                        conflict.set(b, a);
+                    }
+                }
+            }
+            let at = pack_heap_bitmatrix(&items, &conflict, smallest);
+            for a in 0..m {
+                let i = of[a];
+                offsets[i] = at[a];
+                placed[heap_idx].push((at[a], at[a] + ones[i].size, i));
+            }
         }
     }
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
@@ -829,7 +868,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
-fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
+pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
@@ -855,6 +894,342 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     // SAFETY: one description, its one list of `count` formats.
     let info = unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), None) };
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
+}
+
+// --- 18-larpcity-neo BitMatrix + O(n) FirstFit/BestFitGap + DSATUR/Clique packer ---
+
+fn poolheap_fit_smallest() -> bool {
+    static SMALLEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALLEST.get_or_init(|| {
+        std::env::var("LARP_POOLHEAP_FIT")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("smallest"))
+    })
+}
+
+struct BitMatrix {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl BitMatrix {
+    fn new(n: usize) -> Self {
+        let words = n.div_ceil(64);
+        Self { words, bits: vec![0; n * words] }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, j: usize) {
+        self.bits[i * self.words + (j >> 6)] |= 1u64 << (j & 63);
+    }
+
+    #[inline]
+    fn test(&self, i: usize, j: usize) -> bool {
+        (self.bits[i * self.words + (j >> 6)] >> (j & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn row(&self, i: usize) -> &[u64] {
+        let start = i * self.words;
+        &self.bits[start..start + self.words]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TakenSpan {
+    from: u64,
+    to: u64,
+    item: u32,
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    placed: Vec<TakenSpan>,
+    apart: Vec<TakenSpan>,
+    ends: Vec<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FitMode {
+    FirstFit,
+    BestFitGap,
+}
+
+fn eval_order(
+    mode: FitMode,
+    items: &[(u64, u64)],
+    conflict: &BitMatrix,
+    order: &[u32],
+    at: &mut [u64],
+    s: &mut EvalScratch,
+) -> u64 {
+    s.placed.clear();
+    if s.placed.capacity() < order.len() {
+        s.placed.reserve(order.len() - s.placed.capacity());
+    }
+    s.apart.resize(order.len(), TakenSpan { from: 0, to: 0, item: 0 });
+    s.ends.clear();
+    s.ends.push(0);
+    let mut top = 0u64;
+    for &i in order {
+        let (size, align) = items[i as usize];
+        let row = conflict.row(i as usize);
+        let mut apart_n = 0usize;
+        for &t in &s.placed {
+            s.apart[apart_n] = t;
+            apart_n += ((row[(t.item as usize) >> 6] >> (t.item & 63)) & 1) as usize;
+        }
+        let pow2 = align.is_power_of_two();
+        let mask = align.saturating_sub(1);
+        let mut below = 0usize;
+        let mut reach = 0u64;
+        let mut best = 0u64;
+        let mut best_gap = u64::MAX;
+        let mut found = false;
+        for &end in &s.ends {
+            let candidate = if pow2 { (end + mask) & !mask } else { end.next_multiple_of(align.max(1)) };
+            while below < apart_n && s.apart[below].from < candidate + size {
+                reach = reach.max(s.apart[below].to);
+                below += 1;
+            }
+            if reach > candidate {
+                continue;
+            }
+            if mode == FitMode::FirstFit {
+                best = candidate;
+                break;
+            } else {
+                let gap = if below < apart_n { s.apart[below].from - (candidate + size) } else { u64::MAX };
+                if !found || gap < best_gap {
+                    best = candidate;
+                    best_gap = gap;
+                    found = true;
+                }
+            }
+        }
+        at[i as usize] = best;
+        let t = TakenSpan { from: best, to: best + size, item: i };
+        let pos = s.placed.partition_point(|x| x.from <= t.from);
+        s.placed.insert(pos, t);
+        if let Err(spot) = s.ends.binary_search(&t.to) {
+            s.ends.insert(spot, t.to);
+        }
+        top = top.max(t.to);
+    }
+    top
+}
+
+fn heavy_clique(items: &[(u64, u64)], conflict: &BitMatrix, by_size: &[u32]) -> (u64, Vec<u32>) {
+    const SEEDS: usize = 64;
+    let n = items.len();
+    let words = conflict.words;
+    let mut best_bytes = 0u64;
+    let mut best_items = Vec::new();
+    let mut open = vec![0u64; words];
+    for &seed in by_size.iter().take(SEEDS.min(n)) {
+        let mut bytes = items[seed as usize].0;
+        let mut clique = vec![seed];
+        open.copy_from_slice(conflict.row(seed as usize));
+        loop {
+            let mut pick = n;
+            for k in 0..words {
+                let mut bits = open[k];
+                while bits != 0 {
+                    let j = k * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if pick == n || items[j].0 > items[pick].0 {
+                        pick = j;
+                    }
+                }
+            }
+            if pick == n {
+                break;
+            }
+            bytes += items[pick].0;
+            clique.push(pick as u32);
+            let row = conflict.row(pick);
+            for k in 0..words {
+                open[k] &= row[k];
+            }
+        }
+        if bytes > best_bytes {
+            best_bytes = bytes;
+            best_items = clique;
+        }
+    }
+    (best_bytes, best_items)
+}
+
+fn dsatur_order(items: &[(u64, u64)], conflict: &BitMatrix, mut left: Vec<u64>) -> Vec<u32> {
+    let n = items.len();
+    let mut sat = vec![0u64; n];
+    let mut taken = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mut pick = n;
+        for j in 0..n {
+            if taken[j] {
+                continue;
+            }
+            if pick == n
+                || sat[j] > sat[pick]
+                || (sat[j] == sat[pick]
+                    && (left[j] > left[pick] || (left[j] == left[pick] && items[j].0 > items[pick].0)))
+            {
+                pick = j;
+            }
+        }
+        taken[pick] = true;
+        order.push(pick as u32);
+        let row = conflict.row(pick);
+        for (k, &word) in row.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let j = k * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                sat[j] += items[pick].0;
+                left[j] = left[j].saturating_sub(items[pick].0);
+            }
+        }
+    }
+    order
+}
+
+fn promoted(order: &[u32], first: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(order.len());
+    out.extend_from_slice(first);
+    for &i in order {
+        if !first.contains(&i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn pack_heap_bitmatrix(items: &[(u64, u64)], conflict: &BitMatrix, smallest: bool) -> Vec<u64> {
+    let n = items.len();
+    let mut best_at = vec![0u64; n];
+    if n == 0 {
+        return best_at;
+    }
+    let mut scratch = EvalScratch::default();
+    let mut by_size: Vec<u32> = (0..n as u32).collect();
+    by_size.sort_by_key(|&i| (std::cmp::Reverse(items[i as usize].0), i));
+    let reference = eval_order(FitMode::FirstFit, items, conflict, &by_size, &mut best_at, &mut scratch);
+    if !smallest {
+        return best_at;
+    }
+    let mut best_top = reference;
+    let (bound, mut clique_first) = heavy_clique(items, conflict, &by_size);
+    if best_top <= bound {
+        return best_at;
+    }
+    let mut best_order = by_size.clone();
+    let mut best_mode = FitMode::FirstFit;
+    let mut trial_at = vec![0u64; n];
+    let mut attempt = |order: &[u32], mode: FitMode, best_top: &mut u64, best_at: &mut Vec<u64>, best_order: &mut Vec<u32>, best_mode: &mut FitMode, trial_at: &mut Vec<u64>| {
+        let top = eval_order(mode, items, conflict, order, trial_at, &mut scratch);
+        if top < *best_top {
+            *best_top = top;
+            best_at.copy_from_slice(trial_at);
+            best_order.clear();
+            best_order.extend_from_slice(order);
+            *best_mode = mode;
+        }
+    };
+    attempt(&by_size, FitMode::BestFitGap, &mut best_top, &mut best_at, &mut best_order, &mut best_mode, &mut trial_at);
+    if best_top <= bound {
+        return best_at;
+    }
+    let mut weight = vec![0u64; n];
+    for i in 0..n {
+        for (k, &word) in conflict.row(i).iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let j = k * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                weight[i] += items[j].0;
+            }
+        }
+    }
+    clique_first.sort_by_key(|&i| (std::cmp::Reverse(items[i as usize].0), i));
+    let mut by_align: Vec<u32> = (0..n as u32).collect();
+    by_align.sort_by_key(|&i| (std::cmp::Reverse(items[i as usize].1), std::cmp::Reverse(items[i as usize].0), i));
+    let mut by_weight: Vec<u32> = (0..n as u32).collect();
+    by_weight.sort_by_key(|&i| (std::cmp::Reverse(weight[i as usize]), std::cmp::Reverse(items[i as usize].0), i));
+    let mut by_sum: Vec<u32> = (0..n as u32).collect();
+    by_sum.sort_by_key(|&i| (std::cmp::Reverse(items[i as usize].0 + weight[i as usize]), i));
+    let orders = [
+        by_align,
+        by_weight,
+        by_sum,
+        promoted(&by_size, &clique_first),
+        dsatur_order(items, conflict, weight),
+    ];
+    for order in &orders {
+        for mode in [FitMode::FirstFit, FitMode::BestFitGap] {
+            if best_top <= bound {
+                return best_at;
+            }
+            attempt(order, mode, &mut best_top, &mut best_at, &mut best_order, &mut best_mode, &mut trial_at);
+        }
+    }
+    let critical = |order: &[u32], where_at: &[u64]| -> u32 {
+        let mut c = order[0];
+        for &i in order {
+            if where_at[i as usize] + items[i as usize].0 > where_at[c as usize] + items[c as usize].0 {
+                c = i;
+            }
+        }
+        c
+    };
+    let mut walk = best_order.clone();
+    let mut walk_at = best_at.clone();
+    for _ in 0..8 {
+        if best_top <= bound {
+            break;
+        }
+        let c = critical(&walk, &walk_at);
+        if walk[0] == c {
+            break;
+        }
+        walk = promoted(&walk, &[c]);
+        attempt(&walk, best_mode, &mut best_top, &mut best_at, &mut best_order, &mut best_mode, &mut trial_at);
+        walk_at.copy_from_slice(&trial_at);
+    }
+    let mut walk = best_order.clone();
+    let mut walk_at = best_at.clone();
+    for _ in 0..4 {
+        if best_top <= bound {
+            break;
+        }
+        let mut chain = vec![critical(&walk, &walk_at)];
+        loop {
+            let c = *chain.last().unwrap() as usize;
+            let mut under = n;
+            for j in 0..n {
+                if conflict.test(c, j)
+                    && walk_at[j] + items[j].0 <= walk_at[c]
+                    && (under == n || walk_at[j] + items[j].0 > walk_at[under] + items[under].0)
+                {
+                    under = j;
+                }
+            }
+            if under == n || chain.contains(&(under as u32)) {
+                break;
+            }
+            chain.push(under as u32);
+        }
+        chain.reverse();
+        let next = promoted(&walk, &chain);
+        if next == walk {
+            break;
+        }
+        walk = next;
+        attempt(&walk, best_mode, &mut best_top, &mut best_at, &mut best_order, &mut best_mode, &mut trial_at);
+        walk_at.copy_from_slice(&trial_at);
+    }
+    best_at
 }
 
 /// Two entries mapped to the same physical 64 KiB page genuinely alias if they
@@ -1427,5 +1802,33 @@ mod tests {
         assert_eq!(ended.len(), 1);
         assert_eq!((ended[0].left, ended[0].layout.slots, ended[0].layout.looks), (0, 3, 2));
         assert!(s.replaced.is_empty());
+    }
+
+    #[test]
+    fn bitmatrix_smallest_reaches_clique_bound() {
+        // 18-larpcity-neo five-member test: A/B/C=10 pairwise apart, W=16 & U=14 apart, W apart from A.
+        // Reference first-fit takes 36; clique lower bound is 30, which `smallest` reaches cleanly.
+        let items = [(10u64, 1u64), (10, 1), (10, 1), (16, 1), (14, 1)];
+        let mut c = super::BitMatrix::new(5);
+        for (a, b) in [(0, 1), (0, 2), (1, 2), (3, 4), (0, 3)] {
+            c.set(a, b);
+            c.set(b, a);
+        }
+        let ref_at = super::pack_heap_bitmatrix(&items, &c, false);
+        let ref_top = (0..5).map(|i| ref_at[i] + items[i].0).max().unwrap();
+        assert_eq!(ref_top, 36);
+        let opt_at = super::pack_heap_bitmatrix(&items, &c, true);
+        let opt_top = (0..5).map(|i| opt_at[i] + items[i].0).max().unwrap();
+        assert_eq!(opt_top, 30);
+        for a in 0..5 {
+            for b in 0..5 {
+                if c.test(a, b) {
+                    assert!(
+                        opt_at[a] + items[a].0 <= opt_at[b] || opt_at[b] + items[b].0 <= opt_at[a],
+                        "conflicting pair ({a}, {b}) overlapped"
+                    );
+                }
+            }
+        }
     }
 }

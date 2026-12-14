@@ -107,7 +107,7 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 
 /// The system's commit left (`ullAvailPageFile` plus remaining page-file growth
 /// capped by each drive's own free space).
-fn commit_left() -> Option<u64> {
+pub(super) fn commit_left() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -456,20 +456,40 @@ unsafe impl Send for Pending {}
 unsafe impl Sync for Pending {}
 
 /// Maximum number of previously-drawn graphics PSOs (plus shader-set siblings)
-/// kept resident at boot (`LARP_KEEP_USED_PSOS`, default `16384` on >= 24 GiB
-/// RAM hosts, `12288` otherwise; `0` disables).
+/// kept resident at boot (`LARP_KEEP_USED_PSOS` or `LARP_KEEP_DRAWN_PIPELINES`:
+/// `16384` on >= 24 GiB RAM hosts, `12288` on 18..24 GiB, `1500` on <= 16 GiB
+/// per `27-cnf-kittygasm f6bfd0d`; `0`/`off` disables; `all`/`on` -> `usize::MAX`).
+fn default_keep_used_cap(ram_bytes: Option<u64>) -> usize {
+    match ram_bytes.map(|b| b >> 30) {
+        Some(gib) if gib >= 24 => 16_384,
+        Some(gib) if gib >= 18 => 12_288,
+        Some(_) => 1_500,
+        None => 12_288,
+    }
+}
+
+fn parse_keep_used_cap(raw: Option<&str>, default: usize) -> usize {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto")) else {
+        return default;
+    };
+    if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return 0;
+    }
+    if matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "all" | "true") {
+        return usize::MAX;
+    }
+    v.parse::<usize>().unwrap_or(default)
+}
+
 fn keep_used_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let default_cap = if crate::host::total_physical_ram().is_some_and(|b| b >= 24u64 << 30) {
-            16_384
-        } else {
-            12_288
-        };
-        std::env::var("LARP_KEEP_USED_PSOS")
+        let default_cap = default_keep_used_cap(crate::host::total_physical_ram());
+        let raw = std::env::var("LARP_KEEP_USED_PSOS")
             .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(default_cap)
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok());
+        parse_keep_used_cap(raw.as_deref(), default_cap)
     })
 }
 
@@ -851,23 +871,23 @@ fn forget_described() {
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 fn inline_key_of<'a>(
-    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     graphics: Option<&GraphicsState>,
 ) -> InlineKey {
+    if let Some(g) = graphics {
+        return InlineKey::from_hash(g.key_hash_with_shaders(shaders));
+    }
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
-    }
-    if let Some(g) = graphics {
-        g.with_described(|s| key.update(s.as_bytes()));
     }
     InlineKey::from_hash(key.finalize())
 }
 
 #[cfg(test)]
 pub(crate) fn key_of<'a>(
-    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     graphics: Option<&GraphicsState>,
 ) -> String {
     inline_key_of(shaders, graphics).as_str().to_owned()
@@ -875,7 +895,7 @@ pub(crate) fn key_of<'a>(
 
 /// Raw 16-byte form of [`inline_key_of`] without allocating a `String`.
 pub(crate) fn key_bytes_of<'a>(
-    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     graphics: Option<&GraphicsState>,
 ) -> [u8; 16] {
     inline_key_of(shaders, graphics).raw()
@@ -1822,7 +1842,45 @@ fn pick_oldest(cands: &[u64], cutoff: u64, max: usize) -> Vec<usize> {
     picked
 }
 
-fn process_memory_figures() -> Option<(u64, u64, u64, u64)> {
+/// Minimum available physical RAM (MiB) below which idle graphics PSO release
+/// engages (`LARP_KEEP_MIN_FREE_MB`, `20-tequila`, default `2560` MiB, `+512 MiB`
+/// hysteresis off; `0` disables the physical-RAM floor check).
+const DEFAULT_KEEP_MIN_FREE_MB: u64 = 2560;
+const KEEP_MIN_FREE_HYSTERESIS_BYTES: u64 = 512 << 20;
+
+fn keep_min_free_bytes() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("LARP_KEEP_MIN_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_KEEP_MIN_FREE_MB)
+            .saturating_mul(1 << 20)
+    })
+}
+
+fn short_of_memory_with_free(
+    was: bool,
+    private: u64,
+    commit: u64,
+    limit: u64,
+    ram: u64,
+    avail_phys: u64,
+    min_free: u64,
+) -> Option<&'static str> {
+    if let Some(why) = short_of_memory(was, private, commit, limit, ram) {
+        return Some(why);
+    }
+    if min_free > 0 {
+        let floor = if was { min_free.saturating_add(KEEP_MIN_FREE_HYSTERESIS_BYTES) } else { min_free };
+        if avail_phys < floor {
+            return Some("free RAM");
+        }
+    }
+    None
+}
+
+fn process_memory_figures() -> Option<(u64, u64, u64, u64, u64)> {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1844,7 +1902,8 @@ fn process_memory_figures() -> Option<(u64, u64, u64, u64)> {
     let limit = m.ullTotalPageFile;
     let commit = limit.saturating_sub(m.ullAvailPageFile);
     let ram = m.ullTotalPhys;
-    Some((private, commit, limit, ram))
+    let avail_phys = m.ullAvailPhys;
+    Some((private, commit, limit, ram, avail_phys))
 }
 
 struct Graved(#[allow(dead_code)] Box<Option<HostPipeline>>);
@@ -1989,11 +2048,11 @@ pub(crate) fn pressure_pass() {
     let why = match mode {
         PressureMode::Always => Some("always (LARP_PIPELINES_RELEASE=always)"),
         PressureMode::Pressure => {
-            let Some((private, commit, limit, ram)) = process_memory_figures() else {
+            let Some((private, commit, limit, ram, avail_phys)) = process_memory_figures() else {
                 return;
             };
             let was = PRESSURE_SHORT.load(Ordering::Relaxed);
-            let why = short_of_memory(was, private, commit, limit, ram);
+            let why = short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes());
             if why.is_some() != was {
                 PRESSURE_SHORT.store(why.is_some(), Ordering::Relaxed);
                 tracing::info!(
@@ -2147,6 +2206,86 @@ fn shader_set_sig(shaders: &[(&'static str, String)]) -> [u8; 16] {
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
+/// Opt-in `LARP_PRELOAD_D3D_CACHE_OFF=1` (`Mangrove dba7db4`, native Windows only):
+/// disables D3D12's implicit driver cache during startup warmup hold via
+/// `ID3D12Device9::ShaderCacheControl` so our disk blob cache does not fight
+/// implicit driver-cache I/O; restored immediately when the hold ends.
+static PRELOAD_CACHE: Mutex<Option<windows::Win32::Graphics::Direct3D12::ID3D12Device9>> = Mutex::new(None);
+static WARM_HOLD_ENDED_CB: OnceLock<fn()> = OnceLock::new();
+static WARM_HOLD_ENDED_FIRED: AtomicBool = AtomicBool::new(false);
+
+/// Registers a one-shot callback fired when startup warmup hold ends (used by
+/// `pgo-generate` builds to reset LLVM profile counters before gameplay).
+pub fn on_warm_hold_ended(f: fn()) {
+    let _ = WARM_HOLD_ENDED_CB.set(f);
+}
+
+fn preload_cache_requested(value: Option<&str>, wine: bool) -> bool {
+    !wine && value.map(str::trim) == Some("1")
+}
+
+fn preload_cache_begin() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::Interface;
+    let Ok(value) = std::env::var("LARP_PRELOAD_D3D_CACHE_OFF") else { return };
+    if !preload_cache_requested(Some(&value), crate::host::on_wine()) {
+        return;
+    }
+    let Some(h) = crate::host::host() else { return };
+    let Ok(device) = h.device.cast::<ID3D12Device9>() else {
+        tracing::warn!("pipeline cache control unavailable: ID3D12Device9 missing");
+        return;
+    };
+    let mut slot = PRELOAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() || !HOLD.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: live device, documented implicit cache kind and disable flag.
+    match unsafe {
+        device.ShaderCacheControl(
+            D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER,
+            D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE,
+        )
+    } {
+        Ok(()) => {
+            *slot = Some(device);
+            tracing::info!("implicit D3D shader cache disabled during pipeline warmup (LARP_PRELOAD_D3D_CACHE_OFF=1)");
+        }
+        Err(e) => tracing::warn!(error = %e, "implicit D3D shader cache unchanged"),
+    }
+}
+
+fn preload_cache_end() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut slot = PRELOAD_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(device) = slot.as_ref() {
+        // SAFETY: restore only the cache this device successfully disabled.
+        match unsafe {
+            device.ShaderCacheControl(
+                D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER,
+                D3D12_SHADER_CACHE_CONTROL_FLAG_ENABLE,
+            )
+        } {
+            Ok(()) => {
+                *slot = None;
+                tracing::info!("implicit D3D shader cache restored");
+            }
+            Err(e) => tracing::warn!(error = %e, "could not restore implicit D3D shader cache"),
+        }
+    }
+}
+
+fn finish_warm_hold() {
+    preload_cache_end();
+    HOLD.store(false, Ordering::Release);
+    wake_workers_after_hold();
+    if !WARM_HOLD_ENDED_FIRED.swap(true, Ordering::AcqRel)
+        && let Some(cb) = WARM_HOLD_ENDED_CB.get()
+    {
+        cb();
+    }
+}
+
 /// Prewarm quad mask variants ([`Pending::quad_of`]) only for pipeline
 /// keys a previous draw requested. Many pipelines share render targets
 /// with fading draws but never use the mask. A first request for a new
@@ -2160,8 +2299,10 @@ fn listed() {
         if warm::mode() == warm::WarmMode::Off {
             tracing::info!("pipelines: none of the listed ones made at the start (LARP_WARM=0)");
             LISTED_QUEUED.store(true, Ordering::Release);
+            finish_warm_hold();
             return;
         }
+        preload_cache_begin();
         super::manifest::load();
         let catalog = super::created::container_catalog();
         let mut stored = super::created::ListedShaders::new(catalog.bytes());
@@ -2941,8 +3082,7 @@ fn progress() {
                 && (1..=STUCK_LEFT).contains(&waiting)
                 && last.1.elapsed() >= STUCK_AFTER
             {
-                HOLD.store(false, Ordering::Release);
-                wake_workers_after_hold();
+                finish_warm_hold();
                 tracing::warn!(
                     left = waiting,
                     "pipelines: stuck during prewarm, releasing title input without them"
@@ -2985,9 +3125,8 @@ fn progress() {
                         since.elapsed() >= HOLD_EMPTY
                     };
                     if LISTED_QUEUED.load(Ordering::Relaxed) && quiet_enough {
-                        HOLD.store(false, Ordering::Release);
-                        wake_workers_after_hold();
                         warm::warm_over();
+                        finish_warm_hold();
                         tracing::info!(
                             base_made = base_finished,
                             background_remaining = waiting,
@@ -3010,8 +3149,7 @@ fn progress() {
                     if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
                         warm::warm_over();
                         warm::complete();
-                        HOLD.store(false, Ordering::Release);
-                        wake_workers_after_hold();
+                        finish_warm_hold();
                         tracing::info!(
                             made,
                             loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
@@ -3122,8 +3260,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Release);
-        wake_workers_after_hold();
+        finish_warm_hold();
     }
 }
 
@@ -3348,6 +3485,25 @@ struct Queue {
     requested: VecDeque<Arc<Pending>>,
 }
 
+/// During startup warmup hold, pick compute pipelines first and then the largest
+/// resident shader container bytes first within [`GRAPHICS_SCAN`] (`05-larp-dilih`
+/// `LARP_HOLD_LARGEST_FIRST`, default ON; `0`/`off` disables) so heavy shaders
+/// start early instead of becoming long-tail stragglers.
+fn hold_largest_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_HOLD_LARGEST_FIRST").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+fn pipeline_hold_weight(p: &Pending) -> (u8, usize) {
+    let bytes: usize = p.shaders.iter().map(|s| s.container_resident_len()).sum();
+    (u8::from(p.computes()), bytes)
+}
+
 impl Queue {
     const fn new() -> Self {
         Self {
@@ -3383,8 +3539,29 @@ impl Queue {
         while self.queued.front().is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != QUEUED) {
             self.queued.pop_front();
         }
+        if self.queued.is_empty() {
+            return None;
+        }
         let compiling = &self.compiling;
-        let at = if compiling.is_empty() {
+        let largest = HOLD.load(Ordering::Relaxed) && hold_largest_first();
+        let at = if largest {
+            let mut best: Option<(usize, (u8, usize))> = None;
+            for (idx, p) in self.queued.iter().take(GRAPHICS_SCAN).enumerate() {
+                if p.queue_state.load(Ordering::Relaxed) != QUEUED {
+                    continue;
+                }
+                if !compiling.is_empty()
+                    && p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                {
+                    continue;
+                }
+                let weight = pipeline_hold_weight(p);
+                if best.is_none_or(|(_, bw)| weight > bw) {
+                    best = Some((idx, weight));
+                }
+            }
+            best.map_or(0, |(idx, _)| idx)
+        } else if compiling.is_empty() {
             0
         } else {
             self.queued
@@ -3613,8 +3790,10 @@ fn workers() -> bool {
             urgent_lanes,
             "host pipeline workers: pool sized (BELOW_NORMAL boot, LOWEST play + urgent-blob lane)"
         );
+        let preload_cpus = crate::affinity::plan(startup);
         for i in 0..startup {
-            running |= spawn_worker(i, in_play);
+            let preload_cpu = preload_cpus.get(i).copied().unwrap_or(0);
+            running |= spawn_worker(i, in_play, preload_cpu);
         }
         for i in 0..urgent_lanes {
             spawn_urgent_blob_worker(i);
@@ -3647,7 +3826,7 @@ fn disable_worker_power_throttling() {
     }
 }
 
-fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
+fn spawn_worker(pool_idx: usize, in_play: usize, preload_cpu: usize) -> bool {
     let fp = fast_play();
     let priority_only = fp.enabled && pool_idx >= fp.bg_cores;
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
@@ -3662,7 +3841,13 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
+        super::blobs::waits_for_room();
         disable_worker_power_throttling();
+        let preload_cpu = if preload_cpu != 0 && crate::affinity::unrestricted_thread() {
+            preload_cpu
+        } else {
+            0
+        };
         // Run at NORMAL during bulk startup/loading compilation so Alt-Tabbing
         // does not EcoQoS-starve shader compiles; drop to LOWEST during gameplay.
         // SAFETY: a plain call on our own thread.
@@ -3717,6 +3902,7 @@ fn spawn_worker(pool_idx: usize, in_play: usize) -> bool {
             }
             let began = Instant::now();
             {
+                let _pin = crate::affinity::pin(preload_cpu, holding, requested);
                 let _req = requested.then(RequestedCompileGuard::enter);
                 let _compile = Compile::begin(slot, &p);
                 let _ = run_make(&p, &BUSY);
@@ -3755,6 +3941,7 @@ fn spawn_urgent_blob_worker(idx: usize) {
     }
     let spawned = builder.spawn(move || {
         WORKER_SLOT.set(slot);
+        super::blobs::waits_for_room();
         disable_worker_power_throttling();
         // SAFETY: a plain call on our own thread.
         unsafe {
@@ -4284,7 +4471,7 @@ fn lost(slot: usize) {
         ));
     }
     let in_play = IN_PLAY_WORKERS.load(Ordering::Relaxed).max(2);
-    if !spawn_worker(0, in_play) {
+    if !spawn_worker(0, in_play, 0) {
         tracing::warn!("no worker to take the place of the one the compiler crashed under");
     }
 }
@@ -4639,5 +4826,32 @@ mod tests {
         // Can be set again after take (reloaded after pressure release).
         assert!(m.set(None).is_ok());
         assert!(matches!(m.get(), Some(None)));
+    }
+
+    #[test]
+    fn preload_cache_is_opt_in_and_native_only() {
+        for value in [None, Some(""), Some("0"), Some("true")] {
+            assert!(!preload_cache_requested(value, false));
+        }
+        assert!(preload_cache_requested(Some("1"), false));
+        assert!(!preload_cache_requested(Some("1"), true));
+    }
+
+    #[test]
+    fn keep_used_cap_scales_by_ram_and_free_ram_floor_has_hysteresis() {
+        assert_eq!(default_keep_used_cap(Some(16u64 << 30)), 1_500);
+        assert_eq!(default_keep_used_cap(Some(20u64 << 30)), 12_288);
+        assert_eq!(default_keep_used_cap(Some(32u64 << 30)), 16_384);
+        assert_eq!(parse_keep_used_cap(Some("0"), 16_384), 0);
+        assert_eq!(parse_keep_used_cap(Some("all"), 1_500), usize::MAX);
+        assert_eq!(parse_keep_used_cap(Some("auto"), 1_500), 1_500);
+        assert_eq!(parse_keep_used_cap(Some("4096"), 1_500), 4096);
+
+        let floor = 2560u64 << 20;
+        assert_eq!(short_of_memory_with_free(false, 0, 0, 100, 100, 3000 << 20, floor), None);
+        assert_eq!(short_of_memory_with_free(false, 0, 0, 100, 100, 2000 << 20, floor), Some("free RAM"));
+        // Hysteresis keeps pressure active until free RAM rises above floor + 512 MiB (3072 MiB).
+        assert_eq!(short_of_memory_with_free(true, 0, 0, 100, 100, 2800 << 20, floor), Some("free RAM"));
+        assert_eq!(short_of_memory_with_free(true, 0, 0, 100, 100, 3200 << 20, floor), None);
     }
 }

@@ -562,11 +562,84 @@ pub(crate) fn big_render() -> bool {
     big_render_for(w, h, crate::dlss::effective_scale())
 }
 
-/// Number of `ExecuteIndirect` parts to issue for a split dispatch: `2` at
-/// `<=4M` effective pixels (131,070 groups, zero extra CPU calls at 1440p) and
-/// `SPLIT` (`8`, 524,280 groups) at `>4M` pixels (4K+).
+/// Number of `ExecuteIndirect` parts to issue for a generic split dispatch:
+/// `2` at `<=4M` effective pixels (131,070 groups) and `SPLIT` (`8`, 524,280
+/// groups) at `>4M` pixels (4K+).
 pub(crate) fn split_parts() -> u32 {
     if big_render() { SPLIT } else { 2 }
+}
+
+/// How an [`OVER`] program's indirect dispatch X group count scales with output
+/// resolution, for Loom C53 (`LARP_SMART_SPLIT`, default ON): elides clamp
+/// dispatches, clamp barriers, and extra `ExecuteIndirect` parts whenever the
+/// resolution upper bound fits within [`PART`] (65,535) groups!
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum OverKind {
+    /// One group per 8x8 tile (`ceil(W/8) * ceil(H/8)`):
+    /// 32,400 @ 1080p (1 part), 57,600 @ 1440p (1 part!), 129,600 @ 2160p (2 parts).
+    Tile8x8,
+    /// FinalGather: 8 groups per 16x16 tile (`ceil(W/16) * ceil(H/16) * 8`):
+    /// 65,280 @ 1080p (1 part!), 115,200 @ 1440p (2 parts), 259,200 @ 2160p (4 parts).
+    FinalGather16x16x8,
+    /// Depends on scene content rather than screen tiles: keep full [`SPLIT`].
+    ByContent,
+}
+
+/// Active output size `(width << 32) | height` for Loom C53 (`LARP_SMART_SPLIT`).
+/// `0` before swapchain/present size is known (conservative fallback to [`SPLIT`]).
+static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Loom C53 telemetry: `[clamps_elided, empty_parts_trimmed]`.
+static SMART_SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Records active swapchain/output dimensions for Loom C53 (`LARP_SMART_SPLIT`).
+pub(crate) fn set_output_size(width: u32, height: u32) {
+    if width != 0 && height != 0 {
+        let packed = (u64::from(width) << 32) | u64::from(height);
+        OUTPUT_SIZE.store(packed, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `LARP_SMART_SPLIT` (Atlas Loom C53) is active (default ON; `=0` disables).
+pub(crate) fn smart_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_SMART_SPLIT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "indirect: resolution-aware smart split & clamp elision (LARP_SMART_SPLIT, Atlas Loom C53)"
+        );
+        on
+    })
+}
+
+/// Number of [`PART`]-group parts needed for `kind` at output `width x height`
+/// (`1` means guaranteed `<= 65,535` groups: no clamp and no split needed).
+#[inline]
+pub(crate) fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+    if width == 0 || height == 0 {
+        return SPLIT;
+    }
+    let max_groups = match kind {
+        OverKind::ByContent => return SPLIT,
+        OverKind::Tile8x8 => u64::from(width.div_ceil(8)) * u64::from(height.div_ceil(8)),
+        OverKind::FinalGather16x16x8 => {
+            u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8
+        }
+    };
+    max_groups.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+}
+
+#[inline]
+fn output_dimensions() -> (u32, u32) {
+    let packed = OUTPUT_SIZE.load(std::sync::atomic::Ordering::Relaxed);
+    if packed != 0 {
+        return ((packed >> 32) as u32, packed as u32);
+    }
+    larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((0, 0))
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -657,22 +730,21 @@ pub(crate) enum Bound {
     Unread = 3,
 }
 
-/// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order.
-const OVER: &[&str] = &[
-    "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
-    "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
-    "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
-    "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
-    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
-    "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
-    "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
-    "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
-    "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+/// The programs whose indirect dispatches can pass [`PART`] groups in x
+/// ([`bound_split`]), paired with how their bound scales with resolution
+/// (Atlas Loom C53). By hash, in order.
+const OVER: &[(&str, OverKind)] = &[
+    ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
+    ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
+    ("34992f2b65a789a5", OverKind::Tile8x8),            // TemporalResolve1_Alpha: 129,600 at 2160p
+    ("559d9f0184e15fe3", OverKind::ByContent),          // TraceShadowRays_Checkerboard: by content
+    ("71883e40620a567a", OverKind::Tile8x8),            // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    ("940c2635dc1312f4", OverKind::FinalGather16x16x8), // FinalGather_1_1_1_0: 115,200 at 1440p
+    ("b96880482a17f632", OverKind::Tile8x8),            // ProjDecalReduceClassification_Vectorized
+    ("c4183d3cbee28e8e", OverKind::Tile8x8),            // ProjDecalResolve_Vectorized
+    ("cad2edef5ecea3ba", OverKind::Tile8x8),            // Transmission: 129,600 at 2160p
+    ("e4a9f58e3acfcf7b", OverKind::Tile8x8),            // ProjDecalResolve_Scalarized
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -797,7 +869,7 @@ pub(crate) fn q3_split() -> bool {
 /// searches across `OVER`/`OVER_Q3`/`BOUNDED` (~25M/run).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoundClass {
-    AlwaysOver,
+    Over(OverKind),
     OverIfQ3(Option<Bound>),
     Bounded(Bound),
     Unread,
@@ -805,8 +877,8 @@ pub(crate) enum BoundClass {
 
 impl BoundClass {
     pub(crate) fn classify(hash: &str) -> Self {
-        if OVER.binary_search(&hash).is_ok() {
-            return Self::AlwaysOver;
+        if let Ok(idx) = OVER.binary_search_by_key(&hash, |&(h, _)| h) {
+            return Self::Over(OVER[idx].1);
         }
         let bounded = BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).ok().map(|i| BOUNDED[i].1);
         if OVER_Q3.binary_search(&hash).is_ok() {
@@ -818,26 +890,69 @@ impl BoundClass {
         }
     }
 
+    /// Resolves `(exempt_bound, split_part_count)` for an indirect dispatch at the
+    /// live output resolution. When `exempt_bound` is `Some(_)`, the dispatch is
+    /// guaranteed `<= PART` groups and runs directly with zero clamp/split.
     #[inline(always)]
-    pub(crate) fn resolve(self) -> Option<Bound> {
+    pub(crate) fn resolve_with_parts(self) -> (Option<Bound>, u32) {
         match self {
-            Self::AlwaysOver => None,
-            Self::OverIfQ3(fallback) => {
-                if q3_split() {
-                    None
+            Self::Over(kind) => {
+                if !smart_split() {
+                    return (None, split_parts());
+                }
+                let (w, h) = output_dimensions();
+                // Account for super-sampling (>1.0 scale) if active; never shrink below output size.
+                let scale = crate::dlss::effective_scale();
+                let (ew, eh) = if scale > 1.0 && w != 0 && h != 0 {
+                    (
+                        (f64::from(w) * f64::from(scale)).ceil() as u32,
+                        (f64::from(h) * f64::from(scale)).ceil() as u32,
+                    )
                 } else {
-                    fallback.or_else(|| (!big_render()).then_some(Bound::Unread))
+                    (w, h)
+                };
+                let n = split_parts_for(kind, ew, eh);
+                if n <= 1 {
+                    SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    (Some(Bound::Screen), 1)
+                } else {
+                    if n < SPLIT {
+                        SMART_SPLIT_STATS[1]
+                            .fetch_add(u64::from(SPLIT - n), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    (None, n)
                 }
             }
-            Self::Bounded(b) => Some(b),
-            Self::Unread => (!big_render()).then_some(Bound::Unread),
+            Self::OverIfQ3(fallback) => {
+                if q3_split() {
+                    (None, split_parts())
+                } else {
+                    match fallback.or_else(|| (!big_render()).then_some(Bound::Unread)) {
+                        Some(b) => (Some(b), 1),
+                        None => (None, split_parts()),
+                    }
+                }
+            }
+            Self::Bounded(b) => (Some(b), 1),
+            Self::Unread => {
+                if big_render() {
+                    (None, split_parts())
+                } else {
+                    (Some(Bound::Unread), 1)
+                }
+            }
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn resolve(self) -> Option<Bound> {
+        self.resolve_with_parts().0
     }
 }
 
 #[cfg(test)]
 fn bounded_at(hash: &str, q3: bool, big: bool) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() || (q3 && OVER_Q3.binary_search(&hash).is_ok()) {
+    if OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok() || (q3 && OVER_Q3.binary_search(&hash).is_ok()) {
         return None;
     }
     match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
@@ -1862,13 +1977,32 @@ mod tests {
 
     #[test]
     fn over_q3_is_sorted_disjoint_from_over_and_gated() {
-        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "OVER must stay sorted");
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0), "OVER must stay sorted");
         assert!(OVER_Q3.windows(2).all(|w| w[0] < w[1]), "OVER_Q3 must stay sorted");
         assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must stay sorted");
         for &h in OVER_Q3 {
-            assert!(OVER.binary_search(&h).is_err(), "{h} is already in OVER");
+            assert!(OVER.binary_search_by_key(&h, |&(k, _)| k).is_err(), "{h} is already in OVER");
             assert_ne!(bounded_at(h, false, false), None, "{h} is not split below GI Ultra");
             assert_eq!(bounded_at(h, true, false), None, "{h} must split when Q3 is active");
         }
+    }
+
+    #[test]
+    fn smart_split_parts_elides_tile8x8_at_1440p_and_trims_4k() {
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 0, 0), SPLIT);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 0, 0), SPLIT);
+        assert_eq!(split_parts_for(OverKind::ByContent, 1920, 1080), SPLIT);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 1280, 720), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 1280, 720), 1);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 1920, 1080), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 1920, 1080), 1);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 2560, 1440), 1);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 2560, 1440), 2);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 2960, 1664), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 2960, 1664), 3);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 3840, 2160), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), 4);
+        assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
+        assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 5120, 1440), 4);
     }
 }

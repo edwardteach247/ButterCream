@@ -270,10 +270,115 @@ fn mode() -> Mode {
     })
 }
 
+/// Asymmetric two-domain L3 layout (dual-CCD X3D) physical-core masks for
+/// NVIDIA preload workers (`02-larpcity #6307`).
+fn preload_cores(cores: &[(u8, u64)], caches: &[(u64, u64)]) -> Option<(u64, u64)> {
+    let &[(a, first), (b, second)] = caches else { return None };
+    if a == b || a == 0 || b == 0 || first & second != 0 || first == 0 || second == 0 {
+        return None;
+    }
+    let (large, small) = if a > b { (first, second) } else { (second, first) };
+    let mut seen = 0;
+    let mut large_cpus = 0;
+    let mut small_cpus = 0;
+    for &(_, core) in cores {
+        let in_large = core & large != 0;
+        let in_small = core & small != 0;
+        if core == 0
+            || core & seen != 0
+            || (in_large && core & large != core)
+            || (in_small && core & small != core)
+            || (in_large && in_small)
+        {
+            return None;
+        }
+        seen |= core;
+        let first_sibling = core & core.wrapping_neg();
+        if in_large {
+            large_cpus |= first_sibling;
+        } else if in_small {
+            small_cpus |= first_sibling;
+        }
+    }
+    (seen == (first | second) && large_cpus != 0).then_some((large_cpus, small_cpus))
+}
+
+fn single_group_cache(entry: &[u8]) -> bool {
+    word(entry, 16, 4) == 0 && word(entry, 38, 2) <= 1
+}
+
+/// Computes asymmetric dual-CCD X3D preload physical-core masks once at startup.
+fn preload_masks(system: u64) -> Option<(u64, u64)> {
+    const ENTRY: usize = 56;
+    let cores = classed_cores().ok()?;
+    let entries = described(CACHE)?;
+    let mut caches = Vec::new();
+    for entry in entries {
+        if entry.len() < ENTRY || entry[8] > 3 {
+            return None;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 || !single_group_cache(&entry) {
+                return None;
+            }
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    if cores.iter().fold(0, |all, core| all | core.1) != system {
+        return None;
+    }
+    preload_cores(&cores, &caches)
+}
+
+/// Opts the process out of Windows 11 EcoQoS execution-speed throttling and
+/// timer-resolution throttling (`17-revive 9eb20e8`; `LARP_ECOQOS=1` keeps EcoQoS).
+/// Safe no-op on Wine and older Windows builds.
+pub fn opt_out_ecoqos() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        if matches!(
+            std::env::var("LARP_ECOQOS").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        ) {
+            return;
+        }
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const CURRENT_VERSION: u32 = 1;
+        const EXECUTION_SPEED: u32 = 0x1;
+        const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+        let Some(addr) = crate::host::function("kernel32.dll", "SetProcessInformation") else {
+            return;
+        };
+        // SAFETY: `SetProcessInformation` has this standard Win32 signature.
+        let set_info: extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32 =
+            unsafe { std::mem::transmute(addr) };
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let state = ProcessPowerThrottlingState {
+            version: CURRENT_VERSION,
+            control_mask: EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
+            state_mask: 0,
+        };
+        let ok = set_info(
+            process,
+            PROCESS_POWER_THROTTLING,
+            (&raw const state).cast(),
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0;
+        tracing::debug!(ok, "thread placement: process EcoQoS opt-out (LARP_ECOQOS=1 keeps EcoQoS)");
+    });
+}
+
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    opt_out_ecoqos();
     boost_start();
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
@@ -295,13 +400,20 @@ pub enum BulkMode {
 
 pub fn bulk_mode() -> BulkMode {
     static MODE: OnceLock<BulkMode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_BULK_CORES").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "false") => BulkMode::Off,
-        Some("1" | "on") => BulkMode::On,
-        None | Some("") | Some("after_warm") => BulkMode::AfterWarm,
-        Some(other) => {
-            tracing::warn!("bulk cores: LARP_BULK_CORES={other} unknown; using after_warm");
-            BulkMode::AfterWarm
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_BULK_CORES")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("LARP_CORES_BG").ok().filter(|v| !v.trim().is_empty()))
+            .or_else(|| std::env::var("LARP_BG_ECORES").ok().filter(|v| !v.trim().is_empty()));
+        match raw.as_deref().map(str::trim) {
+            Some("0" | "off" | "false" | "no") => BulkMode::Off,
+            Some("1" | "on" | "true" | "yes") => BulkMode::On,
+            None | Some("after_warm") => BulkMode::AfterWarm,
+            Some(other) => {
+                tracing::warn!("bulk cores: LARP_BULK_CORES={other} unknown; using after_warm");
+                BulkMode::AfterWarm
+            }
         }
     })
 }
@@ -418,6 +530,12 @@ fn chosen() -> Option<usize> {
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
         return None;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if allowed == system
+        && let Some((preload_large, preload_small)) = preload_masks(system as u64)
+    {
+        larp_gpu::set_preload_cores(system, preload_large as usize, preload_small as usize);
     }
     // JAXE 735b23a: do not squeeze 14+ title threads onto fewer than 12 logical
     // P-cores (e.g. 4P/8T laptops or non-SMT 6P/8P Intel Core Ultra desktop CPUs).

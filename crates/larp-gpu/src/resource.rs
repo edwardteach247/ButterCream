@@ -1413,6 +1413,13 @@ pub(crate) struct HostTexture {
     /// render-target pixels may inherit stale VRAM from aliased siblings unless
     /// cleared on `LAYOUT_UNDEFINED` / `DISCARD` acquisition (`crate::barriers`).
     aliased: bool,
+    /// Set once when `crate::vrs` downsamples this texture as a VRS rate image
+    /// so `HostList::uses` only bumps `write_epoch` on actual VRS sources (0 RMW
+    /// overhead on non-VRS textures; Atlas Loom C57).
+    vrs_watched: std::sync::atomic::AtomicBool,
+    /// Monotonic write counter bumped on write uses while `vrs_watched` is true
+    /// to invalidate per-list VRS downsample caches (`crate::vrs`).
+    write_epoch: std::sync::atomic::AtomicU64,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -2324,11 +2331,37 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             aliased: false,
+            vrs_watched: std::sync::atomic::AtomicBool::new(false),
+            write_epoch: std::sync::atomic::AtomicU64::new(0),
             rest: None,
             copyback_tracked: std::sync::atomic::AtomicBool::new(false),
             ever_in_bindless_heap: std::sync::atomic::AtomicBool::new(false),
             _hosted: None,
         }
+    }
+
+    /// Marks this host texture as a VRS rate image source so write uses bump
+    /// [`write_epoch`](Self::write_epoch) for per-list VRS downsample caching (Atlas C57).
+    #[inline]
+    pub(crate) fn mark_vrs_watched(&self) {
+        if !self.vrs_watched.load(std::sync::atomic::Ordering::Relaxed) {
+            self.vrs_watched.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn vrs_watched(&self) -> bool {
+        self.vrs_watched.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn write_epoch(&self) -> u64 {
+        self.write_epoch.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn bump_write_epoch(&self) {
+        self.write_epoch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Marks that a shader/UAV view of this texture has been mirrored into a
@@ -2841,6 +2874,25 @@ fn host_texture(
         {
             pooled.set(true);
             return Ok(Some(t));
+        }
+        if crate::placedrt::enabled()
+            && crate::placedrt::eligible(&plain)
+            && let Some(p) = crate::placedrt::make(
+                host,
+                device,
+                &plain,
+                &desc1,
+                state,
+                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                casts,
+            )
+        {
+            if let Some(pri) = crate::residency::for_texture_flags(d.flags) {
+                crate::residency::set_heap(&host.device, &p.heap, pri);
+            }
+            crate::hostmem::heap(crate::hostmem::Pool::Textures, &p.heap);
+            pooled.set(true);
+            return Ok(Some(p.texture));
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);

@@ -33,10 +33,12 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod play_log;
+mod rage_opt;
 mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+mod subrender_lpt;
 mod subrender_order;
 #[cfg(windows)]
 mod tdr_cmd;

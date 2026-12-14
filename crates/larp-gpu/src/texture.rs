@@ -349,6 +349,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && !written {
         return true;
     }
+    crate::barriers::loom_work(list);
     crate::list::uses(list, placed, COPY_DEST);
     list.note_prior_indirect_hazard();
     crate::formatviews::add(crate::formatviews::N::Copies, 1);

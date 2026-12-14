@@ -61,27 +61,33 @@ static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
-    let mut filling = FILLING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = filling.as_mut()
-        && let Some(offset) = f.cutter.cut(size)
-    {
-        return Some((f.heap.clone(), offset));
-    }
-    let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
-    crate::host::name(&heap, || "small host copies, a 256 KiB shared heap".to_owned());
-    if HEAPS.fetch_add(1, Relaxed) == 0 {
-        tracing::info!(
-            slab = SLAB,
-            most = MOST,
-            "host copies: copies up to {} KiB packed into shared {} KiB card heaps (AMD <13 GiB or LARP_PACK_COPIES=1)",
-            MOST >> 10,
-            SLAB >> 10
-        );
-    }
-    let mut cutter = Cutter::default();
-    let offset = cutter.cut(size)?;
-    *filling = Some(Filling { heap: heap.clone(), cutter });
-    Some((heap, offset))
+    let old: Option<Filling>;
+    let out = {
+        let mut filling = FILLING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = filling.as_mut()
+            && let Some(offset) = f.cutter.cut(size)
+        {
+            return Some((f.heap.clone(), offset));
+        }
+        let heap = crate::host::host()?.buffer_heap(Pool::Copies, SLAB)?;
+        crate::host::name(&heap, || "small host copies, a 256 KiB shared heap".to_owned());
+        if HEAPS.fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                slab = SLAB,
+                most = MOST,
+                "host copies: copies up to {} KiB packed into shared {} KiB card heaps (AMD <13 GiB or LARP_PACK_COPIES=1)",
+                MOST >> 10,
+                SLAB >> 10
+            );
+        }
+        let mut cutter = Cutter::default();
+        let offset = cutter.cut(size)?;
+        old = filling.replace(Filling { heap: heap.clone(), cutter });
+        Some((heap, offset))
+    };
+    // Drop the outgoing heap outside the `FILLING` lock so driver release waits never block peers (#6276).
+    drop(old);
+    out
 }
 
 /// Attempts to place a copy buffer of `size` bytes into a 256 KiB shared heap

@@ -364,7 +364,7 @@ pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_b
         let sent = Arc::new(AtomicBool::new(false));
         Some(Kept {
             lease,
-            range: s.range.clone(),
+            range: s.range.as_ref().map(super::RangeOwner::arc),
             compacted: s.compacted.clone(),
             compactable: s.compactable,
             sent,

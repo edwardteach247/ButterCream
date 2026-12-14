@@ -251,10 +251,29 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
-/// the code and the caller, then exits on the host.
+/// the code and the caller, drains accepted saves, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
+    super::xgamesave::shutdown();
     host::exit(code)
+}
+
+/// Flushes pending async save commits and saves the pipeline cache on console
+/// close / Ctrl+C / Ctrl+Break (`01-vodka`).
+pub fn install_console_ctrl_handler() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn on_console_event(event: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), or CTRL_CLOSE_EVENT (2).
+        if event <= 2 {
+            super::xgamesave::flush_on_console_event();
+            larp_gpu::pipeline::save_pipeline_cache();
+        }
+        0
+    }
+
+    // SAFETY: Win32 callback ABI with static lifetime.
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].

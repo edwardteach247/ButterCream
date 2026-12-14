@@ -440,7 +440,29 @@ pub fn wait_for_previous() {
     }
 }
 
+/// In `pgo-generate` training builds, resets LLVM profile counters once startup
+/// pipeline warmup hold finishes (`LARP_PGO_RESET_AFTER_WARM=0` disables) so
+/// Stage 1 PGO captures pure gameplay hot paths without boot-compile bias.
+pub fn register_pgo_warm_reset() {
+    #[cfg(feature = "pgo-generate")]
+    {
+        if std::env::var("LARP_PGO_RESET_AFTER_WARM").as_deref() == Ok("0") {
+            return;
+        }
+        larp_gpu::pipeline::on_warm_hold_ended(|| {
+            unsafe extern "C" {
+                fn __llvm_profile_reset_counters();
+            }
+            // SAFETY: LLVM profile runtime function linked by `-C profile-generate`.
+            unsafe { __llvm_profile_reset_counters() };
+            tracing::info!("PGO counters reset after pipeline warmup hold");
+        });
+    }
+}
+
 fn end() {
+    // Wait out accepted async game-save commits before terminating (`01-vodka`).
+    super::xgamesave::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
     // A profile-recording build writes its profile now: TerminateProcess skips the exit hook (`794cf4c`).

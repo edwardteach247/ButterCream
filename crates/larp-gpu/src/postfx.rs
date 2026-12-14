@@ -448,6 +448,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     if !on() {
         return false;
     }
+    crate::barriers::loom_work(list);
     let Some(host) = crate::host::host() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
     // SAFETY: a live resource.

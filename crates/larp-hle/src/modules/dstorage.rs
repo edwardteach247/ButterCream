@@ -35,6 +35,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod ioring;
+mod prefetch;
 mod reuse;
 mod stats;
 mod store;
@@ -243,12 +244,35 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+fn total_ram_gib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `dwLength` is initialized to the struct size.
+        if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+            return Some(mem.ullTotalPhys >> 30);
+        }
+    }
+    None
+}
+
+/// Machine-adaptive staging floor (`17-revive 9eb20e8`): keeps 128 MiB headroom
+/// on >=20 GiB machines, 64 MiB on 14..19 GiB, and the console 32 MiB below.
+fn staging_floor(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 20 => 128 << 20,
+        Some(gb) if gb >= 14 => 64 << 20,
+        Some(_) => STAGING,
+        None => 128 << 20,
+    }
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    // Keep at least 128 MiB staging headroom by default on PC unless explicitly
-    // overridden so concurrent streaming bursts never stall on console 32 MiB limits.
-    const DEFAULT_STAGING_FLOOR: u64 = 128 << 20;
-    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(DEFAULT_STAGING_FLOOR));
+    let floor = staging_floor(total_ram_gib());
+    let effective = staging_override().unwrap_or_else(|| u64::from(size).max(floor));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -289,6 +313,9 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Best-effort read-ahead mapping (`20-tequila`, `LARP_DSTORAGE_PREFETCH`).
+    #[cfg(windows)]
+    mapping: prefetch::Mapping,
     /// `FILE_FLAG_OVERLAPPED` reopened handle for Win11 `IoRing` reads so all 8
     /// worker threads execute concurrently without serializing on the Windows
     /// kernel synchronous `FILE_OBJECT->Lock` (`file` stays synchronous for `seek_read`).
@@ -333,6 +360,8 @@ impl File {
         };
         Self {
             file,
+            #[cfg(windows)]
+            mapping: prefetch::Mapping::default(),
             overlapped,
             file_len,
             readers: Mutex::new(Vec::new()),
@@ -772,7 +801,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(128 << 20),
+                    staging: staging_override().unwrap_or_else(|| staging_floor(total_ram_gib())),
                     starved: false,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
@@ -872,18 +901,58 @@ fn is_bulk_request(r: &Request) -> bool {
         || r.destination_size >= (512 << 10)
 }
 
+/// Whether bulk DirectStorage workers temporarily boost to `THREAD_PRIORITY_NORMAL`
+/// while `>= BURST_BOOST_PENDING` reads back up during area loads (`17-revive 9eb20e8`;
+/// `LARP_DSTORAGE_BOOST=0` disables).
+fn burst_boost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_BOOST")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+/// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read
+/// while decompressing the current one (`20-tequila`; `LARP_DSTORAGE_PREFETCH=0` disables).
+fn prefetch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_PREFETCH")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+const BURST_BOOST_PENDING: usize = 4;
+
 /// A worker: runs the next read of the most deserving queue.
 ///
-/// Bulk workers stay at `NORMAL` during initial boot (`holding_input()`) so startup
-/// archive/UI loads strictly outrank `BELOW_NORMAL` pipeline compilers, then drop to
-/// `BELOW_NORMAL` once in play so bulk terrain reads never preempt the 8 `NORMAL`
-/// recording threads (while still outranking `LOWEST` background pipeline compiles).
+/// Bulk workers stay at `NORMAL` during initial boot (`holding_input()`) and
+/// during queued area-load bursts (`pending >= 4` when `LARP_DSTORAGE_BOOST` is on),
+/// dropping back to `BELOW_NORMAL` in steady play so background decompression never
+/// preempts the 8 `NORMAL` recording threads (while still outranking `LOWEST`
+/// background pipeline compiles).
 fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
     let mut is_below_normal = false;
+    let mut burst_boosted = false;
+    let boost_on = burst_boost_enabled();
+    let do_prefetch = prefetch_enabled();
     let mut lanes = scheduler.lock();
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
         let Some(mut job) = lanes.start(fast_only) else {
+            if drop_in_play && burst_boosted {
+                burst_boosted = false;
+                if !is_below_normal && !larp_gpu::pipeline::holding_input() {
+                    is_below_normal = true;
+                    // SAFETY: plain priority adjustment on our own worker thread.
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
+            }
             if !reuse::holding() {
                 idle_since = None;
                 lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
@@ -904,11 +973,28 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             };
             continue;
         };
+        let next = if do_prefetch {
+            lanes
+                .lanes
+                .get(&job.lane)
+                .and_then(|l| l.reads.front())
+                .map(|r| r.1.request)
+        } else {
+            None
+        };
+        if drop_in_play && boost_on {
+            let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+            if pending >= BURST_BOOST_PENDING {
+                burst_boosted = true;
+            } else if pending == 0 {
+                burst_boosted = false;
+            }
+        }
         idle_since = None;
         drop(lanes);
         if drop_in_play {
             crate::modules::placement::bulk_thread("dstorage");
-            let want_below = !larp_gpu::pipeline::holding_input();
+            let want_below = !larp_gpu::pipeline::holding_input() && !burst_boosted;
             if want_below != is_below_normal {
                 is_below_normal = want_below;
                 // SAFETY: plain priority adjustment on our own worker thread.
@@ -927,7 +1013,7 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             }
         }
         stats::started(job.queued);
-        let result = caught(&job.request, || execute(&job.request, job.into.as_ref()));
+        let result = caught(&job.request, || execute(&job.request, job.into.as_ref(), next.as_ref()));
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1182,14 +1268,29 @@ impl Lane {
     }
 }
 
+fn charge_plain_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_CHARGE_PLAIN")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Plain file reads have a bounce buffer too;
+/// the file and the destination. Plain uncompressed reads reuse per-worker
+/// scratch or read directly into transient buffers, so they are skipped by
+/// default (`17-revive 9eb20e8`; set `LARP_DSTORAGE_CHARGE_PLAIN=1` to charge);
 /// zlib before BCPack also holds the inflated source alongside the input.
-fn staging_bytes(request: &Request) -> u64 {
-    let file = request.options & MEMORY_SOURCE == 0;
+fn staging_bytes_with(request: &Request, charge_plain: bool) -> u64 {
+    let compressed = request.options & (ZLIB | BCPACK) != 0;
+    let file = request.options & MEMORY_SOURCE == 0 && (compressed || charge_plain);
     let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
     u64::from(file) * u64::from(request.source_size)
         + u64::from(two_stages) * u64::from(request.intermediate_size)
+}
+
+fn staging_bytes(request: &Request) -> u64 {
+    staging_bytes_with(request, charge_plain_reads())
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1273,6 +1374,37 @@ impl Request {
     fn file_source(&self) -> Option<*mut Instance<File>> {
         (self.options & !(ZLIB | BCPACK) == 0 && !self.source.is_null())
             .then(|| self.source.cast_mut().cast())
+    }
+
+    /// Best-effort OS page-cache prefetch for `next` if it reads the same
+    /// file we already hold pinned (`20-tequila`).
+    fn prefetch_next(&self, next: &Request) {
+        #[cfg(windows)]
+        {
+            let Some(file) = self.file_source() else {
+                return;
+            };
+            // The next request may already have completed. Only our own file is pinned.
+            if next.file_source() != Some(file)
+                || next.destination.is_null()
+                || (next.options == 0 && next.source_size > next.destination_size)
+            {
+                return;
+            }
+            // SAFETY: this queued request holds the file reference until `release_file`.
+            let entry = &unsafe { &*file }.state;
+            let Some(id) = entry.id.as_ref() else {
+                return;
+            };
+            if store::wanted(next, Some(id)).is_some_and(|wanted| wanted.may_be_cached()) {
+                return;
+            }
+            entry
+                .mapping
+                .hint(&entry.file, id.size, next.offset, next.source_size);
+        }
+        #[cfg(not(windows))]
+        let _ = next;
     }
 }
 
@@ -1504,7 +1636,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>, next: Option<&Request>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1605,10 +1737,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             return Ok(Served::Stored);
         }
     }
-    // Hot zlib-only file chunk RAM cache (avoids repeated disk read + inflate on
-    // streamed world/geometry chunks that the BCPack disk store does not cache).
-    let zlib_only_key = if bc == 0 && (options & ZLIB != 0) && (options & MEMORY_SOURCE == 0) {
-        file_id(request).map(|fid| store::Key::of(fid, request))
+    // Hot zlib-only chunk RAM cache (avoids repeated disk read + inflate on
+    // streamed world/geometry/memory chunks that the BCPack disk store does not cache).
+    let zlib_only_key = if bc == 0 && (options & ZLIB != 0) && zlib_ram_cache().accepts(size) {
+        if options & MEMORY_SOURCE != 0 {
+            if request.source_size > 0 && size >= 4096 {
+                // SAFETY: request source pointer validated non-null above; lifetime matches `read_source`.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(request.source.cast::<u8>(), request.source_size as usize)
+                };
+                Some(ZlibKey::Memory(*blake3::hash(bytes).as_bytes(), request.destination_size))
+            } else {
+                None
+            }
+        } else {
+            file_id(request).map(|fid| ZlibKey::File(store::Key::of(fid, request)))
+        }
     } else {
         None
     };
@@ -1632,6 +1776,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
     let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
+    if let Some(next) = next {
+        request.prefetch_next(next);
+    }
     let records = bcpack::records_len(bc, size).and_then(|len| records.get(len));
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1764,15 +1911,38 @@ fn below_normal() {
     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
 }
 
-/// Bounded 16-shard 2-hit-admitted in-memory cache for genuinely repeated
-/// zlib-only file chunks (`LARP_DSTORAGE_ZLIB_CACHE_MB`, default `64` MiB,
-/// `0` disables). A per-shard 256-entry key-hash admission ring prevents
-/// one-shot streaming chunks (99.8% of misses) from allocating/copying/evicting
-/// payloads, saving ~378 MB/s heap churn and ~60 MiB RAM.
+/// Bounded 16-shard second-chance CLOCK + 2-hit-admitted in-memory cache for
+/// repeated zlib-only file and memory chunks (`LARP_INFLATE_CACHE_MB` /
+/// `LARP_DSTORAGE_ZLIB_CACHE_MB`; RAM-scaled default `0 / 192 / 512 / 768 MiB`
+/// for `<15 / 15..23 / 24..47 / >=48 GiB`, `0` disables).
+/// Combines BC's 2-hit set-associative admission ring (preventing one-shot
+/// streaming scans from churning heap allocations) with `01-vodka`'s CLOCK
+/// second-chance eviction, 4 MiB max entry, RAM-scaled budget, and BLAKE3
+/// `MEMORY_SOURCE` support.
 const ZLIB_CACHE_SHARDS: usize = 16;
-const ZLIB_CACHE_MAX_ENTRY: usize = 2 << 20;
-const ZLIB_ADMIT_SETS: usize = 64;
+const ZLIB_CACHE_MAX_ENTRY: usize = 4 << 20;
+const ZLIB_CACHE_MAX_ENTRIES_PER_SHARD: usize = 4096;
+const ZLIB_ADMIT_SETS: usize = 128;
 const ZLIB_ADMIT_WAYS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ZlibKey {
+    File(store::Key),
+    Memory([u8; 32], u32),
+}
+
+impl ZlibKey {
+    #[inline]
+    fn shard_seed(&self) -> u64 {
+        match self {
+            Self::File(k) => k.shard_index() as u64,
+            Self::Memory(hash, size) => {
+                u64::from_le_bytes(hash[..8].try_into().unwrap_or_default())
+                    ^ (u64::from(*size).rotate_left(13))
+            }
+        }
+    }
+}
 
 enum ZlibLookup {
     Hit(Arc<[u8]>),
@@ -1781,10 +1951,10 @@ enum ZlibLookup {
 }
 
 struct ZlibShard {
-    map: std::collections::HashMap<store::Key, Arc<[u8]>>,
-    order: std::collections::VecDeque<store::Key>,
+    map: std::collections::HashMap<ZlibKey, (Arc<[u8]>, bool)>,
+    order: std::collections::VecDeque<ZlibKey>,
     bytes: usize,
-    /// 64-set × 4-way set-associative admission ring (256 slots, O(1) 4-element probe).
+    /// 128-set × 4-way set-associative admission ring (512 slots/shard = 8192 total).
     seen: [[u64; ZLIB_ADMIT_WAYS]; ZLIB_ADMIT_SETS],
     seen_pos: [u8; ZLIB_ADMIT_SETS],
 }
@@ -1817,25 +1987,26 @@ impl ZlibRamCache {
     }
 
     #[inline]
-    fn shard_of(key: &store::Key) -> usize {
-        key.shard_index() & (ZLIB_CACHE_SHARDS - 1)
+    fn shard_of(key: &ZlibKey) -> usize {
+        (key.shard_seed() as usize) & (ZLIB_CACHE_SHARDS - 1)
     }
 
     #[inline]
-    fn key_tag(key: &store::Key) -> u64 {
-        let mut h = (key.shard_index() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn key_tag(key: &ZlibKey) -> u64 {
+        let mut h = key.shard_seed().wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 30;
         h.max(1)
     }
 
-    fn lookup_or_admit(&self, key: &store::Key) -> ZlibLookup {
+    fn lookup_or_admit(&self, key: &ZlibKey) -> ZlibLookup {
         if self.shard_budget == 0 {
             return ZlibLookup::Skip;
         }
         let mut shard = self.shards[Self::shard_of(key)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = shard.map.get(key) {
+        if let Some((hit, referenced)) = shard.map.get_mut(key) {
+            *referenced = true;
             return ZlibLookup::Hit(hit.clone());
         }
         let tag = Self::key_tag(key);
@@ -1850,7 +2021,7 @@ impl ZlibRamCache {
         ZlibLookup::Skip
     }
 
-    fn insert(&self, key: store::Key, bytes: Arc<[u8]>) {
+    fn insert(&self, key: ZlibKey, bytes: Arc<[u8]>) {
         let len = bytes.len();
         if !self.accepts(len) {
             return;
@@ -1861,31 +2032,51 @@ impl ZlibRamCache {
         if shard.map.contains_key(&key) {
             return;
         }
-        while shard.bytes + len > self.shard_budget {
+        while shard.bytes + len > self.shard_budget
+            || shard.order.len() >= ZLIB_CACHE_MAX_ENTRIES_PER_SHARD
+        {
             let Some(old_key) = shard.order.pop_front() else {
                 break;
             };
-            if let Some(old_val) = shard.map.remove(&old_key) {
+            // Second-chance CLOCK: give hot referenced entries another pass before eviction.
+            if let Some((_, referenced)) = shard.map.get_mut(&old_key)
+                && std::mem::take(referenced)
+            {
+                shard.order.push_back(old_key);
+                continue;
+            }
+            if let Some((old_val, _)) = shard.map.remove(&old_key) {
                 shard.bytes = shard.bytes.saturating_sub(old_val.len());
             }
         }
         shard.bytes += len;
-        shard.map.insert(key, bytes);
+        shard.map.insert(key, (bytes, false));
         shard.order.push_back(key);
+    }
+}
+
+fn default_zlib_cache_mb(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(48..) => 768,
+        Some(24..) => 512,
+        Some(15..) => 192,
+        Some(_) => 0,
+        None => 192,
     }
 }
 
 fn zlib_ram_cache() -> &'static ZlibRamCache {
     static CACHE: OnceLock<ZlibRamCache> = OnceLock::new();
     CACHE.get_or_init(|| {
-        let mb = std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB")
+        let mb = std::env::var("LARP_INFLATE_CACHE_MB")
+            .or_else(|_| std::env::var("LARP_DSTORAGE_ZLIB_CACHE_MB"))
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(64)
+            .unwrap_or_else(|| default_zlib_cache_mb(total_ram_gib()))
             .min(2048);
         tracing::info!(
             mb,
-            "dstorage: in-memory zlib chunk cache (LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables)"
+            "dstorage: in-memory second-chance CLOCK zlib chunk cache (LARP_INFLATE_CACHE_MB / LARP_DSTORAGE_ZLIB_CACHE_MB=0 disables)"
         );
         ZlibRamCache::new(mb << 20)
     })
@@ -2188,18 +2379,23 @@ mod queue_tests {
     use super::*;
 
     #[test]
-    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+    fn the_staging_gate_charges_compressed_files_and_skips_plain_by_default() {
         let base = Request {
             options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 64 << 20,
             source: std::ptr::null(), offset: 0, source_size: 8 << 20, intermediate_size: 24 << 20,
             tag: 0, name: std::ptr::null(),
         };
-        let size = |options| staging_bytes(&Request { options, ..base });
-        assert_eq!(size(0) * 4, STAGING);
+        let size = |options| staging_bytes_with(&Request { options, ..base }, false);
+        assert_eq!(size(0), 0);
+        assert_eq!(staging_bytes_with(&base, true) * 4, STAGING);
         assert_eq!(size(MEMORY_SOURCE), 0);
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+
+        assert_eq!(staging_floor(Some(8)), 32 << 20);
+        assert_eq!(staging_floor(Some(15)), 64 << 20);
+        assert_eq!(staging_floor(Some(32)), 128 << 20);
     }
 
     fn queue_for_test() -> *mut Instance<Queue> {
@@ -2293,11 +2489,12 @@ mod queue_tests {
     }
 
     #[test]
-    fn zlib_ram_cache_two_hit_admission_skips_one_shot_chunks() {
+    fn zlib_ram_cache_two_hit_admission_and_clock_second_chance() {
         let cache = ZlibRamCache::new(64 << 20);
         assert!(cache.accepts(1024));
-        let k1 = store::Key::from_seed(1);
-        let k2 = store::Key::from_seed(2);
+        assert!(cache.accepts(4 << 20));
+        let k1 = ZlibKey::File(store::Key::from_seed(1));
+        let k2 = ZlibKey::File(store::Key::from_seed(2));
         // First sight is Skip (do not allocate/insert one-shot streaming chunks).
         assert!(matches!(cache.lookup_or_admit(&k1), ZlibLookup::Skip));
         assert!(matches!(cache.lookup_or_admit(&k2), ZlibLookup::Skip));
@@ -2308,6 +2505,41 @@ mod queue_tests {
             ZlibLookup::Hit(data) => assert_eq!(data.len(), 1024),
             _ => panic!("expected cache hit after 2-hit admission"),
         }
+        assert_eq!(default_zlib_cache_mb(Some(8)), 0);
+        assert_eq!(default_zlib_cache_mb(Some(16)), 192);
+        assert_eq!(default_zlib_cache_mb(Some(32)), 512);
+        assert_eq!(default_zlib_cache_mb(Some(64)), 768);
+    }
+
+    #[test]
+    fn prefetch_uses_only_the_running_reads_file_reference() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let id = store::FileId::of("test.exe", &file).unwrap();
+        let source = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(file, None, Some(id)),
+        );
+        let mut destination = [0xa5u8; 16];
+        let req = Request {
+            options: 0,
+            destination: destination.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: destination.len() as u32,
+            source,
+            offset: 0,
+            source_size: 2,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let running = QueuedRequest::new(req);
+        let queued = QueuedRequest::new(req);
+        let snapshot = queued.request;
+        assert_eq!(release(source.cast::<Instance<File>>()), 2);
+        drop(queued);
+        running.prefetch_next(&snapshot);
+        assert_eq!(destination, [0xa5; 16]);
+        drop(running);
     }
 
     // Standard RFC 1950 zlib encoding of b"hello world":

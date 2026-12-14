@@ -68,6 +68,11 @@ pub(crate) struct GraphicsState {
     /// Cached formatted description for the zeroed-depth-bias rasterizer variant
     /// produced by `host_raster(true)` (eliminates ~244k uncached `Debug::fmt` calls).
     described_zero_bias: OnceLock<Box<str>>,
+    /// Cached BLAKE3 right-subtree chaining values of `described` keyed by
+    /// shader-name prefix byte length (`02-larpcity #2905`), shared across every
+    /// pipeline referencing this interned `Arc<GraphicsState>` for byte-identical
+    /// fast key hashing.
+    described_tails: std::sync::Mutex<Vec<(usize, Vec<blake3::hazmat::ChainingValue>)>>,
 }
 
 // SAFETY: `inputs[i].SemanticName` points exclusively to `&'static CStr`
@@ -129,6 +134,7 @@ impl Default for GraphicsState {
             },
             described: OnceLock::new(),
             described_zero_bias: OnceLock::new(),
+            described_tails: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -470,16 +476,63 @@ impl GraphicsState {
         }
     }
 
-    /// Formats the state identically to the historical `describe_raster` text
-    /// into a thread-local scratch buffer (zero permanent heap retention —
-    /// Formats the graphics state description and passes `&str` to `f`.
-    /// Caches the default `(self.rasterizer, quad=false, dynamic_bias=false)`
-    /// string once per globally-interned `GraphicsState`, eliminating hundreds
-    /// of millions of `Debug::fmt` / `String::write_str` calls across pipeline
-    /// key lookups while remaining bit-for-bit identical for disk cache keys.
-    pub(crate) fn with_described<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        let base = self.described.get_or_init(|| self.format_described_raster(self.rasterizer));
-        f(base)
+    /// Computes the byte-identical BLAKE3 hash of `shaders` followed by
+    /// `self.described` using cached right-subtree chaining values (`02-larpcity #2905`)
+    /// so repeated key generation over ~95k pipelines hashes only the first 1 KiB chunk.
+    pub(crate) fn key_hash_with_shaders<'a>(
+        &self,
+        shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+    ) -> blake3::Hash {
+        let text = self
+            .described
+            .get_or_init(|| self.format_described_raster(self.rasterizer))
+            .as_bytes();
+        let names: usize = shaders.clone().map(|(stage, hash)| stage.len() + hash.len()).sum();
+        if names >= blake3::CHUNK_LEN || names + text.len() <= blake3::CHUNK_LEN {
+            let mut h = blake3::Hasher::new();
+            for (stage, hash) in shaders {
+                h.update(stage.as_bytes());
+                h.update(hash.as_bytes());
+            }
+            h.update(text);
+            return h.finalize();
+        }
+        let mut tails = self.described_tails.lock().unwrap_or_else(|e| e.into_inner());
+        let at = tails.iter().position(|(n, _)| *n == names).unwrap_or_else(|| {
+            tails.push((names, Self::blake3_right_subtrees(names, text)));
+            tails.len() - 1
+        });
+        let mut first = blake3::Hasher::new();
+        for (stage, hash) in shaders {
+            first.update(stage.as_bytes());
+            first.update(hash.as_bytes());
+        }
+        first.update(&text[..blake3::CHUNK_LEN - names]);
+        use blake3::hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root};
+        let mut left = first.finalize_non_root();
+        let (root, below) = tails[at].1.split_first().expect("more than one chunk");
+        for right in below.iter().rev() {
+            left = merge_subtrees_non_root(&left, right, Mode::Hash);
+        }
+        merge_subtrees_root(&left, root, Mode::Hash)
+    }
+
+    /// For an input of `names` bytes followed by `text` (longer than one BLAKE3
+    /// chunk): the chaining value of each right subtree met walking from the root
+    /// down to the first chunk, root first (`02-larpcity #2905`).
+    fn blake3_right_subtrees(names: usize, text: &[u8]) -> Vec<blake3::hazmat::ChainingValue> {
+        use blake3::hazmat::{HasherExt, left_subtree_len};
+        let mut rights = Vec::new();
+        let mut len = names + text.len();
+        while len > blake3::CHUNK_LEN {
+            let left = left_subtree_len(len as u64) as usize;
+            let mut right = blake3::Hasher::new();
+            right.set_input_offset(left as u64);
+            right.update(&text[left - names..len - names]);
+            rights.push(right.finalize_non_root());
+            len = left;
+        }
+        rights
     }
 
     pub(crate) fn with_described_raster<R>(
@@ -3159,7 +3212,7 @@ mod graphics_state_tests {
         }
         let empty = GraphicsState::default();
         assert_eq!(
-            empty.with_described(str::to_owned),
+            empty.with_described_raster(empty.rasterizer, false, false, str::to_owned),
             legacy_describe(&empty, empty.rasterizer, false, false)
         );
     }
@@ -3330,5 +3383,41 @@ mod graphics_state_tests {
         assert_eq!(bits, vec![1, 0, 0, 0, 0]);
         assert_eq!(inline, [1, 0, 0, 0]);
         assert!(!hi);
+    }
+
+    #[test]
+    fn cached_blake3_right_subtrees_match_plain_hash_at_all_boundaries() {
+        let hash = "0123456789abcdef";
+        let long = "s".repeat(1100);
+        let name_sets: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("compute", hash)],
+            &[("vertex", hash), ("pixel", hash)],
+            &[("mesh", hash), ("amplification", hash), ("pixel", hash)],
+            &[(&long[..1008], hash)],
+            &[(&long, hash)],
+        ];
+        let lengths = [
+            0, 1, 950, 981, 982, 1001, 1023, 1024, 1025, 2000, 2047, 2048, 2049, 3071, 3072, 4095, 4096, 4097,
+            5000, 8192, 9001,
+        ];
+        for len in lengths {
+            let text: String = (0..len).map(|i| char::from(b'!' + (i * 7 % 90) as u8)).collect();
+            let gs = GraphicsState::default();
+            let _ = gs.described.set(text.clone().into_boxed_str());
+            for names in name_sets.iter().chain(&name_sets) {
+                let mut plain = blake3::Hasher::new();
+                for &(stage, h) in *names {
+                    plain.update(stage.as_bytes());
+                    plain.update(h.as_bytes());
+                }
+                plain.update(text.as_bytes());
+                assert_eq!(
+                    gs.key_hash_with_shaders(names.iter().copied()),
+                    plain.finalize(),
+                    "len={len}, names={names:?}"
+                );
+            }
+        }
     }
 }

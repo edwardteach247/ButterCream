@@ -9,7 +9,13 @@ static SELECTED: OnceLock<Size> = OnceLock::new();
 pub fn set_present_size(width: u32, height: u32) {
     if width != 0 && height != 0 {
         let _ = SELECTED.set((width, height));
+        crate::indirect::set_output_size(width, height);
     }
+}
+
+/// Selected output resolution from launch settings, if configured.
+pub(crate) fn selected() -> Option<(u32, u32)> {
+    SELECTED.get().copied()
 }
 
 fn present_size_max() -> bool {

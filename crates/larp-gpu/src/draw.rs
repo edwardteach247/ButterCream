@@ -4593,6 +4593,16 @@ impl<'a> HeapPass<'a> {
     }
 }
 
+thread_local! {
+    static DEFER_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread as running a critical-path phase (lighting / RT BVH)
+/// so synchronous fallback heap sweeps defer to a non-critical worker (`15-larpception`).
+pub fn set_defer_heap_pass(defer: bool) {
+    DEFER_HEAP_PASS.with(|d| d.set(defer));
+}
+
 #[inline]
 fn picked_eq(a: &Picked, b: &Picked) -> bool {
     a.entry == b.entry
@@ -9430,6 +9440,10 @@ impl State {
         // Synchronous fallback (`LARP_HEAP_PASS_ASYNC=0` or worker spawn failed):
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let last = FRAME.load(Ordering::Acquire);
+        if DEFER_HEAP_PASS.with(|d| d.get()) && last != 0 && frame <= last.saturating_add(1) {
+            return Some(gpu);
+        }
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             if view_pass_catchup_enabled() && host.has_buffer_changes() {
                 Self::heap_catch_up(heap, host, list, false);
@@ -9667,6 +9681,9 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        if x == 0 || y == 0 || z == 0 {
+            return;
+        }
         self.flush_mdei(list);
         list.note_prior_indirect_hazard();
         self.invalidate_last_draw();
@@ -9707,6 +9724,7 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        crate::barriers::loom_dispatch(list);
         if let Some(trace) = crate::rrspec::trace_of(p) {
             crate::rrspec::traced(trace, &self.table_views(p, true));
         }
@@ -9729,24 +9747,27 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         list.note_compute_work();
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
-                // More than the host runs in one dimension: in parts.
-                // SAFETY: an open list with everything set; the parameter
-                // and dword are the pipeline's.
-                unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+        let native = crate::native::any_on() && self.native_dispatch(list, p, x, y, z);
+        if !native {
+            match group_base(p) {
+                Some((param, dword)) if x > crate::indirect::PART => {
+                    // More than the host runs in one dimension: in parts.
+                    // SAFETY: an open list with everything set; the parameter
+                    // and dword are the pipeline's.
+                    unsafe {
+                        let mut base = 0;
+                        while base < x {
+                            list.list.SetComputeRoot32BitConstant(param, base, dword);
+                            list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                            base += crate::indirect::PART;
+                        }
+                        list.list.SetComputeRoot32BitConstant(param, 0, dword);
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    self.sent.forget(true, param);
                 }
-                self.sent.forget(true, param);
+                // SAFETY: an open list with everything set.
+                _ => unsafe { list.list.Dispatch(x, y, z) },
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         // Upscaler off: frame generation and sharpening from the game's TAA pass.
         if crate::gametaa::follows(p) {
@@ -9758,6 +9779,285 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         self.note_dispatched();
+    }
+
+    /// Direct compute dispatch via Mangrove's native compute path (`crate::native`),
+    /// returning true when the native (or check-mode) work was recorded into `list`.
+    fn native_dispatch(&mut self, list: &HostList, p: &HostPipeline, x: u32, y: u32, z: u32) -> bool {
+        use crate::native::{self, Refusal};
+        let Some(i) = native::candidate(p) else { return false };
+        let refuse = |why: Refusal| {
+            native::refused(i, why);
+            false
+        };
+        if let Err(why) = native::static_keys(i, p) {
+            return refuse(why);
+        }
+        let Some((param, dwords)) = p.stages[0].user_data else { return refuse(Refusal::Interface) };
+        if dwords < 8 {
+            return refuse(Refusal::Interface);
+        }
+        if z != 1 || x == 0 || y == 0 || x > crate::indirect::PART || y > crate::indirect::PART {
+            return refuse(Refusal::Shape);
+        }
+        let heap = match self.heaps[0] {
+            0 => return refuse(Refusal::Table),
+            h => crate::descriptor::heap(h as This),
+        };
+        for &slot in native::NATIVES[i].contract.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return refuse(Refusal::Table);
+            };
+            if heap.index(table).is_none() {
+                return refuse(Refusal::Table);
+            }
+        }
+        for &(slot, dword) in native::NATIVES[i].contract.half_places {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return refuse(Refusal::Table);
+            };
+            if heap.index(table).is_none() {
+                return refuse(Refusal::Table);
+            }
+            match half_place_format(heap, &self.live, table, dword) {
+                None => return refuse(Refusal::NoView),
+                // R16G16B16A16 FLOAT, UINT, SINT: four 16-bit channels, read as raw halves.
+                Some(10 | 12 | 14) => {}
+                Some(_) => return refuse(Refusal::Format),
+            }
+        }
+        let mode = native::mode(i);
+        let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        let konst = match self.native_konst(i, p) {
+            Ok(k) => k,
+            Err(why) => return refuse(why),
+        };
+        if p.stages[0].shifts_param.is_none()
+            && native::NATIVES[i].contract.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS)
+            && !self.bind_native_shifts(list, p)
+        {
+            return refuse(Refusal::Table);
+        }
+        if !mode.checks() {
+            if let Some(k) = &konst {
+                self.native_konst_record(list, p, param, k);
+            }
+            unsafe {
+                list.list.SetPipelineState(&pso);
+                list.list.Dispatch(x, y, 1);
+            }
+            self.host_pipeline = pso.as_raw() as usize;
+            list.keep(&pso);
+            native::ran_native(i);
+            return true;
+        }
+        match native::NATIVES[i].contract.check {
+            native::CheckKind::Half { .. } => {
+                if konst.is_some() {
+                    return refuse(Refusal::Konst);
+                }
+                let Some(compare) = native::compare_variant(i).and_then(|v| native::pso(i, v, p)) else {
+                    return refuse(Refusal::Pipeline);
+                };
+                if !native::fits(x, y) {
+                    return refuse(Refusal::TooLarge);
+                }
+                let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
+                let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
+                let heap_key = std::ptr::from_ref(heap) as usize;
+                let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
+                host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
+                let number = native::check_number(i);
+                let barrier = [D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }];
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(param, slot, 5);
+                    list.list.SetComputeRoot32BitConstant(param, x | y << 16, 6);
+                    list.list.SetComputeRoot32BitConstant(param, number, 7);
+                    list.list.SetPipelineState(&pso);
+                    list.list.Dispatch(x, y, 1);
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetPipelineState(&p.pso);
+                    list.list.Dispatch(x, y, 1);
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetPipelineState(&compare);
+                    list.list.Dispatch(x, y, 1);
+                }
+                self.host_pipeline = compare.as_raw() as usize;
+                self.sent.forget(true, param);
+                list.keep(&pso);
+                list.keep(&compare);
+                list.keep(&scratch);
+                native::checked(i, number, x * y);
+                true
+            }
+            native::CheckKind::Texel { dword, .. } => {
+                let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
+                let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
+                let heap_key = std::ptr::from_ref(heap) as usize;
+                let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
+                host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
+                let number = native::check_number(i);
+                let barrier = [D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }];
+                if let Some(k) = &konst {
+                    self.native_konst_record(list, p, param, k);
+                }
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(param, slot | number << 21, dword);
+                    list.list.SetPipelineState(&p.pso);
+                    list.list.Dispatch(x, y, 1);
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetPipelineState(&pso);
+                    list.list.Dispatch(x, y, 1);
+                }
+                self.host_pipeline = pso.as_raw() as usize;
+                self.sent.forget(true, param);
+                list.keep(&pso);
+                list.keep(&scratch);
+                native::checked(i, number, x * y);
+                true
+            }
+        }
+    }
+
+    /// Indirect compute dispatch candidate check (`crate::native::Indirect`).
+    fn native_indirect(&mut self, list: &HostList, p: &HostPipeline) -> crate::native::Indirect {
+        use crate::native::{self, Indirect, Refusal};
+        let Some(i) = native::candidate(p) else { return Indirect::No };
+        let refuse = |why: Refusal| {
+            native::refused(i, why);
+            Indirect::No
+        };
+        if let Err(why) = native::static_keys(i, p) {
+            return refuse(why);
+        }
+        let Some((param, _)) = p.stages[0].user_data else { return refuse(Refusal::Interface) };
+        let heap = match self.heaps[0] {
+            0 => return refuse(Refusal::Table),
+            h => crate::descriptor::heap(h as This),
+        };
+        for &slot in native::NATIVES[i].contract.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return refuse(Refusal::Table);
+            };
+            if heap.index(table).is_none() {
+                return refuse(Refusal::Table);
+            }
+        }
+        let mode = native::mode(i);
+        let Some(pso) = native::pso(i, native::variant(i), p) else { return refuse(Refusal::Pipeline) };
+        let konst = match self.native_konst(i, p) {
+            Ok(k) => k,
+            Err(why) => return refuse(why),
+        };
+        if p.stages[0].shifts_param.is_none()
+            && native::NATIVES[i].contract.root_srvs.contains(&larp_shader::emit::SLOT_SHIFTS)
+            && !self.bind_native_shifts(list, p)
+        {
+            return refuse(Refusal::Table);
+        }
+        if !mode.checks() {
+            if let Some(k) = &konst {
+                self.native_konst_record(list, p, param, k);
+            }
+            return Indirect::Run { i, pso };
+        }
+        let native::CheckKind::Texel { dword, .. } = native::NATIVES[i].contract.check else {
+            return refuse(Refusal::TooLarge);
+        };
+        let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
+        let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
+        host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
+        let number = native::check_number(i);
+        if let Some(k) = &konst {
+            self.native_konst_record(list, p, param, k);
+        }
+        Indirect::Check {
+            i,
+            pso,
+            param,
+            dword,
+            word: slot | number << 21,
+            number,
+            scratch,
+        }
+    }
+
+    fn native_konst(&mut self, i: usize, p: &HostPipeline) -> Result<Option<crate::native::Konst>, crate::native::Refusal> {
+        use crate::native::{self, Refusal};
+        let Some(dword) = native::NATIVES[i].contract.konst else { return Ok(None) };
+        if !native::mode(i).konst() {
+            return Ok(None);
+        }
+        let Some(prepass) = native::pso(i, "prepass", p) else { return Err(Refusal::Pipeline) };
+        let heap = match self.heaps[0] {
+            0 => return Err(Refusal::Table),
+            h => crate::descriptor::heap(h as This),
+        };
+        let Some(host) = heap.host() else { return Err(Refusal::Konst) };
+        let Some((buffer, offset)) = native::konst_region() else { return Err(Refusal::Konst) };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let Some(uav) = self.single(heap_key, host) else { return Err(Refusal::Konst) };
+        let Some(cbv) = self.single(heap_key, host) else { return Err(Refusal::Konst) };
+        host.raw_uav_at(uav, &buffer, offset, native::KONST_BYTES);
+        host.constant_view_at(cbv, &buffer, offset, native::KONST_BYTES as u32);
+        Ok(Some(native::Konst {
+            prepass,
+            buffer,
+            uav,
+            cbv,
+            dword,
+        }))
+    }
+
+    /// Binds `SLOT_SHIFTS` (`t253`, GlobalCompute root param 0) when a native compute shader
+    /// reads `view_shifts` while its translated sibling elided `t253` via `LARP_PACKED_T252=1`.
+    fn bind_native_shifts(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        if !crate::pipeline::host::is_global_root_raw(p.root.as_raw() as usize) {
+            return false;
+        }
+        let list_id = list.id();
+        let gpu = if self.heap_tables[1].0 == list_id
+            && self.heap_tables[1].1 == self.heaps
+            && self.heap_tables[1].2 != 0
+            && Self::fast_heap_tables()
+        {
+            Some(self.heap_tables[1].2)
+        } else {
+            self.view_shifts(list)
+        };
+        match gpu {
+            // SAFETY: open compute list on `GlobalCompute` where param 0 is `SLOT_SHIFTS`.
+            Some(gpu) => {
+                unsafe { self.sent.set_srv(list, true, 0, gpu) };
+                true
+            }
+            None => self.bind_heap_table_zeros(list, 0, true),
+        }
+    }
+
+    fn native_konst_record(&mut self, list: &HostList, p: &HostPipeline, param: u32, k: &crate::native::Konst) {
+        unsafe {
+            list.list.SetComputeRoot32BitConstant(param, k.uav, k.dword);
+            list.list.SetPipelineState(&k.prepass);
+            list.list.Dispatch(1, 1, 1);
+        }
+        crate::barriers::written_for_constants(list, &k.buffer);
+        unsafe {
+            list.list.SetComputeRoot32BitConstant(param, k.cbv, k.dword);
+            list.list.SetPipelineState(&p.pso);
+        }
+        self.host_pipeline = p.pso.as_raw() as usize;
+        self.sent.forget(true, param);
+        list.keep(&k.prepass);
+        list.keep(&k.buffer);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -10555,6 +10855,9 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        if x == 0 {
+            return;
+        }
         self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.has_rect_indirect_cache {
@@ -10597,6 +10900,7 @@ impl State {
                 list.note_prior_gpu_write();
             }
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
+            crate::barriers::loom_work(list);
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -13211,6 +13515,9 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        if vertices == 0 || instances == 0 {
+            return;
+        }
         self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.masked_out() {
@@ -13236,6 +13543,7 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
+            crate::barriers::loom_work(list);
             if crate::hudless::wanted() {
                 self.before_shown_target(list, vertices == 3 && instances == 1);
             }
@@ -13525,6 +13833,9 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        if indices == 0 || instances == 0 {
+            return;
+        }
         self.flush_mdei(list);
         self.invalidate_last_draw();
         if self.masked_out() {
@@ -13539,6 +13850,7 @@ impl State {
         };
         let ran = prepared.is_some();
         if let Some(p) = prepared {
+            crate::barriers::loom_work(list);
             let expand_rects =
                 self.topology == RECTANGLES && p.rects == crate::pipeline::host::RectMode::ExpandTriangles;
             if crate::hudless::wanted() {
@@ -13781,6 +14093,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> IndirectOutcome {
+        if max == 0 {
+            return IndirectOutcome::Ran;
+        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -13984,11 +14299,14 @@ impl State {
         } else {
             None
         };
-        let exempt = based.and_then(|_| p.indirect_bound.resolve());
+        let (exempt, split_n) = match based {
+            Some(_) => p.indirect_bound.resolve_with_parts(),
+            None => (None, 1),
+        };
         // Lazily resolve the split signature only when actually splitting (avoids
         // eager TLS lookup on every non-split indirect call).
         let parts = based.filter(|_| exempt.is_none()).and_then(|b| {
-            host_signature_raw(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (b, sig))
+            host_signature_raw(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (b, sig, split_n))
         });
         // Keep owned scratch resource alive only on the rare clamped/split/expanded path;
         // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
@@ -14156,7 +14474,7 @@ impl State {
         let diag_capture = false;
         let prior_indirect_hazard = list.has_prior_indirect_hazard();
         let mdei_eligible = crate::indirect::mdei_enabled()
-            && (!is_compute || crate::indirect::mdei_compute_enabled())
+            && (!is_compute || (crate::indirect::mdei_compute_enabled() && !crate::native::is_candidate_enabled(p)))
             && max == 1
             && count.is_none()
             && parts.is_none()
@@ -14426,46 +14744,94 @@ impl State {
         // host copies are kept alive by `_keep_owned` / `rect_indirect_cache` / `list.hold_copy`,
         // and the signature stays alive in thread-local `MINE`.
         if kind == DISPATCH {
+            crate::barriers::loom_dispatch(list);
             list.note_compute_work();
             list.note_prior_indirect_hazard();
         } else {
+            crate::barriers::loom_work(list);
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             if p.any_stores || p.any_uav_writes {
                 list.note_prior_gpu_write();
             }
         }
-        unsafe {
-            let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
-                return IndirectOutcome::Dropped;
-            };
-            if let Some(((param, dword), part_sig_raw)) = parts {
-                let Some(part_sig) = ID3D12CommandSignature::from_raw_borrowed(&part_sig_raw) else {
-                    return IndirectOutcome::Dropped;
+        let nat = if kind == DISPATCH && crate::native::any_on() {
+            self.native_indirect(list, p)
+        } else {
+            crate::native::Indirect::No
+        };
+        let mut exec = || -> bool {
+            unsafe {
+                let Some(bounded) = ID3D12Resource::from_raw_borrowed(&bounded_raw) else {
+                    return false;
                 };
-                for part in 0..crate::indirect::split_parts() {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(part_sig, 1, bounded, at, None, 0);
+                if let Some(((param, dword), part_sig_raw, n_parts)) = parts {
+                    let Some(part_sig) = ID3D12CommandSignature::from_raw_borrowed(&part_sig_raw) else {
+                        return false;
+                    };
+                    for part in 0..n_parts {
+                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                        list.list.ExecuteIndirect(part_sig, 1, bounded, at, None, 0);
+                    }
+                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    self.sent.forget(true, param);
+                } else {
+                    let Some(signature) = ID3D12CommandSignature::from_raw_borrowed(&signature_raw) else {
+                        return false;
+                    };
+                    let counter_res = counter_raw
+                        .as_ref()
+                        .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
+                    list.list.ExecuteIndirect(
+                        signature,
+                        max,
+                        bounded,
+                        at,
+                        counter_res,
+                        counter_raw.map_or(0, |(_, off)| off),
+                    )
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
-                self.sent.forget(true, param);
-            } else {
-                let Some(signature) = ID3D12CommandSignature::from_raw_borrowed(&signature_raw) else {
-                    return IndirectOutcome::Dropped;
-                };
-                let counter_res = counter_raw
-                    .as_ref()
-                    .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
-                list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    counter_res,
-                    counter_raw.map_or(0, |(_, off)| off),
-                )
+                true
             }
         };
+        match nat {
+            crate::native::Indirect::No => {
+                if !exec() {
+                    return IndirectOutcome::Dropped;
+                }
+            }
+            crate::native::Indirect::Run { i, pso } => {
+                unsafe { list.list.SetPipelineState(&pso) };
+                if !exec() {
+                    return IndirectOutcome::Dropped;
+                }
+                self.host_pipeline = pso.as_raw() as usize;
+                list.keep(&pso);
+                crate::native::ran_native(i);
+            }
+            crate::native::Indirect::Check { i, pso, param, dword, word, number, scratch } => {
+                if !exec() {
+                    return IndirectOutcome::Dropped;
+                }
+                let barrier = [D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                }];
+                unsafe {
+                    list.list.ResourceBarrier(&barrier);
+                    list.list.SetComputeRoot32BitConstant(param, word, dword);
+                    list.list.SetPipelineState(&pso);
+                }
+                if !exec() {
+                    return IndirectOutcome::Dropped;
+                }
+                self.host_pipeline = pso.as_raw() as usize;
+                self.sent.forget(true, param);
+                list.keep(&pso);
+                list.keep(&scratch);
+                crate::native::checked(i, number, 0);
+            }
+        }
         if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
             list.bump_indirect_epoch();
             self.clear_rect_indirect_cache();
@@ -14559,8 +14925,10 @@ impl State {
         let plain_sig_raw = self.mdei_run.plain_sig_raw as *mut std::ffi::c_void;
 
         if compute {
+            crate::barriers::loom_dispatch(list);
             list.note_compute_work();
         } else {
+            crate::barriers::loom_work(list);
             list.note_draw_work(if precise_gfx_uav_stage() { writes_uav } else { true });
         }
 
@@ -15014,6 +15382,25 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
 /// there (`halves`, their dwords, `HostShader::half_views`) whose view has
 /// an unsigned twin (`crate::halves::twin`): (entry, view, twin). Each half
 /// place's view is counted by its format (`crate::halves::looked`).
+/// Format of the typed buffer view at a half place (`dword` of table `table`) for `crate::native`.
+fn half_place_format(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    dword: u32,
+) -> Option<u32> {
+    let handle = table + u64::from(dword / 8) * 32;
+    heap.index(handle)?;
+    let view = if let Some(r) = crate::descriptor::staged_record(handle)
+        && let Some(taken) = crate::descriptor::stage::find(&r, live)
+    {
+        Some(taken.view().clone())
+    } else {
+        crate::descriptor::view(handle)
+    };
+    crate::halves::buffer_format(view.as_ref()?)
+}
+
 fn half_twins_into(
     heap: &crate::descriptor::Heap,
     live: &crate::descriptor::stage::Live,

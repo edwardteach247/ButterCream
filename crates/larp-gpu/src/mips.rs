@@ -586,7 +586,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload { into: Arc<Hosted>, buffer: Arc<crate::host::PooledUpload>, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Raw tiled levels packed in upload memory for GPU compute detiling (`crate::gpu_detile`)
     /// into a transient VRAM staging buffer followed by `CopyTextureRegion` into `into`.
     GpuDetile { into: Arc<Hosted>, batch: crate::gpu_detile::Batch },
@@ -730,12 +730,81 @@ static LAST_PACED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static PACED_FRAME_OPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What waits for the submission about to start, in order (unbounded).
+/// Large bursts (`>= 64` unmade textures) dispatch up to 3 helper threads
+/// (`LarpCity #5698` via `VODKA v0.6.2`) from the back while the drain walks front-to-back.
 #[allow(dead_code)]
 pub(crate) fn take() -> Vec<Op> {
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    HAS_URGENT_OPS.store(false, Ordering::Release);
-    OPS_PENDING.store(false, Ordering::Release);
-    std::mem::take(&mut *queued)
+    let ops = {
+        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_URGENT_OPS.store(false, Ordering::Release);
+        OPS_PENDING.store(false, Ordering::Release);
+        std::mem::take(&mut *queued)
+    };
+    prepare_burst(&ops);
+    ops
+}
+
+const BURST_MIN: usize = 64;
+
+fn burst_workers(cpus: usize) -> usize {
+    (cpus / 2).saturating_sub(1).min(3)
+}
+
+/// Pre-creates unmade host textures from the back of a large (`>= 64`) mip drain
+/// batch on up to 3 helper threads while the drain records front-to-back (`#5698`).
+pub(crate) fn prepare_burst(ops: &[Op]) {
+    if ops.len() < BURST_MIN {
+        return;
+    }
+    let mut seen = crate::host::FastSet::default();
+    let mut pending = Vec::new();
+    let mut note = |h: &Arc<Hosted>| {
+        if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
+            pending.push(h.clone());
+        }
+    };
+    for op in ops.iter().rev() {
+        match op {
+            Op::Copy { from, into, .. } => {
+                note(into);
+                note(from);
+            }
+            Op::Upload { into, .. } => note(into),
+            Op::GpuDetile { into, .. } => note(into),
+            Op::Shows { hosted, .. } => note(hosted),
+        }
+    }
+    if pending.len() < BURST_MIN {
+        return;
+    }
+    static HELPERS: std::sync::OnceLock<Vec<std::sync::mpsc::SyncSender<Vec<Arc<Hosted>>>>> =
+        std::sync::OnceLock::new();
+    let helpers = HELPERS.get_or_init(|| {
+        let cpus = crate::cpus::usable();
+        (0..burst_workers(cpus))
+            .filter_map(|i| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Arc<Hosted>>>(1);
+                std::thread::Builder::new()
+                    .name(format!("larp-mips-burst-{i}"))
+                    .spawn(move || {
+                        while let Ok(batch) = rx.recv() {
+                            for h in batch {
+                                let _ = h.texture(crate::texevents::Maker::Drain);
+                            }
+                        }
+                    })
+                    .ok()?;
+                Some(tx)
+            })
+            .collect()
+    });
+    if helpers.is_empty() {
+        return;
+    }
+    let share = pending.len().div_ceil(helpers.len() + 1);
+    for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
+        let _ = helper.try_send(chunk.to_vec());
+    }
 }
 
 /// Paced FIFO drain of queued mip ops for [`Host::mips_send`]: unbounded during
@@ -792,6 +861,8 @@ pub(crate) fn take_paced() -> Vec<Op> {
         queued.drain(..cut).collect()
     };
     OPS_PENDING.store(!queued.is_empty(), Ordering::Release);
+    drop(queued);
+    prepare_burst(&out);
     out
 }
 
@@ -2301,6 +2372,30 @@ impl Store {
         Some(bytes)
     }
 
+    /// Drops kept textures matching `which` across both SLRU segments (`#5691` compaction).
+    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let protect = keptagain::on();
+        let now = if protect { keptagain::now_ms() } else { 0 };
+        let mut picked: Vec<(u64, bool)> = Vec::new();
+        for (&since, name) in &self.kept_probation {
+            if self.by_name.get(name).is_some_and(&which) {
+                picked.push((since, false));
+            }
+        }
+        for (&since, name) in &self.kept_protected {
+            if self.by_name.get(name).is_some_and(&which) {
+                picked.push((since, true));
+            }
+        }
+        let mut dropped = 0u64;
+        for (since, protected_seg) in picked {
+            if self.drop_at_seg(since, protected_seg, frame, protect, now).is_some() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept. Drains probation before protected.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
@@ -2601,6 +2696,9 @@ pub(crate) fn submission() {
     if trim_park {
         LAST_VRAM_TRIM_FRAME.store(frame, Relaxed);
         crate::texheap::make::trim_for_vram();
+        if compact_enabled() {
+            check_compaction();
+        }
     }
     if !trim_kept {
         return;
@@ -2619,6 +2717,222 @@ pub(crate) fn submission() {
     }
     if !evicted.is_empty() {
         crate::host::reap_now(0, evicted);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streamed-texture heap compaction (`LarpCity PR #5691` via `VODKA v0.6.0`).
+// Relocates settled textures out of <=50%-full pool heaps into denser existing
+// heaps (`NEVER_ALLOCATE`) when within 256 MiB of VRAM target with 2–3+ blocks
+// of stranded free space. Bit-for-bit GPU copy, zero visual change.
+// `LARP_COMPACT_TEXTURES=0` disables; `=always` skips pressure gate.
+
+const COMPACT_MOST_BYTES: u64 = 32 << 20;
+const COMPACT_MOST_TEXTURES: usize = 48;
+const COMPACT_HEAPS: usize = 64;
+const SPARSE_MILLI: u64 = 500;
+const COMPACT_MOST_REFUSED: u32 = 4;
+const COMPACT_NEAR: u64 = 256 << 20;
+
+static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn compact_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_compact_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
+}
+
+fn parse_compact_mode(v: Option<&str>) -> u8 {
+    match v.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => 0,
+        Some(v) if v.eq_ignore_ascii_case("always") => 2,
+        _ => 1,
+    }
+}
+
+fn compact_enabled() -> bool {
+    compact_mode() != 0
+}
+
+fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels) * slices)
+}
+
+fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
+    match figures {
+        Some((used, target)) if always || used > target.saturating_sub(COMPACT_NEAR) => Some(used > target),
+        _ if always => Some(false),
+        _ => None,
+    }
+}
+
+fn check_compaction() {
+    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let Some(card_over) = compaction_pressure(figures, compact_mode() == 2) else { return };
+    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
+    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block_size(), card_over) {
+        return;
+    }
+    let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
+    if sparse.is_empty() || free == 0 {
+        return;
+    }
+    let (evicted, evicted_resources) = {
+        let Ok(mut guard) = MIPS.try_lock() else { return };
+        let Some(m) = guard.as_mut() else { return };
+        compact(m, &sparse);
+        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
+    };
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
+    }
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+}
+
+fn compact(m: &mut Mips, sparse: &[u64]) {
+    let Some(host) = crate::host::host() else { return };
+    let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
+    let frame = crate::frame::current();
+    let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
+    COMPACTED[2].fetch_add(dropped, Relaxed);
+    struct Group {
+        rank: usize,
+        hosted: Arc<Hosted>,
+        name: Option<Name>,
+        handles: Vec<u64>,
+    }
+    let mut groups: crate::host::FastMap<*const Hosted, Group> = crate::host::FastMap::default();
+    let mut blocked: crate::host::FastSet<*const Hosted> = crate::host::FastSet::default();
+    for (index, slot) in m.slots.iter().enumerate() {
+        let Some(r) = slot.record.as_ref() else { continue };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
+        let Some(at) = rank(hosted.heap()) else { continue };
+        let key = Arc::as_ptr(hosted);
+        let movable = r.changes.is_empty()
+            && hosted.settled()
+            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
+        if !movable {
+            blocked.insert(key);
+            continue;
+        }
+        let handle = handle_of(index as u32, slot.generation);
+        groups
+            .entry(key)
+            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .handles
+            .push(handle);
+    }
+    let mut order: Vec<Group> = groups
+        .into_iter()
+        .filter(|(key, g)| {
+            !blocked.contains(key)
+                && match g.name {
+                    Some(name) => m
+                        .store
+                        .by_name
+                        .get(&name)
+                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
+                    None => g.handles.len() == 1,
+                }
+        })
+        .map(|(_, g)| g)
+        .collect();
+    order.sort_by_key(|g| g.rank);
+    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
+    for g in order {
+        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+            break;
+        }
+        let Some(old) = g.hosted.made() else { continue };
+        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        let Some((texture, size)) = crate::texheap::relocate(host, old) else {
+            refused += 1;
+            COMPACTED[3].fetch_add(1, Relaxed);
+            continue;
+        };
+        let new = g.hosted.moved(texture, size);
+        let mut ops = vec![Op::Copy {
+            from: g.hosted.clone(),
+            into: new.clone(),
+            subresources: (0..count).map(|i| (i, i)).collect(),
+        }];
+        for &handle in &g.handles {
+            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+            let Some((first, shape, _)) = r.shown.clone() else { continue };
+            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
+            r.shown = Some((first, shape, new.clone()));
+        }
+        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        {
+            s.hosted = new;
+        }
+        moved += 1;
+        bytes += size;
+    }
+    COMPACTED[0].fetch_add(moved as u64, Relaxed);
+    COMPACTED[1].fetch_add(bytes, Relaxed);
+}
+
+/// Since start: `[textures_moved, bytes_moved, kept_dropped_from_sparse, moves_refused]`.
+pub(crate) fn compacted() -> [u64; 4] {
+    std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+#[cfg(test)]
+mod compaction_and_burst_tests {
+    use super::{COMPACT_NEAR, burst_workers, compaction_pressure, parse_compact_mode};
+
+    #[test]
+    fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
+        assert_eq!(burst_workers(1), 0);
+        assert_eq!(burst_workers(2), 0);
+        assert_eq!(burst_workers(4), 1);
+        assert_eq!(burst_workers(6), 2);
+        assert_eq!(burst_workers(12), 3);
+        assert_eq!(burst_workers(64), 3);
+    }
+
+    #[test]
+    fn heap_scans_require_pressure_or_an_explicit_override() {
+        let target = 8u64 << 30;
+        assert_eq!(compaction_pressure(None, false), None);
+        assert_eq!(compaction_pressure(None, true), Some(false));
+        assert_eq!(compaction_pressure(Some((target - COMPACT_NEAR, target)), false), None);
+        assert_eq!(compaction_pressure(Some((target - COMPACT_NEAR + 1, target)), false), Some(false));
+        assert_eq!(compaction_pressure(Some((target + 1, target)), false), Some(true));
+        assert_eq!(compaction_pressure(Some((0, 1 << 20)), false), None);
+    }
+
+    #[test]
+    fn compaction_is_on_by_default_and_can_be_switched() {
+        assert_eq!(parse_compact_mode(None), 1);
+        assert_eq!(parse_compact_mode(Some("")), 1);
+        assert_eq!(parse_compact_mode(Some(" 0 ")), 0);
+        assert_eq!(parse_compact_mode(Some("OFF")), 0);
+        assert_eq!(parse_compact_mode(Some("always")), 2);
     }
 }
 
@@ -2712,8 +3026,8 @@ struct Loading {
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
-    /// Keeps the memory mapped (`#4448`: cloned outside `MIPS` lock for `level_image`).
-    buffer: ID3D12Resource,
+    /// Keeps the memory mapped and out of `UPLOAD_POOL` (`#4448`: cloned outside `MIPS` lock for `level_image`).
+    buffer: Arc<crate::host::PooledUpload>,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
@@ -3111,7 +3425,7 @@ pub(crate) fn sent_many(handles: &[u64]) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Upload(ID3D12Resource, *const u8, Plan),
+        Upload(Arc<crate::host::PooledUpload>, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {

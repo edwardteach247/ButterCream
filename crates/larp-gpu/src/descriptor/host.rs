@@ -2333,6 +2333,23 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
+    /// DC-NATIVE-3: makes slot `index` (a dynamic one) a constant buffer view of `len` bytes of
+    /// `buffer` from byte `offset` (both multiples of 256): a native program's constants, filled by
+    /// its prepass through a raw view of the same range ([`Self::raw_uav_at`]).
+    pub(crate) fn constant_view_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u32) {
+        let Some(host) = host() else { return };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: len };
+        // SAFETY: a slot of our heap and a live buffer covering the range.
+        unsafe {
+            host.device.CreateConstantBufferView(Some(&desc), self.cpu(index));
+            crate::shows::wrote(self.cpu(index), Some(buffer), "as a native program's constants")
+        };
+        self.set_shift(index, 0);
+        self.keep_shown(index, buffer);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of

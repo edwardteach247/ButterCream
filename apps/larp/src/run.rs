@@ -20,6 +20,10 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     larp_hle::modules::lifecycle::wait_for_previous();
+    // Opt out of Windows 11 EcoQoS throttling early (before shader/pipeline warmup).
+    larp_hle::modules::placement::opt_out_ecoqos();
+    // In `pgo-generate` training builds, reset LLVM counters when warmup hold ends.
+    larp_hle::modules::lifecycle::register_pgo_warm_reset();
     // Hold virtual-address room under 4 GiB before driver DLLs/caches map there (LARP_LOW_ROOM_MB).
     larp_hle::modules::xmem::low_room::hold();
     println!("ButterCreme    a performance fork of larp (by EdwardTeach, build {})", env!("BC_BUILD_ID"));
@@ -236,18 +240,28 @@ pub fn run(
     }
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::modules::kernel::install_console_ctrl_handler();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    larp_core::phase::init();
     // Check untouched MADE bytes before subrender::recording_threads patches rank bounds,
     // then install longest-first recording order right after (P2: LARP_RECORD_ORDER).
     crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    let subrender_threads = crate::subrender::recording_threads(&hash, image.base());
     // SAFETY: image bytes verified by `check` above; no title thread runs yet.
-    unsafe { crate::subrender_order::install(image.base()) };
+    let order_active = unsafe { crate::subrender_order::install(image.base()) };
+    // Install LarpCeption Waves 1-7 phase splits (4-way lighting, P11, RT phase=78 boost, dynamic ready-aware pop).
+    crate::subrender_lpt::install(&hash, image.base(), subrender_threads, order_active);
+    // Install RAGE 9 CPU micro-arch optimizations (LARP_PSO_CACHE, LARP_CAS_TO_LOCK_ADD,
+    // LARP_DIV4_PATCH, LARP_FAST_TANF, LARP_FAST_SCAN_4DA9EC0) on byte-verified retail build.
+    if larp_game::hooks::hooks(&hash).and_then(|h| h.subrender).is_some() {
+        // SAFETY: mapped title image; no title thread runs yet; each hook byte-verifies its site.
+        unsafe { crate::rage_opt::install(image.base(), image.info()) };
+    }
     // Opt-in RtBvhHeap expansion (P6D: LARP_RT_BVH_HEAP_MB=501..=1536, default OFF).
     // SAFETY: mapped image; single-threaded before title entry.
     unsafe { larp_loader::rt_bvh_heap::apply_asked(image.base(), image.info().size_of_image as usize) };

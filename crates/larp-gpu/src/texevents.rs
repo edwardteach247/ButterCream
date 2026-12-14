@@ -538,9 +538,9 @@ pub(crate) struct Hosted {
     /// loaded handle (`crate::mips::object_at`), requiring its upload to drain
     /// without mip pacing.
     urgent: AtomicBool,
-    /// Diagnostics: the first title level from which every level's bytes
-    /// were there at its last read that went into a copy
-    /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
+    /// Pool heap identifier (`crate::texheap::heap_of`) once created; 0 if
+    /// unmade or own-heap (`LarpCity #5691` compaction).
+    heap: AtomicU64,
     /// Undrained early-prewarm bytes accounted in `EARLY_UNDRAINED_BYTES` (0 when not
     /// prewarmed early or once drained/dropped).
     early_counted: AtomicU64,
@@ -622,6 +622,7 @@ impl Hosted {
             rest: SHADER_READ,
             first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
             urgent: AtomicBool::new(false),
+            heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
@@ -644,6 +645,7 @@ impl Hosted {
             rest: SHADER_READ,
             first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
             urgent: AtomicBool::new(false),
+            heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
@@ -676,6 +678,54 @@ impl Hosted {
     #[inline]
     pub(crate) fn is_loaded(&self) -> bool {
         self.kind == MIP_HANDLE && self.rest != SHADER_READ
+    }
+
+    /// Pool heap identifier recorded when created (`0` if unmade or own-heap).
+    #[inline]
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap.load(Relaxed)
+    }
+
+    /// True once this texture has finished its first drain and every earlier
+    /// submission has completed (`LarpCity #5691` compaction safety check).
+    #[inline]
+    pub(crate) fn settled(&self) -> bool {
+        self.ready.load(Relaxed)
+            && self.queued.load(Relaxed) == 0
+            && self.copied_before_any_reader()
+    }
+
+    /// Creates a relocated clone of `self` backed by `texture` (placed in a
+    /// denser existing pool heap in `COPY_DEST`; `LarpCity #5691`).
+    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        Arc::new(Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            make_lock: Mutex::new(()),
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: self.rest,
+            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            urgent: AtomicBool::new(self.urgent.load(Relaxed)),
+            heap: AtomicU64::new(heap),
+            early_counted: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        })
     }
 
     /// Marks this texture urgent so `crate::mips::take_paced` drains its upload
@@ -740,8 +790,10 @@ impl Hosted {
         if let Some(state) = recycled_state {
             self.first_state.store(state.0 as u32, Relaxed);
         }
+        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
         match self.made.set(Some((texture, bytes))) {
             Ok(()) => {
+                self.heap.store(heap, Relaxed);
                 ALIVE[0].fetch_add(1, Relaxed);
                 ALIVE[1].fetch_add(bytes, Relaxed);
                 let sized = &ALIVE_BY[size_class(bytes)];
@@ -848,6 +900,8 @@ impl Hosted {
                         (texture, bytes)
                     }
                 };
+                let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+                self.heap.store(heap, Relaxed);
                 ALIVE[0].fetch_add(1, Relaxed);
                 ALIVE[1].fetch_add(bytes, Relaxed);
                 let sized = &ALIVE_BY[size_class(bytes)];
@@ -1239,9 +1293,9 @@ enum Bytes {
     Waiting,
     /// One thread is reading them.
     Reading,
-    /// In upload memory (the buffer and the offset in it; none: they could
+    /// In upload memory (the pooled upload and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<(Arc<crate::host::PooledUpload>, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1577,8 +1631,7 @@ pub(crate) fn preload_stated_copy(resource: usize) {
 }
 
 struct Arena {
-    buffer: ID3D12Resource,
-    data: *mut u8,
+    upload: Arc<crate::host::PooledUpload>,
     used: u64,
 }
 
@@ -1617,36 +1670,40 @@ enum Want {
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
-    Own(ID3D12Resource, *mut u8),
+    Own(Arc<crate::host::PooledUpload>),
     Arena(Arena),
 }
 
 impl Made {
-    fn into_resource(self) -> ID3D12Resource {
+    fn into_resource(self) -> Arc<crate::host::PooledUpload> {
         match self {
-            Self::Own(b, _) => b,
-            Self::Arena(a) => a.buffer,
+            Self::Own(u) => u,
+            Self::Arena(a) => a.upload,
         }
     }
 }
 
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
+/// A cut of upload memory: the pooled upload handle, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (Arc<crate::host::PooledUpload>, u64, *mut u8);
 
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
+/// The upload memory `want` asks for, recycled through `UPLOAD_POOL` (`Atlas C60`)
+/// via `Arc<PooledUpload>`. Called with no lock held: a creation is a driver call.
 fn make_upload(want: Want) -> Option<Made> {
     let host = crate::host::host()?;
     Some(match want {
         Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
+            let upload = crate::host::take_pooled_upload_arc(host, crate::hostmem::Pool::Upload, len, "")?;
+            Made::Own(upload)
         }
         Want::Arena => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
-            Made::Arena(Arena { buffer, data, used: 0 })
+            let upload = crate::host::take_pooled_upload_arc(
+                host,
+                crate::hostmem::Pool::Upload,
+                ARENA,
+                "texture events' upload memory",
+            )?;
+            Made::Arena(Arena { upload, used: 0 })
         }
     })
 }
@@ -1680,7 +1737,10 @@ impl Queue {
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>, bool), Want> {
         if len > OWN_UPLOAD {
             return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None, false)),
+                Some(Made::Own(upload)) => {
+                    let data = upload.data();
+                    Ok(((upload, 0, data), None, false))
+                }
                 _ => Err(Want::Own(len)),
             };
         }
@@ -1723,7 +1783,7 @@ impl Queue {
             self.arena_warming = true;
         }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare, warm))
+        Ok(((a.upload.clone(), at, unsafe { a.upload.data().add(at as usize) }), spare, warm))
     }
 }
 
@@ -3577,8 +3637,8 @@ pub(crate) fn handle_sent_and_slots(shows: &[(u64, Arc<Hosted>)]) -> (Vec<u64>, 
 }
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
-/// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+/// pooled upload, the offset in it, where the CPU writes them (`crate::mips`).
+pub(crate) fn upload_memory(len: u64) -> Option<(Arc<crate::host::PooledUpload>, u64, *mut u8)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
 
@@ -3712,7 +3772,7 @@ pub(crate) struct ObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: Arc<crate::host::PooledUpload>,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -4658,34 +4718,39 @@ pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<(Arc<crate::host::PooledUpload>, u64, Arc<Shape>)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
 
 impl Upload {
+    /// True when `next` is a neighboring write in the same drain to the exact
+    /// same `Hosted` with the same complete subresource layout (`09-darner`),
+    /// allowing `texture_drain` to elide the overwritten copy.
+    pub(crate) fn superseded_by(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.hosted, &next.hosted)
+            && matches!((&self.from, &next.from), (Some((_, _, a)), Some((_, _, b))) if Arc::ptr_eq(a, b))
+    }
+
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+    pub(crate) fn buffer(&self) -> Option<Arc<crate::host::PooledUpload>> {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
     /// The upload buffer, and per subresource of the host texture the
-    /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    /// footprint of its bytes in it (zero-alloc iterator, `09-darner`).
+    pub(crate) fn copies(
+        &self,
+    ) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
-        let copies = f
-            .parts
-            .iter()
-            .zip(&f.subresources)
-            .map(|(p, &sub)| {
-                let mut footprint = p.footprint;
-                footprint.Offset += offset;
-                (sub, footprint)
-            })
-            .collect();
-        Some((buffer, copies))
+        let copies = f.parts.iter().zip(&f.subresources).map(move |(p, &sub)| {
+            let mut footprint = p.footprint;
+            footprint.Offset += offset;
+            (sub, footprint)
+        });
+        Some((buffer.resource(), copies))
     }
 }
 

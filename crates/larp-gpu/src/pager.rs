@@ -307,6 +307,17 @@ fn category_budget(cat: u64, asked: u64, own: u64) -> u64 {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+/// `LARP_STREAM_HARD_CAP=1`: also lower the title's pool hard cap (`t.budget`)
+/// when an automatic `<10 GiB` VRAM budget is applied (`09-darner 6fad0617`).
+/// By default only explicit `--stream-budget` lowers the hard cap; automatic
+/// budgets lower the category budgets (soft eviction targets) while keeping
+/// the pool hard cap intact so the title never starves or pops out assets.
+fn hard_cap_asked() -> bool {
+    std::env::var("LARP_STREAM_HARD_CAP")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
 fn lower_budget() {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
     let (asked, source) = if requested != 0 {
@@ -357,19 +368,33 @@ fn lower_budget() {
             }
         }
     }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    OWN.store(own, Relaxed);
-    LOWERED.store(asked, Relaxed);
+    let lower_hard_cap = requested != 0 || hard_cap_asked();
+    if lower_hard_cap {
+        // SAFETY: the title's pool budget, as above.
+        unsafe { (t.budget as *mut u64).write_volatile(asked) };
+        OWN.store(own, Relaxed);
+        LOWERED.store(asked, Relaxed);
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if lower_hard_cap {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: category budgets scaled to {} MB ({}) while keeping the title's {} MB pool hard cap intact (set LARP_STREAM_HARD_CAP=1 to also cap pool): {} MB -> {} MB",
+            asked >> 20,
+            source,
+            own >> 20,
+            mb(0),
+            mb(1)
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of

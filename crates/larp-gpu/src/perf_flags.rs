@@ -98,6 +98,41 @@ pub(crate) fn heap_copy_compact() -> bool {
     env_bool(&ON, "LARP_HEAP_COPY_COMPACT", "graphics heap copy compaction")
 }
 
+/// Default ON (`LARP_RT_LIVE_CHUNKED=0`/`off` disables): 4 MiB bucketed incremental
+/// `LiveChunk` BLAS snapshot assembly (`15-larpception`), rebuilding only dirty buckets
+/// instead of cloning all ~20k BLAS entries on every BLAS update.
+#[inline]
+pub(crate) fn rt_live_chunked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_LIVE_CHUNKED", "incremental 4 MiB chunked RT Live BLAS snapshots")
+}
+
+/// Default ON (`LARP_RT_COPY_SHARE_POS=0`/`off` disables): copy-on-write sharing of
+/// BLAS triangle position ranges on RT clone/compaction copies (`RangeOwner`).
+#[inline]
+pub(crate) fn rt_copy_share_pos() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_RT_COPY_SHARE_POS", "COW shared positions on RT BLAS copies")
+}
+
+/// Default ON (`LARP_RETIRE_BUCKETS=0`/`off` disables): per-submission `BTreeMap`
+/// retirement buckets (`Atlas C11` / `Darner #274`), replacing linear scans on `bury()`.
+#[inline(always)]
+pub(crate) fn retire_buckets() -> bool {
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+    cached_env_bool(&CACHE, &ON, "LARP_RETIRE_BUCKETS", "per-submission retirement buckets")
+}
+
+/// Default ON (`LARP_UPLOAD_POOL=0`/`off` disables): power-of-two sharded mapped
+/// upload buffer pool (`Atlas C60 UploadPool v2`, 64 KiB..32 MiB, 256 MiB hard / 128 MiB soft cap).
+#[inline(always)]
+pub(crate) fn upload_pool() -> bool {
+    static CACHE: AtomicU8 = AtomicU8::new(0);
+    static ON: OnceLock<bool> = OnceLock::new();
+    cached_env_bool(&CACHE, &ON, "LARP_UPLOAD_POOL", "UploadPool v2 mapped upload reuse")
+}
+
 /// Opt-in (`LARP_MEMORY_EXPERIMENT=1`, default OFF): periodically release
 /// cache-only shaders and pipelines idle for >= 120 s.
 #[inline]

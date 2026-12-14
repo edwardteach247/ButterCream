@@ -680,7 +680,31 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    crate::subrender_lpt::on_run_phases_enter(list);
+    let result = original(list, b, c, d);
+    crate::subrender_lpt::on_run_phases_exit();
+    result
+}
+
+/// Ensures `frame_run_render_phases` is detoured so `subrender_lpt` phase
+/// splits work even when `LARP_SUBRENDER_WORKERS=5` keeps stock worker count.
+pub(crate) fn ensure_run_phases_detour(s: &'static Subrender, base: usize) -> bool {
+    if RUN_PHASES.load(Ordering::Acquire) != 0 {
+        return true;
+    }
+    let end = unsafe { larp_loader::function_ends(base, &[s.run_phases as u32]) }[0];
+    let Some(end) = end else {
+        return false;
+    };
+    unsafe {
+        larp_loader::detour_found(
+            base + s.run_phases,
+            base + end as usize,
+            run_phases as *const () as usize,
+            &RUN_PHASES,
+        )
+        .is_ok()
+    }
 }
 
 /// The function of `reset` as it was.
@@ -918,17 +942,19 @@ fn asked(most: usize) -> Option<usize> {
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
+pub fn recording_threads(blake3_hex: &str, base: usize) -> usize {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        return;
+        return BUILT;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        return BUILT;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
+        return BUILT;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -944,7 +970,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
+            return BUILT;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
@@ -958,11 +984,17 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            inline_track_slots = inline_track_slots_enabled(),
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        Ok(replayed) => {
+            tracing::info!(
+                inline_track_slots = inline_track_slots_enabled(),
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            );
+            threads
+        }
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            BUILT
+        }
     }
 }
 

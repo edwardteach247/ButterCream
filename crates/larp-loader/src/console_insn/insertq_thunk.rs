@@ -30,7 +30,7 @@ const SWITCH: &str = "LARP_PATCH_INSERTQ";
 const SLOT: usize = 128;
 
 /// Sites remembered (patched or refused); past this, sites stay emulated.
-const SITES: usize = 64;
+const SITES: usize = 256;
 
 /// The prolog: `lea rsp, [rsp - 16]`, which moves the stack pointer
 /// without touching the flags.
@@ -47,13 +47,16 @@ struct Layout {
     bytes: Vec<u8>,
     /// The `ret`, the last byte of code: the first function ends there, a
     /// second (no unwind codes: the return address is at the stack pointer
-    /// again) covers it.
+    /// again) covers it. For leaf thunks with no stack allocation (`extrq`),
+    /// `ret == 0` and a single zero-unwind function covers `0..code_end`.
     ret: usize,
+    /// One byte past the `ret` instruction.
+    code_end: usize,
     /// The unwind data of the code before `ret` (16 bytes allocated by its
-    /// 5-byte prolog), and of the `ret`.
+    /// 5-byte prolog), and of the `ret` (or the whole leaf thunk).
     unwind: usize,
     unwind_ret: usize,
-    /// The two 12-byte RUNTIME_FUNCTION entries.
+    /// The one or two 12-byte RUNTIME_FUNCTION entries.
     functions: usize,
 }
 
@@ -140,7 +143,69 @@ fn layout(dst: usize, src: usize, len: u8, index: u8) -> Option<Layout> {
     (functions + 2 * 12 <= SLOT).then_some(Layout {
         bytes: code,
         ret,
+        code_end: ret + 1,
         unwind,
+        unwind_ret,
+        functions,
+    })
+}
+
+/// The slot of the leaf thunk for `extrq xmm<dst>, len, index` (23-miranda
+/// `8a55224`/`79e932e`): leaves `dst` with `(dst.low >> (index & 63)) &
+/// field_mask(len)` and its high quadword zeroed, touching no stack, no flags,
+/// and no other registers. Covers every `(len, index)` including `len == 0`
+/// (64 bits) and `len + index > 64`.
+fn extrq_layout(dst: usize, len: u8, index: u8) -> Option<Layout> {
+    if dst > 15 {
+        return None;
+    }
+    let len_eff = match len & 63 {
+        0 => 64u32,
+        n => u32::from(n),
+    };
+    let idx = u32::from(index & 63);
+    let d = dst as u8;
+    let sse = |code: &mut Vec<u8>, prefix: u8, op: u8, reg: u8, rm: u8, mode: u8| {
+        code.push(prefix);
+        let rex = 0x40 | (reg >> 3) << 2 | rm >> 3;
+        if rex != 0x40 {
+            code.push(rex);
+        }
+        code.extend_from_slice(&[0x0F, op, mode | (reg & 7) << 3 | (rm & 7)]);
+    };
+    let mut code = Vec::with_capacity(SLOT);
+    if len_eff + idx <= 64 {
+        let shl = 64 - len_eff - idx;
+        let shr = 64 - len_eff;
+        if shl != 0 {
+            // psllq xmm<d>, shl
+            sse(&mut code, 0x66, 0x73, 6, d, 0xC0);
+            code.push(shl as u8);
+        }
+        if shr != 0 {
+            // psrlq xmm<d>, shr
+            sse(&mut code, 0x66, 0x73, 2, d, 0xC0);
+            code.push(shr as u8);
+        }
+    } else if idx != 0 {
+        // When len_eff + idx > 64, shifting right by idx already zeros all bits
+        // above `64 - idx < len_eff`, matching `(val >> idx) & field_mask(len)`.
+        sse(&mut code, 0x66, 0x73, 2, d, 0xC0);
+        code.push(idx as u8);
+    }
+    // movq xmm<d>, xmm<d> (clears high quadword without touching flags).
+    sse(&mut code, 0xF3, 0x7E, d, d, 0xC0);
+    code.push(0xC3); // ret
+    let code_end = code.len();
+    code.resize(code.len().next_multiple_of(4), 0xCC);
+    let unwind_ret = code.len();
+    code.extend_from_slice(&[0x01, 0, 0, 0]);
+    let functions = code.len();
+    (functions + 12 <= SLOT).then_some(Layout {
+        bytes: code,
+        ret: 0,
+        code_end,
+        unwind: unwind_ret,
         unwind_ret,
         functions,
     })
@@ -170,11 +235,11 @@ fn span(at: u64, n: usize) -> Option<(u64, usize)> {
 }
 
 #[cfg(windows)]
-pub(super) use host::{configure, patch, resumes};
+pub(super) use host::{configure, patch, patch_extrq, resumes};
 
 #[cfg(windows)]
 mod host {
-    use super::{Layout, SITES, SLOT, SWITCH, layout, site_bytes, span};
+    use super::{Layout, SITES, SLOT, SWITCH, extrq_layout, layout, site_bytes, span};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         FlushInstructionCache, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
@@ -272,6 +337,39 @@ mod host {
         super::super::REPLACING.store(false, std::sync::atomic::Ordering::Release);
     }
 
+    /// Replaces the `extrq xmm<dst>, len, index` at `at`, ending at `next`,
+    /// with a call to its leaf SSE2 thunk ([`extrq_layout`]). Tried once per site.
+    ///
+    /// # Safety
+    /// `at` is the address of an instruction the processor ran, `next` the
+    /// address after it.
+    pub(in super::super) unsafe fn patch_extrq(at: u64, next: u64, dst: usize, len: u8, index: u8) {
+        if !ON.load(Relaxed) || tried(at).is_some() {
+            return;
+        }
+        if super::super::REPLACING.swap(true, std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if tried(at).is_none() {
+            let slot = extrq_layout(dst, len, index).ok_or("invalid extrq register");
+            // SAFETY: forwarded from the caller; this thread holds `REPLACING`.
+            match slot.and_then(|slot| unsafe { replace_with_layout(at, next, &slot) }) {
+                Ok(()) => tracing::debug!(
+                    at = format_args!("{at:#x}"),
+                    "console instruction: extrq calls a native thunk"
+                ),
+                Err(why) => {
+                    remember(at, false);
+                    tracing::debug!(
+                        at = format_args!("{at:#x}"),
+                        "console instruction: extrq left to emulation: {why}"
+                    );
+                }
+            }
+        }
+        super::super::REPLACING.store(false, std::sync::atomic::Ordering::Release);
+    }
+
     /// [`patch`]'s work, `REPLACING` held.
     unsafe fn replace(
         at: u64,
@@ -281,6 +379,12 @@ mod host {
         len: u8,
         index: u8,
     ) -> Result<(), &'static str> {
+        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
+        // SAFETY: forwarded from caller; `REPLACING` held.
+        unsafe { replace_with_layout(at, next, &slot) }
+    }
+
+    unsafe fn replace_with_layout(at: u64, next: u64, slot: &Layout) -> Result<(), &'static str> {
         let n = next.wrapping_sub(at) as usize;
         let (start, width) = span(at, n).ok_or("its bytes cross a 16-byte boundary")?;
         if width == 16 && !std::arch::is_x86_feature_detected!("cmpxchg16b") {
@@ -289,9 +393,8 @@ mod host {
         if !in_image_code(at) {
             return Err("not code of a mapped image");
         }
-        let slot = layout(dst, src, len, index).ok_or("a field past bit 63")?;
         // SAFETY: this thread holds `REPLACING`.
-        let thunk = unsafe { place(at, &slot) }?;
+        let thunk = unsafe { place(at, slot) }?;
         let rel =
             i32::try_from(thunk as i64 - (at as i64 + 5)).map_err(|_| "its thunk out of reach")?;
         let new = site_bytes(rel, n).ok_or("not 6 or 7 bytes")?;
@@ -356,10 +459,23 @@ mod host {
                 UnwindInfoAddress: rva(unwind),
             },
         };
-        let table = [
-            entry(0, slot.ret, slot.unwind),
-            entry(slot.ret, slot.ret + 1, slot.unwind_ret),
-        ];
+        let (table, count) = if slot.ret == 0 {
+            (
+                [
+                    entry(0, slot.code_end, slot.unwind_ret),
+                    entry(0, 0, 0),
+                ],
+                1usize,
+            )
+        } else {
+            (
+                [
+                    entry(0, slot.ret, slot.unwind),
+                    entry(slot.ret, slot.code_end, slot.unwind_ret),
+                ],
+                2usize,
+            )
+        };
         // The entries live in the slot, as long as the code they describe
         // (the page is never freed: the title calls into it to the end).
         let functions = (thunk + slot.functions as u64) as *mut IMAGE_RUNTIME_FUNCTION_ENTRY;
@@ -371,13 +487,13 @@ mod host {
                 return Err("its thunk page cannot be written");
             }
             std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), thunk as *mut u8, slot.bytes.len());
-            std::ptr::copy_nonoverlapping(table.as_ptr(), functions, 2);
+            std::ptr::copy_nonoverlapping(table.as_ptr(), functions, count);
             VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut was);
             FlushInstructionCache(GetCurrentProcess(), thunk as _, SLOT);
         }
         USED.store((used + SLOT) as u64, Relaxed);
         // SAFETY: the entries stay in the page, which holds their code.
-        if !unsafe { RtlAddFunctionTable(functions, 2, page) } {
+        if !unsafe { RtlAddFunctionTable(functions, count as u32, page) } {
             return Err("its unwind data was refused");
         }
         Ok(thunk)
@@ -599,6 +715,99 @@ mod tests {
             }
         }
         // SAFETY: frees the test page.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    /// Runs native `extrq` thunks across all 16 XMM registers, edge fields
+    /// (including `len=0` and `len+index > 64`), and randomized inputs against
+    /// `super::super::extrq`, verifying all other registers, flags, and RSP.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn extrq_thunks_match_emulator_across_all_regs_and_edges() {
+        use std::arch::x86_64::__m128i;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        let m = |v: [u64; 2]| -> __m128i { unsafe { std::mem::transmute(v) } };
+        let back = |v: __m128i| -> [u64; 2] { unsafe { std::mem::transmute(v) } };
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let edge_fields = [
+            (0u8, 0u8),
+            (0, 1),
+            (0, 63),
+            (1, 0),
+            (1, 63),
+            (8, 0),
+            (8, 56),
+            (8, 60),
+            (16, 48),
+            (16, 56),
+            (32, 32),
+            (32, 48),
+            (63, 1),
+            (63, 63),
+            (199, 133),
+        ];
+        for dst in 0..16usize {
+            for &(len, index) in &edge_fields {
+                let slot = super::extrq_layout(dst, len, index).expect("extrq thunk");
+                unsafe {
+                    std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page, slot.bytes.len())
+                };
+                for trial in 0..4 {
+                    let mut regs = [[0u64; 2]; 16];
+                    for (r, v) in regs.iter_mut().enumerate() {
+                        *v = [next_u64(), next_u64() ^ (r as u64)];
+                    }
+                    if trial == 0 {
+                        regs[dst] = [0xFEDC_BA98_7654_3210, 0xCAFE_BABE_DEAD_BEEF];
+                    } else if trial == 1 {
+                        regs[dst] = [u64::MAX, u64::MAX];
+                    }
+                    let want = super::super::extrq(regs[dst][0], len, index);
+                    let mut x = regs.map(m);
+                    let (fi, fo, ri, ro): (u64, u64, u64, u64);
+                    unsafe {
+                        std::arch::asm!(
+                            "stc",
+                            "pushfq", "pop {fi}",
+                            "mov {ri}, rsp",
+                            "call {thunk}",
+                            "mov {ro}, rsp",
+                            "pushfq", "pop {fo}",
+                            thunk = in(reg) page,
+                            fi = out(reg) fi, fo = out(reg) fo,
+                            ri = out(reg) ri, ro = out(reg) ro,
+                            inout("xmm0") x[0], inout("xmm1") x[1], inout("xmm2") x[2], inout("xmm3") x[3],
+                            inout("xmm4") x[4], inout("xmm5") x[5], inout("xmm6") x[6], inout("xmm7") x[7],
+                            inout("xmm8") x[8], inout("xmm9") x[9], inout("xmm10") x[10], inout("xmm11") x[11],
+                            inout("xmm12") x[12], inout("xmm13") x[13], inout("xmm14") x[14], inout("xmm15") x[15],
+                        );
+                    }
+                    for (r, v) in x.into_iter().map(back).enumerate() {
+                        let expected = if r == dst { [want, 0] } else { regs[r] };
+                        assert_eq!(v, expected, "xmm{r} after extrq xmm{dst}, {len}, {index}");
+                    }
+                    assert_eq!(fo, fi, "flags");
+                    assert_eq!(ro, ri, "rsp");
+                }
+            }
+        }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 
