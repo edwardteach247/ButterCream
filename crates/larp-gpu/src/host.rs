@@ -10318,6 +10318,7 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> Option<[u64; 2]> {
 /// `why` (one of the `WHY_` places). Not from inside a submission.
 pub(crate) fn settle_now(why: usize) {
     crate::queue::drain_submit_lane();
+    drain_present_flip();
     if !late() {
         return;
     }
@@ -17579,17 +17580,38 @@ impl Host {
 
     /// Lightweight submission path for the present back-buffer copy list
     /// (`LARP_FAST_PRESENT_SUBMIT`, default ON): executes and signals only
-    /// `list` on `GRAPHICS` ordered behind any active async compute work,
+    /// `list` on `GRAPHICS`, ordering behind ONLY the active async compute
+    /// flight(s) that actually wrote or bracketed the presented texture(s),
     /// bypassing full `Host::submit` preparation (write-watch, descriptor/slot
     /// drains, `PreBatch`, `Touch::of`, and buffer-copy scans).
-    fn execute_present_copy(&self, list: &HostList) -> u64 {
+    fn execute_present_copy(&self, list: &HostList, present_keys: &[usize]) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
-        let compute_sent = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
-        if compute_sent > 0 {
-            self.order(crate::queues::GRAPHICS, compute_sent, crate::queues::WHY_SHARED);
+        let compute_wait = self
+            .flights(crate::queues::COMPUTE, 0, |flights, _| {
+                let mut need = 0u64;
+                for &(fence, touch) in flights {
+                    match touch {
+                        None => need = need.max(fence),
+                        Some(t) => {
+                            for &k in present_keys {
+                                if let Some(u) = t.textures.get(&k) {
+                                    let w = u.write.max(u.bracket);
+                                    if w != 0 {
+                                        need = need.max(w.min(fence));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                need
+            })
+            .unwrap_or(0);
+        if compute_wait > 0 {
+            self.order(crate::queues::GRAPHICS, compute_wait, crate::queues::WHY_SHARED);
         }
         let lists = [Some(list.list.clone().into())];
         let (_, fence) = match self.send_groups(&mut submitted, crate::queues::GRAPHICS, &lists, &[], Vec::new()) {
@@ -23562,10 +23584,32 @@ pub(crate) fn swap_chain_buffer_count() -> u32 {
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `LARP_WAITABLE_SWAPCHAIN` (default ON on native Windows, `0`/`off`/`false` disables):
+/// creates non-proxied FLIP_DISCARD swap chains with
+/// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(2)`
+/// so DWM flip-queue backpressure stays bounded without blocking `Present()`.
+fn waitable_swapchain_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let disabled = std::env::var("LARP_WAITABLE_SWAPCHAIN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        !disabled && !on_wine()
+    })
+}
+
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+fn swap_chain_flags(waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = if TEARING.load(Ordering::Relaxed) {
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0
+    } else {
+        0
+    };
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+    }
+    DXGI_SWAP_CHAIN_FLAG(flags)
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -23600,7 +23644,232 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
-    meter: Meter,
+    /// Optional `IDXGISwapChain2::GetFrameLatencyWaitableObject()` handle when
+    /// created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
+    waitable_handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+/// Shared frame-rate/interval meter updated on actual `Present()` completion
+/// (either synchronously or on `larp-present`) without holding `Host::presenter`.
+fn meter_frame(hwnd: HWND) {
+    static METER: Mutex<Option<Meter>> = Mutex::new(None);
+    let mut g = METER.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(Meter::new).frame(hwnd);
+}
+
+/// Dedicated `larp-present` thread offloading `DXGI::Present()` + `framecap::pace()` +
+/// `Meter::frame()` completely off `larp-submit` so `SubmitJob::Signal(present_fence)`
+/// and Frame N+1's `SubmitJob::Run` execute immediately after `execute_present_copy`!
+struct PresentFlipJob {
+    swap_chain: IDXGISwapChain3,
+    hwnd: usize,
+    frame: u64,
+    flown: u64,
+    air: u64,
+    present_t0: Option<std::time::Instant>,
+    reflex: Option<u64>,
+    on_present: Option<fn()>,
+    mark_tracy: bool,
+}
+
+// SAFETY: `IDXGISwapChain3::Present` is free-threaded on D3D12 Windows; `drain_present_flip()`
+// ensures Frame N's `Present()` completes before Frame N+1's `GetCurrentBackBufferIndex()` or `ResizeBuffers()`.
+unsafe impl Send for PresentFlipJob {}
+
+struct PresentFlipLane {
+    state: Mutex<(Option<PresentFlipJob>, bool)>,
+    has_work: std::sync::Condvar,
+    drained: std::sync::Condvar,
+}
+
+static PRESENT_FLIP_INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn present_flip_lane() -> &'static PresentFlipLane {
+    static LANE: OnceLock<PresentFlipLane> = OnceLock::new();
+    LANE.get_or_init(|| {
+        PresentFlipLane {
+            state: Mutex::new((None, false)),
+            has_work: std::sync::Condvar::new(),
+            drained: std::sync::Condvar::new(),
+        }
+    })
+}
+
+fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-present".into())
+            .spawn(move || {
+                frame_thread();
+                let _mmcss = boost_mmcss_games();
+                loop {
+                    let job = {
+                        let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = s.0.take() {
+                                s.1 = true;
+                                break job;
+                            }
+                            s.1 = false;
+                            PRESENT_FLIP_INFLIGHT.store(false, Ordering::Release);
+                            lane.drained.notify_all();
+                            s = lane.has_work.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    {
+                        let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
+                        crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
+                        let called = std::time::Instant::now();
+                        crate::framecap::pace(false, true);
+                        let result = {
+                            let _qlock = lock_graphics_queue();
+                            let (interval, flags) = present_args();
+                            // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
+                            unsafe { job.swap_chain.Present(interval, flags) }
+                        };
+                        presented(result);
+                        crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
+                        crate::watchdog::presented(job.frame);
+                        let call_elapsed = called.elapsed();
+                        crate::hitch::record_extra(
+                            crate::hitch::Extra::PresentCall,
+                            call_elapsed.as_micros() as u64,
+                            job.frame,
+                        );
+                        if job.flown != 0 {
+                            present_ahead(job.flown, job.air, call_elapsed);
+                        }
+                    }
+                    if let Some(t0) = job.present_t0 {
+                        crate::hitch::record_extra(
+                            crate::hitch::Extra::PresentTotal,
+                            t0.elapsed().as_micros() as u64,
+                            job.frame,
+                        );
+                    }
+                    meter_frame(HWND(job.hwnd as *mut _));
+                    if let Some(reflex) = job.reflex {
+                        crate::reflex::present_end(reflex);
+                    }
+                    if let Some(hook) = job.on_present {
+                        hook();
+                    }
+                    if job.mark_tracy {
+                        larp_tracy::frame_mark();
+                    }
+                    {
+                        let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if s.0.is_none() {
+                            s.1 = false;
+                            PRESENT_FLIP_INFLIGHT.store(false, Ordering::Release);
+                            lane.drained.notify_all();
+                        }
+                    }
+                }
+            });
+    });
+}
+
+fn enqueue_present_flip(job: PresentFlipJob) {
+    let lane = present_flip_lane();
+    ensure_present_flip_worker(lane);
+    let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+    while s.0.is_some() || s.1 {
+        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+    PRESENT_FLIP_INFLIGHT.store(true, Ordering::Release);
+    s.0 = Some(job);
+    drop(s);
+    lane.has_work.notify_one();
+}
+
+pub(crate) fn drain_present_flip() {
+    if !PRESENT_FLIP_INFLIGHT.load(Ordering::Acquire) {
+        return;
+    }
+    let lane = present_flip_lane();
+    let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+    while s.0.is_some() || s.1 {
+        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        if let Some(h) = self.waitable_handle.take()
+            && !h.is_invalid()
+        {
+            // SAFETY: handle returned by `GetFrameLatencyWaitableObject` owned by `Presenter`.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
+    }
+}
+
+/// Background `THREAD_PRIORITY_BELOW_NORMAL` housekeeping worker for 1-second
+/// periodic maintenance (`drivercache`, `pipeline::pressure_pass`, `rt::second`,
+/// `placedrt::second`) and window caption updates (`SetWindowTextW`) so
+/// `Meter::frame` NEVER stalls the presenting thread inside `self.presenter`
+/// and there is zero 100 ms polling loop.
+struct HousekeepingState {
+    run_second: bool,
+    caption: Option<(usize, Vec<u16>)>,
+}
+
+fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
+    static STATE: (Mutex<HousekeepingState>, std::sync::Condvar) = (
+        Mutex::new(HousekeepingState {
+            run_second: false,
+            caption: None,
+        }),
+        std::sync::Condvar::new(),
+    );
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-housekeeping".into())
+            .spawn(|| {
+                // SAFETY: keep periodic housekeeping strictly below gameplay/render/submit threads.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    let (do_second, next_caption) = {
+                        let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !s.run_second && s.caption.is_none() {
+                            s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let sec = std::mem::take(&mut s.run_second);
+                        let cap = s.caption.take();
+                        (sec, cap)
+                    };
+                    if do_second {
+                        crate::drivercache::second();
+                        crate::pipeline::pressure_pass();
+                        crate::rt::second();
+                        crate::placedrt::second();
+                    }
+                    if let Some((hwnd, text)) = next_caption {
+                        // SAFETY: window handle and NUL-terminated UTF-16 caption text.
+                        unsafe {
+                            let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
+                        }
+                    }
+                }
+            });
+    });
+    let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if run_second {
+        s.run_second = true;
+    }
+    if let Some(cap) = caption {
+        s.caption = Some(cap);
+    }
+    drop(s);
+    STATE.1.notify_one();
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -23898,10 +24167,8 @@ impl Meter {
             crate::nullviews::line(frames);
         }
         crate::overlay::perf::second(card_clock_line(frames, ms, [cpu, gpu]), copy_mb, cpu);
-        crate::drivercache::second();
-        crate::pipeline::pressure_pass();
-        crate::rt::second();
-        crate::placedrt::second();
+        // Offload 1-second periodic maintenance off the presenting thread (`larp-housekeeping`).
+        let mut housekeeping_woken = false;
         if debug_on {
             crate::hostmem::second();
             crate::heapfeed::line(frames);
@@ -24106,32 +24373,16 @@ impl Meter {
             buffer.truncate(n.max(0) as usize);
             self.caption = Some(buffer);
         }
-        let Some(caption) = &self.caption else { return };
-        let text = format!(" | ButterCreme (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("larp-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
+        if let Some(caption) = &self.caption {
+            let text = format!(" | ButterCreme (larp fork) {fps:.0} fps {ms:.1} ms (prep {cpu:.1} ms) {draws:.0} draws");
+            let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+            text.push(0);
+            wake_housekeeping(true, Some((hwnd.0 as usize, text)));
+            housekeeping_woken = true;
+        }
+        if !housekeeping_woken {
+            wake_housekeeping(true, None);
+        }
     }
 }
 
@@ -24150,8 +24401,42 @@ impl Host {
         over: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
         frame: u64,
     ) -> Option<bool> {
+        self.present_inner(shown, over, frame, None)
+    }
+
+    /// Async-flip variant invoked by `larp-submit`: records & submits
+    /// `execute_present_copy` (~40 us) and hands `DXGI::Present()` + `Meter` +
+    /// post-present hooks off to dedicated `larp-present` so `larp-submit`
+    /// immediately processes `Signal(present_fence)` and Frame N+1's lists!
+    pub(crate) fn present_on_submit_lane(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
+        frame: u64,
+        reflex: u64,
+        on_present: Option<fn()>,
+    ) {
+        if self.present_inner(shown, over, frame, Some((reflex, on_present))).is_none() {
+            crate::reflex::present_end(reflex);
+            if let Some(h) = on_present {
+                h();
+            }
+            larp_tracy::frame_mark();
+        }
+    }
+
+    fn present_inner(
+        &self,
+        shown: &crate::resource::HostTexture,
+        over: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
+        frame: u64,
+        async_post: Option<(u64, Option<fn()>)>,
+    ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
+        // Ensure any previous frame's off-thread `swap_chain.Present()` has
+        // finished before touching `ResizeBuffers` or `GetCurrentBackBufferIndex()`.
+        drain_present_flip();
         trim_upload_pool_idle();
         // Phase 17F-2: during loading screens before world frames begin, tick
         // the background heap-pass prewarm at most once every 250 ms.
@@ -24238,8 +24523,13 @@ impl Host {
             presentq::idle(self);
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                p.swap_chain.ResizeBuffers(
+                    buffers(),
+                    width,
+                    height,
+                    format,
+                    swap_chain_flags(p.waitable_handle.is_some()),
+                )
             };
             match resized {
                 Ok(()) => {
@@ -24277,7 +24567,14 @@ impl Host {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
             }
             crate::watchdog::presented(frame);
-            p.meter.frame(p.hwnd);
+            meter_frame(p.hwnd);
+            if let Some((reflex, hook)) = async_post {
+                crate::reflex::present_end(reflex);
+                if let Some(h) = hook {
+                    h();
+                }
+                larp_tracy::frame_mark();
+            }
             return Some(false);
         }
         // When Streamline or XeFG owns frame generation, `dlssfg::present` was skipped;
@@ -24289,6 +24586,19 @@ impl Host {
         presentq::behind(self);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
+            // Only block on the waitable frame-latency object when NOT running
+            // uncapped tearing (`ALLOW_TEARING` + no cap), so 200+ FPS uncapped
+            // scenes never throttle on DWM flip completion while VSync/capped/VRR
+            // modes still get low-latency waitable pacing.
+            let cap = crate::framecap::cap_fps();
+            let uncapped_tearing = TEARING.load(Ordering::Relaxed) && (cap <= 0.0 || cap >= 500.0);
+            if let Some(waitable) = p.waitable_handle
+                && !waitable.is_invalid()
+                && !uncapped_tearing
+            {
+                let _zone = larp_tracy::zone!("swap chain waitable latency");
+                WaitForSingleObject(waitable, 1000);
+            }
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -24622,7 +24932,12 @@ impl Host {
                 match slot {
                     Some(i) => {
                         let flown = if fast_present_submit() {
-                            self.execute_present_copy(copy)
+                            let mut present_keys = Vec::with_capacity(1 + over.len());
+                            present_keys.push(std::ptr::from_ref(shown) as usize);
+                            for plane in &over {
+                                present_keys.push(std::ptr::from_ref(plane.0) as usize);
+                            }
+                            self.execute_present_copy(copy, &present_keys)
                         } else {
                             self.execute_own(copy)
                         };
@@ -24651,6 +24966,28 @@ impl Host {
             }
             if let Some(shot) = shot {
                 crate::screenshot::sent(self, shot);
+            }
+            if let Some((reflex, on_present)) = async_post
+                && !streamline
+                && !xefg_live
+                && !pq_live
+                && slot.is_some()
+                && !cfg!(feature = "diagnostics")
+            {
+                let job = PresentFlipJob {
+                    swap_chain: p.swap_chain.clone(),
+                    hwnd: p.hwnd.0 as usize,
+                    frame,
+                    flown,
+                    air,
+                    present_t0,
+                    reflex: Some(reflex),
+                    on_present,
+                    mark_tracy: true,
+                };
+                drop(presenter);
+                enqueue_present_flip(job);
+                return Some(false);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
@@ -24709,7 +25046,14 @@ impl Host {
             if let Some(t0) = present_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
             }
-            p.meter.frame(p.hwnd);
+            meter_frame(p.hwnd);
+            if let Some((reflex, hook)) = async_post {
+                crate::reflex::present_end(reflex);
+                if let Some(h) = hook {
+                    h();
+                }
+                larp_tracy::frame_mark();
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -24756,7 +25100,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: buffers(),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
+                Flags: swap_chain_flags(false).0 as u32,
                 ..Default::default()
             };
             // With Streamline's frame generation: through its factory proxy
@@ -24778,6 +25122,7 @@ impl Host {
                     crate::slfg::swap_chain_made(proxied, error);
                 }
             };
+            let mut is_waitable = false;
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     made(true, None);
@@ -24793,11 +25138,36 @@ impl Host {
                     if let Some(xefg_chain) = crate::xefg::swap_chain(&factory, &self.device, &fallback_q, hwnd, &desc) {
                         xefg_chain
                     } else {
-                        factory
-                            .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?
+                        let mut native_desc = desc;
+                        if waitable_swapchain_enabled() {
+                            native_desc.Flags = swap_chain_flags(true).0 as u32;
+                            is_waitable = true;
+                        }
+                        match factory
+                            .CreateSwapChainForHwnd(&fallback_q, hwnd, &native_desc, None, None)
+                            .and_then(|s| s.cast::<IDXGISwapChain3>())
+                        {
+                            Ok(sc) => sc,
+                            Err(_) if is_waitable => {
+                                is_waitable = false;
+                                factory
+                                    .CreateSwapChainForHwnd(&fallback_q, hwnd, &desc, None, None)?
+                                    .cast::<IDXGISwapChain3>()?
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
+            };
+            let waitable_handle = if is_waitable {
+                // Match `buffers()` (3) so uncapped ALLOW_TEARING (200+ FPS) never
+                // throttles on a 2-frame DWM latency semaphore while still bounding
+                // flip-queue depth cleanly.
+                let _ = swap_chain.SetMaximumFrameLatency(buffers());
+                let h = swap_chain.GetFrameLatencyWaitableObject();
+                if h.is_invalid() { None } else { Some(h) }
+            } else {
+                None
             };
             crate::indirect::set_output_size(width, height);
             crate::hdr::apply_swap_chain(&swap_chain, format);
@@ -24850,6 +25220,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                waitable = waitable_handle.is_some(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -24861,7 +25232,7 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
-                meter: Meter::new(),
+                waitable_handle,
             })
         }
     }

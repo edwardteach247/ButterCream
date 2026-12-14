@@ -277,6 +277,11 @@ enum CoalesceJob<L, F> {
         value: u64,
         queue: Option<usize>,
     },
+    Present {
+        scene: std::sync::Arc<crate::resource::HostTexture>,
+        over: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
+        frame: u64,
+    },
 }
 
 type SubmitJob = CoalesceJob<crate::list::Detached, crate::fence::FenceRef>;
@@ -378,6 +383,9 @@ fn coalesce_run<L, F: SignalFence>(
                     found_run = true;
                     break;
                 }
+                CoalesceJob::Present { .. } => {
+                    break;
+                }
             }
         }
 
@@ -427,6 +435,7 @@ struct SubmitLaneState {
     jobs: VecDeque<SubmitJob>,
     busy: bool,
     queued_runs: usize,
+    queued_presents: usize,
 }
 
 struct SubmitLane {
@@ -436,6 +445,7 @@ struct SubmitLane {
 }
 
 const SUBMIT_LANE_MAX_RUNS: usize = 12;
+const SUBMIT_LANE_MAX_PRESENTS: usize = 2;
 
 /// Number of `SubmitJob::Run`s enqueued or currently executing before `Host::submit`
 /// has incremented `STARTED`. Added to `host::submissions().0` so `retire_release`
@@ -471,6 +481,20 @@ pub(crate) fn async_submit_enabled() -> bool {
     })
 }
 
+fn async_present_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = async_submit_enabled()
+            && !std::env::var("LARP_ASYNC_PRESENT")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        if on {
+            tracing::info!("queues: async non-blocking PresentX via larp-submit enabled (LARP_ASYNC_PRESENT=0 disables)");
+        }
+        on
+    })
+}
+
 fn submit_lane() -> Option<&'static SubmitLane> {
     if !async_submit_enabled() {
         return None;
@@ -482,6 +506,7 @@ fn submit_lane() -> Option<&'static SubmitLane> {
                 jobs: VecDeque::with_capacity(32),
                 busy: false,
                 queued_runs: 0,
+                queued_presents: 0,
             }),
             has_work: Condvar::new(),
             drained: Condvar::new(),
@@ -649,6 +674,26 @@ fn submit_worker(lane: &'static SubmitLane) {
                     crate::host::poke_late_helper();
                 }
             }
+            SubmitJob::Present { scene, over, frame } => {
+                let reflex = crate::reflex::present_begin();
+                if ahead::on() {
+                    ahead::present_number(reflex);
+                }
+                // Submits `execute_present_copy` (~40 us) on `larp-submit` and
+                // offloads `DXGI::Present()` + `Meter::frame()` + `ON_PRESENT`
+                // onto dedicated `larp-present` so `larp-submit` immediately
+                // reaches `SubmitJob::Signal(present_fence)` & Frame N+1!
+                host.present_on_submit_lane(&scene, &over, frame, reflex, ON_PRESENT.get().copied());
+                {
+                    let mut s = lock(&lane.state);
+                    s.queued_presents = s.queued_presents.saturating_sub(1);
+                    if s.jobs.is_empty() {
+                        s.busy = false;
+                    }
+                    SUBMIT_LANE_INFLIGHT.fetch_sub(1, Ordering::Release);
+                    lane.drained.notify_all();
+                }
+            }
         }
     }
 }
@@ -681,6 +726,30 @@ pub(crate) fn enqueue_execute_late(
         return;
     }
     host.execute_late(lists, order, queue, after);
+}
+
+fn enqueue_present(
+    scene: std::sync::Arc<crate::resource::HostTexture>,
+    over: Vec<(std::sync::Arc<crate::resource::HostTexture>, bool)>,
+    frame: u64,
+) -> bool {
+    if !async_present_enabled() || IN_SUBMIT_LANE.with(std::cell::Cell::get) {
+        return false;
+    }
+    let Some(lane) = submit_lane() else {
+        return false;
+    };
+    ensure_submit_worker(lane);
+    let mut s = lock(&lane.state);
+    while s.queued_presents >= SUBMIT_LANE_MAX_PRESENTS {
+        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+    SUBMIT_LANE_INFLIGHT.fetch_add(1, Ordering::AcqRel);
+    s.queued_presents += 1;
+    s.jobs.push_back(SubmitJob::Present { scene, over, frame });
+    drop(s);
+    lane.has_work.notify_one();
+    true
 }
 
 fn enqueue_signal(fence: This, value: u64, queue: Option<usize>) -> bool {
@@ -1977,8 +2046,25 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
-    release_held_at_present(this, crate::host::late());
+    // Async PresentX fast path (Wall 12): when no queue holds a pending wait
+    // (`!WAITING_NONEMPTY`) and we are not capturing/diagnosing/using FG proxies,
+    // enqueue `SubmitJob::Present` directly onto `larp-submit` in strict FIFO
+    // order behind Frame N's last `SubmitJob::Run` and ahead of Frame N's
+    // `Signal(present_fence)` — ZERO `drain_submit_lane()` stall on the title's
+    // submit thread!
+    let has_held = WAITING_NONEMPTY.load(Ordering::Acquire);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let can_async_present = !has_held
+        && !cfg!(feature = "diagnostics")
+        && async_present_enabled()
+        && !crate::capture::wanted(frame)
+        && !crate::capture::listed(frame)
+        && !crate::slfg::live()
+        && !crate::xefg::presents()
+        && crate::dlssfg::generated_each() == 0;
+    if !can_async_present {
+        release_held_at_present(this, crate::host::late());
+    }
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         let (drawn, dispatched) = {
@@ -2098,6 +2184,9 @@ extern "system" fn present(
                     layouts = ?scene.layouts(),
                     "present: a captured frame's picture"
                 );
+            }
+            if can_async_present && enqueue_present(scene.clone(), over.clone(), frame) {
+                return S_OK;
             }
             let reflex = crate::reflex::present_begin();
             if ahead::on() {

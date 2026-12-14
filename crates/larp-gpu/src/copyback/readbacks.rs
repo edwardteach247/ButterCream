@@ -876,7 +876,9 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         return;
     }
     if ahead_unblock_enabled() && crate::queue::ahead::on() {
-        let wait_sub = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).back().copied();
+        // Wait only on the OLDEST unlanded copy (`front()`), never `back()` (which
+        // may belong to a newly-queued frame the title won't read for 2-3 frames).
+        let wait_sub = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
         if let Some(sub) = wait_sub {
             crate::host::wait_for_readback_landed(sub);
         }
