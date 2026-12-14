@@ -20,10 +20,13 @@ pub(super) struct Snapshot {
     pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
-pub(super) const O_COOL: [u8; 3] = [134, 239, 196];
-pub(super) const O_WARM: [u8; 3] = [253, 212, 92];
-pub(super) const O_HOT: [u8; 3] = [255, 108, 128];
+// Official ButterCreme Brand Palette (sRGB 0..255).
+pub(super) const O_WHITE: [u8; 3] = [255, 245, 228]; // Vanilla Frosting (#FFF5E4)
+pub(super) const O_LABEL: [u8; 3] = [203, 185, 166]; // Warm Oat (#CBB9A6)
+#[allow(dead_code)]
+pub(super) const O_ACCENT: [u8; 3] = [244, 201, 122]; // Whipped Buttercreme Gold (#F4C97A)
+#[allow(dead_code)]
+pub(super) const O_ACCENT2: [u8; 3] = [240, 110, 156]; // Berry Frosting Rose (#F06E9C)
+pub(super) const O_COOL: [u8; 3] = [110, 231, 168]; // Mint Cream (#6EE7A8)
+pub(super) const O_WARM: [u8; 3] = [245, 185, 66]; // Salted Caramel (#F5B942)
+pub(super) const O_HOT: [u8; 3] = [242, 109, 125]; // Cherry Glaze (#F26D7D)

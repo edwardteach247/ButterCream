@@ -95,6 +95,7 @@ pub(super) const STARTS: &[Start] = &[
         key: "panel_color",
         store: Store::Menu,
         values: &[
+            ("buttercreme", "ButterCreme"),
             ("black", "Black"),
             ("plum", "Plum"),
             ("graphite", "Graphite"),

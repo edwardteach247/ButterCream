@@ -304,4 +304,92 @@ mod tests {
             .expect("written");
         }
     }
+
+    /// Writes bright-sky + dark-night F9 Sleek Pill preview PPM into `LARP_BRAND_SHOT_DIR`.
+    #[test]
+    #[ignore = "writes preview PPM; run with LARP_BRAND_SHOT_DIR"]
+    fn brand_f9_pill_shot() {
+        let Some(dir) = std::env::var_os("LARP_BRAND_SHOT_DIR") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        super::super::set_theme("buttercreme");
+        let _ = super::super::panels::set("panel_color", "buttercreme");
+        let _ = super::super::panels::set("panel_opacity", "75");
+        let _ = super::super::panels::set("panel_scale", "150");
+        let s_day = Snapshot {
+            fps: 64.0,
+            frame_ms: 15.6,
+            low1_fps: 52.0,
+            generation: (2, false),
+            screen_fps: 128.0,
+            counted: true,
+            gpu_edge_c: Some(62),
+            gpu_hotspot_c: Some(78),
+            height: 1440,
+        };
+        let s_hot = Snapshot {
+            fps: 48.0,
+            frame_ms: 20.8,
+            low1_fps: 34.0,
+            generation: (0, false),
+            screen_fps: 48.0,
+            counted: true,
+            gpu_edge_c: Some(79),
+            gpu_hotspot_c: Some(99),
+            height: 1440,
+        };
+        let mut c_day = small::paint(&s_day, 1440);
+        shade(&mut c_day.px, c_day.w, |_| 0.9 * super::super::panels::opacity());
+        let mut c_hot = small::paint(&s_hot, 1440);
+        shade(&mut c_hot.px, c_hot.w, |_| 0.9 * super::super::panels::opacity());
+
+        let out_w = c_day.w.max(c_hot.w) + 64;
+        let band_h = c_day.h.max(c_hot.h) + 48;
+        let out_h = band_h * 2;
+        let mut px = vec![[0u8; 3]; (out_w * out_h) as usize];
+        // Top half: bright daytime Vice City sky backdrop.
+        for y in 0..band_h {
+            let t = y as f32 / band_h.max(1) as f32;
+            let bg = [
+                (145.0 + 75.0 * t) as u8,
+                (192.0 + 48.0 * t) as u8,
+                (235.0 + 15.0 * t) as u8,
+            ];
+            for x in 0..out_w {
+                px[(y * out_w + x) as usize] = bg;
+            }
+        }
+        // Bottom half: dark night Vice Beach neon backdrop.
+        for y in band_h..out_h {
+            let t = (y - band_h) as f32 / band_h.max(1) as f32;
+            let bg = [
+                (14.0 + 18.0 * t) as u8,
+                (12.0 + 12.0 * t) as u8,
+                (24.0 + 20.0 * t) as u8,
+            ];
+            for x in 0..out_w {
+                px[(y * out_w + x) as usize] = bg;
+            }
+        }
+        let mut blit = |canvas: &canvas::Canvas, y_off: u32| {
+            let shown = straight(&canvas.px);
+            let x_off = 32;
+            for y in 0..canvas.h {
+                for x in 0..canvas.w {
+                    let [r, g, b, a] = shown[(y * canvas.w + x) as usize];
+                    let d = &mut px[((y_off + y) * out_w + x_off + x) as usize];
+                    let mix = |o: u8, c: u8| {
+                        ((u32::from(c) * u32::from(a) + u32::from(o) * (255 - u32::from(a))) / 255)
+                            as u8
+                    };
+                    *d = [mix(d[0], r), mix(d[1], g), mix(d[2], b)];
+                }
+            }
+        };
+        blit(&c_day, 24);
+        blit(&c_hot, band_h + 24);
+        let mut out = format!("P6\n{out_w} {out_h}\n255\n").into_bytes();
+        out.extend(px.iter().flatten());
+        std::fs::write(dir.join("06-f9-sleek-pill-day-night.ppm"), out).unwrap();
+    }
 }
