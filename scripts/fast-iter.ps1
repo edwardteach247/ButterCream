@@ -1,21 +1,23 @@
 <#
 .SYNOPSIS
-    Tier 1 Fast Iteration Runner for ButterCreme-FullNative (~1-3 min per edit).
+    Tier 1 Fast Iteration Runner for ButterCreme-FullNative (~3-4 min per edit).
     Runs targeted crate unit tests, fast non-LTO incremental build (`fast-rel` and/or `diag-fast`),
-    and a quick single-regime 2-scene `smoke` tour (+ optional CardTimes diagnostics & visual PNG capture).
+    and the full `Tour-Explosion` stress test (`explosion.txt`: Keys + Vice City Z-ROX car-spawn
+    & explosion chaos + rain/night neon glide + Brickell glide + panorama) on the affected regime
+    (+ optional CardTimes diagnostics & visual PNG capture).
     Never runs Fat-LTO or PGO (reserve those for Tier 2 / Tier 3 milestone gates).
 
 .EXAMPLE
-    # Quick CPU-bound smoke test after a HLE / submission / lock edit:
+    # Quick CPU-bound Tour-Explosion stress test after a HLE / submission / lock edit:
     .\scripts\fast-iter.ps1 -Mode maxfps -Label submit-fix
 
-    # Quick GPU-bound diagnostics + visual PNG capture after a shader / RT / barrier edit:
+    # Quick GPU-bound diagnostics + visual PNG capture on Tour-Explosion after a shader / RT / barrier edit:
     .\scripts\fast-iter.ps1 -Mode 1440p -Diag -CaptureWorld -Label rt-check
 
     # Compile + targeted crate unit tests only (no game launch, ~10-20s):
     .\scripts\fast-iter.ps1 -TestOnly
 
-    # Quick Normal + Diag-Fast back-to-back check on smoke tour:
+    # Quick Normal + Diag-Fast back-to-back check on Tour-Explosion:
     .\scripts\fast-iter.ps1 -Mode 1440p -Both -Label combo-check
 #>
 [CmdletBinding()]
@@ -23,7 +25,7 @@ param(
     [ValidateSet("maxfps", "1440p", "default")]
     [string]$Mode = "maxfps",
 
-    [string]$Tour = "smoke",
+    [string]$Tour = "explosion",
     [string]$Label = "fast",
     [string[]]$Crates = @(),
     [switch]$Diag,
@@ -34,7 +36,7 @@ param(
     [switch]$AllTests,
     [switch]$SkipTests,
     [switch]$SkipBuild,
-    [string]$CacheDir = "<WORKSPACE>\runs\fast-iter-cache",
+    [string]$CacheDir = "",
     [string]$OutRoot = "<WORKSPACE>\runs\buttercreme-fast-iter",
     [hashtable]$ExtraEnv = @{}
 )
@@ -52,8 +54,10 @@ function Sync-FastRuntimeDlls([string]$ProfileName) {
     foreach ($sub in @("D3D12", "fsr", "zrox")) {
         $srcSub = Join-Path $seedSrc $sub
         $dstSub = Join-Path $binDir $sub
-        if ((Test-Path -LiteralPath $srcSub -PathType Container) -and -not (Test-Path -LiteralPath $dstSub)) {
-            Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
+        if ($srcSub -and (Test-Path -LiteralPath $srcSub -PathType Container)) {
+            if ($sub -eq "zrox" -or -not (Test-Path -LiteralPath $dstSub)) {
+                Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
+            }
         }
     }
     $srTarget = Join-Path $repoRoot "target\shader-replace"
@@ -155,16 +159,19 @@ try {
         exit 0
     }
 
-    # [3/3] Quick single-regime live smoke + optional diagnostics run
-    New-Item -ItemType Directory -Path $CacheDir, $OutRoot -Force | Out-Null
+    # [3/3] Quick single-regime live Tour-Explosion + optional diagnostics run
+    New-Item -ItemType Directory -Path $OutRoot -Force | Out-Null
     $benchScript = Join-Path $repoRoot "scripts\bench\buttercreme-bench.ps1"
     $analyzerPy = Join-Path $repoRoot "scripts\profile\analyze_profile.py"
     $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
     if (-not $pythonCmd) { $pythonCmd = Get-Command py -ErrorAction SilentlyContinue }
 
     $runEnv = @{
-        LARP_CACHE_DIR = $CacheDir
-        LARP_WARM      = "used_only"
+        LARP_WARM = "used_only"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CacheDir)) {
+        New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
+        $runEnv["LARP_CACHE_DIR"] = $CacheDir
     }
     if ($FastPlay) {
         $runEnv["LARP_FAST_PLAY"] = "1"

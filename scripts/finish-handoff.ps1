@@ -137,10 +137,10 @@ try {
         }
         if (-not $SkipBench) {
             if ($Tier -eq 3) {
-                Write-Host "  3. buttercreme-bench.ps1 -Tour city -Profile release -Mode maxfps AND -Mode 1440p -CaptureWorld"
+                Write-Host "  3. buttercreme-bench.ps1 -Tour explosion -Profile release -Mode maxfps AND -Mode 1440p -CaptureWorld"
             } else {
                 $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
-                Write-Host "  3. buttercreme-bench.ps1 -Tour standard -Profile release -Mode $PrimaryMode -CaptureWorld AND -Tour smoke -Mode $secMode"
+                Write-Host "  3. buttercreme-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld AND -Tour smoke -Mode $secMode"
             }
         }
         if (-not $SkipCommit) { Write-Host "  4a. git add -A && git commit (if working tree dirty)" }
@@ -178,19 +178,19 @@ try {
         }
     }
 
-    # [3/5] Benchmarks + Visual PNG Capture
+    # [3/5] Benchmarks + Visual PNG Capture (Tour-Explosion stress test)
     $safeSlug = ($HandoffName -replace '[^a-zA-Z0-9._-]', '_')
     if (-not $SkipBench) {
-        Write-Host "[3/5] Running Tier $Tier verification benchmarks..." -ForegroundColor Cyan
+        Write-Host "[3/5] Running Tier $Tier Tour-Explosion verification benchmarks..." -ForegroundColor Cyan
         if ($Tier -eq 3) {
-            & $benchScript -Tour city -Profile release -Mode maxfps -Cycle $Cycle -Label "$safeSlug-$Tag-maxfps"
-            if ($LASTEXITCODE -ne 0) { throw "Tier 3 maxfps benchmark failed (exit $LASTEXITCODE)." }
-            & $benchScript -Tour city -Profile release -Mode 1440p -Cycle $Cycle -Label "$safeSlug-$Tag-1440p" -CaptureWorld
-            if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p benchmark failed (exit $LASTEXITCODE)." }
+            & $benchScript -Tour explosion -Profile release -Mode maxfps -Cycle $Cycle -Label "$safeSlug-$Tag-maxfps"
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 maxfps Tour-Explosion failed (exit $LASTEXITCODE)." }
+            & $benchScript -Tour explosion -Profile release -Mode 1440p -Cycle $Cycle -Label "$safeSlug-$Tag-1440p" -CaptureWorld
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p Tour-Explosion failed (exit $LASTEXITCODE)." }
         } else {
             $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
-            & $benchScript -Tour standard -Profile release -Mode $PrimaryMode -Cycle $Cycle -Label "$safeSlug-$Tag-$PrimaryMode" -CaptureWorld
-            if ($LASTEXITCODE -ne 0) { throw "Tier 2 primary benchmark failed (exit $LASTEXITCODE)." }
+            & $benchScript -Tour explosion -Profile release -Mode $PrimaryMode -Cycle $Cycle -Label "$safeSlug-$Tag-$PrimaryMode" -CaptureWorld
+            if ($LASTEXITCODE -ne 0) { throw "Tier 2 primary Tour-Explosion failed (exit $LASTEXITCODE)." }
             & $benchScript -Tour smoke -Profile release -Mode $secMode -Cycle $Cycle -Label "$safeSlug-$Tag-$secMode-smoke"
             if ($LASTEXITCODE -ne 0) { throw "Tier 2 secondary smoke failed (exit $LASTEXITCODE)." }
         }

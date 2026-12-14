@@ -1,0 +1,15 @@
+# ButterCreme Full Tour + Vice City Chaos & Explosion Stress Test (`Tour-Explosion`, 5 Scenes, ~2.5 min)
+# Built on KLVS and Z-ROX (GPL-3.0-or-later; see NOTICE-ZROX.md).
+# Replaces the plain tour across Tier 1, Tier 2, and Tier 3:
+#   1. Keys clear noon baseline (coastal foliage / water / GI reference)
+#   2. Downtown Vice City Noon — Z-ROX spawns 16 cars + 14 chained explosion waves + street fires (360 orbit)
+#   3. Vice Beach Rain Night — Z-ROX spawns 14 cars + 12 explosion waves during wet neon streaming glide
+#   4. Brickell Golden Hour — high-speed 800m skyline streaming glide (10k-15k draw calls)
+#   5. North Beach Panorama — high-altitude LOD / horizon / draw-distance check
+# Format:
+# id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode | chaos:cars,waves,interval_ms,radius_m
+keys_clear_noon                   | CURRENT             |  90.0 | 12:00 | 0x36A83D84 | 0.0 | 1 | 0.5 | 0.5 | 4 | 1 |  8 |  8 | 55.0 |  2.4 | pan360
+vice_downtown_explosion_chaos     | -396.0,-290.0,3.50  |   0.0 | 12:00 | 0x36A83D84 | 0.0 | 0 | 1.0 | 1.0 | 4 | 2 | 12 | 14 | 58.0 | 11.5 | orbit:22         | chaos:16,14,750,18
+vice_beach_night_explosion_glide  | 1920.0,650.0,4.00   |   0.0 | 23:30 | 0x7C1C4A13 | 1.0 | 0 | 1.0 | 1.0 | 4 | 2 | 10 | 15 | 58.0 | 24.0 | glide:-120,450,0 | chaos:14,12,800,20
+vice_brickell_golden_glide        | -900.0,-1500.0,2.79 |  90.0 | 17:30 | 0x614A1F91 | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 |  8 | 14 | 58.0 | 16.0 | glide:800,150,0
+vice_northbeach_panorama          | 1409.0,2803.0,99.91 | 180.0 | 14:00 | 0x30FDAF5C | 0.0 | 0 | 1.0 | 1.0 | 4 | 1 |  8 | 10 | 58.0 |  6.0 | pan360
