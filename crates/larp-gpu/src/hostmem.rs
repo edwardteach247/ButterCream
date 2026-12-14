@@ -377,10 +377,20 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_VRAM_BREAKDOWN=1`: log the periodic per-pool VRAM breakdown at INFO level
+/// even without `RUST_LOG=debug` (`Androtim/MiniXS`, GPL-3.0-or-later).
+pub(crate) fn breakdown_info() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_VRAM_BREAKDOWN")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    if !tracing::enabled!(tracing::Level::DEBUG) && !breakdown_info() { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
@@ -439,7 +449,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
          streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
@@ -476,4 +486,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         },
         crate::cardmem::line(&a, kept)
     );
+    if breakdown_info() {
+        tracing::info!("{msg}");
+    } else {
+        tracing::debug!("{msg}");
+    }
 }

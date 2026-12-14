@@ -35,6 +35,7 @@ mod pieces;
 mod play_log;
 mod rage_opt;
 mod run;
+mod safe_mode;
 mod shader;
 mod startup_report;
 mod subrender;
@@ -153,6 +154,12 @@ enum Command {
         stream_budget: Option<u64>,
         #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
+        /// Start in Safe Mode (crash-recovery overrides for this run only).
+        #[arg(long)]
+        safe: bool,
+        /// Start in strict Safe Mode (also disables upscaler and replacement shaders).
+        #[arg(long)]
+        safe_strict: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -181,6 +188,12 @@ enum Command {
         /// programs share, or to run as a smaller card.
         #[arg(long, value_name = "MB")]
         card_budget: Option<u64>,
+        /// Start in Safe Mode (crash-recovery overrides for this run only).
+        #[arg(long)]
+        safe: bool,
+        /// Start in strict Safe Mode (also disables upscaler and replacement shaders).
+        #[arg(long)]
+        safe_strict: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -245,8 +258,8 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Console {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Console {
     SeriesX,
     SeriesS,
 }
@@ -352,6 +365,8 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            safe,
+            safe_strict,
         } => {
             // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
             if let Some(log_path) = unsafe { play_log::start() } {
@@ -378,12 +393,17 @@ fn main() -> Result<()> {
             };
             let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
             let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
+            let (console, stream_budget, card_budget, marker) =
+                prepare_safe_mode(true, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             let own_exe = std::env::current_exe().ok();
             let host = host_name::apply();
             advisor::check(own_exe.as_deref());
             mods::load_all(host);
-            run::run(
+            if let Some(marker) = &marker {
+                marker.arm_for_run();
+            }
+            let result = run::run(
                 &exe,
                 Unimplemented::Trap,
                 false,
@@ -392,7 +412,11 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &[],
-            )
+            );
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
+            result
         }
         Command::Run {
             exe,
@@ -402,18 +426,24 @@ fn main() -> Result<()> {
             console,
             stream_budget,
             card_budget,
+            safe,
+            safe_strict,
             title_args,
         } => {
-            // The start options chosen in the settings menu, where the
-            // environment and the command line leave them.
-            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
-            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if execute {
                 // SAFETY: single-threaded startup before spawning worker threads; auto-skips if stdout is redirected.
                 if let Some(log_path) = unsafe { play_log::start() } {
                     println!("play log       {}", log_path.display());
                 }
+            }
+            let stream_budget = larp_core::sense::budget_mb("--stream-budget", stream_budget);
+            let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
+            let (console, stream_budget, card_budget, marker) =
+                prepare_safe_mode(execute, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
+            // The start options chosen in the settings menu, where the
+            // environment and the command line leave them.
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            if execute {
                 // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
                 let own_exe = std::env::current_exe().ok();
                 // Before anything that can pull a mod in (see `host_name::apply`).
@@ -421,7 +451,10 @@ fn main() -> Result<()> {
                 advisor::check(own_exe.as_deref());
                 mods::load_all(host);
             }
-            run::run(
+            if let Some(marker) = &marker {
+                marker.arm_for_run();
+            }
+            let result = run::run(
                 &exe,
                 unimplemented,
                 strict,
@@ -430,7 +463,11 @@ fn main() -> Result<()> {
                 stream_budget,
                 card_budget,
                 &title_args,
-            )
+            );
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
+            result
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
@@ -472,6 +509,50 @@ fn main() -> Result<()> {
                 nvprofile::status(&exes)
             }
         }
+    }
+}
+
+/// Resolves Safe Mode flags and previous crash marker (`02-larpcity #1879/#6214`).
+/// Automated benchmarks (`LARP_BENCH`) and explicit `LARP_SAFE_MODE=0` skip auto-arming
+/// and crash-marker auto-recovery so benchmark harnesses never accidentally enter Safe Mode.
+fn prepare_safe_mode(
+    execute: bool,
+    exe: &std::path::Path,
+    safe: bool,
+    safe_strict: bool,
+    console: Option<Console>,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+) -> Result<(Option<Console>, Option<u64>, Option<u64>, Option<safe_mode::CrashMarker>)> {
+    let cache_dir = larp_core::Config::load()?.cache_dir;
+    let bench = std::env::var_os("LARP_BENCH").is_some_and(|v| !v.is_empty());
+    let explicit_off = std::env::var("LARP_SAFE_MODE").ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    });
+    let allow_marker = execute && !bench && !explicit_off;
+    let marker = allow_marker
+        .then(|| safe_mode::CrashMarker::new(&cache_dir, exe))
+        .flatten();
+    let previous_crash = marker
+        .as_ref()
+        .is_some_and(safe_mode::CrashMarker::take_previous);
+    let (env_safe, env_strict) = safe_mode::from_env();
+    let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
+    let strict_requested = safe_strict || env_strict;
+    if safe_requested {
+        let mut plan = safe_mode::plan(
+            true,
+            strict_requested,
+            &cache_dir,
+            safe_mode::Given { console, stream_budget, card_budget },
+        );
+        if previous_crash {
+            plan = plan.from_previous_crash();
+        }
+        safe_mode::apply(&plan);
+        Ok((plan.console, plan.stream_budget, plan.card_budget, marker))
+    } else {
+        Ok((console, stream_budget, card_budget, marker))
     }
 }
 

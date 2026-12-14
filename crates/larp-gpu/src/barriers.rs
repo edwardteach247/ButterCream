@@ -1948,6 +1948,20 @@ pub(crate) fn written_for_constants(list: &crate::host::HostList, buffer: &ID3D1
     record(&list.list7, &[], &barrier, &[]);
 }
 
+/// Records a compute-to-compute UAV execution+memory barrier (`SYNC_COMPUTE_SHADING` ->
+/// `SYNC_COMPUTE_SHADING`, `ACCESS_UNORDERED_ACCESS` -> `ACCESS_UNORDERED_ACCESS`) into `list`.
+pub(crate) fn compute_uav_sync(list: &crate::host::HostList) {
+    record(
+        &list.list7,
+        &[Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        }],
+        &[],
+        &[],
+    );
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),

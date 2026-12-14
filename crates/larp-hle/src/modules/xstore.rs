@@ -142,7 +142,8 @@ extern "system" fn license_for_package_async(
     license_for(ours, block)
 }
 /// The store ids of add-ons the user owns on their console account
-/// (`LARP_OWNED`: comma-separated store IDs). Unset: none.
+/// (`LARP_OWNED`: comma-separated store IDs, or `all`/`*` to grant every queried durable;
+/// `lobomfz/VIctory-xmem`). Unset: none.
 fn owned_ids() -> &'static [String] {
     static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     OWNED.get_or_init(|| {
@@ -159,7 +160,13 @@ fn owned_ids() -> &'static [String] {
     })
 }
 
-/// A durable's licence is valid if named in `LARP_OWNED`. Every queried ID is
+fn owns_store_id(id: &str) -> bool {
+    owned_ids()
+        .iter()
+        .any(|o| o == "ALL" || o == "*" || o.eq_ignore_ascii_case(id))
+}
+
+/// A durable's licence is valid if named in `LARP_OWNED` (or `LARP_OWNED=all`). Every queried ID is
 /// logged once with its answer so store IDs can be inspected from the log.
 extern "system" fn license_for_durables_async(
     _: This,
@@ -168,7 +175,7 @@ extern "system" fn license_for_durables_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let id = text(store_id).unwrap_or_default();
-    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
+    let owned = owns_store_id(&id);
     static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {

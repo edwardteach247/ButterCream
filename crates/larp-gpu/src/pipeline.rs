@@ -79,6 +79,10 @@ pub(crate) struct Shader {
     pub(crate) composite: bool,
     /// The title's native temporal resolve pass (`CS_TAA2_Resolve`, `crate::gametaa`).
     pub(crate) taa2: bool,
+    /// RT-off gloss stand-in layout (`crate::ambient::gloss`, never cached on disk).
+    pub(crate) gloss: Option<crate::ambient::gloss::Layout>,
+    /// RT-off indirect-light stand-in role (`crate::ambient`, never cached on disk).
+    pub(crate) ambient: Option<crate::ambient::Role>,
     counted: bool,
 }
 
@@ -265,6 +269,7 @@ fn shader_hashed_backed(
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = full.to_hex()[..16].to_owned();
             let composite = crate::postfx::is_composite(stage, &hash);
+            let gloss = crate::ambient::gloss::layout(&hash, bytes);
             Arc::new(Shader {
                 stage,
                 hash,
@@ -277,6 +282,8 @@ fn shader_hashed_backed(
                 cull: crate::cullfirst::of_container(stage, bytes),
                 composite,
                 taa2: stage == "compute" && crate::gametaa::is_resolve(bytes),
+                gloss,
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 counted: true,
             })
         })
@@ -757,6 +764,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         cull: first.cull,
         composite: first.composite,
         taa2: false,
+        gloss: None,
+        ambient: None,
         counted: false,
     }))
 }
@@ -1315,7 +1324,94 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The title's fog and haze composite: with hardware ray tracing off its fog
+/// is lit by unblocked sky light indoors (`LARP_RT_OFF_FOG=1` keeps it).
+const RT_OFF_FOG: &str = "577248728544d74b";
+
+/// The two sky-gather ray-distance programs (`Primary_GatherVBuffer_WithFar`
+/// and follow-up) and where each writes ray distances (`LARP_RT_OFF_SKY_GATHER`).
+const RT_OFF_SKY_GATHER: [(&str, (u8, u32)); 2] = [("3592426e3e9142d8", (1, 120)), ("cfd83392ec9ae408", (1, 96))];
+
+pub(crate) fn sky_gather_slot(hash: &str) -> Option<(u8, u32)> {
+    RT_OFF_SKY_GATHER.iter().find(|(h, _)| *h == hash).map(|&(_, at)| at)
+}
+
+pub(crate) fn sky_gather_share_now() -> Option<f32> {
+    (!crate::rt::active() && gather() != Gather::Kept)
+        .then(|| sky_gather_share(false, gather(), crate::ambient::indoor_weight))
+}
+
+fn sky_gather_share(rt_active: bool, gather: Gather, indoors: impl FnOnce(f32, f32) -> f32) -> f32 {
+    if rt_active {
+        return 0.0;
+    }
+    match gather {
+        Gather::Kept => 0.0,
+        Gather::LeftOut => 1.0,
+        Gather::Indoors { full, none, most } => indoors(full, none) * most,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gather {
+    Kept,
+    LeftOut,
+    Indoors { full: f32, none: f32, most: f32 },
+}
+
+fn parse_gather(set: Option<&str>) -> Gather {
+    let usual = Gather::Indoors { full: 0.9, none: 0.6, most: 0.85 };
+    let Some(set) = set.map(str::trim).filter(|v| !v.is_empty()) else {
+        return usual;
+    };
+    if set == "1" || set.eq_ignore_ascii_case("keep") {
+        return Gather::Kept;
+    }
+    if set.eq_ignore_ascii_case("skip") || set == "0" {
+        return Gather::LeftOut;
+    }
+    let Some(rest) = set.strip_prefix("indoors") else {
+        return usual;
+    };
+    let parts: Vec<Option<f32>> = rest.trim_start_matches(':').split(',').map(|v| v.trim().parse::<f32>().ok()).collect();
+    let unit = |v: f32| (0.0..=1.0).contains(&v);
+    let (full, none, most) = match parts.as_slice() {
+        [Some(full)] => (*full, full * 0.3, 0.85),
+        [Some(full), Some(none)] => (*full, *none, 0.85),
+        [Some(full), Some(none), Some(most)] => (*full, *none, *most),
+        _ => return usual,
+    };
+    if unit(full) && unit(most) && (0.0..=full).contains(&none) {
+        Gather::Indoors { full, none, most }
+    } else {
+        usual
+    }
+}
+
+fn gather() -> Gather {
+    static SET: OnceLock<Gather> = OnceLock::new();
+    *SET.get_or_init(|| parse_gather(std::env::var("LARP_RT_OFF_SKY_GATHER").ok().as_deref()))
+}
+
+fn rt_off_left_out(hash: &str, rt_active: bool, fog_kept: bool) -> bool {
+    !rt_active && !fog_kept && hash == RT_OFF_FOG
+}
+
+fn rt_off_fog_kept() -> bool {
+    static KEPT: OnceLock<bool> = OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var("LARP_RT_OFF_FOG").is_ok_and(|v| v.trim() == "1"))
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    if let Some(shader) = shaders.iter().find(|s| s.hash == RT_OFF_FOG)
+        && rt_off_left_out(&shader.hash, crate::rt::active(), rt_off_fog_kept())
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!("RT off: the fog composite is left out, its sky light would haze rooms (LARP_RT_OFF_FOG=1 keeps it)");
+        });
+        return Some(shader.hash.as_str());
+    }
     if crate::cullfirst::on() && shaders.iter().any(|shader| shader.cull) {
         return None;
     }
@@ -1337,6 +1433,9 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 fn has_skip_pipelines() -> bool {
     // 0 = uninitialized, 1 = none (common fast path), 2 = configured.
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    if !crate::rt::active() && !rt_off_fog_kept() {
+        return true;
+    }
     match STATE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
@@ -1667,7 +1766,7 @@ mod make;
 mod manifest;
 pub(crate) mod opening;
 pub(crate) mod roots;
-pub use make::set_distant_rt_shadows;
+pub use make::{on_preload_exit, preload_done, set_distant_rt_shadows};
 pub(crate) use make::set_driver_version;
 pub(crate) mod samplers;
 pub(crate) mod spec;
@@ -1714,10 +1813,33 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+/// Set once `frame_render_phases_create` detour is installed (`01-vodka b419376` /
+/// `02-larpcity #6236`): unlocks main-menu input during startup warmup while the
+/// render-phase barrier still holds world entry until all queued pipelines finish.
+static PHASE_WAIT_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn force_menu_input_hold() -> bool {
+    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCE.get_or_init(|| {
+        std::env::var("LARP_MENU_INPUT_HOLD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    })
+}
+
+fn gate_menu_input(startup_active: bool, phase_wait_installed: bool, force_hold: bool) -> bool {
+    startup_active && (force_hold || !phase_wait_installed)
+}
+
+/// Whether the title is kept at its menu while its pipelines are made.
+/// When `frame_render_phases_create` is hooked, main-menu input is unlocked
+/// immediately while `wait_until_all_made()` still guards world entry.
 pub fn holding_input() -> bool {
-    make::holding_input()
+    gate_menu_input(
+        make::holding_input(),
+        PHASE_WAIT_INSTALLED.load(std::sync::atomic::Ordering::Acquire),
+        force_menu_input_hold(),
+    )
 }
 
 /// Holds the calling title thread until every queued pipeline is made
@@ -1726,8 +1848,10 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
-/// Notes that `frame_render_phases_create` is hooked (`09-darner 8741ec24`).
+/// Notes that `frame_render_phases_create` is hooked (`09-darner 8741ec24` +
+/// `01-vodka b419376` / `02-larpcity #6236` responsive startup menu input).
 pub fn render_phases_hooked() {
+    PHASE_WAIT_INSTALLED.store(true, std::sync::atomic::Ordering::Release);
     make::render_phases_hooked();
 }
 

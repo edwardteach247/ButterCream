@@ -223,12 +223,94 @@ mod win_probe {
         pid: 0,
     };
 
-    #[derive(Debug, Clone, Copy)]
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct MixFormatInfo {
         channels: u16,
         sample_rate: u32,
         bits_per_sample: u16,
         format_tag: u16,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ProbeSig {
+        id: Option<String>,
+        mix_format: Option<MixFormatInfo>,
+        spatial: SpatialStep,
+    }
+
+    struct WarnState {
+        sig: ProbeSig,
+        last_report: Instant,
+        suppressed: u32,
+    }
+
+    /// Deduplicates repeated spatial-init failure warnings per probe signature (`12-funk-larp #3794`).
+    #[derive(Default)]
+    struct FailureWarnings(OnceLock<Mutex<Option<WarnState>>>);
+
+    impl FailureWarnings {
+        const INTERVAL: Duration = Duration::from_secs(30);
+
+        fn count(&self, probe: &DeviceProbe, now: Instant) -> Option<u32> {
+            let sig = ProbeSig {
+                id: probe.id.clone(),
+                mix_format: probe.mix_format,
+                spatial: probe.spatial,
+            };
+            let lock = self.0.get_or_init(|| Mutex::new(None));
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_mut() {
+                Some(prev) if prev.sig == sig => {
+                    if now.duration_since(prev.last_report) >= Self::INTERVAL {
+                        let attempts = prev.suppressed.saturating_add(1);
+                        prev.last_report = now;
+                        prev.suppressed = 0;
+                        Some(attempts)
+                    } else {
+                        prev.suppressed = prev.suppressed.saturating_add(1);
+                        None
+                    }
+                }
+                _ => {
+                    *guard = Some(WarnState { sig, last_report: now, suppressed: 0 });
+                    Some(1)
+                }
+            }
+        }
+    }
+
+    static DEFAULT_WARNINGS: FailureWarnings = FailureWarnings(OnceLock::new());
+
+    fn warn_default_failure(probe: &DeviceProbe) {
+        let Some(attempts) = DEFAULT_WARNINGS.count(probe, Instant::now()) else {
+            return;
+        };
+        let (failing_step, hr, fmt_count) = probe.spatial.summary();
+        let mix_desc = match probe.mix_format {
+            Some(m) => format!(
+                "{}ch {}Hz {}bit tag=0x{:04x}",
+                m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
+            ),
+            None => "unavailable".to_string(),
+        };
+        let hr_desc = match hr {
+            Some(code) => format!("0x{code:08x}"),
+            None => "unavailable".to_string(),
+        };
+        tracing::warn!(
+            endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
+            endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
+            form_factor = ?probe.form_factor,
+            mix_format = %mix_desc,
+            failing_step,
+            hresult = %hr_desc,
+            spatial_formats = fmt_count,
+            attempts_since_report = attempts,
+            "audio: spatial init failed on default endpoint"
+        );
     }
 
     struct DeviceProbe {
@@ -338,28 +420,7 @@ mod win_probe {
             let borrowed: ManuallyDrop<IMMDevice> =
                 ManuallyDrop::new(unsafe { IMMDevice::from_raw(device) });
             let probe = unsafe { probe_device(&borrowed) };
-            let (failing_step, hr, fmt_count) = probe.spatial.summary();
-            let mix_desc = match probe.mix_format {
-                Some(m) => format!(
-                    "{}ch {}Hz {}bit tag=0x{:04x}",
-                    m.channels, m.sample_rate, m.bits_per_sample, m.format_tag
-                ),
-                None => "unavailable".to_string(),
-            };
-            let hr_desc = match hr {
-                Some(code) => format!("0x{code:08x}"),
-                None => "unavailable".to_string(),
-            };
-            tracing::warn!(
-                endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
-                endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
-                form_factor = ?probe.form_factor,
-                mix_format = %mix_desc,
-                failing_step,
-                hresult = %hr_desc,
-                spatial_formats = fmt_count,
-                "audio: spatial init failed on default endpoint"
-            );
+            warn_default_failure(&probe);
 
             if probe.spatial.ready() {
                 let ret = unsafe {

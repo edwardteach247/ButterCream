@@ -69,6 +69,29 @@ float3 bt709_to_bt2020(float3 lin709) {
         0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
     );
 }
+float3 bt2020_to_bt709(float3 lin2020) {
+    return float3(
+        1.6604910 * lin2020.r - 0.5876411 * lin2020.g - 0.0728499 * lin2020.b,
+       -0.1245505 * lin2020.r + 1.1328999 * lin2020.g - 0.0083494 * lin2020.b,
+       -0.0181508 * lin2020.r - 0.1005789 * lin2020.g + 1.1187297 * lin2020.b
+    );
+}
+// Blends an SDR premultiplied UI sample over an HDR10 PQ scene pixel in gamma
+// 2.2 space relative to `paper_white_nits` (matching the title's SDR alpha
+// design; prevents PQ-space blending from crushing translucent HUD panels).
+// Ported from `Androtim/MiniXS` (GPL-3.0-or-later).
+float4 blend_sdr_ui_over_pq(float4 ui, float4 scene_pq, float exposure, bool ui_linear_premul) {
+    float alpha = saturate(ui.a);
+    float3 ui_gamma = ui_linear_premul
+        ? pow(saturate(srgb_to_linear(saturate(ui.rgb))), 1.0 / 2.2)
+        : saturate(ui.rgb);
+    float3 s2020 = (pq_to_linear(scene_pq.rgb) * exposure) / max(paper_white_nits, 1.0);
+    float3 s709 = bt2020_to_bt709(s2020);
+    float3 g = ui_gamma + sign(s709) * pow(abs(s709), 1.0 / 2.2) * (1.0 - alpha);
+    float3 b709 = sign(g) * pow(abs(g), 2.2);
+    float3 b2020 = bt709_to_bt2020(b709);
+    return float4(linear_to_pq(max(b2020, 0.0) * paper_white_nits), alpha + scene_pq.a * (1.0 - alpha));
+}
 // flags bits:
 //   bit 0 (1):  output_pq
 //   bit 1 (2):  output_scrgb
@@ -76,20 +99,25 @@ float3 bt709_to_bt2020(float3 lin709) {
 //   bit 3 (8):  ui_linear_premul (source UI texture was _SRGB, stripped to _UNORM)
 //   bit 4 (16): ten_bit_rt (SDR R10G10B10A2 quantization match)
 //   bit 5 (32): overlay_pass (Paint::Overlay / OverlayArea)
-float4 encode_output(float4 col) {
+//   bit 6 (64): has_under (t1 holds a copy of the HDR10 PQ back buffer for gamma-2.2 HUD blend)
+float4 encode_output(float4 col, float2 pos_xy) {
     bool output_pq = (flags & 1u) != 0u;
     bool output_scrgb = (flags & 2u) != 0u;
     bool ui_is_hdr = (flags & 4u) != 0u;
     bool ui_linear_premul = (flags & 8u) != 0u;
     bool is_overlay = (flags & 32u) != 0u;
+    bool has_under = (flags & 64u) != 0u;
     if (is_overlay) {
         if (output_pq) {
             if (ui_is_hdr) {
                 return col;
             }
-            // Two-pass fallback over HDR10 PQ: unpremultiply, convert to PQ nits,
-            // then re-multiply by alpha so hardware ONE / INV_SRC_ALPHA blend
-            // avoids bright AA text halos.
+            if (has_under) {
+                float4 scene = interface_plane.Load(int3(int2(pos_xy), 0));
+                return blend_sdr_ui_over_pq(col, scene, 1.0, ui_linear_premul);
+            }
+            // Fallback when no copy of the back buffer could be made: convert
+            // to premultiplied PQ for the output merger's blend.
             float3 lin709;
             if (ui_linear_premul) {
                 float3 premul = srgb_to_linear(saturate(col.rgb));
@@ -129,7 +157,7 @@ float4 encode_output(float4 col) {
     return col;
 }
 float4 texel(Corner c) : SV_Target {
-    return encode_output(plane.Sample(stretch, c.uv));
+    return encode_output(plane.Sample(stretch, c.uv), c.at.xy);
 }
 // Area box-filter downscaler for planes larger than the output target (e.g. 4K
 // UI plane downscaled onto 1080p/720p), routed through the shared HDR/SDR encoder.
@@ -154,7 +182,7 @@ float4 area(Corner c) : SV_Target {
             total += k;
         }
     }
-    return encode_output(sum / max(total, 1e-6));
+    return encode_output(sum / max(total, 1e-6), c.at.xy);
 }
 float4 composite(Corner c) : SV_Target {
     float4 vid = plane.Sample(stretch, c.uv);
@@ -164,21 +192,12 @@ float4 composite(Corner c) : SV_Target {
     bool ui_is_hdr = (flags & 4u) != 0u;
     bool ui_linear_premul = (flags & 8u) != 0u;
     if (output_pq) {
-        float3 video_nits = pq_to_linear(vid.rgb) * exposure_mul;
-        float3 ui_nits;
-        if (ui_is_hdr) {
-            float3 straight_pq = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
-            ui_nits = pq_to_linear(straight_pq) * ui.a;
-        } else {
-            float3 lin709;
-            if (ui_linear_premul) {
-                lin709 = srgb_to_linear(saturate(ui.rgb));
-            } else {
-                float3 straight = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
-                lin709 = srgb_to_linear(straight) * ui.a;
-            }
-            ui_nits = bt709_to_bt2020(lin709) * paper_white_nits;
+        if (!ui_is_hdr) {
+            return float4(blend_sdr_ui_over_pq(ui, vid, exposure_mul, ui_linear_premul).rgb, 1.0);
         }
+        float3 video_nits = pq_to_linear(vid.rgb) * exposure_mul;
+        float3 straight_pq = (ui.a > 1e-4) ? saturate(ui.rgb / ui.a) : float3(0.0, 0.0, 0.0);
+        float3 ui_nits = pq_to_linear(straight_pq) * ui.a;
         float3 out_nits = ui_nits + video_nits * (1.0 - ui.a);
         return float4(linear_to_pq(out_nits), 1.0);
     }
@@ -271,8 +290,65 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    composite_root: OnceLock<Option<ID3D12RootSignature>>,
-    made: Mutex<Vec<(i32, Paint, Option<ID3D12PipelineState>)>>,
+    made: Mutex<Vec<(i32, Paint, bool, Option<ID3D12PipelineState>)>>,
+    /// Cached copy of the HDR10 PQ back buffer for gamma-2.2 shader HUD blending.
+    under: Mutex<Under>,
+}
+
+#[derive(Default)]
+struct Under {
+    now: Option<(ID3D12Resource, [u32; 2], i32)>,
+    retired: Option<ID3D12Resource>,
+}
+
+impl Under {
+    fn get(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+        if let Some((texture, at, of)) = &self.now
+            && (*at, *of) == (size, format.0)
+        {
+            return Some(texture.clone());
+        }
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain resource creation from live descriptions.
+        let result = unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(size[0]),
+                    Height: size[1],
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_NONE,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut made,
+            )
+        };
+        let made = match result.ok().and(made) {
+            Some(made) => made,
+            None => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !ONCE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        width = size[0],
+                        height = size[1],
+                        format = format.0,
+                        "present planes: no copy of the back buffer to blend the HDR interface over; falling back to PQ OM blend (said once)"
+                    );
+                }
+                return None;
+            }
+        };
+        self.retired = self.now.take().map(|(texture, _, _)| texture);
+        self.now = Some((made.clone(), size, format.0));
+        Some(made)
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -294,7 +370,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
-        let root = Self::make_root(device, 1)?;
+        let root = Self::make_root(device, 2)?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         // SAFETY: plain heap creation and queries.
         unsafe {
@@ -311,8 +387,8 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                composite_root: OnceLock::new(),
                 made: Mutex::default(),
+                under: Mutex::default(),
             })
         }
     }
@@ -375,38 +451,23 @@ impl Pass {
         }
     }
 
-    fn root(&self, device: &ID3D12Device, paint: Paint) -> Option<&ID3D12RootSignature> {
-        if paint != Paint::Composite {
-            return Some(&self.root);
-        }
-        self.composite_root
-            .get_or_init(|| match Self::make_root(device, 2) {
-                Ok(root) => Some(root),
-                Err(e) => {
-                    tracing::warn!(error = %e, "present planes: single-pass composite root signature unavailable");
-                    None
-                }
-            })
-            .as_ref()
-    }
-
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &ID3D12RootSignature) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, om_blend: bool) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, paint)) {
+        if let Some((_, _, _, pipeline)) = made.iter().find(|m| (m.0, m.1, m.2) == (format.0, paint, om_blend)) {
             return pipeline.clone();
         }
-        let pipeline = match Self::make(device, format, paint, root) {
+        let pipeline = match Self::make(device, format, paint, om_blend, &self.root) {
             Ok(pipeline) => Some(pipeline),
             Err(e) => {
-                tracing::warn!(error = %e, format = format.0, ?paint, "present planes: no pipeline for this draw mode");
+                tracing::warn!(error = %e, format = format.0, ?paint, om_blend, "present planes: no pipeline for this draw mode");
                 None
             }
         };
-        made.push((format.0, paint, pipeline.clone()));
+        made.push((format.0, paint, om_blend, pipeline.clone()));
         pipeline
     }
 
-    fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, om_blend: bool, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
         let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
         let entry = match paint {
@@ -418,7 +479,7 @@ impl Pass {
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: paint.is_overlay().into(),
+            BlendEnable: om_blend.into(),
             SrcBlend: D3D12_BLEND_ONE,
             DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
             BlendOp: D3D12_BLEND_OP_ADD,
@@ -496,9 +557,69 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+fn fit_16_9_hud_viewport(mut vp: D3D12_VIEWPORT, size: [u32; 2]) -> D3D12_VIEWPORT {
+    if size[0] == 0 || size[1] == 0 {
+        return vp;
+    }
+    let lhs = u64::from(size[0]) * 9;
+    let rhs = u64::from(size[1]) * 16;
+    if lhs > rhs {
+        let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+        vp.TopLeftX += (vp.Width - width) * 0.5;
+        vp.Width = width;
+    } else if lhs < rhs {
+        let height = vp.Height * (size[0] as f32 * 9.0 / 16.0) / size[1] as f32;
+        vp.TopLeftY += (vp.Height - height) * 0.5;
+        vp.Height = height;
+    }
+    vp
+}
+
+fn stretch() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Where a picture of size `buf` shows in a window of client size `client`, as
+/// `[left, top, width, height]` shares of it.
+#[allow(dead_code)]
+pub fn picture_area(client: [u32; 2], buf: (u32, u32)) -> [f32; 4] {
+    picture_area_for(client, buf, stretch())
+}
+
+fn picture_area_for(client: [u32; 2], buf: (u32, u32), stretch: bool) -> [f32; 4] {
+    let (bw, bh) = (buf.0 as f32, buf.1 as f32);
+    match (!stretch).then(|| aspect_viewport_for([buf.0, buf.1], client)).flatten() {
+        Some(v) => [v.TopLeftX / bw, v.TopLeftY / bh, v.Width / bw, v.Height / bh],
+        None => [0.0, 0.0, 1.0, 1.0],
+    }
+}
+
+/// Where the title's interface shows in that window with a native `output` and 16:9 `stage`.
+#[allow(dead_code)]
+pub fn interface_area(client: [u32; 2], output: (u32, u32), stage: (u32, u32)) -> [f32; 4] {
+    interface_area_for(client, output, stage, stretch())
+}
+
+#[allow(dead_code)]
+fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), stretch: bool) -> [f32; 4] {
+    let mut area = picture_area_for(client, output, stretch);
+    if output.0 == 0 || output.1 == 0 || u64::from(stage.0) * 9 != u64::from(stage.1) * 16 {
+        return area;
+    }
+    let share = output.1 as f32 * 16.0 / 9.0 / output.0 as f32;
+    if share < 1.0 {
+        area[0] += area[2] * (1.0 - share) * 0.5;
+        area[2] *= share;
+    } else if share > 1.0 {
+        area[1] += area[3] * (1.0 - 1.0 / share) * 0.5;
+        area[3] /= share;
+    }
+    area
+}
+
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if stretch() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
@@ -586,8 +707,16 @@ fn record_draw(
     ui_flags: UiFlags,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(root) = pass.root(&host.device, paint) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, paint, root) else { return false };
+    let blend = paint.is_overlay();
+    let output_pq = crate::hdr::hdr_pq_active();
+    let output_scrgb = crate::hdr::hdr_scrgb_active();
+    let under = if blend && output_pq && !ui_flags.is_hdr && ui.is_none() {
+        pass.under.lock().unwrap_or_else(|e| e.into_inner()).get(&host.device, size, format)
+    } else {
+        None
+    };
+    let om_blend = blend && under.is_none();
+    let Some(pipeline) = pass.pipeline(&host.device, format, paint, om_blend) else { return false };
     let slot = 2 * (pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS);
     let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: video.1,
@@ -599,22 +728,39 @@ fn record_draw(
     };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    let blend = paint.is_overlay();
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
-        for (i, (plane, viewed)) in std::iter::once(video).chain(ui).enumerate() {
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
-            view.Format = viewed;
-            host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+        host.device.CreateShaderResourceView(video.0, Some(&view), cpu0);
+        crate::shows::wrote(cpu0, Some(video.0), "as a pass's view of a plane");
+        let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize };
+        if let Some((ui_res, ui_fmt)) = ui {
+            view.Format = ui_fmt;
+            host.device.CreateShaderResourceView(ui_res, Some(&view), cpu1);
+            crate::shows::wrote(cpu1, Some(ui_res), "as a pass's view of an interface plane");
+        } else if let Some(under_res) = &under {
+            view.Format = format;
+            host.device.CreateShaderResourceView(under_res, Some(&view), cpu1);
+            crate::shows::wrote(cpu1, Some(under_res), "as a pass's view of what is under a plane");
+            list.ResourceBarrier(&[
+                crate::host::transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                crate::host::transition(under_res, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(under_res, back);
+            list.ResourceBarrier(&[
+                crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                crate::host::transition(under_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            ]);
+        } else {
+            view.Format = format;
+            host.device.CreateShaderResourceView(None, Some(&view), cpu1);
+            crate::shows::wrote(cpu1, None, "as an unused second plane slot");
         }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(root);
+        list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let output_pq = crate::hdr::hdr_pq_active();
-        let output_scrgb = crate::hdr::hdr_scrgb_active();
         let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = u32::from(output_pq)
@@ -622,7 +768,8 @@ fn record_draw(
             | (u32::from(ui_flags.is_hdr) << 2)
             | (u32::from(ui_flags.linear_premul) << 3)
             | (u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM) << 4)
-            | (u32::from(blend) << 5);
+            | (u32::from(blend) << 5)
+            | (u32::from(under.is_some()) << 6);
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
@@ -635,9 +782,7 @@ fn record_draw(
             MaxDepth: 1.0,
         });
         if blend && fit_ui_aspect(size, video.0) {
-            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-            vp.TopLeftX += (vp.Width - width) * 0.5;
-            vp.Width = width;
+            vp = fit_16_9_hud_viewport(vp, size);
         }
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);

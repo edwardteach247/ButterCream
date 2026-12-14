@@ -1,6 +1,7 @@
 //! Where the user's files live: each from its environment variable, else
 //! the default.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -23,7 +24,6 @@ pub struct Config {
 impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
-        let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
@@ -38,6 +38,52 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+/// What asked for a pipelines folder other than `<cache>/pipelines` (`02-larpcity #512`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipelinesFrom {
+    /// `LARP_PIPELINE_CACHE_DIR`.
+    Env,
+    /// `pipeline_cache_dir` in the title's settings file.
+    Settings,
+}
+
+/// The pipelines folder asked for and what asked: `LARP_PIPELINE_CACHE_DIR`
+/// before `pipeline_cache_dir` in `settings.ini`. Empty or `"default"` asks
+/// for none (`<cache>/pipelines`).
+pub fn pipelines_override(env: Option<&OsStr>, setting: Option<&str>) -> Option<(PathBuf, PipelinesFrom)> {
+    let env = env.map(|v| v.to_str().map_or(v, |s| OsStr::new(unquoted(s))));
+    if let Some(dir) = env.filter(|v| !v.is_empty()) {
+        return Some((PathBuf::from(dir), PipelinesFrom::Env));
+    }
+    let dir = setting
+        .map(unquoted)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default"))?;
+    Some((PathBuf::from(dir), PipelinesFrom::Settings))
+}
+
+fn unquoted(value: &str) -> &str {
+    value.trim().trim_matches('"').trim()
+}
+
+/// Reads an environment path, stripping surrounding whitespace and quotes.
+pub fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).and_then(|v| env_path_value(&v))
+}
+
+pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
+    let v = v.to_str().map_or(v, |s| OsStr::new(unquoted(s)));
+    if v.is_empty() { None } else { Some(PathBuf::from(v)) }
+}
+
+/// Returns `dir` as an absolute path, creating it after checking that it is
+/// outside the source tree.
+pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    ensure_outside_repo(&dir)?;
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {

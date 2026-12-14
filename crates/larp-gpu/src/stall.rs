@@ -244,10 +244,24 @@ pub(crate) fn took(which: usize) {
 }
 
 /// The seconds without a new frame after which the stall is said
-/// (`LARP_STALL_S`, 20 by default; 0: never).
+/// (`LARP_STALL_S`, 20 by default; 0: never; also honors `LARP_STALL_WATCH`
+/// alias: `1`/`on` -> 10 s or explicit seconds).
 fn after_s() -> u64 {
     static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *S.get_or_init(|| parse_stall_s(std::env::var("LARP_STALL_S").ok().as_deref()))
+    *S.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_STALL_S") {
+            return parse_stall_s(Some(&v));
+        }
+        if let Ok(v) = std::env::var("LARP_STALL_WATCH") {
+            let t = v.trim().to_ascii_lowercase();
+            return match t.as_str() {
+                "1" | "on" | "true" | "yes" => 10,
+                "0" | "off" | "false" | "no" => 0,
+                _ => t.parse().unwrap_or(20),
+            };
+        }
+        20
+    })
 }
 
 fn parse_stall_s(value: Option<&str>) -> u64 {

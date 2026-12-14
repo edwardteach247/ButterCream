@@ -150,24 +150,60 @@ fn asked_upscaler() -> u32 {
     }
 }
 
-const NATIVE: f32 = 0.98;
+/// Settled output once the host has confirmed render-pool/UI budgets for this size
+/// (`01-vodka bc10254`: enables experimental Series S DLAA through 2560x1440).
+static BUDGETED_OUTPUT: OnceLock<(u32, u32)> = OnceLock::new();
 
-fn asked_scale() -> f32 {
-    let scale = f32::from_bits(ASKED_SCALE.load(Relaxed));
-    if scale >= NATIVE && crate::console::current() == crate::console::Console::SeriesS {
+/// Called once after custom resolution / UI pool budget checks succeed.
+pub fn render_pools_ready(width: u32, height: u32) {
+    let _ = BUDGETED_OUTPUT.set((width, height));
+}
+
+const NATIVE: f32 = 0.98;
+const QUALITY: f32 = 2.0 / 3.0;
+
+fn native_allowed(console: crate::console::Console, upscaler: u32, output: Option<(u32, u32)>) -> bool {
+    console == crate::console::Console::SeriesX
+        || (matches!(upscaler, DLSS | DLSS_RR)
+            && matches!(
+                output,
+                Some((1280, 720 | 800) | (1664, 936) | (1680, 1050) | (1920, 1080 | 1200) | (2560, 1440))
+            ))
+}
+
+/// Whether Native / DLAA is allowed for the current console, upscaler, and settled output.
+pub fn native_available() -> bool {
+    let backend = if NOT_USED.get().is_some() { OWN } else { asked_upscaler() };
+    native_allowed(crate::console::current(), backend, BUDGETED_OUTPUT.get().copied())
+}
+
+fn resolved_scale(scale: f32, console: crate::console::Console, upscaler: u32, output: Option<(u32, u32)>) -> f32 {
+    if console == crate::console::Console::SeriesS
+        && scale >= NATIVE
+        && (scale != 1.0 || !native_allowed(console, upscaler, output))
+    {
+        return QUALITY;
+    }
+    scale
+}
+
+fn asked_scale_for(upscaler: u32) -> f32 {
+    let raw = f32::from_bits(ASKED_SCALE.load(Relaxed));
+    let scale = resolved_scale(raw, crate::console::current(), upscaler, BUDGETED_OUTPUT.get().copied());
+    if scale != raw {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
-                "upscaler: Native / DLAA is not supported on Series S (triggers title+0x2219650 assert); Quality (0.667) is used instead"
+                "upscaler: Native / DLAA is not supported for this Series S output/backend (triggers title+0x2219650 assert); Quality (0.667) is used instead"
             );
         }
-        return 2.0 / 3.0;
     }
     scale
 }
 
 fn asked_for() -> u64 {
-    u64::from(asked_scale().to_bits()) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
+    let upscaler = asked_upscaler();
+    u64::from(asked_scale_for(upscaler).to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
 }
 
 /// Effective upscaler render scale in `(0.0, 1.0]` for indirect-dispatch budget
@@ -181,7 +217,8 @@ pub(crate) fn effective_scale() -> f32 {
     let (upscaler, scale) = if taken != NOT_TAKEN {
         (upscaler_of(taken), f32::from_bits(taken as u32))
     } else {
-        (asked_upscaler(), asked_scale())
+        let u = asked_upscaler();
+        (u, asked_scale_for(u))
     };
     if upscaler == OWN || !scale.is_finite() || scale <= 0.0 {
         1.0
@@ -303,7 +340,10 @@ fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_rea
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if should_raise_reset_request(request, taken, asked_for(), crate::pipeline::render_phases_ready()) {
+    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    if should_raise_reset_request(request, taken, asked_for(), crate::pipeline::render_phases_ready())
+        || (crate::pipeline::render_phases_ready() && request != 0 && taken != NOT_TAKEN && scale_waits)
+    {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -366,6 +406,7 @@ pub fn external_active() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::clear();
         if RR_BROKEN.swap(false, Relaxed) {
@@ -374,6 +415,8 @@ pub fn resetting() {
     }
     crate::gametaa::frame_reset();
     let asked = asked_for();
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -422,9 +465,10 @@ fn crop_grid_padding(render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
 /// `height`: each side scaled by `taken()`, clamped within [`MAX_TILES`]
 /// (4096 px) so tiled lighting never wraps (`02-larpcity #6127`).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let asked = f64::from(f32::from_bits(taken() as u32));
+    let cur = taken();
+    let asked = f64::from(f32::from_bits(cur as u32));
     let scale = lit_scale(width, height, asked);
-    let size = scaled_size(width, height, scale);
+    let size = scaled_size_for(width, height, scale, upscaler_of(cur));
     if scale < asked {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -445,12 +489,83 @@ fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
     scale.min(f64::from(MAX_TILES * GRID) / longest)
 }
 
+#[cfg(test)]
 fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    scaled_size_for(width, height, scale, FSR)
+}
+
+fn scaled_size_for(width: i32, height: i32, scale: f64, backend: u32) -> (i32, i32) {
+    // Native DLAA uses the exact output rectangle (e.g. 1920x1080); scaled modes
+    // preserve whole 16-pixel tiles for tiled lighting/reflections (`01-vodka b419376`).
+    let unit = if matches!(backend, DLSS | DLSS_RR) && (scale - 1.0).abs() < 1e-6 { 1 } else { GRID };
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(8.min((output / GRID).max(1))) * GRID
+        let lines = (f64::from(output) * scale / f64::from(unit) + 0.5).floor() as i32;
+        let min_units = if unit == 1 { 1 } else { 8.min((output / unit).max(1)) };
+        lines.min(output / unit).max(min_units) * unit
     };
     (side(width), side(height))
+}
+
+/// The title's render scale as the settings set it, for its own temporal
+/// upscaler (TAA2, `02-larpcity #5288`): numerator in high 32 bits, denominator
+/// in low 32 bits; 0 leaves the title's own two-thirds.
+static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
+    upscaler == OWN && scale != taken
+}
+
+/// Asks for a render size of `numerator / denominator` of the output on the
+/// title's own upscaler (`None` restores the title's 2/3 default).
+pub fn ask_own_scale(ratio: Option<(u32, u32)>) {
+    let packed = match ratio {
+        Some((n, d)) if n > 0 && d > 0 && n <= d => u64::from(n) << 32 | u64::from(d),
+        _ => 0,
+    };
+    OWN_SCALE.store(packed, Relaxed);
+}
+
+/// Render and resolve sizes for the title's own upscaler (`02-larpcity #5288`).
+pub fn own_sizes(width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    own_sizes_at(OWN_SCALE.load(Relaxed), width, height)
+}
+
+fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if packed == 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let (n, d) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
+    let side = |output: i32| ((n * i64::from(output)) / d).clamp(1, i64::from(output)) as i32;
+    Some(((side(width), side(height)), (width, height)))
+}
+
+#[cfg(test)]
+mod own_scale_and_series_s_tests {
+    use super::*;
+
+    #[test]
+    fn own_sizes_respect_fraction_or_title_default() {
+        assert_eq!(own_sizes_at(0, 2560, 1440), None);
+        assert_eq!(own_sizes_at(1 << 32 | 1, 2560, 1440), Some(((2560, 1440), (2560, 1440))));
+        assert_eq!(own_sizes_at(2 << 32 | 3, 2560, 1440), Some(((1706, 960), (2560, 1440))));
+        assert_eq!(own_sizes_at(1 << 32 | 2, 2560, 1440), Some(((1280, 720), (2560, 1440))));
+        assert_eq!(own_sizes_at(1 << 32 | 1, 0, 1440), None);
+    }
+
+    #[test]
+    fn series_s_dlaa_allowed_up_to_1440p_for_dlss_only() {
+        use crate::console::Console;
+        assert!(native_allowed(Console::SeriesS, DLSS, Some((2560, 1440))));
+        assert!(native_allowed(Console::SeriesS, DLSS, Some((1920, 1080))));
+        assert!(!native_allowed(Console::SeriesS, DLSS, Some((3840, 2160))));
+        assert!(!native_allowed(Console::SeriesS, FSR, Some((1920, 1080))));
+        assert!(!native_allowed(Console::SeriesS, DLSS, None));
+        assert_eq!(resolved_scale(1.0, Console::SeriesS, DLSS, Some((2560, 1440))), 1.0);
+        assert_eq!(resolved_scale(1.0, Console::SeriesS, DLSS, Some((3840, 2160))), QUALITY);
+        assert_eq!(scaled_size_for(1920, 1080, 1.0, DLSS), (1920, 1080));
+        assert_eq!(scaled_size_for(3440, 1440, 0.58, DLSS), (2000, 832));
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1948,6 +2063,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    if upscale[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }

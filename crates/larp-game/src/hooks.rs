@@ -393,6 +393,11 @@ pub struct UpscalerMode {
     /// (after the one that commits the settings), called only by the
     /// reset.
     pub reset_sizes: Function,
+    /// The title's own temporal upscaler's (TAA2, pick 6) render size, slot 0x50
+    /// (`02-larpcity #5288`): allows F10 render scale to work with upscaler OFF.
+    pub own_render_size: Function,
+    /// The same object's resolve size, slot 0x58 (`02-larpcity #5288`).
+    pub own_resolve_size: Function,
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
@@ -1971,6 +1976,10 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
             rip_relative: &[],
         },
+        // vmovss xmm0, [rcx+0x90].
+        own_render_size: Function { rva: 0x7E_9440, entry: &[0xC5, 0xFA, 0x10, 0x81, 0x90, 0x00, 0x00, 0x00], rip_relative: &[] },
+        // vmovss xmm1, [rcx+0x94].
+        own_resolve_size: Function { rva: 0x7E_9380, entry: &[0xC5, 0xFA, 0x10, 0x89, 0x94, 0x00, 0x00, 0x00], rip_relative: &[] },
         reset_request: 0x75D_E420,
     }),
     // sub rsp, 28h; mov dl, 1.

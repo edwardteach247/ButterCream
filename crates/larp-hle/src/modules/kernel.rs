@@ -631,6 +631,86 @@ pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 
     host::get_user_default_locale_name(out, cap)
 }
 
+/// Active user locale for `XPackageGetUserLocale` (`LARP_GAME_LANGUAGE`, else Windows' own,
+/// falling back to `"en-US"`).
+pub(crate) fn user_locale() -> String {
+    if let Some(locale) = game_language_override() {
+        return locale.to_owned();
+    }
+    let mut buf = [0u16; 85];
+    let len = host::get_user_default_locale_name(buf.as_mut_ptr(), buf.len() as i32);
+    if len > 1 {
+        String::from_utf16_lossy(&buf[..len as usize - 1])
+    } else {
+        "en-US".to_owned()
+    }
+}
+
+/// Cumulative title `VirtualAlloc`/`VirtualAllocEx` commit requests (`02-larpcity #2113`).
+static TITLE_COMMIT_REQUESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const MEM_COMMIT_FLAG: u32 = 0x1000;
+const BIG_ALLOC_ASK: usize = 256 << 20;
+
+/// Pass-through `VirtualAlloc` logging title asks >= 256 MiB (`02-larpcity #2113`).
+pub extern "system" fn VirtualAlloc(
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: host export forwarded with identical arguments.
+    let done = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(address, size, kind, protect) };
+    if !done.is_null() && kind & MEM_COMMIT_FLAG != 0 {
+        let requested = TITLE_COMMIT_REQUESTED
+            .fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed)
+            + size as u64;
+        if size >= BIG_ALLOC_ASK {
+            tracing::warn!(
+                size_mb = size >> 20,
+                requested_mb = requested >> 20,
+                kind = format_args!("{kind:#x}"),
+                protect = format_args!("{protect:#x}"),
+                "title VirtualAlloc: a big ask"
+            );
+        }
+    }
+    done
+}
+
+/// Pass-through `VirtualAllocEx` logging title asks >= 256 MiB (`02-larpcity #2113`).
+pub extern "system" fn VirtualAllocEx(
+    process: *mut c_void,
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: host export forwarded with identical arguments.
+    let done = unsafe {
+        windows_sys::Win32::System::Memory::VirtualAllocEx(process, address, size, kind, protect)
+    };
+    if !done.is_null() && kind & MEM_COMMIT_FLAG != 0 {
+        let requested = TITLE_COMMIT_REQUESTED
+            .fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed)
+            + size as u64;
+        if size >= BIG_ALLOC_ASK {
+            tracing::warn!(
+                size_mb = size >> 20,
+                requested_mb = requested >> 20,
+                kind = format_args!("{kind:#x}"),
+                "title VirtualAllocEx: a big ask"
+            );
+        }
+    }
+    done
+}
+
+/// Pass-through `VirtualFree` for the memory API set.
+pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
+    // SAFETY: host export forwarded with identical arguments.
+    unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -639,12 +719,16 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-localization-*",
+            "api-ms-win-core-memory-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
+            hle_export!(VirtualAlloc),
+            hle_export!(VirtualAllocEx),
+            hle_export!(VirtualFree),
             hle_export!(GetModuleHandleW),
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
