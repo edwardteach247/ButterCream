@@ -283,8 +283,60 @@ pub(super) fn compact_waiting(
         defer_list.note_rt_write();
     }
     crate::cardzones::own(l, "layer: ray-tracing rehydrate compactions (LARP_RT_REHYDRATE_SLIM)");
-    // SAFETY: an open list; sources were built in completed submissions and destinations are fresh ranges.
-    unsafe { l.list7.ResourceBarrier(&[super::uav_barrier()]) };
+    // Scoped per-resource AS buffer barriers on only the deduplicated source/destination
+    // slabs instead of a full-GPU NULL-resource UAV drain.
+    {
+        use windows::core::Interface;
+        let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(jobs.len() * 2);
+        let mut add_res = |res: &ID3D12Resource| {
+            let raw = res.as_raw();
+            if !seen.contains(&raw) {
+                seen.push(raw);
+            }
+        };
+        for (job, new) in &jobs {
+            add_res(&job.lease.resource);
+            add_res(&new.resource);
+        }
+        if super::enhanced_barriers() {
+            let barriers: Vec<super::RawBufferBarrier> = seen
+                .into_iter()
+                .map(|raw| {
+                    super::RawBufferBarrier::from_raw(
+                        raw,
+                        [
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+                                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+                        ],
+                    )
+                })
+                .collect();
+            // SAFETY: an open list; all slab resources live through `keep`/`hold` below.
+            unsafe { super::rt_buffer_barriers(l, &barriers) };
+        } else {
+            let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(seen.len());
+            let mut emitted: Vec<*mut std::ffi::c_void> = Vec::with_capacity(seen.len());
+            for (job, new) in &jobs {
+                for res in [&job.lease.resource, &new.resource] {
+                    let raw = res.as_raw();
+                    if !emitted.contains(&raw) {
+                        emitted.push(raw);
+                        uavs.push(super::uav_barrier_for(res));
+                    }
+                }
+            }
+            if !uavs.is_empty() {
+                // SAFETY: an open list; sources and destinations live through `keep`/`hold`.
+                unsafe { l.list7.ResourceBarrier(&uavs) };
+            }
+        }
+    }
     let compute_fence = compute_pending.map(|p| buildq::fence_handle(p));
     for (job, new) in jobs {
         // SAFETY: an open list; both buffers stay alive via `keep`/`hold` until the list retires.

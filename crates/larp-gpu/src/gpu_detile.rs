@@ -1,8 +1,9 @@
 //! GPU compute texture detiling (`cs_5_1`) for RDNA2 AddrLib non-XOR layouts.
 //!
 //! Controlled by `LARP_GPU_DETILE`:
-//! - unset / `0` / `off` / `false` / `auto`: CPU 4x WC-burst detile (off-thread on storage
-//!   workers, 0.07% CPU, zero VRAM/GPU barrier cost on GPU-bound cards).
+//! - `0` / `off` / `false` / `no`: CPU 4x WC-burst detile.
+//! - unset / `auto`: CPU detile on `<= 20 GiB` cards (saves GPU cycles on GPU-bound cards),
+//!   auto-enabled GPU compute detile for `>= 256 KiB` mips on `>= 20 GiB` GPUs (RTX 4090/5090).
 //! - `1` / `on` / `true`: GPU compute detile for eligible textures `>= 64 KiB`.
 //! - `<N>` (positive integer in KiB, e.g. `256`): GPU compute detile for `>= N KiB`.
 
@@ -48,9 +49,14 @@ pub(crate) struct Batch {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Batch {}
 
-fn parse_threshold(val: Option<&str>) -> Option<u64> {
+/// Minimum dedicated VRAM to auto-offload large (`>= 256 KiB`) mip detiles to GPU compute.
+const AUTO_VRAM_THRESHOLD: u64 = 20 << 30;
+const AUTO_DETILE_BYTES: u64 = 256 * 1024;
+
+fn parse_threshold_for_vram(val: Option<&str>, adapter_vram: u64) -> Option<u64> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "auto" | "0" | "off" | "false" | "no") => None,
+        None | Some("" | "auto") => (adapter_vram >= AUTO_VRAM_THRESHOLD).then_some(AUTO_DETILE_BYTES),
+        Some("0" | "off" | "false" | "no") => None,
         Some("1" | "on" | "true" | "yes") => Some(64 * 1024),
         Some(s) => match s.parse::<u64>() {
             Ok(0) => None,
@@ -69,10 +75,12 @@ pub(crate) fn threshold_bytes() -> Option<u64> {
     static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
         let env = std::env::var("LARP_GPU_DETILE").ok();
-        let t = parse_threshold(env.as_deref());
+        let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let t = parse_threshold_for_vram(env.as_deref(), vram);
         match t {
             Some(bytes) => tracing::info!(
                 threshold_kib = bytes / 1024,
+                vram_gib = vram >> 30,
                 "gpu_detile: LARP_GPU_DETILE active (compute detiling for >= {} KiB streamed mips)",
                 bytes / 1024
             ),
@@ -575,12 +583,14 @@ mod tests {
 
     #[test]
     fn threshold_parsing_handles_all_modes() {
-        assert_eq!(parse_threshold(None), None);
-        assert_eq!(parse_threshold(Some("auto")), None);
-        assert_eq!(parse_threshold(Some("0")), None);
-        assert_eq!(parse_threshold(Some("off")), None);
-        assert_eq!(parse_threshold(Some("1")), Some(64 * 1024));
-        assert_eq!(parse_threshold(Some("512")), Some(512 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, 12 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("auto"), 12 << 30), None);
+        assert_eq!(parse_threshold_for_vram(None, 24 << 30), Some(256 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("auto"), 32 << 30), Some(256 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("0"), 32 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("off"), 32 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("1"), 12 << 30), Some(64 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("512"), 12 << 30), Some(512 * 1024));
     }
 
     #[test]
