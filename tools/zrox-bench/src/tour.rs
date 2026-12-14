@@ -17,9 +17,22 @@ pub enum CamMode {
     Pan360,
     Static,
     Scout,
-    /// Smoothly moves camera + player + streaming focus from `pos` to `pos + delta`
+    /// Smoothly moves camera + streaming focus from `pos` to `pos + delta`
     /// during `pan_s`, continuously triggering heavy city streaming loads.
     Glide(Vec3),
+    /// Orbits 360 degrees around the scene/chaos center at radius `r` meters
+    /// while keeping the camera aimed at the action.
+    Orbit(f32),
+}
+
+/// Optional Z-ROX city chaos & explosion stress-test parameters (column 17):
+/// `chaos:<car_count>,<waves>,<interval_ms>,<radius_m>`
+#[derive(Clone, Copy, PartialEq)]
+pub struct ChaosSpec {
+    pub car_count: u32,
+    pub waves: u32,
+    pub interval_ms: u32,
+    pub radius_m: f32,
 }
 
 #[derive(Clone)]
@@ -42,6 +55,7 @@ pub struct SceneSpec {
     pub cam_fov: f32,
     pub cam_dz: f32,
     pub cam_mode: CamMode,
+    pub chaos: Option<ChaosSpec>,
 }
 
 fn parse_u32_hex_or_dec(s: &str) -> Option<u32> {
@@ -76,11 +90,34 @@ fn parse_cam_mode(s: &str) -> CamMode {
             return CamMode::Glide(Vec3::new(x, y, z));
         }
     }
+    if let Some(rest) = t.strip_prefix("orbit:").or_else(|| t.strip_prefix("ORBIT:")) {
+        if let Some(r) = parse_f32(rest) {
+            return CamMode::Orbit(r.clamp(8.0, 80.0));
+        }
+    }
     match t {
         "static" | "STATIC" => CamMode::Static,
         "scout" | "SCOUT" => CamMode::Scout,
+        "orbit" | "ORBIT" => CamMode::Orbit(28.0),
         _ => CamMode::Pan360,
     }
+}
+
+fn parse_chaos(s: &str) -> Option<ChaosSpec> {
+    let t = s.trim();
+    let rest = t.strip_prefix("chaos:").or_else(|| t.strip_prefix("CHAOS:"))?;
+    let mut it = rest.split(',');
+    let cars = it.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(16).clamp(1, 32);
+    let waves = it.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(12).clamp(0, 40);
+    // Keep wave cadence >= 400 ms so GTA VI's 8-pending / 350 ms explosion drop guard never discards blasts.
+    let interval_ms = it.next().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(750).clamp(400, 5000);
+    let radius_m = it.next().and_then(parse_f32).unwrap_or(22.0).clamp(10.0, 55.0);
+    Some(ChaosSpec {
+        car_count: cars,
+        waves,
+        interval_ms,
+        radius_m,
+    })
 }
 
 fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
@@ -101,7 +138,7 @@ fn parse_coord(s: &str) -> Option<(CoordKind, Vec3)> {
 }
 
 /// Parses ButterCreme pipe-delimited `tour.txt` into a list of scenes:
-/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode`
+/// `id | x,y,z | heading_deg | HH:MM | weather_hex | rain | clear | traffic | parked | burst_s | settle_s | steady_s | pan_s | cam_fov | cam_dz | cam_mode [| chaos:cars,waves,interval_ms,radius_m]`
 pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
     let mut scenes = Vec::new();
     for raw_line in text.lines() {
@@ -128,6 +165,7 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
         let cam_fov = parse_f32(cols[13]).unwrap_or(55.0).clamp(15.0, 110.0);
         let cam_dz = parse_f32(cols[14]).unwrap_or(2.5);
         let cam_mode = parse_cam_mode(cols[15]);
+        let chaos = cols.get(16).and_then(|c| parse_chaos(c));
         scenes.push(SceneSpec {
             id: String::from(cols[0]),
             coord_kind,
@@ -147,6 +185,7 @@ pub fn parse_tour(text: &str) -> Vec<SceneSpec> {
             cam_fov,
             cam_dz,
             cam_mode,
+            chaos,
         });
     }
     scenes

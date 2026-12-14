@@ -27,11 +27,11 @@ if (-not (Test-Path -LiteralPath $built)) {
     throw "Expected DLL not found: $built"
 }
 
-foreach ($prof in @("release", "diag", "tracy")) {
+foreach ($prof in @("release", "diag", "tracy", "fast-rel", "diag-fast")) {
     $dstDir = Join-Path $repoRoot "target\$prof\zrox"
     New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
     Copy-Item -LiteralPath $built -Destination (Join-Path $dstDir "zrox_bench.dll") -Force
 }
 
 $info = Get-Item -LiteralPath $built
-Write-Host ("Staged zrox_bench.dll ({0:N0} bytes) into target\{{release,diag,tracy}}\zrox\" -f $info.Length)
+Write-Host ("Staged zrox_bench.dll ({0:N0} bytes) into target\{{release,diag,tracy,fast-rel,diag-fast}}\zrox\" -f $info.Length)

@@ -28,7 +28,7 @@ To iterate rapidly against fast-moving upstream/peer repos **without** sacrifici
 
 > **DEFAULT RULE FOR ALL AGENTS:** Unless the user explicitly asks for a Tier 2 or Tier 3 build, **ALWAYS use Tier 1** after implementing a feature, port, optimization, or bug fix. **NEVER** run Fat-LTO (`release`/`diag`), LLVM PGO (`scripts\build-pgo.ps1`), cold full-cache warms, or dual-regime `tour-city` suites on individual design phases.
 
-### Tier 1 — Fast Inner Loop (DEFAULT per feature / port / phase: ~1–3 min)
+### Tier 1 — Fast Inner Loop (DEFAULT per feature / port / phase: ~3–4 min)
 Use this for **every** small optimization, feature port, or sub-phase of a big architectural change:
 
 1. **Profile the target bottleneck once before coding** (reuse the existing baseline trace across related sub-phases in the same arc; use `-Profile diag-fast` for quick `cardtimes` or `-Profile fast-rel` for quick CPU checks):
@@ -41,19 +41,19 @@ Use this for **every** small optimization, feature port, or sub-phase of a big a
 2. **Implement cleanly, commit per logical phase, and run the 1-command Tier 1 runner (`scripts\fast-iter.ps1` / `Fast-Iter.cmd`):**
    - Uses incremental non-LTO Cargo profiles **`fast-rel`** (`target\fast-rel\`) and/or **`diag-fast`** (`target\diag-fast\`) — **never evicts** `target\release\` or `target\diag\`, compiles in seconds.
    - Runs **only targeted crate unit tests** (auto-detected from `git status`, or pass `-Crates larp-gpu,larp-shader`).
-   - Runs **only ONE regime** matching the change (`-Mode maxfps` for CPU/HLE/locks; `-Mode 1440p -CaptureWorld` for GPU/shaders/RT/aliasing) on the fast 2-scene **`smoke`** tour with `LARP_WARM=used_only` against an isolated cache (`runs\fast-iter-cache`).
+   - Runs **only ONE regime** matching the change (`-Mode maxfps` for CPU/HLE/locks; `-Mode 1440p -CaptureWorld` for GPU/shaders/RT/aliasing) on the full **`Tour-Explosion`** stress test (`scripts\bench\tours\explosion.txt`: Keys + Downtown Vice City Z-ROX 16-car spawn & 14-wave explosion chaos + Vice Beach wet neon night 14-car explosion glide + Brickell glide + panorama) with `LARP_WARM=used_only` against an isolated cache (`runs\fast-iter-cache`).
    ```powershell
    # Pure compile + targeted unit tests (~10-20s, for rapid refactoring steps):
-   .\scripts\fast-iter.ps1 -TestOnly
+   .\Fast-Iter.cmd -TestOnly
 
-   # CPU / HLE / lock edit -> fast-rel + maxfps smoke (~1-2 min):
-   .\scripts\fast-iter.ps1 -Mode maxfps -Label my-cpu-fix
+   # CPU / HLE / lock edit -> fast-rel + maxfps Tour-Explosion (~3 min):
+   .\Fast-Iter.cmd -Mode maxfps -Label my-cpu-fix
 
-   # Shader / RT / barrier / VRAM edit -> diag-fast + 1440p smoke + CardTimes summary + PNG capture (~2 min):
-   .\scripts\fast-iter.ps1 -Mode 1440p -Diag -CaptureWorld -Label my-gpu-fix
+   # Shader / RT / barrier / VRAM edit -> diag-fast + 1440p Tour-Explosion + CardTimes summary + PNG capture (~3-4 min):
+   .\Fast-Iter.cmd -Mode 1440p -Diag -CaptureWorld -Label my-gpu-fix
 
-   # Quick fast-rel + diag-fast back-to-back check (~2-3 min):
-   .\scripts\fast-iter.ps1 -Mode 1440p -Both -Label combo-check
+   # Quick fast-rel + diag-fast back-to-back check on Tour-Explosion:
+   .\Fast-Iter.cmd -Mode 1440p -Both -Label combo-check
    ```
 3. **Inspect visual PNGs** whenever touching shaders, barriers, render targets, descriptors, upscalers, or memory aliasing (`poolheap`, `cardmem`).
 4. **Keep commits small & bisectable:** Batch 3–6 Tier-1-verified commits before paying for a Tier 2 gate — if the combined batch ever regresses, `git bisect` finds the exact commit in 1–2 steps.
@@ -70,15 +70,15 @@ Run once after a cohesive set of changes is complete:
    ```powershell
    cargo build --release -p larp
    ```
-3. Benchmark primary affected regime (`-Tour standard` or `-Tour city`) + quick `-Tour smoke` on the other regime via `.\scripts\bench\buttercreme-bench.ps1`, plus visual PNG check (`-CaptureWorld`) if rendering was touched.
+3. Benchmark primary affected regime (`-Tour explosion`) + quick `-Tour smoke` on the other regime via `.\scripts\bench\buttercreme-bench.ps1`, plus visual PNG check (`-CaptureWorld`) if rendering was touched.
 
 ### Tier 3 — Full Ship / Milestone Gate (ONLY at the end of a major work arc, larger handoff `.md`, or before shipping a release: ~20–30 min)
 Run **only** when closing a larger handoff `.md` / port, when explicitly requested, or before tagging a release:
-1. Full 2-stage LLVM PGO + Fat-LTO `release` + Fat-LTO `diag`:
+1. Full 2-stage LLVM PGO (trained on `Tour-Explosion`) + Fat-LTO `release` + Fat-LTO `diag`:
    ```powershell
    .\scripts\build-pgo.ps1 -AlsoBuildDiag
    ```
-2. Full noise-aware dual-regime benchmarks (`-Mode maxfps` AND `-Mode 1440p` on `-Tour city`, comparing against `C:\projects\GTAVI CL\runs\buttercreme-bench\cycle_ledger.md`).
+2. Full noise-aware dual-regime benchmarks (`-Mode maxfps` AND `-Mode 1440p` on `-Tour explosion`, comparing against `C:\projects\GTAVI CL\runs\buttercreme-bench\cycle_ledger.md`).
    - **Noise Discipline:** Single runs have ~2–3 FPS variance from menu-load drift and ~30 MHz GPU clock drift. Always verify **subsystem metrics** (`submit_ms`, `CPU Prep`, `create_heap`, `heap_pass`, `TextureSend`, `CardWait`, `GPU Util %`, `Peak VRAM`, `Private RAM`) alongside FPS, and re-run 2+ warm passes for deltas under 3%.
 3. Visual verification via `LARP_CAPTURE` PNGs.
 4. Commit any final changes, create an **annotated local semver tag** (`X.Y.Z`, matching `git tag --sort=-v:refname`), and package upload-ready release assets (`ButterCreme-Launcher.zip`, `buttercreme-release.zip`, `buttercreme-diag.zip`, `buttercreme-symbols-*.zip`, `manifest.json`) via `C:\projects\GTAVI CL\Package-ButterCreme-Release.bat -Tag <tag>`.

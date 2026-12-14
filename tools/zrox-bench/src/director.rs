@@ -7,14 +7,26 @@ use core::sync::atomic::Ordering;
 
 use zrox::commands::Args;
 use zrox::query::Hits;
-use zrox::{Camera, Flow, Game, Rotation, Vec3};
+use zrox::{Camera, DamageType, Flow, Game, Model, Rotation, ScriptHandle, Vec3};
 
 use crate::ipc::{self, BenchPhase, BenchShare};
-use crate::tour::{self, CamMode, CoordKind, SceneSpec};
+use crate::tour::{self, CamMode, ChaosSpec, CoordKind, SceneSpec};
 
 /// SET_ENTITY_COORDS (Entity, Vector3, BOOL x4, float) for escaping interiors
 /// when direct teleport snaps back (from Z-ROX `natives.rs`, KLVS and Z-ROX).
 const ENTITY_COORDS_HASH: u64 = 0xF9F5_FD94_F97B_C258;
+
+/// Verified high-impact GTA VI 1.0.2.1 explosion kinds (from Z-ROX `README.md`):
+///   0  = grenade fireball + smoke + shockwave
+///   6  = heavy blast
+///   39 = nuke/large fireball
+///   43 = mega blast
+///   40 = large shockwave blast
+///   18 = directed flame jet
+const CHAOS_EXPLOSION_KINDS: [u32; 6] = [0, 6, 39, 43, 40, 18];
+
+/// Curated city street car queries for variety when requesting vehicle models.
+const CHAOS_CAR_QUERIES: [&str; 6] = ["banshee", "buffalo", "dominator", "police", "taxi", "sultan"];
 
 fn set_entity_coords(g: &Game<'_>, e: &zrox::Entity<'_>, to: Vec3) -> bool {
     let Ok(h) = e.handle() else { return false };
@@ -42,6 +54,47 @@ fn deg_to_rad_wrapped(deg: f32) -> f32 {
     r
 }
 
+fn horiz_forward(heading_deg: f32) -> Vec3 {
+    let rad = deg_to_rad_wrapped(heading_deg);
+    zrox_rt::math::forward(rad)
+}
+
+fn snap_to_street(g: &Game<'_>, pt: Vec3, ref_z: f32) -> Vec3 {
+    // Cast from +4.5m above street reference so we never snap vehicles/explosions
+    // onto elevated Metromover tracks (z~13m) or apartment rooftops (z~18m).
+    let hit = g
+        .raycast(
+            Vec3::new(pt.x, pt.y, ref_z + 4.5),
+            Vec3::new(pt.x, pt.y, ref_z - 6.0),
+            Hits::MAP,
+            None,
+        )
+        .ok()
+        .flatten();
+    if let Some(h) = hit {
+        if h.position.z <= ref_z + 3.5 {
+            return Vec3::new(pt.x, pt.y, h.position.z);
+        }
+    }
+    Vec3::new(pt.x, pt.y, ref_z)
+}
+
+fn push_away_from(pt: Vec3, avoid: Vec3, min_dist: f32) -> Vec3 {
+    let dx = pt.x - avoid.x;
+    let dy = pt.y - avoid.y;
+    let d2 = dx * dx + dy * dy;
+    if d2 >= min_dist * min_dist {
+        return pt;
+    }
+    let d = libm::sqrtf(d2);
+    if d < 0.01 {
+        Vec3::new(avoid.x + min_dist, avoid.y, pt.z)
+    } else {
+        let scale = min_dist / d;
+        Vec3::new(avoid.x + dx * scale, avoid.y + dy * scale, pt.z)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     WaitingForWorld,
@@ -52,6 +105,22 @@ enum State {
     SteadyHold,
     CameraPan,
     Done,
+}
+
+#[derive(Default)]
+struct ChaosRuntime {
+    active: bool,
+    center: Vec3,
+    requested_models: Vec<Model>,
+    loaded_models: Vec<Model>,
+    spawned_handles: Vec<(ScriptHandle, Vec3)>,
+    cars_spawned: u32,
+    last_spawn_ms: u64,
+    waves_fired: u32,
+    explosions_fired: u32,
+    fires_started: u32,
+    last_wave_ms: u64,
+    glide_ambush_done: bool,
 }
 
 pub struct Director {
@@ -67,6 +136,7 @@ pub struct Director {
     tp_tries: u32,
     tp_scripted: bool,
     cam: Option<Camera>,
+    chaos: ChaosRuntime,
     hook_calls: u64,
     hook_total_us: u64,
     hook_max_us: u64,
@@ -88,6 +158,7 @@ impl Director {
             tp_tries: 0,
             tp_scripted: false,
             cam: None,
+            chaos: ChaosRuntime::default(),
             hook_calls: 0,
             hook_total_us: 0,
             hook_max_us: 0,
@@ -162,16 +233,278 @@ impl Director {
         }
     }
 
-    fn start_camera(&mut self, g: &Game<'_>, scene: &SceneSpec) {
-        self.destroy_camera(g);
-        let cam_pos = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
-        let rot = match scene.cam_mode {
+    fn cleanup_chaos(&mut self, g: &Game<'_>, scene_id: Option<&str>) {
+        if self.chaos.active {
+            if let Some(id) = scene_id {
+                zrox::log!(
+                    "zrox_bench: chaos summary [{}]: cars_spawned={} waves={} explosions={} fires={}",
+                    id,
+                    self.chaos.cars_spawned,
+                    self.chaos.waves_fired,
+                    self.chaos.explosions_fired,
+                    self.chaos.fires_started
+                );
+            }
+            let _ = g.extinguish_all_fires();
+            for (h, _) in self.chaos.spawned_handles.drain(..) {
+                if let Ok(ent) = g.entity_from_handle(h) {
+                    let _ = ent.delete();
+                }
+            }
+            for m in self.chaos.requested_models.drain(..) {
+                let _ = g.release_model(m);
+            }
+            self.chaos = ChaosRuntime::default();
+        }
+    }
+
+    fn prepare_chaos_models(&mut self, g: &Game<'_>) {
+        self.chaos = ChaosRuntime::default();
+        self.chaos.active = true;
+
+        // Request curated street car models so they stream during Teleporting + StreamingBurst.
+        for q in CHAOS_CAR_QUERIES {
+            if self.chaos.requested_models.len() >= 6 {
+                break;
+            }
+            if let Some(vm) = g.find_vehicle_models(q).into_iter().next() {
+                if !self.chaos.requested_models.contains(&vm.model) {
+                    if g.request_model(vm.model).is_ok() {
+                        self.chaos.requested_models.push(vm.model);
+                    }
+                }
+            }
+        }
+        // Supplement with verified built-in GTA VI cheat vehicles so we always have valid models.
+        for &m in zrox::vehicle::CHEAT_TABLE.iter().take(4) {
+            if self.chaos.requested_models.len() >= 8 {
+                break;
+            }
+            if !self.chaos.requested_models.contains(&m) {
+                if g.request_model(m).is_ok() {
+                    self.chaos.requested_models.push(m);
+                }
+            }
+        }
+    }
+
+    fn compute_chaos_center(&self, g: &Game<'_>, scene: &SceneSpec) -> Vec3 {
+        let dir = match scene.cam_mode {
             CamMode::Glide(delta) if delta.length() > 1.0 => {
                 let len = delta.length();
-                let ahead = cam_pos + delta * (60.0 / len) + Vec3::new(0.0, 0.0, -5.0);
-                zrox::camera::look_at(cam_pos, ahead)
+                Vec3::new(delta.x / len, delta.y / len, 0.0)
             }
-            _ => Rotation { pitch: 0.0, roll: 0.0, yaw: deg_to_rad_wrapped(scene.heading_deg) },
+            _ => horiz_forward(scene.heading_deg),
+        };
+        let ahead_m = match scene.cam_mode {
+            CamMode::Glide(_) => 26.0,
+            CamMode::Orbit(_) => 20.0,
+            _ => 22.0,
+        };
+        let raw = Vec3::new(
+            self.target_pos.x + dir.x * ahead_m,
+            self.target_pos.y + dir.y * ahead_m,
+            self.target_pos.z,
+        );
+        snap_to_street(g, raw, self.target_pos.z)
+    }
+
+    fn refresh_loaded_car_models(&mut self, g: &Game<'_>) {
+        // Re-scan only while we have fewer than 4 ready models, avoiding per-tick pool scans.
+        if self.chaos.loaded_models.len() >= 4 {
+            return;
+        }
+        // 1. Prefer already-loaded ambient street vehicles in the city (instant 0ms, guaranteed road cars!).
+        if let Ok(near) = g.nearby_vehicles(260.0) {
+            for v in near {
+                if self.chaos.loaded_models.len() >= 6 {
+                    break;
+                }
+                if v.wheel_count().unwrap_or(4) < 2 {
+                    continue;
+                }
+                if let Ok(m) = v.model() {
+                    if !self.chaos.loaded_models.contains(&m) && g.is_model_loaded(m).unwrap_or(false) {
+                        self.chaos.loaded_models.push(m);
+                    }
+                }
+            }
+        }
+        // 2. Add any requested curated / cheat-table models that have finished streaming in.
+        for &m in &self.chaos.requested_models {
+            if self.chaos.loaded_models.len() >= 10 {
+                break;
+            }
+            if !self.chaos.loaded_models.contains(&m) && g.is_model_loaded(m).unwrap_or(false) {
+                self.chaos.loaded_models.push(m);
+            }
+        }
+    }
+
+    fn spawn_chaos_cars_step(&mut self, g: &Game<'_>, chaos_spec: ChaosSpec, anchor: Vec3, now: u64, max_this_tick: u32) {
+        if self.chaos.cars_spawned >= chaos_spec.car_count {
+            return;
+        }
+        if now.saturating_sub(self.chaos.last_spawn_ms) < 120 {
+            return;
+        }
+        self.refresh_loaded_car_models(g);
+        if self.chaos.loaded_models.is_empty() {
+            return;
+        }
+        self.chaos.last_spawn_ms = now;
+        let player_pos = g.player().and_then(|p| p.position()).unwrap_or(self.target_pos);
+        let mut spawned_now = 0u32;
+
+        while self.chaos.cars_spawned < chaos_spec.car_count && spawned_now < max_this_tick {
+            let slot = self.chaos.cars_spawned;
+            let model = self.chaos.loaded_models[(slot as usize) % self.chaos.loaded_models.len()];
+
+            // Place cars in two tight concentric rings around `anchor` for dense chain-reaction pileups.
+            let (ring_r, angle) = if slot < 8 {
+                let a = (slot as f32) * (core::f32::consts::TAU / 8.0) + 0.25;
+                ((chaos_spec.radius_m * 0.42).max(6.5), a)
+            } else {
+                let outer_idx = slot - 8;
+                let outer_n = (chaos_spec.car_count.saturating_sub(8)).max(1) as f32;
+                let a = (outer_idx as f32) * (core::f32::consts::TAU / outer_n) + 0.55;
+                ((chaos_spec.radius_m * 0.78).max(12.0), a)
+            };
+
+            let raw_xy = Vec3::new(
+                anchor.x + libm::cosf(angle) * ring_r,
+                anchor.y + libm::sinf(angle) * ring_r,
+                anchor.z,
+            );
+            let safe_xy = push_away_from(raw_xy, player_pos, 8.0);
+            let ground = snap_to_street(g, safe_xy, anchor.z);
+            let spawn_pos = Vec3::new(ground.x, ground.y, ground.z + 0.65);
+            let car_heading = deg_to_rad_wrapped((slot as f32) * 47.0);
+
+            self.chaos.cars_spawned += 1;
+            spawned_now += 1;
+            if let Ok(veh) = g.spawn_vehicle(model, spawn_pos, car_heading) {
+                let _ = veh.set_engine_on(true, true, false);
+                if let Ok(h) = veh.handle() {
+                    self.chaos.spawned_handles.push((h, spawn_pos));
+                }
+            }
+        }
+    }
+
+    fn trigger_chaos_wave_if_due(&mut self, g: &Game<'_>, chaos_spec: ChaosSpec, active_center: Vec3, now: u64) {
+        if !self.chaos.active || self.chaos.waves_fired >= chaos_spec.waves {
+            return;
+        }
+        let interval = u64::from(chaos_spec.interval_ms.max(400));
+        if self.chaos.waves_fired > 0 && now.saturating_sub(self.chaos.last_wave_ms) < interval {
+            return;
+        }
+        self.chaos.last_wave_ms = now;
+        let w = self.chaos.waves_fired;
+        self.chaos.waves_fired += 1;
+
+        let player_pos = g.player().and_then(|p| p.position()).unwrap_or(self.target_pos);
+        let kind_a = CHAOS_EXPLOSION_KINDS[(w as usize) % CHAOS_EXPLOSION_KINDS.len()];
+        let kind_b = CHAOS_EXPLOSION_KINDS[((w as usize) + 2) % CHAOS_EXPLOSION_KINDS.len()];
+
+        // Blast 1: directly strike one of our spawned cars (if alive) to trigger vehicle deformation,
+        // flying parts, and secondary fuel-tank chain explosions!
+        let mut p1 = None;
+        if !self.chaos.spawned_handles.is_empty() {
+            let n = self.chaos.spawned_handles.len();
+            let idx = ((w as usize) * 3) % n;
+            let (h, fallback_pos) = self.chaos.spawned_handles[idx];
+            let live_pos = g
+                .entity_from_handle(h)
+                .ok()
+                .and_then(|e| e.position().ok())
+                .unwrap_or(fallback_pos);
+            // If camera glided far away from the initial pileup, target active_center instead.
+            if (live_pos - active_center).length() <= chaos_spec.radius_m * 2.2 {
+                p1 = Some(live_pos);
+            }
+        }
+        let blast1_raw = p1.unwrap_or_else(|| {
+            let a = (w as f32) * 1.17;
+            let r = (chaos_spec.radius_m * 0.45).max(6.0);
+            snap_to_street(
+                g,
+                Vec3::new(active_center.x + libm::cosf(a) * r, active_center.y + libm::sinf(a) * r, active_center.z),
+                active_center.z,
+            ) + Vec3::new(0.0, 0.0, 0.6)
+        });
+        let blast1 = push_away_from(blast1_raw, player_pos, 9.0);
+        if g.add_explosion(blast1, kind_a, 1.8, true, false, 0.35).is_ok() {
+            self.chaos.explosions_fired += 1;
+        }
+
+        // Blast 2: opposite side of the intersection (>= 11m away so GTA VI's 4-overlap cap never drops it!).
+        let opp_angle = (w as f32) * 1.17 + core::f32::consts::PI;
+        let opp_r = (chaos_spec.radius_m * 0.65).max(11.5);
+        let blast2_xy = Vec3::new(
+            active_center.x + libm::cosf(opp_angle) * opp_r,
+            active_center.y + libm::sinf(opp_angle) * opp_r,
+            active_center.z,
+        );
+        let blast2_safe = push_away_from(push_away_from(blast2_xy, blast1, 11.0), player_pos, 9.0);
+        let blast2 = snap_to_street(g, blast2_safe, active_center.z) + Vec3::new(0.0, 0.0, 0.6);
+        if g.add_explosion(blast2, kind_b, 1.5, true, false, 0.25).is_ok() {
+            self.chaos.explosions_fired += 1;
+        }
+
+        // Ignite persistent street fires every 2nd wave (sustained dynamic RT/GI fire lighting & smoke).
+        if w % 2 == 0 && self.chaos.fires_started < 8 {
+            let fire_pos = snap_to_street(g, blast1, active_center.z) + Vec3::new(0.0, 0.0, 0.25);
+            if g.start_fire(fire_pos).is_ok() {
+                self.chaos.fires_started += 1;
+            }
+        }
+    }
+
+    fn ensure_camera_rendering(&mut self, g: &Game<'_>, scene: &SceneSpec) {
+        match self.cam {
+            Some(cam) if cam.exists() => {
+                if !cam.is_rendering() {
+                    let _ = g.render_cameras(&cam, 0);
+                }
+            }
+            _ => {
+                self.start_camera(g, scene);
+            }
+        }
+    }
+
+    fn start_camera(&mut self, g: &Game<'_>, scene: &SceneSpec) {
+        self.destroy_camera(g);
+        let (cam_pos, rot) = match scene.cam_mode {
+            CamMode::Glide(delta) if delta.length() > 1.0 => {
+                let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
+                let len = delta.length();
+                let look_drop = (scene.cam_dz * 0.55).max(5.5);
+                let ahead = cp + delta * (60.0 / len) + Vec3::new(0.0, 0.0, -look_drop);
+                (cp, zrox::camera::look_at(cp, ahead))
+            }
+            CamMode::Orbit(radius) => {
+                let center = if self.chaos.active { self.chaos.center } else { self.target_pos };
+                let fwd = horiz_forward(scene.heading_deg);
+                let cp = Vec3::new(
+                    center.x - fwd.x * radius,
+                    center.y - fwd.y * radius,
+                    center.z + scene.cam_dz,
+                );
+                let aim = center + Vec3::new(0.0, 0.0, 1.5);
+                (cp, zrox::camera::look_at(cp, aim))
+            }
+            _ => {
+                let cp = self.target_pos + Vec3::new(0.0, 0.0, scene.cam_dz);
+                let r = if self.chaos.active {
+                    zrox::camera::look_at(cp, self.chaos.center + Vec3::new(0.0, 0.0, 1.5))
+                } else {
+                    Rotation { pitch: 0.0, roll: 0.0, yaw: deg_to_rad_wrapped(scene.heading_deg) }
+                };
+                (cp, r)
+            }
         };
         self.glide_ground_z = self.target_pos.z;
         match g.create_camera(cam_pos, rot, scene.cam_fov) {
@@ -186,6 +519,8 @@ impl Director {
     }
 
     fn finish(&mut self, g: &Game<'_>, share: &BenchShare, phase: BenchPhase) {
+        let cur_id = self.scenes.get(self.scene_idx).map(|s| s.id.clone());
+        self.cleanup_chaos(g, cur_id.as_deref());
         self.destroy_camera(g);
         let _ = g.set_streaming_focus(None, 0);
         g.freeze_clock(false);
@@ -193,6 +528,8 @@ impl Director {
         let _ = g.set_parked_vehicle_density(None);
         if let Ok(me) = g.player() {
             let _ = me.set_invincible(false);
+            let _ = me.set_proof(DamageType::EXPLOSION, false);
+            let _ = me.set_proof(DamageType::FIRE, false);
             let _ = me.never_wanted(false);
             let _ = me.set_ignored_by_police(false);
         }
@@ -244,9 +581,11 @@ impl Director {
                     self.finish(g, share, BenchPhase::Error);
                     return Flow::Stop;
                 }
+                let chaos_scenes = self.scenes.iter().filter(|s| s.chaos.is_some()).count();
                 zrox::log!(
-                    "zrox_bench: loaded {} scene(s) from {}; spawn=({:.2}, {:.2}, {:.2})",
+                    "zrox_bench: loaded {} scene(s) ({} chaos/explosion) from {}; spawn=({:.2}, {:.2}, {:.2})",
                     self.scenes.len(),
+                    chaos_scenes,
                     path_str,
                     pos.x,
                     pos.y,
@@ -261,11 +600,20 @@ impl Director {
                     self.finish(g, share, BenchPhase::TourComplete);
                     return Flow::Stop;
                 }
+                let prev_id = if self.scene_idx > 0 {
+                    self.scenes.get(self.scene_idx - 1).map(|s| s.id.clone())
+                } else {
+                    None
+                };
+                self.cleanup_chaos(g, prev_id.as_deref());
+
                 let scene = self.scenes[self.scene_idx].clone();
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 if let Ok(me) = g.player() {
                     let _ = me.set_invincible(true);
+                    let _ = me.set_proof(DamageType::EXPLOSION, true);
+                    let _ = me.set_proof(DamageType::FIRE, true);
                     let _ = me.never_wanted(true);
                     let _ = me.set_ignored_by_police(true);
                     let _ = me.clear_tasks();
@@ -280,6 +628,10 @@ impl Director {
                 let _ = g.set_parked_vehicle_density(Some(scene.parked));
                 if scene.clear_area {
                     let _ = g.clear_area(150.0);
+                }
+
+                if scene.chaos.is_some() {
+                    self.prepare_chaos_models(g);
                 }
 
                 let cur_pos = g.player().and_then(|p| p.position()).unwrap_or(self.spawn_origin.unwrap_or(Vec3::ZERO));
@@ -309,7 +661,9 @@ impl Director {
                 self.tp_tries = 0;
                 self.tp_scripted = false;
                 if scene.coord_kind == CoordKind::Current {
-                    // Already at spawn position; skip warp wait and go straight into burst/camera.
+                    if scene.chaos.is_some() {
+                        self.chaos.center = self.compute_chaos_center(g, &scene);
+                    }
                     self.start_camera(g, &scene);
                     ipc::publish_phase(share, idx, sc, &scene.id, BenchPhase::StreamingBurst, 7);
                     self.state = State::StreamingBurst;
@@ -375,21 +729,24 @@ impl Director {
                 let ground_ok = ground_hit.is_some();
                 if (ground_ok && elapsed >= 2000 && away < 15.0) || elapsed >= 10_000 {
                     if let Some(hit) = ground_hit {
-                        // Snap camera base to verified map ground height when available.
                         self.target_pos.z = hit.position.z;
                         if let Ok(me) = g.player() {
                             let _ = me.teleport(self.target_pos + Vec3::new(0.0, 0.0, 0.5));
                             let _ = me.entity().set_velocity(Vec3::ZERO);
                         }
                     }
+                    if scene.chaos.is_some() {
+                        self.chaos.center = self.compute_chaos_center(g, &scene);
+                    }
                     zrox::log!(
-                        "zrox_bench: landed {} at ({:.2}, {:.2}, {:.2}) ground_ok={} elapsed_ms={}",
+                        "zrox_bench: landed {} at ({:.2}, {:.2}, {:.2}) ground_ok={} elapsed_ms={} chaos={}",
                         scene.id,
                         self.target_pos.x,
                         self.target_pos.y,
                         self.target_pos.z,
                         ground_ok,
-                        elapsed
+                        elapsed,
+                        scene.chaos.is_some()
                     );
                     let _ = g.set_streaming_focus(None, 0);
                     self.start_camera(g, &scene);
@@ -406,6 +763,16 @@ impl Director {
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
+                self.ensure_camera_rendering(g, &scene);
+                // Stage initial chaos vehicle pileup smoothly during StreamingBurst (up to 2 cars/tick).
+                if let Some(cs) = scene.chaos {
+                    let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
+                        ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
+                    } else {
+                        cs
+                    };
+                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 2);
+                }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.burst_s) * 1000 {
                     self.phase_start_ms = now;
                     let flags = 1 | 2 | (u32::from(self.cam.is_some()) << 2);
@@ -419,6 +786,15 @@ impl Director {
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
+                self.ensure_camera_rendering(g, &scene);
+                if let Some(cs) = scene.chaos {
+                    let initial_cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
+                        ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
+                    } else {
+                        cs
+                    };
+                    self.spawn_chaos_cars_step(g, initial_cap, self.chaos.center, now, 2);
+                }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.settle_s) * 1000 {
                     self.snapshot_telemetry(g, share, self.target_pos, scene.weather_hash);
                     self.phase_start_ms = now;
@@ -433,6 +809,16 @@ impl Director {
                 let sc = self.scenes.len() as u32;
                 let idx = self.scene_idx as u32;
                 self.pin_clock_if_due(g, &scene, now);
+                self.ensure_camera_rendering(g, &scene);
+                if let Some(cs) = scene.chaos {
+                    let cap = if matches!(scene.cam_mode, CamMode::Glide(_)) {
+                        ChaosSpec { car_count: (cs.car_count * 2 / 3).max(6), ..cs }
+                    } else {
+                        cs
+                    };
+                    self.spawn_chaos_cars_step(g, cap, self.chaos.center, now, 2);
+                    self.trigger_chaos_wave_if_due(g, cs, self.chaos.center, now);
+                }
                 if now.saturating_sub(self.phase_start_ms) >= u64::from(scene.steady_s) * 1000 {
                     if scene.pan_s == 0 || scene.cam_mode == CamMode::Static {
                         self.destroy_camera(g);
@@ -452,9 +838,12 @@ impl Director {
             State::CameraPan => {
                 let scene = self.scenes[self.scene_idx].clone();
                 self.pin_clock_if_due(g, &scene, now);
+                self.ensure_camera_rendering(g, &scene);
                 let elapsed = now.saturating_sub(self.phase_start_ms);
                 let dur_ms = (u64::from(scene.pan_s) * 1000).max(1);
                 let frac = (elapsed as f32 / dur_ms as f32).min(1.0);
+                let mut active_chaos_center = self.chaos.center;
+
                 match scene.cam_mode {
                     CamMode::Glide(delta) => {
                         let base = self.target_pos + delta * frac;
@@ -463,15 +852,46 @@ impl Director {
                             self.last_glide_sync_ms = now;
                             let _ = g.set_streaming_focus(Some(cam_pos), 2500);
                         }
+                        let len = delta.length().max(1.0);
+                        let dir = Vec3::new(delta.x / len, delta.y / len, 0.0);
                         if let Some(cam) = self.cam {
-                            let len = delta.length().max(1.0);
                             let fwd = delta * (60.0 / len);
+                            let look_drop = (scene.cam_dz * 0.55).max(7.5);
                             let sway = libm::sinf(frac * core::f32::consts::TAU) * 0.25;
-                            let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -7.5));
+                            let mut rot = zrox::camera::look_at(cam_pos, cam_pos + fwd + Vec3::new(0.0, 0.0, -look_drop));
                             rot.yaw = deg_to_rad_wrapped(rot.yaw * (180.0 / core::f32::consts::PI)) + sway;
                             let _ = cam.set_position(cam_pos);
                             let _ = cam.set_rotation(rot);
                         }
+                        // Keep explosions + a mid-glide ambush cluster right in front of the gliding camera!
+                        active_chaos_center = snap_to_street(
+                            g,
+                            Vec3::new(base.x + dir.x * 32.0, base.y + dir.y * 32.0, self.target_pos.z),
+                            self.target_pos.z,
+                        );
+                        if let Some(cs) = scene.chaos {
+                            if frac >= 0.30 && !self.chaos.glide_ambush_done {
+                                self.chaos.glide_ambush_done = true;
+                                self.chaos.center = active_chaos_center;
+                            }
+                            if self.chaos.glide_ambush_done {
+                                self.spawn_chaos_cars_step(g, cs, self.chaos.center, now, 2);
+                            }
+                        }
+                    }
+                    CamMode::Orbit(radius) => {
+                        let center = if self.chaos.active { self.chaos.center } else { self.target_pos };
+                        let base_rad = deg_to_rad_wrapped(scene.heading_deg);
+                        let angle = base_rad + core::f32::consts::PI + frac * core::f32::consts::TAU;
+                        let offset = zrox_rt::math::forward(angle) * radius;
+                        let cam_pos = Vec3::new(center.x + offset.x, center.y + offset.y, center.z + scene.cam_dz);
+                        if let Some(cam) = self.cam {
+                            let aim = center + Vec3::new(0.0, 0.0, 1.5);
+                            let rot = zrox::camera::look_at(cam_pos, aim);
+                            let _ = cam.set_position(cam_pos);
+                            let _ = cam.set_rotation(rot);
+                        }
+                        active_chaos_center = center;
                     }
                     _ => {
                         if let Some(cam) = self.cam {
@@ -480,6 +900,11 @@ impl Director {
                         }
                     }
                 }
+
+                if let Some(cs) = scene.chaos {
+                    self.trigger_chaos_wave_if_due(g, cs, active_chaos_center, now);
+                }
+
                 if elapsed >= dur_ms {
                     let _ = g.set_streaming_focus(None, 0);
                     self.destroy_camera(g);

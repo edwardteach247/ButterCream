@@ -4,10 +4,10 @@
 .DESCRIPTION
     Stage 1 compiles an instrumented release binary (`lto=false`, `codegen-units=16`, `--cfg larp_pgo_gen`)
     so `bench_ipc` explicitly flushes `__llvm_profile_write_file()` before `std::process::exit(0)` on
-    Windows. Training runs execute `tour-city maxfps144`, `tour-city 1440p`, and `tour-standard 1440p`
-    against an isolated `LARP_CACHE_DIR`. `llvm-profdata merge` combines all `.profraw` files into
-    `merged.profdata`. Stage 2 compiles the final Fat-LTO (`lto="fat"`, `codegen-units=1`) + PGO +
-    `x86-64-v3` release binary.
+    Windows. Training runs execute `tour-explosion maxfps144` and `tour-explosion 1440p` (full multi-biome
+    city tour + Z-ROX vehicle-spawn & explosion chaos) against an isolated `LARP_CACHE_DIR`.
+    `llvm-profdata merge` combines all `.profraw` files into `merged.profdata`. Stage 2 compiles the
+    final Fat-LTO (`lto="fat"`, `codegen-units=1`) + PGO + `x86-64-v3` release binary.
 .EXAMPLE
     .\scripts\build-pgo.ps1
 .EXAMPLE
@@ -68,8 +68,8 @@ try {
         $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
         $benchScript = Join-Path $repoRoot 'scripts\bench\buttercreme-bench.ps1'
 
-        Write-Host '[build-pgo] Training 1/3: tour-city maxfps (144 Hz)...'
-        & $benchScript -Tour city -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-city-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
+        Write-Host '[build-pgo] Training 1/2: tour-explosion maxfps (144 Hz)...'
+        & $benchScript -Tour explosion -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-explosion-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
             LARP_FRAME_RATE   = '144'
@@ -77,21 +77,13 @@ try {
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 1 failed (exit $LASTEXITCODE)." }
 
-        Write-Host '[build-pgo] Training 2/3: tour-city 1440p...'
-        & $benchScript -Tour city -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-city-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
+        Write-Host '[build-pgo] Training 2/2: tour-explosion 1440p...'
+        & $benchScript -Tour explosion -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-explosion-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
             LARP_CACHE_DIR    = $CacheDir
             LARP_WARM         = $WarmMode
             LLVM_PROFILE_FILE = $profPat
         }
         if ($LASTEXITCODE -ne 0) { throw "Training tour 2 failed (exit $LASTEXITCODE)." }
-
-        Write-Host '[build-pgo] Training 3/3: tour-standard 1440p...'
-        & $benchScript -Tour standard -Profile release -Mode 1440p -Cycle 0 -Label pgo-train-std-1440p -OutRoot $TrainOutRoot -ExtraEnv @{
-            LARP_CACHE_DIR    = $CacheDir
-            LARP_WARM         = $WarmMode
-            LLVM_PROFILE_FILE = $profPat
-        }
-        if ($LASTEXITCODE -ne 0) { throw "Training tour 3 failed (exit $LASTEXITCODE)." }
 
         $raws = @(Get-ChildItem -LiteralPath $PgoDir -Filter 'larp-train-*.profraw' | Where-Object { $_.Length -gt 1000000 })
         if ($raws.Count -eq 0) {
