@@ -13465,14 +13465,8 @@ impl<'a> Lower<'a> {
             let is_cbv = self.s.m.cmp(self.cur, pred::NE, cbv_masked, zero);
             let at = self.begin_guarded(Some(is_cbv));
             let h = self.handle(site, src, false, (13, 0x1_0000))?;
-            let mut both = Vec::new();
-            for (k, &r) in raw.iter().enumerate() {
-                let b = self.cur;
-                let off = self.s.m.i32(4 * k as u32);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
-                both.push((x, r));
-            }
+            let dwords = self.cbuffer_dwords(h, addr, count);
+            let both: Vec<_> = dwords.into_iter().zip(raw.iter().copied()).collect();
             let both = self.end_guarded(at, &both);
             for (k, x) in both.into_iter().enumerate() {
                 self.write(inst, Reg::S(code + k as u8), x, None);
@@ -13613,35 +13607,34 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
+        let Some(base) = constant else {
+            // At an offset the code computes: one 16B row load per row the dwords span
+            // (`funkyraptorzz/funk-larp` `61bb403`, GPL-3.0).
+            for (k, x) in self.cbuffer_dwords(h, addr, count).into_iter().enumerate() {
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        };
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
-            let x = match constant {
-                Some(base) => {
-                    let byte = base + 4 * k;
-                    let row = match rows.get(&(byte >> 4)) {
-                        Some(&r) => r,
-                        None => {
-                            let ri = self.s.m.i32(byte >> 4);
-                            let r = self.s.op(
-                                c,
-                                "cbufferLoadLegacy.i32",
-                                Attr::ReadOnly,
-                                self.s.t.cbuf_ret,
-                                59,
-                                &[h, ri],
-                            );
-                            rows.insert(byte >> 4, r);
-                            r
-                        }
-                    };
-                    self.s.m.extract(c, row, (byte >> 2) & 3)
-                }
+            let byte = base + 4 * k;
+            let row = match rows.get(&(byte >> 4)) {
+                Some(&r) => r,
                 None => {
-                    let off = self.s.m.i32(4 * k);
-                    let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    let ri = self.s.m.i32(byte >> 4);
+                    let r = self.s.op(
+                        c,
+                        "cbufferLoadLegacy.i32",
+                        Attr::ReadOnly,
+                        self.s.t.cbuf_ret,
+                        59,
+                        &[h, ri],
+                    );
+                    rows.insert(byte >> 4, r);
+                    r
                 }
             };
+            let x = self.s.m.extract(c, row, (byte >> 2) & 3);
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -13990,6 +13983,62 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
+    }
+
+    /// The `count` dwords from a computed byte address `a` of a constant buffer: as
+    /// [`Self::cbuffer_dword`] at `a + 4k` each, from one load per 16B row they span
+    /// (`x3/x4: ->2`, `x8: ->3`, `x16: ->5`; `funkyraptorzz/funk-larp` `61bb403`/`adbb613`, GPL-3.0).
+    fn cbuffer_dwords(&mut self, h: V, a: V, count: u32) -> Vec<V> {
+        if count == 1 {
+            return vec![self.cbuffer_dword(h, a)];
+        }
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let rows: Vec<V> = cbuffer_rows(count)
+            .into_iter()
+            .map(|off| {
+                let at = if off == 0 {
+                    a
+                } else {
+                    let off = self.s.m.i32(off);
+                    self.s.m.bin(c, Bin::Add, a, off)
+                };
+                let ri = self.s.m.bin(c, Bin::LShr, at, four);
+                self.s.op(
+                    c,
+                    "cbufferLoadLegacy.i32",
+                    Attr::ReadOnly,
+                    self.s.t.cbuf_ret,
+                    59,
+                    &[h, ri],
+                )
+            })
+            .collect();
+        let (two, three) = (self.s.m.i32(2), self.s.m.i32(3));
+        let first = self.s.m.bin(c, Bin::LShr, a, two);
+        let first = self.s.m.bin(c, Bin::And, first, three);
+        let is: Vec<V> = (1..4)
+            .map(|i| {
+                let i = self.s.m.i32(i);
+                self.s.m.cmp(c, pred::EQ, first, i)
+            })
+            .collect();
+        let mut parts: HashMap<(usize, u32), V> = HashMap::new();
+        let mut part = |l: &mut Self, (slot, comp): (usize, u32)| {
+            *parts
+                .entry((slot, comp))
+                .or_insert_with(|| l.s.m.extract(c, rows[slot], comp))
+        };
+        (0..count)
+            .map(|k| {
+                let mut x = part(self, cbuffer_pick(count, k, 0));
+                for i in 1..4 {
+                    let e = part(self, cbuffer_pick(count, k, i));
+                    x = self.s.m.select(c, is[i as usize - 1], e, x);
+                }
+                x
+            })
+            .collect()
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -20024,13 +20073,19 @@ impl<'a> Lower<'a> {
                 Some((h, _)) => h,
                 None => self.handle(site, src, false, (13, 0x1_0000))?,
             };
-            for k in 0..count {
-                let four = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(c, Bin::Add, byte, four);
-                let x = match placed {
-                    Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
-                };
+            let dwords: Vec<V> = match placed {
+                Some((_, at)) => (0..count)
+                    .map(|k| {
+                        let four = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(c, Bin::Add, byte, four);
+                        self.constants_dword(h, at, a)
+                    })
+                    .collect(),
+                // Per lane, dword k lies at `byte + 4k` as for a scalar read: one load per
+                // 16B row the dwords span (`funkyraptorzz/funk-larp` `adbb613`, GPL-3.0).
+                None => self.cbuffer_dwords(h, byte, count),
+            };
+            for (k, x) in dwords.into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
@@ -22997,4 +23052,39 @@ mod user_zero_tests {
         assert!(m.is_known_even(add_even, 8));
         assert!(!m.is_known_even(add_odd, 8));
     }
+
+    #[test]
+    fn cbuffer_row_plan_matches_per_dword_reads() {
+        let row = |r: u32| [0u32, 1, 2, 3].map(|j| r.wrapping_mul(0x9E37_79B9) ^ (j << 28) ^ j);
+        let addrs = [0u32, 4, 8, 12, 16, 20, 124, 0xFFFF_FFF0, 0xFFFF_FFF4, 0xFFFF_FFF8, 0xFFFF_FFFC];
+        for (count, want_loads) in [(2u32, 2usize), (3, 2), (4, 2), (8, 3), (16, 5)] {
+            let plan = super::cbuffer_rows(count);
+            assert_eq!(plan.len(), want_loads, "x{count}");
+            for &a in &addrs {
+                let first = (a >> 2) & 3;
+                let loaded: Vec<[u32; 4]> = plan.iter().map(|&off| row(a.wrapping_add(off) >> 4)).collect();
+                for k in 0..count {
+                    let exact_addr = a.wrapping_add(4 * k);
+                    let want = row(exact_addr >> 4)[((exact_addr >> 2) & 3) as usize];
+                    let (slot, comp) = super::cbuffer_pick(count, k, first);
+                    assert_eq!(loaded[slot][comp as usize], want, "x{count} a={a:#x} k={k}");
+                }
+            }
+        }
+    }
+}
+
+/// The rows [`Lower::cbuffer_dwords`] loads for `count` (>= 2) dwords from byte `a`,
+/// as byte offsets from `a` (`funkyraptorzz/funk-larp` `61bb403`, GPL-3.0).
+fn cbuffer_rows(count: u32) -> Vec<u32> {
+    let fixed = (count - 1) / 4 + 1;
+    (0..fixed).map(|i| 16 * i).chain([4 * (count - 1)]).collect()
+}
+
+/// Where dword `k` lies when the first lies at place `first` (0..4) of its 16-byte row
+/// (`funkyraptorzz/funk-larp` `61bb403`, GPL-3.0).
+fn cbuffer_pick(count: u32, k: u32, first: u32) -> (usize, u32) {
+    let fixed = (count - 1) / 4 + 1;
+    let j = first + k;
+    ((j / 4).min(fixed) as usize, j % 4)
 }

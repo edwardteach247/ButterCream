@@ -75,6 +75,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/remat.rs"),
         include_str!("emit/bitcode/sink.rs"),
         include_str!("emit/bitcode/spec.rs"),
+        include_str!("emit/bitcode/opt/fpclass.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
@@ -129,6 +130,7 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "LARP_BUFFER_BOUND_CLAMP",
     "LARP_CAP_HANDLE_HOIST",
     "LARP_CASCADE_TILES_U32",
     "LARP_CLAMP_PROVE",

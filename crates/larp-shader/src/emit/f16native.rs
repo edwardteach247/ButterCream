@@ -190,11 +190,26 @@ struct Tally {
 }
 
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+static LIVE_PROGRAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LIVE_UNMATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn detailed_tally(mode: F16Native) -> bool {
+    cfg!(feature = "diagnostics") || mode == F16Native::Report
+}
 
 /// The program (hash `hash`, of `stage`) was emitted as `dxil`: its standing
 /// lowering's narrowings counted, once per program.
 pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
-    if f16_native() == F16Native::Off {
+    let mode = f16_native();
+    if mode == F16Native::Off {
+        return;
+    }
+    if !detailed_tally(mode) {
+        // Release hot path: lock-free atomic counters (zero global Mutex contention,
+        // zero unbounded `HashSet`/`Vec` retention across 87k+ shaders).
+        ATTEMPTS.with_borrow_mut(|a| a.clear());
+        LIVE_PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     let key = dxil_key(dxil);
@@ -207,6 +222,9 @@ pub(super) fn settle(hash: u64, stage: HwStage, dxil: &[u8]) {
         a.clear();
         r
     });
+    if !matched {
+        LIVE_UNMATCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut t = TALLY.lock().unwrap_or_else(|e| e.into_inner());
     let t = t.get_or_insert_with(Tally::default);
     if !t.seen.insert(hash) {
