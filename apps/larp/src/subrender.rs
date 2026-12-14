@@ -915,16 +915,20 @@ fn is_intel_core_ultra() -> bool {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most` (5 on Intel Core Ultra unless overridden).
+/// `LARP_SUBRENDER_WORKERS` asks for, else `Pool::Recording` capped to `most`
+/// (Stage 3.4: 8-P-core Intel Core Ultra CPUs now scale up cleanly alongside
+/// `placement.rs`'s fixed 8-core P-core affinity binding).
 fn asked(most: usize) -> Option<usize> {
     let text = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let trimmed = text.as_deref().map(str::trim).unwrap_or("");
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        if is_intel_core_ultra() {
-            tracing::info!("recording threads: Intel Core Ultra detected; defaulting to {BUILT} workers (override with LARP_SUBRENDER_WORKERS)");
-            return None;
-        }
         let auto = larp_hle::cpus::threads(larp_hle::cpus::Pool::Recording).min(most);
+        if is_intel_core_ultra() {
+            tracing::info!(
+                workers = auto,
+                "recording threads: Intel Core Ultra detected; using P-core bound count {auto} (override with LARP_SUBRENDER_WORKERS)"
+            );
+        }
         return (auto > BUILT).then_some(auto);
     }
     match trimmed.parse::<usize>() {

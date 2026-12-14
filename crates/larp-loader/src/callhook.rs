@@ -93,6 +93,26 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     c
 }
 
+/// Thin integer-ABI thunk for verified integer-argument function boundaries
+/// (`rcx/rdx/r8/r9` only, no live `xmm0..xmm5` arguments). On Windows x64 ABI,
+/// `xmm0..xmm5` are caller-saved volatile registers, so skipping the 12x 256-bit
+/// `vmovdqu ymm0..ymm5` spills cuts hot call-hook latency dramatically while
+/// preserving exact 16-byte stack alignment (`8 pushes + sub rsp, 0x28` => 16n).
+fn before_thunk_int(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
+    let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
+    c.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28 (0x20 shadow + 8 align)
+    c.extend([0x48, 0x8D, 0x4C, 0x24, 0x28]); // lea rcx, [rsp+0x28]: &Regs
+    c.extend([0x48, 0xB8]);
+    c.extend((before as u64).to_le_bytes()); // mov rax, before
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
+    c.extend(replaced);
+    c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
+    c.extend((resume as u64).to_le_bytes());
+    c
+}
+
 /// The stub a function returns to when a [`Before`] routine took its
 /// return ([`after_stub`]).
 fn after_code(after: usize) -> Vec<u8> {
@@ -107,22 +127,84 @@ fn after_code(after: usize) -> Vec<u8> {
     c
 }
 
-/// Our code on a fresh page near `near_to`, made executable.
+/// Thin integer-return [`after_stub_int`] stub (no `ymm0` save/restore; for
+/// functions returning in `rax` or `void`). Maintains exact 16-byte alignment.
+fn after_code_int(after: usize) -> Vec<u8> {
+    let mut c = vec![0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x20]; // sub rsp,8; push rax; sub rsp,0x20
+    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x54, 0x24, 0x28]); // mov rcx, rax; lea rdx, [rsp+0x28]
+    c.extend([0x48, 0xB8]);
+    c.extend((after as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    c.extend([0x48, 0x83, 0xC4, 0x20, 0x58, 0xC3]); // add rsp,0x20; pop rax; ret
+    c
+}
+
+/// Shared 64 KiB executable thunk arena so all callhooks near an image pack
+/// into 1-2 4 KiB pages instead of allocating one separate 4 KiB page (and
+/// iTLB entry) per hook.
+const ARENA_SIZE: usize = 64 * 1024;
+const ARENA_ALIGN: usize = 16;
+const MAX_REL32_DIST: usize = 0x7000_0000;
+
+struct ThunkArena {
+    base: usize,
+    used: usize,
+    cap: usize,
+}
+
+static THUNK_ARENAS: std::sync::Mutex<Vec<ThunkArena>> = std::sync::Mutex::new(Vec::new());
+
+/// Places `code` (16-byte aligned) inside a shared 64 KiB executable arena
+/// within `rel32` reach of `near_to`.
 fn place(near_to: usize, code: &[u8]) -> Result<usize> {
-    if code.len() > 4096 {
+    if code.len() > ARENA_SIZE {
         bail!("hook thunk too large");
     }
-    let page = crate::tls::near(near_to, 0)?;
-    // SAFETY: a fresh writable page of ours, 4096 bytes.
-    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+    let mut arenas = THUNK_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+    let chosen = arenas.iter_mut().find(|a| {
+        let aligned = a.used.next_multiple_of(ARENA_ALIGN);
+        aligned + code.len() <= a.cap
+            && (a.base + aligned).abs_diff(near_to) <= MAX_REL32_DIST
+    });
+    let (slot, page_start, page_len) = if let Some(arena) = chosen {
+        let off = arena.used.next_multiple_of(ARENA_ALIGN);
+        let addr = arena.base + off;
+        arena.used = off + code.len();
+        let ps = addr & !4095usize;
+        let pe = (addr + code.len()).next_multiple_of(4096);
+        (addr, ps, pe - ps)
+    } else {
+        let block = crate::tls::near_block(near_to, 0, ARENA_SIZE)? as usize;
+        // Fill unused bytes with `int3` (0xCC) before exposing as RX.
+        // SAFETY: freshly allocated writable `ARENA_SIZE`-byte region.
+        unsafe { std::ptr::write_bytes(block as *mut u8, 0xCC, ARENA_SIZE) };
+        let mut old = 0;
+        // SAFETY: our fresh arena.
+        if unsafe { VirtualProtect(block as _, ARENA_SIZE, PAGE_EXECUTE_READ, &mut old) } == 0 {
+            bail!("VirtualProtect(hook arena) failed: {}", std::io::Error::last_os_error());
+        }
+        arenas.push(ThunkArena {
+            base: block,
+            used: code.len(),
+            cap: ARENA_SIZE,
+        });
+        (block, block, code.len().next_multiple_of(4096))
+    };
     let mut old = 0;
-    // SAFETY: our page.
-    if unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } == 0 {
-        bail!("VirtualProtect(hook thunk) failed: {}", std::io::Error::last_os_error());
+    // SAFETY: startup-only hook placement into our exclusively owned arena slice.
+    if unsafe { VirtualProtect(page_start as _, page_len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        bail!("VirtualProtect(hook thunk RWX) failed: {}", std::io::Error::last_os_error());
     }
-    // SAFETY: flush icache for the freshly written executable thunk page.
-    unsafe { FlushInstructionCache(GetCurrentProcess(), page as _, code.len()) };
-    Ok(page as usize)
+    // SAFETY: writable slice within our owned arena.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), slot as *mut u8, code.len()) };
+    let mut dummy = 0;
+    // SAFETY: restore W^X (`PAGE_EXECUTE_READ`) and flush icache.
+    if unsafe { VirtualProtect(page_start as _, page_len, PAGE_EXECUTE_READ, &mut dummy) } == 0 {
+        bail!("VirtualProtect(hook thunk RX) failed: {}", std::io::Error::last_os_error());
+    }
+    // SAFETY: flush icache for the freshly written thunk bytes.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), slot as _, code.len()) };
+    Ok(slot)
 }
 
 /// Writes `bytes` over the code at `at`.
@@ -171,6 +253,25 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
     unsafe { write_code(site, &call) }
 }
 
+/// Redirects the `call target` at `site` to a thin integer-ABI thunk (no YMM
+/// save/restore; only for verified integer-argument function call sites).
+///
+/// # Safety
+/// `site` is mapped title code that no thread runs yet, and `target` takes no
+/// floating-point/vector arguments in `xmm0..xmm5`.
+pub unsafe fn redirect_call_int(site: usize, target: usize, before: Before) -> Result<()> {
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
+    if !is_call_to(found, site, target) {
+        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
+    }
+    let thunk = place(site, &before_thunk_int(before as usize, &[], target))?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, thunk)?);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(site, &call) }
+}
+
 /// Turns the function entry at `entry`, whose first bytes must be
 /// `prologue` (whole instructions, position independent, at least 5
 /// bytes), into a jump to a thunk that runs `before`, then the prologue,
@@ -193,6 +294,33 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
         bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
     }
     let thunk = place(entry, &before_thunk(before as usize, prologue, entry + prologue.len()))?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, thunk)?);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }
+}
+
+/// Turns the integer-ABI function entry at `entry` into a jump to a thin
+/// GPR-only thunk (no YMM save/restore; only for verified function entries
+/// whose callers pass no FP/vector args in `xmm0..xmm5`).
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet, no code jumps into
+/// the middle of `prologue`, and the hooked function takes only GPR arguments.
+pub unsafe fn hook_entry_int(entry: usize, prologue: &[u8], before: Before) -> Result<()> {
+    if prologue.len() < 5 {
+        bail!("a prologue of {} bytes has no room for a jump", prologue.len());
+    }
+    if !crate::detour::whole_instructions(prologue) {
+        bail!("prologue of {} bytes at {entry:#x} splits an x86-64 instruction", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let thunk = place(entry, &before_thunk_int(before as usize, prologue, entry + prologue.len()))?;
     let mut jump = vec![0xE9];
     jump.extend(rel32(entry + 5, thunk)?);
     jump.resize(prologue.len(), 0x90);
@@ -270,6 +398,25 @@ pub fn after_stub(after: After) -> Result<usize> {
         n => n,
     };
     let stub = place(near_to, &after_code(after as usize))?;
+    NEAR.store(stub, Ordering::Relaxed);
+    made.push((after as usize, stub));
+    Ok(stub)
+}
+
+/// Thin integer-return variant of [`after_stub`] (no `ymm0` save/restore; for
+/// hooked functions returning in `rax` or `void`).
+pub fn after_stub_int(after: After) -> Result<usize> {
+    static MADE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+    static NEAR: AtomicUsize = AtomicUsize::new(0);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, stub)) = made.iter().find(|m| m.0 == after as usize) {
+        return Ok(stub);
+    }
+    let near_to = match NEAR.load(Ordering::Relaxed) {
+        0 => after as usize,
+        n => n,
+    };
+    let stub = place(near_to, &after_code_int(after as usize))?;
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
@@ -393,6 +540,30 @@ mod tests {
         assert_eq!((seen[0].rcx, seen[0].rdx), (40, 2));
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
+        assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    #[test]
+    fn thin_int_hooks_pack_into_shared_arena_and_preserve_regs_and_return() {
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
+        let entry = code_page(record as *const () as usize, &code);
+        let stub1 = after_stub_int(returned).unwrap();
+        let stub2 = place(stub1, &before_thunk_int(record as *const () as usize, &[], entry)).unwrap();
+        // Both placements near each other must share the same 64 KiB arena.
+        assert_eq!(stub1 & !(ARENA_SIZE - 1), stub2 & !(ARENA_SIZE - 1));
+        STUB.store(stub1, Ordering::Relaxed);
+        // SAFETY: our fresh executable page, not running.
+        unsafe { hook_entry_int(entry, &prologue, take_return) }.unwrap();
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        ENTRY_SEEN.lock().unwrap().clear();
+        RETURNED.lock().unwrap().clear();
+        assert_eq!(f(100, 23), 123);
+        let seen = ENTRY_SEEN.lock().unwrap().clone();
+        assert_eq!((seen[0].rcx, seen[0].rdx), (100, 23));
+        let back = RETURNED.lock().unwrap().clone();
+        assert_eq!(back[0].0, 123);
         assert_eq!(back[0].1, seen[0].ret);
     }
 }

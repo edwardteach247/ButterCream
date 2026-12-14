@@ -157,6 +157,9 @@ thread_local! {
     static TLS_P11_ROLE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static TLS_DYN_HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TLS_EXEC_FRAME: std::cell::Cell<Option<ExecFrame>> = const { std::cell::Cell::new(None) };
+    /// One-time per-worker thread priority elevation flag (replaces 10x/frame
+    /// `GetThreadPriority` + `SetThreadPriority` kernel syscalls!).
+    static TLS_WORKER_PRIO_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn env_default_on(var: &str) -> bool {
@@ -1188,40 +1191,48 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
 
         let head_phase = (head_ptr as *const usize).read();
         let (head_ready, head_w) = lpt_eval_phase(head_phase, base);
-        const DYN_HEAVY_US: u32 = 3_000;
-        // When `subrender_order` already sorted ready tasks longest-first and the head
-        // task is ready and already heavy, skip scanning the ring under `queue_mutex`.
-        if head_ready && head_w >= DYN_HEAVY_US && ORDER_ACTIVE.load(Ordering::Relaxed) {
+        const DYN_HEAVY_US: u32 = 1_500;
+        // Stage 3.4 unified scheduler fast path: when `subrender_order` already
+        // sorted ready tasks longest-first with no unready/reach-clipped/dirty tasks
+        // OR the head task is already ready & heavy, return in O(1) under `queue_mutex`!
+        if ORDER_ACTIVE.load(Ordering::Relaxed)
+            && head_ready
+            && (crate::subrender_order::ring_is_clean_sorted() || head_w >= DYN_HEAVY_US)
+        {
             return res;
         }
 
         let task_num = |ptr: usize| -> u32 {
             (ptr.wrapping_sub(base + TASKS) / TASK_SIZE) as u32
         };
+        let mut ring_cache = [(0usize, 0u32); RING_LEN];
         let mut min_num = task_num(head_ptr);
+        let mut max_num = min_num;
+        let mut valid_len = 0usize;
         for j in 1..count {
             let ptr = ring.add((read_idx + 1 + j) & (RING_LEN - 1)).read();
             if ptr == 0 {
                 break;
             }
-            min_num = min_num.min(task_num(ptr));
+            let num = task_num(ptr);
+            min_num = min_num.min(num);
+            max_num = max_num.max(num);
+            ring_cache[valid_len] = (ptr, num);
+            valid_len += 1;
         }
 
+        let all_in_reach = max_num.saturating_sub(min_num) < REACH;
         let mut best_j = 0usize;
         let mut best_w = 0u32;
-        for j in 1..count {
-            let ptr = ring.add((read_idx + 1 + j) & (RING_LEN - 1)).read();
-            if ptr == 0 {
-                break;
-            }
-            if task_num(ptr).saturating_sub(min_num) >= REACH {
+        for (idx, &(ptr, num)) in ring_cache[..valid_len].iter().enumerate() {
+            if !all_in_reach && num.saturating_sub(min_num) >= REACH {
                 continue;
             }
             let phase = (ptr as *const usize).read();
             let (ready, w) = lpt_eval_phase(phase, base);
             if ready && w > best_w {
                 best_w = w;
-                best_j = j;
+                best_j = idx + 1;
             }
         }
 
@@ -1249,12 +1260,27 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
 /// Called right before `subrender_exec_task(task, gctx, async_ctx)` runs.
 pub(crate) fn on_exec_enter(task: usize) {
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
     let base = LPT_BASE.load(Ordering::Relaxed);
     if base == 0 {
         return;
+    }
+    // Stage 3.4: Elevate each subrender worker thread ONCE at first task entry
+    // instead of issuing 10x/frame `GetThreadPriority` + `SetThreadPriority` syscalls!
+    if !TLS_WORKER_PRIO_INIT.with(|c| c.get()) {
+        TLS_WORKER_PRIO_INIT.with(|c| c.set(true));
+        if lighting_boost_enabled() || rt_phase_boost_enabled() {
+            // SAFETY: raising our own worker thread priority once.
+            unsafe {
+                let h = GetCurrentThread();
+                let old = GetThreadPriority(h);
+                if old != THREAD_PRIORITY_ERROR_RETURN && old < THREAD_PRIORITY_ABOVE_NORMAL {
+                    SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
+        }
     }
     let mut light_kind: u8 = 0;
     let mut p11_kind: u8 = 0;
@@ -1292,25 +1318,10 @@ pub(crate) fn on_exec_enter(task: usize) {
     let is_lighting = light_kind != 0;
     let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
     let is_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
-    let prev_prio = if is_lighting || rt_boost {
+    let prev_prio: Option<i32> = None;
+    if is_lighting || rt_boost {
         larp_hle::set_defer_heap_pass(true);
-        if rt_boost || (lighting_boost_enabled() && light_kind != 3) {
-            unsafe {
-                let h = GetCurrentThread();
-                let old = GetThreadPriority(h);
-                if old != THREAD_PRIORITY_ERROR_RETURN && old < THREAD_PRIORITY_HIGHEST {
-                    SetThreadPriority(h, THREAD_PRIORITY_HIGHEST);
-                    Some(old)
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    }
 
     if is_lighting {
         let tls_role = match light_kind {

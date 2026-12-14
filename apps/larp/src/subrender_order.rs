@@ -131,6 +131,23 @@ const CALLS: [(usize, usize, callhook::Before); 4] = [
 static CHECKED: AtomicBool = AtomicBool::new(false);
 /// The title's image.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Whether the title's ring had a new task pushed since the last `order_locked`.
+static RING_DIRTY_PUSH: AtomicBool = AtomicBool::new(true);
+/// Whether the last `order_locked` observed any unready (`dep_sem` unmet) task.
+static RING_HAD_UNREADY: AtomicBool = AtomicBool::new(true);
+/// Whether the last `order_locked` had `(max_num - min_num) >= REACH`.
+static RING_HAD_REACH_CLIP: AtomicBool = AtomicBool::new(false);
+
+/// Fast lock-free check for `subrender_lpt::lpt_worker_lock_and_pick`: when
+/// `true`, `order_locked` already placed the heaviest ready task in reach at
+/// the head of the ring and no unready or newly-pushed tasks exist.
+#[inline]
+pub(crate) fn ring_is_clean_sorted() -> bool {
+    !RING_DIRTY_PUSH.load(Relaxed)
+        && !RING_HAD_UNREADY.load(Relaxed)
+        && !RING_HAD_REACH_CLIP.load(Relaxed)
+}
+
 /// The stub a task's run returns to.
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// The stub the dealing out of a row's shares returns to.
@@ -403,6 +420,7 @@ unsafe fn order_locked(base: usize) {
             let mut max_num = 0u32;
             let mut non_increasing = true;
             let mut prev_took = u32::MAX;
+            let mut had_unready = false;
             for k in 1..=count {
                 let at = (taken + k) & (RING_LEN - 1);
                 let task = ring.add(at).read();
@@ -411,10 +429,20 @@ unsafe fn order_locked(base: usize) {
                     let number = ((task as usize).wrapping_sub(base + TASKS) / TASK) as u32;
                     let measured = took(key_of(base, task));
                     let t = if measured > 0 {
-                        if crate::subrender_lpt::is_task_ready(task) { measured } else { 0 }
+                        if crate::subrender_lpt::is_task_ready(task) {
+                            measured
+                        } else {
+                            had_unready = true;
+                            0
+                        }
                     } else {
                         let (ready, seed_us) = crate::subrender_lpt::eval_task(task);
-                        if ready { seed_us } else { 0 }
+                        if ready {
+                            seed_us
+                        } else {
+                            had_unready = true;
+                            0
+                        }
                     };
                     if number < min_num {
                         min_num = number;
@@ -430,11 +458,12 @@ unsafe fn order_locked(base: usize) {
                     n += 1;
                 }
             }
+            let reach_clipped = n > 1 && (max_num.saturating_sub(min_num) as usize) >= REACH;
             if n > 1 {
                 // SAFETY: `places[0..n]` and `tasks[0..n]` were all initialized above.
                 let places = std::slice::from_raw_parts(places.as_ptr().cast::<u8>(), n);
                 let tasks = std::slice::from_raw_parts_mut(tasks.as_mut_ptr().cast::<RingTask>(), n);
-                if (max_num.saturating_sub(min_num) as usize) < REACH {
+                if !reach_clipped {
                     if !non_increasing {
                         for i in 1..n {
                             let cur = tasks[i];
@@ -453,22 +482,34 @@ unsafe fn order_locked(base: usize) {
                     order_general_writeback(tasks, places, ring);
                 }
             }
+            RING_DIRTY_PUSH.store(false, Relaxed);
+            RING_HAD_UNREADY.store(had_unready, Relaxed);
+            RING_HAD_REACH_CLIP.store(reach_clipped, Relaxed);
+        } else {
+            RING_DIRTY_PUSH.store(false, Relaxed);
+            RING_HAD_UNREADY.store(false, Relaxed);
+            RING_HAD_REACH_CLIP.store(false, Relaxed);
         }
     }
     // SAFETY: as above.
     unsafe { unlock(base + RING_LOCK) };
 }
 
-/// (Before a task is made.) The tasks made before it are put in order.
+/// (Before a task is made.) The tasks made before it are put in order; then
+/// marks `RING_DIRTY_PUSH` because `sub_1455CC030` immediately appends one task.
 unsafe extern "C" fn made(_regs: *mut Regs) {
     // SAFETY: the render thread's row, before it takes the ring's lock for
     // the new task.
     unsafe { order() };
+    RING_DIRTY_PUSH.store(true, Relaxed);
 }
 
-/// (Before the render thread waits for a task.) The tasks left in the ring
-/// are put in order.
+/// (Before the render thread waits for a task.) Skips `RING_LOCK` completely
+/// when the ring is already clean-sorted with no unready or reach-clipped tasks.
 unsafe extern "C" fn awaited(_regs: *mut Regs) {
+    if ring_is_clean_sorted() {
+        return;
+    }
     // SAFETY: the render thread's row, between its waits.
     unsafe { order() };
 }
@@ -518,6 +559,9 @@ unsafe extern "C" fn dealt(_rax: u64, slot: *mut u64) {
     // SAFETY: the title's reserve word, which its own code changes with
     // interlocked steps.
     unsafe { &*((base + RESERVE) as *const AtomicU32) }.store(MOST_RESERVE, Relaxed);
+    RING_DIRTY_PUSH.store(false, Relaxed);
+    RING_HAD_UNREADY.store(false, Relaxed);
+    RING_HAD_REACH_CLIP.store(false, Relaxed);
     crate::subrender_lpt::on_row_begin();
 }
 
@@ -561,7 +605,7 @@ pub unsafe fn install(base: usize) -> bool {
         return false;
     }
     tracing::info!("recording tasks longest first (LARP_RECORD_ORDER=0 turns it off)");
-    let (stub, stub_dealt) = match (callhook::after_stub(ran), callhook::after_stub(dealt)) {
+    let (stub, stub_dealt) = match (callhook::after_stub_int(ran), callhook::after_stub_int(dealt)) {
         (Ok(ran), Ok(dealt)) => (ran, dealt),
         (Err(e), _) | (_, Err(e)) => {
             tracing::warn!(error = %e, "no stub for a recording task's return: the title's threads take the tasks as queued");
@@ -573,10 +617,9 @@ pub unsafe fn install(base: usize) -> bool {
     DEALT.store(stub_dealt, Relaxed);
     let mut run_hooked = false;
     for (site, target, before) in CALLS {
-        // SAFETY: the caller's promise; [`check`] found the call there. A
-        // call left alone leaves the tasks as queued (nothing learnt, or
-        // nothing put in order).
-        if let Err(e) = unsafe { callhook::redirect_call(base + site, base + target, before) } {
+        // SAFETY: all 4 hooked call sites (`ROW`, `RUN`, `MADE`, `AWAITED`) are
+        // verified integer-ABI function calls; thin `redirect_call_int` skips YMM spills.
+        if let Err(e) = unsafe { callhook::redirect_call_int(base + site, base + target, before) } {
             tracing::warn!(
                 error = %e,
                 at = format_args!("{:#x}", PREFERRED + site),
