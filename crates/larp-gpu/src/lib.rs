@@ -134,6 +134,8 @@ mod host;
 mod hostcaps;
 pub mod vendor;
 mod vrs;
+pub(crate) mod ambient;
+pub(crate) mod mip_bias;
 pub mod nvapi;
 mod indirect;
 pub mod list;

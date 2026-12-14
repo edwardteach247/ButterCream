@@ -4474,18 +4474,29 @@ fn lost(slot: usize) {
     }
 }
 
+static PRELOAD_EXIT: OnceLock<fn()> = OnceLock::new();
+
+/// Registers the runner's orderly shutdown before starting preload workers
+/// (`02-larpcity` Safe Mode crash marker cleanup).
+pub fn on_preload_exit(hook: fn()) {
+    let _ = PRELOAD_EXIT.set(hook);
+}
+
 /// `LARP_PRELOAD=1` (off unless set): the run only makes the pipelines the
 /// list of earlier runs names, then leaves before any input, once the
 /// list and the blobs are on disk; the next start finds them all and its
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 10): how long
 /// it waits for the blob writer before leaving.
-fn preload_done(made: u64) {
+pub fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: give it time to drain.
     std::thread::sleep(Duration::from_secs(
         std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(10),
     ));
     tracing::info!(made, "pipelines: preload done, leaving");
+    if let Some(hook) = PRELOAD_EXIT.get() {
+        hook();
+    }
     std::process::exit(0);
 }
 

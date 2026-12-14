@@ -1482,6 +1482,141 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// Closed-loop GPU-work-midpoint pacer for single-queue 2x FG (`LARP_FG_MIDFRAME`, `Androtim/MiniXS`).
+    mid: Midframe,
+}
+
+static MIDFRAME_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MIDFRAME_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn midframe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => crate::host::on_wine(),
+    })
+}
+
+struct Midframe {
+    prev_lists: f64,
+    split_frac: f64,
+    observe: VecDeque<(u64, bool, bool)>,
+    last_gpu_gen: Option<Instant>,
+    last_gpu_kept: Option<Instant>,
+    last_dt_gen_to_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self {
+            prev_lists: 0.0,
+            split_frac: 0.50,
+            observe: VecDeque::new(),
+            last_gpu_gen: None,
+            last_gpu_kept: None,
+            last_dt_gen_to_kept: None,
+        }
+    }
+
+    fn arm_for_next_frame(&mut self, prev: usize, each: u32) -> usize {
+        if prev > 0 {
+            self.prev_lists = if self.prev_lists == 0.0 {
+                prev as f64
+            } else {
+                self.prev_lists * 0.85 + prev as f64 * 0.15
+            };
+        }
+        if each == 1 && self.prev_lists >= 4.0 {
+            (self.prev_lists * self.split_frac).round().clamp(1.0, self.prev_lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, fence: u64, is_gen: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((fence, is_gen, injected));
+    }
+
+    fn record_gpu_completion(&mut self, now: Instant, is_gen: bool, injected: bool) {
+        if is_gen {
+            if let Some(t_kept) = self.last_gpu_kept {
+                let dt2 = now.saturating_duration_since(t_kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt2)
+                    && let Some((dt1, was_injected)) = self.last_dt_gen_to_kept.take()
+                    && was_injected
+                {
+                    let total = dt1 + dt2;
+                    if (4.0..=150.0).contains(&total) {
+                        let ratio = dt1 / total;
+                        let err = (ratio - 0.50).clamp(-0.20, 0.20);
+                        self.split_frac = (self.split_frac - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_gpu_gen = Some(now);
+        } else {
+            if let Some(t_gen) = self.last_gpu_gen {
+                let dt1 = now.saturating_duration_since(t_gen).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&dt1) {
+                    self.last_dt_gen_to_kept = Some((dt1, injected));
+                }
+            }
+            self.last_gpu_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        let done = crate::host::fence_completed_value(fence);
+        let now = Instant::now();
+        while let Some(&(val, is_gen, injected)) = self.observe.front() {
+            if done < val {
+                break;
+            }
+            self.observe.pop_front();
+            self.record_gpu_completion(now, is_gen, injected);
+        }
+    }
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        MIDFRAME_TARGET.store(0, Release);
+    }
+}
+
+pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
+    if !midframe_on() || n_lists == 0 {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return;
+    };
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    MIDFRAME_TARGET.store(0, Release);
+    if let Some((_, shown)) = p.waiting.pop_front() {
+        p.anchor = None;
+        let before = p.sent;
+        p.show(host, shown);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        drop(presenting);
+        WAITING.notify_one();
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1519,6 +1654,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            mid: Midframe::new(),
         })
     }
 
@@ -2537,8 +2673,19 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // Show the first generated frame immediately unless catch-up just
     // presented the previous real frame. Queue the rest in either case.
+    let before = p.sent;
     if !late {
         p.show(host, Shown::Generated(0));
+    }
+    if midframe_on() {
+        let prev = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(prev, each);
+        if !late && p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
     }
     p.anchor = pace_from_made().then_some((p.sent, now));
     let interval = p.interval;
@@ -2825,6 +2972,7 @@ impl StreamlineRecovery {
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    MIDFRAME_TARGET.store(0, Release);
     crate::skodar::resizing();
     *held(&SKODAR_EARLIER) = None;
     *held(&SKODAR_HUDLESS) = None;
@@ -2834,6 +2982,7 @@ pub(crate) fn before_resize() {
     }
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
@@ -2875,6 +3024,11 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && midframe_on()
+        {
+            p.mid.drain_completed(&p.fence);
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
         // each follows the one before by a whole step. Looked at every half
@@ -2887,9 +3041,24 @@ fn pacer() {
             let took = since.elapsed();
             let last = p.waiting.back().map_or(p.interval, |(at, _)| at.saturating_duration_since(since));
             let most = anchor_wait_cap(p.interval, last);
-            if made || took >= most {
+            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
                 p.anchor = None;
-                anchor_deadlines(&mut p.waiting, since, took.min(most));
+                if mid_armed {
+                    let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        MIDFRAME_TARGET.store(0, Release);
+                        anchor_deadlines(&mut p.waiting, since, took);
+                    } else {
+                        let safety = since + p.interval.mul_f32(1.5);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
+                }
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))
@@ -2899,19 +3068,36 @@ fn pacer() {
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
+            None if observing => WAITING
+                .wait_timeout(presenting, Duration::from_micros(500))
+                .unwrap_or_else(|e| e.into_inner())
+                .0,
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing {
+                        (at - now).min(Duration::from_micros(500))
+                    } else {
+                        at - now
+                    };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on() {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }

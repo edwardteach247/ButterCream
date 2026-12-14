@@ -397,6 +397,7 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
             larp_loader::patch(pool, &stock_pool, &new_pool)?;
         }
     }
+    larp_hle::dlss::render_pools_ready(output.0, output.1);
     Ok(())
 }
 
@@ -411,6 +412,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     }
     // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
     if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+        larp_hle::dlss::render_pools_ready(w, h);
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
@@ -431,6 +433,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
+            larp_hle::dlss::render_pools_ready(w, h);
             tracing::info!(
                 width = w,
                 height = h,
@@ -2297,12 +2300,107 @@ extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32
     h
 }
 
+static OWN_RENDER_SIZE: AtomicUsize = AtomicUsize::new(0);
+static OWN_RESOLVE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Checks that every target function's entry bytes still match before patching
+/// any of them (`02-larpcity #5288`).
+fn first_other_code<'a>(base: usize, fns: &[&'a larp_game::hooks::Function]) -> Option<&'a larp_game::hooks::Function> {
+    fns.iter().copied().find(|f| {
+        // SAFETY: `base` is the mapped title image; `f.rva..+f.entry.len()` lies inside `.text`.
+        let live = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
+        live != f.entry
+    })
+}
+
+extern "system" fn own_render_size(
+    this: usize,
+    width: *mut i32,
+    height: *mut i32,
+    out_width: i32,
+    out_height: i32,
+) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    // SAFETY: stored by `detour` before title threads run.
+    let original: Original = unsafe { std::mem::transmute(OWN_RENDER_SIZE.load(Ordering::Acquire)) };
+    let res = original(this, width, height, out_width, out_height);
+    if let Some(((rw, rh), _)) = larp_hle::dlss::own_sizes(out_width, out_height) {
+        // SAFETY: output pointers just written by `original`.
+        unsafe {
+            width.write(rw);
+            height.write(rh);
+        }
+        return rh;
+    }
+    res
+}
+
+extern "system" fn own_resolve_size(
+    this: usize,
+    width: *mut i32,
+    height: *mut i32,
+    out_width: i32,
+    out_height: i32,
+) -> i32 {
+    type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
+    // SAFETY: stored by `detour` before title threads run.
+    let original: Original = unsafe { std::mem::transmute(OWN_RESOLVE_SIZE.load(Ordering::Acquire)) };
+    let res = original(this, width, height, out_width, out_height);
+    if let Some((_, (ew, eh))) = larp_hle::dlss::own_sizes(out_width, out_height) {
+        // SAFETY: output pointers just written by `original`.
+        unsafe {
+            width.write(ew);
+            height.write(eh);
+        }
+        return eh;
+    }
+    res
+}
+
+fn hook_own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    if let Some(bad) = first_other_code(base, &[&mode.own_render_size, &mode.own_resolve_size]) {
+        tracing::warn!(
+            rva = format_args!("{:#x}", bad.rva),
+            "upscaler: own render/resolve size bytes differ; F10 render scale with upscaler off skipped"
+        );
+        return;
+    }
+    // SAFETY: both prologues verified atomically before patching; no title thread runs yet.
+    let r1 = unsafe {
+        larp_loader::detour(
+            base + mode.own_render_size.rva,
+            mode.own_render_size.entry,
+            mode.own_render_size.rip_relative,
+            own_render_size as *const () as usize,
+            &OWN_RENDER_SIZE,
+        )
+    };
+    let r2 = unsafe {
+        larp_loader::detour(
+            base + mode.own_resolve_size.rva,
+            mode.own_resolve_size.entry,
+            mode.own_resolve_size.rip_relative,
+            own_resolve_size as *const () as usize,
+            &OWN_RESOLVE_SIZE,
+        )
+    };
+    match (r1, r2) {
+        (Ok(()), Ok(())) => tracing::debug!(
+            "hook: own upscaler render/resolve size at title+{:#x}/{:#x} (#5288 render scale with upscaler off)",
+            mode.own_render_size.rva,
+            mode.own_resolve_size.rva
+        ),
+        (e1, e2) => tracing::warn!(?e1, ?e2, "upscaler: own render/resolve size hook partial/failed"),
+    }
+}
+
 /// Detours the title's upscaler pick in the image at `base` so that the
 /// FidelityFX path is taken (`LARP_UPSCALER`), and that path's render size;
 /// false if not placed, which leaves the pick as it was. Call before the
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    hook_own_upscaler_sizes(base, mode);
     // The render size first: the path is not taken without it.
     let f = &mode.render_size;
     let entry = fsr_render_size as *const () as usize;
@@ -2363,6 +2461,7 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
 /// active, so Series S (`FFX_FSR4`) falls back cleanly to native TAAU (6).
 pub fn upscaler_fallback(base: usize, mode: &larp_game::hooks::UpscalerMode) {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    hook_own_upscaler_sizes(base, mode);
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at

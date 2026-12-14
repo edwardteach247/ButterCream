@@ -1364,6 +1364,15 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
     }
 }
 
+/// Parses the render scale's choice value as a fraction (`"2/3"` -> `(2, 3)`),
+/// for the title's own upscaler (`02-larpcity #5288`).
+fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
+    let v = value?;
+    let text = def.choices.iter().find(|c| (c.value - v).abs() < 1e-4)?.text;
+    let (n, d) = text.split_once('/')?;
+    Some((n.trim().parse().ok()?, d.trim().parse().ok()?))
+}
+
 pub unsafe fn applying(block: *mut u8) {
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
@@ -1374,6 +1383,9 @@ pub unsafe fn applying(block: *mut u8) {
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "scaling_mode" {
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
@@ -1522,6 +1534,9 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "scaling_mode" {
+            larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
+        }
         if o.def.target == Target::DrawScale {
             recalc_draw_scale = true;
             given.push(format!(

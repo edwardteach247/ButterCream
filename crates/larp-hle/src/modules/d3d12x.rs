@@ -35,10 +35,16 @@ fn host_gpu_failed(what: &str) -> ! {
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
 /// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
+/// (`pipelines`) unless `use_pipeline_cache` overrides the pipelines folder.
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     larp_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
     larp_gpu::shader_cache::use_shader_cache(dir);
+}
+
+/// Overrides the compiled pipelines folder separately from the shader
+/// translation cache (`LARP_PIPELINE_CACHE_DIR`, Safe Mode `safe-pipelines`).
+pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    larp_gpu::pipeline::use_pipeline_cache(dir);
 }
 
 /// Sets the folder for persistent 5-run `dred-next-start` markers (called only
@@ -47,7 +53,10 @@ pub fn set_dred_mark_folder(dir: std::path::PathBuf) {
     larp_gpu::dred_mark_folder(dir);
 }
 
-pub use larp_gpu::pipeline::{precompile, render_phases_hooked, save_pipeline_cache, stacks_at_stall, wait_until_all_made};
+pub use larp_gpu::pipeline::{
+    on_preload_exit, precompile, preload_done, render_phases_hooked, save_pipeline_cache,
+    stacks_at_stall, wait_until_all_made,
+};
 /// Our own compiled shaders in place of translations, for the run's start and the offline
 /// translator.
 pub use larp_gpu::shader_replace;

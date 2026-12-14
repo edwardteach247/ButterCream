@@ -46,8 +46,10 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
-    larp_hle::modules::d3d12x::set_dred_mark_folder(shaders_dir.with_file_name("pipelines"));
+    let pipelines_dir = resolve_pipelines_dir(&cfg, &shaders_dir);
+    larp_hle::modules::d3d12x::set_dred_mark_folder(pipelines_dir.clone());
     larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
+    larp_hle::modules::d3d12x::use_pipeline_cache(pipelines_dir);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -223,6 +225,9 @@ pub fn run(
         } else {
             crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
         }
+    } else if matches!(console, Console::SeriesS) {
+        // Stock Series S default (1920x1080) requires no pool enlargement for DLAA.
+        larp_hle::dlss::render_pools_ready(1920, 1080);
     }
     let original_for_zrox = if want_zrox {
         Some(original)
@@ -419,6 +424,23 @@ pub fn run(
     larp_hle::joinwake::at_exit();
     println!("title exited with {code}");
     Ok(())
+}
+
+fn resolve_pipelines_dir(cfg: &larp_core::Config, shaders_dir: &Path) -> std::path::PathBuf {
+    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
+    if let Some((dir, _)) = larp_core::config::pipelines_override(env.as_deref(), None) {
+        match larp_core::config::cache_dir_at(&dir) {
+            Ok(valid) => {
+                println!("pipelines      kept in {} (from LARP_PIPELINE_CACHE_DIR)", valid.display());
+                return valid;
+            }
+            Err(e) => tracing::warn!(
+                "pipeline cache: {} (from LARP_PIPELINE_CACHE_DIR) cannot be used ({e:#}); using default",
+                dir.display()
+            ),
+        }
+    }
+    cfg.cache_subdir("pipelines").unwrap_or_else(|_| shaders_dir.with_file_name("pipelines"))
 }
 
 /// The title's calls into the console's ray-tracing structure builder

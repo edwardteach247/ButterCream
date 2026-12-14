@@ -460,7 +460,34 @@ pub fn register_pgo_warm_reset() {
     }
 }
 
+/// Hooks that run once when an orderly shutdown begins. `end` runs them
+/// before `TerminateProcess`, which skips any cleanup after `run` returns.
+static ORDERLY_SHUTDOWN: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+static ORDERLY_SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Registers `hook` to run once when an orderly shutdown begins, before the
+/// process terminates (`02-larpcity` Safe Mode crash marker cleanup).
+pub fn on_orderly_shutdown(hook: Box<dyn FnOnce() + Send>) {
+    ORDERLY_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs registered orderly-shutdown hooks once, in registration order.
+pub fn run_orderly_shutdown_hooks() {
+    if ORDERLY_SHUTDOWN_RAN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hooks = std::mem::take(&mut *ORDERLY_SHUTDOWN.lock().unwrap_or_else(|e| e.into_inner()));
+    for hook in hooks {
+        hook();
+    }
+}
+
 fn end() {
+    // Clear Safe Mode crash markers and other cleanup hooks before TerminateProcess.
+    run_orderly_shutdown_hooks();
     // Wait out accepted async game-save commits before terminating (`01-vodka`).
     super::xgamesave::shutdown();
     // Compiled host pipelines kept for the next run.

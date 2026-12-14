@@ -17055,6 +17055,7 @@ impl Host {
             return;
         };
         // Compute `flight_effects` outside `LINE.lock()` using atomic `has_backs`.
+        let n_lists = order.len();
         let effects = flight_effects(&sent, &lists, &order);
         let most = {
             let mut line = line();
@@ -17122,6 +17123,9 @@ impl Host {
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
         drop(submitted);
+        if queue == crate::queues::GRAPHICS {
+            crate::dlssfg::graphics_submitted(self, n_lists);
+        }
     }
 
     /// Runs `list`, a closed list of frame generation's

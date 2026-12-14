@@ -356,6 +356,8 @@ const FOV_SCALE: &[Choice] = &[
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+/// Ray-tracing structure quality also offers level 4 (`ultra+`, `13-larp-rt` / `sov87/larp-rt-ultra`).
+const BVH_QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -414,9 +416,15 @@ pub const SETTINGS: &[Setting] = &[
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("7680x1440", size(7680, 1440)),
+            c("5760x1080", size(5760, 1080)),
+            c("5120x2880", size(5120, 2880)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1200", size(3840, 1200)),
             c("3440x1440", size(3440, 1440)),
+            c("3200x2000", size(3200, 2000)),
+            c("3200x1800", size(3200, 1800)),
             c("2880x1800", size(2880, 1800)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
@@ -1160,7 +1168,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "Quality of water.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Light through thin surfaces", "Quality of light through thin surfaces (leaves, cloth).", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, BVH_QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "Quality of decals.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1226,3 +1234,23 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod level_tests {
+    use super::{BVH_QUALITY, Kind, QUALITY, SETTINGS, field};
+
+    #[test]
+    fn level_4_is_offered_for_bvh_quality_alone() {
+        assert_eq!(&BVH_QUALITY[..QUALITY.len()], QUALITY);
+        assert_eq!(BVH_QUALITY.len(), QUALITY.len() + 1);
+        let top = BVH_QUALITY[QUALITY.len()];
+        assert_eq!((top.text, top.value), ("ultra+", 4.0));
+        for s in SETTINGS.iter() {
+            let offered = s.choices.iter().any(|c| c.text == "ultra+");
+            assert_eq!(offered, s.key == "bvh_quality", "{}", s.key);
+        }
+        let bvh = SETTINGS.iter().find(|s| s.key == "bvh_quality").expect("bvh_quality");
+        assert_eq!(bvh.choices, BVH_QUALITY);
+        assert_eq!(bvh.target, field(0x4f8, Kind::I32));
+    }
+}

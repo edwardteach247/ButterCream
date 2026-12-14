@@ -764,6 +764,68 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
     Some(format!("{first}{value}"))
 }
 
+/// Retail 1.0.2.1 title image prefix (`larp-image-<blake3[..16]>.dll`).
+const RETAIL_IMAGE_PREFIX: &str = "larp-image-b99f876b74d4a77f";
+
+/// Guard so sibling thread stacks are dumped at most once for a title watchdog abort.
+static WATCHDOG_STACKS_DUMPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Recognizes the retail 1.0.2.1 title's hang watchdog abort (`08-victory-xmem`):
+/// deliberate store to address 0 after 30 s without a frame heartbeat or a 300 s
+/// watched entry (`+0x2215c35`, `+0x2215da9`, `+0x23cf683`).
+fn title_watchdog_reason(
+    module: &str,
+    offset: usize,
+    code: &[u8],
+    written: Option<usize>,
+    rbx: u64,
+    rbp: u64,
+) -> Option<String> {
+    const STORE_TO_ZERO: [u8; 7] = [0xc7, 0x04, 0x25, 0, 0, 0, 0];
+    let value: u32 = match offset {
+        0x23c_f683 => 0x4d8b_d421,
+        0x221_5c35 | 0x221_5da9 => 0,
+        _ => return None,
+    };
+    if written != Some(0) {
+        return None;
+    }
+    let lower = module.to_ascii_lowercase();
+    if !lower.starts_with(RETAIL_IMAGE_PREFIX) && lower != "game_scarlett_master.exe" {
+        return None;
+    }
+    let mut expected = [0u8; 11];
+    expected[..7].copy_from_slice(&STORE_TO_ZERO);
+    expected[7..].copy_from_slice(&value.to_le_bytes());
+    if !code.starts_with(&expected) {
+        return None;
+    }
+    let why = if rbx == 0 && rbp == 0 {
+        "no frame heartbeat for 30 s".to_owned()
+    } else {
+        format!("a watched entry 300 s old (countdown {rbp})")
+    };
+    let during = if value != 0 {
+        ", via the GPU wait handler (+0x23cf6a0)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "title hang watchdog: {why}{during}; the cause is the thread that stopped, not this one"
+    ))
+}
+
+/// Checks whether recent title output indicates corrupt `packs.rpf` reads (`01-vodka #927`).
+fn packs_rpf_hint(title_log: &str) -> Option<&'static str> {
+    let lower = title_log.to_ascii_lowercase();
+    if lower.contains("packs.rpf") && (lower.contains("error") || lower.contains("fail") || lower.contains("corrupt")) {
+        Some("hint: recent title output reported packs.rpf read failures — verify your game files and try again")
+    } else {
+        None
+    }
+}
+
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
@@ -772,6 +834,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
+    let watchdog = if code == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && p[0] == 1
+        && readable(at, 11)
+        && let Some(site) = module_of(at)
+        && let Some((module, off_hex)) = site.split_once("+0x")
+        && let Ok(offset) = usize::from_str_radix(off_hex, 16)
+    {
+        // SAFETY: `readable(at, 11)` confirmed `[at, at + 11)` is committed readable memory.
+        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 11) };
+        title_watchdog_reason(module, offset, bytes, Some(p[1]), context.Rbx, context.Rbp)
+    } else {
+        None
+    };
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
         let kind = match p[0] {
             0 => "read",
@@ -804,6 +880,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(why) = &watchdog {
+        line(format!("  {why}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -849,8 +928,17 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             line(crate::tls_watch::at_assertion(block));
         }
     }
+    if watchdog.is_some()
+        && !WATCHDOG_STACKS_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("larp: title hang watchdog triggered; every thread's stack:");
+        crate::stacks::dump_stacks();
+    }
     if to_file {
         let said = title_output();
+        if let Some(hint) = packs_rpf_hint(&said) {
+            line(format!("  {hint}"));
+        }
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);

@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use super::xasync::{self, AsyncBlock};
+use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
@@ -268,6 +268,25 @@ extern "system" fn enumerate(
     S_OK
 }
 
+/// `HRESULT XPackageGetUserLocale(size_t localeSize, char* locale)` (slot 11, `0x58`):
+/// returns `LARP_GAME_LANGUAGE` when set, else Windows' user locale (`05-larp-dilih`).
+extern "system" fn user_locale(_: This, size: usize, out: *mut u8) -> HRESULT {
+    if out.is_null() || size == 0 {
+        return E_INVALIDARG;
+    }
+    let loc = super::kernel::user_locale();
+    let bytes = loc.as_bytes();
+    if bytes.len() + 1 > size {
+        return E_INVALIDARG;
+    }
+    // SAFETY: caller-provided writable buffer of `size` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+        *out.add(bytes.len()) = 0;
+    }
+    S_OK
+}
+
 static VTABLE: Methods<50> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -280,7 +299,7 @@ static VTABLE: Methods<50> = Methods([
     missing::<8> as *const (),          // 0x40 update a monitor
     register_progress as *const (),     // 0x48
     missing::<10> as *const (),         // 0x50 unregister it
-    missing::<11> as *const (),         // 0x58 user locale
+    user_locale as *const (),           // 0x58 user locale
     find_availability as *const (),     // 0x60
     missing::<13> as *const (),         // 0x68 enumerate chunk availability
     change_order as *const (),          // 0x70
