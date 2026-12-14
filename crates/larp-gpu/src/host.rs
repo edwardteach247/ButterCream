@@ -7669,11 +7669,10 @@ impl Deferred {
 /// what clearing a map costs (it walks the map's whole capacity). Not
 /// measured: how large lists' containers grow.
 pub(crate) const KEEP_BYTES: usize = 256 << 10;
-/// Cap for hash-table reuse across `HostList` resets: hash maps/sets walk their
-/// full bucket table on `iter()`/`drain()`/`clear()`, so capping reuse at 8 KiB
-/// (~256-512 buckets) prevents one giant list from leaving thousands of empty
-/// buckets scanned on every subsequent tiny list (`-156M` `RawIterRange` scans).
-const MAP_KEEP_BYTES: usize = 8 << 10;
+/// Cap for hash-table reuse across `HostList` resets: 32 KiB keeps medium/large
+/// per-list `kept_ids` / `textures` / `named` tables warm without triggering
+/// repeated `RawTable::reserve` + `GlobalAlloc` churn on every recording.
+const MAP_KEEP_BYTES: usize = 32 << 10;
 
 /// The per-list maps' and sets' hasher: their keys are pointers,
 /// addresses and small numbers the layer makes, each mixed once
@@ -9571,6 +9570,9 @@ thread_local! {
     /// The submitting thread's plan for the submission it prepares.
     static PLANNED: std::cell::RefCell<FastMap<usize, Planned>> =
         std::cell::RefCell::new(FastMap::default());
+    /// Reusable read/write shadow-pointer conflict sets for `plan_card_order`.
+    static PLAN_RW: std::cell::RefCell<(FastSet<usize>, FastSet<usize>)> =
+        std::cell::RefCell::new((FastSet::default(), FastSet::default()));
 }
 
 /// Whether the submission's plan takes `step` to the card.
@@ -9735,9 +9737,13 @@ fn plan_card_order(runs: &[&HostList]) {
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
     // Reuse `PLANNED`'s allocation (cleared at the top of `plan_card_order`).
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
-    // O(1) hash sets for card-copy read/write conflict checks (replacing O(N) `Vec::contains`).
-    let mut reads: FastSet<usize> = FastSet::default();
-    let mut writes: FastSet<usize> = FastSet::default();
+    // O(1) hash sets for card-copy read/write conflict checks (TLS-reused across submissions).
+    let (mut reads, mut writes) = PLAN_RW.with(|rw| {
+        let mut rw = rw.borrow_mut();
+        rw.0.clear();
+        rw.1.clear();
+        std::mem::take(&mut *rw)
+    });
     fn take(reads: &mut FastSet<usize>, writes: &mut FastSet<usize>, from: &[usize], to: usize) -> bool {
         if from.iter().any(|f| writes.contains(f) || *f == to) || reads.contains(&to) {
             return false;
@@ -9943,6 +9949,9 @@ fn plan_card_order(runs: &[&HostList]) {
             _ => {}
         }
     }
+    reads.reuse();
+    writes.reuse();
+    PLAN_RW.with(|rw| *rw.borrow_mut() = (reads, writes));
     PLANNED.with(|p| *p.borrow_mut() = plan);
 }
 
@@ -14007,7 +14016,7 @@ impl Host {
             let read = crate::texevents::shader_read();
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
-            let mut seen = FastSet::default();
+            let mut seen = FastSet::with_capacity_and_hasher(drained.uploads.len(), Default::default());
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
@@ -15148,13 +15157,15 @@ impl Host {
         }
         let t1 = hitch.then(std::time::Instant::now);
         let mut ptrs: Vec<usize> = Vec::with_capacity(uploads.len());
-        let mut seen_ptrs = FastSet::default();
+        let mut unique_hosts: Vec<&std::sync::Arc<crate::resource::HostTexture>> = Vec::with_capacity(uploads.len());
+        let mut seen_ptrs = FastSet::with_capacity_and_hasher(uploads.len(), Default::default());
         let mut any_bindless = false;
         for u in &uploads {
             any_bindless |= u.host.ever_in_bindless_heap();
             let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
             if seen_ptrs.insert(ptr) {
                 ptrs.push(ptr);
+                unique_hosts.push(&u.host);
             }
         }
         if any_bindless {
@@ -15172,17 +15183,12 @@ impl Host {
             });
         }
         let t2 = hitch.then(std::time::Instant::now);
-        // Each texture is taken once to the copy layout and once out of it.
-        let mut seen = FastSet::default();
-        let mut to_copy = Vec::new();
-        let mut back = Vec::new();
-        let mut subresources = 0usize;
-        for u in &uploads {
-            subresources += u.copies.len();
-            if !seen.insert(std::sync::Arc::as_ptr(&u.host) as usize) {
-                continue;
-            }
-            let (there, from) = crate::barriers::bracket(&u.host, crate::barriers::ACCESS_COPY_DEST);
+        // Each unique texture is taken once to the copy layout and once out of it.
+        let mut to_copy = Vec::with_capacity(unique_hosts.len());
+        let mut back = Vec::with_capacity(unique_hosts.len());
+        let subresources: usize = uploads.iter().map(|u| u.copies.len()).sum();
+        for host_tex in &unique_hosts {
+            let (there, from) = crate::barriers::bracket(host_tex, crate::barriers::ACCESS_COPY_DEST);
             to_copy.extend(there);
             back.extend(from);
         }

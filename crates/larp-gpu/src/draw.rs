@@ -13638,7 +13638,7 @@ impl State {
                 // `FED_HELD_READ`) and `Seen` ONCE inline before falling back
                 // to `finish_take_ctx`.
                 let kept_hint = match stage::quick_lookup_ctx(&r, stage_ctx) {
-                    stage::QuickLookup::Hit(q, kept_ptr) => {
+                    stage::QuickLookup::Hit(q, hint) => {
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let list_id = list.id();
@@ -13646,6 +13646,7 @@ impl State {
                                 || (q.list_steady_tex() && kind == ResourceType::Srv)
                                 || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list_id);
                             if fast_skip {
+                                stage_ctx.cache_quick_hint(hint);
                                 return Some(Entry {
                                     word: q.index,
                                     owed: false,
@@ -13662,6 +13663,7 @@ impl State {
                                 if !read {
                                     // Unread first-sight staged slot: already staged & live, so mark
                                     // `named` directly without chasing cold `Kept` L3 cache lines.
+                                    stage_ctx.cache_quick_hint(hint);
                                     self.seen.mark_named(n, q.texture);
                                     return Some(Entry {
                                         word: q.index,
@@ -13672,6 +13674,7 @@ impl State {
                                     });
                                 }
                             } else if ready.is_some() || !read {
+                                stage_ctx.cache_quick_hint(hint);
                                 #[cfg(feature = "diagnostics")]
                                 self.repeat_checked(list, &r, read && !q.texture);
                                 count_view(if q.carried { Sight::Carried } else { Sight::Table });
@@ -13688,9 +13691,9 @@ impl State {
                                 });
                             }
                         }
-                        kept_ptr
+                        hint
                     }
-                    stage::QuickLookup::Miss => std::ptr::null(),
+                    stage::QuickLookup::Miss => stage::QuickHint::None,
                 };
                 match stage::finish_take_ctx(&r, &self.live, stage_ctx, kept_hint) {
                     Got::Staged(taken) => {

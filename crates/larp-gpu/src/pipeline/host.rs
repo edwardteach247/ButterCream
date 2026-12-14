@@ -819,6 +819,10 @@ fn zero_gs_rect_eligible(vs_hash: &str, vs_replaced: bool, vs_dxil: &[u8], ps_dx
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Direct pointer to the selected `Translated` inside `shader`'s heap-stable
+    /// `OnceLock` (`Stage` owns `Arc<Shader>`), replacing 4 branches + `OnceLock`
+    /// Acquire load on ~175M `Stage::translated()` calls per run with 1 load.
+    translated_ptr: *const Translated,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -1049,22 +1053,17 @@ impl Plan {
     }
 }
 
+// SAFETY: `translated_ptr` points into `self.shader`'s immutable `OnceLock<Translated>`,
+// kept alive for the entire lifetime of `Stage` by `self.shader: Arc<Shader>`.
+unsafe impl Send for Stage {}
+unsafe impl Sync for Stage {}
+
 impl Stage {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn translated(&self) -> &Translated {
-        if self.lean {
-            if self.quad {
-                self.shader.quad_unpromoted_translated_ready()
-            } else {
-                self.shader.lists_translated_ready()
-            }
-        } else if self.quad {
-            self.shader.quad_translated_ready()
-        } else if self.fallback {
-            self.shader.unreplaced_translated_ready()
-        } else {
-            self.shader.translated_ready()
-        }
+        // SAFETY: `self.shader` owns the `OnceLock<Translated>` holding this immutable
+        // `Translated` for at least `&self`'s lifetime.
+        unsafe { &*self.translated_ptr }
     }
 }
 
@@ -1755,8 +1754,10 @@ impl HostPipeline {
                         }
                         _ => true,
                     });
+                    let translated_ptr: *const Translated = translated;
                     Stage {
                         shader: shader.clone(),
+                        translated_ptr,
                         user_data,
                         root_cbvs,
                         root_srvs,
