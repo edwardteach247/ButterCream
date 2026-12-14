@@ -224,9 +224,11 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         let t0 = Instant::now();
         let mut released = 0u64;
 
-        // 1. Driver shader-cache working set
+        // 1. Driver shader-cache working set (strictly time-budgeted in 4 MiB slices
+        //    so `WorkingSetMutex` never stalls mid-gameplay; re-sweeps trimmed views only in Red).
         if free < target && t0.elapsed() < PASS_MS {
-            released += crate::drivercache::trim_now();
+            let rem = PASS_MS.saturating_sub(t0.elapsed());
+            released += crate::drivercache::trim_now(rem, band == Band::Red);
         }
         // 2. Process heap optimization
         if !give_back_off && released < CAP && t0.elapsed() < PASS_MS {
@@ -236,10 +238,14 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
                 give_back_off = true;
             }
         }
-        // 3. Extra empty PC placed-buffer heaps
+        // 3. Extra empty PC placed-buffer heaps + kept freed write-combined pages
         if released < CAP && t0.elapsed() < PASS_MS {
             let (bytes, _) = crate::heaps::ram_release_spare_pc();
             released += bytes;
+        }
+        if released < CAP && t0.elapsed() < PASS_MS {
+            let keep_target = if band == Band::Red { 0 } else { (64 * MB) as usize };
+            released += crate::wcdemand::ram_trim_keep(keep_target);
         }
         // 4. Snapshot pool + spare command allocators
         if released < CAP && t0.elapsed() < PASS_MS {

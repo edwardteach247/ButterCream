@@ -1087,15 +1087,25 @@ struct MdeiRun {
     used_table_mask: u64,
     fast_append_ok: bool,
     all_srvs_cached: bool,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     live_serial: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     moved_domains: [u64; 3],
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     seq: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     opened: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     refresh_epoch: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     tex_writes: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     frame: u64,
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     persistent_ids: [u32; 4],
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     persistent_writes: [u64; 4],
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     persistent_len: u8,
     /// Running 64-bit bitmask of varying SRV root parameter indices (`popcnt <= 2`).
     union_srv_mask: u64,

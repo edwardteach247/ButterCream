@@ -33,7 +33,10 @@ use std::time::{Duration, Instant};
 const DEFAULT_EVERY: u64 = 60;
 /// Looks after which a view found new is said to be mapped late.
 const LOOKS: u32 = 5;
-const PIECE: usize = 64 << 20;
+/// 4 MiB per `VirtualUnlock` chunk (was 64 MiB): cuts Windows `WorkingSetMutex`
+/// / `AddressCreationLock` hold duration ~16x so page faults (`Handler`),
+/// `vm_split`/`vm_map`, and `CreateHeap` never stall 65-144 ms mid-gameplay.
+const PIECE: usize = 4 << 20;
 /// Skip trimming tiny mapped driver-cache views (< 32 MiB) so periodic scans
 /// do not acquire Windows' `WorkingSetMutex` (`VirtualUnlock`) for ~0 MB gain.
 const MIN_VIEW_BYTES: usize = 32 << 20;
@@ -128,6 +131,8 @@ pub(crate) fn second() {
 }
 
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static EARLY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 /// Wakes the driver shader-cache trim thread once right after pipeline warmup
 /// drains so NVIDIA `DXCache\*.nvph` boot working-set bloat is released before
@@ -135,6 +140,7 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 pub(crate) fn trigger_early_trim() {
     static TRIGGERED: std::sync::Once = std::sync::Once::new();
     TRIGGERED.call_once(|| {
+        EARLY_PENDING.store(true, std::sync::atomic::Ordering::Release);
         second();
         let (lock, cv) = &WAKE;
         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -169,11 +175,14 @@ fn run(every: u64) {
             *pending = false;
         }
         looks = looks.saturating_add(1);
+        let is_early = EARLY_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel);
         // Win #007: check available RAM / keep-warm BEFORE walking the entire
         // process VAS with `VirtualQuery` + `K32GetMappedFileNameW` (saves ~641 ms
-        // of NT kernel CPU per 10s on >= 32 GB hosts!).
+        // of NT kernel CPU per 10s on >= 32 GB hosts!). Allow the one-time early
+        // post-warmup trim to move boot-scanned `.nvph` pages to Standby BEFORE
+        // world entry so gameplay does not later hit a mid-tour working-set cliff.
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
-        if should_keep_warm(available) {
+        if !is_early && should_keep_warm(available) {
             static LOGGED_KEEP_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_KEEP_WARM.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(
@@ -189,11 +198,13 @@ fn run(every: u64) {
         // Once the initial `*.nvph` view has already been found and trimmed at boot,
         // skip full-VAS scans completely during gameplay unless physical RAM is
         // actually under `low_mb` pressure (cuts 5,266 ms mid-gameplay VAD lock contention to 0 ms!).
-        if !done.is_empty() && !short_of_memory(available, low_mb) {
+        if !is_early && !done.is_empty() && !short_of_memory(available, low_mb) {
             period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             continue;
         }
+        let t_find = Instant::now();
         let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        let find_ms = t_find.elapsed().as_millis();
         if found.is_empty() {
             // Once initial warmup looks finish with no large (>= 32 MiB) driver cache
             // mapped, back off to 300s to avoid pointless VAS scans during gameplay.
@@ -220,9 +231,12 @@ fn run(every: u64) {
             continue;
         }
         let before = working_set();
+        let t_unlock = Instant::now();
+        let pause = if is_early { Duration::ZERO } else { Duration::from_millis(2) };
         for &(base, len) in &views {
-            take_out(base, len, Duration::from_millis(2));
+            take_out(base, len, pause);
         }
+        let unlock_ms = t_unlock.elapsed().as_millis();
         let after = working_set();
         let freed = before.saturating_sub(after);
         let mb = |b: u64| b >> 20;
@@ -245,6 +259,8 @@ fn run(every: u64) {
                 next_pressure_at = None;
                 period = base_period;
                 tracing::info!(
+                    find_ms,
+                    unlock_ms,
                     "driver shader cache: the PC has {} MB available (under LARP_DRIVER_CACHE_PRESSURE_MB {low_mb}): {} views of {} MB taken out of the working set again; the working set {} -> {} MB",
                     mb(available),
                     views.len(),
@@ -257,14 +273,25 @@ fn run(every: u64) {
             zero_gain_streak = 0;
             next_pressure_at = None;
             done.extend(views.iter().map(|v| v.0));
+            {
+                let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+                for &(base, _) in &views {
+                    if !trimmed.contains(&base) {
+                        trimmed.push(base);
+                    }
+                }
+            }
             // Once the driver cache view is trimmed, immediately back off to
             // `IDLE_POLL_SECS` (300s) instead of re-walking the VAS every 60s.
             period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             tracing::info!(
+                early = is_early,
+                find_ms,
+                unlock_ms,
                 "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB",
                 views.len(),
                 mb(views.iter().map(|v| v.1 as u64).sum()),
-                if looks > LOOKS { " (mapped late)" } else { "" },
+                if is_early { " (post-warmup)" } else if looks > LOOKS { " (mapped late)" } else { "" },
                 mb(before),
                 mb(after),
             );
@@ -277,16 +304,57 @@ fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
     found.into_iter().filter(|v| !done.contains(&v.0)).collect()
 }
 
-/// Takes every currently mapped driver cache view out of the working set
-/// immediately (used by opt-in `LARP_MEM`), returning approximate bytes trimmed.
-pub(crate) fn trim_now() -> u64 {
-    let views = find();
-    if views.is_empty() {
-        return 0;
+#[derive(Default)]
+struct TrimCursor {
+    views: Vec<(usize, usize)>,
+    idx: usize,
+    offset: usize,
+}
+
+static TRIM_CURSOR: Mutex<TrimCursor> = Mutex::new(TrimCursor {
+    views: Vec::new(),
+    idx: 0,
+    offset: 0,
+});
+
+/// Takes mapped driver cache views out of the working set incrementally within
+/// `budget` (used by `LARP_MEM`), preventing multi-second `WorkingSetMutex`
+/// stalls mid-gameplay while returning approximate bytes trimmed.
+/// When `include_done` is false (normal `Pressure` band), views already trimmed
+/// post-warmup are skipped unless `Red` memory pressure requires a re-sweep.
+pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
+    let deadline = Instant::now() + budget;
+    let mut cursor = TRIM_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    if cursor.idx >= cursor.views.len() {
+        let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        let views = if include_done {
+            found
+        } else {
+            let trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            fresh(found, &trimmed)
+        };
+        if views.is_empty() {
+            return 0;
+        }
+        cursor.views = views;
+        cursor.idx = 0;
+        cursor.offset = 0;
     }
     let before = working_set();
-    for &(base, len) in &views {
-        take_out(base, len, Duration::from_millis(1));
+    while cursor.idx < cursor.views.len() && Instant::now() < deadline {
+        let (base, len) = cursor.views[cursor.idx];
+        let next_off = take_out_budgeted(base, cursor.offset, len, Duration::from_millis(2), Some(deadline));
+        if next_off >= len {
+            let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            if !trimmed.contains(&base) {
+                trimmed.push(base);
+            }
+            cursor.idx += 1;
+            cursor.offset = 0;
+        } else {
+            cursor.offset = next_off;
+            break;
+        }
     }
     let after = working_set();
     before.saturating_sub(after)
@@ -419,25 +487,47 @@ fn still_view(base: usize, at: usize) -> bool {
     query(at).is_some_and(|m| m.Type == MEM_MAPPED && m.AllocationBase as usize == base)
 }
 
-/// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
-/// time with `pause` between, stopping early if the view was unmapped or
-/// replaced meanwhile.
-fn take_out(base: usize, len: usize, pause: Duration) {
+/// Takes `[base + offset, base + len)` out of the working set, [`PIECE`] bytes
+/// at a time with `pause` between, stopping early if the view was unmapped or
+/// `deadline` is reached. Returns the updated offset (`>= len` when complete).
+fn take_out_budgeted(
+    base: usize,
+    mut offset: usize,
+    len: usize,
+    pause: Duration,
+    deadline: Option<Instant>,
+) -> usize {
     use windows_sys::Win32::System::Memory::VirtualUnlock;
-    let mut at = base;
-    let end = base.saturating_add(len);
-    while at < end {
-        let n = PIECE.min(end - at);
+    while offset < len {
+        let n = PIECE.min(len - offset);
+        let at = base.saturating_add(offset);
         if !still_view(base, at) || !still_view(base, at + n - 1) {
-            break;
+            return len;
         }
         // SAFETY: a view of the process's own, verified just above; on memory
         // that is not locked the call fails with ERROR_NOT_LOCKED and has taken
         // the pages out of the working set.
         unsafe { VirtualUnlock(at as *const _, n) };
-        at += n;
-        std::thread::sleep(pause);
+        offset += n;
+        if let Some(dl) = deadline
+            && Instant::now() >= dl
+        {
+            break;
+        }
+        if pause.is_zero() {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(pause);
+        }
     }
+    offset
+}
+
+/// Takes `[base, base + len)` out of the working set, [`PIECE`] bytes at a
+/// time with `pause` between, stopping early if the view was unmapped or
+/// replaced meanwhile.
+fn take_out(base: usize, len: usize, pause: Duration) {
+    let _ = take_out_budgeted(base, 0, len, pause, None);
 }
 
 /// The process's working set in bytes.

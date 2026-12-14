@@ -1367,6 +1367,15 @@ struct Resource {
     host: Hosted,
 }
 
+/// Cached subresource copyable footprints for aliased non-RT zero-copies
+/// (`crate::barriers::copy_zeros`): avoids ~5,000/s `GetDesc` +
+/// `GetCopyableFootprints` COM calls into `D3D12Core.dll`.
+pub(crate) struct CopyZeroInfo {
+    pub(crate) mips: u32,
+    pub(crate) slices: u32,
+    pub(crate) footprints: Box<[windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT]>,
+}
+
 /// A title texture's host copy and the state it is in. The title's barriers
 /// name console states (looser than the host's), so we transition from this
 /// one. Lists that use the texture hold it until they are reset: the title
@@ -1390,6 +1399,14 @@ pub(crate) struct HostTexture {
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// Cached immutable `D3D12_RESOURCE_DESC` metadata (`Format.0`, `Dimension.0`,
+    /// `SampleDesc.Count`) from creation so barrier hot paths (`taken`,
+    /// `clear_aliased_rt`, `copy_zeros`) never re-invoke `ID3D12Resource::GetDesc()`.
+    desc_format: i32,
+    desc_dimension: i32,
+    desc_samples: u32,
+    /// Lazily cached subresource footprints for `crate::barriers::copy_zeros`.
+    zero_footprints: std::sync::OnceLock<CopyZeroInfo>,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2339,6 +2356,10 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            desc_format: desc.Format.0,
+            desc_dimension: desc.Dimension.0,
+            desc_samples: desc.SampleDesc.Count,
+            zero_footprints: std::sync::OnceLock::new(),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -2353,6 +2374,54 @@ impl HostTexture {
             ever_in_bindless_heap: std::sync::atomic::AtomicBool::new(false),
             _hosted: None,
         }
+    }
+
+    /// Cached immutable texture metadata `(flags, dxgi_format, dimension, samples, mips, slices)`
+    /// captured once at `HostTexture::new`, avoiding `ID3D12Resource::GetDesc()` on barrier hot paths.
+    #[inline(always)]
+    pub(crate) fn desc_meta(&self) -> (u32, i32, i32, u32, u32, u32) {
+        (
+            self.flags,
+            self.desc_format,
+            self.desc_dimension,
+            self.desc_samples,
+            self.shape[0].max(1),
+            self.shape[1].max(1),
+        )
+    }
+
+    /// Lazily queries and caches all subresource `D3D12_SUBRESOURCE_FOOTPRINT`s in a single
+    /// `ID3D12Device::GetCopyableFootprints` call for `crate::barriers::copy_zeros`.
+    pub(crate) fn copy_zero_info(
+        &self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    ) -> &CopyZeroInfo {
+        self.zero_footprints.get_or_init(|| {
+            use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+            // SAFETY: plain query on a live resource, run once per aliased texture lifetime.
+            let desc = unsafe { self.texture.GetDesc() };
+            let mips = self.shape[0].max(1);
+            let slices = self.shape[1].max(1);
+            let total = (mips as usize).saturating_mul(slices as usize);
+            let mut placed = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); total];
+            if total > 0 {
+                // SAFETY: plain device query into caller-owned slice of `total` entries.
+                unsafe {
+                    device.GetCopyableFootprints(
+                        &desc,
+                        0,
+                        total as u32,
+                        0,
+                        Some(placed.as_mut_ptr()),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+            let footprints = placed.into_iter().map(|p| p.Footprint).collect::<Box<[_]>>();
+            CopyZeroInfo { mips, slices, footprints }
+        })
     }
 
     /// Marks this host texture as a VRS rate image source so write uses bump

@@ -2240,9 +2240,10 @@ pub(crate) struct Read {
     aliased_clears: Vec<(usize, usize, [u32; 6])>,
     /// Aliased alias-pool non-RT UAV textures discarded out of `LAYOUT_UNDEFINED`
     /// for shaders to read or read/write (`Taken::Copied`, `02-larpcity #6271`):
-    /// zeroed by `CopyTextureRegion` from a cached zero buffer behind the batch
-    /// (fixes white 8x8 car-glass blocks and colored water fringes).
-    aliased_copies: Vec<usize>,
+    /// `(tex_barrier_idx, copy_idx)` zeroed by `CopyTextureRegion` from a cached
+    /// zero buffer behind the batch (fixes white 8x8 car-glass blocks and colored
+    /// water fringes).
+    aliased_copies: Vec<(usize, usize)>,
     /// Whether this call is on a direct command list.
     direct: bool,
     /// Depth twins placed in `crate::poolheap`'s sibling twin alias heap that
@@ -2255,6 +2256,11 @@ pub(crate) struct Read {
     /// Scratch texture barriers emitted after aliased RT clears, reused across
     /// `title_groups` calls on this thread (avoids a heap allocation per call).
     post_clear_barriers: Vec<Texture>,
+    /// Reusable scratch batches for aliased copy-zero pre/post barriers (`copied_batch_into`).
+    copy_zero_there: Vec<Texture>,
+    copy_zero_back: Vec<Texture>,
+    /// Index into `copies` matching each entry in `copy_zero_there`.
+    copy_zero_copies: Vec<usize>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -2816,13 +2822,18 @@ impl Read {
             && r.layout[1] != LAYOUT_UNDEFINED
             && self.copies[at].aliased()
         {
-            // SAFETY: plain query on a live D3D12 texture (`02-larpcity #6271`).
-            let desc = unsafe { self.copies[at].texture.GetDesc() };
-            if let Some(t) = taken(r.layout, r.flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) {
+            let (made_flags, fmt, _, samples, _, _) = self.copies[at].desc_meta();
+            if let Some(t) = taken(
+                r.layout,
+                r.flags,
+                D3D12_RESOURCE_FLAGS(made_flags as i32),
+                fmt as u32,
+                samples,
+            ) {
                 note_taken(t);
                 if t == Taken::Copied {
                     is_aliased_copy = true;
-                    self.aliased_copies.push(tex_idx);
+                    self.aliased_copies.push((tex_idx, at));
                 }
             }
         }
@@ -3576,15 +3587,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
         }
-        let mut copy_zero_batches: Option<(Vec<Texture>, Vec<Texture>)> = None;
+        read.copy_zero_there.clear();
+        read.copy_zero_back.clear();
+        read.copy_zero_copies.clear();
         if do_copies {
-            for &tex_idx in &read.aliased_copies {
+            for &(tex_idx, _) in &read.aliased_copies {
                 wait_for_the_memory(&mut read.textures[tex_idx]);
             }
-            let (there, back) = copied_batch(&read.textures, &read.aliased_copies);
-            if !there.is_empty() {
-                copy_zero_batches = Some((there, back));
-            }
+            copied_batch_into(
+                &read.textures,
+                &read.aliased_copies,
+                &mut read.copy_zero_there,
+                &mut read.copy_zero_back,
+                &mut read.copy_zero_copies,
+            );
         }
         if !is_compute
             && exact_barrier_sync_enabled()
@@ -3737,24 +3753,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if do_clears {
             for &(_, at, sub) in &read.aliased_clears {
-                clear_aliased_rt(list, &read.copies[at].texture, sub);
+                clear_aliased_rt(list, &read.copies[at], sub);
             }
             if !read.post_clear_barriers.is_empty() {
                 record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
             }
         }
-        if let Some((mut there, mut back)) = copy_zero_batches
+        if !read.copy_zero_there.is_empty()
             && let Some(zeros) = zero_texels()
         {
-            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut there);
-            for t in &there {
-                // SAFETY: the texture is borrowed from `read.copies`, held alive for this call.
-                let Some(texture) = (unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }) else {
-                    continue;
-                };
-                copy_zeros(&list.list7, texture, t.sub, zeros);
+            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
+            for (t, &at) in read.copy_zero_there.iter().zip(&read.copy_zero_copies) {
+                copy_zeros(&list.list7, &read.copies[at], t.sub, zeros);
             }
-            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut back);
+            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
         }
         if !read.twin_aliases.is_empty() {
             list.twin_aliases(&read.twin_aliases);
@@ -3953,6 +3965,9 @@ fn ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
 
 fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     let t = textures[i];
+    if textures.len() == 1 {
+        return (t.layout[1] != LAYOUT_UNDEFINED).then_some(i);
+    }
     let of = |e: &Texture| e.resource == t.resource;
     if textures.iter().any(|e| of(e) && e.sub != t.sub && ranges_overlap(t.sub, e.sub)) {
         return None;
@@ -3961,9 +3976,17 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
 }
 
-fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
-    let (mut there, mut back) = (Vec::<Texture>::new(), Vec::new());
-    for &i in copied {
+fn copied_batch_into(
+    textures: &[Texture],
+    copied: &[(usize, usize)],
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+    copy_indices: &mut Vec<usize>,
+) {
+    there.clear();
+    back.clear();
+    copy_indices.clear();
+    for &(i, copy_idx) in copied {
         let Some(last) = chain_end(textures, i) else { continue };
         let t = textures[last];
         if there.iter().any(|e| e.resource == t.resource && e.sub == t.sub) {
@@ -3983,7 +4006,15 @@ fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Te
             flags: 0,
             ..t
         });
+        copy_indices.push(copy_idx);
     }
+}
+
+#[cfg(test)]
+fn copied_batch(textures: &[Texture], copied: &[usize]) -> (Vec<Texture>, Vec<Texture>) {
+    let pairs: Vec<(usize, usize)> = copied.iter().copied().enumerate().map(|(c, i)| (i, c)).collect();
+    let (mut there, mut back, mut idxs) = (Vec::new(), Vec::new(), Vec::new());
+    copied_batch_into(textures, &pairs, &mut there, &mut back, &mut idxs);
     (there, back)
 }
 
@@ -4027,44 +4058,47 @@ fn clear_ranges(mips: u32, slices: u32, sub: [u32; 6]) -> (std::ops::Range<u32>,
     }
 }
 
-fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: [u32; 6], zeros: &ID3D12Resource) {
+fn copy_zeros(
+    list: &ID3D12GraphicsCommandList7,
+    host_tex: &crate::resource::HostTexture,
+    sub: [u32; 6],
+    zeros: &ID3D12Resource,
+) {
     let Some(host) = crate::host::host() else { return };
-    // SAFETY: plain query on a live resource.
-    let desc = unsafe { texture.GetDesc() };
-    let mips = u32::from(desc.MipLevels).max(1);
-    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        1
-    } else {
-        u32::from(desc.DepthOrArraySize).max(1)
-    };
-    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
-    for index in slice_range.flat_map(|slice| mip_range.clone().map(move |mip| mip + slice * mips)) {
-        let mut whole = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        // SAFETY: plain query of the device for one subresource.
-        unsafe { host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut whole), None, None, None) };
-        if whole.Footprint.RowPitch == 0 || whole.Footprint.Height == 0 || whole.Footprint.Depth == 0 {
-            continue;
-        }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: borrowed pointer never released by the location struct.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
-        };
-        for [y, z, height, depth] in zero_boxes(whole.Footprint.Height, whole.Footprint.Depth, whole.Footprint.RowPitch) {
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(zeros) },
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: 0,
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..whole.Footprint },
-                    },
-                },
+    let info = host_tex.copy_zero_info(&host.device);
+    let texture = &host_tex.texture;
+    let (mip_range, slice_range) = clear_ranges(info.mips, info.slices, sub);
+    for slice in slice_range {
+        let slice_base = slice * info.mips;
+        for mip in mip_range.clone() {
+            let index = mip + slice_base;
+            let Some(&footprint) = info.footprints.get(index as usize) else {
+                continue;
             };
-            // SAFETY: open direct list, live texture held by list, permanent zero buffer.
-            unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
+            if footprint.RowPitch == 0 || footprint.Height == 0 || footprint.Depth == 0 {
+                continue;
+            }
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer never released by the location struct.
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+            };
+            for [y, z, height, depth] in zero_boxes(footprint.Height, footprint.Depth, footprint.RowPitch) {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(zeros) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..footprint },
+                        },
+                    },
+                };
+                // SAFETY: open direct list, live texture held by list, permanent zero buffer.
+                unsafe { list.CopyTextureRegion(&to, 0, y, z, &from, None) };
+            }
         }
     }
 }
@@ -4072,14 +4106,16 @@ fn copy_zeros(list: &ID3D12GraphicsCommandList7, texture: &ID3D12Resource, sub: 
 thread_local! {
     /// Per-thread RTV heap for aliased RT zero-clears so each cleared mip/slice
     /// uses its own non-shader-visible descriptor slot (`02-larpcity #6271`).
-    static ALIASED_RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> =
+    /// Caches `(heap, capacity, start_ptr, step)` so steady-state clears make
+    /// zero COM queries.
+    static ALIASED_RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32, usize, usize)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 fn aliased_rtv_handle(host: &crate::host::Host, capacity: u32, slot: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     ALIASED_RTV_VIEWS.with(|views| {
         let mut views = views.borrow_mut();
-        if views.as_ref().is_none_or(|(_, held)| *held < capacity) {
+        if views.as_ref().is_none_or(|(_, held, _, _)| *held < capacity) {
             let want = capacity.max(16);
             // SAFETY: plain heap creation on live device.
             let made = unsafe {
@@ -4090,17 +4126,17 @@ fn aliased_rtv_handle(host: &crate::host::Host, capacity: u32, slot: u32) -> Opt
                 })
             };
             let Ok(made) = made else { return None };
-            *views = Some((made, want));
+            // SAFETY: plain queries on freshly created heap and live device.
+            let (start, step) = unsafe {
+                (
+                    made.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize,
+                )
+            };
+            *views = Some((made, want, start, step));
         }
-        let (heap, _) = views.as_ref()?;
-        // SAFETY: plain queries on live heap/device.
-        let (start, step) = unsafe {
-            (
-                heap.GetCPUDescriptorHandleForHeapStart(),
-                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
-            )
-        };
-        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (slot as usize) * (step as usize) })
+        let &(_, _, start, step) = views.as_ref()?;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (slot as usize) * step })
     })
 }
 
@@ -4155,19 +4191,17 @@ fn clear_subresource_bounds(sub: [u32; 6], total_mips: u32, total_slices: u32) -
 /// Issues a hardware zero-clear on an aliased `poolheap` render target acquired
 /// from `LAYOUT_UNDEFINED` / `DISCARD` so unwritten pixels match freshly zeroed
 /// committed resources instead of inheriting stale sibling VRAM (`#8080FF`).
-fn clear_aliased_rt(list: &HostList, texture: &ID3D12Resource, sub: [u32; 6]) {
+fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, sub: [u32; 6]) {
     let Some(host) = crate::host::host() else { return };
-    // SAFETY: plain query on a live D3D12 texture.
-    let desc = unsafe { texture.GetDesc() };
-    let Some(format) = clear_rt_format(desc.Format.0) else { return };
-    let total_mips = u32::from(desc.MipLevels).max(1);
-    let is_3d = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    let total_slices = if is_3d { 1 } else { u32::from(desc.DepthOrArraySize).max(1) };
+    let (_, raw_fmt, raw_dim, samples, total_mips, total_slices) = host_tex.desc_meta();
+    let Some(format) = clear_rt_format(raw_fmt) else { return };
+    let texture = &host_tex.texture;
+    let dim = D3D12_RESOURCE_DIMENSION(raw_dim);
     let (mips, first_slice, slice_count) = clear_subresource_bounds(sub, total_mips, total_slices);
     let zero = [0.0f32; 4];
-    match desc.Dimension {
+    match dim {
         D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-            if desc.SampleDesc.Count > 1 {
+            if samples > 1 {
                 let rtv_desc = if total_slices > 1 {
                     D3D12_RENDER_TARGET_VIEW_DESC {
                         Format: format,
