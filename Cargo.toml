@@ -86,3 +86,20 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+# Fast inner-loop release build (incremental, no LTO, 16 CGUs) for Tier 1
+# design/port/optimization iteration in seconds without evicting target/release/.
+[profile.fast-rel]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+# Fast inner-loop diagnostics build (incremental, no LTO, 16 CGUs) in
+# target/diag-fast/ for quick CardTimes / drawstat / hitch checks without
+# paying Fat-LTO link times or evicting target/diag/.
+[profile.diag-fast]
+inherits = "diag"
+lto = false
+codegen-units = 16
+incremental = true

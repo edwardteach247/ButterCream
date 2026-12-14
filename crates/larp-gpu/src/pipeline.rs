@@ -68,6 +68,11 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Unpromoted (`with_lists`) translation used when a promoted multi-stage root
+    /// signature exceeds 64 DWORDs (`Whiskey` lean fallback).
+    lists: OnceLock<Option<Translated>>,
+    /// Unpromoted (`lean`) quad-mask pixel variant (`Whiskey` `host_shader_quad_unpromoted`).
+    quad_lean: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
     /// One of the title's final scene-composite pixel shaders (`crate::postfx`).
@@ -267,6 +272,8 @@ fn shader_hashed_backed(
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
+                quad_lean: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 composite,
                 taa2: stage == "compute" && crate::gametaa::is_resolve(bytes),
@@ -337,10 +344,22 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let mut dxil_cache_path = None;
                 let force_space0 = crate::shader_replace::binds_space0_sampler(&self.hash, self.stage);
-                let mut done = translate(&container, false, force_space0).map(|(t, path)| {
+                let with_lists = larp_shader::emit::direct_views()
+                    && crate::shader_replace::has_file(&self.hash, self.stage);
+                let spec_report = spec::mode() != spec::Mode::Off;
+                if spec_report {
+                    let _ = larp_shader::emit::flag_gates_lowered();
+                }
+                let mut done = translate(&container, false, force_space0, with_lists).map(|(t, path)| {
                     dxil_cache_path = path;
                     t
                 });
+                if spec_report {
+                    let gates = larp_shader::emit::flag_gates_lowered();
+                    if let Ok(t) = &done {
+                        spec::report(&self.hash, self.stage, &t.host.user_data, &gates);
+                    }
+                }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -492,7 +511,7 @@ impl Shader {
                 }
                 let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&container, true, false);
+                let done = translate(&container, true, false, false);
                 drop(zone);
                 match done {
                     Ok((mut t, path)) => {
@@ -531,7 +550,7 @@ impl Shader {
                 return None;
             }
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&container, false, false);
+            let done = translate(&container, false, false, false);
             drop(zone);
             match done {
                 Ok((mut t, path)) => {
@@ -570,10 +589,85 @@ impl Shader {
             .expect("host pipelines are made from translated shaders")
     }
 
+    /// Unpromoted (`with_lists`) translation when a promoted multi-stage root
+    /// signature exceeds 64 DWORDs (`Whiskey` lean fallback).
+    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
+        timed(&self.lists, || {
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (lists lean)", "{} {}", self.stage, self.hash);
+            let done = translate(&container, false, false, true);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: lean unpromoted form does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Unpromoted (`lean`) quad-mask pixel variant (`Whiskey` `host_shader_quad_unpromoted`).
+    pub(crate) fn quad_unpromoted_translated(&self) -> Option<&Translated> {
+        timed(&self.quad_lean, || {
+            if self.stage != "pixel" || self.translated()?.replaced {
+                return None;
+            }
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (quad mask lean)", "{}", self.hash);
+            let done = translate(&container, true, false, true);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant (lean): does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
     /// Fast path for host pipelines already built from a translated quad-mask variant.
     #[inline]
     pub(crate) fn quad_translated_ready(&self) -> &Translated {
         self.quad
+            .get()
+            .and_then(Option::as_ref)
+            .expect("host pipelines are made from translated shaders")
+    }
+
+    #[inline]
+    pub(crate) fn lists_translated_ready(&self) -> &Translated {
+        self.lists
+            .get()
+            .and_then(Option::as_ref)
+            .expect("host pipelines are made from translated shaders")
+    }
+
+    #[inline]
+    pub(crate) fn quad_unpromoted_translated_ready(&self) -> &Translated {
+        self.quad_lean
             .get()
             .and_then(Option::as_ref)
             .expect("host pipelines are made from translated shaders")
@@ -658,6 +752,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        lists: OnceLock::new(),
+        quad_lean: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,
         taa2: false,
@@ -684,6 +780,7 @@ fn translate(
     container: &[u8],
     quad_masked: bool,
     force_space0: bool,
+    with_lists: bool,
 ) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
@@ -693,10 +790,11 @@ fn translate(
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let (host, path) = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked_cached(container)?
-    } else {
-        crate::shader_cache::host_shader_cached_opts(container, force_space0)?
+    let (host, path) = match (quad_masked, with_lists) {
+        (true, true) => crate::shader_cache::host_shader_quad_unpromoted_cached(container)?,
+        (true, false) => crate::shader_cache::host_shader_quad_masked_cached(container)?,
+        (false, true) => crate::shader_cache::host_shader_with_lists_cached(container, force_space0)?,
+        (false, false) => crate::shader_cache::host_shader_cached_opts(container, force_space0)?,
     };
     Ok((native_half(host, programs), path))
 }
@@ -1572,6 +1670,7 @@ pub(crate) mod roots;
 pub use make::set_distant_rt_shadows;
 pub(crate) use make::set_driver_version;
 pub(crate) mod samplers;
+pub(crate) mod spec;
 
 /// Compiles recorded shaders and pipelines into the cache offline
 /// (`larp precompile [--used-only]`).

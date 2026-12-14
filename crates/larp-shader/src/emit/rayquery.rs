@@ -127,6 +127,28 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Returns a single shared entry-block `AllocateRayQuery` handle (allocated
+    /// lazily with `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES`), reused across sequential
+    /// opaque ray-query sites so drivers allocate one traversal stack instead
+    /// of one per site (`27-cnf-kittygasm` `ece40cb`).
+    fn shared_ray_query(&mut self) -> V {
+        if let Some(rq) = self.shared_rq {
+            return rq;
+        }
+        let i32t = self.s.t.i32;
+        let base_flags = self.s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+        let rq = self.s.op(
+            self.s.entry,
+            "allocateRayQuery",
+            Attr::NoUnwind,
+            i32t,
+            178,
+            &[base_flags],
+        );
+        self.shared_rq = Some(rq);
+        rq
+    }
+
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
@@ -141,7 +163,11 @@ impl<'a> Lower<'a> {
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
-        let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let rq = if self.ray_queries.is_empty() {
+            self.shared_ray_query()
+        } else {
+            self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags])
+        };
         let mask = self.s.m.i32(site.mask);
         let mut args = vec![rq, handle, flags, mask];
         args.extend(origin);

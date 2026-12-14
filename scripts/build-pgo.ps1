@@ -17,7 +17,7 @@
 param(
     [string]$PgoDir = 'C:\projects\GTAVI CL\runs\buttercreme-fullnative\pgo-data',
     [string]$TrainOutRoot = 'C:\projects\GTAVI CL\runs\buttercreme-fullnative\pgo-train-runs',
-    [string]$CacheDir = 'C:\projects\GTAVI CL\runs\fullnative-cache-highfps4',
+    [string]$CacheDir = 'C:\projects\GTAVI CL\runs\fullnative-cache-highfps5',
     [string]$WarmMode = 'used_only',
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,

@@ -18,56 +18,93 @@ We are building the **fastest, cleanest, most efficient architecture possible** 
 3. **Know which bottleneck regime you are optimizing:**
    - **`1440p` (`Series X`, ~99% GPU util):** GPU-bound. CPU optimizations will **not** raise average FPS here — only GPU work reduction (shader/DXIL efficiency, RT/BVH cost, fewer copies/barriers, eliminating VRAM→RAM spill) raises `1440p` avg FPS. CPU work on `1440p` targets **1% / 0.1% lows and hitches**.
    - **`MaxFPS` (`Series S 1280x720 / 432x240`, ~85–92% GPU util):** CPU-bound. Target the critical path holding back submission (recording threads, descriptor bind tables, `Host::submit`, `heap_pass`, D3D12 command recording, thread priority / lock waits).
-4. **Never measure Release CPU ceilings or FPS with `diag`!** `target\diag\larp.exe` (`--features diagnostics` + `LARP_CARD_TIMES=1`) adds ~35–45% CPU overhead and forcibly disables `opt_skip_empty_lists`. Use `diag` **only** for GPU pass ranking (`cardzones`), lock counters (`drawstat`), and hitch/stall attribution. Always profile CPU hotspots on `target\release\larp.exe` (which retains `debug = "line-tables-only"` PDB symbols) or `target\tracy\larp.exe`.
+4. **Never measure Release CPU ceilings or FPS with `diag` or `diag-fast`!** `--features diagnostics` + `LARP_CARD_TIMES=1` adds ~35–45% CPU overhead and forcibly disables `opt_skip_empty_lists`. Use `diag-fast` / `diag` **only** for GPU pass ranking (`cardzones`), lock counters (`drawstat`), and hitch/stall attribution. Always profile CPU hotspots on `target\fast-rel\larp.exe` (inner loop), `target\release\larp.exe` (final numbers), or `target\tracy\larp.exe`.
 
 ---
 
-## 2. Mandatory Profiling Workflow (Run Every Round)
+## 2. Mandatory 3-Tier Development & Verification Cadence
 
-Use our automated harness so profiling is never skipped or misconfigured:
+To iterate rapidly against fast-moving upstream/peer repos **without** sacrificing bug detection or final binary speed, **strictly separate inner-loop verification from ship-gate qualification**.
 
-### Step 0 — Check Installed Tools (Once Per Session)
-```powershell
-.\scripts\profile\buttercreme-profile.ps1 -Tool inventory
-```
-This reports GPU vendor (NVIDIA / AMD / Intel), Admin elevation status, built binaries (`release` / `diag` / `tracy`), and exact paths of every profiler on the machine.
+> **DEFAULT RULE FOR ALL AGENTS:** Unless the user explicitly asks for a Tier 2 or Tier 3 build, **ALWAYS use Tier 1** after implementing a feature, port, optimization, or bug fix. **NEVER** run Fat-LTO (`release`/`diag`), LLVM PGO (`scripts\build-pgo.ps1`), cold full-cache warms, or dual-regime `tour-city` suites on individual design phases.
 
-### Step 1 — Capture an Automated Profile Before Coding
-- **CPU / D3D12 Submission Bottleneck (`MaxFPS`, Release):**
-  ```powershell
-  # Auto-picks best tool (nsys on NVIDIA, ETW if Admin, Tracy if installed, else cardtimes)
-  .\scripts\profile\buttercreme-profile.ps1 -Tool auto -Mode maxfps -Label before-fix
-  # Or double-click / invoke: .\Profile-ButterCreme-CPU-MaxFPS.cmd
-  ```
-- **GPU Pass Ranking, Queue Idle Gaps & Lock Counters (`1440p` or `maxfps`, works non-elevated on ALL GPUs):**
-  ```powershell
-  .\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Mode 1440p -Label before-gpu
-  # Or double-click / invoke: .\Profile-ButterCreme-GPU-1440p.cmd
-  ```
-- **Inspect the generated Markdown report** in `C:\projects\GTAVI CL\runs\buttercreme-profiles\<timestamp>-...\profile_summary.md` (auto-built by `scripts\profile\analyze_profile.py`). You can also re-analyze any existing log/trace directly:
+### Tier 1 — Fast Inner Loop (DEFAULT per feature / port / phase: ~1–3 min)
+Use this for **every** small optimization, feature port, or sub-phase of a big architectural change:
+
+1. **Profile the target bottleneck once before coding** (reuse the existing baseline trace across related sub-phases in the same arc; use `-Profile diag-fast` for quick `cardtimes` or `-Profile fast-rel` for quick CPU checks):
+   ```powershell
+   # Quick non-elevated GPU pass ranking / lock / hitch baseline (uses fast diag-fast):
+   .\scripts\profile\buttercreme-profile.ps1 -Tool cardtimes -Profile diag-fast -Mode 1440p -Label before-gpu
+   # CPU / submission baseline (uses existing release or fast-rel):
+   .\scripts\profile\buttercreme-profile.ps1 -Tool auto -Profile fast-rel -Mode maxfps -Label before-cpu
+   ```
+2. **Implement cleanly, commit per logical phase, and run the 1-command Tier 1 runner (`scripts\fast-iter.ps1` / `Fast-Iter.cmd`):**
+   - Uses incremental non-LTO Cargo profiles **`fast-rel`** (`target\fast-rel\`) and/or **`diag-fast`** (`target\diag-fast\`) — **never evicts** `target\release\` or `target\diag\`, compiles in seconds.
+   - Runs **only targeted crate unit tests** (auto-detected from `git status`, or pass `-Crates larp-gpu,larp-shader`).
+   - Runs **only ONE regime** matching the change (`-Mode maxfps` for CPU/HLE/locks; `-Mode 1440p -CaptureWorld` for GPU/shaders/RT/aliasing) on the fast 2-scene **`smoke`** tour with `LARP_WARM=used_only` against an isolated cache (`runs\fast-iter-cache`).
+   ```powershell
+   # Pure compile + targeted unit tests (~10-20s, for rapid refactoring steps):
+   .\scripts\fast-iter.ps1 -TestOnly
+
+   # CPU / HLE / lock edit -> fast-rel + maxfps smoke (~1-2 min):
+   .\scripts\fast-iter.ps1 -Mode maxfps -Label my-cpu-fix
+
+   # Shader / RT / barrier / VRAM edit -> diag-fast + 1440p smoke + CardTimes summary + PNG capture (~2 min):
+   .\scripts\fast-iter.ps1 -Mode 1440p -Diag -CaptureWorld -Label my-gpu-fix
+
+   # Quick fast-rel + diag-fast back-to-back check (~2-3 min):
+   .\scripts\fast-iter.ps1 -Mode 1440p -Both -Label combo-check
+   ```
+3. **Inspect visual PNGs** whenever touching shaders, barriers, render targets, descriptors, upscalers, or memory aliasing (`poolheap`, `cardmem`).
+4. **Keep commits small & bisectable:** Batch 3–6 Tier-1-verified commits before paying for a Tier 2 gate — if the combined batch ever regresses, `git bisect` finds the exact commit in 1–2 steps.
+5. **Batch shader-cache-invalidating edits together:** Group `larp-shader` / `SWITCHES` changes into their own pass rather than interleaving them between CPU edits so you don't pay repeated ~87k PSO cache rebuilds.
+
+### Tier 2 — Batch / Arc Verification (once per 3–6 phases or before merging a branch: ~5–8 min)
+Run once after a cohesive set of changes is complete:
+1. Full workspace tests + lints:
+   ```powershell
+   cargo test --workspace --lib
+   cargo clippy --workspace --all-targets
+   ```
+2. **One single Fat-LTO `release` build (NO PGO yet!** Fat-LTO alone gives deterministic A/B comparisons without PGO profile drift skewing deltas):
+   ```powershell
+   cargo build --release -p larp
+   ```
+3. Benchmark primary affected regime (`-Tour standard` or `-Tour city`) + quick `-Tour smoke` on the other regime via `.\scripts\bench\buttercreme-bench.ps1`, plus visual PNG check (`-CaptureWorld`) if rendering was touched.
+
+### Tier 3 — Full Ship / Milestone Gate (ONLY at the end of a major work arc, larger handoff `.md`, or before shipping a release: ~20–30 min)
+Run **only** when closing a larger handoff `.md` / port, when explicitly requested, or before tagging a release:
+1. Full 2-stage LLVM PGO + Fat-LTO `release` + Fat-LTO `diag`:
+   ```powershell
+   .\scripts\build-pgo.ps1 -AlsoBuildDiag
+   ```
+2. Full noise-aware dual-regime benchmarks (`-Mode maxfps` AND `-Mode 1440p` on `-Tour city`, comparing against `C:\projects\GTAVI CL\runs\buttercreme-bench\cycle_ledger.md`).
+   - **Noise Discipline:** Single runs have ~2–3 FPS variance from menu-load drift and ~30 MHz GPU clock drift. Always verify **subsystem metrics** (`submit_ms`, `CPU Prep`, `create_heap`, `heap_pass`, `TextureSend`, `CardWait`, `GPU Util %`, `Peak VRAM`, `Private RAM`) alongside FPS, and re-run 2+ warm passes for deltas under 3%.
+3. Visual verification via `LARP_CAPTURE` PNGs.
+4. Commit any final changes, create an **annotated local semver tag** (`X.Y.Z`, matching `git tag --sort=-v:refname`), and package upload-ready release assets (`ButterCreme-Launcher.zip`, `buttercreme-release.zip`, `buttercreme-diag.zip`, `buttercreme-symbols-*.zip`, `manifest.json`) via `C:\projects\GTAVI CL\Package-ButterCreme-Release.bat -Tag <tag>`.
+
+### Handoff / Port `.md` Lifecycle (Phase Loop → Commit + Tag + Package Closeout)
+When working through a larger multi-phase handoff `.md` (e.g. `*_HANDOFF.md` or a multi-item port from another repo):
+1. **Per Phase inside the handoff:** Iterate fast using **Tier 1** (`.\Fast-Iter.cmd -Mode <maxfps|1440p> ...`) and make a clean local `git commit` after each verified phase.
+2. **At the end of the entire handoff / port:** Run the automated closeout gate (defaults to **Tier 3** with PGO; pass `-Tier 2` for a faster non-PGO Fat-LTO closeout):
+   ```powershell
+   # Full Tier 3 closeout (tests + clippy + PGO/Fat-LTO release & diag + city benchmarks + commit + local tag + release zips):
+   .\Finish-Handoff.cmd -HandoffName "<HANDOFF_NAME>" -Notes "<concise summary of wins/changes>"
+
+   # Faster Tier 2 closeout (tests + clippy + Fat-LTO release & diag without PGO + standard/smoke + commit + patch tag + release zips):
+   .\Finish-Handoff.cmd -Tier 2 -Bump patch -HandoffName "<HANDOFF_NAME>" -Notes "<concise summary>"
+   ```
+3. Visually inspect the captured PNGs from the closeout run, and report the commit SHA, new local tag, benchmark deltas, and `C:\projects\GTAVI CL\ButterCreme-Release-Packages\<Tag>\` folder path. Do **not** `git push` unless the user explicitly asks to push.
+
+### Profiling Reference Commands
+- **Check installed tools (once per session):** `.\scripts\profile\buttercreme-profile.ps1 -Tool inventory`
+- **Inspect generated Markdown report:** `C:\projects\GTAVI CL\runs\buttercreme-profiles\<timestamp>-...\profile_summary.md` (auto-built by `scripts\profile\analyze_profile.py`), or re-analyze any log/trace directly:
   ```powershell
   python .\scripts\profile\analyze_profile.py --cardtimes-log <path.log> --out summary.md
   python .\scripts\profile\analyze_profile.py --nsys-sqlite <trace.sqlite> --out summary.md
   python .\scripts\profile\analyze_profile.py --xperf-txt <etw_cpu.txt> --out summary.md
   python .\scripts\profile\analyze_profile.py --tracy-csv <zones.csv> --out summary.md
   ```
-
-### Step 2 — Implement Cleanly & Unit Test
-- Minimize hot-path branches and allocations; prefer single-pass lock-free preparation over redundant pre-checks.
-- Run unit tests: `cargo test -p larp-gpu --lib` (and workspace tests when touching other crates).
-
-### Step 3 — Build Final Full Fat-LTO Binaries
-- Always build final binaries with full fat-LTO (`lto = "fat"`, `codegen-units = 1` in `Cargo.toml`):
-  ```powershell
-  cargo build --release -p larp
-  cargo build --profile diag -p larp --features diagnostics
-  ```
-- `CARGO_PROFILE_RELEASE_LTO=false` is permitted **only** for temporary bisect builds — **never** for final performance numbers or shipped binaries.
-
-### Step 4 — Verify Performance (Noise-Aware) & Visuals
-- Run standardized benchmarks via `.\scripts\bench\buttercreme-bench.ps1` (`-Mode maxfps` and `-Mode 1440p`, comparing against the latest baseline in `C:\projects\GTAVI CL\runs\buttercreme-bench\cycle_ledger.md`).
-- **Noise Discipline:** Single `mandy-chaos` runs have ~2–3 FPS variance from menu-load `WorldEntered` drift and ~30 MHz GPU clock drift. Always verify **subsystem metrics** (`submit_ms`, `CPU Prep`, `create_heap`, `heap_pass`, `TextureSend`, `CardWait`, `GPU Util %`, `Peak VRAM`, `Private RAM`) alongside FPS, and re-run 2+ warm passes for deltas under 3%.
-- **Visual Proof:** Any change touching shaders, barriers, render targets, descriptors, upscalers, or memory aliasing (`poolheap`, `cardmem`) **must** be visually verified via captured PNGs (`LARP_CAPTURE`) inspected directly.
 
 ---
 
@@ -103,4 +140,4 @@ Agents must select the right profiler for the exact question being asked:
 - **Alias Pool (`poolheap.rs`) Caution:** On NVIDIA D3D12, `LAYOUT_UNDEFINED + DISCARD` does **not** zero aliased VRAM; any partially-written RT/UAV (like depth-masked water/translucency passes) will bleed stale data (`#8080FF` normals) from aliased siblings unless explicitly cleared or excluded.
 - **Background GPU Apps:** Before trusting stutter/1%-low data, ensure remote-desktop/overlay apps (RustDesk, OBS, ShadowPlay, RivaTuner) are closed — external GPU preemption inflates `CardWait` and `no_wait` gaps.
 - **No User-Mode DLL Injection in `nsys`:** Never pass `--trace=dx12` to `nsys profile` on `larp.exe` — Nsight Systems' user-mode D3D12 hook crashes `larp.exe` before `main()` (`0xC0000005`). Always use injection-free kernel/ETW collection (`--trace=wddm --sample=process-tree --cpuctxsw=process-tree --gpu-metrics-devices=all` via an Admin shell), Tracy (`larp-tracy`, compiled-in), or built-in `CardTimes`.
-- **Clean Workspace:** Put scratch scripts outside git; write benchmark/profile outputs under `C:\projects\GTAVI CL\runs\`. Never push or tag unless explicitly asked.
+- **Clean Workspace & Git Hygiene:** Put scratch scripts outside git; write benchmark/profile outputs under `C:\projects\GTAVI CL\runs\`. Commit per Tier-1 phase and create a local annotated tag + packaged release via `Finish-Handoff.cmd` when completing a larger port/handoff `.md`; never `git push` to remote unless explicitly asked.

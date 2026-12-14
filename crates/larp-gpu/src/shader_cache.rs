@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -27,9 +27,88 @@ use larp_shader::{HwStage, RootType};
 /// Bump whenever the encoded layout changes instead of hashing `shader_cache.rs`
 /// source text (which would unnecessarily invalidate the entire shader cache on
 /// unrelated edits to lookup logic or comments).
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 /// Converter version for [`CacheKey`] (version 1 did not distinguish wave32 hosts).
 const CACHE_VERSION: u32 = 2;
+/// Separate cache key version for `LARP_CACHE_KEY_RV` neutral entries (`Mangrove` `11d`).
+const VERSION_RV: u32 = 4;
+
+/// Root-view switches omitted from the `LARP_CACHE_KEY_RV` neutral key (`11d`).
+const RV_SWITCHES: [&str; 5] = [
+    "LARP_ROOT_VIEWS",
+    "LARP_DIRECT_CBV",
+    "LARP_DIRECT_BUFFERS",
+    "LARP_DIRECT_ALONE",
+    "LARP_DIRECT_BUFFERS_SRV",
+];
+const RV_TAG: &[u8] = b"COMPILE-SPEED-1 rv-neutral key v1";
+
+/// `LARP_CACHE_KEY_RV` mode (`0`/`off`, `1`/`on`, `check`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RvKey {
+    Off,
+    On,
+    Check,
+}
+
+fn parse_rv_key(v: Option<&str>) -> Option<RvKey> {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Some(RvKey::Off),
+        Some("1" | "on" | "true" | "yes") => Some(RvKey::On),
+        Some("check") => Some(RvKey::Check),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn rv_key() -> RvKey {
+    static MODE: OnceLock<RvKey> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_CACHE_KEY_RV").ok();
+        let mode = parse_rv_key(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(
+                value = value.as_deref().unwrap_or(""),
+                "LARP_CACHE_KEY_RV: unrecognized value (expected 0, 1, check); off"
+            );
+            RvKey::Off
+        });
+        if mode != RvKey::Off {
+            tracing::info!(
+                ?mode,
+                switches = ?RV_SWITCHES,
+                "shader cache (LARP_CACHE_KEY_RV): neutral key active for root-view-free shaders"
+            );
+        }
+        mode
+    })
+}
+
+static RV_HITS: AtomicU64 = AtomicU64::new(0);
+static RV_KEPT: AtomicU64 = AtomicU64::new(0);
+static RV_NOT_FREE: AtomicU64 = AtomicU64::new(0);
+static RV_CHECKED: AtomicU64 = AtomicU64::new(0);
+static RV_DIFFERED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn rv_report() -> Option<String> {
+    let mode = rv_key();
+    if mode == RvKey::Off {
+        return None;
+    }
+    let mut out = format!(
+        "mode={mode:?} neutral_hits={} neutral_kept={} not_free={}",
+        RV_HITS.load(Ordering::Relaxed),
+        RV_KEPT.load(Ordering::Relaxed),
+        RV_NOT_FREE.load(Ordering::Relaxed),
+    );
+    if mode == RvKey::Check {
+        out += &format!(
+            " checked={} differed={}",
+            RV_CHECKED.load(Ordering::Relaxed),
+            RV_DIFFERED.load(Ordering::Relaxed),
+        );
+    }
+    Some(out)
+}
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -160,63 +239,73 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let limit = larp_shader::emit::loop_limit();
-        if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
+    BUILD.get_or_init(|| build_hash_of(false))
+}
+
+fn rv_neutral_build() -> &'static [u8; 32] {
+    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
+    BUILD.get_or_init(|| build_hash_of(true))
+}
+
+fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
+    let limit = larp_shader::emit::loop_limit();
+    if !omit_rv_switches && limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
+        tracing::info!(
+            limit,
+            "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
+        );
+    }
+    let mut hash = blake3::Hasher::new();
+    if omit_rv_switches {
+        hash.update(RV_TAG);
+    }
+    for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&FORMAT_VERSION.to_le_bytes());
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(&limit.to_le_bytes());
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(larp_shader::emit::host_amd())]);
+    hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
+    hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
+    if larp_shader::emit::ps_keep_waterfall_enabled() {
+        hash.update(b"ps_keep_waterfall");
+    }
+    if let Some(key) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"no_live_quads=");
+        hash.update(key.as_bytes());
+    }
+    if let Some(key) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"kills_go_on=");
+        hash.update(key.as_bytes());
+    }
+    hash.update(&[
+        u8::from(larp_shader::emit::heap_first_lane()),
+        u8::from(larp_shader::emit::repeated_tests_enabled()),
+        u8::from(larp_shader::emit::join_edges()),
+        u8::from(larp_shader::emit::postfx_grid_enabled()),
+    ]);
+    for name in larp_shader::SWITCHES {
+        if omit_rv_switches && RV_SWITCHES.contains(name) {
+            continue;
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied() {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
         }
-        hash.update(&FORMAT_VERSION.to_le_bytes());
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), host max wave, float bits, and whether the host GPU
-        // is NVIDIA (for `#2811` `USER_ZERO` & NVIDIA uniform handle path).
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        hash.update(&[u8::from(larp_shader::emit::host_amd())]);
-        hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
-        hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
-        if larp_shader::emit::ps_keep_waterfall_enabled() {
-            hash.update(b"ps_keep_waterfall");
-        }
-        if let Some(key) = larp_shader::emit::no_live_quads_key() {
-            hash.update(b"no_live_quads=");
-            hash.update(key.as_bytes());
-        }
-        hash.update(&[u8::from(larp_shader::emit::join_edges())]);
-        hash.update(&[u8::from(larp_shader::emit::postfx_grid_enabled())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
-    })
+        hash.update(&[0]);
+    }
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// Byte offset of raw DXIL bytes inside an encoded `VSH1` cache file:
@@ -267,24 +356,121 @@ pub(crate) fn host_shader_quad_masked_cached(container: &[u8]) -> Result<(HostSh
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// Unpromoted (`with_lists`) translation for shader replacements or lean >64-dword fallback.
+pub(crate) fn host_shader_with_lists_cached(
+    container: &[u8],
+    force_space0: bool,
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    if force_space0 {
+        let translate = |c: &[u8]| {
+            larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate_with_lists(c))
+                .map_err(|e| e.to_string())
+        };
+        translation(container, "shader-lists-s0.dxil", translate)
+    } else {
+        let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+        translation(container, "shader-lists.dxil", translate)
+    }
+}
+
+/// Unpromoted (`lean`) quad-mask pixel variant (`Whiskey` `host_shader_quad_unpromoted`),
+/// used when promoted multi-stage root signatures exceed 64 DWORDs.
+pub(crate) fn host_shader_quad_unpromoted_cached(
+    container: &[u8],
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_quad_masked_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-quad-mask-lean.dxil", translate)
+}
+
+/// Uncached translation of a console shader container with assumed root-constant
+/// user-data dwords (`Whiskey` `LARP_SHADER_SPECIALIZE`), returning the host
+/// shader, number of assumed reads folded, and branch-gating flag reports.
+pub(crate) fn host_shader_assuming(
+    container: &[u8],
+    assumed: &[(u32, u32)],
+) -> Result<(HostShader, u32, Vec<larp_shader::emit::FlagGate>), String> {
+    let _ = larp_shader::emit::flag_gates_lowered();
+    let (host, replaced) =
+        larp_shader::emit::translate_assuming(container, assumed).map_err(|e| e.to_string())?;
+    let gates = larp_shader::emit::flag_gates_lowered();
+    Ok((host, replaced, gates))
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<(HostShader, Option<PathBuf>), String> {
-    match CACHE.get() {
-        Some(cache) => cached(
+    let Some(cache) = CACHE.get() else {
+        return translate(container).map(|s| (s, None));
+    };
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    let rules = larp_shader::emit::rules_for(container);
+    let rv = rv_key();
+    if rv != RvKey::Off {
+        let flags = [u8::from(wave32), u8::from(diagnostics)];
+        let neutral_key = CacheKey::from_parts(
+            id,
+            VERSION_RV,
+            &[&rv_neutral_build()[..], &flags[..], &rules[..], container],
+        );
+        let neutral_path = cache.path_for(&neutral_key);
+        if neutral_path.is_file()
+            && let Some(bytes) = std::fs::read(&neutral_path).ok().filter(|b| !b.is_empty())
+            && let Some(shader) = decode(&bytes)
+        {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            RV_HITS.fetch_add(1, Ordering::Relaxed);
+            if rv == RvKey::Check {
+                let fresh = translate(container)?;
+                RV_CHECKED.fetch_add(1, Ordering::Relaxed);
+                if encode(&fresh) != bytes {
+                    RV_DIFFERED.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        path = %neutral_path.display(),
+                        "shader cache (LARP_CACHE_KEY_RV=check): neutral entry differed from fresh translation"
+                    );
+                    return Ok((fresh, None));
+                }
+            }
+            return Ok((shader, Some(neutral_path)));
+        }
+        let state = std::sync::atomic::AtomicU8::new(0);
+        let (shader, path) = cached(
             cache,
             id,
             build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            wave32,
+            diagnostics,
+            &rules,
             container,
-            translate,
-        ),
-        None => translate(container).map(|s| (s, None)),
+            |c: &[u8]| {
+                larp_shader::emit::rv_free_begin();
+                let made = translate(c);
+                let free = larp_shader::emit::rv_free_end() == Some(true);
+                state.store(if free { 1 } else { 2 }, Ordering::Relaxed);
+                made
+            },
+        )?;
+        match state.load(Ordering::Relaxed) {
+            1 => {
+                if disk_space_allows_write() {
+                    let encoded = encode(&shader);
+                    if cache.store_at(&neutral_path, &encoded).is_ok() {
+                        RV_KEPT.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            2 => {
+                RV_NOT_FREE.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+        return Ok((shader, path));
     }
+    cached(cache, id, build(), wave32, diagnostics, &rules, container, translate)
 }
 
 /// `diagnostics`: whether this build's translation of the container is one a
@@ -456,6 +642,13 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.global_samplers_mask);
     word(&mut out, u32::from(s.user_data_reg) | (u32::from(s.packed_t252) << 8));
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        word(&mut out, u32::from(d.root_slot));
+        word(&mut out, u32::from(d.table_param));
+        word(&mut out, d.entry);
+        word(&mut out, d.end);
+    }
     out
 }
 
@@ -545,12 +738,23 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let meta = r.word()?;
     let user_data_reg = (meta & 0xFF) as u8;
     let packed_t252 = (meta >> 8) & 1 != 0;
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(32));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok()?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            end: r.word()?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
         user_data,
         user_data_reg,
         packed_t252,
+        direct_constants,
         samplers,
         static_samplers,
         global_samplers_mask,
@@ -588,6 +792,7 @@ fn encoded_dxil_starts_at_fixed_dxil_offset() {
         lds_meetings: [0, 0],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     let enc = encode(&hs);
     let off = DXIL_OFFSET as usize;

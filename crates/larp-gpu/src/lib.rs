@@ -300,3 +300,8 @@ pub fn set_q3_indirect_split(on: bool) {
 pub fn q3_indirect_split() -> bool {
     indirect::q3_split()
 }
+
+/// Enables or disables Ultra GI temporal-resolve cache widening (`27-cnf-kittygasm` `39bdc67`).
+pub fn set_ultra_gi_reflections(on: bool) {
+    larp_shader::emit::set_host_ultra_gi_reflections(on);
+}

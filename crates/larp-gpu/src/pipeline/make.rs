@@ -4192,10 +4192,8 @@ fn amd_host() -> bool {
 
 fn warm_fingerprint() -> String {
     let mut h = blake3::Hasher::new();
-    for source in larp_shader::sources() {
-        h.update(&(source.len() as u64).to_le_bytes());
-        h.update(source.as_bytes());
-    }
+    h.update(&(larp_shader::SOURCES.len() as u64).to_le_bytes());
+    h.update(larp_shader::SOURCES.as_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(&[u8::from(amd_host())]);
     h.update(&driver_version().to_le_bytes());

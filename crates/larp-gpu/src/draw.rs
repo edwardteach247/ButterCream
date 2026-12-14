@@ -782,6 +782,8 @@ pub(crate) struct State {
     table_gen: [u64; 2],
     /// Monotonic per-bind-point counter bumped whenever `set_constants` mutates root constants.
     constants_gen: [u64; 2],
+    /// Per-list 2-way CLOCK memo of resolved `DirectConstant` root views (`Mangrove` `DirectMemo`).
+    direct: DirectMemo,
     /// Opt-in per-bind-point stage table-list fast-skip cache (allocated lazily
     /// only when `LARP_STAGE_CACHE_WAYS >= 1`, keeping `State` ~10 KiB leaner by default).
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
@@ -3342,6 +3344,154 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
 
 /// Where a draw reads the constants of a table's constant view
 /// ([`table_constants`]).
+/// `LARP_DIRECT_BUFFERS_HOST` (default ON whenever `LARP_DIRECT_BUFFERS` is active;
+/// `0`/`off`/`false` disables): binds live GPU host copies instead of stale CPU title
+/// memory for promoted buffer views (`Mangrove` `ROOT-VIEWS-FIX-1`).
+fn direct_buffers_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DIRECT_BUFFERS_HOST").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// `LARP_DIRECT_SRV_ALIGN`: `4` relaxes direct root-SRV alignment to 4 bytes; default `16`.
+fn direct_srv_align() -> u64 {
+    static ALIGN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ALIGN.get_or_init(|| {
+        if std::env::var("LARP_DIRECT_SRV_ALIGN").is_ok_and(|v| v.trim() == "4") {
+            4
+        } else {
+            16
+        }
+    })
+}
+
+const DIRECT_CBV_KEY: u32 = 1 << 30;
+const DIRECT_BUFFER_KEY: u32 = 1 << 31;
+
+fn aligned_direct_plan(
+    plan: larp_shader::emit::DirectPlan,
+    source: larp_shader::emit::DirectSource,
+    gpu: u64,
+    end: u32,
+    cbv: bool,
+) -> larp_shader::emit::DirectPlan {
+    if cbv && gpu % 256 != 0 && plan == larp_shader::emit::DirectPlan::InPlace {
+        larp_shader::emit::DirectPlan::Padded {
+            copy: u64::from(end),
+            on_card: source != larp_shader::emit::DirectSource::Cpu,
+        }
+    } else {
+        plan
+    }
+}
+
+fn direct_bytes(view: &View, end: u32) -> Option<(u64, u32)> {
+    match *view {
+        View::Constant(address, size) => Some((address, size)),
+        _ => crate::descriptor::host::buffer_range(view)
+            .map(|(address, len)| (address, len.min(u64::from(end)) as u32)),
+    }
+}
+
+fn direct_buffer_plan(
+    left: u64,
+    len: u64,
+    end: u32,
+    gpu: u64,
+    cbv: bool,
+    srv_align: u64,
+) -> Option<larp_shader::emit::DirectPlan> {
+    let end = u64::from(end);
+    let copy = len.min(end);
+    if copy == 0 || left < copy {
+        return None;
+    }
+    let aligned = gpu.is_multiple_of(if cbv { 256 } else { srv_align });
+    Some(if len >= end && left >= end && aligned {
+        larp_shader::emit::DirectPlan::InPlace
+    } else {
+        larp_shader::emit::DirectPlan::Padded { copy, on_card: true }
+    })
+}
+
+#[derive(Default)]
+struct DirectMemo {
+    list: (u64, u64),
+    generation: u64,
+    slots: Vec<DirectSlot>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DirectSlot {
+    tag: u64,
+    key: (u64, u32, u32),
+    answer: u64,
+}
+
+impl DirectSlot {
+    const NONE: u64 = u64::MAX;
+}
+
+const DIRECT_SLOTS: usize = 1024;
+
+impl DirectMemo {
+    fn get(&mut self, list: (u64, u64), key: (u64, u32, u32)) -> Option<Option<u64>> {
+        if self.list != list || self.generation == 0 {
+            self.list = list;
+            self.forget();
+        }
+        let set = Self::set(key);
+        let want = self.generation << 1;
+        let ways = self.slots.get_mut(set..set + 2)?;
+        let s = ways.iter_mut().find(|s| s.tag & !1 == want && s.key == key)?;
+        s.tag |= 1;
+        Some((s.answer != DirectSlot::NONE).then_some(s.answer))
+    }
+
+    fn put(&mut self, key: (u64, u32, u32), gpu: Option<u64>) {
+        if self.slots.is_empty() {
+            self.slots.resize(DIRECT_SLOTS, DirectSlot::default());
+        }
+        if self.generation == 0 {
+            self.forget();
+        }
+        let set = Self::set(key);
+        let generation = self.generation;
+        let ways = &mut self.slots[set..set + 2];
+        let cold = |s: &DirectSlot| (s.tag >> 1) != generation || s.tag & 1 == 0;
+        if cold(&ways[1]) {
+            ways[1] = ways[0];
+        } else if !cold(&ways[0]) {
+            ways.iter_mut().for_each(|s| s.tag &= !1);
+            return;
+        }
+        ways[0] = DirectSlot {
+            tag: generation << 1,
+            key,
+            answer: gpu.unwrap_or(DirectSlot::NONE),
+        };
+    }
+
+    fn forget(&mut self) {
+        self.generation += 1;
+    }
+
+    fn set((address, size, end): (u64, u32, u32)) -> usize {
+        let mut h = address.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (u64::from(size) << 32 | u64::from(end)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        ((h >> (64 - (DIRECT_SLOTS / 2).trailing_zeros())) as usize) * 2
+    }
+}
+
+/// The root views the host list has in place under its root signatures.
 enum Constants {
     /// In the heap view (`HostHeap::heap_view`), at this offset in units of
     /// 16 bytes: the card reads the fed heap's bytes where they are.
@@ -6589,6 +6739,7 @@ impl State {
             host_topology,
             table_gen,
             constants_gen,
+            direct,
             stage_bind_cache,
             last_indirect_sig,
             table_slab,
@@ -6758,6 +6909,7 @@ impl State {
         const_views.reuse();
         *null_const_slot = (0, 0);
         *fed_held_list = 0;
+        direct.forget();
         list_views.reuse();
         *last_list_view = (0, 0, 0);
         *tables_gone = false;
@@ -8360,6 +8512,155 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    /// `ROOT-VIEWS-FIX-1`: resolves a `DirectConstant` root view (`t<SLOT_DIRECT_BASE+k>`
+    /// or `b<SLOT_DIRECT_BASE+k>`), binding live GPU host copies for buffer views when
+    /// `LARP_DIRECT_BUFFERS_HOST` is enabled (default ON) to prevent stale-CPU geometry glitches.
+    fn direct_constants(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        d: larp_shader::emit::DirectConstant,
+        cbv: bool,
+    ) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param))
+        else {
+            return None;
+        };
+        let heap = match self.heaps[0] {
+            0 => return None,
+            h => crate::descriptor::heap(h as This),
+        };
+        let host = heap.host()?;
+        heap.index(table)?;
+        if d.entry >= entries_in(heap, table) {
+            return None;
+        }
+        let view = crate::descriptor::view(table + u64::from(d.entry) * 32)?;
+        if direct_buffers_host()
+            && !matches!(view, View::Constant(..))
+            && let Some(gpu) = self.direct_buffer_view(list, d, &view, cbv)
+        {
+            return gpu;
+        }
+        let (address, size) = direct_bytes(&view, d.end)?;
+        if address == 0 || size == 0 {
+            return None;
+        }
+        let key = (address, size, d.end | if cbv { DIRECT_CBV_KEY } else { 0 });
+        if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
+            return gpu;
+        }
+        let at = table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size);
+        let mut keep = !matches!(at, Some(Constants::Owned(..)));
+        let gpu = at
+            .and_then(|at| self.direct_place(list, d, at, address, size, cbv))
+            .map(|(gpu, snapshot)| {
+                keep &= !snapshot;
+                gpu
+            });
+        if keep {
+            self.direct.put(key, gpu);
+        }
+        gpu
+    }
+
+    fn direct_buffer_view(
+        &mut self,
+        list: &HostList,
+        d: larp_shader::emit::DirectConstant,
+        view: &View,
+        cbv: bool,
+    ) -> Option<Option<u64>> {
+        let (address, len) = crate::descriptor::host::buffer_range(view)?;
+        if address == 0 || len == 0 {
+            return Some(None);
+        }
+        let end = d.end;
+        let size = len.min(u64::from(end)) as u32;
+        let key = (address, size, end | DIRECT_BUFFER_KEY | if cbv { DIRECT_CBV_KEY } else { 0 });
+        if let Some(gpu) = self.direct.get(list.refresh_key(), key) {
+            return Some(gpu);
+        }
+        let (copy, at, _) = crate::descriptor::host::buffer_copy(view)?;
+        readable(
+            list,
+            ResourceType::Srv,
+            view,
+            None,
+            false,
+            &mut self.cast_use_dirty,
+            &mut self.cast_use,
+            &mut self.fed_held_list,
+        );
+        let gpu = copy.gpu(at);
+        let (gpu, keep) =
+            match direct_buffer_plan(copy.left(at), len, end, gpu, cbv, direct_srv_align()) {
+                Some(larp_shader::emit::DirectPlan::InPlace) => (Some(gpu), true),
+                Some(larp_shader::emit::DirectPlan::Padded { copy: bytes, .. }) => {
+                    let copied = list.card_constants_padded(&copy, at, bytes, u64::from(end));
+                    (copied, false)
+                }
+                None => (None, true),
+            };
+        if keep {
+            self.direct.put(key, gpu);
+        }
+        Some(gpu)
+    }
+
+    fn direct_place(
+        &mut self,
+        list: &HostList,
+        d: larp_shader::emit::DirectConstant,
+        at: Constants,
+        address: u64,
+        size: u32,
+        cbv: bool,
+    ) -> Option<(u64, bool)> {
+        use larp_shader::emit::{DirectPlan, DirectSource, direct_plan};
+        let (width, gpu, offset, source) = match at {
+            Constants::InHeap(units) => {
+                let buf = crate::heapfeed::card_buffer()?.0;
+                // SAFETY: live fed-heap card buffer.
+                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
+                (w, g, u64::from(units) * 16, DirectSource::Heap)
+            }
+            Constants::Card(raw, offset) => {
+                // SAFETY: borrowed D3D12 resource held alive by `list`.
+                let buf = unsafe { ID3D12Resource::from_raw_borrowed(&raw)? };
+                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
+                (w, g, offset, DirectSource::Card)
+            }
+            Constants::Scratch(raw, offset) => {
+                // SAFETY: borrowed list scratch buffer held alive by `list`.
+                let buf = unsafe { ID3D12Resource::from_raw_borrowed(&raw)? };
+                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
+                (w, g, offset, DirectSource::Cpu)
+            }
+            Constants::Owned(buf, offset) => {
+                // SAFETY: live D3D12 buffer owned by `at`.
+                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
+                (w, g, offset, DirectSource::Copied)
+            }
+        };
+        let end = u64::from(d.end);
+        let plan = direct_plan(source, width.saturating_sub(offset), size, d.end);
+        match aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), cbv) {
+            DirectPlan::InPlace => Some((gpu + offset, false)),
+            DirectPlan::Padded { copy, on_card: false } => {
+                let (gpu, to) = list.scratch(end)?;
+                // SAFETY: `end` bytes of list scratch memory held until list reset.
+                unsafe { std::ptr::write_bytes(to, 0, end as usize) };
+                list.defer_fill(to, address as *const u8, copy as usize, crate::host::StepFrom::FillTable);
+                Some((gpu, false))
+            }
+            DirectPlan::Padded { copy, on_card: true } => {
+                let shadow = self.memo.find_ref(address, u64::from(size), Asker::Constants)?;
+                list.card_constants_padded(shadow, address, copy, end).map(|gpu| (gpu, true))
+            }
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         self.invalidate_last_draw();
         self.bind_inner(list, p, compute, true)
@@ -8390,7 +8691,15 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
-        let pso_raw = p.pso.as_raw() as usize;
+        let variant = if compute && crate::pipeline::spec::mode() != crate::pipeline::spec::Mode::Off {
+            crate::pipeline::spec::Spec::choose(p, |slot, dword| {
+                self.user_value(true, slot, RootType::Constants, dword)
+            })
+        } else {
+            None
+        };
+        let active_pso = variant.map_or(&p.pso, |v| &v.pso);
+        let pso_raw = active_pso.as_raw() as usize;
         let root = p.root.as_raw() as usize;
         let bind_idx = usize::from(compute);
         // Heaps first: a root signature with directly indexed heaps must be
@@ -8444,7 +8753,10 @@ impl State {
             let changed_pipeline = self.host_pipeline != pso_raw;
             if changed_pipeline {
                 // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(&p.pso) };
+                unsafe { l.SetPipelineState(active_pso) };
+                if let Some(v) = variant {
+                    list.keep(&v.pso);
+                }
                 self.host_pipeline = pso_raw;
                 list.used_pipeline(p.name_id);
                 match p.depth_bias {
@@ -8896,6 +9208,21 @@ impl State {
             if !stage.root_cbvs.is_empty() {
                 let _zc = larp_tracy::zone_fine!("bind: root_cbvs");
                 for &(slot, param) in &stage.root_cbvs {
+                    if larp_shader::emit::is_direct_constant_slot(slot) {
+                        let gpu = plan
+                            .direct
+                            .iter()
+                            .find(|d| d.root_slot == slot)
+                            .and_then(|&d| self.direct_constants(list, compute, d, true))
+                            .filter(|gpu| gpu % 256 == 0)
+                            .or_else(crate::shadow::zeros);
+                        let Some(gpu) = gpu else {
+                            return false;
+                        };
+                        // SAFETY: an open list; live 256-byte aligned buffer or global zeros.
+                        unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                        continue;
+                    }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
@@ -8969,15 +9296,27 @@ impl State {
                     }
                 }
             }
-            const SPECIAL_SRV_MIN: u8 = larp_shader::emit::sites::SLOT_RTAS;
+            const SPECIAL_SRV_MIN: u8 = larp_shader::emit::SLOT_DIRECT_BASE;
             const RTAS_SLOT_END: u8 = larp_shader::emit::sites::SLOT_RTAS + larp_shader::emit::sites::RTAS_VIEWS;
             const _: () = assert!(larp_shader::emit::SLOT_MEMORY >= SPECIAL_SRV_MIN);
+            const _: () = assert!(larp_shader::emit::sites::SLOT_RTAS >= SPECIAL_SRV_MIN);
             if !stage.root_srvs.is_empty() {
             let _zs = larp_tracy::zone_fine!("bind: root_srvs");
             #[cfg(not(feature = "diagnostics"))]
             let mut srv_epochs: Option<(u64, u64)> = None;
             for &(slot, param) in &stage.root_srvs {
                 if slot >= SPECIAL_SRV_MIN {
+                    if larp_shader::emit::is_direct_constant_slot(slot) {
+                        let gpu = plan
+                            .direct
+                            .iter()
+                            .find(|d| d.root_slot == slot)
+                            .and_then(|&d| self.direct_constants(list, compute, d, false));
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
+                            return false;
+                        }
+                        continue;
+                    }
                     if slot == larp_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -8987,7 +9326,7 @@ impl State {
                         }
                         continue;
                     }
-                    if slot < RTAS_SLOT_END {
+                    if slot >= larp_shader::emit::sites::SLOT_RTAS && slot < RTAS_SLOT_END {
                         // Ours: the host top level of the structure view the shader's
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);

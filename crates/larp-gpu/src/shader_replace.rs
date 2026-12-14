@@ -918,12 +918,23 @@ fn nvidia_shadow_policy(
     NvidiaShadowPolicy::UseO3
 }
 
+/// Set by [`without_host`] for offline `translate --jobs N` determinism (`17-revive` `0ab3ed7`).
+static NO_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ensures [`apply`] never queries host GPU/driver state during offline batch translation.
+pub fn without_host() {
+    NO_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Reads NVIDIA driver/Blackwell metadata only if the host D3D12 device is
 /// already initialized (avoids mutating `HOST_MAX_WAVE` in offline `translate`, `#3238`).
 fn initialized_nvidia_shadow_info<T>(
     cell: &std::sync::OnceLock<Option<T>>,
     inspect: impl FnOnce(&T) -> (Option<u32>, bool),
 ) -> (Option<u32>, bool) {
+    if NO_HOST.load(std::sync::atomic::Ordering::Relaxed) {
+        return (None, false);
+    }
     match crate::host::initialized(cell) {
         Some(host) => inspect(host),
         None => (None, false),
@@ -981,6 +992,17 @@ fn skip_gated_mesh_foliage(hash: &str, stage: &str) -> bool {
     stage == "mesh"
         && matches!(hash, "89a622617919c92a" | "adc5c689b0552cc2" | "a6a6702e5c2a8ba9")
         && !mesh_foliage_enabled()
+}
+
+/// Whether `hash` of `stage` has an active replacement file (so `Shader::translated`
+/// translates with `SLOT_TABLES` lists instead of `DirectConstant` root views).
+pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
+    if skipped_by_filter(hash) || skip_gated_mesh_foliage(hash, stage) {
+        return false;
+    }
+    ReplacementHash::parse(hash)
+        .and_then(|h| file(h, stage))
+        .is_some()
 }
 
 /// Puts the replacement for program `hash` of `stage`, if the folder has a
@@ -1214,6 +1236,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         lds_meetings: [0; 2],
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
     };
     for p in &native.layout {
         match p.root {

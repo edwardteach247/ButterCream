@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+larp-core.workspace = true
 larp-deflate.workspace = true
 zlib-rs.workspace = true
 # Keys of the rules for single programs (`emit::by_hash`).
@@ -33,6 +34,19 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
 ] }
+
+[build-dependencies]
+# The digest of the sources the shader cache keys on (`build.rs`, `src_hash.rs`).
+blake3.workspace = true
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
+
+[dev-dependencies]
+# The tests of `src_hash.rs`.
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
 
 [features]
 # Host D3D12 pipeline checks (`emit::host`).

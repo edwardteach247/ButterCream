@@ -60,4 +60,6 @@
     0xf8f50ab85e7b10bb, // CS_DrawBatch
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo (#3531 / #2404)
     0xbad01f53f53248e5, // plane-shot LDS fault (#3531 / #2410)
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes: LDS[0] read at 0x6324 where v1=0 under EXEC only (`20-tequila`).
+    0xeb9a057a81d18c42,
 ]

@@ -32,7 +32,7 @@ param(
     [string]$Tool = "inventory",
     [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
     [string]$Mode = "maxfps",
-    [ValidateSet("release", "diag", "tracy")]
+    [ValidateSet("release", "diag", "tracy", "fast-rel", "diag-fast")]
     [string]$Profile = "release",
     [string]$Label = "profile",
     [string]$Tour = "",
@@ -384,22 +384,54 @@ if ($selectedTool -eq "auto") {
 
 # Pick build profile matching tool (gracefully falls back to bin\larp.exe in packaged tester zips)
 $effectiveProfile = $Profile
-if ($selectedTool -eq "cardtimes") { $effectiveProfile = "diag" }
+if ($selectedTool -eq "cardtimes") {
+    $effectiveProfile = if ($Profile -eq "diag-fast") { "diag-fast" } else { "diag" }
+}
 elseif ($selectedTool -eq "tracy") { $effectiveProfile = "tracy" }
 elseif ($selectedTool -eq "tester") { $effectiveProfile = "release" }
 
 $binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile $effectiveProfile
+if (-not $binDir -and $selectedTool -eq "cardtimes" -and $effectiveProfile -eq "diag") {
+    $binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile "diag-fast"
+}
 if (-not $binDir -and $selectedTool -eq "cardtimes") {
     # Packaged zips ship release bin\larp.exe which STILL supports LARP_CARD_TIMES=1!
     $binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile "release"
 }
 if (-not $binDir) {
     $hint = switch ($effectiveProfile) {
-        "diag"  { "cargo build --profile diag -p larp --features diagnostics" }
-        "tracy" { "cargo build --profile tracy -p larp --features tracy" }
-        default { "cargo build --release -p larp" }
+        "diag"      { "cargo build --profile diag -p larp --features diagnostics" }
+        "diag-fast" { "cargo build --profile diag-fast -p larp --features diagnostics" }
+        "fast-rel"  { "cargo build --profile fast-rel -p larp" }
+        "tracy"     { "cargo build --profile tracy -p larp --features tracy" }
+        default     { "cargo build --release -p larp" }
     }
     throw "Missing larp.exe in target\$effectiveProfile\ or bin\. Build first: $hint"
+}
+if ($effectiveProfile -in @("fast-rel", "diag-fast")) {
+    $seedSrc = Join-Path $repoRoot "target\release"
+    if (Test-Path -LiteralPath $seedSrc -PathType Container) {
+        foreach ($sub in @("D3D12", "fsr", "zrox")) {
+            $srcSub = Join-Path $seedSrc $sub
+            $dstSub = Join-Path $binDir $sub
+            if ((Test-Path -LiteralPath $srcSub -PathType Container) -and -not (Test-Path -LiteralPath $dstSub)) {
+                Copy-Item -LiteralPath $srcSub -Destination $dstSub -Recurse -Force
+            }
+        }
+        $srTarget = Join-Path $repoRoot "target\shader-replace"
+        $srDst = Join-Path $binDir "shader-replace"
+        if ((Test-Path -LiteralPath $srTarget -PathType Container) -and -not (Test-Path -LiteralPath $srDst)) {
+            cmd.exe /c "mklink /J `"$srDst`" `"$srTarget`"" | Out-Null
+        }
+        foreach ($pat in @("nvngx_*.dll", "sl.*.dll", "dxcompiler.dll", "dxil.dll", "SDL3.dll")) {
+            Get-ChildItem -LiteralPath $seedSrc -Filter $pat -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $dstDll = Join-Path $binDir $_.Name
+                if (-not (Test-Path -LiteralPath $dstDll -PathType Leaf)) {
+                    Copy-Item -LiteralPath $_.FullName -Destination $dstDll -Force
+                }
+            }
+        }
+    }
 }
 $exePath = Join-Path $binDir "larp.exe"
 $gameExe = Resolve-GameExe -RequestedDir $GameDir -RootDir $repoRoot

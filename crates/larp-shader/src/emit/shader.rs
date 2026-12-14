@@ -31,8 +31,9 @@ pub const GLOBAL_SAMPLER_SPACE: u32 = 2;
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] (fused `SLOT_META`):
 /// a raw buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps per view heap
 /// slot:
-/// - bits `0..26` ([`VIEW_STRIDE_BITS`]): bytes per element of the buffer view
+/// - bits `0..25` ([`VIEW_STRIDE_BITS`]): bytes per element of the buffer view
 ///   (0: none or not a buffer; console strides fit in 14 bits);
+/// - bit `26` ([`VIEW_CONSTANT`]): slot holds a constant buffer view (`CBV`);
 /// - bits `27..28` ([`VIEW_SHIFT_MASK`]): `(raw_view_shift >> 2)` in `0..3`
 ///   (`0, 4, 8, or 12` bytes by which a raw view begins before the console view);
 /// - bit `29` ([`VIEW_STRUCTURE`]): slot holds a host ray-tracing structure;
@@ -41,8 +42,11 @@ pub const GLOBAL_SAMPLER_SPACE: u32 = 2;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-/// Low bits of each [`SLOT_STRIDES`] dword holding the element stride (up to 128 MiB).
-pub const VIEW_STRIDE_BITS: u32 = (1 << 27) - 1;
+/// Low bits of each [`SLOT_STRIDES`] dword holding the element stride (up to 64 MiB).
+pub const VIEW_STRIDE_BITS: u32 = (1 << 26) - 1;
+/// Bit of [`SLOT_STRIDES`] (`SLOT_META`) marking a constant buffer view (`CBV`),
+/// preventing `s_buffer_load` from misinterpreting a live `T#` texture or null slot as a `V#` (`17-revive`).
+pub const VIEW_CONSTANT: u32 = 1 << 26;
 /// Bit position of the 2-bit `(shift >> 2)` field inside [`SLOT_STRIDES`] (`SLOT_META`).
 pub const VIEW_SHIFT_SHIFT: u32 = 27;
 /// Mask of the 2-bit `(shift >> 2)` field inside [`SLOT_STRIDES`] (`SLOT_META`).
@@ -116,6 +120,55 @@ pub const TABLE_SLOT_MASK: u32 = (1 << 28) - 1;
 pub const TABLE_SHIFT_SHIFT: u32 = 28;
 /// Bit 30 of a non-heap [`SLOT_TABLES`] word: marks a host ray-tracing structure slot.
 pub const TABLE_STRUCTURE: u32 = 1 << 30;
+
+/// `t<SLOT_DIRECT_BASE + k>` (or `b<SLOT_DIRECT_BASE + k>` with `LARP_DIRECT_CBV`) in
+/// [`ROOT_CBV_SPACE`]: a root view the host binds directly at the constants/bytes of a
+/// table view read only at fixed offsets (`Mangrove` / `larpcity/larp #3458`).
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// How many [`SLOT_DIRECT_BASE`] slots a single stage may take.
+pub const MAX_DIRECT_SLOTS: u8 = 16;
+
+/// Whether root SRV/CBV `slot` is a direct table-view slot ([`SLOT_DIRECT_BASE`]).
+pub const fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
+}
+
+/// Where the bytes a root SRV/CBV of a table's constant view reads lie (`larp-gpu`'s
+/// `crate::draw::Constants`), for [`direct_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectSource {
+    Heap,
+    Card,
+    Copied,
+    Cpu,
+}
+
+/// How a root view of a table's constant view reads `end` bytes ([`direct_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectPlan {
+    InPlace,
+    Padded { copy: u64, on_card: bool },
+}
+
+/// How a root SRV of a table's constant view of `size` bytes reads `end` bytes,
+/// `room` of them in its buffer from the view's first (`Mangrove` `DirectConstant`).
+pub fn direct_plan(source: DirectSource, room: u64, size: u32, end: u32) -> DirectPlan {
+    let (size, end) = (u64::from(size), u64::from(end));
+    let readable = match source {
+        DirectSource::Heap => room,
+        DirectSource::Card | DirectSource::Copied | DirectSource::Cpu => {
+            room.min(size.next_multiple_of(256))
+        }
+    };
+    if end <= readable {
+        DirectPlan::InPlace
+    } else {
+        DirectPlan::Padded {
+            copy: size.min(end),
+            on_card: source != DirectSource::Cpu,
+        }
+    }
+}
 
 /// The bit of a constant view's dword in a table's list ([`SLOT_TABLES`])
 /// that says its constants lie in title memory the card reads in place.
@@ -519,12 +572,23 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
         };
         let counter = if group > 64 {
-            self.lds_dwords = 1;
-            Some((self.lds(), 0, mode))
+            if self.lds_dwords >= 8192 {
+                return Err("lane pairs: group shared memory full");
+            }
+            let (lds, slot) = if self.lds.is_some() {
+                let arr = self.m.array(1, self.t.i32);
+                self.lds_dwords += 1;
+                (self.m.global("pairs", arr, 3), 0)
+            } else {
+                let slot = self.lds_dwords;
+                self.lds_dwords += 1;
+                (self.lds(), slot)
+            };
+            Some((lds, slot, mode))
         } else {
             None
         };
@@ -545,6 +609,14 @@ impl Shader {
         let g = self.m.global("lds", arr, 3);
         self.lds = Some(g);
         g
+    }
+
+    /// Updates `@lds` and every GEP referencing it if `lds_dwords` grew after `@lds` was first
+    /// materialized (e.g., per-site dedicated exchange slots from `alloc_exchange_slot`).
+    pub fn sync_lds_size(&mut self) {
+        if let Some(g) = self.lds {
+            self.m.resize_global_array(g, self.lds_dwords);
+        }
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -853,6 +925,34 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_as(block, index, sampler, nonuniform, props, super::heap_first_lane())
+    }
+
+    /// [`Self::heap_handle`], with `first_lane` for `LARP_HEAP_FIRST_LANE`
+    /// (`05-larp-dilih`, default ON on AMD Windows only): wraps non-constant
+    /// uniform pixel heap indices in `waveReadLaneFirst.i32` (op 118) before
+    /// the clamp so `amdxc64` sees a scalar index.
+    fn heap_handle_as(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        first_lane: bool,
+    ) -> V {
+        let index = if first_lane
+            && self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -979,9 +1079,41 @@ impl Shader {
         self.m.set_threads(self.threads);
         self.m
             .set_cap_heap_handle_hoist(self.pixel && super::cap_handle_hoist_on());
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
-        if passes != 0 {
-            self.m.optimise(passes);
+        let mut passes = super::shader_opt()
+            & (super::bitcode::opt::MODULE | super::bitcode::opt::GUARDED_FACTS);
+        let is_compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        // `JUMPS` (`17-revive` / `Edynu`) runs on compute shaders by default unless `JUMPS_ALL` is set.
+        if !is_compute && super::shader_opt() & super::bitcode::opt::JUMPS_ALL == 0 {
+            passes &= !super::bitcode::opt::JUMPS;
+        }
+        let assumed = super::lower::user_data_assumed();
+        if !assumed.is_empty() {
+            super::lower::note_assumed_reads(self.m.assume_user_dwords(&assumed));
+        }
+        // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
+        // helper lanes (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna` `171fe5e0`).
+        let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
+        if passes != 0 || helpers {
+            if passes != 0
+                && super::shader_d2()
+                && super::by_hash::opt_passes_of(super::by_hash::current_hash()).is_none()
+            {
+                passes |= super::bitcode::opt::D2;
+            }
+            let ctx = super::bitcode::opt::OptContext {
+                is_compute,
+                is_mesh: self.mesh.is_some(),
+                pixel_stage: self.pixel,
+                threads: self.threads,
+                wave_size: self.wave_size,
+                host_wave: if super::host_uses_wave32() { 32 } else { 64 },
+                title_lds_dwords: self.lds_dwords,
+                total_lds_dwords: self.lds_dwords,
+            };
+            self.m.optimise_with(passes, &ctx);
+            if super::lower::flag_gates_wanted() {
+                super::lower::note_flag_gates(self.m.flag_gates());
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1274,12 +1406,22 @@ impl Shader {
         // running `-hlsl-dxilload` .. `-hlsl-dxilfinalize` .. `-hlsl-dxilemit`
         // so DXC recomputes the exact post-optimization flags (e.g. dropping
         // `INT64` when instcombine narrows 64-bit shifts to 32-bit).
-        const DXC_DERIVABLE_FLAGS: u64 = flags::DOUBLES
+        // Keep `UseNativeLowPrecision` (`1 << 23`, part of `NATIVE_16BIT`) in `initial_flags`
+        // because `-hlsl-dxilfinalize` treats `1 << 23` as an opt-in compiler mode flag
+        // (without it, DXC lowers `half`/`i16` as min-precision and rejects `bitcast i16 <-> half`).
+        const DXC_DERIVABLE_FLAGS: u64 = flags::RAW_BUFFERS
+            | flags::DOUBLES
             | flags::TYPED_UAV_LOADS
+            | flags::ROVS
             | flags::WAVE_OPS
             | flags::INT64
+            | flags::BARYCENTRICS
+            | (1 << 5)
+            | flags::RAYTRACING_TIER_1_1
             | flags::ATOMIC_TYPED64
-            | flags::ATOMIC_HEAP64;
+            | flags::ATOMIC_HEAP64
+            | flags::RESOURCE_HEAP
+            | flags::SAMPLER_HEAP;
         let dxc_active = super::dxc_opt::active();
         let initial_flags = if dxc_active {
             self.flags & !DXC_DERIVABLE_FLAGS
@@ -1374,7 +1516,11 @@ impl Shader {
         }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
-        self.m.single_latches();
+        // On native Windows AMD D3D12 (`host_native_amd`), skip extra multi-latch
+        // unification blocks (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna`).
+        self.m.single_latches(!super::host_native_amd());
+        // Opt-in DXC-style loop structurization for Linux/vkd3d-proton (`Whiskey`, `LARP_LOOP_SHAPE=1`).
+        self.m.shape_loops();
         let mut bitcode = self.m.write();
         let mut dxil_header = [0u8; 24];
         dxil_header[0..4].copy_from_slice(&(kind << 16 | 0x66).to_le_bytes());
@@ -1431,7 +1577,10 @@ impl Shader {
                 features |= 0x2_0000;
             }
             if self.flags & flags::NATIVE_16BIT != 0 {
-                features |= 0x4_0000;
+                // `flags::NATIVE_16BIT` sets both `UseNativeLowPrecision` (1 << 23 -> 0x4_0000)
+                // and `LowPrecisionPresent` (1 << 5 -> 0x10 = SHADER_FEATURE_MINIMUM_PRECISION);
+                // `dxil.dll` checks both bits in `SFI0`.
+                features |= 0x4_0000 | 0x10;
             }
             if self.flags & flags::RESOURCE_HEAP != 0 {
                 features |= 0x200_0000;

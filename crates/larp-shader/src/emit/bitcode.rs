@@ -8,8 +8,15 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod d2;
+mod latency;
+mod legacy;
+mod loops;
 pub mod opt;
 mod pairs;
+mod remat;
+mod sink;
+mod spec;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -119,6 +126,8 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// Internal and written: a per-invocation variable (`init` is undef).
+    private: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -305,6 +314,9 @@ pub(crate) struct Module {
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
     strict_outputs: Vec<u32>,
+    /// Individual instruction indices forced IEEE-strict (no `fast` flags, no FMad contraction),
+    /// e.g. split `v_fma*_f32` (`LARP_FMA_SPLIT`) under `FAST_FP`.
+    strict_insts: Vec<u32>,
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
     allow_fmad_contract: bool,
@@ -584,8 +596,19 @@ impl Module {
     ///   expected `±Inf` values (e.g. `log2(0.0) * 0.25 -> exp2(-Inf) = 0.0`
     ///   in `PS_FoamIntensity`, or `1.0 / 0.0` in `ShallowWaterSim`) are never
     ///   poisoned by LLVM `ninf`/`nnan`.
+    pub(super) fn keep_strict(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.strict_insts.push(i);
+        }
+    }
+
     pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
+        for &i in &self.strict_insts {
+            if let Some(slot) = strict.get_mut(i as usize) {
+                *slot = true;
+            }
+        }
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
             if let V::Inst(idx) = v
@@ -732,8 +755,21 @@ impl Module {
             ptr,
             space,
             init: None,
+            private: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// A per-invocation variable (an internal, written global), first undefined.
+    pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
+        let undef = self.undef(ty);
+        let V::Const(u) = undef else { unreachable!() };
+        let g = self.global(name, ty, 0);
+        if let V::Global(n) = g {
+            self.globals[n as usize].init = Some(u);
+            self.globals[n as usize].private = true;
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -827,6 +863,22 @@ impl Module {
 
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
+        // Only scalar i32 identities (`09-darner` `698373f4`). Do not change signed
+        // zero, NaNs, division, out-of-range shifts or floating point precision.
+        // Keep explicit additions, including row zero + USER_ZERO on NVIDIA.
+        if matches!(self.types[ty.0 as usize], TypeDef::Int(32)) {
+            let (x, y) = (self.int_value(a), self.int_value(b));
+            match (op, x, y) {
+                (Bin::Or | Bin::Xor | Bin::Sub | Bin::Shl | Bin::LShr | Bin::AShr, _, Some(0))
+                | (Bin::Mul, _, Some(1))
+                | (Bin::And, _, Some(-1)) => return a,
+                (Bin::Or | Bin::Xor, Some(0), _)
+                | (Bin::Mul, Some(1), _)
+                | (Bin::And, Some(-1), _) => return b,
+                (Bin::And | Bin::Or, _, _) if a == b => return a,
+                _ => {}
+            }
+        }
         self.push(block, ty, Op::Bin(op, a, b))
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
@@ -837,10 +889,28 @@ impl Module {
         self.push(block, t, Op::Cmp(pred, a, b))
     }
     pub fn select(&mut self, block: usize, c: V, t: V, f: V) -> V {
+        if t == f {
+            return t;
+        }
+        if let Some(value) = self.int_value(c) {
+            return if value & 1 != 0 { t } else { f };
+        }
         let ty = self.type_of(t);
         self.push(block, ty, Op::Select(c, t, f))
     }
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
+        // Extracting the same component of an immutable SSA result twice
+        // in one block is redundant. Keep reuse local to limit live ranges.
+        if matches!(agg, V::Inst(_)) {
+            for &id in self.blocks[block].body.iter().rev().take(8) {
+                if let Op::Extract(v, lane) = &self.insts[id as usize].op
+                    && *v == agg
+                    && *lane == index
+                {
+                    return V::Inst(id);
+                }
+            }
+        }
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
             TypeDef::Array(_, t) => *t,
@@ -912,6 +982,116 @@ impl Module {
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
+    }
+
+    pub fn last_inst_id(&self, b: usize) -> u32 {
+        *self.blocks[b].body.last().expect("block has an instruction")
+    }
+
+    /// Resizes an array global (such as `@lds`) to `new_len` elements and updates every
+    /// `getelementptr` referencing it to the new array type (`05-larp-dilih` `#355`).
+    pub fn resize_global_array(&mut self, global: V, new_len: u32) {
+        let V::Global(gi) = global else {
+            panic!("resize_global_array of a non-global");
+        };
+        let old_ty = self.globals[gi as usize].ty;
+        let space = self.globals[gi as usize].space;
+        let TypeDef::Array(old_len, elem) = self.types[old_ty.0 as usize] else {
+            panic!("resize_global_array of a non-array global");
+        };
+        if old_len == new_len {
+            return;
+        }
+        let new_ty = self.array(new_len, elem);
+        let new_ptr = self.ptr_in(new_ty, space);
+        self.globals[gi as usize].ty = new_ty;
+        self.globals[gi as usize].ptr = new_ptr;
+        for inst in &mut self.insts {
+            if let Op::Gep(ty, base, _) = &mut inst.op
+                && *base == global
+            {
+                *ty = new_ty;
+            }
+        }
+    }
+
+    /// Drops redundant trailing barriers of dedicated per-site exchange slots (`05-larp-dilih`
+    /// `#355`, `LARP_EXCHANGE_OPT`): when every CFG path from after the trailing barrier back to
+    /// the site's first LDS store already crosses at least one permanent group barrier (such as a
+    /// shader `s_barrier` or another exchange's leading barrier), the trailing barrier is unneeded.
+    pub fn prune_trailing_barriers(&mut self, candidates: &[(usize, u32, u32)]) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(&barrier_fn) = self.func_ids.get("dx.op.barrier") else {
+            return;
+        };
+        let cand_set: HashSet<u32> = candidates.iter().map(|&(_, _, trail)| trail).collect();
+        let waits = |id: u32| -> bool {
+            matches!(&self.insts[id as usize].op, Op::Call(f, args) if *f == barrier_fn
+                && args.get(1).and_then(|&m| self.int_value(m)).is_some_and(|mode| mode & 1 != 0))
+        };
+        let is_perm_barrier = |id: u32| -> bool { !cand_set.contains(&id) && waits(id) };
+        let block_has_perm: Vec<bool> = self
+            .blocks
+            .iter()
+            .map(|blk| blk.body.iter().any(|&id| is_perm_barrier(id)))
+            .collect();
+        let mut drop = HashSet::new();
+        let mut visited = vec![false; self.blocks.len()];
+        let mut stack = Vec::new();
+        for &(start_b, store_id, trail_id) in candidates {
+            if !waits(trail_id) || !matches!(self.insts[store_id as usize].op, Op::Store(..)) {
+                continue;
+            }
+            let body = &self.blocks[start_b].body;
+            let Some(trail_pos) = body.iter().position(|&id| id == trail_id) else {
+                continue;
+            };
+            let Some(store_pos) = body.iter().position(|&id| id == store_id) else {
+                continue;
+            };
+            if body[trail_pos + 1..].iter().any(|&id| is_perm_barrier(id)) {
+                drop.insert(trail_id);
+                continue;
+            }
+            let perm_before_store = body[..store_pos].iter().any(|&id| is_perm_barrier(id));
+            visited.fill(false);
+            stack.clear();
+            for &succ in &*successors(self.blocks[start_b].term) {
+                if !visited[succ] {
+                    visited[succ] = true;
+                    stack.push(succ);
+                }
+            }
+            let mut hazard = false;
+            while let Some(u) = stack.pop() {
+                if u == start_b {
+                    if !perm_before_store {
+                        hazard = true;
+                        break;
+                    }
+                    continue;
+                }
+                if block_has_perm[u] {
+                    continue;
+                }
+                for &succ in &*successors(self.blocks[u].term) {
+                    if !visited[succ] {
+                        visited[succ] = true;
+                        stack.push(succ);
+                    }
+                }
+            }
+            if !hazard {
+                drop.insert(trail_id);
+            }
+        }
+        if !drop.is_empty() {
+            for blk in &mut self.blocks {
+                blk.body.retain(|id| !drop.contains(id));
+            }
+        }
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -1046,15 +1226,70 @@ impl Module {
     /// loops leaving both to a return and to the code after them wrong, and
     /// the NVIDIA Linux driver crashed compiling what it made of them; the
     /// module is not reshaped for those builds.
-    pub fn single_latches(&mut self) {
+    /// Whether `v` (an `f32` value) is provably non-negative with positive sign bit
+    /// (never `-0.0` or negative; `11-larp-rtx` `da1ab2b0`).
+    pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return !k.is_nan() && k.is_sign_positive();
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Select(_, x, y) => {
+                self.is_provably_nonneg_f32(*x, next) && self.is_provably_nonneg_f32(*y, next)
+            }
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(6) // FAbs clears sign bit
+            }
+            _ => false,
+        }
+    }
+
+    pub fn single_latches(&mut self, unify: bool) {
         let analysis = self.analyze();
         let split = self.split_shared_latches(&analysis.0, &analysis.2);
-        if split {
-            let analysis = self.analyze();
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
-        } else {
-            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+        if unify {
+            if split {
+                let analysis = self.analyze();
+                self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+            } else {
+                self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+            }
         }
+    }
+
+    /// On native Windows AMD D3D12, a pixel shader with no whole-quad ops
+    /// never runs helper lanes (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna` `171fe5e0`).
+    /// Folds `dx.op.isHelperLane` (221) to `false` (`and false, false`) so FOLD/DEAD
+    /// eliminate helper-lane waterfalls and re-scalarize loads behind them.
+    pub fn helpers_never_run(&mut self) -> usize {
+        const QUADS: [i64; 14] = [60, 61, 64, 81, 83, 84, 85, 86, 122, 123, 174, 175, 222, 255];
+        const IS_HELPER_LANE: i64 = 221;
+        let mut calls = Vec::new();
+        for (i, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else { continue };
+            if !self.funcs[*f as usize].name.starts_with("dx.op.") {
+                continue;
+            }
+            match args.first().and_then(|&a| self.int_value(a)) {
+                Some(IS_HELPER_LANE) => calls.push(i),
+                Some(k) if QUADS.contains(&k) => return 0,
+                _ => {}
+            }
+        }
+        let no = self.bool(false);
+        for &i in &calls {
+            self.insts[i].op = Op::Bin(Bin::And, no, no);
+        }
+        calls.len()
     }
 
     /// A block that branches back to two loop headers (the inner loop's,
@@ -1303,7 +1538,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.private), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
@@ -1693,17 +1928,17 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset after its length word.
     stack: Vec<(u32, usize)>,
 }
 
 impl Writer {
     fn with_capacity(words: usize) -> Self {
         Self {
-            words: Vec::with_capacity(words),
+            bytes: Vec::with_capacity(words * 4),
             cur: 0,
             bits: 0,
             stack: Vec::with_capacity(4),
@@ -1721,7 +1956,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1743,7 +1978,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -1760,15 +1995,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.bytes.extend_from_slice(&0u32.to_le_bytes());
+        self.stack.push((width, self.bytes.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = ((self.bytes.len() - start) / 4) as u32;
+        self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -1797,11 +2033,7 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        let mut out = Vec::with_capacity(self.words.len() * 4);
-        for &w in &self.words {
-            out.extend_from_slice(&w.to_le_bytes());
-        }
-        out
+        self.bytes
     }
 }
 
@@ -1810,7 +2042,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn writer_record_bytes_and_finish_match_reference() {
+    fn writer_record_bytes_matches_record() {
         let payloads: &[(&[u64], &[u8])] = &[
             (&[], b""),
             (&[], b"dxil-ms-dx"),
@@ -1834,10 +2066,33 @@ mod tests {
             ops.extend(bytes.iter().map(|&b| u64::from(b)));
             w_ref.record(6, &ops);
             w_ref.exit();
-            w_ref.align();
-            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            assert_eq!(got, expected);
+            assert_eq!(got, w_ref.finish());
         }
+    }
+
+    #[test]
+    fn writer_preserves_nested_block_lengths_and_tail_padding() {
+        let mut writer = Writer::default();
+        writer.bytes(b"BC\xc0\xde");
+        writer.enter(8, 3);
+        writer.record(2, &[0, 31, 32, u64::MAX]);
+        writer.enter(12, 4);
+        writer.record_bytes(6, &[7], b"dx.op");
+        writer.exit();
+        writer.record(4, &[17, 63, 64]);
+        writer.exit();
+        writer.emit(5, 3);
+
+        assert_eq!(
+            writer.finish(),
+            [
+                0x42, 0x43, 0xc0, 0xde, 0x21, 0x0c, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00,
+                0x13, 0x08, 0xe0, 0x03, 0x83, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0x27, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x63,
+                0x18, 0x07, 0x39, 0xe0, 0x83, 0x1b, 0xbc, 0x03, 0x3c, 0x00, 0x00, 0x23,
+                0x86, 0xe8, 0x0f, 0x40, 0x01, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
+            ],
+        );
     }
 
     #[test]
@@ -1888,7 +2143,7 @@ mod tests {
         m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
-        m.single_latches();
+        m.single_latches(true);
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
