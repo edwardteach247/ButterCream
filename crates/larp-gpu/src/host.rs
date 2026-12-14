@@ -1337,7 +1337,7 @@ fn copy_submit_worker() {
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
-                            at: send.copy.base(),
+                            at: send.copy.base() + send.at,
                             len: send.len,
                         });
                         if send.tail > 0
@@ -1412,7 +1412,7 @@ fn copy_submit_worker() {
                             to: &send.copy.buffer,
                             from: &send.upload,
                             offset: send.offset,
-                            at: send.copy.base(),
+                            at: send.copy.base() + send.at,
                             len: send.len,
                         });
                         if send.tail > 0
@@ -11721,7 +11721,7 @@ impl Host {
                                 to: &send.copy.buffer,
                                 from: &send.upload,
                                 offset: send.offset,
-                                at: send.copy.base(),
+                                at: send.copy.base() + send.at,
                                 len: send.len,
                             });
                             if send.tail > 0
@@ -11803,7 +11803,7 @@ impl Host {
                                 to: &send.copy.buffer,
                                 from: &send.upload,
                                 offset: send.offset,
-                                at: send.copy.base(),
+                                at: send.copy.base() + send.at,
                                 len: send.len,
                             });
                             if send.tail > 0
@@ -11865,7 +11865,7 @@ impl Host {
                                 to: &send.copy.buffer,
                                 from: &send.upload,
                                 offset: send.offset,
-                                at: send.copy.base(),
+                                at: send.copy.base() + send.at,
                                 len: send.len,
                             });
                             if send.tail > 0
@@ -12166,7 +12166,7 @@ impl Host {
                                 to: &send.copy.buffer,
                                 from: &send.upload,
                                 offset: send.offset,
-                                at: send.copy.base(),
+                                at: send.copy.base() + send.at,
                                 len: send.len,
                             });
                             if send.tail > 0
@@ -12247,7 +12247,7 @@ impl Host {
                                 to: &send.copy.buffer,
                                 from: &send.upload,
                                 offset: send.offset,
-                                at: send.copy.base(),
+                                at: send.copy.base() + send.at,
                                 len: send.len,
                             });
                             if send.tail > 0
@@ -12309,7 +12309,7 @@ impl Host {
                                 to: &send.copy.buffer,
                                 from: &send.upload,
                                 offset: send.offset,
-                                at: send.copy.base(),
+                                at: send.copy.base() + send.at,
                                 len: send.len,
                             });
                             if send.tail > 0
@@ -12398,7 +12398,7 @@ impl Host {
                 }
                 list.CopyBufferRegion(
                     &send.copy.buffer,
-                    send.copy.base(),
+                    send.copy.base() + send.at,
                     &send.upload,
                     send.offset,
                     send.len,
@@ -12488,7 +12488,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: send.copy.base(),
+                    at: send.copy.base() + send.at,
                     len: send.len,
                     upload_guard: None,
                 });
@@ -12542,7 +12542,7 @@ impl Host {
                 cmd.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base(), &send.upload, send.offset, send.len);
+                    cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + send.at, &send.upload, send.offset, send.len);
                     if send.tail > 0
                         && let Some(z) = self.zeros()
                     {
@@ -24274,12 +24274,13 @@ impl Host {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 crate::screenshot::record(self, list, &back, format, mode)
             });
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            // The layer's panel over the frame, if one shows (transitions directly
+            // from `state` to `RENDER_TARGET` when blended, skipping `COPY_DEST`).
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record(self, list, &back, &mut state, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
@@ -24294,7 +24295,7 @@ impl Host {
                 )]);
                 copy.hold(Box::new(sharpened));
             }
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             if !pq_live {
                 crate::cardzones::layer_close(list);
             }

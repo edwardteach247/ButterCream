@@ -294,6 +294,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEPT_OVER_DROP",
     "LARP_FG_LOOK",
     "LARP_FG_VSYNC",
+    "LARP_MIMALLOC_PURGE_MS",
+    "LARP_UNBUILT",
+    "LARP_OBJECT_PAGES",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [

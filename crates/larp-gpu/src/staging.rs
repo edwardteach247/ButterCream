@@ -183,6 +183,14 @@ impl Staging {
         }
     }
 
+    /// Records an additional queued send sharing the same cut piece of `arena`,
+    /// keeping `usage.waiting` balanced when [`Staging::taken`] runs once per send.
+    pub(crate) fn shared(&mut self, arena: Option<usize>) {
+        if let Some(i) = arena {
+            self.arenas[i].as_mut().unwrap().usage.waiting += 1;
+        }
+    }
+
     /// Returns the underlying upload buffer of `arena` without cloning COM refcounts.
     #[inline]
     pub(crate) fn arena_buffer(&self, arena: usize) -> Option<&ID3D12Resource> {

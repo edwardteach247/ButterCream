@@ -1151,12 +1151,14 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     }
 
     /// Records `picture` (RGBA rows `pitch` bytes apart, `size` pixels)
-    /// blended over `back` (a copy destination, left so) at `at`.
+    /// blended over `back` (tracking and leaving its resource state in
+    /// `D3D12_RESOURCE_STATE_RENDER_TARGET` to avoid redundant round-trips).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         host: &Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         (width, height): (u32, u32),
         picture: &ID3D12Resource,
@@ -1182,7 +1184,10 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            if *state != D3D12_RESOURCE_STATE_RENDER_TARGET {
+                list.ResourceBarrier(&[transition(back, *state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                *state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            }
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
@@ -1199,7 +1204,6 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             list.RSSetScissorRects(&[rect]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
             list.DrawInstanced(3, 1, 0, 0);
-            list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
         true
     }
@@ -1353,15 +1357,16 @@ mod copy {
         })
     }
 
-    /// Records into `list` the copies of the panels shown into `back` (in
-    /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
-    /// recorded.
+    /// Records into `list` the panels shown onto `back` (tracking its current
+    /// resource state via `state` so blended panels transition directly to
+    /// `RENDER_TARGET` without redundant `COPY_DEST` round-trips), drawing a
+    /// panel first if it changed. Returns the buffers read from, which the
+    /// caller keeps until the list has run; `None` if nothing was recorded.
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
@@ -1370,7 +1375,7 @@ mod copy {
         let buffers: Vec<Held> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .filter_map(|&place| record_one(host, list, back, state, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1381,6 +1386,7 @@ mod copy {
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
@@ -1441,9 +1447,9 @@ mod copy {
                 let need = pitch * u64::from(picture.height);
                 let Some(slot) = d.take_slot(host, need) else {
                     return if d.blend {
-                        blended(host, list, back, format, width, height, d, place)
+                        blended(host, list, back, state, format, width, height, d, place)
                     } else {
-                        copied(list, back, width, height, d, place)
+                        copied(list, back, state, width, height, d, place)
                     };
                 };
                 // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
@@ -1462,16 +1468,16 @@ mod copy {
                 d.number = number;
                 d.inset = 0;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return blended(host, list, back, state, format, width, height, d, place);
             }
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let need = pitch * u64::from(picture.height);
             let Some(slot) = d.take_slot(host, need) else {
                 return if d.blend {
-                    blended(host, list, back, format, width, height, d, place)
+                    blended(host, list, back, state, format, width, height, d, place)
                 } else {
-                    copied(list, back, width, height, d, place)
+                    copied(list, back, state, width, height, d, place)
                 };
             };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1492,14 +1498,15 @@ mod copy {
             d.blend = false;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
+            return blended(host, list, back, state, format, width, height, d, place);
         }
-        copied(list, back, width, height, d, place)
+        copied(list, back, state, width, height, d, place)
     }
 
     fn copied(
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
         width: u32,
         height: u32,
         d: &Drawn,
@@ -1541,18 +1548,26 @@ mod copy {
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
         };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at (x, y); the caller keeps the buffer until
-        // the list has run.
-        unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+        // SAFETY: an open list; the back buffer is transitioned to copy destination
+        // if needed and holds the footprint at (x, y); the caller keeps the buffer
+        // until the list has run.
+        unsafe {
+            if *state != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.ResourceBarrier(&[crate::host::transition(back, *state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                *state = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
+            list.CopyTextureRegion(&to, x, y, 0, &from, None);
+        }
         Some(Held(Arc::clone(slot)))
     }
 
     /// The painted picture in `d`, blended over the middle or corner of the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        state: &mut D3D12_RESOURCE_STATES,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
@@ -1568,7 +1583,7 @@ mod copy {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
+        super::blend::draw(host, list, back, state, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
             .then(|| Held(Arc::clone(slot)))
     }
 }

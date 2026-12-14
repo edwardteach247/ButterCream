@@ -389,12 +389,43 @@ impl Drop for Made {
     }
 }
 
+/// Per-pipeline completion notifier (`32-tequesta` `1df825a`, GPL-3.0):
+/// finishing a pipeline wakes only threads waiting on that specific pipeline
+/// instead of thundering-herding every thread waiting on any other pipeline.
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+}
+
+impl Completion {
+    const fn new() -> Self {
+        Self { lock: Mutex::new(()), done: Condvar::new() }
+    }
+
+    fn notify(&self) {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.done.notify_all();
+    }
+
+    fn wait(&self, started: Instant, budget: Duration, mut ready: impl FnMut() -> bool) {
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !ready() {
+            let rest = budget.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = self.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Box<[Arc<Shader>]>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     made: Made,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state).
     key: InlineKey,
     /// Last frame a draw or dispatch bound this pipeline (`u64::MAX` = never used).
@@ -545,6 +576,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: Made::new(),
+            completion: Completion::new(),
             key,
             last_used: AtomicU64::new(u64::MAX),
             pressed: AtomicBool::new(false),
@@ -582,6 +614,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: Made::new(),
+            completion: Completion::new(),
             key,
             last_used: AtomicU64::new(u64::MAX),
             pressed: AtomicBool::new(false),
@@ -629,13 +662,13 @@ impl Pending {
                 "pipeline: not made, the driver's compiler crashed on it before (LARP_WARM_BAD=0: the list is unread)"
             );
             let _ = self.made.set(None);
-            notify_done();
+            self.completion.notify();
             return;
         }
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
-            notify_done();
+            self.completion.notify();
             return;
         }
         let host = || {
@@ -717,7 +750,7 @@ impl Pending {
             if manifest_skip {
                 super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
             }
-            notify_done();
+            self.completion.notify();
             return;
         }
         let made = warmed.unwrap();
@@ -737,7 +770,7 @@ impl Pending {
                     "pipeline: refused for want of memory, to be made again"
                 );
             }
-            notify_done();
+            self.completion.notify();
             return;
         }
         if self.out_of_memory.load(Ordering::Relaxed) != 0 && made.is_some() {
@@ -766,7 +799,7 @@ impl Pending {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
         }
-        notify_done();
+        self.completion.notify();
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -969,35 +1002,6 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
-
-/// Signalled whenever a worker has made a pipeline and at least one thread is
-/// waiting in [`wait_for`] or [`until_made`].
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
-static DONE_WAITERS: AtomicUsize = AtomicUsize::new(0);
-
-struct DoneWaiterGuard;
-
-impl DoneWaiterGuard {
-    fn enter() -> Self {
-        DONE_WAITERS.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for DoneWaiterGuard {
-    fn drop(&mut self) {
-        DONE_WAITERS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-fn notify_done() {
-    std::sync::atomic::fence(Ordering::SeqCst);
-    if DONE_WAITERS.load(Ordering::SeqCst) > 0 {
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
-    }
-}
 
 /// Waiting allowed per title frame, over all threads.
 const WAIT_BUDGET: Duration = Duration::from_millis(500);
@@ -1327,10 +1331,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             make_here(p);
         } else {
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-            let _waiter = DoneWaiterGuard::enter();
             let mut boosted_tid = 0u32;
-            let (lock, done) = &DONE;
-            let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = p.completion.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut said = Duration::from_secs(60);
             while p.made.get().is_none() && !p.backed_off() {
                 let tid = p.maker_tid.load(Ordering::Acquire);
@@ -1343,7 +1345,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 } else {
                     Duration::from_secs(1)
                 };
-                held = done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
+                held = p.completion.done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
                 if started.elapsed() >= said {
                     said *= 2;
                     tracing::warn!(
@@ -1614,9 +1616,8 @@ fn run_make(p: &Pending, active: &AtomicU64) -> bool {
         let msg = panic_message(payload);
         tracing::error!("pipeline: build panicked and was skipped: {msg}");
         warm::unsaved(1);
-        if p.made.set(None).is_ok() {
-            notify_done();
-        }
+        let _ = p.made.set(None);
+        p.completion.notify();
         return false;
     }
     true
@@ -1734,16 +1735,7 @@ fn until_made(p: &Pending, left: Duration) {
     if tid != 0 {
         boost_maker_thread(tid);
     }
-    let _waiter = DoneWaiterGuard::enter();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
+    p.completion.wait(started, left, || p.made.get().is_some());
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
@@ -4596,7 +4588,7 @@ fn lost(slot: usize) {
         }
     }
     let _ = p.made.set(None);
-    notify_done();
+    p.completion.notify();
     BUSY.fetch_sub(1, Ordering::Relaxed);
     WORKERS.fetch_sub(1, Ordering::Relaxed);
     finished(&p);
