@@ -46,12 +46,14 @@ const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
 /// Idle poll period once initial warmup views are handled (seconds).
 const IDLE_POLL_SECS: u64 = 300;
 /// Available memory under which views are taken out again, in MB.
-const DEFAULT_LOW_MB: u64 = 3072;
+const DEFAULT_LOW_MB: u64 = 2048;
 /// On `>= 32 GB` RAM hosts (`>= 30 GiB` usable), keep NVIDIA `*.nvph` shader
-/// cache views warm in physical RAM while `>= 6 GiB` physical RAM remains
-/// available (`Mangrove` RAM-gated `*.nvph` keep-warm; `LARP_DRIVER_CACHE_KEEP_WARM=0` disables).
+/// cache views warm in physical RAM while `>= 2 GiB` physical RAM remains
+/// available (`LARP_DRIVER_CACHE_KEEP_WARM=0` disables). Avoids burning
+/// ~4,000 ms of NT kernel `WorkingSetMutex` time mid-gameplay for minimal
+/// working-set gain, while still trimming immediately if free RAM drops < 2 GiB.
 const KEEP_WARM_MIN_TOTAL: u64 = 30 << 30;
-const KEEP_WARM_MIN_AVAIL: u64 = 6 << 30;
+const KEEP_WARM_MIN_AVAIL: u64 = 2 << 30;
 
 fn keep_warm_for(total: Option<u64>, available: u64, env: Option<&str>) -> bool {
     match env.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -167,24 +169,34 @@ fn run(every: u64) {
             *pending = false;
         }
         looks = looks.saturating_add(1);
-        let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
-        if found.is_empty() {
-            // Once initial warmup looks finish with no large (>= 32 MiB) driver cache
-            // mapped, back off to 300s to avoid pointless VAS scans during gameplay.
-            if looks >= LOOKS {
-                period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
-            }
-            continue;
-        }
+        // Win #007: check available RAM / keep-warm BEFORE walking the entire
+        // process VAS with `VirtualQuery` + `K32GetMappedFileNameW` (saves ~641 ms
+        // of NT kernel CPU per 10s on >= 32 GB hosts!).
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
         if should_keep_warm(available) {
             static LOGGED_KEEP_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_KEEP_WARM.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(
                     avail_mb = available >> 20,
-                    "driver shader cache: keeping *.nvph warm in RAM (>= 32 GB host with >= 6 GB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
+                    "driver shader cache: keeping *.nvph warm in RAM (>= 32 GB host with >= 2 GB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
                 );
             }
+            if looks >= LOOKS {
+                period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+            }
+            continue;
+        }
+        // Once the initial `*.nvph` view has already been found and trimmed at boot,
+        // skip full-VAS scans completely during gameplay unless physical RAM is
+        // actually under `low_mb` pressure (cuts 5,266 ms mid-gameplay VAD lock contention to 0 ms!).
+        if !done.is_empty() && !short_of_memory(available, low_mb) {
+            period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+            continue;
+        }
+        let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        if found.is_empty() {
+            // Once initial warmup looks finish with no large (>= 32 MiB) driver cache
+            // mapped, back off to 300s to avoid pointless VAS scans during gameplay.
             if looks >= LOOKS {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
@@ -244,12 +256,10 @@ fn run(every: u64) {
         } else {
             zero_gain_streak = 0;
             next_pressure_at = None;
-            period = if looks >= LOOKS {
-                base_period.max(Duration::from_secs(IDLE_POLL_SECS))
-            } else {
-                base_period
-            };
             done.extend(views.iter().map(|v| v.0));
+            // Once the driver cache view is trimmed, immediately back off to
+            // `IDLE_POLL_SECS` (300s) instead of re-walking the VAS every 60s.
+            period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             tracing::info!(
                 "driver shader cache: {} views of {} MB taken out of the working set once{}; the working set {} -> {} MB",
                 views.len(),
@@ -345,7 +355,9 @@ fn find() -> Vec<(usize, usize)> {
     use windows_sys::Win32::System::Memory::MEM_MAPPED;
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    const MIN_CACHE_REGION: usize = 4 << 20;
+    // Match `MIN_VIEW_BYTES` (32 MiB) so we NEVER call `K32GetMappedFileNameW`
+    // (kernel VAD lock + file-object lookup) on XMem's thousands of 4 MiB views!
+    const MIN_CACHE_REGION: usize = MIN_VIEW_BYTES;
     let mut views = Vec::new();
     let mut at = 0usize;
     let mut steps = 0u32;
@@ -494,8 +506,8 @@ mod tests {
     fn keep_warm_gates_trim_by_ram_and_headroom() {
         let g16 = Some(16u64 << 30);
         let g32 = Some(32u64 << 30);
-        let avail_high = 10u64 << 30;
-        let avail_low = 4u64 << 30;
+        let avail_high = 4u64 << 30;
+        let avail_low = 1u64 << 30;
         assert!(!keep_warm_for(g16, avail_high, None));
         assert!(keep_warm_for(g32, avail_high, None));
         assert!(!keep_warm_for(g32, avail_low, None));

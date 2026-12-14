@@ -219,9 +219,15 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         _ => now,
     };
     if due > now {
-        let coarse = Duration::from_micros(1500);
-        if due - now > coarse {
-            std::thread::sleep(due - now - coarse);
+        // Use a TLS Windows high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+        // to sleep until `150 us` before `due` instead of burning `1.5 ms` of busy-spin CPU
+        // inside `Host::present` (auto-falls back to `thread::sleep` + `1500 us` spin if unavailable).
+        let used_hires = sleep_until_hires(due, now);
+        if !used_hires {
+            let coarse = Duration::from_micros(1500);
+            if due - now > coarse {
+                std::thread::sleep(due - now - coarse);
+            }
         }
         while Instant::now() < due {
             std::hint::spin_loop();
@@ -233,6 +239,71 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         WAITED_US.fetch_add(waited, Relaxed);
     }
     *next = Some(due + step);
+}
+
+struct HiResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: handle created by `CreateWaitableTimerExW` for this thread.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Sleeps via a thread-local Windows high-resolution waitable timer until `150 us`
+/// before `due`. Returns `true` if a high-res timer is available on this thread.
+fn sleep_until_hires(due: Instant, now: Instant) -> bool {
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+    thread_local! {
+        static TIMER: Option<HiResTimer> = {
+            // SAFETY: anonymous high-resolution waitable timer owned by this thread.
+            let h = unsafe {
+                windows_sys::Win32::System::Threading::CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if h.is_null() { None } else { Some(HiResTimer(h)) }
+        };
+    }
+    TIMER.with(|t| {
+        let Some(timer) = t.as_ref() else {
+            return false;
+        };
+        let coarse = Duration::from_micros(150);
+        if due > now + coarse {
+            let wait = due - now - coarse;
+            let ticks_100ns = (wait.as_nanos() / 100).min(i64::MAX as u128) as i64;
+            if ticks_100ns > 0 {
+                let rel = -ticks_100ns;
+                // SAFETY: valid timer handle owned by this thread; relative wait in 100 ns units.
+                unsafe {
+                    if windows_sys::Win32::System::Threading::SetWaitableTimer(
+                        timer.0,
+                        &rel,
+                        0,
+                        None,
+                        std::ptr::null(),
+                        0,
+                    ) != 0
+                    {
+                        windows_sys::Win32::System::Threading::WaitForSingleObject(
+                            timer.0,
+                            windows_sys::Win32::System::Threading::INFINITE,
+                        );
+                    }
+                }
+            }
+        }
+        true
+    })
 }
 
 #[cfg(test)]

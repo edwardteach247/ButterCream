@@ -645,47 +645,64 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         let idle_us = current_idle_us();
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + idle_us > now {
-                break;
-            }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
-            let tiles = (e.chunk / TILE) as u32;
-            if e.class == Class::Geometry {
-                geo_unmaps = true;
-            } else {
-                rt_unmaps = true;
-            }
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-            back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-        }
-        for id in std::mem::take(dead) {
-            let Some(e) = buffers.remove(&id) else { continue };
-            let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
-            if e.class == Class::Geometry {
-                geo_unmaps = true;
-            } else {
-                rt_unmaps = true;
-            }
-            for (c, k) in e.chunks {
+        // Pace idle tile unmaps to at most once per frame (<= 8 chunks/frame under
+        // healthy VRAM) so mid-frame `larp-submit` never hits a 50-chunk WDDM
+        // `UpdateTileMappings` stall burst.
+        static LAST_UNMAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let cur_frame = crate::frame::current();
+        let tight_vram = crate::cardmem::figures().is_some_and(|f| f.budget.saturating_sub(f.used) < (1u64 << 30));
+        let allow_unmaps = tight_vram || cur_frame != LAST_UNMAP_FRAME.load(Ordering::Relaxed);
+        let max_idle_unmaps = if tight_vram { usize::MAX } else { 8 };
+        if allow_unmaps && (!idle.is_empty() || !dead.is_empty()) {
+            let mut idle_unmapped = 0usize;
+            while idle_unmapped < max_idle_unmaps
+                && let Some(&(at, id, c)) = idle.front()
+            {
+                if at + idle_us > now {
+                    break;
+                }
+                idle.pop_front();
+                let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+                if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                    continue;
+                }
+                let Some(k) = e.chunks.remove(&c) else { continue };
+                let tiles = (e.chunk / TILE) as u32;
+                if e.class == Class::Geometry {
+                    geo_unmaps = true;
+                } else {
+                    rt_unmaps = true;
+                }
                 unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
                 back.push(k.tiles);
+                let class = e.class as usize;
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
                 HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+                idle_unmapped += 1;
             }
-            RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
-            BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
-            ended.push(e.resource);
+            for id in std::mem::take(dead) {
+                let Some(e) = buffers.remove(&id) else { continue };
+                let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+                if e.class == Class::Geometry {
+                    geo_unmaps = true;
+                } else {
+                    rt_unmaps = true;
+                }
+                for (c, k) in e.chunks {
+                    unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                    back.push(k.tiles);
+                    MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                    UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                    HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+                }
+                RESERVED[class].fetch_sub(e.width, Ordering::Relaxed);
+                BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
+                ended.push(e.resource);
+            }
+            if !unmaps.is_empty() {
+                LAST_UNMAP_FRAME.store(cur_frame, Ordering::Relaxed);
+            }
         }
         PENDING.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(

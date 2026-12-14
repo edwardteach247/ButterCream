@@ -52,7 +52,7 @@
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -1023,21 +1023,48 @@ fn wait_backoff(spins: &mut u32) {
     }
 }
 
-/// Number of unlocked staging-buffer copies currently in flight after reserving
-/// disjoint staging slices under `FEED.lock()`. `take_for_send()` drains `FEED`
-/// in <1 us, drops `FEED.lock()`, and waits for `STAGING_IN_FLIGHT == 0` before
-/// handing the staging arenas to `ExecuteCommandLists`.
-static STAGING_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// Double-buffered epoch (`0` or `1`) for unlocked staging-buffer copies.
+/// `take_for_send()` flips `STAGING_EPOCH` under `FEED.lock()`, drops `FEED.lock()`,
+/// and waits ONLY on `STAGING_IN_FLIGHT[drain_epoch] == 0` via fast spin + condvar
+/// so new writers arriving in the opposite epoch can never starve `larp-submit`
+/// and there is zero 1 ms `thread::sleep` overshoot.
+static STAGING_EPOCH: AtomicUsize = AtomicUsize::new(0);
+static STAGING_IN_FLIGHT: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static STAGING_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static STAGING_DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-struct StagingFlightGuard(usize);
+struct StagingFlightGuard {
+    epoch: usize,
+    count: usize,
+}
 
 impl Drop for StagingFlightGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if self.0 != 0 {
-            STAGING_IN_FLIGHT.fetch_sub(self.0, Ordering::Release);
+        if self.count != 0 {
+            let prev = STAGING_IN_FLIGHT[self.epoch].fetch_sub(self.count, Ordering::SeqCst);
+            if prev == self.count && STAGING_WAITERS.load(Ordering::SeqCst) != 0 {
+                let _g = STAGING_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+                STAGING_DONE.1.notify_all();
+            }
         }
     }
+}
+
+fn wait_staging_epoch(epoch: usize) {
+    for _ in 0..64 {
+        if STAGING_IN_FLIGHT[epoch].load(Ordering::Acquire) == 0 {
+            return;
+        }
+        std::hint::spin_loop();
+    }
+    STAGING_WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut g = STAGING_DONE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while STAGING_IN_FLIGHT[epoch].load(Ordering::SeqCst) != 0 {
+        g = STAGING_DONE.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    STAGING_WAITERS.fetch_sub(1, Ordering::Relaxed);
 }
 
 #[repr(align(64))]
@@ -1320,6 +1347,7 @@ impl Feed {
         start: usize,
         from: usize,
         to: usize,
+        epoch: usize,
         made: &mut Option<Made>,
     ) -> Result<Option<(usize, *mut u8, usize)>, Want> {
         #[cfg(feature = "diagnostics")]
@@ -1339,12 +1367,12 @@ impl Feed {
                     && let Some(data) = self.staging.arena_data(arena, last.offset + last.len)
                 {
                     last.len += len;
-                    STAGING_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+                    STAGING_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
                     return Ok(Some((from, data, to - from)));
                 }
             } else if at >= last.at
                 && at + len <= old_end
-                && STAGING_IN_FLIGHT.load(Ordering::Acquire) == 0
+                && STAGING_IN_FLIGHT[epoch].load(Ordering::Acquire) == 0
                 && let Some(data) = self.staging.arena_data(arena, last.offset + (at - last.at))
             {
                 // Idle in-place sub-range overwrite: copy synchronously under lock.
@@ -1355,7 +1383,7 @@ impl Feed {
         let (own_buffer, offset, data, arena) = self.staging.cut_ref_from(len, made)?;
         self.queued.push(Queued { own_buffer, offset, arena, at, len });
         QUEUED.store(true, Ordering::Release);
-        STAGING_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        STAGING_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
         Ok(Some((from, data, to - from)))
     }
     /// Title bytes `[from, to)` of the heap into upload memory, and their
@@ -1907,6 +1935,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let staging_epoch = STAGING_EPOCH.load(Ordering::Relaxed) & 1;
         let mut single_deferred: Option<(usize, *mut u8, usize)> = None;
         let mut extra_deferred: Vec<(usize, *mut u8, usize)> = Vec::new();
         let mut deferred_count = 0usize;
@@ -1914,7 +1943,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let mut kept = 0;
             if !feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
-                match feed.reserve_copy(start, from, to, &mut made) {
+                match feed.reserve_copy(start, from, to, staging_epoch, &mut made) {
                     Ok(def) => {
                         if let Some(d) = def {
                             single_deferred = Some(d);
@@ -1936,7 +1965,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             } else {
                 let pieces = outside(from, to, &feed.cards_own);
                 for (a, b) in pieces {
-                    match feed.reserve_copy(start, a, b, &mut made) {
+                    match feed.reserve_copy(start, a, b, staging_epoch, &mut made) {
                         Ok(def) => {
                             if let Some(d) = def {
                                 if single_deferred.is_none() {
@@ -1982,10 +2011,10 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         // Perform the WC staging copies completely OUTSIDE `FEED.lock()`!
-        // `StagingFlightGuard` guarantees `STAGING_IN_FLIGHT` is decremented
-        // even on unwind; `take_for_send()` waits for `STAGING_IN_FLIGHT == 0`.
+        // `StagingFlightGuard` guarantees `STAGING_IN_FLIGHT[staging_epoch]` is
+        // decremented even on unwind; `take_for_send()` waits ONLY on its drained epoch.
         if deferred_count != 0 {
-            let _flight = StagingFlightGuard(deferred_count);
+            let _flight = StagingFlightGuard { epoch: staging_epoch, count: deferred_count };
             if let Some((src, dst, n)) = single_deferred {
                 take(src, dst, n);
             }
@@ -3105,12 +3134,13 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(
     number: u64,
 ) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource, u64)> {
-    let (queued, arenas, buffer, copy_gen) = {
+    let (queued, arenas, buffer, copy_gen, drain_epoch) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
+        let drain_epoch = STAGING_EPOCH.fetch_xor(1, Ordering::AcqRel) & 1;
         let queued = std::mem::take(&mut feed.queued);
         let batch_mask = std::mem::replace(&mut feed.queued_mask, 0);
         let mut arenas: Vec<Option<ID3D12Resource>> = Vec::new();
@@ -3147,14 +3177,11 @@ pub(crate) fn take_for_send(
             0
         };
         let heap = feed.heap.as_ref()?;
-        (queued, arenas, heap.shadow.buffer.clone(), copy_gen)
+        (queued, arenas, heap.shadow.buffer.clone(), copy_gen, drain_epoch)
     };
-    // Wait for any unlocked staging writes into the drained slices to complete
-    // before `ExecuteCommandLists` reads the upload arenas.
-    let mut spins = 0u32;
-    while STAGING_IN_FLIGHT.load(Ordering::Acquire) != 0 {
-        wait_backoff(&mut spins);
-    }
+    // Wait ONLY for unlocked staging writers in `drain_epoch` (new writers land
+    // in `drain_epoch ^ 1` and cannot starve `larp-submit`, with zero 1 ms sleep).
+    wait_staging_epoch(drain_epoch);
     if crate::cardzones::times() {
         lie(&queued);
     }

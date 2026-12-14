@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -3067,6 +3067,21 @@ pub struct Loaded {
     pub row_prefix_len: usize,
 }
 
+/// Small loaded textures (colour ramps, heightmaps, wind LUTs `<= 64 KiB` at level 0)
+/// keep a CPU copy of level 0 (up to `8 MiB` total across all loaded handles) so
+/// `level_image(handle, 0)` never forces a synchronous `Host::read_now()` GPU stall.
+const LOADED_CPU_LEVEL0_MAX_BYTES: usize = 64 * 1024;
+const LOADED_CPU_LEVEL0_BUDGET: usize = 8 * 1024 * 1024;
+static LOADED_CPU_LEVEL0_USED: AtomicUsize = AtomicUsize::new(0);
+
+struct CachedLevel0(CpuImage);
+
+impl Drop for CachedLevel0 {
+    fn drop(&mut self) {
+        LOADED_CPU_LEVEL0_USED.fetch_sub(self.0.bytes.len(), Ordering::Relaxed);
+    }
+}
+
 /// A loaded handle's own part of its record.
 struct Loading {
     /// The texture's memory field names the handle ([`field_names`]), and
@@ -3080,6 +3095,9 @@ struct Loading {
     /// Original bytes, including tile padding that no GPU readback can supply.
     /// Discarded when a resource object can start changing the texture.
     row_prefix: Option<Arc<[u8]>>,
+    /// Cached tight level-0 image for small loaded textures (`<= 64 KiB`) so
+    /// [`level_image`] never blocks on synchronous `Host::read_now()`.
+    cpu_level0: Option<CachedLevel0>,
     /// Its upload while the drain has not sent it ([`sent`]): where
     /// [`level_image`] reads its levels; and whether the drain has sent its
     /// upload and exchange (its texture is in its resting state from then).
@@ -3153,7 +3171,15 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            cpu_level0: None,
+            unsent: None,
+            sent: false,
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -3178,6 +3204,25 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
+                // Retain tight level-0 bytes for small loaded textures (ramps/LUTs/heightmaps)
+                // while already detiled in RAM so `level_image(..., 0)` avoids sync GPU readbacks.
+                if let Some(mut lvl0) = plan(shape, hosted, 0) {
+                    let tight_len = lvl0.parts.len()
+                        .saturating_mul(lvl0.rows as usize)
+                        .saturating_mul(lvl0.row_bytes as usize);
+                    if tight_len > 0
+                        && tight_len <= LOADED_CPU_LEVEL0_MAX_BYTES
+                        && LOADED_CPU_LEVEL0_USED.load(Ordering::Relaxed).saturating_add(tight_len)
+                            <= LOADED_CPU_LEVEL0_BUDGET
+                        && upload_footprints(&mut lvl0.parts, copies).is_ok()
+                    {
+                        // SAFETY: `d.base` is valid while `d.upload` holds `buffer`.
+                        let tight_bytes = unsafe { tight(d.base, &lvl0.parts, lvl0.rows, lvl0.row_bytes) };
+                        let img = lvl0.image(tight_bytes);
+                        LOADED_CPU_LEVEL0_USED.fetch_add(img.bytes.len(), Ordering::Relaxed);
+                        loading.cpu_level0 = Some(CachedLevel0(img));
+                    }
+                }
                 loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
@@ -3342,6 +3387,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     && let Some(l) = r.loaded.as_mut()
                 {
                     l.row_prefix = None;
+                    l.cpu_level0 = None;
                 }
             });
             add(OBJECTS_MADE, 1);
@@ -3488,6 +3534,7 @@ pub(crate) fn sent_many(handles: &[u64]) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
+        Cached(CpuImage),
         Upload(Arc<crate::host::PooledUpload>, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
@@ -3509,6 +3556,11 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 format!("level {level} of loaded texture {texinfo:#x} (handle {handle:#x}) asked for: it has a resource object")
             });
             return None;
+        }
+        if level == 0
+            && let Some(cached) = l.cpu_level0.as_ref()
+        {
+            return Some(Got::Cached(cached.0.clone()));
         }
         let Some((_, shape, hosted)) = r.shown.clone() else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
@@ -3537,6 +3589,10 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
+        Got::Cached(img) => {
+            add(IMAGES_UPLOAD, 1);
+            return Some(img);
+        }
         Got::Upload(buffer, base, plan) => {
             // SAFETY: cloned `buffer` keeps the persistent upload mapping alive even if
             // the handle is sent or released; footprints name an immutable upload cut.

@@ -29,19 +29,21 @@ use crate::object::This;
 pub const OFF: u8 = 0;
 pub const VERIFY: u8 = 1;
 pub const ONE: u8 = 2;
+pub const TWO: u8 = 3;
 
 static SWITCH: AtomicU8 = AtomicU8::new(0);
 
-/// `LARP_FRAME_AHEAD`: [`OFF`], [`VERIFY`], or [`ONE`]; read once.
+/// `LARP_FRAME_AHEAD`: [`OFF`], [`VERIFY`], [`ONE`] (default), or [`TWO`]; read once.
 pub fn mode() -> u8 {
     match SWITCH.load(Relaxed) {
         0 => {
             let m = match std::env::var("LARP_FRAME_AHEAD").as_deref().map(str::trim) {
                 Ok("0" | "off" | "false") => OFF,
                 Ok("verify") => VERIFY,
+                Ok("2") => TWO,
                 Err(_) | Ok("" | "1" | "on" | "true") => ONE,
                 Ok(other) => {
-                    tracing::warn!("frame ahead (LARP_FRAME_AHEAD): `{other}` is not 0, verify, or 1; defaulting to 1");
+                    tracing::warn!("frame ahead (LARP_FRAME_AHEAD): `{other}` is not 0, verify, 1, or 2; defaulting to 1");
                     ONE
                 }
             };
@@ -50,12 +52,16 @@ pub fn mode() -> u8 {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::info!(
-                        mode = if m == ONE { "1" } else { "verify" },
+                        mode = match m {
+                            TWO => "2",
+                            ONE => "1",
+                            _ => "verify",
+                        },
                         "frame ahead (LARP_FRAME_AHEAD): {}",
-                        if m == ONE {
-                            "frame-end wait returns at strict release point (max depth 1)"
-                        } else {
-                            "verify mode (decisions & hazard checks only; wait unchanged)"
+                        match m {
+                            TWO => "frame-end wait returns at strict release point (max depth 2)",
+                            ONE => "frame-end wait returns at strict release point (max depth 1)",
+                            _ => "verify mode (decisions & hazard checks only; wait unchanged)",
                         }
                     );
                 });
@@ -71,11 +77,16 @@ pub fn on() -> bool {
     mode() != OFF
 }
 
+#[inline]
+fn max_depth() -> usize {
+    if mode() == TWO { 2 } else { 1 }
+}
+
 static FALLBACK: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn live() -> bool {
-    mode() == ONE && !FALLBACK.load(Relaxed)
+    matches!(mode(), ONE | TWO) && !FALLBACK.load(Relaxed)
 }
 
 /// 56-bit wrapping fence comparison matching the title's `Gfx_Fence*` helpers.
@@ -158,10 +169,10 @@ static DIAG_FRAMES: AtomicU64 = AtomicU64::new(0);
 
 fn hazard(i: usize, what: std::fmt::Arguments) {
     let count = HAZARDS[i].fetch_add(1, Relaxed);
-    if mode() == ONE {
+    if matches!(mode(), ONE | TWO) {
         if !FALLBACK.swap(true, Relaxed) {
             tracing::error!(
-                "frame ahead (LARP_FRAME_AHEAD=1): HAZARD: {what}; falling back to normal frame-end wait"
+                "frame ahead (LARP_FRAME_AHEAD): HAZARD: {what}; falling back to normal frame-end wait"
             );
         }
     } else if count < 8 {
@@ -207,8 +218,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(s.get_or_insert_with(State::default))
 }
 
-static RELEASED: AtomicU64 = AtomicU64::new(0);
-static RELEASED_TARGETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static RELEASED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static RELEASED_TARGETS: [[AtomicU64; 2]; 2] = [
+    [const { AtomicU64::new(0) }; 2],
+    [const { AtomicU64::new(0) }; 2],
+];
 /// Per-copy-queue frame-ahead barrier stamps (`[0]` = `copy_queue`, `[1]` = `stream_copy_queue`)
 /// so `stream_copy_queue` never consumes `copy_queue`'s frame-ahead barrier (and vice versa).
 static COPY_BARRIER_FOR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -217,19 +231,15 @@ static PRESENTS_SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
 static LANDED: AtomicU64 = AtomicU64::new(0);
 static LANDED_KNOWN: AtomicBool = AtomicBool::new(false);
-/// Latched once actual 3D world rendering has started (`draws >= 256` and
-/// startup pipeline prewarm drained). Keeps `LARP_FRAME_AHEAD=1` off during
-/// `Game Init` / 144 FPS menu prewarm where frame-ahead gives 0 FPS benefit
-/// and can race title global descriptor table setup (`0x31f50`).
+/// Latched once actual 3D world rendering has started (`draws >= 256`).
+/// Keeps `LARP_FRAME_AHEAD` off during `Game Init` / menu prewarm where
+/// frame-ahead gives 0 FPS benefit and can race title global descriptor table setup (`0x31f50`).
 static WORLD_READY: AtomicBool = AtomicBool::new(false);
 
 /// Called once per presented frame with that frame's draw count.
 #[inline]
 pub(crate) fn note_frame_draws(draws: u64) {
-    if draws >= 256
-        && !WORLD_READY.load(Relaxed)
-        && crate::pipeline::making() == 0
-    {
+    if draws >= 256 && !WORLD_READY.load(Relaxed) {
         WORLD_READY.store(true, Release);
     }
     #[cfg(feature = "diagnostics")]
@@ -253,31 +263,55 @@ pub(crate) fn note_frame_draws(draws: u64) {
     }
 }
 
+/// Active unlanded early-released entries: returns `(count, newest_value, max_targets)`.
 #[inline(always)]
-fn outstanding() -> Option<(u64, [u64; 2])> {
-    let v = RELEASED.load(Acquire);
-    if v == 0 {
-        return None;
+fn outstanding_slots() -> (usize, u64, [u64; 2]) {
+    let v0 = RELEASED[0].load(Acquire);
+    let v1 = RELEASED[1].load(Acquire);
+    if v0 == 0 && v1 == 0 {
+        return (0, 0, [0; 2]);
     }
-    outstanding_slow(v)
+    outstanding_slots_slow(v0, v1)
 }
 
 #[cold]
 #[inline(never)]
-fn outstanding_slow(v: u64) -> Option<(u64, [u64; 2])> {
-    match present_value() {
-        Some(now) if reached(now, v) => {
-            let _ = RELEASED.compare_exchange(v, 0, Release, Relaxed);
-            None
+fn outstanding_slots_slow(v0: u64, v1: u64) -> (usize, u64, [u64; 2]) {
+    let now = present_value();
+    let mut count = 0usize;
+    let mut newest = 0u64;
+    let mut max_targets = [0u64; 2];
+    for (idx, v) in [(0usize, v0), (1usize, v1)] {
+        if v == 0 {
+            continue;
         }
-        _ => Some((v, RELEASED_TARGETS.each_ref().map(|t| t.load(Relaxed)))),
+        if let Some(n) = now
+            && reached(n, v)
+        {
+            let _ = RELEASED[idx].compare_exchange(v, 0, Release, Relaxed);
+            continue;
+        }
+        count += 1;
+        if newest == 0 || reached(v, newest) {
+            newest = v;
+        }
+        for q in 0..2 {
+            max_targets[q] = max_targets[q].max(RELEASED_TARGETS[idx][q].load(Relaxed));
+        }
     }
+    (count, newest, max_targets)
+}
+
+#[inline(always)]
+fn outstanding() -> Option<(u64, [u64; 2])> {
+    let (count, newest, targets) = outstanding_slots();
+    (count > 0).then_some((newest, targets))
 }
 
 static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 fn wake() {
-    if mode() != ONE {
+    if !matches!(mode(), ONE | TWO) {
         return;
     }
     *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
@@ -350,7 +384,7 @@ pub fn frame_end(value: u64) -> bool {
         }
         let lock = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
         if *lock == generation {
-            let _ = WAKE.1.wait_timeout(lock, Duration::from_millis(1));
+            let _ = WAKE.1.wait_timeout(lock, Duration::from_micros(250));
         }
     }
 }
@@ -401,8 +435,13 @@ pub(crate) fn fence_set(fence: usize, value: u64) {
     if fence == 0 || fence != present() {
         return;
     }
-    let _ = LANDED.try_update(Release, Relaxed, |landed| (!reached(landed, value)).then_some(value));
+    let advanced = LANDED
+        .try_update(Release, Relaxed, |landed| (!reached(landed, value)).then_some(value))
+        .is_ok();
     LANDED_KNOWN.store(true, Release);
+    if advanced {
+        wake();
+    }
 }
 
 pub(crate) fn relay_landed() {
@@ -435,7 +474,9 @@ fn evaluate() {
 }
 
 fn try_release(value: u64, take: bool) -> bool {
-    if !WORLD_READY.load(Acquire) || crate::pipeline::making() > 0 {
+    // Stage 2.3 (Wall 13): background PSO compilation (`pipeline::making()`) is
+    // orthogonal to frame-fence ordering — never kill frame-ahead on background compiles!
+    if !WORLD_READY.load(Acquire) {
         return false;
     }
     let fence = present();
@@ -446,9 +487,9 @@ fn try_release(value: u64, take: bool) -> bool {
         }
         return false;
     }
-    if let Some((other, _)) = outstanding()
-        && other != value
-    {
+    let limit = max_depth();
+    let (active_before, _, _) = outstanding_slots();
+    if active_before >= limit {
         #[cfg(feature = "diagnostics")]
         DIAG_BLOCKED_DEPTH.fetch_add(1, Relaxed);
         return false;
@@ -462,15 +503,21 @@ fn try_release(value: u64, take: bool) -> bool {
         Some(r.targets)
     });
     let Some(targets) = targets else { return false };
-    if let Some((other, _)) = outstanding()
-        && other != value
-    {
-        hazard(Z_DEPTH, format_args!("released {value:#x} while {other:#x} is still unlanded"));
+    let (active_now, other, _) = outstanding_slots();
+    if active_now >= limit && other != value {
+        hazard(Z_DEPTH, format_args!("released {value:#x} while {active_now} frame(s) (newest {other:#x}) still unlanded"));
     }
-    for (t, v) in RELEASED_TARGETS.iter().zip(targets) {
+    let slot = if RELEASED[0].load(Acquire) == 0 {
+        0
+    } else if limit >= 2 && RELEASED[1].load(Acquire) == 0 {
+        1
+    } else {
+        0
+    };
+    for (t, v) in RELEASED_TARGETS[slot].iter().zip(targets) {
         t.store(v, Relaxed);
     }
-    RELEASED.store(value, Release);
+    RELEASED[slot].store(value, Release);
     PRESENTS_SINCE.store(0, Relaxed);
     #[cfg(feature = "diagnostics")]
     DIAG_EARLY_RELEASES.fetch_add(1, Relaxed);
@@ -482,11 +529,7 @@ fn try_release(value: u64, take: bool) -> bool {
 /// [`copy_barrier`].
 #[inline(always)]
 pub(crate) fn is_outstanding() -> bool {
-    let v = RELEASED.load(Acquire);
-    if v == 0 {
-        return false;
-    }
-    outstanding_slow(v).is_some()
+    outstanding().is_some()
 }
 
 pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {
@@ -501,7 +544,7 @@ pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64
     if !completed.iter().zip(targets).any(|(&c, t)| c < t) {
         return (Some(value), None);
     }
-    (Some(value), (mode() == ONE).then_some(targets))
+    (Some(value), matches!(mode(), ONE | TWO).then_some(targets))
 }
 
 pub(crate) fn copy_sent(queue_idx: usize, completed: [u64; 2], seen: Option<u64>) {
@@ -526,7 +569,7 @@ pub(crate) fn queue_barrier(queue: usize, completed: [u64; 2]) -> Option<u64> {
     if completed[other] >= targets[other] {
         return None;
     }
-    (mode() == ONE).then_some(targets[other])
+    matches!(mode(), ONE | TWO).then_some(targets[other])
 }
 
 /// Verifies under `LINE.lock()` that no flight with `flight.effects == true`
