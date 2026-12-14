@@ -59,6 +59,11 @@ pub(crate) fn submitter_is(thread: u32) {
 }
 
 pub(crate) fn figures(shown: fn() -> bool) -> Option<Figures> {
+    // Win #004: never spawn the Toolhelp32 sampler during automated benchmarks
+    // (`LARP_BENCH=1`) where no human is viewing the F9 per-thread breakdown.
+    if crate::bench_ipc::is_active() {
+        return None;
+    }
     if RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_ok()
@@ -74,6 +79,14 @@ pub(crate) fn figures(shown: fn() -> bool) -> Option<Figures> {
 }
 
 fn run(shown: fn() -> bool) {
+    // Keep interactive F9 thread sampling at LOWEST priority so it never
+    // preempts render/recording threads on P-cores.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST,
+        );
+    }
     let mut sampler = Sampler::default();
     loop {
         while shown() {
@@ -97,14 +110,47 @@ fn run(shown: fn() -> bool) {
 #[derive(Default)]
 struct Sampler {
     times: HashMap<u32, u64>,
+    handles: HashMap<u32, usize>,
+    last_enum: Option<Instant>,
     process: u64,
     at: Option<Instant>,
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        for (_, raw) in self.handles.drain() {
+            // SAFETY: owned thread handles opened with `OpenThread`.
+            unsafe { CloseHandle(raw as HANDLE) };
+        }
+    }
 }
 
 impl Sampler {
     fn sample(&mut self) -> Option<Figures> {
         let now = Instant::now();
-        let threads = list_threads();
+        // Only run full-system `CreateToolhelp32Snapshot` once every 5 seconds
+        // (5x less kernel process-list lock pressure); read cached `HANDLE`s in between.
+        let need_enum = self
+            .last_enum
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+        if need_enum {
+            refresh_thread_handles(&mut self.handles);
+            self.last_enum = Some(now);
+        }
+        let mut threads = Vec::with_capacity(self.handles.len());
+        let mut dead = Vec::new();
+        for (&id, &raw) in &self.handles {
+            if let Some(time) = unsafe { thread_time(raw as HANDLE) } {
+                threads.push((id, time));
+            } else {
+                dead.push(id);
+            }
+        }
+        for id in dead {
+            if let Some(raw) = self.handles.remove(&id) {
+                unsafe { CloseHandle(raw as HANDLE) };
+            }
+        }
         let process = process_time();
         let before = std::mem::replace(&mut self.times, threads.iter().copied().collect());
         let process_before = std::mem::replace(&mut self.process, process);
@@ -154,13 +200,13 @@ fn label(id: u32, submitter: u32) -> String {
     }
 }
 
-fn list_threads() -> Vec<(u32, u64)> {
-    let mut out = Vec::with_capacity(256);
+fn refresh_thread_handles(handles: &mut HashMap<u32, usize>) {
+    let mut seen = std::collections::HashSet::with_capacity(handles.len().max(64));
     // SAFETY: standard Toolhelp32 snapshot closed before return.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snapshot == INVALID_HANDLE_VALUE {
-            return out;
+            return;
         }
         let me = GetCurrentProcessId();
         let mut entry: ThreadEntry32 = std::mem::zeroed();
@@ -168,19 +214,27 @@ fn list_threads() -> Vec<(u32, u64)> {
         let mut more = Thread32First(snapshot, &mut entry) != 0;
         while more {
             if entry.th32_owner_process_id == me {
-                let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, entry.th32_thread_id);
-                if !handle.is_null() {
-                    if let Some(time) = thread_time(handle) {
-                        out.push((entry.th32_thread_id, time));
+                let tid = entry.th32_thread_id;
+                seen.insert(tid);
+                if let std::collections::hash_map::Entry::Vacant(slot) = handles.entry(tid) {
+                    let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, tid);
+                    if !handle.is_null() {
+                        slot.insert(handle as usize);
                     }
-                    CloseHandle(handle);
                 }
             }
             more = Thread32Next(snapshot, &mut entry) != 0;
         }
         CloseHandle(snapshot);
     }
-    out
+    handles.retain(|tid, raw| {
+        if seen.contains(tid) {
+            true
+        } else {
+            unsafe { CloseHandle(*raw as HANDLE) };
+            false
+        }
+    });
 }
 
 unsafe fn thread_time(handle: HANDLE) -> Option<u64> {

@@ -22,10 +22,10 @@ use std::sync::{Mutex, OnceLock};
 pub(super) const BOUND: usize = 1 << 19;
 /// Idle frames before an unused placed table entry may be retired.
 pub(super) const AGE: u64 = 300;
-/// Bounded grave capacity (max entries kept for late recovery).
-pub(super) const GRAVE: usize = 1 << 21;
+/// Bounded grave capacity (max entries kept for late recovery — 64k ring keeps RAM bounded).
+pub(super) const GRAVE: usize = 1 << 16;
 /// Minimum entries kept in the grave before age-based trimming.
-pub(super) const GRAVE_MIN: usize = 1 << 18;
+pub(super) const GRAVE_MIN: usize = 1 << 14;
 /// Minimum frames a retired entry stays in the grave.
 pub(super) const GRAVE_FRAMES: u64 = 3600;
 /// Entries reused past `SPAN` frames after creation are promoted to long-lived.

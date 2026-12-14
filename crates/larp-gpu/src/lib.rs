@@ -297,6 +297,28 @@ pub use draw::set_defer_heap_pass;
 pub use affinity::set_preload_cores;
 
 /// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
+/// Lightweight DXGI adapter probe returning the maximum dedicated hardware VRAM
+/// in bytes across available GPUs (used before D3D12 device init to auto-scale
+/// `RtBvhHeap` on >= 24 GB VRAM GPUs without overhead on <= 16 GB cards).
+pub fn probe_max_vram_bytes() -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1};
+    // SAFETY: standard read-only DXGI adapter enumeration.
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut best: u64 = 0;
+    for i in 0u32..16 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(i) }) else {
+            break;
+        };
+        if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            best = best.max(desc.DedicatedVideoMemory as u64);
+        }
+    }
+    (best > 0).then_some(best)
+}
+
 pub fn set_q3_indirect_split(on: bool) {
     indirect::set_q3_split(on);
 }

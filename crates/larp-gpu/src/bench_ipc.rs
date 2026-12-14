@@ -146,6 +146,10 @@ static PROFILE_TRIGGER: OnceLock<fn()> = OnceLock::new();
 
 /// Registers the host `F11` profiler toggle callback (`larp_hle::profile::key`)
 /// so `LARP_BENCH_PROFILE_SCENE=<scene_id>` can trigger an automated capture on a target scene.
+pub(crate) fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
 pub fn set_profile_trigger(cb: fn()) {
     let _ = PROFILE_TRIGGER.set(cb);
 }

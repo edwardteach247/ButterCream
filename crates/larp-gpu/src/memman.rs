@@ -35,14 +35,17 @@ pub(crate) enum Mode {
     Live,
 }
 
-/// `LARP_MEM`, read once. Default OFF.
+/// `LARP_MEM`, read once. Default ON (`Mode::Live` gentle mode — only trims
+/// reclaimable buffers/caches when free physical RAM drops below `LARP_MEM_LINES`;
+/// set `0`/`off`/`false` to disable).
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("LARP_MEM").as_deref().map(str::trim) {
+        Ok("0" | "off" | "false" | "no") => Mode::Off,
         Ok("report") => Mode::Report,
         Ok("verify") => Mode::Verify,
-        Ok("1" | "on") => Mode::Live,
-        _ => Mode::Off,
+        Ok("1" | "on" | "true") | Err(_) | Ok("") => Mode::Live,
+        _ => Mode::Live,
     })
 }
 

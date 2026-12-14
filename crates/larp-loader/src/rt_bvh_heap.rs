@@ -116,22 +116,48 @@ pub(crate) fn parse_bvh_heap_mb(spec: Option<&str>) -> Option<u64> {
     (mb <= MAX_RT_BVH_HEAP_MB).then_some(mb)
 }
 
+/// Auto-scales `RtBvhHeap` on high-VRAM GPUs (>= 24 GiB dedicated VRAM) when
+/// `LARP_RT_BVH_HEAP_MB` is unset (`>= 30 GiB` -> `1536 MiB` for RTX 5090,
+/// `>= 22 GiB` -> `1024 MiB` for 24 GB GPUs, `< 22 GiB` -> `None` keeping stock
+/// 500 MiB so 12–16 GB cards pay zero extra Heap 2 WC overhead).
+pub(crate) fn resolve_bvh_heap_mb(spec: Option<&str>, vram_bytes: Option<u64>) -> Option<u64> {
+    if let Some(raw) = spec {
+        let s = raw.trim();
+        if !s.is_empty() && !s.eq_ignore_ascii_case("auto") {
+            return parse_bvh_heap_mb(Some(s));
+        }
+    }
+    let gib = vram_bytes? >> 30;
+    if gib >= 30 {
+        Some(MAX_RT_BVH_HEAP_MB)
+    } else if gib >= 22 {
+        Some(1024)
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 pub fn asked_bvh_heap_mb() -> Option<u64> {
+    asked_bvh_heap_mb_for_vram(None)
+}
+
+#[cfg(windows)]
+pub fn asked_bvh_heap_mb_for_vram(vram_bytes: Option<u64>) -> Option<u64> {
     let raw = std::env::var("LARP_RT_BVH_HEAP_MB").ok();
-    let parsed = parse_bvh_heap_mb(raw.as_deref());
+    let parsed = resolve_bvh_heap_mb(raw.as_deref(), vram_bytes);
     if let Some(ref spec) = raw
         && parsed.is_none()
         && !matches!(
             spec.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "off" | "false" | "500"
+            "" | "0" | "off" | "false" | "500" | "auto"
         )
     {
         tracing::warn!(
             value = %spec,
             min = STOCK_SERIES_X_BVH_MB + 1,
             max = MAX_RT_BVH_HEAP_MB,
-            "LARP_RT_BVH_HEAP_MB: expected 0/off or MiB in 501..=1536"
+            "LARP_RT_BVH_HEAP_MB: expected auto, 0/off, or MiB in 501..=1536"
         );
     }
     parsed
@@ -217,7 +243,12 @@ unsafe fn write_rdata(target: usize, old: &[u8], new: &[u8]) -> Result<(), crate
 /// started yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) -> Option<u64> {
-    let target_mb = asked_bvh_heap_mb()?;
+    unsafe { apply_asked_for_vram(base, size, None) }
+}
+
+#[cfg(windows)]
+pub unsafe fn apply_asked_for_vram(base: usize, size: usize, vram_bytes: Option<u64>) -> Option<u64> {
+    let target_mb = asked_bvh_heap_mb_for_vram(vram_bytes)?;
     let delta_mb = target_mb - STOCK_SERIES_X_BVH_MB;
 
     for site in [&TIER12_SITE, &TIER3_SITE, &SERIES_X_HEAP2_SITE, &SERIES_S_HEAP2_SITE] {

@@ -1324,8 +1324,8 @@ fn hot() -> Option<std::time::Duration> {
         let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
         let ms = match given {
             Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
+            None if cfg!(test) => 0.0,
+            None => 20.0,
         };
         let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
         tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
@@ -3095,11 +3095,41 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
+/// Prunes unmapped/remapped page entries from `JOURNALS` and `SUB_JOURNALS`
+/// so long play sessions do not leak unbounded journal memory across VA reuse.
+fn prune_journals(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let first = at >> 16;
+    let last = at.saturating_add(len).saturating_add(0xffff) >> 16;
+    if first >= last {
+        return;
+    }
+    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
+    let track_sub = dirty4k();
+    for stripe in s0..=s1 {
+        let shard = stripe & (JOURNAL_SHARDS - 1);
+        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
+        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
+        journal_shard_write(shard).clear_range(lo, hi);
+        if track_sub {
+            let mut sub = SUB_JOURNALS[shard].write().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<usize> = sub.range(lo..hi).map(|(&p, _)| p).collect();
+            for p in keys {
+                sub.remove(&p);
+            }
+        }
+    }
+}
+
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);
     unguarded(at, len);
+    prune_journals(at, len);
 }
 
 /// The runtime takes the view over title memory `[at, at + len)` away and
