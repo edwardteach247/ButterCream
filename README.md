@@ -1,9 +1,23 @@
-# ButterCreme (a performance fork of larp)
+<p align="center">
+  <img src="assets/buttercreme-cupcake.svg" alt="ButterCreme FullNative Cupcake" width="148" height="148" />
+</p>
+<h1 align="center">ButterCreme FullNative</h1>
+<p align="center">
+  <strong>High-FPS, low-hitch Xbox Series → Windows D3D12 compatibility fork of <code>larp</code></strong>
+</p>
+<p align="center">
+  <a href="https://github.com/edwardteach247/ButterCream/releases/latest"><img src="https://img.shields.io/github/v/release/edwardteach247/ButterCream?label=Release&labelColor=1B1512&color=F4C97A&style=for-the-badge" alt="Latest Release" /></a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-F06E9C?labelColor=1B1512&style=for-the-badge" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Graphics-D3D12%20%7C%20DLSS%20%7C%20FSR%20%7C%20XeSS-6EE7A8?labelColor=1B1512&style=for-the-badge" alt="Graphics" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-F4C97A?labelColor=1B1512&style=for-the-badge" alt="GPL-3.0" /></a>
+</p>
 
 **ButterCreme** is a performance-focused fork of [larp](https://github.com/gamingwithhomie/larp) (itself a modified version of [VIctory](https://github.com/Marvisak/VIctory)), a compatibility layer that runs an Xbox Series title natively on Windows from files the user supplies.
 
 - **Repository:** https://github.com/edwardteach247/ButterCream
+- **Portable Launcher:** https://github.com/edwardteach247/ButterCream-Launcher/releases/latest
 - **Focus:** Maximum FPS, tight 1% / 0.1% lows, minimal hitching, and reduced RAM/VRAM overhead.
+- **In-Game Menu & Overlay Themes:** Unified **ButterCreme** brand palette across Painted F10, Classic F10 (with interactive mouse-drag sliders), Sleek F9 telemetry pill, F9 Full overlay, and the compile banner — switchable live in **F10 → System → Menu & Language → Menu theme** (`ButterCreme`, `Red Velvet`, `Vice Night`, `Obsidian`, `Light Frosting`) or via `LARP_OVERLAY_THEME` with zero shader-cache invalidation.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's
@@ -136,7 +150,7 @@ cargo build --release -p larp
 - **[OceanDrive](https://oceanport.site/SpaYco/OceanDrive)** by SpaYco and contributors (`GPL-3.0-or-later`) for descriptor retirement `null_for_retired` / raw-shift clear fixes, `coalesce_raw_loads()` post-descriptor load coalescing (`9ab93c2`), per-stage `stage_stores` root SRV `DATA_STATIC_WHILE_SET_AT_EXECUTE`, `auto_own_barriers` static CFG phase proof (`8fcedac`), `#4477` `WaitOnAddress` title fence detour, `#4434` cold-compile shader dedup, `Shadow::whole_due`, `Picks::published` span cache, cross-sync barrier subsumption, 4-class DirectStorage priority scheduler, and `LARP_PIX_MARKERS=1` D3D12 event markers (`cardzones.rs`).
 - **[CNF-Larp (`CNF`)](milesahead/CNF-Larp)** by milesahead and contributors (`GPL-3.0-or-later`) for the F11 Release-safe in-game CPU/GPU profiler (`profile.rs` / `framewaits.rs` / `larp-hle::profile`), build path-prefix privacy remapping (`--remap-path-prefix`), and compiled binary privacy auditing.
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** by ReTerryDavis (`zeex64`), `Zalthor`, and contributors (`GPL-3.0-or-later`) for DualSense USB audio haptics unmute (`r[common]`, `COMPATIBLE_VIBRATION2`), `RumbleSynth` VCM actuator fusion, bindable `WheelUp`/`WheelDown` synthetic VKs (`0x0E`/`0x0F`, `MWU`/`MWD`), split 4K UI scale at 1080p/720p, HWRT static BLAS `Transform3x4` VA dedup fix (`88e5e59`), preemptive HWRT transient pool trimming (`faa3fc5`), and Fibonacci descriptor stripe hashing (`74ff043`).
-- **[vodka](https://github.com/skuza-oss/vodka)** (`skuza-oss`, `@nuntax` PR `#142`, and contributors, `GPL-3.0-or-later`) for `slDLSSGGetState` `eWarnOutOfVRAM` (39) handling, `frame_generator = xess` + Reflex/XeFG guard, async compute barrier/state sanitization, physical-RAM pipeline worker caps, `narrow_raw_loads` leading-lane alignment fix (`968eb93`), O(log N) `drivercache` VAS scan (`skip_allocation`), 9-bit tagged `SHAPE_INDEX`, TSO `read_record` + `read_words::<8>`, `stage::quick` `ENTRY`-first lookup, `Built::lasts_mask` clean count-change fast path (`2d1dc51`), inline root-constant history in `Sent::words` (idea `9ac7af7`), `population.rs` live Draw Distance / Crowd / Traffic density sliders (`#2563`), `16:10` display resolutions (`#233`), `LARP_GAME_LANGUAGE` override, and foreign `shader-replace` auto-fallback.
+- **[vodka](https://github.com/skuza-oss/vodka)** (`skuza-oss`, `@nuntax` PR `#142`, and contributors, `GPL-3.0-or-later`) for `slDLSSGGetState` `eWarnOutOfVRAM` (39) handling, `frame_generator = xess` + Reflex/XeFG guard, async compute barrier/state sanitization, physical-RAM pipeline worker caps, `narrow_raw_loads` leading-lane alignment fix (`968eb93`), O(log N) `drivercache` VAS scan (`skip_allocation`), 9-bit tagged `SHAPE_INDEX`, TSO `read_record` + `read_words::<8>`, `stage::quick` `ENTRY`-first lookup, `Built::lasts_mask` clean count-change fast path (`2d1dc51`), inline root-constant history in `Sent::words` (idea `9ac7af7`), `population.rs` live Draw Distance / Crowd / Traffic density sliders (`#2563`), `16:10` display resolutions (`#233`), `LARP_GAME_LANGUAGE` override, foreign `shader-replace` auto-fallback, and `OverlayPalette` / `LARP_OVERLAY_THEME` / `Band::Slider` + `menu_slider_column` / bordered panel chrome / `manifest.rs` theme allowlist (`ad61e45`).
 - **[LarpRTX](https://github.com/cixxwastaken/larp-rtx)** by `cixxwastaken`, `SteamEngineAmur`, `whysoparasocial`, `Lakanya`, and contributors (`GPL-3.0-or-later`) for RT `counts` in `DEFAULT` VRAM (`a49bcb6`), loose WC window clamp fast-snapshot gating (`5ebf903`), and opt-in release logging/stall-watcher (`670a9e6`).
 - **KLVS and Z-ROX** (`GPL-3.0-or-later`, see [NOTICE-ZROX.md](NOTICE-ZROX.md)) for the Z-ROX mod SDK, layout tables, addresses, and `.zrox` section linker used by ButterCreme's deterministic benchmark director (`zrox_bench.dll`) and opt-in `LARP_ZROX=1` loader.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
