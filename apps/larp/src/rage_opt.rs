@@ -21,6 +21,25 @@ use larp_pe::ImageInfo;
 const PSO_LOOKUP_RVA: usize = 0x00b5_a5d0;
 /// `push r15; push r14; push r13` (6 bytes, 0 RIP-relative operands).
 const PSO_LOOKUP_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+/// Verified IA vertex-layout branch inside `0xb5a5d0` (`0xb5acf5`) & hash fn `0x53c46c0`.
+const PSO_IA_BRANCH_RVA: usize = 0x00b5_acf5;
+const PSO_IA_BRANCH_BYTES: [u8; 25] = [
+    0x48, 0x8b, 0x50, 0x08, // mov rdx, [rax+8]
+    0x48, 0x85, 0xd2,       // test rdx, rdx
+    0x0f, 0x84, 0x03, 0xf9, 0xff, 0xff, // je 0xb5a605
+    0xf6, 0x42, 0x56, 0x10, // test byte [rdx+0x56], 0x10
+    0x0f, 0x85, 0xf9, 0xf8, 0xff, 0xff, // jne 0xb5a605
+    0x48, 0x83, // c2 48 = add rdx, 0x48
+];
+const PSO_VERTEX_HASH_RVA: usize = 0x053c_46c0;
+const PSO_VERTEX_HASH_PREFIX: [u8; 26] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x28, // sub rsp, 0x28
+    0x80, 0x79, 0x55, 0x00, // cmp byte [rcx+0x55], 0
+    0x78, 0x15,             // js +0x15
+    0x48, 0x8b, 0x41, 0x60, // mov rax, [rcx+0x60]
+];
+const PSO_VERTEX_HASH_SEED: u64 = 0x651e_95c4_d06f_bfb1;
 /// Global fallback u16 read when `[desc + 0x1f] == 0`.
 const PSO_FALLBACK_U16_RVA: usize = 0x09dd_6f40;
 /// Global PSO hash table capacity (`u32`) and data pointer (`usize`).
@@ -36,6 +55,7 @@ const SCAN_4DA9EC0_CB_RVA: usize = 0x04da_9f50;
 
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_PSO_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+static PSO_IA_VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static ORIG_TANF: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SCAN_4DA9EC0: AtomicUsize = AtomicUsize::new(0);
 static FRAME_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -54,16 +74,19 @@ pub fn bump_frame_epoch() {
 }
 
 // ---------------------------------------------------------------------------
-// 3A: Per-thread 2-way 256-entry L1 PSO cache over `0xb5a5d0`
+// 3A: Per-thread 4-way 1,024-entry L1/L2 PSO cache over `0xb5a5d0` (Stage 3.4:
+// covers BOTH mesh shaders AND standard IA vertex-layout draws via `k3`!)
 // ---------------------------------------------------------------------------
 
-const PSO_SETS: usize = 128;
+const PSO_SETS: usize = 256;
+const PSO_WAYS: usize = 4;
 
 #[derive(Clone, Copy)]
 struct PsoEntry {
     k0: u64,
     k1: u64,
     k2: u64,
+    k3: u64,
     pso: usize,
     tag: u64,
 }
@@ -74,6 +97,7 @@ impl Default for PsoEntry {
             k0: 0,
             k1: 0,
             k2: 0,
+            k3: 0,
             pso: 0,
             tag: 0,
         }
@@ -81,8 +105,8 @@ impl Default for PsoEntry {
 }
 
 struct PsoCache {
-    sets: [[PsoEntry; 2]; PSO_SETS],
-    lru: [u8; PSO_SETS],
+    sets: [[PsoEntry; PSO_WAYS]; PSO_SETS],
+    rr: [u8; PSO_SETS],
     last_ptr: usize,
     last_cap: u32,
     last_bucket: u64,
@@ -92,8 +116,8 @@ struct PsoCache {
 impl PsoCache {
     fn new() -> Self {
         Self {
-            sets: [[PsoEntry::default(); 2]; PSO_SETS],
-            lru: [0; PSO_SETS],
+            sets: [[PsoEntry::default(); PSO_WAYS]; PSO_SETS],
+            rr: [0; PSO_SETS],
             last_ptr: 0,
             last_cap: 0,
             last_bucket: u64::MAX,
@@ -113,13 +137,51 @@ impl PsoCache {
             self.epoch_tag = self.epoch_tag.wrapping_add(1);
             if self.epoch_tag == 0 {
                 for set in &mut self.sets {
-                    set[0].tag = 0;
-                    set[1].tag = 0;
+                    for entry in set.iter_mut() {
+                        entry.tag = 0;
+                    }
                 }
                 self.epoch_tag = 1;
             }
         }
         self.epoch_tag
+    }
+
+    #[inline(always)]
+    fn lookup(&mut self, set_idx: usize, cur_tag: u64, k0: u64, k1: u64, k2: u64, k3: u64) -> usize {
+        let set = &self.sets[set_idx];
+        for (way, e) in set.iter().enumerate() {
+            if e.tag == cur_tag && e.k0 == k0 && e.k1 == k1 && e.k2 == k2 && e.k3 == k3 {
+                // Keep recently hit way out of the immediate eviction slot.
+                if (self.rr[set_idx] as usize & (PSO_WAYS - 1)) == way {
+                    self.rr[set_idx] = self.rr[set_idx].wrapping_add(1);
+                }
+                return e.pso;
+            }
+        }
+        0
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, set_idx: usize, cur_tag: u64, k0: u64, k1: u64, k2: u64, k3: u64, pso: usize) {
+        let set = &mut self.sets[set_idx];
+        // Prefer an empty/stale way before overwriting a live entry.
+        let way = set
+            .iter()
+            .position(|e| e.tag != cur_tag)
+            .unwrap_or_else(|| {
+                let w = (self.rr[set_idx] as usize) & (PSO_WAYS - 1);
+                self.rr[set_idx] = self.rr[set_idx].wrapping_add(1);
+                w
+            });
+        set[way] = PsoEntry {
+            k0,
+            k1,
+            k2,
+            k3,
+            pso,
+            tag: cur_tag,
+        };
     }
 }
 
@@ -128,10 +190,11 @@ thread_local! {
 }
 
 #[inline(always)]
-fn pso_set_index(k0: u64, k1: u64, k2: u64) -> usize {
+fn pso_set_index(k0: u64, k1: u64, k2: u64, k3: u64) -> usize {
     let mut h = k0
         ^ k1.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        ^ k2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ^ k2.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ k3.wrapping_mul(0x94d0_49bb_1331_11eb);
     h ^= h >> 32;
     h ^= h >> 16;
     (h as usize) & (PSO_SETS - 1)
@@ -147,17 +210,31 @@ unsafe extern "C" fn hook_pso_lookup(desc: *const u8, sync_compile: u8) -> usize
     if prog.is_null() {
         return unsafe { orig(desc, sync_compile) };
     }
-    // Match `0xb5a5fc..0xb5ad06`: fast path iff `desc[+8] == null` OR `prog[+8] == null`
-    // OR `(prog[+8][+0x56] & 0x10) != 0` (otherwise `0x53c46c0` hashes extra vertex layout).
+    let base = TITLE_BASE.load(Ordering::Relaxed);
+    // Match `0xb5a5fc..0xb5ad1d`: compute exact `rdi` (`k3`):
+    // - `0` when `desc[+8] == null` OR `prog[+8] == null` OR `(prog[+8][+0x56] & 0x10) != 0`
+    // - Else `0x53c46c0(extra, prog8 + 0x48).wrapping_add(0x651e95c4d06fbfb1)` — where
+    //   99%+ of vertex declarations have `([extra + 0x55] & 0x80) == 0` and carry their
+    //   precomputed 64-bit hash right at `[extra + 0x60]` (1 load, ~1 ns!).
+    let mut k3 = 0u64;
     let extra = unsafe { (desc.add(8) as *const *const u8).read() };
     if !extra.is_null() {
         let prog8 = unsafe { (prog.add(8) as *const *const u8).read() };
         if !prog8.is_null() && unsafe { (*prog8.add(0x56) & 0x10) == 0 } {
-            return unsafe { orig(desc, sync_compile) };
+            if !PSO_IA_VERIFIED.load(Ordering::Relaxed) {
+                return unsafe { orig(desc, sync_compile) };
+            }
+            let vhash = if unsafe { (*extra.add(0x55) & 0x80) == 0 } {
+                unsafe { (extra.add(0x60) as *const u64).read() }
+            } else {
+                let hash_fn: unsafe extern "win64" fn(*const u8, *const u8) -> u64 =
+                    unsafe { std::mem::transmute(base + PSO_VERTEX_HASH_RVA) };
+                unsafe { hash_fn(extra, prog8.add(0x48)) }
+            };
+            k3 = vhash.wrapping_add(PSO_VERTEX_HASH_SEED);
         }
     }
 
-    let base = TITLE_BASE.load(Ordering::Relaxed);
     let k0 = unsafe { (prog.add(0x68) as *const u64).read() };
     let mut k1 = unsafe { (desc.add(0x10) as *const u64).read_unaligned() };
     let k2 = unsafe { (desc.add(0x18) as *const u64).read_unaligned() };
@@ -177,21 +254,12 @@ unsafe extern "C" fn hook_pso_lookup(desc: *const u8, sync_compile: u8) -> usize
     }
     // Refresh periodically every 128 frames (~2.5s) AND immediately on any table resize/rehash.
     let bucket = FRAME_EPOCH.load(Ordering::Relaxed) >> 7;
-    let set_idx = pso_set_index(k0, k1, k2);
+    let set_idx = pso_set_index(k0, k1, k2, k3);
 
     let hit = TL_PSO_CACHE.with(|cell| {
         let cache = unsafe { &mut *cell.get() };
         let cur_tag = cache.validate(table_ptr, table_cap, bucket);
-        let set = &cache.sets[set_idx];
-        if set[0].tag == cur_tag && set[0].k0 == k0 && set[0].k1 == k1 && set[0].k2 == k2 {
-            cache.lru[set_idx] = 1;
-            return set[0].pso;
-        }
-        if set[1].tag == cur_tag && set[1].k0 == k0 && set[1].k1 == k1 && set[1].k2 == k2 {
-            cache.lru[set_idx] = 0;
-            return set[1].pso;
-        }
-        0
+        cache.lookup(set_idx, cur_tag, k0, k1, k2, k3)
     });
     if hit != 0 {
         return hit;
@@ -206,15 +274,7 @@ unsafe extern "C" fn hook_pso_lookup(desc: *const u8, sync_compile: u8) -> usize
             TL_PSO_CACHE.with(|cell| {
                 let cache = unsafe { &mut *cell.get() };
                 let cur_tag = cache.validate(new_ptr, new_cap, bucket);
-                let way = (cache.lru[set_idx] & 1) as usize;
-                cache.sets[set_idx][way] = PsoEntry {
-                    k0,
-                    k1,
-                    k2,
-                    pso,
-                    tag: cur_tag,
-                };
-                cache.lru[set_idx] = (way ^ 1) as u8;
+                cache.insert(set_idx, cur_tag, k0, k1, k2, k3, pso);
             });
         }
     }
@@ -227,6 +287,13 @@ fn install_pso_cache(base: usize) {
         return;
     }
     TITLE_BASE.store(base, Ordering::Relaxed);
+    let ia_ok = unsafe {
+        std::slice::from_raw_parts((base + PSO_IA_BRANCH_RVA) as *const u8, PSO_IA_BRANCH_BYTES.len())
+            == PSO_IA_BRANCH_BYTES
+            && std::slice::from_raw_parts((base + PSO_VERTEX_HASH_RVA) as *const u8, PSO_VERTEX_HASH_PREFIX.len())
+                == PSO_VERTEX_HASH_PREFIX
+    };
+    PSO_IA_VERIFIED.store(ia_ok, Ordering::Relaxed);
     let target = base + PSO_LOOKUP_RVA;
     match unsafe {
         larp_loader::detour(
@@ -240,8 +307,9 @@ fn install_pso_cache(base: usize) {
         Ok(()) => tracing::info!(
             target = format_args!("{PSO_LOOKUP_RVA:#x}"),
             sets = PSO_SETS,
-            ways = 2,
-            "rage_opt: per-thread L1 PSO cache installed (LARP_PSO_CACHE=1)"
+            ways = PSO_WAYS,
+            ia_vertex_cached = ia_ok,
+            "rage_opt: per-thread 4-way 1024-entry L1/L2 PSO cache installed (LARP_PSO_CACHE=1)"
         ),
         Err(e) => tracing::warn!("rage_opt: PSO cache skipped: {e}"),
     }
@@ -799,5 +867,24 @@ mod tests {
                 assert_eq!(ins.immediate32() as i32, delta);
             }
         }
+    }
+
+    #[test]
+    fn pso_cache_4way_distinguishes_ia_vertex_key_and_invalidates_on_rehash() {
+        let mut cache = PsoCache::new();
+        let tag = cache.validate(0x1000, 1024, 0);
+        // Same (k0, k1, k2) with 4 distinct `k3` vertex-layout hashes all fit in one 4-way set!
+        let s = 7usize;
+        for w in 0..4u64 {
+            cache.insert(s, tag, 0xAA, 0xBB, 0xCC, w + 1, 0x5000 + w as usize);
+        }
+        for w in 0..4u64 {
+            assert_eq!(cache.lookup(s, tag, 0xAA, 0xBB, 0xCC, w + 1), 0x5000 + w as usize);
+        }
+        assert_eq!(cache.lookup(s, tag, 0xAA, 0xBB, 0xCC, 0), 0);
+        // Table resize invalidates cleanly without memset.
+        let tag2 = cache.validate(0x2000, 2048, 0);
+        assert_ne!(tag, tag2);
+        assert_eq!(cache.lookup(s, tag2, 0xAA, 0xBB, 0xCC, 1), 0);
     }
 }

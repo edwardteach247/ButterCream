@@ -1611,8 +1611,9 @@ fn frame_ahead(blake3_hex: &str, base: usize) {
         ("Gfx_FenceWaitTagged", AHEAD_WAIT, &AHEAD_WAIT_PROLOGUE, ahead_other_wait as larp_loader::callhook::Before),
         ("Gfx_FenceIsComplete", AHEAD_POLL, &AHEAD_POLL_PROLOGUE, ahead_other_poll as larp_loader::callhook::Before),
     ] {
-        // SAFETY: verified prologue bytes; uses ButterCreme's YMM-safe `hook_entry`.
-        match unsafe { larp_loader::callhook::hook_entry(base + at, prologue, routine) } {
+        // SAFETY: verified integer-ABI function entries (`rcx = tagged`); thin `hook_entry_int`
+        // skips 12x 256-bit YMM spills on these ultra-hot fence poll/wait functions.
+        match unsafe { larp_loader::callhook::hook_entry_int(base + at, prologue, routine) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{at:#x} (LARP_FRAME_AHEAD)"),
             Err(e) => tracing::warn!("hook: {name} at title+{at:#x} not placed: {e} (LARP_FRAME_AHEAD)"),
         }
@@ -1624,9 +1625,9 @@ fn frame_ahead(blake3_hex: &str, base: usize) {
             larp_loader::call_site(base + AHEAD_WAIT_CALL, &AHEAD_WAIT_CALL_BYTES, ahead_frame_end_wait as *const () as usize)
         } {
             Ok(()) => {
-                // SAFETY: verified `call Frame_WaitPrevFrameFence`; uses YMM-safe `redirect_call`.
+                // SAFETY: verified integer-ABI `call Frame_WaitPrevFrameFence`; thin `redirect_call_int`.
                 match unsafe {
-                    larp_loader::callhook::redirect_call(base + AHEAD_ARM_FROM + 3, base + AHEAD_FRAME_WAIT, ahead_armed)
+                    larp_loader::callhook::redirect_call_int(base + AHEAD_ARM_FROM + 3, base + AHEAD_FRAME_WAIT, ahead_armed)
                 } {
                     Ok(()) => frame_end = true,
                     Err(e) => tracing::warn!("frame ahead (LARP_FRAME_AHEAD): redirect_call failed: {e}"),

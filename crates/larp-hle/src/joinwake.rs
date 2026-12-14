@@ -127,7 +127,12 @@ static TRACK_STATS: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
-static SEEN_MADE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+static SEEN_MADE: [AtomicBool; 4] = [
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+    AtomicBool::new(false),
+];
 
 struct Counters {
     joins: AtomicU64,
@@ -135,7 +140,7 @@ struct Counters {
     queued_any: AtomicU64,
     could_help: AtomicU64,
     wake_calls: AtomicU64,
-    woken: [AtomicU64; 2],
+    woken: [AtomicU64; 4],
     woken_spill: AtomicU64,
     would_wake: AtomicU64,
     bad_pool: AtomicU64,
@@ -149,7 +154,12 @@ static C: Counters = Counters {
     queued_any: AtomicU64::new(0),
     could_help: AtomicU64::new(0),
     wake_calls: AtomicU64::new(0),
-    woken: [AtomicU64::new(0), AtomicU64::new(0)],
+    woken: [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ],
     woken_spill: AtomicU64::new(0),
     would_wake: AtomicU64::new(0),
     bad_pool: AtomicU64::new(0),
@@ -279,7 +289,7 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     let m = mode();
 
     // Guard our Rust inspection (including graph+0x48/+0xb0 reads); invoke the title's wake loop outside catch_unwind.
-    let plan: [(usize, u32); 3] = crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join", || {
+    let plan: [(usize, u32); 5] = crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join", || {
         // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
         let (count, nodes) = unsafe {
             (
@@ -288,12 +298,12 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
             )
         };
         if count == 0 || nodes == 0 {
-            return [(0usize, 0u32); 3];
+            return [(0usize, 0u32); 5];
         }
         C.joins.fetch_add(1, Relaxed);
-        let mut plan = [(0usize, 0u32); 3];
-        let s: [Option<PoolState>; 2] = [state(0), state(1)];
-        for i in 0..2 {
+        let mut plan = [(0usize, 0u32); 5];
+        let s: [Option<PoolState>; 4] = [state(0), state(1), state(2), state(3)];
+        for i in 0..4 {
             if s[i].is_some() {
                 SEEN_MADE[i].store(true, Relaxed);
             } else if SEEN_MADE[i].load(Relaxed) {
@@ -311,7 +321,7 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
                 C.could_help.fetch_add(1, Relaxed);
             }
         }
-        for i in 0..2 {
+        for i in 0..4 {
             if let Some(p) = s[i] {
                 let (ask, wake) = compute_wake_ask(m, p);
                 if m == Mode::Report {
@@ -338,10 +348,10 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
                                 let ask = q.busy.saturating_add(excess).min(q.n);
                                 let wake = ask.saturating_sub(q.busy);
                                 if wake > 0 {
-                                    if k == 1 && plan[1].0 != 0 {
-                                        plan[1].1 = plan[1].1.max(ask);
+                                    if plan[k].0 != 0 {
+                                        plan[k].1 = plan[k].1.max(ask);
                                     } else {
-                                        plan[2] = (link, ask);
+                                        plan[4] = (link, ask);
                                     }
                                     C.woken_spill.fetch_add(u64::from(wake), Relaxed);
                                 }
@@ -417,11 +427,36 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let track = stats_requested(m);
     // Only hook function entry `TaskGraph_WaitAndReset` (`WAIT_RESET`); never hook
     // mid-function `WAIT_END` (its 16B-aligned stack caused 8B misalignment GPFs, `b856123`).
+    // Uses thin integer-ABI `hook_entry_int` (`rcx = graph` only, zero YMM spills!).
     // SAFETY: bytes verified above; no title threads running.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
+    if let Err(e) = unsafe { callhook::hook_entry_int(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
         return;
     }
+    // Stage 3.4: Proactive worker wake (`LARP_PROACTIVE_WAKE`, default ON when waking):
+    // retail `Job_PoolSignalPending` (`+0x4da4200`) computes `ask = (pending + 15) >> 4`,
+    // waking only 1 worker for up to 16 queued jobs until the main thread stalls at a join!
+    // Patch those 6 verified bytes (`+11..+17`) in-place to `(pending + 1) >> 1` (8x faster
+    // burst parallelization, zero hook overhead, `pending == 0 -> 0`).
+    let proactive = m.wakes()
+        && !matches!(
+            std::env::var("LARP_PROACTIVE_WAKE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+    let proactive_ok = if proactive {
+        const OLD_DIV16: [u8; 6] = [0x83, 0xC6, 0x0F, 0xC1, 0xEE, 0x04]; // add esi, 15; shr esi, 4
+        const NEW_DIV2: [u8; 6] = [0x83, 0xC6, 0x01, 0xC1, 0xEE, 0x01]; // add esi, 1; shr esi, 1
+        // SAFETY: `SIGNAL_PENDING` bytes verified above; no title threads running yet.
+        match unsafe { callhook::patch_bytes(base + SIGNAL_PENDING + 11, &OLD_DIV16, &NEW_DIV2) } {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("join wake: proactive SignalPending patch skipped ({e})");
+                false
+            }
+        }
+    } else {
+        false
+    };
 
     MODE.store(
         match m {
@@ -435,9 +470,10 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     TRACK_STATS.store(track, Relaxed);
     ACTIVE.store(true, Relaxed);
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, stats={}): hooked TaskGraph_WaitAndReset 0x145098940",
+        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}): hooked TaskGraph_WaitAndReset 0x145098940",
         m.text(),
         if track { "on" } else { "off" },
+        proactive_ok,
     );
 
     if track {
@@ -458,7 +494,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
-const N: usize = 12;
+const N: usize = 14;
 
 fn take() -> [u64; N] {
     [
@@ -469,6 +505,8 @@ fn take() -> [u64; N] {
         C.wake_calls.load(Relaxed),
         C.woken[0].load(Relaxed),
         C.woken[1].load(Relaxed),
+        C.woken[2].load(Relaxed),
+        C.woken[3].load(Relaxed),
         C.woken_spill.load(Relaxed),
         C.would_wake.load(Relaxed),
         C.bad_pool.load(Relaxed),
@@ -480,14 +518,16 @@ fn take() -> [u64; N] {
 fn log_line(d: &[u64], when: &str) {
     let m = mode();
     let wakes = match m {
-        Mode::Report => format!("report only: would wake {} workers", d[8]),
+        Mode::Report => format!("report only: would wake {} workers", d[10]),
         _ => format!(
-            "wake calls {}, workers woken {} (pool0 {}, pool1 {}, spill {})",
+            "wake calls {}, workers woken {} (pool0 {}, pool1 {}, pool2 {}, pool3 {}, spill {})",
             d[4],
-            d[5] + d[6] + d[7],
+            d[5] + d[6] + d[7] + d[8] + d[9],
             d[5],
             d[6],
-            d[7]
+            d[7],
+            d[8],
+            d[9]
         ),
     };
     tracing::info!(
@@ -498,9 +538,9 @@ fn log_line(d: &[u64], when: &str) {
         d[1],
         d[2],
         d[3],
-        d[9],
-        d[10],
         d[11],
+        d[12],
+        d[13],
     );
 }
 
@@ -510,18 +550,20 @@ pub fn at_exit() {
         return;
     }
     let snap = take();
-    if TRACK_STATS.load(Relaxed) || snap[9] > 0 || snap[10] > 0 {
+    if TRACK_STATS.load(Relaxed) || snap[11] > 0 || snap[12] > 0 {
         log_line(&snap, ": summary at exit");
     } else {
         tracing::info!(
-            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, spill {}); bad_pool=0 bad_link=0",
+            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, pool2 {}, pool3 {}, spill {}); bad_pool=0 bad_link=0",
             mode().text(),
             snap[0],
             snap[4],
-            snap[5] + snap[6] + snap[7],
+            snap[5] + snap[6] + snap[7] + snap[8] + snap[9],
             snap[5],
             snap[6],
             snap[7],
+            snap[8],
+            snap[9],
         );
     }
 }
