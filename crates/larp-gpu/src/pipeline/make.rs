@@ -3167,7 +3167,7 @@ fn progress() {
         let mut warm_logged_at: Option<Instant> = None;
         let mut empty_since: Option<Instant> = None;
         let mut base_empty_since: Option<Instant> = None;
-        let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, Option<String>)> = None;
+        let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
         let mut last = (0u64, Instant::now());
         let mut wake_seq = 0u64;
         loop {
@@ -3360,8 +3360,20 @@ fn progress() {
                 }
                 continue;
             }
+            let elapsed_secs = batch_start.elapsed().as_secs();
             let eta = time_left(disp_made, disp_of.saturating_sub(disp_made), batch_start.elapsed());
-            let next_key = (stage, disp_made, disp_of, loading_cache, stuttering, loaded, skipped, compiled, eta.clone());
+            let next_key = (
+                stage,
+                disp_made,
+                disp_of,
+                loading_cache,
+                stuttering,
+                loaded,
+                skipped,
+                compiled,
+                elapsed_secs,
+                eta.clone(),
+            );
             if shown.as_ref() != Some(&next_key) {
                 shown = Some(next_key);
                 crate::overlay::show_at_top(progress_panel(
@@ -3373,6 +3385,7 @@ fn progress() {
                     loaded,
                     skipped,
                     compiled,
+                    Some(elapsed_secs),
                     eta.as_deref(),
                 ));
             }
@@ -3397,6 +3410,7 @@ fn progress_panel(
     loaded: u64,
     skipped: u64,
     compiled: u64,
+    elapsed_secs: Option<u64>,
     eta: Option<&str>,
 ) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
@@ -3406,17 +3420,26 @@ fn progress_panel(
 
     let key = progress_title_key(stage, loading_cache);
     let title = larp_core::i18n::text(key);
-    let count = larp_core::i18n::format("overlay.shaders_progress", &[&made, &of]);
-    let detail = if loaded > 0 || skipped > 0 || compiled > 0 {
-        let mut s = format!("Loaded {loaded}  Skipped {skipped}  New {compiled}");
-        if let Some(left) = eta {
-            s.push_str("  -  ");
-            s.push_str(left);
-        }
-        Some(s)
+    let base_count = larp_core::i18n::format("overlay.shaders_progress", &[&made, &of]);
+    // Append completion percentage (`35-shadder` `e138276`) when live elapsed timer is active.
+    let count = if elapsed_secs.is_some() && of > 0 {
+        let pct = (made.min(of) * 100 / of).min(100);
+        format!("{base_count} ({pct}%)")
     } else {
-        eta.map(str::to_owned)
+        base_count
     };
+    let elapsed_tag = elapsed_secs.filter(|&s| s > 0).map(|s| format!("Elapsed {:02}:{:02}", s / 60, s % 60));
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if loaded > 0 || skipped > 0 || compiled > 0 {
+        parts.push(format!("Loaded {loaded}  Skipped {skipped}  New {compiled}"));
+    }
+    if let Some(el) = elapsed_tag {
+        parts.push(el);
+    }
+    if let Some(left) = eta {
+        parts.push(left.to_owned());
+    }
+    let detail = (!parts.is_empty()).then(|| parts.join("  -  "));
     let stutter_text = stuttering.then(|| larp_core::i18n::text("overlay.stuttering_in_use_pipelines"));
     let title_w = larp_core::i18n::display_width(title) as u16;
     let count_w = larp_core::i18n::display_width(&count) as u16;
@@ -4795,6 +4818,7 @@ mod tests {
             0,
             0,
             None,
+            None,
         );
         assert!(panel.columns >= 46);
     }
@@ -4811,6 +4835,7 @@ mod tests {
             0,
             0,
             0,
+            None,
             None,
         );
         assert_eq!(normal.rows.len(), 2);
@@ -4831,6 +4856,7 @@ mod tests {
             0,
             0,
             None,
+            None,
         );
         assert_eq!(stuttering.rows.len(), 3);
         assert_eq!(stuttering.rows[0].spans[0].text, "Compiling background pipelines");
@@ -4846,6 +4872,22 @@ mod tests {
         // Width remains stable in English so toggling the stutter notice does not jitter horizontally.
         assert_eq!(normal.columns, stuttering.columns);
 
+        // Live elapsed timer appends `(pct%)` and `Elapsed MM:SS`.
+        let timed = progress_panel(
+            ProgressStage::Startup,
+            500,
+            1000,
+            false,
+            false,
+            200,
+            50,
+            250,
+            Some(75),
+            Some("under a minute left"),
+        );
+        assert!(timed.rows[0].spans[1].text.contains("(50%)"));
+        assert!(timed.rows[1].spans[0].text.contains("Elapsed 01:15"));
+
         // Every bundled locale fits inside panel.columns without clipping.
         let stages = [
             ProgressStage::Startup,
@@ -4857,7 +4899,7 @@ mod tests {
             larp_core::i18n::set_language(Some(tag));
             for stage in stages {
                 for loading in [false, true] {
-                    let p = progress_panel(stage, 123456, 123456, loading, true, 0, 0, 0, None);
+                    let p = progress_panel(stage, 123456, 123456, loading, true, 0, 0, 0, None, None);
                     let row1_end = p.rows[0].spans[1].column
                         + larp_core::i18n::display_width(&p.rows[0].spans[1].text) as u16;
                     let title_end = larp_core::i18n::display_width(&p.rows[0].spans[0].text) as u16;

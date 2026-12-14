@@ -604,12 +604,24 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         });
         if streak >= 24 {
             let pending = E_PENDING;
-            let _ = wait_addr::wait(
+            let waited = wait_addr::wait(
                 (entry as *const AtomicI32).cast::<c_void>(),
                 std::ptr::from_ref(&pending).cast::<c_void>(),
                 std::mem::size_of::<i32>(),
                 1,
             );
+            // Stall watchdog (`34-nvictory` `2430fb0`, GPL-3.0): warn once per
+            // 5,000 WaitOnAddress cycles (~5 s) or 1,000,000 raw spins if a
+            // DirectStorage status slot never completes.
+            let warn_every = if waited { 5_000 } else { 1_000_000 };
+            if streak % warn_every == 0 {
+                tracing::warn!(
+                    array = format_args!("{key:#x}"),
+                    index,
+                    polls = streak,
+                    "DirectStorage status poll stall watchdog: request still pending"
+                );
+            }
             // Refresh timestamp after waking so a subsequent poll still recognizes tight polling.
             let after_tsc = unsafe { std::arch::x86_64::_rdtsc() };
             POLL_STREAK.with(|c| c.set((key, index, after_tsc, streak)));

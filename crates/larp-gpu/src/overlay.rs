@@ -213,6 +213,32 @@ pub(crate) fn hide_top_if(number: u64) {
     }
 }
 
+/// Shows a transient notification toast in the top banner slot for `duration`
+/// (`30-port-gellhorn` `525e692`, GPL-3.0). Auto-dismisses via [`hide_top_if`]
+/// so it never hides a newer shader-compile banner or subsequent toast.
+pub fn show_toast_at_top(title: &str, detail: &str, duration: std::time::Duration) {
+    let title_w = larp_core::i18n::display_width(title) as u16;
+    let detail_w = larp_core::i18n::display_width(detail) as u16;
+    let columns = title_w.max(detail_w).clamp(32, 68);
+    let mut rows = vec![Row {
+        band: Band::Title,
+        spans: vec![Span { column: 0, text: title.to_owned(), tone: Tone::Value }],
+    }];
+    if !detail.is_empty() {
+        rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: 0, text: detail.to_owned(), tone: Tone::Text }],
+        });
+    }
+    let seq = show_at_top_numbered(Panel { columns, rows });
+    let _ = std::thread::Builder::new()
+        .name("larp-toast-hide".into())
+        .spawn(move || {
+            std::thread::sleep(duration);
+            hide_top_if(seq);
+        });
+}
+
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)

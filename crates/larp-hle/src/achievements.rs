@@ -445,6 +445,11 @@ pub(crate) fn noted_update(body: &[u8]) {
     for (id, percent) in raised {
         if percent == 100 && !frozen {
             tracing::info!(id, "achievement unlocked");
+            larp_gpu::overlay::show_toast_at_top(
+                "Achievement Unlocked",
+                &format!("Achievement #{id} completed (100%)"),
+                std::time::Duration::from_secs(6),
+            );
         } else {
             tracing::debug!(id, percent, "achievement progress");
         }
