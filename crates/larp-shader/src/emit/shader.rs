@@ -1079,6 +1079,9 @@ impl Shader {
         self.m.set_threads(self.threads);
         self.m
             .set_cap_heap_handle_hoist(self.pixel && super::cap_handle_hoist_on());
+        let amd_heap_forms = super::heap_first_lane();
+        self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
+        self.m.set_keep_non_uniform(amd_heap_forms);
         let mut passes = super::shader_opt()
             & (super::bitcode::opt::MODULE | super::bitcode::opt::GUARDED_FACTS);
         let is_compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
