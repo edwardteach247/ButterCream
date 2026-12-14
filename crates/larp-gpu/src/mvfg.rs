@@ -56,7 +56,8 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const BORDER: usize = 8;
+const PASSES: usize = 9;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -691,6 +692,123 @@ pub(crate) fn interface(
             list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
         }
         emit_output_uavs(list);
+    }
+    Ok(())
+}
+
+/// Previous real picture held for [`border`] (`30-port-gellhorn 9786974`, GPL-3.0-or-later).
+struct Before {
+    picture: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
+    replaced: Vec<ID3D12Resource>,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Before {}
+static BEFORE: Mutex<Before> = Mutex::new(Before { picture: None, replaced: Vec::new() });
+
+/// Records `PASS == 8` (`BORDER`) edge mending on `output` for FSR/DittoSR generated
+/// frames (`30-port-gellhorn 9786974`), eliminating doubled road bands and side-edge
+/// ghosting during camera turns, then saves `picture` as next frame's `A`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn border(
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+    output: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    render: [u32; 2],
+    vectors_scale: [f32; 2],
+    t: f32,
+    fresh: bool,
+) -> Result<(), String> {
+    let host = crate::host::host().ok_or("no host device")?;
+    let device = &host.device;
+    let shared = shared(device)?;
+    let mut before = BEFORE.lock().unwrap_or_else(|e| e.into_inner());
+    let had = before.picture.as_ref().is_some_and(|(_, s, f)| *s == size && *f == format);
+    if !had {
+        let made = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "fg border history")?;
+        if let Some((old, ..)) = before.picture.replace((made, size, format)) {
+            before.replaced.push(old);
+        }
+    }
+    let a = before.picture.as_ref().map(|(p, ..)| p.clone()).ok_or("no border history")?;
+    drop(before);
+    if had && !fresh {
+        static LOOK: OnceLock<bool> = OnceLock::new();
+        let look = *LOOK.get_or_init(|| std::env::var("LARP_FG_LOOK").is_ok_and(|v| !v.is_empty() && v != "0"));
+        let flags = switches() | if look { 512 } else { 0 };
+        let constants = Constants { rsz: render, osz: size, vscale: vectors_scale, t, flags, ..Default::default() };
+        let slot = shared.next.fetch_add(1, Relaxed) % TABLES * TABLE;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+        let srv = |resource: &ID3D12Resource, at: u32| {
+            // SAFETY: a live resource.
+            let fmt = read_format(unsafe { resource.GetDesc() }.Format);
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            // SAFETY: live resource and our heap slot.
+            unsafe { device.CreateShaderResourceView(resource, Some(&desc), cpu(at)) };
+        };
+        srv(&a, 0);
+        srv(picture, 1);
+        srv(vectors, 3);
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: write_format(format),
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+        };
+        // SAFETY: live resource and our heap slot.
+        unsafe { device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15)) };
+        let emit_uav = |list: &ID3D12GraphicsCommandList| unsafe {
+            let mut b = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(output.clone())),
+                    }),
+                },
+            };
+            list.ResourceBarrier(std::slice::from_ref(&b));
+            std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+        };
+        // SAFETY: open list with live pipeline, heap, and caller/history resources.
+        unsafe {
+            emit_uav(list);
+            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+            list.SetComputeRootSignature(&shared.root);
+            list.SetPipelineState(&shared.pipelines[BORDER]);
+            list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
+            list.SetComputeRootDescriptorTable(
+                1,
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) },
+            );
+            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            emit_uav(list);
+        }
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("frame generation: screen-edge border mending active (PASS 8)");
+        }
+    }
+    // Save current picture as next frame's `A`.
+    // SAFETY: open list; live resources in known states.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(picture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(&a, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        list.CopyResource(&a, picture);
+        list.ResourceBarrier(&[
+            transition(picture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(&a, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+        ]);
     }
     Ok(())
 }

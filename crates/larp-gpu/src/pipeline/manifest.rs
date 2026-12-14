@@ -292,6 +292,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OLD_POOL",
     "LARP_RESET_ROOM",
     "LARP_KEPT_OVER_DROP",
+    "LARP_FG_LOOK",
+    "LARP_FG_VSYNC",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [

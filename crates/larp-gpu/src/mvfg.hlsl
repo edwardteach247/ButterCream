@@ -36,6 +36,7 @@ cbuffer Constants : register(b0)
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_LOOK 512u    // pass 8: show motion and mended edge parts (LARP_FG_LOOK)
 #define F_NOFRINGE 0x80000000u
 
 Texture2D<float4> frameA : register(t0);
@@ -528,5 +529,55 @@ bool near_edge(bool inA_, int2 q, float zP)
     w = saturate(w * 64.0);
     if (w > 0.0)
         outImg[p] = lerp(outImg[p], shown, w);
+}
+#elif PASS == 8 // ---------------- border: what left or entered the screen, from the one frame that has it ----------------
+// (`30-port-gellhorn 9786974`, GPL-3.0-or-later) Mends screen-edge doubled bands / side ghosting on
+// generated frames by sampling the single real frame (A or B) that actually observed the border texel.
+float outside(float2 q)
+{
+    const float2 o = max(-q, q - float2(osz));
+    return max(o.x, o.y);
+}
+float2 m_on(float2 q)
+{
+    const float2 lo = float2(0.5, 0.5), hi = float2(rsz) - 0.5;
+    const float2 qc = clamp(q, lo, hi);
+    const float2 d = q - qc;
+    const float2 m = mB(int2(qc));
+    const float K = 8.0;
+    float2 more = float2(0.0, 0.0);
+    if (d.x != 0.0)
+        more += (m - mB(int2(clamp(qc - float2(sign(d.x) * K, 0.0), lo, hi)))) * (abs(d.x) / K);
+    if (d.y != 0.0)
+        more += (m - mB(int2(clamp(qc - float2(0.0, sign(d.y) * K), lo, hi)))) * (abs(d.y) / K);
+    const float2 most = abs(m) * 0.5 + 4.0;
+    return m + clamp(more, -most, most);
+}
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    const int2 p = int2(id.xy);
+    if (p.x >= int(osz.x) || p.y >= int(osz.y))
+        return;
+    const float2 sc = float2(osz) / float2(rsz);
+    const float2 c = float2(p) + 0.5;
+    float2 v = m_on(c / sc) * sc;
+    [unroll] for (int i = 0; i < 4; ++i)
+        v = m_on((c - (1.0 - t) * v) / sc) * sc;
+    const float2 xB = c - (1.0 - t) * v;
+    const float2 xA = c + t * v;
+    const float offB = outside(xB), offA = outside(xA);
+    const float wA = offA <= 0.0 ? saturate((offB + 8.0) / 16.0) : 0.0;
+    const float wB = offB <= 0.0 ? saturate((offA + 8.0) / 16.0) : 0.0;
+    if ((flags & F_LOOK) != 0u)
+    {
+        const float3 seen = float3(saturate(abs(v.x) / 32.0), saturate(abs(v.y) / 32.0), max(wA, wB));
+        outImg[p] = float4(lerp(outImg[p].rgb, seen, 0.7), 1.0);
+        return;
+    }
+    if (max(wA, wB) <= 0.0)
+        return;
+    const float4 take = wA >= wB ? frameA.SampleLevel(linearClamp, xA / float2(osz), 0.0)
+                                 : frameB.SampleLevel(linearClamp, xB / float2(osz), 0.0);
+    outImg[p] = lerp(outImg[p], take, max(wA, wB));
 }
 #endif

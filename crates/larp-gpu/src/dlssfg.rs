@@ -1844,7 +1844,8 @@ impl Presenting {
         crate::host::presentq::before_present(host);
         crate::framecap::pace(false, false);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        let took = crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        let (interval, flags) = crate::host::present_args();
+        let took = crate::host::presented(unsafe { self.swap_chain.Present(interval, flags) });
         crate::host::presentq::after_present(host);
         if took {
             PRESENTED.fetch_add(1, Relaxed);
@@ -2556,6 +2557,23 @@ pub(crate) fn present(
                             hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
                         };
                         failure = context.generate(list, &frame).err();
+                        if let Err(why) = crate::mvfg::border(
+                            list,
+                            frame.picture,
+                            &inputs.copies.vectors,
+                            &pictures.generated[0],
+                            size,
+                            format,
+                            inputs.render,
+                            inputs.vectors_scale,
+                            1.0 / (each as f32 + 1.0),
+                            reset || failure.is_some(),
+                        ) {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("FSR frame generation: border mending skipped ({why})");
+                            }
+                        }
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
