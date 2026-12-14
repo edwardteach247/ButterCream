@@ -122,7 +122,7 @@ pub(crate) fn make(
     let made = if ready(&host.device) {
         let castable = crate::poolheap::castable_info(host, plain, casts);
         place(device, plain, desc1, layout, clear, casts, castable)
-            .and_then(|p| init(&host.device, &p.texture, layout).map(|()| p))
+            .and_then(|p| init(host, &p.texture, layout).map(|()| p))
     } else {
         Err(("Init", E_FAIL.into()))
     };
@@ -217,15 +217,26 @@ fn place(
     Ok(Placed { texture, heap })
 }
 
-/// The RTV slots of [`Init`]: one per mip level (15 at most).
+/// The RTV slots per async ring entry: one per mip level (15 at most).
 const RTV_SLOTS: u32 = 16;
+/// Async ring depth for placed-RT initializations so CPU threads never stall
+/// on `SetEventOnCompletion` (Stage 2.2 Wall 16).
+const RING_SLOTS: usize = 4;
 
-/// What initialises placed textures: a direct queue, list and fence of its
-/// own, and a CPU heap of render target views. Used under [`INIT`]'s lock.
-struct Init {
-    queue: ID3D12CommandQueue,
+struct InitSlot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList7,
+    fence_value: u64,
+    /// Keeps the initialized texture alive until this ring slot completes on the GPU.
+    retained: Option<ID3D12Resource>,
+}
+
+/// What initialises placed textures: a direct queue, 4-deep async allocator/list
+/// ring, fence, and a CPU heap of render target views. Used under [`INIT`]'s lock.
+struct Init {
+    queue: ID3D12CommandQueue,
+    slots: Vec<InitSlot>,
+    next_slot: usize,
     fence: ID3D12Fence,
     value: u64,
     rtv: ID3D12DescriptorHeap,
@@ -234,7 +245,7 @@ struct Init {
     in_flight: bool,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the list and its allocator are
+// SAFETY: D3D12 objects are free-threaded; the lists and allocators are
 // used by one thread at a time ([`INIT`]'s lock).
 unsafe impl Send for Init {}
 
@@ -248,19 +259,28 @@ impl Init {
                 Type: direct,
                 ..Default::default()
             };
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
-            let list: ID3D12GraphicsCommandList7 =
-                device.CreateCommandList(0, direct, &allocator, None::<&ID3D12PipelineState>)?;
-            list.Close()?;
+            let mut slots = Vec::with_capacity(RING_SLOTS);
+            for _ in 0..RING_SLOTS {
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
+                let list: ID3D12GraphicsCommandList7 =
+                    device.CreateCommandList(0, direct, &allocator, None::<&ID3D12PipelineState>)?;
+                list.Close()?;
+                slots.push(InitSlot {
+                    allocator,
+                    list,
+                    fence_value: 0,
+                    retained: None,
+                });
+            }
             let rtv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: rtv,
-                NumDescriptors: RTV_SLOTS,
+                NumDescriptors: RTV_SLOTS * RING_SLOTS as u32,
                 ..Default::default()
             };
             Init {
                 queue: device.CreateCommandQueue(&queue_desc)?,
-                allocator,
-                list,
+                slots,
+                next_slot: 0,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 value: 0,
                 rtv: device.CreateDescriptorHeap(&rtv_desc)?,
@@ -269,7 +289,7 @@ impl Init {
                 in_flight: false,
             }
         };
-        if let Err(e) = init.submit(|_| ()) {
+        if let Err(e) = init.probe_queue() {
             if init.in_flight {
                 std::mem::forget(init);
             }
@@ -278,28 +298,63 @@ impl Init {
         Ok(init)
     }
 
-    fn submit(
+    fn probe_queue(&mut self) -> windows::core::Result<()> {
+        self.submit_async(None, None, |_, _| ())?;
+        // Verify fence progression once at init.
+        // SAFETY: our live fence and value.
+        unsafe {
+            self.fence.SetEventOnCompletion(self.value, HANDLE::default())?;
+        }
+        self.finished(self.value)
+    }
+
+    fn wait_slot(&mut self, slot_idx: usize) -> windows::core::Result<()> {
+        let need = self.slots[slot_idx].fence_value;
+        if need == 0 {
+            return Ok(());
+        }
+        // SAFETY: plain fence query.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            self.broken = true;
+            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+        }
+        if done < need {
+            // Only blocks if all 4 async ring slots are simultaneously in flight.
+            // SAFETY: our live fence and value.
+            unsafe {
+                self.fence.SetEventOnCompletion(need, HANDLE::default())?;
+            }
+            self.finished(need)?;
+        }
+        self.slots[slot_idx].retained = None;
+        Ok(())
+    }
+
+    fn submit_async(
         &mut self,
-        record: impl FnOnce(&ID3D12GraphicsCommandList7),
+        host: Option<&crate::host::Host>,
+        retain: Option<ID3D12Resource>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList7, usize),
     ) -> windows::core::Result<()> {
         if self.broken {
             return Err(E_FAIL.into());
         }
-        if let Err(e) = self.finished() {
+        let slot_idx = self.next_slot;
+        if let Err(e) = self.wait_slot(slot_idx) {
             self.broken = true;
             self.in_flight = true;
             return Err(e);
         }
-        // SAFETY: the allocator's last list finished (checked just above);
-        // our list, queue and fence.
+        // SAFETY: `wait_slot` ensured `slots[slot_idx]`'s allocator is idle.
         unsafe {
+            let slot = &mut self.slots[slot_idx];
             let recorded = (|| -> windows::core::Result<ID3D12CommandList> {
-                self.allocator.Reset()?;
-                self.list
-                    .Reset(&self.allocator, None::<&ID3D12PipelineState>)?;
-                record(&self.list);
-                self.list.Close()?;
-                self.list.cast()
+                slot.allocator.Reset()?;
+                slot.list.Reset(&slot.allocator, None::<&ID3D12PipelineState>)?;
+                record(&slot.list, slot_idx);
+                slot.list.Close()?;
+                slot.list.cast()
             })();
             let list = match recorded {
                 Ok(list) => list,
@@ -310,34 +365,40 @@ impl Init {
             };
             self.queue.ExecuteCommandLists(&[Some(list)]);
             self.value += 1;
-            let waited = self
-                .queue
-                .Signal(&self.fence, self.value)
-                .and_then(|()| {
-                    self.fence
-                        .SetEventOnCompletion(self.value, HANDLE::default())
-                })
-                .and_then(|()| self.finished());
-            if waited.is_err() {
+            let signal_val = self.value;
+            if let Err(e) = self.queue.Signal(&self.fence, signal_val) {
                 self.broken = true;
                 self.in_flight = true;
+                return Err(e);
             }
-            waited
+            // GPU-only queue ordering: graphics & compute queues wait for this
+            // clear on the GPU timeline with ZERO CPU `SetEventOnCompletion` stall!
+            if let Some(host) = host
+                && let Err(e) = host.wait_all_queues_fence(&self.fence, signal_val)
+            {
+                self.broken = true;
+                self.in_flight = true;
+                return Err(e);
+            }
+            self.slots[slot_idx].fence_value = signal_val;
+            self.slots[slot_idx].retained = retain;
+            self.next_slot = (slot_idx + 1) % RING_SLOTS;
+            Ok(())
         }
     }
 
-    fn finished(&self) -> windows::core::Result<()> {
+    fn finished(&self, target: u64) -> windows::core::Result<()> {
         // SAFETY: a plain query of our fence.
         match unsafe { self.fence.GetCompletedValue() } {
             u64::MAX => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
-            v if v < self.value => Err(E_FAIL.into()),
+            v if v < target => Err(E_FAIL.into()),
             _ => Ok(()),
         }
     }
 
     fn run(
         &mut self,
-        device: &ID3D12Device,
+        host: &crate::host::Host,
         texture: &ID3D12Resource,
         layout: u32,
     ) -> windows::core::Result<()> {
@@ -350,8 +411,11 @@ impl Init {
         if mips > RTV_SLOTS {
             return Err(E_INVALIDARG.into());
         }
+        let slot_idx = self.next_slot;
+        self.wait_slot(slot_idx)?;
         // SAFETY: a plain query of our heap.
-        let start = unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let start = unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() }.ptr
+            + slot_idx * (RTV_SLOTS as usize) * self.step;
         let step = self.step;
         let slot = |m: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: start + m as usize * step,
@@ -370,7 +434,7 @@ impl Init {
             };
             // SAFETY: a view of one mip level (all slices) of a live texture
             // in its own format, in a slot of our heap.
-            unsafe { device.CreateRenderTargetView(texture, Some(&view), slot(m)) };
+            unsafe { host.device.CreateRenderTargetView(texture, Some(&view), slot(m)) };
         }
         let target = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
         let (none, rt) = (
@@ -387,8 +451,8 @@ impl Init {
             AccessAfter: after.1,
             LayoutBefore: before.2,
             LayoutAfter: after.2,
-            // SAFETY: borrowed, no reference taken: `texture` outlives the
-            // recording and the wait for it.
+            // SAFETY: borrowed, no reference taken: `retained` keeps `texture`
+            // alive in the ring slot until GPU completion.
             pResource: unsafe { std::mem::transmute_copy(texture) },
             Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
                 IndexOrFirstMipLevel: u32::MAX,
@@ -415,7 +479,7 @@ impl Init {
                 pTextureBarriers: b,
             },
         };
-        let done = self.submit(|list| {
+        let done = self.submit_async(Some(host), Some(texture.clone()), |list, _| {
             // SAFETY: barriers of a live texture, views in our heap.
             unsafe {
                 list.Barrier(&[group(&barriers[0])]);
@@ -445,14 +509,14 @@ fn ready(device: &ID3D12Device) -> bool {
     init.as_ref().is_ok_and(|i| !i.broken)
 }
 
-fn init(device: &ID3D12Device, texture: &ID3D12Resource, layout: u32) -> Result<(), Refused> {
+fn init(host: &crate::host::Host, texture: &ID3D12Resource, layout: u32) -> Result<(), Refused> {
     let began = Instant::now();
     let mut g = INIT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Ok(init)) = g.as_mut() else {
         return Err(("Init", E_FAIL.into()));
     };
     let done = init
-        .run(device, texture, layout)
+        .run(host, texture, layout)
         .map_err(|e| ("initialisation", e));
     drop(g);
     let us = began.elapsed().as_micros() as u64;

@@ -272,7 +272,22 @@ fn is_rtds(spec: SpareSpec) -> bool {
 }
 
 #[inline]
-fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
+fn large_block_size() -> u64 {
+    (block_size().saturating_mul(2)).max(64 << 20)
+}
+
+#[inline]
+fn is_pooled_block_size(size: u64) -> bool {
+    size == block_size() || size == large_block_size()
+}
+
+#[inline]
+fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, regular_block: u64) -> usize {
+    if spec.size > regular_block {
+        // Large / MSAA pools (> block, up to max(2*block, 64 MiB)): keep at most 1
+        // pre-warmed spare per bucket while headroom allows (`effective_base >= 6`).
+        return usize::from(effective_base >= 6);
+    }
     let rtds_share = if effective_base >= 6 {
         2
     } else if effective_base >= 2 {
@@ -287,6 +302,11 @@ fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usiz
     } else {
         effective_base
     }
+}
+
+#[inline]
+fn bucket_target(spec: SpareSpec, effective_base: usize, has_rtds: bool) -> usize {
+    bucket_target_for(spec, effective_base, has_rtds, block_size())
 }
 
 /// Signals the background prewarmer thread to gradually trim idle spare heaps
@@ -539,7 +559,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
     }
     let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
         | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
-    if !spare_pool_enabled() || size != block_size() || (flags & tex_flags) == 0 || crate::host::host().is_none() {
+    if !spare_pool_enabled() || !is_pooled_block_size(size) || (flags & tex_flags) == 0 || crate::host::host().is_none() {
         return 0;
     }
     let Some(pool) = SPARE_POOL.get() else {
@@ -583,7 +603,7 @@ pub extern "C" fn larp_texheap_return_heap(heap: *mut c_void, size: u64, alignme
 pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32) -> *mut c_void {
     let tex_flags = (D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0 as u32)
         | (D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 as u32);
-    if !spare_pool_enabled() || size != block_size() || (flags & tex_flags) == 0 {
+    if !spare_pool_enabled() || !is_pooled_block_size(size) || (flags & tex_flags) == 0 {
         return std::ptr::null_mut();
     }
     let spec = SpareSpec { size, alignment, flags };
@@ -593,8 +613,8 @@ pub extern "C" fn larp_texheap_take_spare(size: u64, alignment: u64, flags: u32)
         let idx = match st.buckets.iter().position(|b| b.spec == spec) {
             Some(i) => i,
             None => {
-                // Keep at most 4 distinct texture heap specs so oddball alignments never bloat VRAM.
-                if st.buckets.len() >= 4 {
+                // Keep at most 6 distinct texture heap specs (regular + large, non-RTDS + RTDS).
+                if st.buckets.len() >= 6 {
                     return std::ptr::null_mut();
                 }
                 st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
@@ -785,6 +805,9 @@ fn preseed_boot_spares(block: u64) {
     if !spare_pool_enabled() {
         return;
     }
+    // Pre-seed only the two regular block buckets (non-RT/DS + RT/DS) at boot;
+    // large/MSAA buckets (`large_block_size()`) register dynamically on first use
+    // in `larp_texheap_take_spare` so unused 64-128 MiB heaps never sit idle in VRAM.
     let specs = [
         SpareSpec {
             size: block,
@@ -801,13 +824,28 @@ fn preseed_boot_spares(block: u64) {
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
         for spec in specs {
-            if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 4 {
+            if !st.buckets.iter().any(|b| b.spec == spec) && st.buckets.len() < 6 {
                 st.buckets.push(SpareBucket { spec, heaps: Vec::new(), in_flight: 0 });
             }
         }
         SPARE_NEEDED.store(true, Ordering::Relaxed);
     }
     pool.wake.notify_all();
+}
+
+/// Starts pre-minting boot spare texture heaps immediately upon D3D12 device
+/// creation (10–15 s before world entry, Stage 2.2 Wall 16) so initial texture
+/// creation bursts never suffer synchronous `texheap_spare_miss` `CreateHeap` stalls.
+/// Spawned asynchronously so `host::host()` never recurses into `block_size()`.
+pub(crate) fn prewarm_boot() {
+    if !spare_pool_enabled() || cfg!(test) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("larp-texheap-boot".into())
+        .spawn(|| {
+            preseed_boot_spares(block_size());
+        });
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
@@ -940,11 +978,11 @@ pub(crate) fn place_texture2(
     clear_value: Option<*const D3D12_CLEAR_VALUE>,
     casts: Option<&[DXGI_FORMAT]>,
 ) -> Option<ID3D12Resource> {
-    if !placed_title_enabled() || plain.SampleDesc.Count != 1 {
+    if !placed_title_enabled() {
         return None;
     }
     let allocator = allocator(host)?;
-    let allow_4k = casts.is_none();
+    let allow_4k = casts.is_none() && plain.SampleDesc.Count == 1;
     let mut heap_raw = std::ptr::null_mut();
     let mut offset = 0u64;
     let mut piece = std::ptr::null_mut();
@@ -1177,22 +1215,22 @@ mod tests {
         };
         assert!(super::is_rtds(rtds));
         assert!(!super::is_rtds(non_rtds));
-        assert_eq!(super::bucket_target(rtds, 10, true), 2);
-        assert_eq!(super::bucket_target(non_rtds, 10, true), 8);
-        assert_eq!(super::bucket_target(rtds, 5, true), 1);
-        assert_eq!(super::bucket_target(non_rtds, 5, true), 4);
-        assert_eq!(super::bucket_target(rtds, 4, true), 1);
-        assert_eq!(super::bucket_target(non_rtds, 4, true), 3);
-        assert_eq!(super::bucket_target(rtds, 3, true), 1);
-        assert_eq!(super::bucket_target(non_rtds, 3, true), 2);
-        assert_eq!(super::bucket_target(rtds, 8, true), 2);
-        assert_eq!(super::bucket_target(non_rtds, 8, true), 6);
-        assert_eq!(super::bucket_target(rtds, 2, true), 1);
-        assert_eq!(super::bucket_target(non_rtds, 2, true), 1);
-        assert_eq!(super::bucket_target(rtds, 1, true), 0);
-        assert_eq!(super::bucket_target(non_rtds, 1, true), 1);
-        assert_eq!(super::bucket_target(rtds, 0, true), 0);
-        assert_eq!(super::bucket_target(non_rtds, 0, true), 0);
+        assert_eq!(super::bucket_target_for(rtds, 10, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(non_rtds, 10, true, BLOCK_LOW_VRAM), 8);
+        assert_eq!(super::bucket_target_for(rtds, 5, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(non_rtds, 5, true, BLOCK_LOW_VRAM), 4);
+        assert_eq!(super::bucket_target_for(rtds, 4, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(non_rtds, 4, true, BLOCK_LOW_VRAM), 3);
+        assert_eq!(super::bucket_target_for(rtds, 3, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(non_rtds, 3, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(rtds, 8, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(non_rtds, 8, true, BLOCK_LOW_VRAM), 6);
+        assert_eq!(super::bucket_target_for(rtds, 2, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(non_rtds, 2, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(rtds, 1, true, BLOCK_LOW_VRAM), 0);
+        assert_eq!(super::bucket_target_for(non_rtds, 1, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(rtds, 0, true, BLOCK_LOW_VRAM), 0);
+        assert_eq!(super::bucket_target_for(non_rtds, 0, true, BLOCK_LOW_VRAM), 0);
 
         // Adaptive VRAM-aware spare target curve: 12 (<65%), 6 (65-82%), 4 (83-91%),
         // 3 (92-97%: 2 non-RTDS + 1 RTDS), 1 (>=98%: 1 emergency non-RTDS), with RAM taper.
@@ -1211,5 +1249,15 @@ mod tests {
         assert_eq!(super::adaptive_spare_target(Some(6), Some(90), Some(8 * GIB)), 6);
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(768 << 20)), 2);
         assert_eq!(super::adaptive_spare_target(None, Some(20), Some(256 << 20)), 0);
+
+        // Large/MSAA spare buckets (> regular_block) cap at 1 when effective_base >= 6, else 0.
+        let large_non_rtds = super::SpareSpec {
+            size: BLOCK_LOW_VRAM * 2,
+            alignment: 64 << 10,
+            flags: non_rtds.flags,
+        };
+        assert_eq!(super::bucket_target_for(large_non_rtds, 10, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(large_non_rtds, 6, true, BLOCK_LOW_VRAM), 1);
+        assert_eq!(super::bucket_target_for(large_non_rtds, 5, true, BLOCK_LOW_VRAM), 0);
     }
 }
