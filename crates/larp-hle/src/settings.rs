@@ -392,7 +392,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "primary" | "0" => Some(0.0),
             t => t.parse::<u32>().ok().filter(|n| (1..=8).contains(n)).map(f64::from),
         },
-        Target::NvapiCvv | Target::MfgUnlock | Target::MfgUnlocker | Target::KeyIcons => match text.trim().to_ascii_lowercase().as_str() {
+        Target::RayReconstruction => larp_gpu::rr::Backend::parse(&text).map(|b| f64::from(b as u8)),
+        Target::NvapiCvv | Target::WrongGpuSr | Target::MfgUnlock | Target::MfgUnlocker | Target::KeyIcons => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -639,6 +640,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DistantRtShadows => larp_gpu::pipeline::set_distant_rt_shadows(value != Some(0.0)),
         Target::ReflectionResolution => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
         Target::Fsr4Int8 => larp_gpu::ffx::set_fsr4_int8(value == Some(1.0)),
+        Target::RayReconstruction => {
+            let backend = value.map(|v| larp_gpu::rr::Backend::from_code(v.round() as u8));
+            larp_gpu::rr::ask_backend(backend);
+        }
+        Target::WrongGpuSr => larp_gpu::rr::wronggpu_sr::ask(value.map(|v| v >= 0.5)),
         Target::Graphics => {
             let next = value == Some(1.0);
             if GFX_ULTRA.swap(next, Ordering::Relaxed) != next {
@@ -729,6 +735,8 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::TextureCache => String::new(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::WrongGpuSr => larp_gpu::rr::wronggpu_sr::status(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
@@ -1173,6 +1181,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DistantRtShadows
             | Target::ReflectionResolution
             | Target::Fsr4Int8
+            | Target::RayReconstruction
+            | Target::WrongGpuSr
             | Target::Graphics
             | Target::KeyIcons
             | Target::NvapiCvv
@@ -1252,6 +1262,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DistantRtShadows
             | Target::ReflectionResolution
             | Target::Fsr4Int8
+            | Target::RayReconstruction
+            | Target::WrongGpuSr
             | Target::Graphics
             | Target::KeyIcons
             | Target::NvapiCvv

@@ -501,6 +501,9 @@ pub(crate) fn camera_now() -> Option<Camera> {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
+    if let Some(line) = crate::nr::prepare() {
+        lines.push(line);
+    }
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
@@ -540,7 +543,10 @@ pub fn prepare() -> Vec<String> {
 /// The most frames NGX's feature generates to one of the title's, or why
 /// it is not there.
 fn available_dlss() -> Result<u32, String> {
-    let ngx = crate::dlss::ngx().ok_or("NGX is not ready (DLSS's line says why)")?;
+    let ngx = crate::dlss::fg_ngx().ok_or_else(|| {
+        crate::dlss::fg_host_error()
+            .unwrap_or_else(|| "NGX is not ready (DLSS's line says why)".to_owned())
+    })?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
@@ -1339,7 +1345,7 @@ struct NgxFeature {
 
 impl Drop for NgxFeature {
     fn drop(&mut self) {
-        let Some(ngx) = crate::dlss::ngx() else { return };
+        let Some(ngx) = crate::dlss::fg_ngx() else { return };
         let _held = crate::dlss::lock();
         // SAFETY: a handle and a map from the core; every list of ours that
         // evaluated the feature has run ([`Presenting::retire`], or waited
@@ -2012,7 +2018,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
 /// `render`.
 fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
-    let ngx = crate::dlss::ngx()?;
+    let ngx = crate::dlss::fg_ngx()?;
     let _held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
     // SAFETY: the export; it writes the map's pointer.
@@ -2080,7 +2086,7 @@ fn hudless_fit<'a>(hudless: Option<&'a ID3D12Resource>, kept: &ID3D12Resource) -
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
-    let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
+    let Some(ngx) = crate::dlss::fg_ngx() else { return 0xBAD0_0000 };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
     let to_clip = single(&view.to_clip);

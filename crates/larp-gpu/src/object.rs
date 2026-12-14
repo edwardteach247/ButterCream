@@ -76,6 +76,18 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Increments `refs` only if it is currently non-zero (returns false if dropping).
+///
+/// # Safety
+/// `this` is a boxed object protected by a lookup table lock across release.
+pub(crate) unsafe fn add_ref_alive(this: This) -> bool {
+    // SAFETY: caller guarantees `this` cannot finish freeing while lookup table is locked.
+    unsafe { &*this }
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n > 0).then(|| n + 1))
+        .is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

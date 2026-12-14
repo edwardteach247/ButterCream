@@ -74,7 +74,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Performance",
         &[
-            ("Upscaling", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "taa"]),
+            ("Upscaling", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "ray_reconstruction", "wronggpu_sr", "taa"]),
+            ("Neural Rendering (DLSS 5)", &["+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
             ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "+mfg_unlocker", "reflex", "antilag2", "sync_interval"]),
             ("Detail & Density", &["texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
@@ -132,7 +133,7 @@ fn hidden_for_vendor(key: &str, vendor_id: u32) -> bool {
         key,
         "reflex" | "dlss_mfg_unlock" | "mfg_unlocker" | "+mfg_unlocker" | "*heap" | "nvapi_cvv"
     );
-    let amd_only = matches!(key, "antilag2" | "fsr4_int8");
+    let amd_only = matches!(key, "antilag2" | "fsr4_int8" | "ray_reconstruction" | "wronggpu_sr");
     (nvidia_only && vendor_id != NVIDIA) || (amd_only && vendor_id != AMD && vendor_id == NVIDIA)
 }
 
@@ -223,6 +224,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                                 return Some(Item::Quit);
                             }
                             if let Some(key) = k.strip_prefix('+') {
+                                if key.starts_with("nr_") && !larp_gpu::nr::is_loaded() {
+                                    return None;
+                                }
                                 return super::extra::start(key).map(Item::Start);
                             }
                             if k == "*console" {
@@ -285,6 +289,14 @@ fn start_label(key: &str) -> String {
         "panel_opacity" => "F9 panel opacity",
         "panel_color" => "F9 panel color",
         "panel_small_detail" => "F9 bar detail",
+        "nr_enabled" => "DLSS 5 Neural Rendering (F6)",
+        "nr_style" => "NR style preset",
+        "nr_intensity" => "NR intensity",
+        "nr_structure" => "NR local structure",
+        "nr_tone" => "NR local tone",
+        "nr_skin" => "NR skin structure",
+        "nr_color" => "NR color strength",
+        "nr_scale" => "NR working scale",
         _ => key,
     }
     .to_owned()
@@ -302,6 +314,14 @@ fn start_about(key: &str) -> String {
         "panel_opacity" => "Adjusts the backdrop opacity behind the painted F9 performance bar. Takes effect immediately.",
         "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
+        "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
+        "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic).",
+        "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini.",
+        "nr_structure" => "Adjusts local detail/structure preservation in dlssnr-amd.ini.",
+        "nr_tone" => "Adjusts local tone enhancement strength in dlssnr-amd.ini.",
+        "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural).",
+        "nr_color" => "Adjusts color strength in dlssnr-amd.ini.",
+        "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini.",
         _ => "",
     }
     .to_owned()
@@ -816,7 +836,9 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let live_start = matches!(o.key, "display_mode" | "prompts") || o.key.starts_with("panel_");
+            let live_start = matches!(o.key, "display_mode" | "prompts")
+                || o.key.starts_with("panel_")
+                || o.key.starts_with("nr_");
             let mut notes = if live_start { Vec::new() } else { vec![t("look.console.next").to_owned()] };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));

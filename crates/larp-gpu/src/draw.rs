@@ -7654,8 +7654,17 @@ impl State {
         // when DLSS-RR is off.
         let watch_gbuffer = crate::gbuffer::watching();
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
+        let collect_rr = crate::rr::gbuffer::active(self.target_views.len(), self.depth_view.is_some());
+        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
+        let mut gb_complete = true;
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                if collect_rr {
+                    gb_slots.push((0, 0));
+                    if !record.resource.is_null() {
+                        gb_complete = false;
+                    }
+                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -7670,6 +7679,10 @@ impl State {
                 }
                 continue;
             };
+            if collect_rr {
+                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                gb_slots.push((record.resource as usize, fmt));
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -7691,17 +7704,23 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dd = record.depth_desc();
+            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+            self.depth_state = depth_state(texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, dd.as_ref()))
         });
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
             crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+        }
+        if collect_rr {
+            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt, gb_complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -10067,6 +10086,7 @@ impl State {
             return;
         }
         crate::barriers::loom_dispatch(list);
+        self.observe_rr_dispatch(p);
         if let Some(trace) = crate::rrspec::trace_of(p) {
             crate::rrspec::traced(trace, &self.table_views(p, true));
         }
@@ -11276,6 +11296,81 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_resource(&self, compute: bool, slot: u8, offset_dwords: u32) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if !crate::rr::ready() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
         }
     }
 
@@ -15022,10 +15117,11 @@ impl State {
             why("prepare failed");
             return IndirectOutcome::Dropped;
         }
-        if kind == DISPATCH
-            && let Some(trace) = crate::rrspec::trace_of(p)
-        {
-            crate::rrspec::traced(trace, &self.table_views(p, true));
+        if kind == DISPATCH {
+            self.observe_rr_dispatch(p);
+            if let Some(trace) = crate::rrspec::trace_of(p) {
+                crate::rrspec::traced(trace, &self.table_views(p, true));
+            }
         }
 
         // Phase 18B: start a new MDEI run at Draw #0 (re-check `has_prior_indirect_hazard`

@@ -87,7 +87,8 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
-        | Pool::AliasPool => Class::Required,
+        | Pool::AliasPool
+        | Pool::RayReconstruction => Class::Required,
     }
 }
 

@@ -478,6 +478,7 @@ mod sampler {
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],
             Pool::AliasPool => [226, 232, 120],
+            Pool::RayReconstruction => [118, 224, 212],
         }
     }
 
@@ -783,6 +784,22 @@ mod sampler {
                 format!("{kind} ({:.0}%)", scale * 100.0)
             };
             rows.push(line("Scale", scaling, if kind == "Native" { Tone::Dim } else { Tone::Value }));
+            if let Some(rr_backend) = crate::rr::active_backend() {
+                let (used, fell) = crate::rr::counts();
+                let label = match rr_backend {
+                    crate::rr::Backend::FsrRr => "FSR-RR",
+                    crate::rr::Backend::WrongGpu => "WG-RR",
+                    _ => "RR",
+                };
+                let text = if used > 0 {
+                    format!("{label} ({used}f)")
+                } else if fell > 0 {
+                    format!("{label} fallback ({fell}f)")
+                } else {
+                    format!("{label} armed")
+                };
+                rows.push(line("Ray Regen", text, if used > 0 { Tone::Now } else { Tone::Dim }));
+            }
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = vram {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };

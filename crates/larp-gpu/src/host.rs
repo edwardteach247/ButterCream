@@ -4995,6 +4995,10 @@ fn fast_present_submit() -> bool {
     })
 }
 
+/// Work of another API's (e.g. Vulkan neural rendering, `crate::nr`) to run on a
+/// host command queue immediately after a cut command list (`crate::list::cut_for_queue`).
+pub(crate) type QueueJob = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
+
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
@@ -5013,6 +5017,11 @@ pub(crate) struct HostList {
     /// Lock-free mirror of `!rt_boundary.is_empty()`: lets submit/reset skip
     /// `rt_boundary.lock()` on the >99% of lists that have no RT boundary.
     has_rt_boundary: std::sync::atomic::AtomicBool,
+    /// Work of another API's (e.g. Vulkan neural rendering, `crate::nr`) to run
+    /// on the host queue right after this list (`crate::list::cut_for_queue`).
+    queue_job: Mutex<Option<QueueJob>>,
+    /// Lock-free mirror of `queue_job.is_some()` so submit/reset skip locking when `None`.
+    has_queue_job: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: FastMutex<Deferred>,
     /// Generation stamped into upper 16 bits of `held_lately` / `kept_lately` /
@@ -11189,6 +11198,8 @@ impl Host {
                 rt_boundary: Mutex::default(),
                 has_rt_wait: std::sync::atomic::AtomicBool::new(false),
                 has_rt_boundary: std::sync::atomic::AtomicBool::new(false),
+                queue_job: Mutex::new(None),
+                has_queue_job: std::sync::atomic::AtomicBool::new(false),
                 deferred: FastMutex::default(),
                 lately_gen: std::sync::atomic::AtomicU16::new(1),
                 held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
@@ -16455,18 +16466,23 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        jobs: Vec<(usize, QueueJob)>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         if !lists.is_empty() {
             self.prepare_execute_flush();
         }
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
+        let mut jobs = jobs.into_iter().peekable();
         for &end in ends {
             presentq::title_send(self, queue);
             crate::cardzones::sending(self, queue);
             self.execute_split(submitted, queue, &lists[start..end])?;
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
+            while let Some((_, job)) = jobs.next_if(|&(at, _)| at <= end) {
+                job(&self.queues[queue]);
+            }
             start = end;
         }
         let rest = &lists[start..];
@@ -16485,6 +16501,9 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
         let last = self.signal(submitted, queue)?;
+        for (_, job) in jobs {
+            job(&self.queues[queue]);
+        }
         Ok((marks, last))
     }
 
@@ -16497,11 +16516,13 @@ impl Host {
         ends: &[usize],
         rt: &[(usize, crate::rt::buildq::Boundary)],
         rt_tiles_wait: Option<(&ID3D12Fence, u64)>,
+        jobs: Vec<(usize, QueueJob)>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         if !lists.is_empty() {
             self.prepare_execute_flush();
         }
         let mut marks = Vec::with_capacity(ends.len());
+        let mut jobs = jobs.into_iter().peekable();
         let (mut start, mut e, mut r) = (0, 0, 0);
         loop {
             while let Some((_, b)) = rt.get(r) {
@@ -16547,6 +16568,11 @@ impl Host {
                 );
                 r += 1;
             }
+            if is_end {
+                while let Some((_, job)) = jobs.next_if(|&(pos, _)| pos <= at) {
+                    job(&self.queues[queue]);
+                }
+            }
         }
         let rest = &lists[start..];
         if !rest.is_empty() {
@@ -16564,6 +16590,9 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
         let last = self.signal(submitted, queue)?;
+        for (_, job) in jobs {
+            job(&self.queues[queue]);
+        }
         Ok((marks, last))
     }
 
@@ -17230,7 +17259,7 @@ impl Host {
             self.order(crate::queues::GRAPHICS, compute_sent, crate::queues::WHY_SHARED);
         }
         let lists = [Some(list.list.clone().into())];
-        let (_, fence) = match self.send_groups(&mut submitted, crate::queues::GRAPHICS, &lists, &[]) {
+        let (_, fence) = match self.send_groups(&mut submitted, crate::queues::GRAPHICS, &lists, &[], Vec::new()) {
             Ok(sent) => sent,
             Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
         };
@@ -17604,6 +17633,7 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
+        let mut jobs: Vec<(usize, QueueJob)> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         // `LARP_RT_BUILD_QUEUE=compute`: places in `lists` with RT build launches or waits.
         let mut rt_at: Vec<(usize, crate::rt::buildq::Boundary)> = Vec::new();
@@ -17670,6 +17700,7 @@ impl Host {
                         let next_l = &runs[end_idx];
                         if prev_l.has_prior_gpu_write()
                             || (late && prev_l.ends_at_write())
+                            || prev_l.has_queue_job.load(Ordering::Relaxed)
                             || next_l.released()
                             || next_l.repeat().again
                             || next_l.has_rt_boundary.load(Ordering::Relaxed)
@@ -17688,13 +17719,16 @@ impl Host {
                         prelude.push(PreludeWork::MdeiGather(collected));
                     }
                 }
+                let job = list.take_queue_job();
+                let has_job = job.is_some();
                 let released = list.released();
                 let list_foldable = fold_barriers
                     && !released
+                    && !has_job
                     && list.alloc_kind() == crate::allocators::DIRECT
                     && rt_boundary.is_none()
                     && list.hudless() == 0;
-                let write_mark = late && list.ends_at_write();
+                let write_mark = late && (list.ends_at_write() || has_job);
                 #[cfg(feature = "diagnostics")]
                 let separate = !late && timing();
                 #[cfg(not(feature = "diagnostics"))]
@@ -17743,6 +17777,7 @@ impl Host {
                     && was_untouched
                     && !list.has_gpu_work()
                     && !list.ends_at_write()
+                    && !has_job
                     && list.hudless() == 0;
                 let send_title_list = !released && !skip_empty;
                 let standalone = if send_title_list || write_mark || separate || rt_boundary.is_some() {
@@ -17779,7 +17814,16 @@ impl Host {
                 if write_mark {
                     ends.push(lists.len());
                 }
+                if let Some(job) = job {
+                    if late {
+                        jobs.push((lists.len(), job));
+                    } else {
+                        crate::nr::dropped();
+                    }
+                }
             } else {
+                let job = list.take_queue_job();
+                let has_job = job.is_some();
                 if repeat.again
                     && repeat.syncs
                     && let Some(sync) = self.sync_list(this_submission)
@@ -17797,6 +17841,7 @@ impl Host {
                     crate::allocators::skipped();
                 } else if late
                     && !own
+                    && !has_job
                     && crate::perf_flags::opt_skip_empty_lists()
                     && !crate::cardzones::active()
                     && was_untouched
@@ -17815,8 +17860,15 @@ impl Host {
                     crate::hudless::submitted(list.take_hudless());
                 }
                 groups_of.push(ends.len());
-                if late && list.ends_at_write() {
+                if late && (list.ends_at_write() || has_job) {
                     ends.push(lists.len());
+                }
+                if let Some(job) = job {
+                    if late {
+                        jobs.push((lists.len(), job));
+                    } else {
+                        crate::nr::dropped();
+                    }
                 }
             }
         }
@@ -18009,6 +18061,9 @@ impl Host {
                 for e in &mut ends {
                     *e += pre_count;
                 }
+                for (pos, _) in &mut jobs {
+                    *pos += pre_count;
+                }
                 for (pos, _) in &mut rt_at {
                     *pos += pre_count;
                 }
@@ -18090,9 +18145,9 @@ impl Host {
                     None
                 };
                 let res = if rt_at.is_empty() {
-                    self.send_groups(&mut submitted, queue, &lists, &ends)
+                    self.send_groups(&mut submitted, queue, &lists, &ends, jobs)
                 } else {
-                    self.send_groups_rt(&mut submitted, queue, &lists, &ends, &rt_at, rt_tiles_wait)
+                    self.send_groups_rt(&mut submitted, queue, &lists, &ends, &rt_at, rt_tiles_wait, jobs)
                 };
                 // Release `QUEUE_ORDER` immediately after `send_groups`/`send_groups_rt`
                 // has queued any deferred `card_before` lists on `GRAPHICS`.
@@ -19136,6 +19191,9 @@ impl HostList {
         self.all_stages_gen.store(1, Ordering::Relaxed);
         if self.has_barrier_tracker.swap(false, Ordering::Relaxed) {
             self.barrier_tracker.lock().clear();
+        }
+        if self.has_queue_job.swap(false, Ordering::AcqRel) {
+            *self.queue_job.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.last_global_valid.store(false, Ordering::Relaxed);
         self.indirect_epoch.store(0, Ordering::Relaxed);
@@ -21078,6 +21136,20 @@ impl HostList {
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
         self.ends_at_write.load(Ordering::Relaxed)
+    }
+
+    /// Work of another API's (e.g. `crate::nr`) to run on the host queue right
+    /// after this list (`crate::list::cut_for_queue`).
+    pub(crate) fn set_queue_job(&self, job: QueueJob) {
+        *self.queue_job.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+        self.has_queue_job.store(true, Ordering::Release);
+    }
+
+    fn take_queue_job(&self) -> Option<QueueJob> {
+        if !self.has_queue_job.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.queue_job.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is

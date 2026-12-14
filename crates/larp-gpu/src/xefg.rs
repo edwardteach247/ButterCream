@@ -197,6 +197,9 @@ fn load() -> Result<Api, String> {
     };
     let xell = open("libxell.dll")?;
     let fg = open("libxess_fg.dll")?;
+    if unlock_asked() {
+        unlock(fg.cast());
+    }
     let find = |m, name: &CStr| -> Result<usize, String> {
         // SAFETY: loaded module and NUL-terminated export name.
         unsafe { GetProcAddress(m, name.as_ptr().cast()) }
@@ -233,6 +236,99 @@ fn load() -> Result<Api, String> {
         xell_marker: f!(xell, c"xellAddMarkerData"),
         xell_sleep: f!(xell, c"xellSleep"),
     })
+}
+
+// ---- 3x/4x on cards other than Intel's (`LARP_XESS_UNLOCK`) ------------------------------------------------------
+// Re-implemented from OptiScaler NR-PreSR-MFG (#20, GPL-3.0) via CNF-KittyGasm (`36f0a2e`).
+// Strictly opt-in (`LARP_XESS_UNLOCK=1`), byte-verified across all 5 sites in SDK 3.0.2
+// (`libxess_fg.dll` 1.3.1.78) in memory before any write occurs; unsupported by Intel.
+
+/// Generated frames the patched checks allow (up to 6x; the multiplier asked for is set within it).
+const UNLOCK_CEILING: u8 = 5;
+
+/// The five patches: name, RVA in the 1.3.1.78 image, expected bytes (`?` any), replacement bytes.
+const UNLOCKS: [(&str, usize, &str, &[u8]); 5] = [
+    ("frame-count fallback", 0x20_da4f, "0F 85 CC 00 00 00 83 FB 01 0F 86 C3 00 00 00", &[0xE9, 0xCD, 0x00, 0x00, 0x00, 0x90]),
+    ("model downgrade", 0x1a_5de4, "74 09 80 79 64 00 74 03 B0 01 C3 32 C0 C3", &[0xEB, 0x06]),
+    ("default ceiling", 0x1a_517d, "BB 03 00 00 00 E8 ? ? ? ? 84 C0 74 0D 48 8B", &[0xBB, UNLOCK_CEILING, 0x00, 0x00, 0x00]),
+    ("override clamp", 0x1a_45c2, "C7 87 6C 01 00 00 01 00 00 00 C6 87 68 01 00 00", &[0xC7, 0x87, 0x6C, 0x01, 0x00, 0x00, UNLOCK_CEILING, 0x00, 0x00, 0x00]),
+    ("reported maximum", 0x20_973b, "B8 01 00 00 00 89 47 20 33 C0 48 8B 9C 24", &[0xB8, UNLOCK_CEILING, 0x00, 0x00, 0x00]),
+];
+
+fn unlock_asked() -> bool {
+    std::env::var("LARP_XESS_UNLOCK").ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Intel's checks were patched in this run.
+static UNLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether `bytes` start with `pattern` (hex bytes, `?` for any).
+fn matches_pattern(bytes: &[u8], pattern: &str) -> bool {
+    let wanted: Vec<Option<u8>> = pattern.split_whitespace().map(|b| u8::from_str_radix(b, 16).ok()).collect();
+    bytes.len() >= wanted.len() && wanted.iter().zip(bytes).all(|(w, b)| w.is_none_or(|w| w == *b))
+}
+
+/// The image's size from its PE headers, if they are a PE image's.
+///
+/// # Safety
+/// `base` is a loaded module's base.
+unsafe fn image_size(base: *const u8) -> Option<usize> {
+    // SAFETY: a loaded module's headers are readable; e_lfanew at 0x3C, SizeOfImage at 56 into optional header.
+    unsafe {
+        if base.cast::<u16>().read_unaligned() != 0x5A4D {
+            return None;
+        }
+        let nt = base.add(base.add(0x3C).cast::<u32>().read_unaligned() as usize);
+        if nt.cast::<u32>().read_unaligned() != 0x4550 {
+            return None;
+        }
+        Some(nt.add(24 + 56).cast::<u32>().read_unaligned() as usize)
+    }
+}
+
+fn unlock(base: *mut u8) {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: the module was just loaded.
+    let Some(size) = (unsafe { image_size(base) }) else {
+        tracing::warn!("XeSS 3x/4x unlock: libxess_fg.dll is not a recognized PE image; left as it is");
+        return;
+    };
+    // Verify all 5 sites before patching any byte.
+    for (name, at, pattern, _) in UNLOCKS {
+        let len = pattern.split_whitespace().count();
+        // SAFETY: checked within PE SizeOfImage.
+        let found = at + len <= size && matches_pattern(unsafe { std::slice::from_raw_parts(base.add(at), len) }, pattern);
+        if !found {
+            tracing::warn!(
+                site = name,
+                "XeSS 3x/4x unlock: not Intel SDK 3.0.2 libxess_fg.dll (1.3.1.78); left unmodified"
+            );
+            return;
+        }
+    }
+    for (name, at, _, new) in UNLOCKS {
+        // SAFETY: matched site in loaded image; temporarily RWX then restored and I-cache flushed.
+        unsafe {
+            let site = base.add(at);
+            let mut old = 0;
+            if VirtualProtect(site.cast(), new.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                tracing::warn!(site = name, "XeSS 3x/4x unlock: could not make site writable; stopped");
+                return;
+            }
+            std::ptr::copy_nonoverlapping(new.as_ptr(), site, new.len());
+            VirtualProtect(site.cast(), new.len(), old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), site.cast(), new.len());
+        }
+    }
+    UNLOCKED.store(true, Relaxed);
+    tracing::info!(
+        most = UNLOCK_CEILING + 1,
+        "XeSS 3x/4x unlock: Intel frame count checks patched in memory (opt-in LARP_XESS_UNLOCK=1; unsupported by Intel)"
+    );
 }
 
 fn api() -> Option<&'static Api> {
@@ -623,5 +719,27 @@ pub(crate) fn after_present() {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlock_site_matches_bytes_with_wildcards() {
+        assert!(matches_pattern(&[0xBB, 0x03, 0, 0, 0, 0xE8, 1, 2, 3, 4, 0x84, 0xC0, 0x74, 0x0D, 0x48, 0x8B], UNLOCKS[2].2));
+        assert!(!matches_pattern(&[0xBB, 0x05, 0, 0, 0, 0xE8, 1, 2, 3, 4, 0x84, 0xC0, 0x74, 0x0D, 0x48, 0x8B], UNLOCKS[2].2));
+        assert!(!matches_pattern(&[0xBB, 0x03], UNLOCKS[2].2));
+    }
+
+    #[test]
+    fn each_unlock_writes_within_checked_non_wildcard_bytes() {
+        for (name, _, pattern, new) in UNLOCKS {
+            let checked: Vec<Option<u8>> = pattern.split_whitespace().map(|b| u8::from_str_radix(b, 16).ok()).collect();
+            assert!(new.len() <= checked.len(), "{name}");
+            assert!(checked[..new.len()].iter().all(Option::is_some), "{name} writes over an unchecked byte");
+            assert!(checked.iter().zip(new.iter()).any(|(c, n)| *c != Some(*n)), "{name} changes nothing");
+        }
     }
 }

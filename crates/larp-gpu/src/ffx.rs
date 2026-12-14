@@ -52,6 +52,13 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// AMD FidelityFX Denoiser / Ray Regeneration (`ffx_denoiser.h`, `FFX_API_EFFECT_ID_DENOISER = 0x00050000`).
+pub const CREATE_DENOISER: u64 = 0x0005_0001;
+pub const CONFIGURE_DENOISER_KEYVALUE: u64 = 0x0005_0021;
+pub const DISPATCH_DENOISER: u64 = 0x0005_0041;
+pub const DISPATCH_DENOISER_INDIRECT_DIFFUSE: u64 = 0x0005_0047;
+pub const DISPATCH_DENOISER_INDIRECT_SPECULAR: u64 = 0x0005_0048;
+pub const QUERY_DENOISER_GPU_MEMORY_USAGE: u64 = 0x0005_0082;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -509,7 +516,10 @@ fn load(library: Library) -> Result<String, String> {
     match library {
         Library::Amd => {
             let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+            let denoiser = names(CREATE_DENOISER);
+            Ok(format!(
+                "FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}; denoiser versions {denoiser}"
+            ))
         }
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)

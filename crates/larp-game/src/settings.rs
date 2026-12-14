@@ -77,6 +77,10 @@ pub enum Target {
     ReflectionResolution,
     /// Opt-in player-supplied FSR 4 INT8 upscaler staging (`LARP_FSR4_INT8`): 0 off, 1 on.
     Fsr4Int8,
+    /// AMD Ray Regeneration / WrongGPU DLSS-RR backend (`larp_gpu::rr`, `LARP_RR`): 0 off, 1 auto, 2 fsr, 3 wronggpu.
+    RayReconstruction,
+    /// WrongGPU clean-room DLSS Model M Super Resolution (`larp_gpu::rr::wronggpu_sr`, `LARP_WRONGGPU_SR`): 0 off, 1 on.
+    WrongGpuSr,
     /// Graphics preset (`LARP_GRAPHICS`): 0 default, 1 ultra.
     Graphics,
     /// Keyboard button prompt icons (`LARP_KEY_ICONS`): 0 off, 1 on.
@@ -151,6 +155,8 @@ impl Target {
             Target::DistantRtShadows => Some("on"),
             Target::ReflectionResolution => Some("half"),
             Target::Fsr4Int8 => Some("off"),
+            Target::RayReconstruction => Some("off"),
+            Target::WrongGpuSr => Some("off"),
             Target::Graphics => Some("default"),
             Target::KeyIcons => Some("on"),
             Target::NvapiCvv => Some("off"),
@@ -197,6 +203,8 @@ impl Target {
             | Target::DistantRtShadows
             | Target::ReflectionResolution
             | Target::Fsr4Int8
+            | Target::RayReconstruction
+            | Target::WrongGpuSr
             | Target::Graphics
             | Target::KeyIcons
             | Target::NvapiCvv
@@ -944,6 +952,31 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Regeneration (AMD / WrongGPU)",
+        about: "ML ray-traced denoising backend for AMD GPUs: Auto (WrongGPU -> AMD FSR Ray Regen), AMD FSR Ray Regeneration (bin\\fsr\\amd_fidelityfx_denoiser_dx12.dll), or WrongGPU DLSS-RR Preset F (bin\\wronggpu\\wronggpu_runtime.dll + model.wgcm). Falls back cleanly to standard FSR if unavailable.",
+        target: Target::RayReconstruction,
+        choices: &[
+            c("off", 0.0),
+            c("auto", 1.0),
+            c("fsr", 2.0),
+            c("wronggpu", 3.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "wronggpu_sr",
+        page: Page::Picture,
+        label: "Model M Upscaling (WrongGPU)",
+        about: "Run WrongGPU clean-room DLSS Super Resolution (Model M) on AMD RX 9000 GPUs using your locally converted nvngx_dlss.dll. Can run solo or paired with AMD FSR Ray Regeneration.",
+        target: Target::WrongGpuSr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_WRONGGPU_SR"),
     },
     Setting {
         key: "first_person",

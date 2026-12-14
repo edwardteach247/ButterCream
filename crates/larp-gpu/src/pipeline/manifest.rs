@@ -281,6 +281,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_COLOR",
     "LARP_PANEL_SMALL_DETAIL",
     "LARP_LAUNCHER_SYNC",
+    "LARP_RR",
+    "LARP_RR_FRESH_FRAMES",
+    "LARP_WRONGGPU_SR",
+    "LARP_DLSSG",
+    "LARP_XESS_UNLOCK",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
@@ -307,6 +312,9 @@ const PLACES: &[&str] = &[
     "LARP_STREAMLINE_DIR",
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",
+    "LARP_WRONGGPU_PATH",
+    "LARP_DLSSG_HOST_PATH",
+    "LARP_NR",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
