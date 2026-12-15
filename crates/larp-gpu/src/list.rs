@@ -831,6 +831,18 @@ pub(crate) fn with_recording<R>(
     Some(f(host, &mut state))
 }
 
+/// Non-blocking check whether a closed title list has any host work (ready or
+/// async-pending) without waiting for `resolve_pending_parts`.
+#[inline]
+pub(crate) fn has_any_host_lists(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: closed title command list passed to `ExecuteCommandLists`.
+    let list = unsafe { &*this.cast::<List>() };
+    !list.earlier.is_empty() || list.host.is_some()
+}
+
 /// Fast lock-free check used by `sendprep` so splitting never blocks the title's
 /// submit thread waiting for async parallel-encode workers to finish chunks.
 pub(crate) fn any_has_pending_chunks(lists: &[This]) -> bool {
@@ -852,9 +864,16 @@ pub(crate) fn any_has_pending_chunks(lists: &[This]) -> bool {
     false
 }
 
+struct PendingDetached {
+    handle: crate::encode::ChunkHandle,
+    /// Deferred `LARP_READBACKS_WHOLE` hold, forwarded to each resolved
+    /// `HostList` inside [`resolve_detached`].
+    readback_hold: Option<(std::sync::Arc<crate::copyback::buffers::Held>, bool)>,
+}
+
 enum DetachedHost {
     Ready(Box<crate::host::HostList>),
-    Pending(crate::encode::ChunkHandle),
+    Pending(Box<PendingDetached>),
 }
 
 /// Waits can put one recording into separate submissions. A queue can drop
@@ -900,10 +919,25 @@ impl Detached {
     #[inline]
     fn pending(handle: crate::encode::ChunkHandle) -> Self {
         Self {
-            inner: DetachedHost::Pending(handle),
+            inner: DetachedHost::Pending(Box::new(PendingDetached { handle, readback_hold: None })),
             _uploads: Vec::new(),
             _state: None,
             split: None,
+        }
+    }
+
+    /// Attaches a split-submission readback hold (`LARP_READBACKS_WHOLE`),
+    /// deferring attachment onto resolved `HostList`s if this chunk is still
+    /// encoding asynchronously (`DetachedHost::Pending`).
+    #[inline]
+    pub(crate) fn hold_readbacks(
+        &mut self,
+        held: std::sync::Arc<crate::copyback::buffers::Held>,
+        last: bool,
+    ) {
+        match &mut self.inner {
+            DetachedHost::Ready(h) => h.hold_readbacks(held, last),
+            DetachedHost::Pending(p) => p.readback_hold = Some((held, last)),
         }
     }
 
@@ -954,8 +988,8 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
     loop {
         let mut stole = false;
         for item in &old {
-            if let DetachedHost::Pending(ref handle) = item.inner
-                && handle.try_steal_self()
+            if let DetachedHost::Pending(ref pending) = item.inner
+                && pending.handle.try_steal_self()
             {
                 stole = true;
             }
@@ -974,7 +1008,8 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
                 d.split = item.split;
                 lists.push(d);
             }
-            DetachedHost::Pending(handle) => {
+            DetachedHost::Pending(pending) => {
+                let PendingDetached { handle, readback_hold } = *pending;
                 let mut ups = item._uploads;
                 let split = item.split;
                 if let Some(encoded) = handle.wait() {
@@ -987,6 +1022,9 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
                         let mut st = Some(encoded.state);
                         for (idx, h) in encoded.hosts.into_iter().enumerate() {
                             let is_last = idx + 1 == count;
+                            if let Some((ref held, part_is_last)) = readback_hold {
+                                h.hold_readbacks(std::sync::Arc::clone(held), part_is_last && is_last);
+                            }
                             let part_state = if is_last { st.take() } else { None };
                             let part_ups = if is_last { std::mem::take(&mut ups) } else { Vec::new() };
                             let mut d = Detached::ready(h, part_ups, part_state);
