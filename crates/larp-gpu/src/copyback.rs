@@ -67,9 +67,12 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame (with optional exposure write sequence number): counted once landed.
-pub(crate) struct Back(Arc<buffers::Kept>, u64, u64);
+/// A copy into a texture's readback buffer. Both the readback buffer and source
+/// texture live until [`ran`]. Frame and exposure write sequence are set after recording.
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64, u64);
+
+// Placeholder only: frame zero is valid too. `buffers::sent` overwrites it before deferral.
+pub(super) const UNSENT: u64 = 0;
 
 // ----- Counts -----
 
@@ -228,7 +231,7 @@ pub(crate) fn behind<'a>(
 ) {
     let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    let mut kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
@@ -245,7 +248,7 @@ pub(crate) fn behind<'a>(
     let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
+    for Back(_, copy, _, _) in &kept {
         if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
             sources.push(copy);
         }
@@ -266,22 +269,20 @@ pub(crate) fn behind<'a>(
     tail.ensure_open();
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
-    let mut seqs = Vec::with_capacity(kept.len());
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
-    buffers::record(list, &kept, number, &mut seqs);
+    buffers::record(list, &mut kept, number);
     crate::barriers::record_textures(list, &from);
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
+    textures_recorded(last, kept, frame);
+}
+
+fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {
     if !kept.is_empty() {
-        last.defer_texture_backs(
-            kept.into_iter()
-                .zip(seqs)
-                .map(|((k, _), seq)| Back(k, frame, seq))
-                .collect(),
-        );
+        buffers::sent(&mut kept, frame);
+        last.defer_texture_backs(kept);
     }
 }
 
@@ -290,10 +291,10 @@ pub(crate) fn signalled(number: u64, queue: usize, fence: u64) {
     buffers::signalled(number, queue, fence);
 }
 
-/// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); exposure targets record completion.
+/// After the submission completes, count each copy and drop its references
+/// to the source texture and readback buffer.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent, seq) in backs {
+    for Back(k, _source, sent, seq) in backs {
         buffers::ran(&k, sent, seq);
     }
 }

@@ -222,12 +222,12 @@ static HRESULT made_at(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_
     HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
                                               IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
-    // The texture holds the piece now; on failure this returns the piece cleanly.
-    piece->Release();
+    // Destroy an unattached placed resource BEFORE releasing its backing allocation.
     if (FAILED(hr) && *texture) {
         (*texture)->Release();
         *texture = nullptr;
     }
+    piece->Release();
     return hr;
 }
 
@@ -682,11 +682,15 @@ extern "C" HRESULT larp_d3d12ma_alloc_late(
                       out_alignment, out_how, out_saved);
 }
 
-// Attaches `piece` to `texture`'s private data and drops the caller's temporary ref on `piece`.
+// Attaches `piece` to `texture`'s private data and drops the caller's temporary ref on
+// `piece` ONLY on success (on failure the caller must drop `texture` first and then call
+// `larp_d3d12ma_release_piece(piece)` so the resource never outlives its allocation).
 extern "C" HRESULT larp_d3d12ma_attach_piece(ID3D12Resource* texture, void* piece_raw) {
     Piece* piece = static_cast<Piece*>(piece_raw);
     HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
-    piece->Release();
+    if (SUCCEEDED(hr)) {
+        piece->Release();
+    }
     return hr;
 }
 

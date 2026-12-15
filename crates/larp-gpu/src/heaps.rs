@@ -1136,7 +1136,8 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        // No placed buffer was counted, so roll back the range without charging a release.
+        put_back(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -1148,8 +1149,7 @@ pub(crate) fn buffer(
         });
         return None;
     };
-    attach_piece(&buffer, pool, kind, number, at, len);
-    Some(buffer)
+    attach_piece(buffer, pool, kind, number, at, len)
 }
 
 /// Like [`buffer`], but places the resource via `ID3D12Device10::CreatePlacedResource2`
@@ -1186,7 +1186,7 @@ pub(crate) fn buffer_enhanced(
         device10.CreatePlacedResource2(&heap, at, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut made)
     };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        put_back(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -1198,18 +1198,17 @@ pub(crate) fn buffer_enhanced(
         });
         return None;
     };
-    attach_piece(&buffer, pool, kind, number, at, len);
-    Some(buffer)
+    attach_piece(buffer, pool, kind, number, at, len)
 }
 
 fn attach_piece(
-    buffer: &ID3D12Resource,
+    buffer: ID3D12Resource,
     pool: crate::hostmem::Pool,
     kind: Kind,
     heap: usize,
     at: u64,
     len: u64,
-) {
+) -> Option<ID3D12Resource> {
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,
         refs: AtomicU32::new(1),
@@ -1224,16 +1223,27 @@ fn attach_piece(
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
     // SAFETY: a plain call on a live buffer; the host takes a reference of
     // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    let attached = unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) };
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if let Err(err) = attached {
+        // No caller has seen this buffer. Drop `buffer` FIRST while its
+        // backing `Piece` is still alive, then let `unknown` drop and recycle
+        // the heap range cleanly so the caller can fall back to committed storage.
+        drop(buffer);
+        drop(unknown);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %err,
+                len,
+                kind = kind as usize,
+                "a placed buffer could not keep its heap allocation, trying committed storage (said once)"
+            );
+        });
+        return None;
+    }
+    Some(buffer)
 }
 
 /// A piece of a heap of ours with no buffer placed in it: memory that tiles of a reserved

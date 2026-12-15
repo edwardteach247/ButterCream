@@ -1073,9 +1073,13 @@ pub(crate) fn place_texture2(
         unsafe { larp_d3d12ma_release_piece(piece) };
         return None;
     };
-    // SAFETY: `tex` is live; `larp_d3d12ma_attach_piece` attaches `piece` to
-    // `tex` private data and drops our temporary ref on `piece`.
+    // SAFETY: `tex` is live; on success `larp_d3d12ma_attach_piece` attaches `piece`
+    // and drops our temporary ref. On failure drop `tex` FIRST while `piece` is still
+    // held so the placed ID3D12Resource never outlives its D3D12MA allocation.
     if unsafe { larp_d3d12ma_attach_piece(tex.as_raw(), piece) }.is_err() {
+        drop(tex);
+        // SAFETY: attachment failed so `piece` still holds our temporary ref.
+        unsafe { larp_d3d12ma_release_piece(piece) };
         return None;
     }
     if let Some(t0) = t0 {

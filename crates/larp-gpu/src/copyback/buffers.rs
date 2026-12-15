@@ -522,8 +522,8 @@ pub(crate) fn forget(resource: usize) {
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+pub(super) fn written(runs: &[&HostList]) -> Vec<super::Back> {
+    let mut work: Vec<super::Back> = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
@@ -532,9 +532,9 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
         for run in runs {
             for (resource, copy) in run.wrote() {
                 if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+                    && !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push((k.clone(), copy));
+                    work.push(super::Back(k.clone(), copy, super::UNSENT, 0));
                 }
             }
         }
@@ -542,9 +542,13 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        work.extend(
+            first
+                .into_iter()
+                .map(|(k, copy)| super::Back(k, copy, super::UNSENT, 0)),
+        );
     }
     work
 }
@@ -554,15 +558,14 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// source state (`super::behind`'s barriers).
 pub(super) fn record(
     list: &ID3D12GraphicsCommandList,
-    work: &[(Arc<Kept>, Arc<HostTexture>)],
+    work: &mut [super::Back],
     number: u64,
-    seqs: &mut Vec<u64>,
 ) {
-    for (k, copy) in work {
+    for super::Back(k, copy, _, seq_out) in work {
         let mut footprint = k.footprint;
         let (seq, offset) = k.expo.as_ref().map_or((0, 0), |e| e.recorded(number));
         footprint.Offset += offset;
-        seqs.push(seq);
+        *seq_out = seq;
         // SAFETY: an open list; the buffer and the texture are live.
         unsafe {
             let dst = D3D12_TEXTURE_COPY_LOCATION {
@@ -581,8 +584,9 @@ pub(super) fn record(
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
+pub(super) fn sent(work: &mut [super::Back], frame: u64) {
+    for super::Back(k, _, sent, _) in work {
+        *sent = frame;
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
@@ -591,10 +595,10 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
-pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn not_recorded(work: &[super::Back]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
-    for (k, copy) in work {
+    for super::Back(k, copy, _, _) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
             kepts.first.push((k.clone(), copy.clone()));
         }
