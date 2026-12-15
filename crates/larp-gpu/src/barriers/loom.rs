@@ -489,8 +489,8 @@ pub(crate) fn title(
         return false;
     }
     let s = &list.loom;
-    let chain_tex = compute_chain_tex();
-    if compute_chain() || chain_tex {
+    if (!kept.is_empty() || s.chain.load(Relaxed) != 0) && (compute_chain() || compute_chain_tex()) {
+        let chain_tex = compute_chain_tex();
         let start = kept.iter().map(|g| entry_level(g.sync)).max().unwrap_or(0);
         let all_compute_tex = textures.iter().all(|t| compute_layout(t.layout[0]));
         let chain = Chain {
@@ -628,6 +628,9 @@ fn narrow_textures_to_compute(textures: &mut [Texture], chain: Chain) -> u32 {
 ///
 /// Strictly requires pure compute-UAV `before` (`LarpCeption a521335`) so
 /// `RENDER_TARGET`, `DEPTH_STENCIL`, and `COPY` write scopes are never dropped.
+/// (Loop 9 triage: `SRV -> UAV` WAR narrowing was tested and rejected — turning scoped
+/// `SRV -> UAV` barriers into +15..23 extra `Owed` global barriers/frame stalled
+/// interleaved graphics draws in Beach Night / Panorama by -0.5..-0.8 FPS.)
 fn narrow_sync_after_for_dispatch(
     globals: &mut [Global],
     buffers: &mut [Buffer],
