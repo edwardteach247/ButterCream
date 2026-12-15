@@ -25157,8 +25157,9 @@ fn maybe_auto_profiler_capture(draws_delta: u64) {
             type GetDebugIface1Fn =
                 unsafe extern "system" fn(u32, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT;
             unsafe {
-                let hmod = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("DXGIDebug.dll"))
-                    .or_else(|_| windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("DXGIDebug.dll")));
+                // `DXGIGetDebugInterface1` is exported by `dxgi.dll` (not `DXGIDebug.dll`).
+                let hmod = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("dxgi.dll"))
+                    .or_else(|_| windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("dxgi.dll")));
                 if let Ok(hmod) = hmod
                     && let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
                         hmod,

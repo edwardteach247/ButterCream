@@ -574,6 +574,7 @@ $envMap = @{
     "LARP_FRAME_TIMES_FILE" = $frameCsv
     "LARP_HITCH_MS"         = "$HitchMs"
     "LARP_PERF_OVERLAY"     = "1"
+    "LARP_SAFE_MODE"        = "0"
 }
 if ($selectedTool -ne "tester") {
     $envMap["LARP_PAD_FILE"] = $padFile
@@ -608,8 +609,12 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_UPSCALER_SCALE"] = "0.58"
     $envMap["LARP_REFLEX"] = "off"
 }
-if ($effectiveProfile -eq "diag") {
-    $envMap["LARP_LOG"] = "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
+if ($effectiveProfile -in @("diag", "diag-fast") -or $selectedTool -eq "cardtimes") {
+    $envMap["LARP_LOG"] = if ($effectiveProfile -in @("diag", "diag-fast")) {
+        "info,larp=debug,larp_hle::modules::audio=info,larp_hle::modules::apu=info"
+    } else {
+        "info"
+    }
     $envMap["LARP_CARD_TIMES"] = "1"
     $envMap["LARP_MEM_MAP"] = "0"
 } elseif ($selectedTool -eq "tester") {
@@ -917,7 +922,7 @@ try {
             "-o", $nsysBase,
             "--delay=$DelaySeconds",
             "--duration=$DurationSeconds",
-            "--kill=none",
+            "--kill=true",
             "--trace=wddm",
             "--sample=process-tree",
             "--cpuctxsw=process-tree",
@@ -1142,14 +1147,16 @@ public static class LarpWinShowBg {
         $wpix = Join-Path $runDir "capture.wpix"
         $durMs = [Math]::Max(100, $DurationSeconds * 1000)
         if ($PixCapture -eq "gpu") {
+            $shortGame = (New-Object -ComObject Scripting.FileSystemObject).GetFile($gameExe).ShortPath
+            $pixLarpArgs = (@("run", $shortGame, "--execute") + $consoleArgs) -join " "
             $env:LARP_PIX_CAPTURE_FRAME = "$CaptureAfterFrames"
             $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(120, $DelaySeconds + $DurationSeconds)) -MenuOnly:$tourMode
-            $pixArgs = "launch `"$exePath`" --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" programmatic-capture save-capture `"$wpix`""
+            $pixLog = Join-Path $runDir "pixtool.log"
+            $pixArgStr = "launch `"$exePath`" --command-line=`"$pixLarpArgs`" --working-directory=`"$binDir`" programmatic-capture save-capture `"$wpix`""
             Write-Host "[buttercreme-profile] Launching under PIX GPU programmatic-capture (in-world frame $CaptureAfterFrames -> $wpix)..." -ForegroundColor Cyan
-            $oldEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            & $inv.Tools.pixtool launch $exePath "--command-line=$($larpArgList -join ' ')" "--working-directory=$binDir" programmatic-capture save-capture $wpix 2>&1 | Tee-Object -FilePath $stderrLog
-            $ErrorActionPreference = $oldEap
+            $pixProc = Start-Process -FilePath $inv.Tools.pixtool -ArgumentList $pixArgStr -NoNewWindow -RedirectStandardOutput $pixLog -RedirectStandardError $stderrLog -PassThru
+            $pixProc.WaitForExit()
+            if (Test-Path -LiteralPath $pixLog) { Get-Content -LiteralPath $pixLog }
         } else {
             $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
             Write-Host "[buttercreme-profile] Waiting for world entry before attaching PIX Timing Capture (${durMs} ms)..." -ForegroundColor Cyan
@@ -1265,24 +1272,36 @@ public static class LarpWinShowBg {
             Write-Host "  Activity   : Choose 'GPU Trace Profiler' for SM occupancy / warp stalls / barrier bubbles / RT core analysis."
             Start-Process -FilePath $uiExe -WorkingDirectory $binDir
         } else {
+            $shortGame = (New-Object -ComObject Scripting.FileSystemObject).GetFile($gameExe).ShortPath
+            $ngfxLarpArgs = (@("run", $shortGame, "--execute") + $consoleArgs) -join " "
+            $ngfxEnvParts = @()
+            foreach ($k in $envMap.Keys) {
+                $ngfxEnvParts += "$k=$($envMap[$k])"
+            }
+            $ngfxEnvStr = ($ngfxEnvParts -join "; ") + ";"
             $ngfxArgs = @(
+                "--verbose",
                 "--activity", "GPU Trace Profiler",
                 "--platform", "Windows (x86_64)",
                 "--exe", $exePath,
                 "--dir", $binDir,
-                "--args", ($larpArgList -join " "),
+                "--args", $ngfxLarpArgs,
+                "--env", $ngfxEnvStr,
                 "--output-dir", $runDir,
-                "--limit-to-frames", "2"
+                "--limit-to-frames", "1",
+                "--set-gpu-clocks", "unaltered",
+                "--disable-collect-shader-pipelines",
+                "--auto-export"
             )
             if ($NgfxHotkey) {
                 $ngfxArgs += @("--start-after-hotkey", "--keep-going")
                 Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (hotkey mode)..." -ForegroundColor Cyan
-                Write-Host "  Press F11 in-world to capture a 2-frame GPU Trace into $runDir." -ForegroundColor White
+                Write-Host "  Press F11 in-world to capture a GPU Trace into $runDir." -ForegroundColor White
             } else {
                 $delayMs = [Math]::Max(5000, $DelaySeconds * 1000)
-                $ngfxArgs += @("--start-after-ms", "$delayMs", "--trace-timeout", "180")
+                $ngfxArgs += @("--start-after-ms", "$delayMs", "--trace-timeout", "120")
                 $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
-                Write-Host "[buttercreme-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 2 frames -> $runDir)..." -ForegroundColor Cyan
+                Write-Host "[buttercreme-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 1 frame -> $runDir)..." -ForegroundColor Cyan
             }
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
