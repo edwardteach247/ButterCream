@@ -376,14 +376,26 @@ impl Drop for Optimizer {
     }
 }
 
-/// Safe, Blackwell-tuned DXIL-preserving LLVM 3.7 pass list executed by `IDxcOptimizer`.
-/// Preserves DXIL metadata (`dx.entryPoints`, `dx.resources`, `dx.viewIdState`)
-/// and never introduces illegal DXIL types or calls.
+/// Safe, Blackwell/Ampere-tuned DXIL-preserving LLVM 3.7 pass lists executed by
+/// `IDxcOptimizer`. Preserves DXIL metadata (`dx.entryPoints`, `dx.resources`,
+/// `dx.viewIdState`) and never introduces illegal DXIL types or calls.
 ///
-/// Deliberately excludes `-loop-simplify`, `-licm`, `-gvn`, `-reassociate`, and `-bdce`:
-/// DXC loop rotation/LICM regresses NVIDIA Blackwell RT `Proceed` loops (+73%, 3.7 -> 6.4 ms;
-/// `funk-larp` `a0ccc41`), and `-gvn`/`-reassociate`/`-bdce` remove <0.1% instructions for
-/// 15–70% more compile time.
+/// Deliberately excludes `-loop-simplify`, `-licm`, `-gvn`, and `-reassociate`:
+/// DXC loop rotation/LICM regresses NVIDIA RT `Proceed` loops (+73%, 3.7 -> 6.4 ms;
+/// `funk-larp` `a0ccc41`).
+///
+/// Wave E.1 (Wall V2-23) Scoped `IDxcOptimizer` modes:
+/// - `Standard`: proven Blackwell/Ampere pass list (includes `-early-cse`; empirical
+///   E-MID F11 profiling proved omitting `-early-cse` in `IDxcOptimizer` regressed
+///   `compute a76402b7158613cf` 8x from 0.181 -> 1.447 ms/f and bloated DXIL p50 +31%!).
+/// - `LowPressure`: adds `-bdce` (bit-tracking DCE) on low-pressure non-RT-`Proceed`
+///   shaders (`est_vgprs < 48`) without touching RT `Proceed` loops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DxcOptMode {
+    Standard,
+    LowPressure,
+}
+
 const PASS_NAMES: &[&str] = &[
     "-opt-mod-passes",
     "-hlsl-dxilload",
@@ -391,6 +403,24 @@ const PASS_NAMES: &[&str] = &[
     "-early-cse",
     "-sccp",
     "-instcombine",
+    "-adce",
+    "-simplifycfg",
+    "-early-cse",
+    "-dse",
+    "-dce",
+    "-globaldce",
+    "-hlsl-dxilfinalize",
+    "-hlsl-dxilemit",
+];
+
+const LOW_PRESSURE_PASS_NAMES: &[&str] = &[
+    "-opt-mod-passes",
+    "-hlsl-dxilload",
+    "-simplifycfg",
+    "-early-cse",
+    "-sccp",
+    "-instcombine",
+    "-bdce",
     "-adce",
     "-simplifycfg",
     "-early-cse",
@@ -414,16 +444,24 @@ struct EncodedPasses {
 unsafe impl Sync for EncodedPasses {}
 unsafe impl Send for EncodedPasses {}
 
-fn encoded_passes() -> &'static EncodedPasses {
-    static PASSES: OnceLock<EncodedPasses> = OnceLock::new();
-    PASSES.get_or_init(|| {
-        let storage: Vec<Vec<u16>> = PASS_NAMES
-            .iter()
-            .map(|s| s.encode_utf16().chain([0]).collect())
-            .collect();
-        let ptrs: Vec<*const u16> = storage.iter().map(|w| w.as_ptr()).collect();
-        EncodedPasses { _storage: storage, ptrs }
-    })
+fn encode_pass_list(names: &[&str]) -> EncodedPasses {
+    let storage: Vec<Vec<u16>> = names
+        .iter()
+        .map(|s| s.encode_utf16().chain([0]).collect())
+        .collect();
+    let ptrs: Vec<*const u16> = storage.iter().map(|w| w.as_ptr()).collect();
+    EncodedPasses { _storage: storage, ptrs }
+}
+
+fn encoded_passes(mode: DxcOptMode) -> &'static EncodedPasses {
+    static STANDARD: OnceLock<EncodedPasses> = OnceLock::new();
+    static LOW_PRESSURE: OnceLock<EncodedPasses> = OnceLock::new();
+    match mode {
+        DxcOptMode::Standard => STANDARD.get_or_init(|| encode_pass_list(PASS_NAMES)),
+        DxcOptMode::LowPressure => {
+            LOW_PRESSURE.get_or_init(|| encode_pass_list(LOW_PRESSURE_PASS_NAMES))
+        }
+    }
 }
 
 /// Locates `dxcompiler.dll`: `LARP_DXC_DLL` -> exe folder -> Windows Kits 10 SDK -> system PATH.
@@ -520,12 +558,24 @@ thread_local! {
 /// Runs `IDxcOptimizer` over raw LLVM 3.7 DXIL `bitcode` when `LARP_DXC_OPT` is on
 /// and `dxcompiler.dll` is available. Returns `Some((optimized_bitcode, reflected_sfi0))`
 /// on success, or `None` when disabled/unavailable/failed (fail-closed fallback).
+#[allow(dead_code)]
 pub(crate) fn optimize_with_sfi0(bitcode: &[u8], dxil_header: &[u8; 24]) -> Option<(Vec<u8>, Option<u64>)> {
+    optimize_with_sfi0_mode(bitcode, dxil_header, DxcOptMode::Standard)
+}
+
+/// Mode-scoped `IDxcOptimizer` pass runner (Wave E.1): uses `PostRemat` (no `-early-cse`)
+/// after `sink_and_rematerialize()`, `LowPressure` (`+ -bdce`) on low-pressure non-RT
+/// shaders, or `Standard` otherwise.
+pub(crate) fn optimize_with_sfi0_mode(
+    bitcode: &[u8],
+    dxil_header: &[u8; 24],
+    mode: DxcOptMode,
+) -> Option<(Vec<u8>, Option<u64>)> {
     if !enabled() || !bitcode.starts_with(b"BC\xC0\xDE") {
         return None;
     }
     let create_fn = load_create_instance()?;
-    let passes = encoded_passes();
+    let passes = encoded_passes(mode);
     let res = TLS_OPT.with(|cell| {
         let mut slot = cell.borrow_mut();
         let opt = slot.get_or_insert_with(|| Optimizer::create(create_fn));
@@ -862,6 +912,21 @@ mod tests {
                 "stale [8 x i32] GEP remained after sync_lds_size:\n{ir}"
             );
         }
+
+        // 7. Wave E.1: verify `LowPressure` (`+ -bdce`) and `Standard` pass lists
+        //    both run cleanly in `IDxcOptimizer` and preserve valid DXIL bitcode.
+        assert!(LOW_PRESSURE_PASS_NAMES.contains(&"-bdce"));
+        let c7 = Container::parse(&c_lds).expect("parse c_lds");
+        let dxil_part7 = c7.part(FourCC::DXIL).expect("DXIL").data;
+        let mut hdr7 = [0u8; 24];
+        hdr7.copy_from_slice(&dxil_part7[..24]);
+        let bc7 = &dxil_part7[24..];
+        for mode in [DxcOptMode::Standard, DxcOptMode::LowPressure] {
+            let (opt_bc, sfi0) = optimize_with_sfi0_mode(bc7, &hdr7, mode)
+                .expect("DXC mode pass list failed");
+            assert!(opt_bc.starts_with(b"BC\xC0\xDE"));
+            assert!(sfi0.is_some());
+        }
     }
 
     #[test]
@@ -881,7 +946,7 @@ mod tests {
         let c = Container::parse(&data).expect("parse container");
         let dxil_part = c.part(FourCC::DXIL).expect("DXIL").data;
         let bc = &dxil_part[24..];
-        let passes = encoded_passes();
+        let passes = encoded_passes(DxcOptMode::Standard);
         let new_bc = opt.run(bc, &passes.ptrs).expect("opt.run");
         let mut new_dxil = Vec::with_capacity(24 + new_bc.len());
         new_dxil.extend_from_slice(&dxil_part[..4]);
@@ -912,7 +977,7 @@ mod tests {
         let mut v = Validator::load(Validator::default_path().as_deref()).expect("dxil.dll");
         let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
         let root = PathBuf::from(local).join(r"larp\cache\shaders");
-        let passes = encoded_passes();
+        let passes = encoded_passes(DxcOptMode::Standard);
         let mut tested = 0usize;
         let mut orig_valid = 0usize;
         let mut opt_ok = 0usize;

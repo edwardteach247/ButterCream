@@ -641,11 +641,13 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let default_on = bitcode::opt::ALL | ALL_FP16_OPTS | OPT_MINMAX_EQUAL;
+    let default_on = bitcode::opt::ALL
+        | bitcode::opt::GUARDED_FACTS
+        | ALL_FP16_OPTS
+        | OPT_MINMAX_EQUAL;
     let allowed = default_on
         | FAST_MUL_LEGACY
         | FAST_FP
-        | bitcode::opt::GUARDED_FACTS
         | bitcode::opt::JUMPS_ALL;
     parsed.map_or(default_on, |n| n & allowed)
 }
