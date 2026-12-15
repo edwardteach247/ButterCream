@@ -8,11 +8,12 @@
 //! via [`relieve`] whenever a slab or positions-pool allocation runs out of
 //! room.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{Lease, PostBuild, Range};
+use crate::host::FastMap;
 
 pub(crate) const OFF: u8 = 0;
 pub(crate) const REPORT: u8 = 1;
@@ -277,6 +278,8 @@ fn key_of(d: u64) -> Result<Keyed, usize> {
 struct Entry {
     bytes: u64,
     used: std::time::Instant,
+    /// Monotonic touch sequence number mirrored in `Cache::lru` for O(log N) exact LRU eviction.
+    seq: u64,
     places: u64,
     full: Option<Key>,
     kept: Option<Kept>,
@@ -294,20 +297,96 @@ struct Kept {
 unsafe impl Send for Kept {}
 
 struct Cache {
-    by_key: HashMap<Key, Entry>,
+    by_key: FastMap<Key, Entry>,
+    /// Monotonically ordered LRU index (`seq -> Key`) replacing O(N) full-map scans.
+    lru: BTreeMap<u64, Key>,
+    next_seq: u64,
     bytes: u64,
     last_sweep: std::time::Instant,
+}
+
+impl Cache {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            by_key: FastMap::default(),
+            lru: BTreeMap::new(),
+            next_seq: 0,
+            bytes: 0,
+            last_sweep: now,
+        }
+    }
+
+    #[inline]
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
+    }
+
+    fn insert_entry(&mut self, key: Key, mut entry: Entry, max_bytes: u64) -> Vec<Entry> {
+        let mut gone = Vec::new();
+        let seq = self.alloc_seq();
+        entry.seq = seq;
+        let bytes = entry.bytes;
+        if let Some(old) = self.by_key.insert(key, entry) {
+            self.lru.remove(&old.seq);
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            gone.push(old);
+        }
+        self.lru.insert(seq, key);
+        self.bytes = self.bytes.saturating_add(bytes);
+        while self.bytes > max_bytes {
+            let Some((_, oldest)) = self.lru.pop_first() else { break };
+            if let Some(e) = self.by_key.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
+                add(K_EVICTED, 1);
+                gone.push(e);
+            }
+        }
+        gone
+    }
+
+    fn touch_entry(&mut self, key: Key, now: std::time::Instant) -> Option<&Entry> {
+        let seq = self.alloc_seq();
+        let old_seq = {
+            let e = self.by_key.get_mut(&key)?;
+            let prev = e.seq;
+            e.used = now;
+            e.seq = seq;
+            prev
+        };
+        self.lru.remove(&old_seq);
+        self.lru.insert(seq, key);
+        self.by_key.get(&key)
+    }
+
+    fn age_out_with(&mut self, now: std::time::Instant, max_age: std::time::Duration) -> Vec<Entry> {
+        let mut gone = Vec::new();
+        // `lru` is strictly monotonic with `used`, so pop expired entries from the front in O(K log N).
+        while let Some((&seq, &key)) = self.lru.first_key_value() {
+            let expired = self
+                .by_key
+                .get(&key)
+                .is_none_or(|e| now.saturating_duration_since(e.used) > max_age);
+            if !expired {
+                break;
+            }
+            self.lru.remove(&seq);
+            if let Some(e) = self.by_key.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(e.bytes);
+                add(K_AGED, 1);
+                gone.push(e);
+            }
+        }
+        gone
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut c = larp_tracy::lock_mutex(&CACHE, larp_tracy::location!("lock wait: RT::CACHE"));
-    f(c.get_or_insert_with(|| Cache {
-        by_key: HashMap::new(),
-        bytes: 0,
-        last_sweep: std::time::Instant::now(),
-    }))
+    f(c.get_or_insert_with(|| Cache::new(std::time::Instant::now())))
 }
 
 pub(super) struct Hit {
@@ -328,11 +407,10 @@ pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
         } else {
             Vec::new()
         };
-        let Some(e) = c.by_key.get_mut(&keyed.key) else {
+        let Some(e) = c.touch_entry(keyed.key, now) else {
             add(K_MISSES, 1);
             return (None, gone);
         };
-        e.used = now;
         if e.places != keyed.places {
             add(K_HITS_MOVED, 1);
         }
@@ -390,40 +468,18 @@ pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_b
     }
     let bytes = kept.as_ref().map_or(result_bytes, |k| k.lease.len + k.range.as_ref().map_or(0, |r| r.len));
     let gone = with(|c| {
-        let mut gone = Vec::new();
-        if let Some(old) = c
-            .by_key
-            .insert(keyed.key, Entry { bytes, used: now, places: keyed.places, full: keyed.full, kept })
-        {
-            c.bytes = c.bytes.saturating_sub(old.bytes);
-            gone.push(old);
-        }
-        c.bytes = c.bytes.saturating_add(bytes);
         add(K_KEPT, 1);
-        while c.bytes > bound() {
-            let Some(&oldest) = c.by_key.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| k) else { break };
-            if let Some(e) = c.by_key.remove(&oldest) {
-                c.bytes = c.bytes.saturating_sub(e.bytes);
-                add(K_EVICTED, 1);
-                gone.push(e);
-            }
-        }
-        gone
+        c.insert_entry(
+            keyed.key,
+            Entry { bytes, used: now, seq: 0, places: keyed.places, full: keyed.full, kept },
+            bound(),
+        )
     });
     drop(gone);
 }
 
 fn age_out(c: &mut Cache, now: std::time::Instant) -> Vec<Entry> {
-    let old: Vec<Key> = c.by_key.iter().filter(|(_, e)| now.duration_since(e.used) > age()).map(|(k, _)| *k).collect();
-    let mut gone = Vec::with_capacity(old.len());
-    for k in old {
-        if let Some(e) = c.by_key.remove(&k) {
-            c.bytes = c.bytes.saturating_sub(e.bytes);
-            add(K_AGED, 1);
-            gone.push(e);
-        }
-    }
-    gone
+    c.age_out_with(now, age())
 }
 
 /// Drops all cached BLAS entries on slab/pool OOM so the caller can retry.
@@ -435,6 +491,7 @@ pub(super) fn relieve() -> bool {
         let Ok(mut c) = CACHE.try_lock() else { return false };
         let Some(c) = c.as_mut() else { return false };
         c.bytes = 0;
+        c.lru.clear();
         c.by_key.drain().map(|(_, e)| e).collect()
     };
     let any = gone.iter().any(|e| e.kept.is_some());
@@ -504,7 +561,13 @@ pub(crate) fn log(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_cache_mb, default_cache_secs};
+    use std::time::{Duration, Instant};
+
+    use super::{Cache, Entry, Key, default_cache_mb, default_cache_secs};
+
+    fn dummy_entry(bytes: u64, used: Instant) -> Entry {
+        Entry { bytes, used, seq: 0, places: 0, full: None, kept: None }
+    }
 
     #[test]
     fn rt_struct_cache_default_scales_across_vram_tiers() {
@@ -519,5 +582,49 @@ mod tests {
         assert_eq!(default_cache_secs(16 << 30), 60);
         assert_eq!(default_cache_secs(24 << 30), 180);
         assert_eq!(default_cache_secs(32 << 30), 180);
+    }
+
+    #[test]
+    fn lru_eviction_and_age_out_are_exact_in_btreemap_order() {
+        let t0 = Instant::now();
+        let mut c = Cache::new(t0);
+        let k1 = Key([1, 10]);
+        let k2 = Key([2, 20]);
+        let k3 = Key([3, 30]);
+        let k4 = Key([4, 40]);
+
+        assert!(c.insert_entry(k1, dummy_entry(100, t0), 250).is_empty());
+        assert!(c.insert_entry(k2, dummy_entry(100, t0 + Duration::from_secs(1)), 250).is_empty());
+        // Touch k1 so k2 becomes the LRU entry.
+        assert!(c.touch_entry(k1, t0 + Duration::from_secs(2)).is_some());
+        // Inserting k3 (100 bytes -> 300 > 250) must evict k2, keeping k1 and k3.
+        let evicted = c.insert_entry(k3, dummy_entry(100, t0 + Duration::from_secs(3)), 250);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(c.bytes, 200);
+        assert!(c.by_key.contains_key(&k1));
+        assert!(!c.by_key.contains_key(&k2));
+        assert!(c.by_key.contains_key(&k3));
+        assert_eq!(c.lru.len(), 2);
+
+        // Age out entries older than 5 s at t0 + 8 s: k1 (t0 + 2s, age 6s) expires, k3 (t0 + 3s, age 5s) stays.
+        let aged = c.age_out_with(t0 + Duration::from_secs(8), Duration::from_secs(5));
+        assert_eq!(aged.len(), 1);
+        assert!(!c.by_key.contains_key(&k1));
+        assert!(c.by_key.contains_key(&k3));
+        assert_eq!(c.bytes, 100);
+        assert_eq!(c.lru.len(), 1);
+
+        // Replacing k3 must not leak stale `lru` entries.
+        let replaced = c.insert_entry(k3, dummy_entry(150, t0 + Duration::from_secs(9)), 250);
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(c.bytes, 150);
+        assert_eq!(c.lru.len(), 1);
+
+        // Inserting k4 (120 -> 270 > 250) evicts k3 cleanly.
+        let evicted2 = c.insert_entry(k4, dummy_entry(120, t0 + Duration::from_secs(10)), 250);
+        assert_eq!(evicted2.len(), 1);
+        assert_eq!(c.bytes, 120);
+        assert!(c.by_key.contains_key(&k4));
+        assert_eq!(c.lru.len(), 1);
     }
 }

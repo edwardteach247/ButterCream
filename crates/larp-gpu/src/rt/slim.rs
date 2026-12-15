@@ -1,4 +1,5 @@
-//! `LARP_RT_REHYDRATE_SLIM` (off by default; `compact`, `positions`, or `1`/`on`/`both`):
+//! `LARP_RT_REHYDRATE_SLIM` (auto: `compact` on `<= 10 GiB` VRAM `low_vram()` cards,
+//! `off` on `> 10 GiB` cards; explicit `0`/`off`, `compact`, `positions`, or `1`/`on`/`both`):
 //! reduces VRAM footprint for host ray-tracing rehydrated bottom-level acceleration structures
 //! (ported from `05-larp-dilih`, re-engineered for ButterCreme's async-compute `rt::buildq`
 //! pipeline with zero blocking waits under `MAP.read()` and zero `Arc` ownership cycles).
@@ -35,12 +36,16 @@ pub(super) struct Slim {
     pub(super) positions: bool,
 }
 
-/// `LARP_RT_REHYDRATE_SLIM`'s value: unset, empty, `0` or `off` none; `1`, `on` or `both`
-/// both; else the words `compact` and `positions`, one or both (joined by `,` or `+`).
-fn parse(text: Option<&str>) -> Result<Slim, String> {
+/// `LARP_RT_REHYDRATE_SLIM`'s value: unset/empty auto-gates `compact` on `low_vram` (`<= 10 GiB`)
+/// cards where saving ~200-980 MB of static BLAS VRAM prevents WDDM thrash, and `off` on
+/// `> 10 GiB` cards where async compaction adds `+3.35 GB` host WS and mid-tour 32 MiB slab
+/// `create_heap` stalls (Bucket 3 VRAM-tier gate); `0` or `off` disables; `1`, `on` or `both`
+/// enables both; else the words `compact` and `positions` (joined by `,` or `+`).
+fn parse(text: Option<&str>, low_vram: bool) -> Result<Slim, String> {
     let text = text.map(str::trim).unwrap_or_default();
     match text {
-        "" | "0" | "off" => return Ok(Slim::default()),
+        "" => return Ok(if low_vram { Slim { compact: true, positions: false } } else { Slim::default() }),
+        "0" | "off" => return Ok(Slim::default()),
         "1" | "on" | "both" => return Ok(Slim { compact: true, positions: true }),
         _ => {}
     }
@@ -60,7 +65,8 @@ pub(super) fn slim() -> Slim {
     static SLIM: OnceLock<Slim> = OnceLock::new();
     *SLIM.get_or_init(|| {
         let text = std::env::var("LARP_RT_REHYDRATE_SLIM").ok();
-        let slim = parse(text.as_deref()).unwrap_or_else(|bad| {
+        let low = crate::cardmem::low_vram();
+        let slim = parse(text.as_deref(), low).unwrap_or_else(|bad| {
             tracing::warn!("LARP_RT_REHYDRATE_SLIM={bad} is not 0, compact, positions or 1; off");
             Slim::default()
         });
@@ -68,6 +74,7 @@ pub(super) fn slim() -> Slim {
             tracing::info!(
                 compact = slim.compact,
                 positions = slim.positions,
+                low_vram = low,
                 "LARP_RT_REHYDRATE_SLIM: rehydrated bottom levels compacted once built (compact), copies of positions \
                  left out while no replacement in use reads them (positions)"
             );
@@ -90,8 +97,8 @@ pub(super) fn compact_at_build(compact: bool, top: bool, flags: u32) -> bool {
 const MIN_AGE: u64 = 30;
 /// Frames after which a structure whose compacted size the card never wrote stops being waited for.
 const GIVE_UP: u64 = 3600;
-/// Compaction copies recorded a frame, at most.
-const MOST_A_FRAME: usize = 128;
+/// Compaction copies recorded a frame, at most (paced at 32/frame to avoid slab alloc spikes).
+const MOST_A_FRAME: usize = 32;
 /// Structures waiting, at most; past it the oldest go uncompacted.
 const MOST_WAITING: usize = 1 << 16;
 /// A compaction must save at least this many bytes and an eighth of the structure's range.
@@ -428,7 +435,8 @@ impl Drop for Swap {
             s.compacted = None;
             s.updated = None;
             let old = s.lease.replace(new);
-            super::BOTTOMS.fetch_add(1, Ordering::Relaxed);
+            super::mark_bottom_dirty(self.name);
+            super::BOTTOMS.fetch_add(1, Ordering::Release);
             old
         };
         add(S_COMPACTED, 1);
@@ -517,7 +525,7 @@ pub(super) fn second() {
     let c = S.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
     let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner()).len();
     let total = |i: usize| T[i].load(Ordering::Relaxed);
-    tracing::info!(
+    tracing::debug!(
         "LARP_RT_REHYDRATE_SLIM={} in the last 5 s: {}; waiting {waiting}, copies in flight {}; so far {:.1} MB of \
          structures and {:.1} MB of copies of positions saved",
         named(slim),
@@ -535,17 +543,22 @@ mod tests {
     #[test]
     fn rehydrate_slim_switch_parses_values() {
         let both = Slim { compact: true, positions: true };
-        assert_eq!(parse(None), Ok(Slim::default()));
-        for off in ["", "0", "off", " 0 "] {
-            assert_eq!(parse(Some(off)), Ok(Slim::default()), "{off:?}");
+        let compact_only = Slim { compact: true, positions: false };
+        assert_eq!(parse(None, true), Ok(compact_only));
+        assert_eq!(parse(Some(""), true), Ok(compact_only));
+        assert_eq!(parse(None, false), Ok(Slim::default()));
+        assert_eq!(parse(Some(""), false), Ok(Slim::default()));
+        for off in ["0", "off", " 0 "] {
+            assert_eq!(parse(Some(off), true), Ok(Slim::default()), "{off:?}");
+            assert_eq!(parse(Some(off), false), Ok(Slim::default()), "{off:?}");
         }
         for on in ["1", "on", "both", "compact,positions", "positions+compact", " compact , positions "] {
-            assert_eq!(parse(Some(on)), Ok(both), "{on:?}");
+            assert_eq!(parse(Some(on), false), Ok(both), "{on:?}");
         }
-        assert_eq!(parse(Some("compact")), Ok(Slim { compact: true, positions: false }));
-        assert_eq!(parse(Some("positions")), Ok(Slim { compact: false, positions: true }));
-        assert_eq!(parse(Some("2")), Err("2".to_owned()));
-        assert_eq!(parse(Some("compact,shadows")), Err("compact,shadows".to_owned()));
+        assert_eq!(parse(Some("compact"), false), Ok(compact_only));
+        assert_eq!(parse(Some("positions"), false), Ok(Slim { compact: false, positions: true }));
+        assert_eq!(parse(Some("2"), false), Err("2".to_owned()));
+        assert_eq!(parse(Some("compact,shadows"), false), Err("compact,shadows".to_owned()));
     }
 
     #[test]
