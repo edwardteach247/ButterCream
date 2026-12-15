@@ -676,4 +676,30 @@ mod tests {
             assert_eq!(XGCreateTextureComputer(&other, &mut out), E_INVALIDARG);
         }
     }
+
+    #[test]
+    fn bc5_volume_exposes_group_relative_offsets_and_cumulative_sizes() {
+        let desc = ResourceDesc {
+            dimension: TEXTURE_3D,
+            alignment: 0,
+            width: 128,
+            height: 128,
+            depth_or_array: 128,
+            mips: 8,
+            format: 83,
+            samples: 1,
+            quality: 0,
+            layout: SWIZZLED | 5,
+            flags: 0,
+        };
+        let tex = texture(&desc).unwrap();
+        let l = &tex.planes[0].layout;
+        assert_eq!((tex.size, l.slice_size), (2818048, 176128));
+        let base = mip_out(&desc, l, 0);
+        assert_eq!((base.offset, base.slice_size, base.size), (45056, 16384, 2097152));
+        let tail = mip_out(&desc, l, 3);
+        assert_eq!((tail.in_tail, tail.offset, tail.tail_position), (1, 0, 4 << 11));
+        assert_eq!((tail.slice_depth, tail.slice_size, tail.size), (8, 512, 8192));
+        assert_eq!(mip_out(&desc, l, 7).size, 4096);
+    }
 }

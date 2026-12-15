@@ -5730,7 +5730,8 @@ fn make_with_shadow(
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words);
+            let desc =
+                crate::mip_bias::adjust_console(words, crate::sampler::aniso_point_mip(device));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))

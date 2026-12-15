@@ -499,14 +499,17 @@ fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
     scaled_size_for(width, height, scale, FSR)
 }
 
-fn scaled_size_for(width: i32, height: i32, scale: f64, backend: u32) -> (i32, i32) {
-    // Native DLAA uses the exact output rectangle (e.g. 1920x1080); scaled modes
-    // preserve whole 16-pixel tiles for tiled lighting/reflections (`01-vodka b419376`).
-    let unit = if matches!(backend, DLSS | DLSS_RR) && (scale - 1.0).abs() < 1e-6 { 1 } else { GRID };
+fn scaled_size_for(width: i32, height: i32, scale: f64, _backend: u32) -> (i32, i32) {
+    // At native scale (1.0), every upscaler (DLSS, DLSS-RR, FSR, XeSS, DittoSR)
+    // renders the exact output rectangle (e.g. 1920x1080, never truncated to 1072);
+    // scaled modes preserve whole 16-pixel tiles (`#6803` + `01-vodka b419376`).
+    if scale >= 1.0 {
+        return (width.max(1), height.max(1));
+    }
     let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(unit) + 0.5).floor() as i32;
-        let min_units = if unit == 1 { 1 } else { 8.min((output / unit).max(1)) };
-        lines.min(output / unit).max(min_units) * unit
+        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+        let min_units = 8.min((output / GRID).max(1));
+        lines.min(output / GRID).max(min_units) * GRID
     };
     (side(width), side(height))
 }
@@ -601,8 +604,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: first transformer model, default on
+/// RTX 20/30 (Turing/Ampere without FP8 tensor cores), where K runs faster than M.
+const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: second transformer model, default from
+/// Ada (RTX 40) on and on any adapter whose architecture is not placed.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -1058,9 +1064,18 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// Auto-selected DLSS SR preset by NVIDIA GPU generation (`35-shadder` `e138276`, GPL-3.0):
-/// Turing/Ampere RTX 20/30 (`0x1E00..=0x25FF`, lacking FP8 Tensor Cores) pick fast CNN
-/// Preset E (`5`), while Ada/Blackwell RTX 40/50 (`>= 0x2600`) pick Transformer Preset M (`13`).
+/// Default DLSS SR preset when `LARP_DLSS_PRESET` is unset (`#6611`):
+/// Preset K (11) on RTX 20/30 (no FP8 tensor cores), Preset M (13) on Ada/Blackwell/Other.
+fn default_preset_for_device(vendor: u32, device: u32) -> u32 {
+    if crate::vendor::turing_or_ampere(vendor, device) {
+        PRESET_K
+    } else {
+        PRESET_M
+    }
+}
+
+/// Auto-selected DLSS SR preset when `LARP_DLSS_PRESET=auto` (`35-shadder` `e138276`):
+/// Turing/Ampere RTX 20/30 pick fast CNN Preset E (`5`), Ada/Blackwell pick Preset M (`13`).
 fn auto_preset_for_device(vendor: u32, device: u32) -> u32 {
     const PRESET_E: u32 = 5;
     if vendor == crate::vendor::NVIDIA && (0x1E00..=0x25FF).contains(&device) {
@@ -1070,23 +1085,46 @@ fn auto_preset_for_device(vendor: u32, device: u32) -> u32 {
     }
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: `auto`, a letter, or the number), else M.
-fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            if v.eq_ignore_ascii_case("auto") {
-                return auto_preset_for_device(crate::vendor::vendor(), crate::vendor::device());
-            }
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
+fn parse_preset_value(value: Option<&str>, default: u32) -> Result<u32, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() {
+        return Ok(default);
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(n),
+        _ => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            _ => Err(v),
+        },
+    }
+}
+
+/// The preset asked (`LARP_DLSS_PRESET`: `auto`, a letter, or `0..=15`), else
+/// [`default_preset_for_device`], together with its log source label.
+fn preset() -> (u32, &'static str) {
+    let vendor = crate::vendor::vendor();
+    let device = crate::vendor::device();
+    let default = default_preset_for_device(vendor, device);
+    let default_source = if crate::vendor::turing_or_ampere(vendor, device) {
+        "default for RTX 20/30"
+    } else {
+        "default"
+    };
+    let value = std::env::var("LARP_DLSS_PRESET").ok();
+    let trimmed = value.as_deref().map(str::trim).unwrap_or("");
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return (auto_preset_for_device(vendor, device), "LARP_DLSS_PRESET=auto");
+    }
+    match parse_preset_value(value.as_deref(), default) {
+        Ok(preset) if !trimmed.is_empty() => (preset, "LARP_DLSS_PRESET"),
+        Ok(preset) => (preset, default_source),
+        Err(v) => {
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+                preset_name(default)
+            );
+            (default, default_source)
         }
-        Err(_) => PRESET_M,
     }
 }
 
@@ -1282,7 +1320,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let (preset, preset_source) = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
         Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
@@ -1318,7 +1356,7 @@ pub fn prepare() -> Result<String, String> {
         rr_preset,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}; {}",
+        "NGX core {core}, model folder {}, preset {} ({preset_source}), parameter maps with {}{}; {}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset_name(preset),
         layout.name,
@@ -2277,7 +2315,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::barriers::loom_work(list);
         list.mark_gpu_work();
         let raw = list.list.as_raw();
-        let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        let wanted_render = feature_render(ctx.max_render, render, upscale);
         // With no exposure texture the feature finds the exposure.
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         // Ray reconstruction where its guides and camera are available; ride out short
@@ -2935,5 +2973,39 @@ mod crop_tests {
                 assert!((rw - 1) / GRID < MAX_TILES && (rh - 1) / GRID < MAX_TILES);
             }
         }
+        // Native 1080p renders every line across all upscalers (`#6803`).
+        assert_eq!(rendered(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(rendered(1664, 936, 1.0), (1664, 936));
+        assert_eq!(rendered(1920, 1080, 0.5), (960, 544));
     }
+
+    #[test]
+    fn default_preset_is_k_on_turing_ampere_and_m_on_ada_blackwell() {
+        use super::{PRESET_K, PRESET_M, default_preset_for_device, parse_preset_value};
+        let nv = crate::vendor::NVIDIA;
+        assert_eq!(default_preset_for_device(nv, 0x2208), PRESET_K); // RTX 3080 Ti
+        assert_eq!(default_preset_for_device(nv, 0x1E04), PRESET_K); // RTX 2080 Ti
+        assert_eq!(default_preset_for_device(nv, 0x2684), PRESET_M); // RTX 4090
+        assert_eq!(default_preset_for_device(nv, 0x2B85), PRESET_M); // RTX 5090
+        assert_eq!(parse_preset_value(None, PRESET_K), Ok(PRESET_K));
+        assert_eq!(parse_preset_value(Some("M"), PRESET_K), Ok(PRESET_M));
+        assert_eq!(parse_preset_value(Some("K"), PRESET_M), Ok(PRESET_K));
+        assert_eq!(parse_preset_value(Some("Z"), PRESET_K), Err("Z"));
+    }
+
+    #[test]
+    fn a_feature_renders_at_most_the_output_and_at_least_the_dispatch() {
+        use super::feature_render;
+        assert_eq!(feature_render([1707, 960], [1280, 720], [2560, 1440]), [1707, 960]);
+        assert_eq!(feature_render([3840, 2160], [1707, 960], [2560, 1440]), [2560, 1440]);
+        assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
+        assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
+    }
+}
+
+/// The render size a DLSS feature is made for: the context's largest render
+/// size, held to the output (NGX refuses a feature whose render size exceeds
+/// its output), and never smaller than this dispatch's render size (`#6894`).
+fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
 }

@@ -3177,6 +3177,43 @@ pub(crate) struct CopyLocation {
 // thread-safe `crate::resource` tables during recording.
 unsafe impl Send for CopyLocation {}
 
+/// Subresource index encoded in `CopyLocation` when `kind == 0`
+/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
+fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
+    (location.kind == 0).then_some(location.footprint.offset as u32)
+}
+
+/// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
+/// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
+/// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
+/// the same subresource.
+fn same_subresource_copy_conflicts(
+    dst_subresource: u32,
+    src_subresource: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    source_box: Option<[u32; 6]>,
+) -> bool {
+    if dst_subresource != src_subresource {
+        return false;
+    }
+    let Some([left, top, front, right, bottom, back]) = source_box else {
+        return true;
+    };
+    if left >= right || top >= bottom || front >= back {
+        return true;
+    }
+    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
+        let extent = u64::from(src_max - src_min);
+        let dst_max = u64::from(dst_min) + extent;
+        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
+    };
+    overlaps_1d(left, right, x)
+        && overlaps_1d(top, bottom, y)
+        && overlaps_1d(front, back, z)
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -3304,6 +3341,13 @@ pub(crate) fn copy_texture_region_on(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if to.as_raw() == texture.as_raw()
+            && let (Some(dst_sub), Some(src_sub)) =
+                (copy_location_subresource(&dst), copy_location_subresource(&src))
+            && same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, source_box)
+        {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -3338,7 +3382,16 @@ pub(crate) fn copy_texture_region_on(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    const _: () = {
+        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+        assert!(
+            std::mem::offset_of!(CopyLocation, footprint)
+                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
+        );
+        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
+        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
+        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
+    };
     list.mark_gpu_work();
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
@@ -3532,12 +3585,35 @@ fn read_back(
     Ok(())
 }
 
+/// What a copy of flattened `subresource` of a title-managed texture needs
+/// from the barriers, by the subresource's current host layout (`None` where
+/// the lookup found no such subresource).
+enum CopyBracket {
+    /// `subresource` names no subresource of the texture: no copy is recorded.
+    Invalid,
+    /// Its layout already holds the copy's read: no layout bracket.
+    Unbracketed,
+    /// Its layout must be taken to COPY_SOURCE (from this one) and back.
+    Around(u32),
+}
+
+fn copy_bracket(layout: Option<u32>) -> CopyBracket {
+    match layout {
+        None => CopyBracket::Invalid,
+        Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE) => {
+            CopyBracket::Unbracketed
+        }
+        Some(layout) => CopyBracket::Around(layout),
+    }
+}
+
 /// The title's copy of a readback item's level, where it states it
 /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// False if there is no list or host copy, or if `subresource` names no
+/// subresource of the texture.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
@@ -3550,27 +3626,27 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (ensure_host(this), crate::resource::host_copy(resource)) else {
         return false;
     };
-    crate::barriers::loom_work(list);
     let texture = &copy.texture;
+    let title = copy.rest().is_none();
+    let bracket = if title {
+        match copy_bracket(list.layout_of_now(&copy, subresource)) {
+            CopyBracket::Invalid => return false,
+            CopyBracket::Unbracketed => None,
+            CopyBracket::Around(l) => Some(crate::barriers::around(
+                texture,
+                [subresource, 0, 0, 0, 0, 0],
+                l,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            )),
+        }
+    } else {
+        None
+    };
+    crate::barriers::loom_work(list);
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
     }
-    let title = copy.rest().is_none();
-    let bracket = if title {
-        list.layout_of_now(&copy, subresource)
-            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
-            .map(|l| {
-                crate::barriers::around(
-                    texture,
-                    [subresource, 0, 0, 0, 0, 0],
-                    l,
-                    crate::barriers::ACCESS_COPY_SOURCE,
-                )
-            })
-    } else {
-        None
-    };
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
@@ -3643,6 +3719,65 @@ extern "system" fn resolve(
     }
 }
 
+fn resolve_extent(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    shape: [u32; 3],
+    sub: u32,
+) -> Result<[i32; 2], &'static str> {
+    if !crate::barriers::subresource_in_range(shape, crate::barriers::WHOLE, sub) {
+        return Err("subresource index out of range");
+    }
+    let mip = sub % shape[0];
+    const OVERFLOW: &str = "resolve extent overflow";
+    let width = desc.Width.checked_shr(mip).ok_or(OVERFLOW)?;
+    let height = desc.Height.checked_shr(mip).ok_or(OVERFLOW)?;
+    Ok([
+        i32::try_from(width.max(1)).map_err(|_| OVERFLOW)?,
+        i32::try_from(height.max(1)).map_err(|_| OVERFLOW)?,
+    ])
+}
+
+#[derive(Debug, PartialEq)]
+enum ResolveDispatch {
+    Full,
+    Region(windows::Win32::Foundation::RECT),
+}
+
+fn resolve_dispatch(
+    dst: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    dst_shape: [u32; 3],
+    dst_sub: u32,
+    src: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    src_shape: [u32; 3],
+    src_sub: u32,
+) -> Result<ResolveDispatch, &'static str> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+    if src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+    {
+        return Err("non-Texture2D resource");
+    }
+    if src.SampleDesc.Count <= 1 || dst.SampleDesc.Count != 1 {
+        return Err("invalid MSAA sample counts");
+    }
+    let dst_extent = resolve_extent(dst, dst_shape, dst_sub)?;
+    let src_extent = resolve_extent(src, src_shape, src_sub)?;
+    if dst.Width == src.Width
+        && dst.Height == src.Height
+        && dst.DepthOrArraySize == src.DepthOrArraySize
+        && dst_extent == src_extent
+    {
+        return Ok(ResolveDispatch::Full);
+    }
+    Ok(ResolveDispatch::Region(windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: dst_extent[0].min(src_extent[0]),
+        bottom: dst_extent[1].min(src_extent[1]),
+    }))
+}
+
 pub(crate) fn resolve_on(
     list: &crate::host::HostList,
     dst: This,
@@ -3653,41 +3788,53 @@ pub(crate) fn resolve_on(
 ) {
     crate::barriers::loom_work(list);
     if let (Some(to), Some(from)) = (
-        crate::resource::host_resource(dst),
-        crate::resource::host_resource(src),
+        crate::resource::host_copy(dst),
+        crate::resource::host_copy(src),
     ) {
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
             return;
         }
+        // SAFETY: both host copies own their live textures.
+        let (a, b) = unsafe { (to.texture.GetDesc(), from.texture.GetDesc()) };
+        let dispatch = match resolve_dispatch(&a, to.shape(), dst_sub, &b, from.shape(), src_sub) {
+            Ok(dispatch) => dispatch,
+            Err(reason) => {
+                static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        ?dst, dst_sub, ?src, src_sub,
+                        "resolve: skipped due to {reason} (said once)"
+                    );
+                });
+                return;
+            }
+        };
         uses(list, dst, RESOLVE_DEST);
         uses(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         list.mark_gpu_work();
-        // SAFETY: an open list and live textures; the region is inside both.
+        let (to, from) = (&to.texture, &from.texture);
+        let format = if crate::resource::stands_in(dst) {
+            a.Format
+        } else {
+            DXGI_FORMAT(format as i32)
+        };
+        // SAFETY: the open list holds both textures. `resolve_dispatch` checked
+        // the subresources and bounded any region by both selected mips.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list.list7.ResolveSubresourceRegion(
+            match dispatch {
+                ResolveDispatch::Full => list
+                    .list
+                    .ResolveSubresource(to, dst_sub, from, src_sub, format),
+                ResolveDispatch::Region(rect) => list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -3697,7 +3844,7 @@ pub(crate) fn resolve_on(
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,
-                );
+                ),
             }
         }
     }
@@ -3833,6 +3980,13 @@ pub(crate) fn clear_rtv_on(
     }
 }
 
+/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
+/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
+fn dsv_clear_flags(flags: u32) -> Option<i32> {
+    let clear = (flags & 3) as i32;
+    (clear != 0).then_some(clear)
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -3845,6 +3999,9 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = larp_tracy::zone_fine!("list: clear");
+    if dsv_clear_flags(flags).is_none() {
+        return;
+    }
     let Some(record) = crate::descriptor::dsv_record(handle) else {
         return;
     };
@@ -3897,10 +4054,9 @@ pub(crate) fn clear_dsv_on(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let clear_flags = flags as i32 & 3;
-    if clear_flags == 0 {
+    let Some(clear_flags) = dsv_clear_flags(flags) else {
         return;
-    }
+    };
     let depth = if clear_fast_on() { canonicalize_clear_f32(depth) } else { depth };
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     list.mark_gpu_work();
@@ -4024,6 +4180,9 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// resolves none of them.
 #[inline]
 fn resolve_range_fits(offset: u64, count: u64, stride: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
     count
         .checked_mul(stride)
         .and_then(|bytes| offset.checked_add(bytes))
@@ -4720,6 +4879,34 @@ pub(crate) fn note_indirect_dropped(
     }
 }
 
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,            // draw
+        1 => 20,            // indexed draw
+        2 | 10 | 105 => 12, // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 extern "system" fn execute_indirect(
     this: This,
     signature: This,
@@ -4730,15 +4917,22 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
     let counter = if count.is_null() {
         None
     } else {
-        crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset)
+        crate::resource::buffer_bytes(count)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4))
     };
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -4807,12 +5001,19 @@ extern "system" fn execute_indirect_gfx_va(
     address: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirectGfxVa");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
+    let valid_va = indirect_record_bytes(args, stride, max)
+        .is_some_and(|bytes| address.is_multiple_of(4) && address.checked_add(bytes).is_some());
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
-    if let [[kind, ..]] = args {
+    if let [[kind, ..]] = args
+        && valid_va
+    {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
@@ -4878,7 +5079,10 @@ extern "system" fn execute_indirect_gfx_buf(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+    let address = indirect_record_bytes(args, stride, 1).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address) {
         const DISPATCH: u32 = 2;
@@ -5726,5 +5930,186 @@ mod spare_state_pool_tests {
             "Detached grew unexpectedly: {} bytes",
             std::mem::size_of::<Detached>()
         );
+    }
+}
+
+#[cfg(test)]
+mod copy_bracket_tests {
+    use super::{CopyBracket, copy_bracket};
+    use crate::barriers::{
+        ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS, WHOLE, holds, resolve_subresource_layout,
+    };
+
+    #[test]
+    fn out_of_range_subresource_fails_closed() {
+        let shape = [2, 3, 2];
+        let total = shape[0] * shape[1] * shape[2];
+        let entries = [(WHOLE, LAYOUT_COPY_SOURCE)];
+        let last = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, total - 1).unwrap();
+        assert!(matches!(copy_bracket(Some(last)), CopyBracket::Unbracketed));
+        for subresource in [total, total + 1, u32::MAX] {
+            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, subresource), None);
+            assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        }
+    }
+
+    #[test]
+    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
+        assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE));
+            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
+        }
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE));
+            assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{
+        ResolveDispatch, dsv_clear_flags, indirect_buffer_address, indirect_record_bytes,
+        resolve_dispatch, resolve_range_fits, same_subresource_copy_conflicts,
+    };
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    fn resolve_texture(
+        width: u64,
+        height: u32,
+        mips: u16,
+        slices: u16,
+        samples: u32,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            MipLevels: mips,
+            DepthOrArraySize: slices,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    fn region(right: i32, bottom: i32) -> Result<ResolveDispatch, &'static str> {
+        Ok(ResolveDispatch::Region(RECT { left: 0, top: 0, right, bottom }))
+    }
+
+    #[test]
+    fn resolve_clips_equal_bases_to_the_selected_mip() {
+        let dst = resolve_texture(257, 3, 4, 3, 1);
+        let src = resolve_texture(257, 3, 1, 3, 4);
+        assert_eq!(resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 5), region(64, 1));
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 24, &src, [1, 3, 2], 5),
+            Err("subresource index out of range")
+        );
+        assert_eq!(
+            resolve_dispatch(&dst, [4, 3, 2], 22, &src, [1, 3, 2], 6),
+            Err("subresource index out of range")
+        );
+    }
+
+    #[test]
+    fn resolve_uses_region_for_matching_mips_of_different_bases() {
+        let dst = resolve_texture(512, 256, 3, 2, 1);
+        let src = resolve_texture(256, 128, 1, 2, 4);
+        assert_eq!(resolve_dispatch(&dst, [3, 2, 1], 4, &src, [1, 2, 1], 1), region(256, 128));
+    }
+
+    #[test]
+    fn resolve_uses_full_for_matching_bases_and_selected_slices() {
+        let dst = resolve_texture(512, 256, 3, 3, 1);
+        let src = resolve_texture(512, 256, 1, 3, 4);
+        assert_eq!(
+            resolve_dispatch(&dst, [3, 3, 1], 6, &src, [1, 3, 1], 1),
+            Ok(ResolveDispatch::Full)
+        );
+    }
+
+    #[test]
+    fn resolve_uses_region_for_different_array_sizes_and_clips_axes() {
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 2, 4);
+        assert_eq!(resolve_dispatch(&dst, [1, 1, 1], 0, &src, [1, 2, 1], 1), region(128, 64));
+        let dst2 = resolve_texture(256, 64, 1, 1, 1);
+        let src2 = resolve_texture(128, 128, 1, 1, 4);
+        assert_eq!(resolve_dispatch(&dst2, [1; 3], 0, &src2, [1; 3], 0), region(128, 64));
+    }
+
+    #[test]
+    fn resolve_requires_msaa_to_single_sample_2d_and_checks_overflow() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let dst = resolve_texture(128, 64, 1, 1, 1);
+        let src = resolve_texture(128, 64, 1, 1, 4);
+        let volume_dst = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..dst };
+        let wide = resolve_texture(i32::MAX as u64 + 1, 64, 1, 1, 1);
+        let tall = resolve_texture(128, i32::MAX as u32 + 1, 1, 1, 4);
+        let dispatch = |to, from| resolve_dispatch(to, [1; 3], 0, from, [1; 3], 0);
+        assert_eq!(dispatch(&dst, &src), Ok(ResolveDispatch::Full));
+        assert_eq!(dispatch(&volume_dst, &src), Err("non-Texture2D resource"));
+        assert_eq!(dispatch(&dst, &dst), Err("invalid MSAA sample counts"));
+        assert_eq!(dispatch(&src, &src), Err("invalid MSAA sample counts"));
+        assert_eq!(dispatch(&wide, &src), Err("resolve extent overflow"));
+        assert_eq!(dispatch(&dst, &tall), Err("resolve extent overflow"));
+    }
+
+    #[test]
+    fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {
+        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
+        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
+        assert!(!same_subresource_copy_conflicts(0, 0, u32::MAX - 2, 0, 0, Some([0, 0, 0, 8, 1, 1])));
+        assert!(same_subresource_copy_conflicts(
+            0,
+            0,
+            u32::MAX - 4,
+            0,
+            0,
+            Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1]),
+        ));
+    }
+
+    #[test]
+    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
+        assert_eq!(dsv_clear_flags(0), None);
+        assert_eq!(dsv_clear_flags(0x8000_0000), None);
+        assert_eq!(dsv_clear_flags(1), Some(1));
+        assert_eq!(dsv_clear_flags(2), Some(2));
+        assert_eq!(dsv_clear_flags(3), Some(3));
+        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
+    }
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_guards_check_stride_alignment_and_overflow() {
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
     }
 }

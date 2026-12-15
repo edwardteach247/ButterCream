@@ -230,6 +230,10 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
+    /// Serializes host `ExecuteCommandLists`, `Signal`, `Wait`, and swap-chain
+    /// `Present` on `queues[GRAPHICS]` across submission and frame-generation
+    /// pacer threads without holding a mutex across driver calls (`#6189`).
+    graphics_turn: GraphicsTurn,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -4519,6 +4523,7 @@ fn create() -> windows::core::Result<Host> {
             dynamic_depth_bias,
             device,
             queues: [queue, compute],
+            graphics_turn: GraphicsTurn::default(),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -5335,6 +5340,53 @@ fn queue_lock_enabled() -> bool {
         }
         on
     })
+}
+
+/// A queue turn covers host calls that must not overlap Present (`#6189`).
+/// The mutex only protects transfer of the turn, never a driver call.
+#[derive(Default)]
+struct GraphicsTurn {
+    busy: Mutex<bool>,
+    available: std::sync::Condvar,
+}
+
+struct ReservedGraphics<'a>(&'a GraphicsTurn);
+
+impl GraphicsTurn {
+    fn reserve(&self) -> ReservedGraphics<'_> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut busy = self.available.wait_while(busy, |b| *b).unwrap_or_else(|e| e.into_inner());
+        *busy = true;
+        ReservedGraphics(self)
+    }
+}
+
+impl Drop for ReservedGraphics<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.available.notify_one();
+    }
+}
+
+#[inline]
+fn with_graphics_turn<R>(turn: &GraphicsTurn, queue: usize, f: impl FnOnce() -> R) -> R {
+    let _turn = (queue == crate::queues::GRAPHICS).then(|| turn.reserve());
+    f()
+}
+
+fn discard_deferred_frame<T>(released: bool, take_frame: impl FnOnce(bool) -> Option<T>) -> bool {
+    if !released {
+        let _ = take_frame(false);
+    }
+    released
+}
+
+fn change_presenter<P, R>(
+    p: &mut P,
+    prepare: impl FnOnce() -> bool,
+    change: impl FnOnce(&mut P) -> R,
+) -> Option<R> {
+    prepare().then(|| change(p))
 }
 
 #[inline]
@@ -17743,7 +17795,7 @@ impl Host {
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         crate::queue::drain_submit_lane();
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -18141,7 +18193,7 @@ impl Host {
         let mut inline: [Option<&Flight>; 8] = [None; 8];
         let mut n = 0;
         let mut iter = line.line.iter().filter_map(|item| match item {
-            Late::Run(flight) if flight.queue == of && flight.fence > eff_floor => Some(flight),
+            Late::Run(flight) if flight.queue == of && flight.fence > eff_floor && flight.fence <= latest => Some(flight),
             _ => None,
         });
         for entry in iter.by_ref().take(inline.len()) {
@@ -18654,7 +18706,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len())
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -18806,14 +18858,146 @@ impl Host {
         Ok(())
     }
 
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
-        unsafe {
-            queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-            queue_signal(&self.queues[crate::queues::GRAPHICS], fence, value)?;
+    #[inline]
+    fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
+        with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
+    }
+
+    /// Presents `swap_chain` during a graphics turn while bracketing the DXGI
+    /// call with Reflex PresentStart/PresentEnd when `reflex` is `Some` (`#6189`, `#6864`).
+    pub(crate) fn present_swap_chain_args(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        interval: u32,
+        flags: DXGI_PRESENT,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+    ) -> windows::core::HRESULT {
+        with_graphics_turn(&self.graphics_turn, crate::queues::GRAPHICS, || {
+            let _qlock = lock_graphics_queue();
+            // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+            crate::reflex::present(reflex, || unsafe { swap_chain.Present(interval, flags) })
+        })
+    }
+
+    /// Executes a frame-generation list (`#6189`, `#6864`). Only the final display
+    /// list carries the Reflex frame token; tracks graphics retirement and publishes
+    /// `signalled[GRAPHICS]` before dropping `submitted`.
+    pub(crate) fn run_own(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+    ) -> windows::core::Result<()> {
+        let cmd = list.cast()?;
+        let ahead = late();
+        if ahead {
+            late_threads();
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        self.send_frame(cmd, fence, value, ahead, reflex)
+    }
+
+    fn send_frame(
+        &self,
+        cmd: ID3D12CommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        ahead: bool,
+        reflex: Option<&mut crate::reflex::Presentation<'_>>,
+    ) -> windows::core::Result<()> {
+        let graphics = crate::queues::GRAPHICS;
+        if !ahead {
+            // SAFETY: private auto-reset event, closed after the wait.
+            let event = unsafe { CreateEventW(None, false, false, None) }?;
+            // SAFETY: closed list and live caller fence on this graphics queue.
+            let signal = self.with_queue(graphics, |queue| unsafe {
+                queue_execute(queue, &[Some(cmd)]);
+                queue_signal(queue, fence, value)
+            });
+            let completion = crate::reflex::before_fence(signal, reflex, |()| {
+                // SAFETY: both the event and caller fence stay live through the wait.
+                unsafe { fence.SetEventOnCompletion(value, event) }
+            });
+            if completion.is_ok() {
+                wait_card(event, "frame generation");
+            }
+            // SAFETY: no pending registration remains on the private event.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
+            if let Err(error) = completion {
+                fail(format_args!("frame generation: caller fence failed after execution ({error})"));
+            }
+            self.card_sent(graphics);
+            return Ok(());
+        }
+
+        // Order: submitted, graphics turn, line. Publish a real flight and
+        // `signalled[graphics]` before dropping `submitted` so concurrent
+        // `COMPUTE` checks never miss the FG list (`#6189`).
+        let mut submitted = self.lock_submitted();
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        submitted[graphics] += 1;
+        let mark = submitted[graphics];
+        let turn = self.graphics_turn.reserve();
+        self.track_graphics(number, mark, Vec::new());
+        self.signalled[graphics].store(mark, Ordering::Release);
+        drop(submitted);
+
+        let queue = &self.queues[graphics];
+        // SAFETY: closed list, caller fence and host fence are live. Our turn
+        // excludes Present and higher queue marks without holding a mutex.
+        let (caller, host) = unsafe {
+            queue_execute(queue, &[Some(cmd)]);
+            let caller = queue_signal(queue, fence, value);
+            let host = queue_signal(queue, &self.fences[graphics], mark)
+                .or_else(|_| queue_signal(queue, &self.fences[graphics], mark));
+            (caller, host)
+        };
+        drop(turn);
+        if let Err(error) = host {
+            fail(format_args!("frame generation: graphics fence signal failed after retry ({error})"));
+        }
+        if let Err(error) = caller {
+            fail(format_args!("frame generation: caller fence signal failed after execution ({error})"));
+        }
+        if let Some(frame) = reflex {
+            frame.submitted();
+        }
+        self.card_sent(graphics);
         Ok(())
+    }
+
+    /// Enqueues an externally owned list in submission order so the relay
+    /// advances `FINISHED` and buries resources only after it lands (`#6189`).
+    fn track_graphics(&self, number: u64, fence: u64, layers: Vec<crate::cardzones::Layer>) {
+        let sent_at = crate::cardzones::sent_at();
+        {
+            let mut line = line();
+            line.lists += 1;
+            line.line.push(Late::Run(Flight {
+                number,
+                queue: crate::queues::GRAPHICS,
+                fence,
+                marks: Vec::new(),
+                groups_of: Vec::new(),
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                closed: Vec::new(),
+                backs: Vec::new(),
+                touch: None,
+                layers,
+                sent_at,
+                effects: false,
+                has_land_work: false,
+                lists_count: 1,
+            }));
+        }
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -18821,12 +19005,13 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    fn execute_own(&self, list: &HostList, reflex: &mut crate::reflex::Presentation<'_>) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false) else {
+        let Some((submitted, sent)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
             return 0;
         };
+        reflex.submitted();
         let number = sent.number;
         {
             let mut line = line();
@@ -18903,7 +19088,12 @@ impl Host {
         larp_tracy::lock_mutex(&self.submitted, larp_tracy::location!("lock wait: Host::submitted"))
     }
 
-    fn execute_present_copy(&self, list: &HostList, present_keys: &[usize]) -> u64 {
+    fn execute_present_copy(
+        &self,
+        list: &HostList,
+        present_keys: &[usize],
+        reflex: &mut crate::reflex::Presentation<'_>,
+    ) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
         let mut submitted = self.lock_submitted();
@@ -18943,6 +19133,7 @@ impl Host {
             Ok(sent) => sent,
             Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
         };
+        reflex.submitted();
         self.card_sent(crate::queues::GRAPHICS);
         {
             let mut line = line();
@@ -19028,6 +19219,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         unique: bool,
+        mut reflex: Option<&mut crate::reflex::Presentation<'_>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -19988,16 +20180,21 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
-                    if has_rt_work {
-                        self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
-                    }
-                    if !rt_at.is_empty() && i + 1 == groups.len() {
-                        crate::rt::buildq::sync_sent(&self.fences[crate::queues::GRAPHICS], value, &rt_at);
-                    }
-                    self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
-                });
+                let signal = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group);
+                let waited = crate::reflex::before_fence(
+                    signal,
+                    if i + 1 == groups.len() { reflex.take() } else { None },
+                    |value| {
+                        if has_rt_work {
+                            self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
+                        }
+                        if !rt_at.is_empty() && i + 1 == groups.len() {
+                            crate::rt::buildq::sync_sent(&self.fences[crate::queues::GRAPHICS], value, &rt_at);
+                        }
+                        self.card_sent(crate::queues::GRAPHICS);
+                        self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    },
+                );
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -25330,7 +25527,7 @@ struct PresentFlipJob {
     flown: u64,
     air: u64,
     present_t0: Option<std::time::Instant>,
-    reflex: Option<u64>,
+    reflex: Option<crate::reflex::Presentation<'static>>,
     on_present: Option<fn()>,
     mark_tracy: bool,
 }
@@ -25401,7 +25598,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                 frame_thread();
                 let _mmcss = boost_mmcss_games();
                 loop {
-                    let job = {
+                    let mut job = {
                         let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
                             if let Some(job) = s.jobs.pop_front() {
@@ -25429,7 +25626,9 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             let _qlock = lock_graphics_queue();
                             let (interval, flags) = present_args();
                             // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
-                            unsafe { job.swap_chain.Present(interval, flags) }
+                            crate::reflex::present(job.reflex.as_mut(), || unsafe {
+                                job.swap_chain.Present(interval, flags)
+                            })
                         };
                         (result, called.elapsed())
                     };
@@ -25463,9 +25662,7 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                         );
                     }
                     meter_frame(HWND(job.hwnd as *mut _));
-                    if let Some(reflex) = job.reflex {
-                        crate::reflex::present_end(reflex);
-                    }
+                    drop(job.reflex);
                     if let Some(hook) = job.on_present {
                         hook();
                     }
@@ -26175,8 +26372,9 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
         frame: u64,
+        reflex: crate::reflex::Presentation<'static>,
     ) -> Option<bool> {
-        self.present_inner(shown, over, frame, None)
+        self.present_inner(shown, over, frame, reflex, None)
     }
 
     /// Async-flip variant invoked by `larp-submit`: records & submits
@@ -26188,11 +26386,10 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
         frame: u64,
-        reflex: u64,
+        reflex: crate::reflex::Presentation<'static>,
         on_present: Option<fn()>,
     ) {
-        if self.present_inner(shown, over, frame, Some((reflex, on_present))).is_none() {
-            crate::reflex::present_end(reflex);
+        if self.present_inner(shown, over, frame, reflex, Some(on_present)).is_none() {
             if let Some(h) = on_present {
                 h();
             }
@@ -26205,7 +26402,8 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[(std::sync::Arc<crate::resource::HostTexture>, bool)],
         frame: u64,
-        async_post: Option<(u64, Option<fn()>)>,
+        mut reflex: crate::reflex::Presentation<'static>,
+        async_post: Option<Option<fn()>>,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
@@ -26291,22 +26489,20 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            drain_present_flip_all();
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
-            presentq::idle(self);
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain.ResizeBuffers(
-                    buffers(),
-                    width,
-                    height,
-                    format,
-                    swap_chain_flags(p.waitable_handle.is_some()),
-                )
-            };
+            // Presents sent ahead and Streamline FG can both hold back buffers.
+            // Defer ResizeBuffers to the next present if Streamline cannot release them (`#6869`).
+            let resized = change_presenter(p, || self.prepare_swap_chain_change(), |p| {
+                // SAFETY: no back buffer is held; every submission was waited for.
+                unsafe {
+                    p.swap_chain.ResizeBuffers(
+                        buffers(),
+                        width,
+                        height,
+                        format,
+                        swap_chain_flags(p.waitable_handle.is_some()),
+                    )
+                }
+            })?;
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
@@ -26341,7 +26537,17 @@ impl Host {
                 if crate::dlssfg::generated_each() != 0 {
                     drain_present_flip();
                 }
-                crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+                crate::dlssfg::present(
+                    self,
+                    &p.swap_chain,
+                    shown,
+                    &laid,
+                    [own.0, own.1],
+                    [width, height],
+                    format,
+                    read_now,
+                    &mut reflex,
+                )
             }
         {
             if let Some(t0) = present_t0 {
@@ -26349,8 +26555,7 @@ impl Host {
             }
             crate::watchdog::presented(frame);
             meter_frame(p.hwnd);
-            if let Some((reflex, hook)) = async_post {
-                crate::reflex::present_end(reflex);
+            if let Some(hook) = async_post {
                 if let Some(h) = hook {
                     h();
                 }
@@ -26497,7 +26702,7 @@ impl Host {
             // Streamline: tag depth, motion vectors, and HUD-less colour right
             // on `copy` (`ONLY_VALID_NOW`) while `back` holds the scene before
             // separate UI planes (`over`) or our F9 panel are drawn over it.
-            let sl_reflex_frame = if sl_valid_hwnd { crate::reflex::presenting() } else { 0 };
+            let sl_reflex_frame = if sl_valid_hwnd { reflex.pin() } else { 0 };
             let sl_tagged = if sl_valid_hwnd {
                 // On single-plane presents where exposure, aspect letterboxing, or
                 // window-size scaling applies, draw `sl_hudless` through `planes::record`
@@ -26693,6 +26898,7 @@ impl Host {
                 let sync_wait = slot.is_none();
                 match presentq::execute_present_list(self, &copy.list, None, sync_wait) {
                     Ok(copy_val) => {
+                        reflex.submitted();
                         if let Some(i) = slot {
                             p.ahead[i].1 = copy_val;
                         }
@@ -26709,15 +26915,15 @@ impl Host {
                             for plane in &over {
                                 present_keys.push(std::ptr::from_ref(plane.0) as usize);
                             }
-                            self.execute_present_copy(copy, &present_keys)
+                            self.execute_present_copy(copy, &present_keys, &mut reflex)
                         } else {
-                            self.execute_own(copy)
+                            self.execute_own(copy, &mut reflex)
                         };
                         p.ahead[i].1 = flown;
                         flown
                     }
                     None => {
-                        self.execute(&[copy]);
+                        let _ = self.submit(&[copy], false, false, crate::queues::GRAPHICS, [0; 2], false, Some(&mut reflex));
                         0
                     }
                 }
@@ -26739,7 +26945,7 @@ impl Host {
             if let Some(shot) = shot {
                 crate::screenshot::sent(self, shot);
             }
-            if let Some((reflex, on_present)) = async_post
+            if let Some(on_present) = async_post
                 && !streamline
                 && !xefg_live
                 && !pq_live
@@ -26793,9 +26999,8 @@ impl Host {
                 let result = if crate::draw::is_null_exec() {
                     windows::core::HRESULT(0)
                 } else {
-                    let _qlock = lock_graphics_queue();
                     let (interval, flags) = if streamline || xefg_live { (0, present_flags()) } else { present_args() };
-                    p.swap_chain.Present(interval, flags)
+                    self.present_swap_chain_args(&p.swap_chain, interval, flags, Some(&mut reflex))
                 };
                 presented(result);
                 crate::pacing::sample(&p.swap_chain);
@@ -26824,8 +27029,7 @@ impl Host {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
             }
             meter_frame(p.hwnd);
-            if let Some((reflex, hook)) = async_post {
-                crate::reflex::present_end(reflex);
+            if let Some(hook) = async_post {
                 if let Some(h) = hook {
                     h();
                 }
@@ -26836,6 +27040,17 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    fn prepare_swap_chain_change(&self) -> bool {
+        drain_present_flip_all();
+        settle_now(WHY_SYNC);
+        crate::dlssfg::before_resize();
+        let released = discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline);
+        if released {
+            presentq::idle(self);
+        }
+        released
     }
 
     fn presenter(

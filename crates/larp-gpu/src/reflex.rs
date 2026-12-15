@@ -61,7 +61,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
@@ -103,7 +103,7 @@ const fn version<T>() -> u32 {
 }
 
 /// `NV_LATENCY_MARKER_TYPE`.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 enum Kind {
     SimulationStart = 0,
@@ -142,7 +142,9 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Last frame invalidated by a mode change. Serialize only mode changes
+/// and marker calls, never sleep, frame recording or DXGI Present (`#6864`).
+static GIVING: Mutex<u64> = Mutex::new(0);
 static FRAME_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static LIMIT_GIVEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// True once the title has entered its first in-game tick (`tick_begin`).
@@ -207,7 +209,7 @@ pub fn status() -> String {
     }
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => larp_core::i18n::format("status.not_there", &[why]),
-        _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => {
+        _ if wanted != Mode::Off as u8 && !submitting().active => {
             larp_core::i18n::text("status.reflex_refused").to_owned()
         }
         _ => String::new(),
@@ -268,23 +270,28 @@ fn streamline_sleep(frame: u64) -> i32 {
     }
 }
 
-fn api() -> Option<&'static Api> {
+fn apply_mode() {
     let wanted = wanted_now();
     if GIVEN.load(Relaxed) != wanted || LIMIT_GIVEN.load(Relaxed) != wanted_limit(wanted) {
-        give(wanted);
+        give();
     }
-    if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
-fn give(wanted: u8) {
-    static GIVING: Mutex<()> = Mutex::new(());
-    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+fn give() {
+    let mut invalid_through = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let wanted = wanted_now();
     let limit = wanted_limit(wanted);
     if GIVEN.load(Relaxed) == wanted && LIMIT_GIVEN.load(Relaxed) == limit {
         return;
     }
+    // Order: GIVING then SUBMITTING. Invalidate before changing the driver,
+    // including On <-> Boost and refused changes. No frame lock across NVAPI.
+    // If Sleep or Present is using the current mode, leave GIVEN unchanged
+    // so the next apply_mode retries without waiting for the driver.
+    let Some(last) = submitting().reset() else { return };
+    *invalid_through = last;
     let on = wanted != Mode::Off as u8;
     // Off with NVAPI never loaded: nothing to tell the driver.
     let api = if on { Some(API.get_or_init(load)) } else { API.get() };
@@ -330,7 +337,7 @@ fn give(wanted: u8) {
             }
         }
     };
-    ACTIVE.store(active, Relaxed);
+    submitting().active = active;
     LIMIT_GIVEN.store(limit, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
@@ -392,22 +399,6 @@ fn load() -> Result<Api, String> {
     Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
-/// The counter the frames' numbers come from (the first is 1).
-static LAST: AtomicU64 = AtomicU64::new(0);
-
-fn number() -> u64 {
-    LAST.fetch_add(1, Relaxed) + 1
-}
-
-/// The frame of the tick being run (only the update thread ticks), and the
-/// last one whose heaps flipped.
-static TICK: AtomicU64 = AtomicU64::new(0);
-static FLIPPED: AtomicU64 = AtomicU64::new(0);
-
-/// The frame the update thread has built and the render thread has not
-/// begun, 0 for none.
-static BUILT: AtomicU64 = AtomicU64::new(0);
-
 /// A frame's number, and whether a tick gave it.
 type Frame = (u64, bool);
 
@@ -415,8 +406,16 @@ type Frame = (u64, bool);
 /// thread has not run, oldest first, and the frame the submit thread is in.
 #[derive(Default)]
 struct Submitting {
+    active: bool,
+    last: u64,
+    // Token users reserve the mode, not the mutex, across driver calls.
+    users: usize,
+    tick: u64,
+    flipped: u64,
+    built: u64,
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    presenting: u64,
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -424,9 +423,45 @@ struct Submitting {
 /// than this are of items that did not come to the origin event.
 const POSTED: usize = 4;
 
+static SUBMITTING: LazyLock<Mutex<Submitting>> = LazyLock::new(Mutex::default);
+
 fn submitting() -> std::sync::MutexGuard<'static, Submitting> {
-    static SUBMITTING: OnceLock<Mutex<Submitting>> = OnceLock::new();
-    SUBMITTING.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+    SUBMITTING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Read a token and exclude a mode reset in the same critical section.
+/// Sleep and Present can overlap, including on different frames.
+struct Token<'a> {
+    state: &'a Mutex<Submitting>,
+    frame: u64,
+}
+
+impl<'a> Token<'a> {
+    fn acquire(state: &'a Mutex<Submitting>, select: impl FnOnce(&mut Submitting) -> u64) -> Option<Self> {
+        let mut frames = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let frame = select(&mut frames);
+        if frame == 0 {
+            return None;
+        }
+        frames.users += 1;
+        Some(Self { state, frame })
+    }
+
+    fn tick(state: &'a Mutex<Submitting>) -> Option<Self> {
+        Self::acquire(state, |frames| {
+            if !frames.active {
+                return 0;
+            }
+            frames.tick = frames.number();
+            frames.tick
+        })
+    }
+}
+
+impl Drop for Token<'_> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).users -= 1;
+    }
 }
 
 /// Since the last line: sleeps, their microseconds and the longest; presents
@@ -442,7 +477,14 @@ static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-fn mark(api: &Api, frame: u64, kind: Kind) {
+fn mark(frame: u64, kind: Kind) {
+    // A caller may have obtained the number just before a mode switch.
+    // Recheck under the mode lock so it cannot change until the marker returns.
+    let invalid_through = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    if frame <= *invalid_through {
+        return;
+    }
+    let Some(Ok(api)) = API.get() else { return };
     if api.streamline {
         if streamline_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
@@ -486,15 +528,16 @@ fn sleep_enabled() -> bool {
 ///   never stalling `larp-submit` / `larp-present` at frame end.
 pub fn tick_begin() {
     TICKED.store(true, Relaxed);
-    let Some(api) = api() else {
+    apply_mode();
+    let Some(token) = Token::tick(&SUBMITTING) else {
         crate::host::wait_waitable_frame_start();
         if !crate::slfg::live() && !crate::xefg::presents() {
             crate::framecap::pace(false, true);
         }
         return;
     };
-    let frame = number();
-    if sleep_enabled() {
+    let frame = token.frame;
+    if sleep_enabled() && let Some(Ok(api)) = API.get() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
@@ -517,17 +560,15 @@ pub fn tick_begin() {
             crate::framecap::pace(false, true);
         }
     }
-    TICK.store(frame, Relaxed);
-    mark(api, frame, Kind::SimulationStart);
+    mark(frame, Kind::SimulationStart);
 }
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
-    let frame = TICK.swap(0, Relaxed);
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::SimulationEnd);
+    apply_mode();
+    let frame = std::mem::take(&mut submitting().tick);
+    if frame != 0 {
+        mark(frame, Kind::SimulationEnd);
     }
 }
 
@@ -535,8 +576,13 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
-    let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    let mut frames = submitting();
+    let frame = frames.tick;
+    if frame == 0 || frames.flipped == frame {
+        return;
+    }
+    frames.flipped = frame;
+    if std::mem::replace(&mut frames.built, frame) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
@@ -546,16 +592,16 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
-    let built = BUILT.swap(0, Relaxed);
+    let mut submitting = submitting();
+    let built = std::mem::take(&mut submitting.built);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
         return;
     }
-    if !ACTIVE.load(Relaxed) {
+    if !submitting.active {
         return;
     }
-    let frame = if built != 0 { (built, true) } else { (number(), false) };
-    let mut submitting = submitting();
+    let frame = if built != 0 { (built, true) } else { (submitting.number(), false) };
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
         submitting.posted.pop_front();
@@ -566,48 +612,153 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
-    let frame = {
-        let mut submitting = submitting();
-        let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
-        submitting.current = Some(frame);
+    apply_mode();
+    let frame = submitting().begin_submission();
+    if frame != 0 {
+        mark(frame, Kind::SubmitStart);
+    }
+}
+
+impl Submitting {
+    fn begin_submission(&mut self) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        let frame = self.posted.pop_front().unwrap_or_else(|| (self.number(), false));
+        self.current = Some(frame);
         frame.0
-    };
-    mark(api, frame, Kind::SubmitStart);
+    }
+
+    fn number(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    fn reset(&mut self) -> Option<u64> {
+        if self.users != 0 {
+            return None;
+        }
+        // Never reuse a number, including after a refused mode change.
+        *self = Self { last: self.last, ..Self::default() };
+        Some(self.last)
+    }
+
+    fn take_frame(&mut self) -> Frame {
+        if !self.active {
+            return (0, false);
+        }
+        let frame = self.current.take().unwrap_or_else(|| (self.number(), false));
+        self.presenting = frame.0;
+        frame
+    }
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
-    if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
-    frame
+/// The title frame reserved for composition, Streamline tags and one DXGI call (`#6864`).
+pub(crate) struct Presentation<'a> {
+    frame: u64,
+    token: Option<Token<'a>>,
+    state: &'a Mutex<Submitting>,
+    marker: &'a (dyn Fn(u64, Kind) + Sync),
+    submitted: bool,
 }
 
-/// The number of the frame being presented (0: none, Reflex inactive), for
-/// Streamline's tags of it (`crate::slfg`).
-static PRESENTING: AtomicU64 = AtomicU64::new(0);
+impl<'a> Presentation<'a> {
+    fn begin(state: &'a Mutex<Submitting>, marker: &'a (dyn Fn(u64, Kind) + Sync)) -> Self {
+        let (frame, ticked) = state.lock().unwrap_or_else(PoisonError::into_inner).take_frame();
+        if frame != 0 {
+            if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+        }
+        Self { frame, token: None, state, marker, submitted: false }
+    }
 
-pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    pub(crate) fn id(&self) -> u64 {
+        if self.frame != 0 && self.state.lock().unwrap_or_else(PoisonError::into_inner).presenting == self.frame {
+            self.frame
+        } else {
+            0
+        }
+    }
+
+    /// Pins the mode from Streamline tagging through PresentEnd. A reset
+    /// before tagging leaves both the tags and the markers without a token.
+    pub(crate) fn pin(&mut self) -> u64 {
+        if self.token.is_none() && self.frame != 0 {
+            self.token = Token::acquire(self.state, |frames| {
+                if frames.presenting == self.frame { self.frame } else { 0 }
+            });
+        }
+        self.token.as_ref().map_or(0, |token| token.frame)
+    }
+
+    /// Ends submission after the last composition list has been sent.
+    pub(crate) fn submitted(&mut self) {
+        if !self.submitted && self.id() != 0 {
+            (self.marker)(self.frame, Kind::SubmitEnd);
+        }
+        self.submitted = true;
+    }
+
+    /// Brackets only the swap chain call, even on a failed HRESULT.
+    pub(crate) fn present<R>(&mut self, call: impl FnOnce() -> R) -> R {
+        if self.pin() == 0 {
+            self.clear();
+            return call();
+        }
+        (self.marker)(self.frame, Kind::PresentStart);
+        let result = call();
+        (self.marker)(self.frame, Kind::PresentEnd);
+        self.clear();
+        result
+    }
+
+    fn clear(&mut self) {
+        if self.frame != 0 {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.presenting == self.frame {
+                state.presenting = 0;
+            }
+            self.frame = 0;
+        }
+        self.token = None;
+    }
 }
 
-/// The present [`present_begin`] opened has been made.
-pub(crate) fn present_end(frame: u64) {
-    if frame != 0
-        && let Some(api) = api()
-    {
-        mark(api, frame, Kind::PresentEnd);
+impl Drop for Presentation<'_> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Reserves the submit thread's frame without ending its submission.
+pub(crate) fn presentation() -> Presentation<'static> {
+    apply_mode();
+    Presentation::begin(&SUBMITTING, &mark)
+}
+
+/// Mark a final list only after its signal succeeds, before registering the fence wait.
+pub(crate) fn before_fence<T, E>(
+    signal: Result<T, E>,
+    reflex: Option<&mut Presentation<'_>>,
+    register: impl FnOnce(T) -> Result<(), E>,
+) -> Result<(), E> {
+    let value = signal?;
+    if let Some(frame) = reflex {
+        frame.submitted();
+    }
+    register(value)
+}
+
+/// Catch-up and paced pictures have no frame of their own to mark.
+pub(crate) fn present<R>(frame: Option<&mut Presentation<'_>>, call: impl FnOnce() -> R) -> R {
+    match frame {
+        Some(frame) => frame.present(call),
+        None => call(),
     }
 }
 
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
-    if !ACTIVE.load(Relaxed) {
+    if !submitting().active {
         return;
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
@@ -627,7 +778,8 @@ pub(crate) fn line() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::*;
+    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
@@ -641,5 +793,87 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+
+    #[test]
+    fn reflex_markers_bracket_present_after_submission_with_one_fg_token() {
+        let state = Mutex::new(Submitting {
+            active: true,
+            last: 42,
+            posted: VecDeque::from([(41, true), (42, false)]),
+            ..Default::default()
+        });
+        assert_eq!(state.lock().unwrap().begin_submission(), 41);
+        let events = StdMutex::new(Vec::new());
+        let mark = |frame, kind| events.lock().unwrap().push((frame, kind));
+        let mut present = Presentation::begin(&state, &mark);
+        assert!(events.lock().unwrap().is_empty());
+        present.submitted();
+        assert_eq!(*events.lock().unwrap(), [(41, Kind::SubmitEnd)]);
+        assert_eq!(present.pin(), 41);
+        let result = present.present(|| {
+            assert_eq!(*events.lock().unwrap(), [(41, Kind::SubmitEnd), (41, Kind::PresentStart)]);
+            assert_eq!(state.lock().unwrap().presenting, 41);
+            -1
+        });
+        assert_eq!(result, -1);
+        assert_eq!(present.id(), 0);
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(41, Kind::SubmitEnd), (41, Kind::PresentStart), (41, Kind::PresentEnd)]
+        );
+        assert_eq!(state.lock().unwrap().begin_submission(), 42);
+    }
+
+    #[test]
+    fn reflex_mode_reset_respects_pinned_tokens_and_invalidates_stale_frames() {
+        let state = Mutex::new(Submitting {
+            active: true,
+            last: 61,
+            current: Some((61, true)),
+            ..Default::default()
+        });
+        let events = StdMutex::new(Vec::new());
+        let mark = |frame, kind| events.lock().unwrap().push((frame, kind));
+        let mut present = Presentation::begin(&state, &mark);
+        present.submitted();
+        let sleep = Token::tick(&state).expect("active tick");
+        assert_eq!(state.lock().unwrap().reset(), None);
+        assert_eq!(sleep.frame, 62);
+        let tag = present.pin();
+        drop(sleep);
+        assert_eq!(state.lock().unwrap().reset(), None);
+        assert_eq!(tag, 61);
+        present.present(|| assert_eq!(state.lock().unwrap().reset(), None));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(61, Kind::SubmitEnd), (61, Kind::PresentStart), (61, Kind::PresentEnd)]
+        );
+        let mut stale = Presentation::begin(&state, &mark);
+        assert_eq!(state.lock().unwrap().reset(), Some(63));
+        assert_eq!(stale.pin(), 0);
+        assert_eq!(stale.present(|| 17), 17);
+        assert_eq!(events.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn reflex_submit_end_precedes_fence_wait_only_on_success() {
+        let state = Mutex::new(Submitting { active: true, ..Default::default() });
+        let events = StdMutex::new(Vec::new());
+        let mark = |frame, kind| events.lock().unwrap().push((frame, kind));
+        let mut present = Presentation::begin(&state, &mark);
+        assert_eq!(before_fence(Err("signal"), Some(&mut present), |()| panic!("no wait")), Err("signal"));
+        assert!(events.lock().unwrap().is_empty());
+        before_fence(Ok::<_, ()>(19), Some(&mut present), |value| {
+            assert_eq!(value, 19);
+            assert_eq!(*events.lock().unwrap(), [(1, Kind::SubmitEnd)]);
+            Ok(())
+        })
+        .unwrap();
+        present.present(|| ());
+        assert_eq!(
+            *events.lock().unwrap(),
+            [(1, Kind::SubmitEnd), (1, Kind::PresentStart), (1, Kind::PresentEnd)]
+        );
     }
 }

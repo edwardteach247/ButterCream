@@ -106,7 +106,7 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     let v = match mode {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
-        Mode::AutoSoft => log(ratio).unwrap_or(0.0),
+        Mode::AutoSoft => log(ratio).map_or(0.0, |l| l.clamp(-1.0, 0.0)),
         Mode::Offset(v) => v,
     };
     if v.is_finite() {
@@ -125,11 +125,15 @@ enum Verdict {
     Comparison,
     Reduction,
     FlatLod,
+    SingleMip,
+    NonWrap,
     Point,
 }
 
 /// `desc` with `offset` added to its bias, or as it was when it is one of the
-/// kinds kept.
+/// kinds kept. Restricts negative mip bias to wrapping (`WRAP` U/V) multi-mip
+/// (`MaxLOD > 1.0`) world samplers (`07-oceandrive 8fd64ecc`, prevents DLSS
+/// squares on `CLAMP` LUT/post-process samplers).
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
     let filter = desc.Filter.0;
     let reduction = (filter >> 7) & 3;
@@ -139,6 +143,12 @@ fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verd
         Verdict::Reduction
     } else if desc.MinLOD >= desc.MaxLOD {
         Verdict::FlatLod
+    } else if desc.MaxLOD <= 1.0 {
+        Verdict::SingleMip
+    } else if desc.AddressU != D3D12_TEXTURE_ADDRESS_MODE_WRAP
+        || desc.AddressV != D3D12_TEXTURE_ADDRESS_MODE_WRAP
+    {
+        Verdict::NonWrap
     } else if filter & 0x40 == 0 && filter & 0x14 == 0 {
         Verdict::Point
     } else if offset == 0.0 {
@@ -169,7 +179,7 @@ struct Stats {
     buckets: [u64; 7],
     changed: u64,
     same: u64,
-    kept: [u64; 4],
+    kept: [u64; 6],
 }
 
 impl Stats {
@@ -184,6 +194,8 @@ impl Stats {
             Verdict::Reduction => self.kept[1] += 1,
             Verdict::FlatLod => self.kept[2] += 1,
             Verdict::Point => self.kept[3] += 1,
+            Verdict::NonWrap => self.kept[4] += 1,
+            Verdict::SingleMip => self.kept[5] += 1,
         }
     }
 
@@ -195,8 +207,8 @@ impl Stats {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
-            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
+            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}, non-wrap {}, single-mip {}",
+            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3], self.kept[4], self.kept[5]
         )
     }
 }
@@ -206,8 +218,8 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+pub(crate) fn adjust_console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    adjust(crate::sampler::console(words, aniso_point_mip))
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
@@ -251,9 +263,12 @@ mod tests {
         w[1] = 1; // bilinear
         w[2] = 1;
         w[3] = 2; // linear mips
+        w[6] = 1; // WRAP U
+        w[7] = 1; // WRAP V
+        w[8] = 1; // WRAP W
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
-        crate::sampler::console(&w)
+        crate::sampler::console(&w, true)
     }
 
     #[test]
@@ -278,7 +293,7 @@ mod tests {
         assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.585));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
         assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
-        assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
+        assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.0));
         // Without upscaler, or an unusable ratio: nothing.
         for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
             assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
@@ -322,6 +337,9 @@ mod tests {
         kept(desc(|w| (w[11], w[5]) = (bias, 2)), Verdict::Reduction);
         kept(desc(|w| (w[11], w[3]) = (bias, 0)), Verdict::FlatLod);
         kept(desc(|w| (w[11], w[9], w[10]) = (bias, 3.0f32.to_bits(), 3.0f32.to_bits())), Verdict::FlatLod);
+        kept(desc(|w| (w[11], w[10]) = (bias, 1.0f32.to_bits())), Verdict::SingleMip);
+        kept(desc(|w| (w[11], w[6], w[7]) = (bias, 3, 3)), Verdict::NonWrap);
+        kept(desc(|w| (w[11], w[6], w[7]) = (bias, 1, 3)), Verdict::NonWrap);
         kept(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 0)), Verdict::Point);
         // Point magnification alone, or anisotropic, are biased.
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
@@ -359,7 +377,7 @@ mod tests {
             s.add(own, v);
         }
         assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
-        assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
+        assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1, 0, 0]));
         assert!(s.summary().contains("7 samplers"));
     }
 

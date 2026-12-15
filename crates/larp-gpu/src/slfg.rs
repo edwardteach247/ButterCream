@@ -767,6 +767,46 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
+/// Tagged presents in a row before Streamline DLSS-G re-enables after a menu or
+/// load (`18-larpcity-neo 97f9533c`); the very first enable of a run is immediate.
+const SETTLED_RUN: u32 = 12;
+
+#[derive(Default)]
+struct OnSettle {
+    tagged_run: u32,
+    been_on: bool,
+}
+
+fn settled_on(settle: &mut OnSettle, tagged: bool, on_now: bool) -> bool {
+    settle.tagged_run = if tagged {
+        settle.tagged_run.min(SETTLED_RUN - 1) + 1
+    } else {
+        0
+    };
+    let first = !settle.been_on;
+    settle.been_on |= on_now;
+    if !tagged {
+        return false;
+    }
+    if on_now || first {
+        settle.been_on = true;
+        return true;
+    }
+    settle.tagged_run >= SETTLED_RUN
+}
+
+/// Local VRAM budget threshold from which DLSS-G retains its resources while off
+/// (`42-yotikz c466ffb`): below 10 GiB (e.g. 8 GB RTX 4060/5060 Ti), let them go
+/// so toggling FG off does not pin VRAM over budget.
+const ROOMY_VRAM: u64 = 10 << 30;
+
+fn retain_when_off_flags() -> u32 {
+    let roomy = crate::host::host()
+        .and_then(|h| h.video_memory_groups())
+        .is_some_and(|g| g[0][0] >= ROOMY_VRAM);
+    if roomy { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 }
+}
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -780,6 +820,8 @@ struct State {
     last_size: [u32; 2],
     /// Last `slDLSSGSetOptions` result code.
     last_set: i32,
+    /// Menu/load re-enable settling window (`18-larpcity-neo 97f9533c`).
+    settle: OnSettle,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -894,7 +936,7 @@ pub(crate) fn tag_on_list(
         return (false, None);
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let inputs = crate::dlssfg::for_streamline(wanted != 0);
     match inputs {
         Some(f) => {
             let constants = f.constants();
@@ -988,7 +1030,8 @@ pub(crate) fn before_present(
         return;
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
-    switch(functions, state, tagged, wanted, size, format);
+    let enable = settled_on(&mut state.settle, tagged, state.on);
+    switch(functions, state, enable, wanted, size, format);
     if wanted != 0 && !state.on {
         let why = if !tagged {
             crate::fgresume::Why::NoWorld
@@ -1059,7 +1102,7 @@ fn switch(
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = generated.max(1);
-    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options.flags = retain_when_off_flags();
     options.num_back_buffers = buffers();
     options.color_width = size[0];
     options.color_height = size[1];
@@ -1158,7 +1201,7 @@ fn rearm() {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = retain_when_off_flags();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
@@ -1168,31 +1211,52 @@ fn rearm() {
     }
 }
 
-/// Before the swap chain's buffers are made again: frame generation off
-/// (asked on again at the next present).
-pub(crate) fn resizing() {
-    if !live() {
-        return;
-    }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
+/// Switch off frame generation before replacing the back buffers (`#6869`).
+/// On failure keep the current swap chain and retry at the next present.
+#[must_use]
+pub(crate) fn resizing() -> bool {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    resizing_with(live(), state.as_mut(), &FG_PER, |options| {
+        let set_options = FUNCTIONS.get()?.dlssg_set_options?;
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        s.last_format = 0;
-        s.last_size = [0, 0];
-        FG_PER.store(1, Relaxed);
+        // SAFETY: the presenting thread keeps the viewport and options alive for the call.
+        Some(unsafe { set_options(&viewport, options) })
+    })
+}
+
+fn resizing_with(
+    live: bool,
+    state: Option<&mut State>,
+    fg_per: &AtomicU32,
+    set_options: impl FnOnce(&abi::DlssgOptions) -> Option<i32>,
+) -> bool {
+    let Some(s) = state.filter(|s| s.on) else { return true };
+    if !live {
+        once!(warn, "Streamline: frame generation is still on but Streamline is unavailable, retrying the swap chain change at the next present (said once)");
+        return false;
     }
+    let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+    let Some(code) = set_options(&options) else {
+        once!(warn, "Streamline: slDLSSGSetOptions unavailable, retrying the swap chain change at the next present (said once)");
+        return false;
+    };
+    if code != abi::RESULT_OK {
+        once!(warn, code, result = abi::result_name(code),
+            "Streamline: slDLSSGSetOptions failed to disable frame generation, retrying the swap chain change at the next present (said once)");
+        return false;
+    }
+    s.on = false;
+    s.generated = 0;
+    s.last_format = 0;
+    s.last_size = [0, 0];
+    fg_per.store(1, Relaxed);
+    true
 }
 
 /// Turns Streamline DLSS-G off cleanly when the window is closing so
 /// Streamline stops querying `getRefreshRate` on a destroyed HWND.
 pub(crate) fn window_closed() {
-    resizing();
+    let _ = resizing();
 }
 
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
@@ -1260,4 +1324,38 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod slfg_stability_tests {
+    use super::*;
+
+    #[test]
+    fn settled_on_starts_immediately_then_requires_steady_tagged_run() {
+        let mut s = OnSettle::default();
+        assert!(!settled_on(&mut s, false, false));
+        assert!(settled_on(&mut s, true, false), "first enable is immediate");
+        assert!(settled_on(&mut s, true, true));
+        assert!(!settled_on(&mut s, false, true), "menu breaks generation");
+        for _ in 0..(SETTLED_RUN - 1) {
+            assert!(!settled_on(&mut s, true, false));
+        }
+        assert!(settled_on(&mut s, true, false), "12th consecutive tagged present re-enables");
+    }
+
+    #[test]
+    fn resizing_defers_until_streamline_releases_buffers() {
+        let mut state = State { on: true, generated: 2, last_format: 28, last_size: [1920, 1080], ..State::default() };
+        let fg_per = AtomicU32::new(3);
+        assert!(!resizing_with(false, Some(&mut state), &fg_per, |_| panic!("not live")));
+        assert!(state.on && fg_per.load(Relaxed) == 3);
+        assert!(!resizing_with(true, Some(&mut state), &fg_per, |_| Some(abi::RESULT_WARN_OUT_OF_VRAM)));
+        assert!(state.on && state.generated == 2);
+        assert!(resizing_with(true, Some(&mut state), &fg_per, |opt| {
+            assert_eq!(opt.mode, abi::DLSSG_OFF);
+            assert_eq!(opt.flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF, 0);
+            Some(abi::RESULT_OK)
+        }));
+        assert!(!state.on && state.generated == 0 && fg_per.load(Relaxed) == 1);
+    }
 }
