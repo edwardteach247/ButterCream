@@ -163,7 +163,7 @@ fn give_back_heaps() -> u64 {
     longest
 }
 
-fn spill_cold(kind: Kind, want: u64, verify: bool) -> u64 {
+fn spill_cold(kind: Kind, want: u64, verify: bool, budget: Duration) -> u64 {
     let Some(shaders) = crate::pipeline::mem_shaders() else { return 0 };
     let now = now_s();
     let mut cands = Vec::new();
@@ -182,10 +182,11 @@ fn spill_cold(kind: Kind, want: u64, verify: bool) -> u64 {
     let mut bytes = 0u64;
     let mut items = 0u64;
     let t0 = Instant::now();
+    let limit = SHADER_MS.min(budget);
     let want = want.min(SHADER_CAP);
     background_io(true);
     for (_, s, i) in cands {
-        if bytes >= want || items >= SHADER_ITEMS || t0.elapsed() >= SHADER_MS {
+        if bytes >= want || items >= SHADER_ITEMS || t0.elapsed() >= limit {
             break;
         }
         if let Some((_, slot)) = s.mem_parts()[i]
@@ -256,12 +257,15 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         let pass_budget = if band == Band::Red { RED_PASS_MS } else { PRESSURE_PASS_MS };
         let t0 = Instant::now();
         let mut released = 0u64;
+        let (mut dc_ms, mut heap_ms, mut wc_ms, mut spill_ms) = (0u128, 0u128, 0u128, 0u128);
 
         // 1. Driver shader-cache working set (strictly time-budgeted in 4 MiB slices
         //    so `WorkingSetMutex` never stalls mid-gameplay; re-sweeps trimmed views only in Red).
         if free < target && t0.elapsed() < pass_budget {
+            let s = Instant::now();
             let rem = pass_budget.saturating_sub(t0.elapsed());
             released += crate::drivercache::trim_now(rem, band == Band::Red);
+            dc_ms = s.elapsed().as_millis();
         }
         // 2. Process heap optimization: only under true imminent OOM (`Red` & `< 768 MiB` free),
         //    auto-disabled after the first slow heap (`> 10 ms`) because `HeapOptimizeResources`
@@ -272,7 +276,9 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
             && released < CAP
             && t0.elapsed() < pass_budget
         {
+            let s = Instant::now();
             let longest_us = give_back_heaps();
+            heap_ms = s.elapsed().as_millis();
             if longest_us > SLOW_HEAP_OPT_US {
                 give_back_off = true;
             }
@@ -283,6 +289,7 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
             released += bytes;
         }
         if released < CAP && t0.elapsed() < pass_budget {
+            let s = Instant::now();
             let keep_target = if band == Band::Red && free < 512 * MB {
                 0
             } else if band == Band::Red {
@@ -292,6 +299,7 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
             };
             let wc_budget = Duration::from_millis(4).min(pass_budget.saturating_sub(t0.elapsed()));
             released += crate::wcdemand::ram_trim_keep(keep_target, 16 * MB, wc_budget);
+            wc_ms = s.elapsed().as_millis();
         }
         // 4. Snapshot pool + spare command allocators (offloaded to `larp-reaper` in Red only)
         if released < CAP && t0.elapsed() < pass_budget {
@@ -302,11 +310,17 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         }
         // 5. Cold shader containers
         if released < CAP && t0.elapsed() < pass_budget {
-            released += spill_cold(Kind::Container, CAP - released, verify);
+            let s = Instant::now();
+            let rem = pass_budget.saturating_sub(t0.elapsed());
+            released += spill_cold(Kind::Container, CAP - released, verify, rem);
+            spill_ms += s.elapsed().as_millis();
         }
         // 6. Red only: cold DXIL translations
         if band == Band::Red && released < CAP && t0.elapsed() < pass_budget {
-            released += spill_cold(Kind::Dxil, CAP - released, verify);
+            let s = Instant::now();
+            let rem = pass_budget.saturating_sub(t0.elapsed());
+            released += spill_cold(Kind::Dxil, CAP - released, verify, rem);
+            spill_ms += s.elapsed().as_millis();
         }
         if released < MIN_PRODUCTIVE_BYTES {
             low_gain_streak = low_gain_streak.saturating_add(1);
@@ -317,6 +331,10 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
             tracing::info!(
                 released_mb = released / MB,
                 ms = t0.elapsed().as_millis(),
+                dc_ms,
+                heap_ms,
+                wc_ms,
+                spill_ms,
                 ?band,
                 "LARP_MEM: reclaimed host RAM"
             );
