@@ -5037,7 +5037,7 @@ fn uses_write_tag(wanted: u32) -> Option<usize> {
 /// Lightweight non-poisoning mutex backed by an inline 3-state `AtomicU32` futex
 /// (`WaitOnAddress` / `WakeByAddressSingle`): uncontended lock/unlock avoids both
 /// `ntdll!AcquireSRWLockExclusive` DLL calls and `std::sync::poison::map_result`.
-struct FastMutex<T> {
+pub(crate) struct FastMutex<T> {
     state: std::sync::atomic::AtomicU32,
     data: std::cell::UnsafeCell<T>,
 }
@@ -5056,7 +5056,7 @@ impl<T: Default> Default for FastMutex<T> {
     }
 }
 
-struct FastMutexGuard<'a, T> {
+pub(crate) struct FastMutexGuard<'a, T> {
     lock: &'a FastMutex<T>,
 }
 
@@ -5088,7 +5088,7 @@ impl<T> Drop for FastMutexGuard<'_, T> {
 
 impl<T> FastMutex<T> {
     #[inline(always)]
-    fn lock(&self) -> FastMutexGuard<'_, T> {
+    pub(crate) fn lock(&self) -> FastMutexGuard<'_, T> {
         if self
             .state
             .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
@@ -5412,7 +5412,7 @@ pub(crate) struct HostList {
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
-    entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    entries: FastMutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
     has_entries: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
@@ -11955,7 +11955,7 @@ impl Host {
                 has_scratch: std::sync::atomic::AtomicBool::new(false),
                 named: FastMutex::default(),
                 has_named: std::sync::atomic::AtomicBool::new(false),
-                entries: Mutex::default(),
+                entries: FastMutex::default(),
                 has_entries: std::sync::atomic::AtomicBool::new(false),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -20588,7 +20588,7 @@ impl HostList {
             named.reuse();
         }
         if std::mem::replace(self.has_entries.get_mut(), false) {
-            for (tex, _, _) in self.entries.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            for (tex, _, _) in self.entries.get_mut().drain(..) {
                 if std::sync::Arc::strong_count(&tex) == 1 {
                     reap.push_texture(tex);
                 }
@@ -20848,7 +20848,7 @@ impl HostList {
         }
         if self.has_entries.load(Ordering::Relaxed) {
             self.has_entries.store(false, Ordering::Relaxed);
-            self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.entries.lock().clear();
         }
         if self.has_away.load(Ordering::Relaxed) {
             self.has_away.store(false, Ordering::Relaxed);
@@ -21184,14 +21184,24 @@ impl HostList {
             drop(named_guard);
             self.has_named.store(true, Ordering::Relaxed);
         }
-        {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.reserve(textures.len());
-            for (texture, &(at, _)) in textures.iter().zip(says) {
-                entries.push((copies[at].clone(), texture.sub, texture.layout[1]));
+        let mut entries_guard = None;
+        for (texture, &(at, _)) in textures.iter().zip(says) {
+            // Wave D.4: skip `self.entries` tracking for pure same-layout execution/cache
+            // barriers (`UAV -> UAV`, `GENERIC_READ -> GENERIC_READ`, etc.) where subresource
+            // layout is guaranteed unchanged (`LAYOUT_COMMON`/`LAYOUT_UNDEFINED` still tracked).
+            if texture.layout[0] == texture.layout[1]
+                && texture.layout[0] != crate::barriers::LAYOUT_COMMON
+                && texture.layout[0] != crate::barriers::LAYOUT_UNDEFINED
+            {
+                continue;
             }
+            let entries = entries_guard.get_or_insert_with(|| self.entries.lock());
+            entries.push((copies[at].clone(), texture.sub, texture.layout[1]));
         }
-        self.has_entries.store(true, Ordering::Relaxed);
+        if entries_guard.is_some() {
+            drop(entries_guard);
+            self.has_entries.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Move-only fast path of [`HostList::stated_batch`] when each texture in
@@ -21226,14 +21236,21 @@ impl HostList {
             drop(named_guard);
             self.has_named.store(true, Ordering::Relaxed);
         }
-        {
-            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            entries.reserve(textures.len());
-            for (copy, texture) in copies.drain(..).zip(textures.iter()) {
-                entries.push((copy, texture.sub, texture.layout[1]));
+        let mut entries_guard = None;
+        for (copy, texture) in copies.drain(..).zip(textures.iter()) {
+            if texture.layout[0] == texture.layout[1]
+                && texture.layout[0] != crate::barriers::LAYOUT_COMMON
+                && texture.layout[0] != crate::barriers::LAYOUT_UNDEFINED
+            {
+                continue;
             }
+            let entries = entries_guard.get_or_insert_with(|| self.entries.lock());
+            entries.push((copy, texture.sub, texture.layout[1]));
         }
-        self.has_entries.store(true, Ordering::Relaxed);
+        if entries_guard.is_some() {
+            drop(entries_guard);
+            self.has_entries.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -21243,7 +21260,7 @@ impl HostList {
         if !self.has_entries.load(Ordering::Relaxed) {
             return;
         }
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (copy, sub, layout) in self.entries.lock().iter() {
             copy.stated(*sub, *layout);
         }
     }
@@ -21261,7 +21278,7 @@ impl HostList {
         if !self.has_entries.load(Ordering::Relaxed) {
             return Some(layout);
         }
-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (held, _sub, stated) in self.entries.lock().iter() {
             if std::sync::Arc::ptr_eq(held, copy) {
                 layout = *stated;
             }
@@ -21281,7 +21298,7 @@ impl HostList {
         if !self.has_entries.load(Ordering::Relaxed) {
             return Some(initial);
         }
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self.entries.lock();
         crate::barriers::resolve_subresource_layout(
             copy.shape(),
             initial,
