@@ -5008,12 +5008,13 @@ fn describe_words(w: [u32; 14], stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// `LARP_RT_FAST_TRACE` (default `blas`): rewrite `PREFER_FAST_BUILD` (`0x8`) ->
+/// `LARP_RT_FAST_TRACE` (default `static+tlas`): rewrite `PREFER_FAST_BUILD` (`0x8`) ->
 /// `PREFER_FAST_TRACE` (`0x4`) for ray-tracing acceleration structures:
 /// - `0` / `off`: leave the title's flags unchanged;
-/// - `blas` / `static` (default): static (non-`ALLOW_UPDATE`) BLASes only,
+/// - `blas` / `static` / `static-blas`: static (non-`ALLOW_UPDATE`) BLASes only,
 ///   keeping per-frame TLAS rebuilds on `PREFER_FAST_BUILD`;
-/// - `1` / `tlas` / `static+tlas`: static BLASes + TLAS;
+/// - `1` / `tlas` / `static+tlas` (default): static BLASes + TLAS (hides high-SAH TLAS
+///   rebuild on the async compute queue while cutting Downtown/water RT ray traversal);
 /// - `2` / `all`: every acceleration structure build.
 /// Applied in [`host_inputs`] so prebuild and build sizes always match.
 fn rt_fast_trace_mode() -> u8 {
@@ -5021,9 +5022,9 @@ fn rt_fast_trace_mode() -> u8 {
     *MODE.get_or_init(|| {
         let mode = match std::env::var("LARP_RT_FAST_TRACE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("0" | "off" | "false" | "no") => 0,
-            Some("1" | "tlas" | "static+tlas") => 2,
+            Some("blas" | "static" | "static-blas") => 1,
             Some("2" | "all") => 3,
-            _ => 1,
+            _ => 2,
         };
         if mode != 0 {
             let label = match mode {
