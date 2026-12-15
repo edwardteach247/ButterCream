@@ -51,12 +51,12 @@ const IDLE_POLL_SECS: u64 = 300;
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 2048;
 /// On `>= 32 GB` RAM hosts (`>= 30 GiB` usable), keep NVIDIA `*.nvph` shader
-/// cache views warm in physical RAM while `>= 2 GiB` physical RAM remains
+/// cache views warm in physical RAM while `>= 4 GiB` physical RAM remains
 /// available (`LARP_DRIVER_CACHE_KEEP_WARM=0` disables). Avoids burning
 /// ~4,000 ms of NT kernel `WorkingSetMutex` time mid-gameplay for minimal
-/// working-set gain, while still trimming immediately if free RAM drops < 2 GiB.
+/// working-set gain, while trimming cleanly before `memman` reaches `Pressure`/`Red`.
 const KEEP_WARM_MIN_TOTAL: u64 = 30 << 30;
-const KEEP_WARM_MIN_AVAIL: u64 = 2 << 30;
+const KEEP_WARM_MIN_AVAIL: u64 = 4 << 30;
 
 fn keep_warm_for(total: Option<u64>, available: u64, env: Option<&str>) -> bool {
     match env.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -600,8 +600,8 @@ mod tests {
     fn keep_warm_gates_trim_by_ram_and_headroom() {
         let g16 = Some(16u64 << 30);
         let g32 = Some(32u64 << 30);
-        let avail_high = 4u64 << 30;
-        let avail_low = 1u64 << 30;
+        let avail_high = 6u64 << 30;
+        let avail_low = 2u64 << 30;
         assert!(!keep_warm_for(g16, avail_high, None));
         assert!(keep_warm_for(g32, avail_high, None));
         assert!(!keep_warm_for(g32, avail_low, None));
