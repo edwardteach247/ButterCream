@@ -227,7 +227,8 @@ pub(crate) fn matches_transient_fast(layout: u64, expected_hdr: u64, expected_co
 /// Fast in-place shape check for transient carry builds (`from_before`): returns
 /// `true` iff `layout` still has slot count `expected_count` and exact same
 /// `(index, class)` entries as `existing`, avoiding clearing/re-populating `entries`.
-#[inline]
+#[cold]
+#[inline(never)]
 pub(crate) fn matches_transient(layout: u64, expected_count: u32, existing: &[u32]) -> bool {
     const SHAPE: u32 = INDEX | (3 << CLASS_SHIFT);
     if layout == 0 {
