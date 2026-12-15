@@ -2288,11 +2288,47 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read_into(None, count, groups, read);
 }
 
+#[cold]
+#[inline(never)]
+fn read_buffer_single_copy(
+    list: Option<&HostList>,
+    read: &mut Read,
+    r: &BufferRecord,
+    g: Global,
+    ptr: u64,
+    len: u64,
+) -> bool {
+    let Some(shadow) = crate::shadow::existing_single_copy(ptr, len) else {
+        return false;
+    };
+    let raw = shadow.buffer.as_raw();
+    if let Some(list) = list {
+        list.hold_copy(&shadow);
+    } else if !read
+        .buffer_copies
+        .iter()
+        .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
+    {
+        read.buffer_copies.push(shadow);
+    }
+    if g.orders_indirect() {
+        read.orders_indirect = true;
+    }
+    read.buffers.push(Buffer {
+        sync: r.sync,
+        access: r.access,
+        resource: raw,
+        offset: 0,
+        size: u64::MAX,
+    });
+    read.buf_title_keys.push(r.resource);
+    true
+}
+
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.buffers.clear();
     read.buf_title_keys.clear();
-    read.buffer_copies.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.has_full = false;
@@ -2300,19 +2336,25 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.any_access = 0;
     read.textures.clear();
     read.tex_no_elide.clear();
-    read.copies.clear();
+    if !read.copies.is_empty() {
+        read.copies.clear();
+    }
     read.copy_gen = read.copy_gen.wrapping_add(1);
     if read.copy_gen == 0 {
         read.copy_lut.0.fill((0, 0, 0));
         read.copy_gen = 1;
     }
     read.says.clear();
-    read.twins.clear();
-    read.aliased_clears.clear();
-    read.aliased_copies.clear();
+    if !read.buffer_copies.is_empty()
+        || !read.twins.is_empty()
+        || !read.aliased_clears.is_empty()
+        || !read.aliased_copies.is_empty()
+        || !read.twin_aliases.is_empty()
+        || !read.twin_uavs.is_empty()
+    {
+        read.clear_cold();
+    }
     read.direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
-    read.twin_aliases.clear();
-    read.twin_uavs.clear();
     read.refused = 0;
     read.invalidates_twin = false;
     #[cfg(feature = "diagnostics")]
@@ -2426,28 +2468,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                     }
                                     crate::shadow::ExistingCopies::Fallback => {}
                                 }
-                            } else if let Some(shadow) = crate::shadow::existing_single_copy(ptr as u64, len) {
-                                let raw = shadow.buffer.as_raw();
-                                if let Some(list) = list {
-                                    list.hold_copy(&shadow);
-                                } else if !read
-                                    .buffer_copies
-                                    .iter()
-                                    .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
-                                {
-                                    read.buffer_copies.push(shadow);
-                                }
-                                if g.orders_indirect() {
-                                    read.orders_indirect = true;
-                                }
-                                read.buffers.push(Buffer {
-                                    sync: r.sync,
-                                    access: r.access,
-                                    resource: raw,
-                                    offset: 0,
-                                    size: u64::MAX,
-                                });
-                                read.buf_title_keys.push(r.resource);
+                            } else if read_buffer_single_copy(list, read, r, g, ptr as u64, len) {
                                 continue;
                             }
                         }
@@ -2712,6 +2733,101 @@ impl Read {
 
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
+    #[cold]
+    #[inline(never)]
+    fn clear_cold(&mut self) {
+        self.buffer_copies.clear();
+        self.twins.clear();
+        self.aliased_clears.clear();
+        self.aliased_copies.clear();
+        self.twin_aliases.clear();
+        self.twin_uavs.clear();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn texture_twin(&mut self, r: &TextureRecord, at: usize, twin: &std::sync::Arc<crate::resource::Twin>) {
+        let [from, to] = r.layout;
+        // The shaders' unordered access is the twin's, a texture the
+        // entry does not name: emit its sync and access as a global
+        // barrier ONLY when either layout touches UNORDERED_ACCESS.
+        // Pure depth transitions (e.g. DEPTH_STENCIL_WRITE -> SHADER_RESOURCE)
+        // never touch the twin and are fully ordered by the host depth
+        // texture barrier below (avoiding spurious ANY_ACCESS global stalls).
+        if from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS || !scoped_multi_barriers() {
+            if scoped_twin_barrier_enabled()
+                && scoped_multi_barriers()
+                && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
+            {
+                if (Global { sync: r.sync, access: r.access }).orders_indirect() {
+                    self.orders_indirect = true;
+                }
+                if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
+                    self.twin_uavs.push(twin.clone());
+                }
+            } else {
+                self.take(Global { sync: r.sync, access: r.access });
+            }
+        }
+        // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
+        // explicitly discarded by the title, so copying them is a no-op.
+        let discard = (r.flags & 1) != 0;
+        let elide = crate::perf_flags::opt_twin_elide();
+        let asked = twin.uav_asked();
+        if twin.aliased && to == LAYOUT_UNORDERED_ACCESS && from != LAYOUT_UNORDERED_ACCESS {
+            self.twin_aliases.push(twin.clone());
+        }
+        if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            let seen = twin.note_barrier();
+            let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
+            if !unused {
+                self.twins.push((true, at, twin.clone(), r.sub));
+            }
+        } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+            let unused = elide && (discard || (!asked.0 && !asked.1));
+            if !unused {
+                self.twins.push((false, at, twin.clone(), r.sub));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn texture_aliased(
+        &mut self,
+        r: &TextureRecord,
+        tex_idx: usize,
+        at: usize,
+        after_layout: u32,
+    ) -> (bool, bool) {
+        let is_aliased_clear = self.copies[at].aliased_rt()
+            && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
+            && after_layout != LAYOUT_UNDEFINED;
+        let mut is_aliased_copy = false;
+        if is_aliased_clear {
+            self.aliased_clears.push((tex_idx, at, r.sub));
+        } else if r.layout[0] == LAYOUT_UNDEFINED
+            && r.layout[1] != LAYOUT_UNDEFINED
+            && self.copies[at].aliased()
+        {
+            let (made_flags, fmt, _, samples, _, _) = self.copies[at].desc_meta();
+            if let Some(t) = taken(
+                r.layout,
+                r.flags,
+                D3D12_RESOURCE_FLAGS(made_flags as i32),
+                fmt as u32,
+                samples,
+            ) {
+                note_taken(t);
+                if t == Taken::Copied {
+                    is_aliased_copy = true;
+                    self.aliased_copies.push((tex_idx, at));
+                }
+            }
+        }
+        (is_aliased_clear, is_aliased_copy)
+    }
+
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
@@ -2758,52 +2874,11 @@ impl Read {
             }
         };
         if let Some(twin) = twin_opt {
-            let [from, to] = r.layout;
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: emit its sync and access as a global
-            // barrier ONLY when either layout touches UNORDERED_ACCESS.
-            // Pure depth transitions (e.g. DEPTH_STENCIL_WRITE -> SHADER_RESOURCE)
-            // never touch the twin and are fully ordered by the host depth
-            // texture barrier below (avoiding spurious ANY_ACCESS global stalls).
-            if from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS || !scoped_multi_barriers() {
-                if scoped_twin_barrier_enabled()
-                    && scoped_multi_barriers()
-                    && (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
-                {
-                    if (Global { sync: r.sync, access: r.access }).orders_indirect() {
-                        self.orders_indirect = true;
-                    }
-                    if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
-                        self.twin_uavs.push(twin.clone());
-                    }
-                } else {
-                    self.take(Global { sync: r.sync, access: r.access });
-                }
-            }
-            // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
-            // explicitly discarded by the title, so copying them is a no-op.
-            let discard = (r.flags & 1) != 0;
-            let elide = crate::perf_flags::opt_twin_elide();
-            let asked = twin.uav_asked();
-            if twin.aliased && to == LAYOUT_UNORDERED_ACCESS && from != LAYOUT_UNORDERED_ACCESS {
-                self.twin_aliases.push(twin.clone());
-            }
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                let seen = twin.note_barrier();
-                let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
-                if !unused {
-                    self.twins.push((true, at, twin.clone(), r.sub));
-                }
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                let unused = elide && (discard || (!asked.0 && !asked.1));
-                if !unused {
-                    self.twins.push((false, at, twin.clone(), r.sub));
-                }
-            }
+            self.texture_twin(r, at, twin);
         }
         let tex_idx = self.textures.len();
         #[cfg(feature = "diagnostics")]
-        if self.copies[at].aliased_depth() {
+        if copy.aliased_depth() {
             if r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0 {
                 crate::poolheap::shared_depth::note_depth_barrier(0);
             } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
@@ -2812,33 +2887,14 @@ impl Read {
                 crate::poolheap::shared_depth::note_depth_barrier(2);
             }
         }
-        let is_aliased_clear = self.direct
-            && self.copies[at].aliased_rt()
+        let (is_aliased_clear, is_aliased_copy) = if self.direct
             && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
-            && after.0 != LAYOUT_UNDEFINED;
-        let mut is_aliased_copy = false;
-        if is_aliased_clear {
-            self.aliased_clears.push((tex_idx, at, r.sub));
-        } else if self.direct
-            && r.layout[0] == LAYOUT_UNDEFINED
-            && r.layout[1] != LAYOUT_UNDEFINED
-            && self.copies[at].aliased()
+            && (copy.aliased_rt() || copy.aliased())
         {
-            let (made_flags, fmt, _, samples, _, _) = self.copies[at].desc_meta();
-            if let Some(t) = taken(
-                r.layout,
-                r.flags,
-                D3D12_RESOURCE_FLAGS(made_flags as i32),
-                fmt as u32,
-                samples,
-            ) {
-                note_taken(t);
-                if t == Taken::Copied {
-                    is_aliased_copy = true;
-                    self.aliased_copies.push((tex_idx, at));
-                }
-            }
-        }
+            self.texture_aliased(r, tex_idx, at, after.0)
+        } else {
+            (false, false)
+        };
         let tex = Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],

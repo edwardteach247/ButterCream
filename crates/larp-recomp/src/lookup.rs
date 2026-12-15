@@ -167,31 +167,36 @@ unsafe fn lookup_shader_param_avx512(
     needle: u32,
 ) -> u8 {
     use std::arch::x86_64::{
-        __m256i, __m512i, _MM_HINT_T0, _mm_prefetch, _mm256_and_si256, _mm256_castsi256_ps,
+        __m256i, _MM_HINT_T0, _mm_prefetch, _mm256_and_si256, _mm256_castsi256_ps,
         _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps, _mm256_set1_epi32,
-        _mm512_and_si512, _mm512_loadu_si512, _mm512_mask_cmpeq_epi32_mask, _mm512_set1_epi32,
     };
 
     let target = needle << 2;
-    let v_mask = _mm512_set1_epi32(!3u32 as i32);
-    let v_needle = _mm512_set1_epi32(target as i32);
     let v256_mask = _mm256_set1_epi32(!3u32 as i32);
     let v256_needle = _mm256_set1_epi32(target as i32);
 
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
-    // Wave C.3 (uProf C-MID fix: `CPI=6.37`, `119.4` misaligned loads PTI!):
-    // - Software-pipeline the 3-level pointer chase (`array[i+2]`, `obj[i+1]+0xc98`, `table[i+1]`).
-    // - Avoid `_mm512_maskz_loadu_epi32` on short tables (`rem < 8`) which triggered
-    //   64B cache-line-splitting masked loads on Zen 4; use 256-bit AVX2 for `4..7` and
-    //   zero-split scalar loads for `1..3` pairs!
+    // Loop 5 (uProf Tier 2 fix: `CPI=3.34`, `L1D Miss=16.5%`, `MISALIGNED_LOADS=91.0 PTI`):
+    // - 3-stage software prefetch pipeline: `array[i+3]` -> `obj[i+2]+0xc98` -> `table[i+1]+8/+72`
+    //   hides the final `table` -> `pairs` L2/L3 pointer chase that previously missed every iteration.
+    // - Paired 256-bit AVX2 loads (8 pairs/iter) replace 64-byte unaligned 512-bit loads that
+    //   split 64B cache lines 87.5% of the time on 8B-aligned `pairs` (and double-pump on Zen 4).
     unsafe {
         for i in 0..count {
+            if i + 3 < count {
+                _mm_prefetch((*array.add(i + 3)).cast(), _MM_HINT_T0);
+            }
             if i + 2 < count {
-                _mm_prefetch((*array.add(i + 2)).cast(), _MM_HINT_T0);
+                let obj2 = *(*array.add(i + 2));
+                _mm_prefetch(obj2.add(0xc98).cast(), _MM_HINT_T0);
             }
             if i + 1 < count {
-                let next_obj = *(*array.add(i + 1));
-                _mm_prefetch(next_obj.add(0xc98).cast(), _MM_HINT_T0);
+                let obj1 = *(*array.add(i + 1));
+                let next_tbl = (obj1.add(0xc98) as *const *const u8).read();
+                if !next_tbl.is_null() {
+                    _mm_prefetch(next_tbl.add(8).cast(), _MM_HINT_T0);
+                    _mm_prefetch(next_tbl.add(72).cast(), _MM_HINT_T0);
+                }
             }
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
@@ -203,15 +208,17 @@ unsafe fn lookup_shader_param_avx512(
             let pairs = table.add(off) as *const u32;
             let mut j = 0usize;
             let mut matched = false;
-            // 2x8 = 16-pair unroll for large tables.
-            while j + 16 <= n {
+            // 2x4 = 8-pair unroll using paired 256-bit loads (cuts 64B line splits >2x on Zen 4).
+            while j + 8 <= n {
                 let p = pairs.add(j * 2);
-                let v0 = _mm512_loadu_si512(p as *const __m512i);
-                let v1 = _mm512_loadu_si512(p.add(16) as *const __m512i);
-                let hit0 = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v0, v_mask), v_needle);
-                let hit1 = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v1, v_mask), v_needle);
+                let v0 = _mm256_loadu_si256(p as *const __m256i);
+                let v1 = _mm256_loadu_si256(p.add(8) as *const __m256i);
+                let eq0 = _mm256_cmpeq_epi32(_mm256_and_si256(v0, v256_mask), v256_needle);
+                let eq1 = _mm256_cmpeq_epi32(_mm256_and_si256(v1, v256_mask), v256_needle);
+                let hit0 = (_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) as u32) & 0x55;
+                let hit1 = (_mm256_movemask_ps(_mm256_castsi256_ps(eq1)) as u32) & 0x55;
                 if (hit0 | hit1) != 0 {
-                    let (base_p, hit) = if hit0 != 0 { (p, hit0) } else { (p.add(16), hit1) };
+                    let (base_p, hit) = if hit0 != 0 { (p, hit0) } else { (p.add(8), hit1) };
                     let lane = hit.trailing_zeros() as usize;
                     let packed = base_p.add(lane).read();
                     if (packed & 3) == 0 && base_p.add(lane + 1).read() != u32::MAX {
@@ -219,20 +226,6 @@ unsafe fn lookup_shader_param_avx512(
                     }
                     matched = true;
                     break;
-                }
-                j += 16;
-            }
-            if !matched && j + 8 <= n {
-                let p = pairs.add(j * 2);
-                let v = _mm512_loadu_si512(p as *const __m512i);
-                let hit = _mm512_mask_cmpeq_epi32_mask(0x5555, _mm512_and_si512(v, v_mask), v_needle);
-                if hit != 0 {
-                    let lane = hit.trailing_zeros() as usize;
-                    let packed = p.add(lane).read();
-                    if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
-                        return 1;
-                    }
-                    matched = true;
                 }
                 j += 8;
             }

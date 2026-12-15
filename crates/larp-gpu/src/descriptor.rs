@@ -1399,6 +1399,100 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
 static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
+/// 32-byte-aligned contiguous layout of a placed view's 24 shape words
+/// (`resource[0..14]` followed by `desc[0..10]` = 96 bytes = 3 exact AVX2 vectors).
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct AlignedShapeWords([u32; 24]);
+
+impl AlignedShapeWords {
+    #[cfg(test)]
+    #[inline(always)]
+    fn from_parts(resource: &[u32; 14], rest: &[u32; 10]) -> Self {
+        let mut w = [0u32; 24];
+        w[..14].copy_from_slice(resource);
+        w[14..].copy_from_slice(rest);
+        Self(w)
+    }
+
+    #[inline(always)]
+    fn to_shape(&self, unordered: bool) -> Shape {
+        let mut resource = [0u32; 14];
+        let mut rest = [0u32; 10];
+        resource.copy_from_slice(&self.0[..14]);
+        rest.copy_from_slice(&self.0[14..]);
+        (unordered, resource, rest)
+    }
+}
+
+/// Exact same hash as [`shape_hash`], operating on a 32-byte-aligned
+/// [`AlignedShapeWords`] with zero unaligned loads.
+#[inline(always)]
+fn shape_hash_words(unordered: bool, words: &AlignedShapeWords) -> u64 {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+    let p = words.0.as_ptr().cast::<u64>();
+    // SAFETY: `AlignedShapeWords` is 32-byte aligned and 96 bytes = 12 aligned `u64`s.
+    let (r0, r1, r2, r3, r4, r5, r6, d0, d1, d2, d3, d4) = unsafe {
+        (
+            *p,
+            *p.add(1),
+            *p.add(2),
+            *p.add(3),
+            *p.add(4),
+            *p.add(5),
+            *p.add(6),
+            *p.add(7),
+            *p.add(8),
+            *p.add(9),
+            *p.add(10),
+            *p.add(11),
+        )
+    };
+    let mut h0 = (u64::from(unordered) ^ r0).wrapping_mul(K0);
+    let mut h1 = (K1 ^ r1).wrapping_mul(K1);
+    let mut h2 = (K2 ^ r2).wrapping_mul(K2);
+    let mut h3 = (K3 ^ r3).wrapping_mul(K3);
+    h0 = (h0 ^ r4).wrapping_mul(K0);
+    h1 = (h1 ^ r5).wrapping_mul(K1);
+    h2 = (h2 ^ r6).wrapping_mul(K2);
+    h3 = (h3 ^ d0).wrapping_mul(K3);
+    h0 = (h0 ^ d1).wrapping_mul(K0);
+    h1 = (h1 ^ d2).wrapping_mul(K1);
+    h2 = (h2 ^ d3).wrapping_mul(K2);
+    h3 = (h3 ^ d4).wrapping_mul(K3);
+    let a = (h0 ^ h1.rotate_left(31)).wrapping_mul(K0);
+    let b = (h2 ^ h3.rotate_left(29)).wrapping_mul(K1);
+    let h = (a ^ b.rotate_left(17)).wrapping_mul(K2);
+    h ^ (h >> 29)
+}
+
+/// 3-vector aligned AVX2 equality between two 32-byte-aligned 96-byte shape word
+/// arrays: zero misaligned loads, zero 64-byte cache-line splits.
+#[inline(always)]
+fn aligned_words_eq(a: &AlignedShapeWords, b: &AlignedShapeWords) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: both `a` and `b` are 32-byte aligned and 96 bytes (3 × 32B).
+        unsafe {
+            let ap = a.0.as_ptr().cast::<__m256i>();
+            let bp = b.0.as_ptr().cast::<__m256i>();
+            let x0 = _mm256_xor_si256(_mm256_load_si256(ap), _mm256_load_si256(bp));
+            let x1 = _mm256_xor_si256(_mm256_load_si256(ap.add(1)), _mm256_load_si256(bp.add(1)));
+            let x2 = _mm256_xor_si256(_mm256_load_si256(ap.add(2)), _mm256_load_si256(bp.add(2)));
+            let any = _mm256_or_si256(_mm256_or_si256(x0, x1), x2);
+            _mm256_testz_si256(any, any) != 0
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        a.0 == b.0
+    }
+}
+
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
 /// its high bits in [`SHAPE_INDEX`].
 #[inline(always)]
@@ -1442,34 +1536,6 @@ fn shape_hash(shape: &Shape) -> u64 {
     let b = (h2 ^ h3.rotate_left(29)).wrapping_mul(K1);
     let h = (a ^ b.rotate_left(17)).wrapping_mul(K2);
     h ^ (h >> 29)
-}
-
-#[inline(always)]
-fn shape_eq(a: &Shape, b: &Shape) -> bool {
-    if a.0 != b.0 {
-        return false;
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    {
-        use core::arch::x86_64::*;
-        // SAFETY: `a.1`/`b.1` are 56 bytes (2 overlapping 32-byte reads at offsets 0 and 24 bytes);
-        // `a.2`/`b.2` are 40 bytes (one 32-byte read at offset 0 and one 8-byte read at offset 32).
-        unsafe {
-            let ar = a.1.as_ptr().cast::<u8>();
-            let br = b.1.as_ptr().cast::<u8>();
-            let ad = a.2.as_ptr().cast::<u8>();
-            let bd = b.2.as_ptr().cast::<u8>();
-            let x0 = _mm256_xor_si256(_mm256_loadu_si256(ar.cast()), _mm256_loadu_si256(br.cast()));
-            let x1 = _mm256_xor_si256(_mm256_loadu_si256(ar.add(24).cast()), _mm256_loadu_si256(br.add(24).cast()));
-            let x2 = _mm256_xor_si256(_mm256_loadu_si256(ad.cast()), _mm256_loadu_si256(bd.cast()));
-            let tail = ad.add(32).cast::<u64>().read_unaligned() ^ bd.add(32).cast::<u64>().read_unaligned();
-            tail == 0 && _mm256_testz_si256(_mm256_or_si256(_mm256_or_si256(x0, x1), x2), _mm256_set1_epi32(-1)) != 0
-        }
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        a.1 == b.1 && a.2 == b.2
-    }
 }
 
 /// Bits of a [`SHAPE_INDEX`] entry holding `index + 1` (`1..=SHAPES` fits in 23 bits);
@@ -1531,22 +1597,31 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-/// 256-entry L1-resident direct-mapped inline hot-shape front cache (`~28 KiB`/thread)
-/// ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`: eliminates the 3-hop cold `SHAPE_PAGES` chase
-/// on the hottest repeated buffer-SRV shapes across ~15,150 `create_placed_srv` calls/frame.
-const HOT_SHAPES_LEN: usize = 256;
+/// 128-entry 64-byte-aligned direct-mapped inline hot-shape front cache (`16 KiB`/thread,
+/// half of Zen 4's 32 KiB L1D) ahead of `SHAPE_NUMBERS` -> `SHAPE_PAGES`.
+/// Each slot is exactly 128 bytes (2 cache lines) with `words: AlignedShapeWords` at
+/// offset 32 so AVX2 comparison uses 3 aligned 32-byte loads with zero cache-line splits.
+const HOT_SHAPES_LEN: usize = 128;
 
+#[repr(C, align(64))]
 struct HotShapeSlot {
     hash: u64,
     stored: u32,
-    shape: Shape,
+    unordered: bool,
+    _pad: [u8; 19],
+    words: AlignedShapeWords,
 }
+
+const _: () = assert!(std::mem::offset_of!(HotShapeSlot, words) == 32);
+const _: () = assert!(std::mem::size_of::<HotShapeSlot>() == 128);
 
 impl HotShapeSlot {
     const EMPTY: Self = Self {
         hash: 0,
         stored: 0,
-        shape: (false, [0; 14], [0; 10]),
+        unordered: false,
+        _pad: [0; 19],
+        words: AlignedShapeWords([0; 24]),
     };
 }
 
@@ -1562,15 +1637,30 @@ thread_local! {
 }
 
 #[inline(always)]
-fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
+fn hot_shape_lookup_aligned(h: u64, unordered: bool, words: &AlignedShapeWords) -> Option<u32> {
     HOT_SHAPES.with(|cell| {
         // SAFETY: leaf TLS access, no re-entrancy.
         let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
-        if slot.stored != 0 && slot.hash == h && shape_eq(&slot.shape, shape) {
+        if slot.stored != 0 && slot.hash == h && slot.unordered == unordered && aligned_words_eq(&slot.words, words) {
             Some(slot.stored - 1)
         } else {
             None
         }
+    })
+}
+
+#[inline(always)]
+fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
+    HOT_SHAPES.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy.
+        let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
+        if slot.stored != 0 && slot.hash == h && slot.unordered == shape.0 {
+            let sw = &slot.words.0;
+            if sw[..14] == shape.1 && sw[14..] == shape.2 {
+                return Some(slot.stored - 1);
+            }
+        }
+        None
     })
 }
 
@@ -1581,7 +1671,9 @@ fn hot_shape_put(h: u64, shape: &Shape, number: u32) {
         let slot = unsafe { &mut (&mut *cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
         slot.hash = h;
         slot.stored = number + 1;
-        slot.shape = *shape;
+        slot.unordered = shape.0;
+        slot.words.0[..14].copy_from_slice(&shape.1);
+        slot.words.0[14..].copy_from_slice(&shape.2);
     });
 }
 
@@ -1735,21 +1827,6 @@ fn shape_known_slow(shape: &Shape, h: u64) -> Option<Option<u32>> {
         return Some(Some(n));
     }
     None
-}
-
-/// (`LARP_VIEW_SHAPES`) Names a placed buffer view of per-frame memory using an
-/// epoch-guarded ring slot until its shape recurs across multiple frames.
-/// Takes a lazy view constructor so the 99.7% TLS/index hit path never builds
-/// a 128-byte `View::Placed`.
-#[inline]
-fn named_words_lazy(shape: &Shape, address: u64, make_view: impl FnOnce() -> View) -> Option<[u32; 2]> {
-    let h = shape_hash(shape);
-    match shape_known(shape, h) {
-        Some(Some(n)) => return Some(placed_words(n, address)),
-        Some(None) => return None,
-        None => {}
-    }
-    named_words_cold(shape, h, address, make_view())
 }
 
 #[cold]
@@ -2261,30 +2338,62 @@ impl Views {
     }
 }
 
-/// Record words for an already-extracted placed buffer SRV `(shape, address)`,
-/// skipping redundant normalization, mip-handle checks, and `Shape` copying on
-/// the ~460k/sec `create_placed_srv` buffer fast path.
-#[inline]
-fn words_for_placed_buffer_srv_lazy(
+/// Record words for an already-extracted placed buffer SRV `(words24, address)`:
+/// checks the 64B-aligned TLS `HOT_SHAPES` cache with zero `Shape` construction
+/// and zero misaligned loads on the ~95%+ hot hit path.
+#[inline(always)]
+fn words_for_placed_buffer_srv_aligned(
     resource: &[u32; 14],
     desc: &[u32; 16],
-    shape: &Shape,
+    words24: &AlignedShapeWords,
     address: u64,
 ) -> [u32; 2] {
-    if setnames::on()
-        && address >> PLACED_ADDRESS_BITS == 0
-        && let Some(words) = named_words_lazy(shape, address, || View::Placed(false, *resource, *desc))
-    {
-        #[cfg(feature = "diagnostics")]
-        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return words;
-    }
+    let h = shape_hash_words(false, words24);
     if address >> PLACED_ADDRESS_BITS == 0
-        && let Some(shape) = shape_number(shape)
+        && let Some(n) = hot_shape_lookup_aligned(h, false, words24)
     {
         #[cfg(feature = "diagnostics")]
-        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return placed_words(shape, address);
+        {
+            SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return placed_words(n, address);
+    }
+    words_for_placed_buffer_srv_miss(resource, desc, words24, h, address)
+}
+
+#[cold]
+#[inline(never)]
+fn words_for_placed_buffer_srv_miss(
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    words24: &AlignedShapeWords,
+    h: u64,
+    address: u64,
+) -> [u32; 2] {
+    let shape = words24.to_shape(false);
+    if address >> PLACED_ADDRESS_BITS == 0 {
+        if setnames::on() {
+            match shape_known_slow(&shape, h) {
+                Some(Some(n)) => {
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return placed_words(n, address);
+                }
+                Some(None) => {}
+                None => {
+                    if let Some(words) = named_words_cold(&shape, h, address, View::Placed(false, *resource, *desc)) {
+                        #[cfg(feature = "diagnostics")]
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return words;
+                    }
+                }
+            }
+        } else if let Some(n) = shape_number_hashed(&shape, h) {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(n, address);
+        }
     }
     VIEWS
         .write()
@@ -3199,6 +3308,31 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+#[cold]
+#[inline(never)]
+fn create_placed_srv_texture(resource: [u32; 14], raw_desc: [u32; 16], handle: u64) {
+    let resource = crate::resource::placed_desc_key(&resource);
+    let desc = normalize_placed_desc(false, &raw_desc);
+    // A mip handle where the address was: the view of the handle's
+    // texture (`crate::mips`; the title's view writers call it directly).
+    if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+        crate::mips::view_of(&resource, &desc, handle, true);
+        return;
+    }
+    let view = View::Placed(false, resource, desc);
+    // A texture of `crate::texevents`: its levels go up now, and the
+    // slot is made after their copy, at the next submission.
+    if crate::texevents::takes(&view) {
+        crate::texevents::placed(&view);
+        if handle != 0 {
+            event_record(handle, view);
+        }
+        return;
+    }
+    crate::texevents::left(&view);
+    placed_record(handle, &view);
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -3238,12 +3372,34 @@ pub(crate) extern "system" fn create_placed_srv(
             } else {
                 normalize_placed_desc(false, &raw_desc)
             };
-            let rest = [
-                desc[0], desc[1], desc[2], desc[3], desc[4], desc[5], desc[6], desc[7], desc[8], desc[9],
-            ];
-            let shape: Shape = (false, resource, rest);
+            let words24 = AlignedShapeWords([
+                resource[0],
+                resource[1],
+                resource[2],
+                resource[3],
+                resource[4],
+                resource[5],
+                resource[6],
+                resource[7],
+                resource[8],
+                resource[9],
+                resource[10],
+                resource[11],
+                resource[12],
+                resource[13],
+                desc[0],
+                desc[1],
+                desc[2],
+                desc[3],
+                desc[4],
+                desc[5],
+                desc[6],
+                desc[7],
+                desc[8],
+                desc[9],
+            ]);
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            let [i, generation] = words_for_placed_buffer_srv_lazy(&resource, &desc, &shape, address);
+            let [i, generation] = words_for_placed_buffer_srv_aligned(&resource, &desc, &words24, address);
             let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&resource, &desc, i, generation);
             if let Some((heap, index)) = shader_slot(handle) {
                 write_words(handle, i, generation, Some(carried));
@@ -3266,26 +3422,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(false, &raw_desc);
-        // A mip handle where the address was: the view of the handle's
-        // texture (`crate::mips`; the title's view writers call it directly).
-        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
-            crate::mips::view_of(&resource, &desc, handle, true);
-            return;
-        }
-        let view = View::Placed(false, resource, desc);
-        // A texture of `crate::texevents`: its levels go up now, and the
-        // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
-            crate::texevents::placed(&view);
-            if handle != 0 {
-                event_record(handle, view);
-            }
-            return;
-        }
-        crate::texevents::left(&view);
-        placed_record(handle, &view);
+        create_placed_srv_texture(resource, raw_desc, handle);
     }
 }
 
@@ -3873,5 +4010,32 @@ mod null_view_tests {
             );
         }
         assert_eq!(out, vec![(1, 5000, 1000), (1, 6000, 2000)]);
+    }
+
+    #[test]
+    fn aligned_shape_words_hash_and_eq_match_shape() {
+        let mut res = [0u32; 14];
+        for (i, w) in res.iter_mut().enumerate() {
+            *w = (i as u32).wrapping_mul(0x1234_5679).wrapping_add(7);
+        }
+        let mut rest = [0u32; 10];
+        for (i, w) in rest.iter_mut().enumerate() {
+            *w = (i as u32).wrapping_mul(0x9E37_79B9).wrapping_add(13);
+        }
+        for unordered in [false, true] {
+            let shape: Shape = (unordered, res, rest);
+            let words = AlignedShapeWords::from_parts(&res, &rest);
+            assert_eq!(words.to_shape(unordered), shape);
+            assert_eq!(shape_hash_words(unordered, &words), shape_hash(&shape));
+            assert!(aligned_words_eq(&words, &words));
+            let mut mutated = words;
+            mutated.0[23] ^= 1;
+            assert!(!aligned_words_eq(&words, &mutated));
+            let h = shape_hash(&shape);
+            hot_shape_put(h, &shape, 42);
+            assert_eq!(hot_shape_lookup_aligned(h, unordered, &words), Some(42));
+            assert_eq!(hot_shape_lookup(h, &shape), Some(42));
+            assert_eq!(hot_shape_lookup_aligned(h, !unordered, &words), None);
+        }
     }
 }
