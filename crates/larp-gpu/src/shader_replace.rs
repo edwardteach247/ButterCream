@@ -1168,6 +1168,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // shown an unsigned twin for it (`crate::halves`).
     host.half_views.clear();
     host.half_accesses = 0;
+    // W8A-12 (18-larpcity-neo 4dc12541): Discard translator's constant access ranges
+    // since they describe the original translated code, not the replacement shader.
+    host.constant_reads.clear();
     // And it takes every entry of its tables as a view's slot alone: none
     // is named by its bytes' place for it (`larp_shader::emit::BYTES_IN_HEAP`),
     // EXCEPT replacements verified to unpack bit-31 `BYTES_IN_HEAP`

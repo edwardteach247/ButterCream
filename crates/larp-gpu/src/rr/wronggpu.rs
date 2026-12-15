@@ -460,7 +460,13 @@ pub(crate) fn evaluate(list: &HostList, p: &DispatchParams<'_>, guides: &Guides)
 
     let aspect = if p.render[1] > 0 { p.render[0] as f32 / p.render[1] as f32 } else { 16.0 / 9.0 };
     let depth_inverted = p.ctx_flags & FFX_DEPTH_INVERTED != 0;
-    let v2c = View::projection_row_major(p.fov, aspect, p.planes[0], p.planes[1], depth_inverted, true);
+    let ours_flat = View::projection_row_major(p.fov, aspect, p.planes[0], p.planes[1], depth_inverted, true);
+    let ours_mat: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| ours_flat[r * 4 + c]));
+    let v2c_mat = super::projection::handed(guides.view, Some(ours_mat), depth_inverted).unwrap_or(ours_mat);
+    let mut v2c = [0.0f32; 16];
+    for r in 0..4 {
+        v2c[r * 4..r * 4 + 4].copy_from_slice(&v2c_mat[r]);
+    }
     let w2v = guides
         .view
         .map(|v| v.world_to_view_flat())

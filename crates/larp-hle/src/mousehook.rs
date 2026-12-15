@@ -17,12 +17,9 @@
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
-
-use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
 
@@ -84,7 +81,9 @@ impl BlendLatch {
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static AFTER: AtomicUsize = AtomicUsize::new(0);
+/// W8A-9: Trampoline to original `look_pull` via `larp_loader::detour` (eliminates
+/// `regs.ret` return-address mutation & Zen 4 RSB poisoning on every camera pull).
+static LOOK_ORIG: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
@@ -112,11 +111,6 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
-
-thread_local! {
-    /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
-    static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
-}
 
 fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
@@ -224,23 +218,17 @@ fn take_motion(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
-unsafe extern "C" fn look_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers and stack return slot.
-    let regs = unsafe { &mut *regs };
-    let block = regs.rcx;
-    if !ptr_ok(block) {
-        return;
+unsafe extern "system" fn look_detour(block: u64, arg2: u64, arg3: u64, arg4: u64) -> u64 {
+    let orig: unsafe extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(LOOK_ORIG.load(Ordering::Acquire)) };
+    let ret = unsafe { orig(block, arg2, arg3, arg4) };
+    if ptr_ok(block) {
+        look_returned(block);
     }
-    LOOK_CALLS.with(|c| c.borrow_mut().push((regs.ret, block)));
-    regs.ret = AFTER.load(Ordering::Relaxed) as u64;
+    ret
 }
 
-unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: `after_code`'s return-address slot on the stack.
-    unsafe { *slot = ret };
+fn look_returned(block: u64) {
 
     if !mouse::mouse_captured() {
         clear_motion();
@@ -415,21 +403,22 @@ pub unsafe fn install(base: usize) {
         );
         return;
     }
-    let stub = match callhook::after_stub(look_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!(error = %e, "mouse camera: no direct camera (after_stub failed)");
-            return;
-        }
-    };
-    AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
-    // SAFETY: the caller's promise; `hook_entry` checks the 8-byte prologue again.
-    match unsafe { callhook::hook_entry(base + LOOK_PULL, &LOOK_PULL_PROLOGUE, look_entered) } {
+    // SAFETY: `LOOK_PULL_PROLOGUE` is 8 pure push bytes with zero RIP-relative operands;
+    // `detour` runs `look_detour` with balanced CALL/RET (zero RSB poisoning, `W8A-9`).
+    match unsafe {
+        larp_loader::detour(
+            base + LOOK_PULL,
+            &LOOK_PULL_PROLOGUE,
+            &[],
+            look_detour as *const () as usize,
+            &LOOK_ORIG,
+        )
+    } {
         Ok(()) => tracing::info!(
             at = format_args!("{:#x}", PREFERRED + LOOK_PULL),
             radians_per_count = *CAMERA_SENS,
-            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct)"
+            "mouse camera: direct 1:1 camera hook installed (LARP_MOUSE_CAMERA=direct, RSB-safe detour)"
         ),
         Err(e) => {
             BASE.store(0, Ordering::Release);
