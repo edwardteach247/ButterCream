@@ -182,6 +182,10 @@ fn run(every: u64) {
         // post-warmup trim to move boot-scanned `.nvph` pages to Standby BEFORE
         // world entry so gameplay does not later hit a mid-tour working-set cliff.
         let available = crate::host::available_physical_ram().unwrap_or(u64::MAX);
+        // Keep the one-time pre-world `is_early` post-warmup trim to move ~4.15 GB of
+        // boot-scanned NVIDIA `.nvph` pages to Standby BEFORE world entry (verified in
+        // Wave E.2: skipping `is_early` inflated Peak WS 11.28 -> 15.44 GB), while
+        // `should_keep_warm` keeps `.nvph` warm during all subsequent gameplay ticks.
         if !is_early && should_keep_warm(available) {
             static LOGGED_KEEP_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_KEEP_WARM.swap(true, std::sync::atomic::Ordering::Relaxed) {

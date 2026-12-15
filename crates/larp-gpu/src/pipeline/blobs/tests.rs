@@ -383,3 +383,47 @@ fn packed_vault_zero_copy_mmap_live_append_recovery_and_replacement() {
     }
     assert!(store2.pack.as_ref().unwrap().contains(&key1), "loose blob migrated to blobs.pack");
 }
+
+#[test]
+fn wave_e2_sharded_index_wide_key_and_lib_idx_roundtrip() {
+    let w = encode_wide_key(PSO).expect("32-char hex encodes inline");
+    assert_eq!(w[0], b'0' as u16);
+    assert_eq!(w[31], b'f' as u16);
+    assert_eq!(w[32], 0);
+    assert!(encode_wide_key("").is_none());
+    assert!(encode_wide_key(&"a".repeat(48)).is_none());
+
+    let mut flat = crate::host::FastMap::default();
+    let mut keys = Vec::new();
+    for i in 0u8..64 {
+        let mut k = [0u8; 16];
+        k[0] = i;
+        k[15] = i.wrapping_mul(7);
+        keys.push(k);
+        flat.insert(
+            k,
+            PackEntry {
+                offset: u64::from(i) * 64,
+                len: 32,
+                hash16: [i; 16],
+            },
+        );
+    }
+    let idx = ShardedPackIndex::from_flat(flat);
+    assert!(!idx.is_empty());
+    for (i, k) in keys.iter().enumerate() {
+        assert!(idx.contains_key(k));
+        assert_eq!(idx.get(k).unwrap().offset, (i as u64) * 64);
+    }
+    assert_eq!(idx.snapshot().len(), 64);
+
+    let scratch = Scratch::new();
+    let idx_path = scratch.0.join("shard-0000.idx");
+    let mut bytes = LibShardVault::write_idx_bytes(&keys);
+    fs::write(&idx_path, &bytes).unwrap();
+    assert_eq!(LibShardVault::read_idx(&idx_path).unwrap(), keys);
+    // Flip a byte in the body -> blake3 trailer rejects corruption cleanly.
+    bytes[LIB_IDX_HDR] ^= 0xFF;
+    fs::write(&idx_path, &bytes).unwrap();
+    assert!(LibShardVault::read_idx(&idx_path).is_none());
+}
