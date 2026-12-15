@@ -14365,7 +14365,10 @@ impl Host {
         let prof = crate::hitch::enabled().then(std::time::Instant::now);
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
-        self.mips_send(number, pre.as_deref_mut());
+        {
+            let _z = larp_tracy::zone!("texture_send: mips");
+            self.mips_send(number, pre.as_deref_mut());
+        }
         let t_mips = prof.map(|t| t.elapsed());
         let drained = crate::texevents::take();
         let t_take = prof.map(|t| t.elapsed());
@@ -14373,39 +14376,67 @@ impl Host {
         let mirrors_n = drained.as_ref().map_or(0, |d| d.mirrors.len());
         let unbind_n = drained.as_ref().map_or(0, |d| d.unbind.len());
         let slot_created_before = prof.map(|_| crate::descriptor::host::slot_textures_created());
-        let (drain_created, d_unbind, d_uploads, d_mirrors) = if let Some(drained) = drained {
+        let (drain_created, d_unbind, d_uploads, mut mirrors) = if let Some(drained) = drained {
             self.texture_drain(number, drained, pre, prof.is_some())
         } else {
-            (0, std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO)
+            (0, std::time::Duration::ZERO, std::time::Duration::ZERO, Vec::new())
         };
         let t_drain = prof.map(|t| t.elapsed());
         let mut due = crate::texevents::due();
         let due_n = due.len();
-        if !due.is_empty() {
-            let began = std::time::Instant::now();
-            if due.len() >= 8 {
-                due.sort_unstable();
-                due.dedup();
-            }
-            if batch_mirrors_on() && due.len() >= 8 {
-                crate::descriptor::mirror_batch(&due);
-                crate::texevents::tried_batch(&due);
-            } else {
-                let _retire_batch = (due.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
-                for &handle in &due {
-                    crate::descriptor::mirror_now(handle);
+        // Wave D.3: coalesce `drained.mirrors` + `due` into ONE `mirror_batch` pass
+        // (1 `FREED`/`REGISTRY`/`HELD` lock round instead of 2, parallelized >=16).
+        let d_mirrors = {
+            let _z = larp_tracy::zone!("texture_send: mirrors_due");
+            let t_m0 = prof.map(|_| std::time::Instant::now());
+            if !mirrors.is_empty() || !due.is_empty() {
+                let began = (!due.is_empty()).then(std::time::Instant::now);
+                if due.len() >= 8 {
+                    due.sort_unstable();
+                    due.dedup();
                 }
-                crate::texevents::tried_batch(&due);
+                let run_mirrors = |handles: &[u64]| {
+                    if batch_mirrors_on() && handles.len() >= 8 {
+                        crate::descriptor::mirror_batch(handles);
+                    } else if handles.len() >= 64 {
+                        run_parallel_handles(handles, crate::descriptor::mirror_now);
+                    } else {
+                        let _retire_batch = (handles.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
+                        for &handle in handles {
+                            crate::descriptor::mirror_now(handle);
+                        }
+                    }
+                };
+                if mirrors.is_empty() {
+                    run_mirrors(&due);
+                } else if due.is_empty() {
+                    if mirrors.len() >= 16 {
+                        mirrors.sort_unstable();
+                        mirrors.dedup();
+                    }
+                    run_mirrors(&mirrors);
+                } else {
+                    mirrors.extend_from_slice(&due);
+                    mirrors.sort_unstable();
+                    mirrors.dedup();
+                    run_mirrors(&mirrors);
+                }
+                if !due.is_empty() {
+                    crate::texevents::tried_batch(&due);
+                    if let Some(b) = began {
+                        crate::texevents::flips_took(b.elapsed().as_micros() as u64);
+                    }
+                }
             }
-            crate::texevents::flips_took(began.elapsed().as_micros() as u64);
-        }
+            t_m0.map_or(std::time::Duration::ZERO, |t| t.elapsed())
+        };
         let t_due = prof.map(|t| t.elapsed());
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
         let lingered = crate::texevents::lingered(finished());
         if !lingered.is_empty() {
-            let _retire_batch = (lingered.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
-            for (handle, hosted) in &lingered {
+            let _z = larp_tracy::zone!("texture_send: lingered");
+            fn unmake_item((handle, hosted): &(u64, std::sync::Arc<crate::texevents::Hosted>)) {
                 // (A slot shows only a texture that was made.)
                 if let Some(texture) = hosted.made()
                     && crate::descriptor::unmake_shown(*handle, texture)
@@ -14417,6 +14448,22 @@ impl Host {
                         || "by the end of a linger".to_string(),
                     );
                     crate::texevents::nulled();
+                }
+            }
+            if lingered.len() >= 16 {
+                let chunk_sz = (lingered.len() / 4).max(8);
+                let chunks: Vec<&[(u64, std::sync::Arc<crate::texevents::Hosted>)]> =
+                    lingered.chunks(chunk_sz).collect();
+                run_parallel_slice(&chunks, |chunk| {
+                    let _retire_batch = crate::descriptor::host::batch_retire_guard();
+                    for item in *chunk {
+                        unmake_item(item);
+                    }
+                });
+            } else {
+                let _retire_batch = (lingered.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
+                for item in &lingered {
+                    unmake_item(item);
                 }
             }
             // Offload any last-ref `Arc<Hosted>` drops off `larp-submit` so
@@ -14460,14 +14507,14 @@ impl Host {
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
-    /// Returns `(drain_created, unbind_dur, uploads_dur, mirrors_dur)`.
+    /// Returns `(drain_created, unbind_dur, uploads_dur, mirrors_to_batch)`.
     fn texture_drain(
         &self,
         number: u64,
         drained: crate::texevents::Drained,
         pre: Option<&mut PreBatch<'_>>,
         timed: bool,
-    ) -> (u32, std::time::Duration, std::time::Duration, std::time::Duration) {
+    ) -> (u32, std::time::Duration, std::time::Duration, Vec<u64>) {
         let mut drain_created: u32 = 0;
         let t0 = timed.then(std::time::Instant::now);
         // Slots showing a texture whose memory was released keep it for
@@ -14475,54 +14522,82 @@ impl Host {
         crate::texevents::linger_many(drained.unbind, number);
         let t_unbind = t0.map(|t| t.elapsed());
         let mut copy_upload_cmd: Option<(CopySmall, Vec<std::sync::Arc<crate::texevents::Hosted>>)> = None;
+        let mut copy_upload_indices: Vec<usize> = Vec::new();
+        let mut direct_upload_indices: Vec<usize> = Vec::new();
         if !drained.uploads.is_empty() {
-            // Fresh textures (`!hosted.ready()`) have never been bound on any
-            // in-flight compute list, so only existing textures need to wait
-            // behind in-flight compute work.
-            let any_ready = drained.uploads.iter().any(|u| u.hosted.ready());
-            // Each texture moves once to the copy state and once out of it,
-            // however many uploads of it the drain has.
+            // Deduplicate unique `Hosted` targets and materialize unmade textures
+            // in parallel off `larp-submit` when `>= 4` textures need placement.
             let mut seen = FastSet::with_capacity_and_hasher(drained.uploads.len(), Default::default());
-            // (Each with its texture, made here if neither the texture
-            // thread nor a slot needed it yet; one the host had no memory
-            // for has no copy and no state.)
-            let textures: Vec<(&std::sync::Arc<crate::texevents::Hosted>, &ID3D12Resource)> = drained
+            let unique_hosted: Vec<&std::sync::Arc<crate::texevents::Hosted>> = drained
                 .uploads
                 .iter()
                 .map(|u| &u.hosted)
                 .filter(|h| seen.insert(std::sync::Arc::as_ptr(h) as usize))
-                .filter_map(|h| {
-                    let was_made = h.made().is_some();
-                    let tex = h.texture(crate::texevents::Maker::Drain)?;
-                    if !was_made {
-                        drain_created += 1;
-                    }
-                    Some((h, tex))
-                })
                 .collect();
-            // Wave D.1: pure first-fill uploads on `copy_queue_eligible` textures
-            // starting & resting in `COMMON` go straight to hardware `COPY` DMA
-            // with ZERO barriers (implicit `COMMON -> COPY_DEST -> COMMON` decay)
-            // and ZERO `DIRECT` `upload_queue` context switches!
-            let use_copy_q = !any_ready
-                && !textures.is_empty()
-                && async_upload_queue_on()
-                && textures.iter().all(|(h, _)| {
-                    h.copy_queue_eligible()
-                        && h.first_state() == D3D12_RESOURCE_STATE_COMMON
-                        && h.rest() == D3D12_RESOURCE_STATE_COMMON
-                });
-            if use_copy_q {
+            {
+                let _z = larp_tracy::zone!("texture_send: drain_make");
+                let unmade: Vec<&std::sync::Arc<crate::texevents::Hosted>> = unique_hosted
+                    .iter()
+                    .copied()
+                    .filter(|h| h.made().is_none())
+                    .collect();
+                if unmade.len() >= 4 {
+                    run_parallel_slice(&unmade, |h| {
+                        let _ = h.texture(crate::texevents::Maker::Drain);
+                    });
+                    drain_created = unmade.iter().filter(|h| h.made().is_some()).count() as u32;
+                } else {
+                    for h in unmade {
+                        if h.texture(crate::texevents::Maker::Drain).is_some() {
+                            drain_created += 1;
+                        }
+                    }
+                }
+            }
+            let _z_copy = larp_tracy::zone!("texture_send: drain_copy");
+            let async_copy_on = async_upload_queue_on();
+            let is_copy_q = |h: &crate::texevents::Hosted| {
+                async_copy_on
+                    && !h.ready()
+                    && h.copy_queue_eligible()
+                    && h.first_state() == D3D12_RESOURCE_STATE_COMMON
+                    && h.rest() == D3D12_RESOURCE_STATE_COMMON
+            };
+            let mut copy_textures: Vec<&std::sync::Arc<crate::texevents::Hosted>> = Vec::new();
+            let mut direct_textures: Vec<(&std::sync::Arc<crate::texevents::Hosted>, &ID3D12Resource)> = Vec::new();
+            for h in &unique_hosted {
+                let Some(tex) = h.made() else { continue };
+                if is_copy_q(h) {
+                    copy_textures.push(*h);
+                } else {
+                    direct_textures.push((*h, tex));
+                }
+            }
+            // Partition uploads per target texture so every fresh `copy_queue_eligible`
+            // texture takes hardware `COPY` DMA with ZERO barriers, even when mixed
+            // with recycled/direct texture overwrites in the same submission!
+            for (i, upload) in drained.uploads.iter().enumerate() {
+                if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
+                    continue;
+                }
+                if upload.hosted.made().is_none() {
+                    continue;
+                }
+                if is_copy_q(&upload.hosted) {
+                    copy_upload_indices.push(i);
+                } else {
+                    direct_upload_indices.push(i);
+                }
+            }
+            if !copy_upload_indices.is_empty() {
                 let Some((lease, list)) = self.copy_list() else {
                     fail(format_args!("no COPY list for async texture events' uploads"));
                 };
                 // SAFETY: open COPY list; all destination textures start in `COMMON`
                 // and implicitly promote to `COPY_DEST` and decay back to `COMMON`.
                 unsafe {
-                    for (i, upload) in drained.uploads.iter().enumerate() {
-                        if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
-                            continue;
-                        }
+                    for &i in &copy_upload_indices {
+                        let upload = &drained.uploads[i];
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
@@ -14543,18 +14618,18 @@ impl Host {
                 if let Err(e) = unsafe { list.Close() } {
                     fail(format_args!("the async COPY texture events' upload list did not close ({e})"));
                 }
-                let hosted_keep: Vec<std::sync::Arc<crate::texevents::Hosted>> = textures
-                    .iter()
-                    .map(|(h, _)| (*h).clone())
-                    .collect();
+                let hosted_keep: Vec<std::sync::Arc<crate::texevents::Hosted>> =
+                    copy_textures.iter().map(|h| (*h).clone()).collect();
                 copy_upload_cmd = Some(((lease, list), hosted_keep));
-            } else {
+            }
+            if !direct_upload_indices.is_empty() {
+                let any_ready = direct_textures.iter().any(|(h, _)| h.ready());
                 if any_ready {
                     self.graphics_send_all(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
                 } else if pre.is_none() {
                     self.sends_made.store(true, Ordering::Relaxed);
                 }
-                let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
+                let to_copy: Vec<D3D12_RESOURCE_BARRIER> = direct_textures
                     .iter()
                     .filter_map(|(h, texture)| {
                         // Recycled or `COMMON`-resting textures start in `rest()` or `first_state()`.
@@ -14563,7 +14638,7 @@ impl Host {
                             .then(|| transition(texture, state, D3D12_RESOURCE_STATE_COPY_DEST))
                     })
                     .collect();
-                let to_read: Vec<D3D12_RESOURCE_BARRIER> = textures
+                let to_read: Vec<D3D12_RESOURCE_BARRIER> = direct_textures
                     .iter()
                     .filter_map(|(h, texture)| {
                         let rest = h.rest();
@@ -14575,10 +14650,8 @@ impl Host {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
-                    for (i, upload) in drained.uploads.iter().enumerate() {
-                        if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
-                            continue;
-                        }
+                    for &i in &direct_upload_indices {
+                        let upload = &drained.uploads[i];
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
@@ -14623,42 +14696,45 @@ impl Host {
                     self.card_sent(crate::queues::GRAPHICS);
                 }
             }
-            for (h, _) in &textures {
+            for h in &copy_textures {
+                h.set_sent(number);
+            }
+            for (h, _) in &direct_textures {
                 h.set_sent(number);
             }
         }
         if let Some((copy_cmd, hosted_keep)) = copy_upload_cmd {
-            let (unique_bufs, bytes) = dedup_buffers_by_key(
-                drained.uploads.into_iter().filter_map(|u| u.buffer()),
+            let mut copy_bufs = Vec::with_capacity(copy_upload_indices.len());
+            let mut direct_bufs = Vec::with_capacity(direct_upload_indices.len());
+            let mut copy_mask = vec![false; drained.uploads.len()];
+            for &i in &copy_upload_indices {
+                copy_mask[i] = true;
+            }
+            for (i, upload) in drained.uploads.into_iter().enumerate() {
+                let Some(buf) = upload.buffer() else { continue };
+                if copy_mask[i] {
+                    copy_bufs.push(buf);
+                } else {
+                    direct_bufs.push(buf);
+                }
+            }
+            let (unique_copy, bytes) = dedup_buffers_by_key(
+                copy_bufs.into_iter(),
                 |b| std::sync::Arc::as_ptr(b) as usize,
                 |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
             );
-            self.submit_copy_upload_list(number, copy_cmd, bytes, Box::new((unique_bufs, hosted_keep)));
-        } else {
+            self.submit_copy_upload_list(number, copy_cmd, bytes, Box::new((unique_copy, hosted_keep)));
+            if !direct_bufs.is_empty() {
+                retire_unique_pooled_uploads(direct_bufs.into_iter());
+            }
+        } else if !drained.uploads.is_empty() {
             // Until this submission has finished (it is counted started).
             retire_unique_pooled_uploads(drained.uploads.into_iter().filter_map(|u| u.buffer()));
         }
         let t_uploads = t0.map(|t| t.elapsed());
-        let mut mirrors = drained.mirrors;
-        if mirrors.len() >= 16 {
-            mirrors.sort_unstable();
-            mirrors.dedup();
-        }
-        if batch_mirrors_on() && mirrors.len() >= 16 {
-            crate::descriptor::mirror_batch(&mirrors);
-        } else if mirrors.len() >= 256 {
-            run_parallel_handles(&mirrors, crate::descriptor::mirror_now);
-        } else {
-            let _retire_batch = (mirrors.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
-            for handle in mirrors {
-                crate::descriptor::mirror_now(handle);
-            }
-        }
-        let t_end = t0.map(|t| t.elapsed());
         let du = t_unbind.unwrap_or_default();
         let dup = t_uploads.unwrap_or(du);
-        let dm = t_end.unwrap_or(dup);
-        (drain_created, du, dup.saturating_sub(du), dm.saturating_sub(dup))
+        (drain_created, du, dup.saturating_sub(du), drained.mirrors)
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
