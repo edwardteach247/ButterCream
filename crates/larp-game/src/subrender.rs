@@ -305,16 +305,18 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Built { call: CallSite { rva: 0x247_92E5, bytes: [0xE8, 0x76, 0x4B, 0xBF, 0xFD] }, stride: 8, by: By::Slot, act: Act::Call, rows: &[0], into: Some(STAGING_TABLE) },
     ],
     slot_viewports: SlotViewports { table: VIEWPORT_POINTERS_TABLE, create: 0x580_45B0, refresh: 0x249_3310, allocate: 0x4F9_7130, size: 0x730 },
-    // The four render-phase objects, as long as index byte 25 needs.
+    // The four render-phase objects, sized for highest index byte 44 (15 total
+    // recording workers = 5 built + 10 collision-free added slots `[21..=25, 40..=44]`,
+    // `V3-2.7`; each object adds `(44 - 25) * 0x730 = 0x8890` + safety alignment margin).
     grown: &[
-        (Site { rva: 0x1D8_86E7, old: &[0xB9, 0x90, 0x2B, 0x00, 0x00] }, 0xC260),
-        (Site { rva: 0x32B_0B04, old: &[0xBA, 0x90, 0x2B, 0x00, 0x00] }, 0xC260),
-        (Site { rva: 0x1D8_8669, old: &[0xB9, 0xE0, 0x2B, 0x00, 0x00] }, 0xC2A0),
-        (Site { rva: 0x32B_9E34, old: &[0xBA, 0xE0, 0x2B, 0x00, 0x00] }, 0xC2A0),
-        (Site { rva: 0x1D8_85FF, old: &[0xB9, 0x60, 0x99, 0x00, 0x00] }, 0xC290),
-        (Site { rva: 0x329_B604, old: &[0xBA, 0x60, 0x99, 0x00, 0x00] }, 0xC290),
-        (Site { rva: 0x1D8_81A5, old: &[0xB9, 0xC0, 0x73, 0x00, 0x00] }, 0x1_1510),
-        (Site { rva: 0x329_6154, old: &[0xBA, 0xC0, 0x73, 0x00, 0x00] }, 0x1_1510),
+        (Site { rva: 0x1D8_86E7, old: &[0xB9, 0x90, 0x2B, 0x00, 0x00] }, 0x1_4C00),
+        (Site { rva: 0x32B_0B04, old: &[0xBA, 0x90, 0x2B, 0x00, 0x00] }, 0x1_4C00),
+        (Site { rva: 0x1D8_8669, old: &[0xB9, 0xE0, 0x2B, 0x00, 0x00] }, 0x1_4C40),
+        (Site { rva: 0x32B_9E34, old: &[0xBA, 0xE0, 0x2B, 0x00, 0x00] }, 0x1_4C40),
+        (Site { rva: 0x1D8_85FF, old: &[0xB9, 0x60, 0x99, 0x00, 0x00] }, 0x1_4C30),
+        (Site { rva: 0x329_B604, old: &[0xBA, 0x60, 0x99, 0x00, 0x00] }, 0x1_4C30),
+        (Site { rva: 0x1D8_81A5, old: &[0xB9, 0xC0, 0x73, 0x00, 0x00] }, 0x1_9E00),
+        (Site { rva: 0x329_6154, old: &[0xBA, 0xC0, 0x73, 0x00, 0x00] }, 0x1_9E00),
     ],
     reset: (0x51_1AF0, RESET_TABLE),
     particles: Particles {
@@ -329,9 +331,9 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     index_at: 0x1294,
     // Far enough up that an added thread's element lies behind everything
     // of the build's in the arrays that have rows or fields behind them
-    // (the dirty words' three rows of six; a phase object's viewports with
-    // its other fields after them), and five in a row because rows of five
-    // and of six lie back to back: two index bytes 5, 6, 7, 10, 12 or 14
-    // apart would share an element.
-    added: &[21, 22, 23, 24, 25],
+    // (rows of 5, 6, 7, 10, 12, 14 lie back to back: NO TWO index bytes may
+    // differ by {5, 6, 7, 10, 12, 14}!). Two disjoint 5-blocks `[21..=25]` and
+    // `[40..=44]` have internal diff <= 4 and inter-block diff >= 15 > 14,
+    // unlocking up to 15 recording workers cleanly with zero 4-bit tag overflow!
+    added: &[21, 22, 23, 24, 25, 40, 41, 42, 43, 44],
 };

@@ -454,7 +454,7 @@ pub unsafe fn apply_asked(
     size: usize,
     cbv_min_align: u32,
     rootsize_learned: Option<render::RootSizeLearnedFn>,
-    wait_semaphores_info: Option<(usize, u8)>,
+    wait_semaphores_info: Option<(usize, &'static [u8])>,
 ) -> Applied {
     let cfg = Config::from_env();
     if !cfg.any() {

@@ -595,16 +595,28 @@ pub extern "win64" fn recomp_find_key_in_chained_tables(
 }
 
 /// Replacement for `HASH_Murmur3LockedLookupPtr` (`+0x4f61f30`, 959 xrefs):
-/// calls Rust critical section lock/unlock directly and probes the power-of-two
-/// Murmur3 table cleanly via `(idx + 1) & mask`.
+/// uses concurrent shared `SRWLOCK` when `sync::apply` has upgraded `MURMUR3_PTR_CS`
+/// (eliminating reader-vs-reader CS lock contention across all recording/job workers,
+/// `V3-2.6`) and probes the power-of-two Murmur3 table cleanly via `(idx + 1) & mask`.
 pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
     if key == 0 {
         return 0;
     }
     let base = IMAGE_BASE.load(Relaxed);
+    #[cfg(windows)]
+    let use_srw = super::sync::murmur3_srw_active();
+    #[cfg(not(windows))]
+    let use_srw = false;
     let cs = (base + MURMUR3_PTR_CS_RVA) as *mut u8;
     // SAFETY: verified instruction-by-instruction against `+0x4f61f30`.
     unsafe {
+        #[cfg(windows)]
+        if use_srw {
+            super::sync::murmur3_read_lock();
+        } else {
+            super::sync::recomp_critical_section_lock(cs);
+        }
+        #[cfg(not(windows))]
         super::sync::recomp_critical_section_lock(cs);
         let cap = ((base + MURMUR3_PTR_CAP_RVA) as *const u32).read();
         let mut res = 0usize;
@@ -625,6 +637,13 @@ pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
                 idx = (idx + 1) & (mask as usize);
             }
         }
+        #[cfg(windows)]
+        if use_srw {
+            super::sync::murmur3_read_unlock();
+        } else {
+            super::sync::recomp_critical_section_unlock(cs);
+        }
+        #[cfg(not(windows))]
         super::sync::recomp_critical_section_unlock(cs);
         res
     }

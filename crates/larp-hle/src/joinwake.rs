@@ -280,9 +280,11 @@ fn scaled_job_pool_workers(
     if logical_cpus < 24 {
         return orig_workers;
     }
+    // V3-2.7: scale Pool 0/1 cleanly alongside 12-14 recording workers (6 spilled onto CCD1
+    // on 16C/32T X3D) without oversubscribing CCD1's 16 threads.
     match pool_idx {
-        0 => orig_workers.max(((logical_cpus / 3) as u32).clamp(orig_workers, 12)),
-        1 => orig_workers.max(((logical_cpus / 4) as u32).clamp(orig_workers, 8)),
+        0 => orig_workers.max(((logical_cpus / 4) as u32).clamp(orig_workers, 8)),
+        1 => orig_workers.max(((logical_cpus / 5) as u32).clamp(orig_workers, 6)),
         _ => orig_workers,
     }
 }
@@ -714,12 +716,12 @@ mod tests {
         // 8C/16T (7700X) keeps stock counts by default to avoid oversubscription.
         assert_eq!(scaled_job_pool_workers(0, 6, 16, None), 6);
         assert_eq!(scaled_job_pool_workers(1, 4, 16, None), 4);
-        // 12C/24T scales Pool 0 -> 8, Pool 1 -> 6.
-        assert_eq!(scaled_job_pool_workers(0, 6, 24, None), 8);
-        assert_eq!(scaled_job_pool_workers(1, 4, 24, None), 6);
-        // 16C/32T scales Pool 0 -> 10, Pool 1 -> 8, leaves Pool 2/3 untouched.
-        assert_eq!(scaled_job_pool_workers(0, 6, 32, None), 10);
-        assert_eq!(scaled_job_pool_workers(1, 4, 32, None), 8);
+        // 12C/24T scales Pool 0 -> 6 (min orig), Pool 1 -> 4 (min orig).
+        assert_eq!(scaled_job_pool_workers(0, 6, 24, None), 6);
+        assert_eq!(scaled_job_pool_workers(1, 4, 24, None), 4);
+        // 16C/32T scales Pool 0 -> 8, Pool 1 -> 6 (leaves CCD1 headroom for spilled recorders), leaves Pool 2/3 untouched.
+        assert_eq!(scaled_job_pool_workers(0, 6, 32, None), 8);
+        assert_eq!(scaled_job_pool_workers(1, 4, 32, None), 6);
         assert_eq!(scaled_job_pool_workers(2, 2, 32, None), 2);
         // Explicit env kill-switch and override.
         assert_eq!(scaled_job_pool_workers(0, 6, 32, Some("0")), 6);
