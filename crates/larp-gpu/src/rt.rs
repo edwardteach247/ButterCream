@@ -896,9 +896,17 @@ pub(crate) fn trim_pools() -> u64 {
         pool.total_bytes = 0;
         (std::mem::take(&mut pool.items), bytes)
     };
+    let (live_items, live_bytes) = {
+        let mut pool = LIVE_SLAB_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: u64 = pool.iter().map(|s| s.cap).sum();
+        (std::mem::take(&mut *pool), bytes)
+    };
     drop(uav_items);
     drop(io_items);
-    uav_bytes + io_bytes
+    for slab in live_items {
+        crate::host::retire(slab.resource);
+    }
+    uav_bytes + io_bytes + live_bytes
 }
 
 /// Relieves RT transient pools (and inactive BLAS struct cache if still over
@@ -1873,6 +1881,19 @@ fn fill_live_hash_table(table: &[u64], offsets: &[u32], htable: &mut Vec<u64>, h
     hoffsets.clear();
     hoffsets.resize(cap, NONE);
     for i in 0..n {
+        #[cfg(target_arch = "x86_64")]
+        if i + 4 < n {
+            let next_title = table[2 * (i + 4)];
+            if next_title != 0 {
+                let next_slot = (rt_hash_mix(next_title as u32, (next_title >> 32) as u32) & mask) as usize;
+                // SAFETY: `next_slot < cap` (`htable.len() == cap * 2`, `hoffsets.len() == cap`).
+                unsafe {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    _mm_prefetch::<_MM_HINT_T0>(htable.as_ptr().add(2 * next_slot).cast());
+                    _mm_prefetch::<_MM_HINT_T0>(hoffsets.as_ptr().add(next_slot).cast());
+                }
+            }
+        }
         let title = table[2 * i];
         if title == 0 {
             continue;
@@ -1915,10 +1936,34 @@ unsafe impl Send for LiveSlab {}
 // SAFETY: as above.
 unsafe impl Sync for LiveSlab {}
 
+struct RecycledLiveSlab {
+    resource: ID3D12Resource,
+    data: *mut u8,
+    gpu: u64,
+    cap: u64,
+}
+// SAFETY: only returned to `LIVE_SLAB_FREE` in `LiveSlab::drop` after all command lists
+// holding `Arc<LiveSlab>` have finished on the GPU and been recycled.
+unsafe impl Send for RecycledLiveSlab {}
+
+const LIVE_SLAB_FREE_MAX: usize = 2;
+static LIVE_SLAB_FREE: Mutex<Vec<RecycledLiveSlab>> = Mutex::new(Vec::new());
+
 impl Drop for LiveSlab {
     fn drop(&mut self) {
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            let mut free = LIVE_SLAB_FREE.lock().unwrap_or_else(|e| e.into_inner());
+            if free.len() < LIVE_SLAB_FREE_MAX {
+                free.push(RecycledLiveSlab {
+                    resource,
+                    data: self.data,
+                    gpu: self.gpu,
+                    cap: self.cap,
+                });
+            } else {
+                drop(free);
+                crate::host::retire(resource);
+            }
         }
     }
 }
@@ -2003,31 +2048,31 @@ impl Live {
     fn full_holds(&self) -> (Arc<Holds>, Arc<Vec<Arc<Range>>>) {
         let (h, r) = self.full.get_or_init(|| {
             if !self.chunks.is_empty() {
-                use windows::core::Interface;
-                let mut seen: crate::host::FastSet<usize> = crate::host::FastSet::default();
-                let mut buffers = Vec::with_capacity(64);
-                let mut leases = Vec::new();
-                let mut spans = Vec::new();
-                let mut ranges = Vec::with_capacity(self.offsets.len());
-                for (_, c) in &self.chunks {
-                    for b in &c.unique_buffers {
-                        if seen.insert(b.as_raw() as usize) {
-                            buffers.push(b.clone());
+                // O(chunks) keep-alive: every `Arc<LiveChunk>` already owns its
+                // `unique_buffers`, `entries[i].lease`, `entries[i].span`, and
+                // `entries[i].range`. Cloning ~50–150 chunk Arcs avoids ~60,000
+                // per-BLAS atomic Arc clones & drops on every TLAS rebuild.
+                let chunks: Vec<Arc<LiveChunk>> = self.chunks.iter().map(|(_, c)| c.clone()).collect();
+                #[cfg(feature = "diagnostics")]
+                let counts = {
+                    let (mut nl, mut ns, mut nr) = (0usize, 0usize, 0usize);
+                    for c in &chunks {
+                        for e in &c.entries {
+                            nl += usize::from(e.lease.is_some());
+                            ns += usize::from(e.span.is_some());
+                            nr += usize::from(e.range.is_some());
                         }
                     }
-                    for e in &c.entries {
-                        if let Some(l) = &e.lease {
-                            leases.push(l.clone());
-                        }
-                        if let Some(s) = &e.span {
-                            spans.push(s.clone());
-                        }
-                        if let Some(r) = &e.range {
-                            ranges.push(r.clone());
-                        }
-                    }
-                }
-                return (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges));
+                    (nl, ns, nr)
+                };
+                return (
+                    Arc::new(Holds::Chunks {
+                        chunks,
+                        #[cfg(feature = "diagnostics")]
+                        counts,
+                    }),
+                    Arc::new(Vec::new()),
+                );
             }
             let buffers = self.unique_buffers.clone();
             let mut leases = Vec::new();
@@ -2044,7 +2089,7 @@ impl Live {
                     ranges.push(r.clone());
                 }
             }
-            (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges))
+            (Arc::new(Holds::Explicit { buffers, leases, spans }), Arc::new(ranges))
         });
         (h.clone(), r.clone())
     }
@@ -2093,7 +2138,7 @@ impl Live {
                     ranges.push(r.clone());
                 }
             }
-            return (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges));
+            return (Arc::new(Holds::Explicit { buffers, leases, spans }), Arc::new(ranges));
         }
         let n_unique = self.unique_buffers.len();
         let mut seen_bits = vec![0u64; n_unique.div_ceil(64)];
@@ -2120,7 +2165,7 @@ impl Live {
                 ranges.push(r.clone());
             }
         }
-        (Arc::new(Holds { buffers, leases, spans }), Arc::new(ranges))
+        (Arc::new(Holds::Explicit { buffers, leases, spans }), Arc::new(ranges))
     }
 }
 
@@ -2151,20 +2196,37 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         let (slab, slice_at) = match existing {
             Some(pair) => pair,
             None => {
-                let host = host()?;
-                let cap = total.max(live_slab_min(host.adapter_memory()));
-                let (resource, data) = host
-                    .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
-                    .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
-                crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
+                let recycled = {
+                    let mut free = LIVE_SLAB_FREE.lock().unwrap_or_else(|e| e.into_inner());
+                    free.iter()
+                        .position(|s| s.cap >= total)
+                        .map(|idx| free.swap_remove(idx))
+                };
+                let slab = if let Some(r) = recycled {
+                    Arc::new(LiveSlab {
+                        resource: Some(r.resource),
+                        data: r.data,
+                        gpu: r.gpu,
+                        cap: r.cap,
+                    })
+                } else {
+                    let host = host()?;
+                    let cap = total.max(live_slab_min(host.adapter_memory()));
+                    let (resource, data) = host
+                        .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                        .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+                    crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap })
+                };
                 let old = {
                     let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
                     cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
                 };
-                drop(old);
+                if let Some(old) = old {
+                    crate::host::reap_now(0, old);
+                }
                 (slab, 0)
             }
         };
@@ -2360,13 +2422,45 @@ fn live_chunked() -> Arc<Live> {
 /// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
 /// or a list that built or used it is not reset (a top-level build may read its bottom levels).
 /// (A range of the arena is the title's to hand out again, by its own order.)
-struct Holds {
-    #[allow(dead_code)]
-    buffers: Vec<ID3D12Resource>,
-    #[allow(dead_code)]
-    leases: Vec<Arc<Lease>>,
-    #[allow(dead_code)]
-    spans: Vec<Arc<Span>>,
+enum Holds {
+    Explicit {
+        #[allow(dead_code)]
+        buffers: Vec<ID3D12Resource>,
+        #[allow(dead_code)]
+        leases: Vec<Arc<Lease>>,
+        #[allow(dead_code)]
+        spans: Vec<Arc<Span>>,
+    },
+    Chunks {
+        #[allow(dead_code)]
+        chunks: Vec<Arc<LiveChunk>>,
+        #[cfg(feature = "diagnostics")]
+        counts: (usize, usize, usize),
+    },
+}
+
+#[cfg(feature = "diagnostics")]
+impl Holds {
+    fn lease_count(&self) -> usize {
+        match self {
+            Holds::Explicit { leases, .. } => leases.len(),
+            Holds::Chunks { counts, .. } => counts.0,
+        }
+    }
+
+    fn span_count(&self) -> usize {
+        match self {
+            Holds::Explicit { spans, .. } => spans.len(),
+            Holds::Chunks { counts, .. } => counts.1,
+        }
+    }
+
+    fn chunk_range_count(&self) -> usize {
+        match self {
+            Holds::Explicit { .. } => 0,
+            Holds::Chunks { counts, .. } => counts.2,
+        }
+    }
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -2416,7 +2510,9 @@ fn ended(at: u64, gone: Option<Structure>) {
         with(&MADE, |m| m.remove(&at));
         with(&TOPS, |m| m.remove(&at));
     }
-    drop(gone);
+    if let Some(old) = gone {
+        crate::host::reap_now(0, old);
+    }
 }
 
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
@@ -2527,7 +2623,9 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             if let Some(holds) = &s.holds {
                 keep_holds(list, holds);
             }
-            if let Some(r) = &s.ranges {
+            if let Some(r) = &s.ranges
+                && !r.is_empty()
+            {
                 list.hold_if_first(Arc::as_ptr(r) as usize, || Box::new(r.clone()));
             }
             let array = match &s.range {
@@ -3675,6 +3773,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         Vec::new()
     };
     let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
+    let mut shadow_cache = ShadowCache::default();
     let mut jobs = Vec::with_capacity(count as usize);
     // Pre-fetch standing-structure metadata for update jobs (`flags & 0x20`) under
     // ONE short `map_read()` scope so `MAP` is NEVER held across `job_from_header`
@@ -3709,7 +3808,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
         let posts = post_asks_from(w[12], u64_w(w, 14));
         let hdr_words = [w[2], w[3], w[4], w[5], w[6], w[7]];
-        if let Some(mut job) = job_from_header(dest, hdr_words) {
+        if let Some(mut job) = job_from_header(dest, hdr_words, Some(&mut shadow_cache)) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -4337,6 +4436,36 @@ fn record_copy(
     compute_bound
 }
 
+/// 4-entry stack-local `Shadow` cache scoped to a single [`built`] batch:
+/// ~90% of vertex/index buffers in a BLAS batch share the same 1–4 streaming
+/// host copies, avoiding ~1,000+ global `shadow::find` lookups per frame.
+#[derive(Default)]
+struct ShadowCache {
+    slots: [Option<Arc<crate::shadow::Shadow>>; 4],
+    next: usize,
+}
+
+impl ShadowCache {
+    #[inline]
+    fn find(&mut self, at: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
+        for slot in &self.slots {
+            if let Some(c) = slot
+                && c.offset_in(at).is_some()
+                && c.left(at) >= len
+            {
+                return Some(c.clone());
+            }
+        }
+        let found = crate::shadow::find(at, len)?;
+        if found.left(at) < len {
+            return None;
+        }
+        self.slots[self.next] = Some(found.clone());
+        self.next = (self.next + 1) & 3;
+        Some(found)
+    }
+}
+
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
@@ -4345,10 +4474,10 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         map().as_mut().and_then(|m| gone(m, dest));
         return None;
     };
-    job_from_header(dest, w)
+    job_from_header(dest, w, None)
 }
 
-fn job_from_header(dest: u64, w: [u32; 6]) -> Option<Job> {
+fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowCache>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         map().as_mut().and_then(|m| gone(m, dest));
@@ -4463,9 +4592,9 @@ fn job_from_header(dest: u64, w: [u32; 6]) -> Option<Job> {
         let bulk_ok = at != 0 && crate::host::read_title_known(at as *const u8, bytes);
         for i in 0..n {
             let res = if bulk_ok {
-                geometry_from_words(raw_geoms[i], &mut copies)
+                geometry_from_words(raw_geoms[i], &mut copies, shadow_cache.as_deref_mut())
             } else {
-                geometry(at + i as u64 * 56, &mut copies)
+                geometry(at + i as u64 * 56, &mut copies, shadow_cache.as_deref_mut())
             };
             match res {
                 Ok((g, decode, positions, transform, seen)) => {
@@ -4606,6 +4735,79 @@ fn prebuild_cache() -> &'static std::sync::RwLock<crate::host::FastMap<PrebuildC
     PREBUILD_CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()))
 }
 
+const PREBUILD_TLS_LEN: usize = 128;
+
+#[inline]
+fn prebuild_key_slot(key: &PrebuildCacheKey) -> usize {
+    let h = match *key {
+        PrebuildCacheKey::Tlas { flags, count } => {
+            (u64::from(flags) << 32) ^ u64::from(count) ^ 0xA1A5_0001
+        }
+        PrebuildCacheKey::SingleBlas {
+            flags,
+            geom_flags,
+            index_format,
+            vertex_format,
+            index_count,
+            vertex_count,
+            stride,
+            present_bits,
+        } => {
+            let a = (u64::from(flags) << 32) | (geom_flags as u32 as u64);
+            let b = ((index_format as u32 as u64) << 32) | (vertex_format as u32 as u64);
+            let c = (u64::from(index_count) << 32) | u64::from(vertex_count);
+            let d = (u64::from(stride) << 8) | u64::from(present_bits);
+            a.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ b.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ c.wrapping_mul(0x94D0_49BB_1331_11EB)
+                ^ d.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+        }
+        PrebuildCacheKey::MultiBlas { flags, count, shape_hash } => {
+            shape_hash ^ ((u64::from(flags) << 32) | u64::from(count))
+        }
+    };
+    ((h ^ (h >> 33)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 57) as usize & (PREBUILD_TLS_LEN - 1)
+}
+
+thread_local! {
+    static PREBUILD_TLS: std::cell::UnsafeCell<[Option<(PrebuildCacheKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO)>; PREBUILD_TLS_LEN]> =
+        const { std::cell::UnsafeCell::new([None; PREBUILD_TLS_LEN]) };
+}
+
+#[inline]
+fn prebuild_cache_get(key: &PrebuildCacheKey) -> Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> {
+    let slot = prebuild_key_slot(key);
+    let tls_hit = PREBUILD_TLS.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy.
+        let entry = unsafe { &(&*cell.get())[slot] };
+        entry.and_then(|(k, info)| (k == *key).then_some(info))
+    });
+    if tls_hit.is_some() {
+        return tls_hit;
+    }
+    let found = prebuild_cache().read().unwrap_or_else(|e| e.into_inner()).get(key).copied()?;
+    PREBUILD_TLS.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy.
+        unsafe { (&mut *cell.get())[slot] = Some((*key, found)) };
+    });
+    Some(found)
+}
+
+#[cold]
+#[inline(never)]
+fn prebuild_cache_put(key: PrebuildCacheKey, info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
+    let slot = prebuild_key_slot(&key);
+    PREBUILD_TLS.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy.
+        unsafe { (&mut *cell.get())[slot] = Some((key, info)) };
+    });
+    let mut cache = prebuild_cache().write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 8192 {
+        cache.clear();
+    }
+    cache.insert(key, info);
+}
+
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
@@ -4617,7 +4819,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         let p = u8::from(!job.positions.is_empty() && job.positions.iter().any(|p| p.0 == idx));
         x | (d << 1) | (p << 2)
     });
-    if let Some(&info) = prebuild_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+    if let Some(info) = prebuild_cache_get(&key) {
         job.info = info;
         return;
     }
@@ -4642,11 +4844,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
     }
-    let mut cache = prebuild_cache().write().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= 8192 {
-        cache.clear();
-    }
-    cache.insert(key, job.info);
+    prebuild_cache_put(key, job.info);
 }
 
 thread_local! {
@@ -4952,7 +5150,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let key = prebuild_cache_key_for_geoms(h.top, h.flags, h.count, &geometries, |_| 0);
-        if let Some(&info) = prebuild_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if let Some(info) = prebuild_cache_get(&key) {
             return Ok((h.top, h.top.then_some(h.count), info));
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
@@ -4963,13 +5161,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         if !h.top {
             crate::posfetch::note_prebuild(&ready.device, &inputs, &info);
         }
-        {
-            let mut cache = prebuild_cache().write().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= 8192 {
-                cache.clear();
-            }
-            cache.insert(key, info);
-        }
+        prebuild_cache_put(key, info);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -5003,6 +5195,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    shadow_cache: Option<&mut ShadowCache>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -5013,13 +5206,14 @@ fn geometry(
     ),
     Refusal,
 > {
-    geometry_from_words(read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?, copies)
+    geometry_from_words(read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?, copies, shadow_cache)
 }
 
 #[allow(clippy::type_complexity)]
 fn geometry_from_words(
     w: [u32; 14],
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    mut shadow_cache: Option<&mut ShadowCache>,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -5033,14 +5227,16 @@ fn geometry_from_words(
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe_words(w, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
-        if c.left(at) < len {
-            return Err(Refusal::NoCopy);
+    let mut find_shadow = |at: u64, len: u64| -> Result<Arc<crate::shadow::Shadow>, Refusal> {
+        if let Some(cache) = shadow_cache.as_deref_mut() {
+            cache.find(at, len).ok_or(Refusal::NoCopy)
+        } else {
+            let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+            if c.left(at) < len {
+                return Err(Refusal::NoCopy);
+            }
+            Ok(c)
         }
-        let gpu = c.gpu(at);
-        copies.push((c, at, len));
-        Ok(gpu)
     };
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
@@ -5064,9 +5260,15 @@ fn geometry_from_words(
             #[cfg(feature = "diagnostics")]
             crate::pieces::header(header, vb);
             read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
-            copy_of(header, HEADER + len)? + HEADER
+            let c = find_shadow(header, HEADER + len)?;
+            let g = c.gpu(header);
+            copies.push((c, header, HEADER + len));
+            g + HEADER
         } else {
-            copy_of(vb, len)?
+            let c = find_shadow(vb, len)?;
+            let g = c.gpu(vb);
+            copies.push((c, vb, len));
+            g
         };
         if gpu % comp != 0 {
             return Err(Refusal::Alignment);
@@ -5086,7 +5288,10 @@ fn geometry_from_words(
         0 => (0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
-            let gpu = copy_of(ib, u64::from(indices) * size)?;
+            let ilen = u64::from(indices) * size;
+            let c = find_shadow(ib, ilen)?;
+            let gpu = c.gpu(ib);
+            copies.push((c, ib, ilen));
             if gpu % size != 0 {
                 return Err(Refusal::Alignment);
             }
@@ -5098,11 +5303,8 @@ fn geometry_from_words(
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
-            let c = crate::shadow::find(ib, len).ok_or(Refusal::NoCopy)?;
+            let c = find_shadow(ib, len)?;
             let left = c.left(ib);
-            if left < len {
-                return Err(Refusal::NoCopy);
-            }
             let gpu = c.gpu(ib);
             if gpu % 4 != 0 {
                 return Err(Refusal::Alignment);
@@ -5561,6 +5763,9 @@ fn record_jobs(
             && let Some(buf) = &gpu.slab.resource
         {
             l.keep(buf);
+            // Hold `Arc<LiveSlab>` on the command list so `LiveSlab::drop` only
+            // recycles its buffer into `LIVE_SLAB_FREE` once every GPU reader finishes.
+            l.hold_if_first(Arc::as_ptr(&gpu.slab) as usize, || Box::new(gpu.slab.clone()));
             (gpu.table_gpu, gpu.offsets_gpu, gpu.mask)
         } else {
             let (htable, hoffsets, mask) = build_live_hash_table(table, offsets);
@@ -5996,6 +6201,7 @@ fn record_jobs(
             }
             let ranges = instances.map(|t| t.3.clone());
             if let Some(r) = &ranges
+                && !r.is_empty()
                 && l.first(Arc::as_ptr(r) as usize)
             {
                 l.hold(Box::new(r.clone()));
@@ -6167,7 +6373,9 @@ fn record_jobs(
             }
         }
     }
-    drop(dropped_structures);
+    if !dropped_structures.is_empty() {
+        crate::host::reap_now(0, dropped_structures);
+    }
     if descs.is_empty() {
         return passes;
     }
@@ -8392,9 +8600,10 @@ pub(crate) fn report(frames: f64) {
             m.iter()
                 .filter(|(_, s)| s.top)
                 .map(|(&addr, s)| {
-                    let nl = s.holds.as_ref().map_or(0, |h| h.leases.len());
-                    let ns = s.holds.as_ref().map_or(0, |h| h.spans.len());
-                    let nr = s.ranges.as_ref().map_or(0, |r| r.len());
+                    let nl = s.holds.as_deref().map_or(0, Holds::lease_count);
+                    let ns = s.holds.as_deref().map_or(0, Holds::span_count);
+                    let nr = s.ranges.as_ref().map_or(0, |r| r.len())
+                        + s.holds.as_deref().map_or(0, Holds::chunk_range_count);
                     format!("{addr:#x}(leases={nl},spans={ns},ranges={nr})")
                 })
                 .collect()
