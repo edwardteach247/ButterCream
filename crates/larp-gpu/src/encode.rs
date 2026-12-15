@@ -132,16 +132,19 @@ fn init_caches() -> &'static Config {
 
 static CHUNKS_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_BLOCKED_WAIT: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_STOLEN: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT_FRAME: AtomicU64 = AtomicU64::new(0);
 
 #[cold]
 #[inline(never)]
 fn report_stats(f: u64, dispatched: u64) {
     let blocked = CHUNKS_BLOCKED_WAIT.load(Ordering::Relaxed);
+    let stolen = CHUNKS_STOLEN.load(Ordering::Relaxed);
     tracing::info!(
         frame = f,
         chunks_dispatched = dispatched,
         chunks_blocked_wait = blocked,
+        chunks_stolen = stolen,
         "parallel encode (LARP_PARALLEL_ENCODE=1) stats"
     );
 }
@@ -457,10 +460,61 @@ impl ChunkHandle {
         }
     }
 
+    /// If this chunk is still queued in [`POOL`] (no background worker has
+    /// claimed it yet), removes it from the queue, encodes it inline on the
+    /// caller thread, and publishes the result to `self.slot` so a subsequent
+    /// [`Self::wait`] returns immediately without blocking.
+    ///
+    /// Returns `true` when this call stole and encoded the chunk. Never touches
+    /// `POOL` if the global pool has not been initialized (keeping unit tests
+    /// isolated from the D3D12 singleton), and skips the queue mutex in O(1)
+    /// when `pool.queued == 0`.
+    pub(crate) fn try_steal_self(&self) -> bool {
+        if self.slot.ready.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(p) = POOL.get() else {
+            return false;
+        };
+        self.try_steal_from(p, run_chunk)
+    }
+
+    fn try_steal_from(
+        &self,
+        p: &EncodePool,
+        runner: fn(&EncodeChunk) -> EncodedChunk,
+    ) -> bool {
+        if self.slot.ready.load(Ordering::Acquire) || p.queued.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let job = {
+            let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let found = q
+                .iter()
+                .position(|j| Arc::ptr_eq(&j.slot, &self.slot))
+                .and_then(|pos| q.remove(pos));
+            if found.is_some() {
+                p.queued.store(q.len(), Ordering::Release);
+            }
+            found
+        };
+        let Some(job) = job else {
+            return false;
+        };
+        let _zone = larp_tracy::zone_fine!("encode: steal self");
+        CHUNKS_STOLEN.fetch_add(1, Ordering::Relaxed);
+        let encoded = runner(&job.chunk);
+        job.slot.publish(encoded);
+        return_recycled_chunk(job.chunk);
+        true
+    }
+
     /// Waits for the worker to finish encoding this chunk and returns its
     /// closed `HostList`(s) and `State`, recycling the `ChunkSlot` when unshared.
+    /// If the chunk is still queued in [`POOL`], steals and encodes it inline
+    /// rather than parking on the condvar.
     pub(crate) fn wait(self) -> Option<EncodedChunk> {
-        let out = if self.slot.ready.load(Ordering::Acquire) {
+        let out = if self.slot.ready.load(Ordering::Acquire) || self.try_steal_self() {
             self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take()
         } else {
             let _zone = larp_tracy::zone_fine!("encode: wait chunk");
@@ -483,6 +537,7 @@ struct Job {
 
 struct EncodePool {
     queue: Mutex<VecDeque<Job>>,
+    queued: std::sync::atomic::AtomicUsize,
     cv: Condvar,
 }
 
@@ -493,6 +548,7 @@ fn pool() -> &'static Arc<EncodePool> {
         let workers = config().workers.max(1);
         let shared = Arc::new(EncodePool {
             queue: Mutex::new(VecDeque::with_capacity(32)),
+            queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
         });
         for i in 0..workers {
@@ -513,6 +569,7 @@ fn worker_loop(pool: &EncodePool) {
             let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some(job) = q.pop_front() {
+                    pool.queued.store(q.len(), Ordering::Release);
                     break job;
                 }
                 q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -531,6 +588,7 @@ fn dispatch_chunk(chunk: Box<EncodeChunk>) -> ChunkHandle {
     {
         let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.push_back(Job { chunk, slot });
+        p.queued.store(q.len(), Ordering::Release);
     }
     p.cv.notify_one();
     let n = CHUNKS_DISPATCHED.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1260,5 +1318,44 @@ mod tests {
             "EncodeOp grew unexpectedly large: {} bytes",
             std::mem::size_of::<EncodeOp>()
         );
+    }
+
+    #[test]
+    fn try_steal_self_claims_queued_chunk_and_skips_in_flight() {
+        fn dummy_runner(_chunk: &EncodeChunk) -> EncodedChunk {
+            EncodedChunk { hosts: Vec::new(), state: State::default() }
+        }
+        let local_pool = EncodePool {
+            queue: Mutex::new(VecDeque::new()),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            cv: Condvar::new(),
+        };
+        let mut c0 = take_recycled_chunk();
+        c0.title_list = 0x2000;
+        let mut c1 = take_recycled_chunk();
+        c1.title_list = 0x2001;
+        let s0 = ChunkSlot::take_or_new();
+        let s1 = ChunkSlot::take_or_new();
+        let h0 = ChunkHandle { slot: Arc::clone(&s0) };
+        let h1 = ChunkHandle { slot: Arc::clone(&s1) };
+        {
+            let mut q = local_pool.queue.lock().unwrap();
+            q.push_back(Job { chunk: c0, slot: s0 });
+            q.push_back(Job { chunk: c1, slot: s1 });
+            local_pool.queued.store(q.len(), Ordering::Release);
+        }
+        // Steal the second queued chunk first (matching batch steal of tail chunks).
+        assert!(h1.try_steal_from(&local_pool, dummy_runner));
+        assert!(h1.is_ready());
+        assert_eq!(local_pool.queued.load(Ordering::Acquire), 1);
+        // Second steal attempt on already-ready chunk is a no-op.
+        assert!(!h1.try_steal_from(&local_pool, dummy_runner));
+        // Steal the first chunk too; queue becomes empty.
+        assert!(h0.try_steal_from(&local_pool, dummy_runner));
+        assert!(h0.is_ready());
+        assert_eq!(local_pool.queued.load(Ordering::Acquire), 0);
+        // Both handles resolve immediately without blocking.
+        assert!(h0.wait().is_some());
+        assert!(h1.wait().is_some());
     }
 }
