@@ -630,10 +630,23 @@ impl Layout {
         };
         let slices = d.depth.next_multiple_of(block[2]);
         let three_d = d.dimension == Dimension::Tex3d;
-        // Mip depths placed by a thick layout (thin ones store depth as
-        // slices).
-        let mip_depth = |i: u32| if thick { padded_dim(d.depth, i, 1) } else { 1 };
+        let addressable = !d.swizzle.xor() && d.samples == 1;
+        let (pattern, tile_plan) = if addressable {
+            let kind = if thick {
+                2
+            } else {
+                usize::from(d.swizzle.display())
+            };
+            let (pat, plan) = cached_pattern(kind, element_log2, block_log2);
+            let plan = plan.filter(|p| p.y_local.len() == block[1] as usize && pat[0].len() == block[0] as usize);
+            (pat, plan)
+        } else {
+            ([&[] as &[u32], &[], &[]], None)
+        };
         let depth_of = |i: u32| if three_d { dim(d.depth, i, 1) } else { 1 };
+        // A thick mip occupies whole depth groups, also in the shared tail.
+        // Its groups are separated by the stride of the entire chain.
+        let depth_pitch = |i| if thick { depth_of(i).next_multiple_of(block[2]) } else { 1 };
         let (width, height) = (|i| dim(d.width, i, d.block), |i| dim(d.height, i, d.block));
         let padded = |i| (padded_dim(d.width, i, d.block), padded_dim(d.height, i, d.block));
         let mut mips = Vec::with_capacity(d.mips as usize);
@@ -695,7 +708,6 @@ impl Layout {
                 }
                 let pitch = w.next_multiple_of(block[0]);
                 let rows = h.next_multiple_of(block[1]);
-                let depth = mip_depth(i).next_multiple_of(block[2]);
                 let one = u64::from(pitch) * u64::from(rows) * bpe;
                 slice_size += one;
                 sizes.push(one * u64::from(block[2]));
@@ -705,7 +717,7 @@ impl Layout {
                     depth: depth_of(i),
                     pitch,
                     rows,
-                    depth_pitch: if three_d { depth } else { 1 },
+                    depth_pitch: depth_pitch(i),
                     offset: 0,
                     tail: None,
                 });
@@ -740,22 +752,31 @@ impl Layout {
                         x >>= 1;
                     }
                 }
+                let tx = x * micro[0];
+                let ty = y * micro[1];
+                let tail_offset = if thick {
+                    if !pattern[0].is_empty() {
+                        pattern[0][tx as usize] | pattern[1][ty as usize] | pattern[2][0]
+                    } else {
+                        (0..6)
+                            .map(|b| (((y >> b) & 1) << (8 + 3 * b)) | (((x >> b) & 1) << (9 + 3 * b)))
+                            .sum()
+                    }
+                } else {
+                    offset
+                };
                 mips.push(Mip {
                     width: width(i),
                     height: height(i),
                     depth: depth_of(i),
                     pitch,
                     rows,
-                    depth_pitch: if thick {
-                        mip_depth(i).next_multiple_of(BLOCK_256_3D[element_log2 as usize][2])
-                    } else {
-                        1
-                    },
+                    depth_pitch: depth_pitch(i),
                     offset: 0,
                     tail: Some(Tail {
-                        offset,
-                        x: x * micro[0],
-                        y: y * micro[1],
+                        offset: tail_offset,
+                        x: tx,
+                        y: ty,
                     }),
                 });
                 pitch = (pitch >> 1).max(micro[0]);
@@ -766,19 +787,6 @@ impl Layout {
         let slab = if thick { u64::from(block[2]) } else { 1 };
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
-        let addressable = !d.swizzle.xor() && d.samples == 1;
-        let (pattern, tile_plan) = if addressable {
-            let kind = if thick {
-                2
-            } else {
-                usize::from(d.swizzle.display())
-            };
-            let (pat, plan) = cached_pattern(kind, element_log2, block_log2);
-            let plan = plan.filter(|p| p.y_local.len() == block[1] as usize && pat[0].len() == block[0] as usize);
-            (pat, plan)
-        } else {
-            ([&[] as &[u32], &[], &[]], None)
-        };
         Layout {
             desc: d,
             block,
@@ -3005,5 +3013,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Independent GFX10 AddrLib vectors (AMD PAL c5e80007, Navi 21,
+    // Addr2ComputeSurfaceAddrFromCoord). Coordinates are in elements,
+    // including the 4x4 BC5 blocks. Seed guest bytes at the oracle offsets
+    // so mutually inverse bugs in tile and detile cannot hide the error.
+    #[test]
+    fn thick_4kb_volume_pal_addresses_and_copies() {
+        let r8 = [
+            (0, 0, 0, 0, 8192),
+            (0, 0, 0, 16, 32768),
+            (0, 31, 31, 31, 49151),
+            (1, 0, 0, 0, 4096),
+            (2, 0, 0, 0, 2048),
+        ];
+        let bc5 = [
+            (0, 0, 0, 0, 45056),
+            (0, 0, 0, 8, 221184),
+            (0, 31, 31, 127, 2818032),
+            (1, 0, 0, 8, 188416),
+            (1, 15, 15, 63, 1277936),
+            (2, 0, 0, 8, 180224),
+            (2, 7, 7, 31, 540656),
+            (3, 0, 0, 0, 2048),
+            (3, 0, 0, 8, 178176),
+            (3, 3, 3, 15, 180208),
+        ];
+        for (n, format, levels, groups, stride, tail, vectors) in [
+            (32, 61, 6, 2, 24576, 2, r8.as_slice()),
+            (128, 83, 8, 16, 176128, 3, bc5.as_slice()),
+        ] {
+            let tex = Texture::new(&TextureDesc {
+                dimension: Dimension::Tex3d,
+                width: n,
+                height: n,
+                depth_or_array: n,
+                mips: levels,
+                format,
+                samples: 1,
+                swizzle: Swizzle::SW_4KB_S,
+            })
+            .unwrap();
+            let l = &tex.planes[0].layout;
+            assert_eq!((l.slices, l.slice_size, l.first_tail_mip), (groups, stride, tail));
+            assert_eq!(tex.size, u64::from(groups) * stride);
+            let bpe = l.desc.element_bytes as usize;
+            let mut tiled = vec![0; tex.size as usize];
+            for (i, &(mip, x, y, z, addr)) in vectors.iter().enumerate() {
+                assert_eq!(l.offset(mip, x, y, z), Ok(addr));
+                tiled[addr as usize..][..bpe].fill((i + 1) as u8);
+            }
+            let mut back = vec![0; tiled.len()];
+            for mip in 0..levels {
+                let m = &l.mips[mip as usize];
+                let row = m.width as usize * bpe;
+                let plane = m.height as usize * row;
+                let mut expected = vec![0; plane * m.depth as usize];
+                for (i, &(level, x, y, z, _)) in vectors.iter().enumerate() {
+                    if mip == level {
+                        let at = z as usize * plane + y as usize * row + x as usize * bpe;
+                        expected[at..][..bpe].fill((i + 1) as u8);
+                    }
+                }
+                let mut linear = vec![0; expected.len()];
+                l.detile(&tiled, mip, 0, &mut linear, row, plane).unwrap();
+                assert!(linear == expected, "detile format {format} mip {mip}");
+                l.tile(&mut back, mip, 0, &expected, row, plane).unwrap();
+            }
+            assert!(back == tiled, "tile format {format}");
+        }
+    }
+
+    #[test]
+    fn thick_3d_mip_chain_repeats_per_group_and_round_trips() {
+        let tex = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex3d,
+            width: 128,
+            height: 128,
+            depth_or_array: 64,
+            mips: 8,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let l = &tex.planes[0].layout;
+        assert!(l.thick);
+        assert_eq!(l.block, [32, 32, 16]);
+        assert_eq!(l.first_tail_mip, 3);
+        assert_eq!(l.mips[2].offset, 64 * 1024);
+        assert_eq!(l.mips[1].offset, 128 * 1024);
+        assert_eq!(l.mips[0].offset, 384 * 1024);
+        assert_eq!(l.slice_size, 1408 * 1024);
+        assert_eq!(l.size, 5632 * 1024);
+        assert_eq!(l.offset(0, 0, 0, 16), Ok(1792 * 1024));
+        for mip in 0..l.mips.len() as u32 {
+            let m = &l.mips[mip as usize];
+            if let Some(t) = m.tail {
+                assert_eq!(u64::from(t.offset), l.offset(mip, 0, 0, 0).unwrap());
+            } else {
+                let end = m.offset
+                    + u64::from(m.pitch) * u64::from(m.rows) * u64::from(l.block[2]) * 4;
+                assert!(end <= l.slice_size);
+            }
+        }
+    }
+
+    #[test]
+    fn thick_3d_tall_tail_spans_four_groups() {
+        let tex = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex3d,
+            width: 16,
+            height: 16,
+            depth_or_array: 64,
+            mips: 7,
+            format: 28,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap();
+        let l = &tex.planes[0].layout;
+        assert_eq!(l.first_tail_mip, 0);
+        assert_eq!((l.slice_size, l.size), (65536, 262144));
+        assert_eq!(l.offset(0, 0, 0, 16), Ok(98304));
+        assert_eq!(l.offset(1, 0, 0, 16), Ok(81920));
     }
 }

@@ -753,9 +753,9 @@ fn submit_worker(lane: &'static SubmitLane) {
                 }
             }
             SubmitJob::Present { scene, over, frame } => {
-                let reflex = crate::reflex::present_begin();
+                let reflex = crate::reflex::presentation();
                 if ahead::on() {
-                    ahead::present_number(reflex);
+                    ahead::present_number(reflex.id());
                 }
                 // Submits `execute_present_copy` (~40 us) on `larp-submit` and
                 // offloads `DXGI::Present()` + `Meter::frame()` + `ON_PRESENT`
@@ -2317,12 +2317,11 @@ extern "system" fn present(
             if can_async_present && enqueue_present(scene.clone(), over.clone(), frame) {
                 return S_OK;
             }
-            let reflex = crate::reflex::present_begin();
+            let reflex = crate::reflex::presentation();
             if ahead::on() {
-                ahead::present_number(reflex);
+                ahead::present_number(reflex.id());
             }
-            let shown = host.present(&scene, &over, frame);
-            crate::reflex::present_end(reflex);
+            let shown = host.present(&scene, &over, frame, reflex);
             #[cfg(feature = "diagnostics")]
             blinks(frame, scene_res, shown);
             #[cfg(not(feature = "diagnostics"))]

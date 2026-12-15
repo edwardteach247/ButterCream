@@ -101,6 +101,7 @@ use windows::core::Interface;
 use crate::dlss::{Map, Params, succeeded};
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
+use crate::reflex::Presentation;
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
@@ -154,6 +155,14 @@ const GENERATORS: usize = 5;
 impl Generator {
     const ALL: [Generator; GENERATORS] =
         [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto, Generator::Skodar];
+
+    // MVFG scatters one key per motion texel; the vendor contexts take the depth grid (`#6863`).
+    fn input_size(self, render: [u32; 2], vectors_size: [u32; 2]) -> [u32; 2] {
+        match self {
+            Generator::Mvfg => vectors_size,
+            Generator::Dlss | Generator::Fsr | Generator::Ditto | Generator::Skodar => render,
+        }
+    }
 
     fn index(self) -> usize {
         self as usize
@@ -832,6 +841,12 @@ struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
+fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
+    [render, vectors].into_iter().zip(made_for).all(|(size, (width, height, _))| {
+        !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height
+    })
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
@@ -1099,7 +1114,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     PENDING_ANY.store(true, Relaxed);
 }
 
-fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
+/// Remove only the dispatch recorded on this list.
+pub(super) fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
     let index = pending.iter().position(|(key, _)| *key == list)?;
     Some(pending.remove(index).1)
 }
@@ -1672,7 +1688,7 @@ pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
     if let Some((_, shown)) = p.waiting.pop_front() {
         p.anchor = None;
         let before = p.sent;
-        p.show(host, shown);
+        p.show(host, shown, None);
         if p.sent > before {
             p.mid.push_observe(p.sent, false, true);
         }
@@ -1727,11 +1743,16 @@ impl Presenting {
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        self.run_inner(host, false, record)
+        self.run_inner(host, false, None, record)
     }
 
-    fn run_on_present_queue(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        self.run_inner(host, crate::host::presentq::present_live(), record)
+    fn run_on_present_queue(
+        &mut self,
+        host: &Host,
+        reflex: Option<&mut Presentation<'_>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> bool {
+        self.run_inner(host, crate::host::presentq::present_live(), reflex, record)
     }
 
     fn run_beside(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
@@ -1815,7 +1836,13 @@ impl Presenting {
         }
     }
 
-    fn run_inner(&mut self, host: &Host, on_present_queue: bool, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    fn run_inner(
+        &mut self,
+        host: &Host,
+        on_present_queue: bool,
+        reflex: Option<&mut Presentation<'_>>,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> bool {
         let finished = crate::host::fence_completed_value(&self.fence);
         self.retiring.retain(|(value, _)| *value > finished);
         let beside_wait = self.beside.as_ref().map_or(0, |b| b.sent);
@@ -1858,12 +1885,15 @@ impl Presenting {
                         crate::host::presentq::wait_present_fence(host, &self.fence, beside_wait)?;
                     }
                     crate::host::presentq::execute_present_list(host, &own.list, Some((&self.fence, self.sent + 1)), false)?;
+                    if let Some(frame) = reflex {
+                        frame.submitted();
+                    }
                     Ok(())
                 } else {
                     if beside_wait > finished {
                         host.wait_graphics_fence(&self.fence, beside_wait)?;
                     }
-                    host.run_own(&own.list, &self.fence, self.sent + 1)
+                    host.run_own(&own.list, &self.fence, self.sent + 1, reflex)
                 }
             })()
         };
@@ -1892,7 +1922,7 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
+    fn show(&mut self, host: &Host, shown: Shown, mut reflex: Option<&mut Presentation<'_>>) {
         let Some(pictures) = self.pictures.clone() else { return };
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1931,7 +1961,7 @@ impl Presenting {
         }
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run_on_present_queue(host, |list| {
+        let ran = self.run_on_present_queue(host, reflex.as_deref_mut(), |list| {
             for pic in &to_settle {
                 settle_pictures(list, pic);
             }
@@ -2003,11 +2033,11 @@ impl Presenting {
         }
         if ran {
             crate::host::presentq::handed(D3D12_RESOURCE_STATE_PRESENT);
-            self.present(host);
+            self.present(host, reflex);
         }
     }
 
-    fn present(&self, host: &Host) {
+    fn present(&self, host: &Host, reflex: Option<&mut Presentation<'_>>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         if matches!(self.feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_))) {
             crate::antilag::before_fg_present(&self.swap_chain);
@@ -2016,7 +2046,7 @@ impl Presenting {
         crate::framecap::pace(false, false);
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         let (interval, flags) = crate::host::present_args();
-        let took = crate::host::presented(unsafe { self.swap_chain.Present(interval, flags) });
+        let took = crate::host::presented(host.present_swap_chain_args(&self.swap_chain, interval, flags, reflex));
         crate::host::presentq::after_present(host);
         if took {
             PRESENTED.fetch_add(1, Relaxed);
@@ -2036,7 +2066,7 @@ impl Presenting {
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
+                    self.show(host, Shown::Kept, None);
                     showed_late = true;
                 }
             }
@@ -2176,13 +2206,8 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        // MVFG can allocate scaled depth on its first generation; report memory after recording (`#6863`).
+        Of::Mvfg(_) => {}
     }
     Some(Feature { of, made_for: made })
 }
@@ -2474,12 +2499,8 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    reflex: &mut Presentation<'_>,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
     if crate::xefg::presents() {
         return false;
@@ -2487,7 +2508,18 @@ pub(crate) fn present(
     let target = wanted();
     // Skodar: Streamline's swap chain makes, shows and paces the frames at the caller's present.
     if target.0 == Generator::Skodar {
-        return present_skodar(host, swap_chain, shown, over, hudless.as_ref(), window, format, plain, target.1);
+        return present_skodar(
+            host,
+            swap_chain,
+            shown,
+            over,
+            hudless.as_ref(),
+            window,
+            format,
+            plain,
+            target.1,
+            reflex,
+        );
     }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -2525,6 +2557,9 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2560,7 +2595,7 @@ pub(crate) fn present(
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: generator.input_size(inputs.render, inputs.vectors_size),
         flags: match generator {
             Generator::Dlss | Generator::Mvfg | Generator::Skodar => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -2615,6 +2650,7 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
     let mut deferred_fsr = false;
+    let mut replaced_history = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2776,13 +2812,17 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
+                            render: feature.made_for.render,
+                            depth_size: inputs.render,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(old) => replaced_history = old,
+                            Err(why) => failure = Some(why),
+                        }
                         if let (None, Some(bare)) = (&failure, bare) {
                             if let Err(why) =
                                 crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
@@ -2891,8 +2931,21 @@ pub(crate) fn present(
     }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    if let Some(old) = replaced_history {
+        p.retire(Box::new(old));
+    }
     match made {
         Some(Some(new)) => {
+            if let Of::Mvfg(context) = &new.of {
+                let [w, h] = new.made_for.render;
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    render = format_args!("{w}x{h}"),
+                    card_memory_mb = context.memory() / (1 << 20),
+                    generated_each = generated_each(),
+                    "MVFG frame generation: context made"
+                );
+            }
             if let Some(old) = p.feature.replace(new) {
                 p.retire(Box::new(old));
             }
@@ -2926,7 +2979,7 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept);
+        p.show(host, Shown::Kept, Some(reflex));
         return true;
     }
     p.failures = 0;
@@ -2938,7 +2991,7 @@ pub(crate) fn present(
     // presented the previous real frame. Queue the rest in either case.
     let before = p.sent;
     if !late {
-        p.show(host, Shown::Generated(0));
+        p.show(host, Shown::Generated(0), Some(reflex));
     }
     if midframe_on() {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
@@ -3090,6 +3143,7 @@ fn present_skodar(
     format: DXGI_FORMAT,
     plain: bool,
     wanted: u32,
+    reflex: &mut Presentation<'_>,
 ) -> bool {
     let _zone = larp_tracy::zone!("frame generation: Skodar present");
     TITLE_FRAMES.fetch_add(1, Relaxed);
@@ -3140,7 +3194,7 @@ fn present_skodar(
         vectors_jittered: i.vectors_jittered,
     });
     let on = crate::skodar::present(
-        crate::reflex::presenting(),
+        reflex.pin(),
         frame.as_ref(),
         window,
         crate::host::swap_chain_buffer_count(),
@@ -3365,7 +3419,7 @@ fn pacer() {
                         if skipped != 0 { DROPPED.fetch_add(skipped, Relaxed); }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         let before = p.sent;
-                        p.show(host, shown);
+                        p.show(host, shown, None);
                         if midframe_on() {
                             MIDFRAME_TARGET.store(0, Release);
                             if p.sent > before {
@@ -3502,15 +3556,31 @@ impl View {
 }
 
 /// The inputs of the frame last submitted, taken (each frame's once), for
-/// Streamline's frame generation; `None` without one or without a usable
-/// camera.
-pub(crate) fn for_streamline() -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+/// Streamline's frame generation. Consume the frame even with generation off (`#6869`).
+pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+    take_streamline_frame(enabled, &SUBMITTED, &SL_EARLIER, streamline_frame)
+}
+
+/// Take this present's submission once, even if it cannot be tagged.
+pub(super) fn take_streamline_frame<I, C, F>(
+    enabled: bool,
+    submitted: &Mutex<Option<I>>,
+    earlier: &Mutex<Option<C>>,
+    make_frame: impl FnOnce(I) -> Option<F>,
+) -> Option<F> {
+    let inputs = held(submitted).take();
+    let frame = inputs.filter(|_| enabled).and_then(make_frame);
+    if frame.is_none() {
+        *held(earlier) = None;
+    }
+    frame
+}
+
+fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
     let recorded = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs));
     let camera = recorded.is_some();
     let Some(view) = recorded.or_else(|| View::projection_only(&inputs)) else {
         NO_CAMERA.fetch_add(1, Relaxed);
-        *held(&SL_EARLIER) = None;
         return None;
     };
     let mut earlier_slot = held(&SL_EARLIER);
@@ -3534,6 +3604,23 @@ pub(crate) fn for_streamline() -> Option<ForStreamline> {
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_context_matches_the_motion_grid_for_both_vector_resolutions() {
+    let render = [1280, 720];
+    let display = [1920, 1080];
+    assert_eq!(Generator::Mvfg.input_size(render, render), render);
+    assert_eq!(Generator::Mvfg.input_size(render, display), display);
+    for generator in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+        assert_eq!(generator.input_size(render, display), render);
+    }
+    let copies = [(1280, 720, 0), (1920, 1080, 0)];
+    assert!(input_sizes_fit(render, display, copies));
+    assert!(!input_sizes_fit(display, display, copies));
+    assert!(!input_sizes_fit(render, [1920, 1081], copies));
+    assert!(!input_sizes_fit(render, [0, 1080], copies));
 }
 
 impl ForStreamline {

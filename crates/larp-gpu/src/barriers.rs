@@ -1819,8 +1819,18 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
 
 /// Whether barrier range `sub` covers subresource `subresource` (by its
 /// index) of a texture of `shape` (`[mips, slices, planes]`).
-fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
-    let [mips, slices, _] = shape;
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    if mips == 0
+        || slices == 0
+        || planes == 0
+        || mips
+            .checked_mul(slices)
+            .and_then(|n| n.checked_mul(planes))
+            .is_none_or(|total| subresource >= total)
+    {
+        return false;
+    }
     if sub[1] == 0 {
         return sub[0] == u32::MAX || sub[0] == subresource;
     }

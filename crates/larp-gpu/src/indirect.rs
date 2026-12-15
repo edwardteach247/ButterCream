@@ -769,6 +769,7 @@ pub(crate) enum Bound {
 /// (Atlas Loom C53). By hash, in order.
 const OVER: &[(&str, OverKind)] = &[
     ("0ea6fac38d096770", OverKind::ByContent),          // DenoiseShadowMaskLDSPacked: by content
+    ("0f303afc7d91c03a", OverKind::ByContent),          // TrailMapBlitBlurCombineFade: 65,536 groups during world entry
     ("1f1fbd86759b3da2", OverKind::Tile8x8),            // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     ("2dc364df5d3278b8", OverKind::FinalGather16x16x8), // FinalGather_0_1_1_0: 115,200 at 1440p
     ("34992f2b65a789a5", OverKind::Tile8x8),            // TemporalResolve1_Alpha: 129,600 at 2160p
@@ -2120,6 +2121,13 @@ mod tests {
         assert_eq!(SPLIT, 8);
         assert!(u64::from(SPLIT) * u64::from(PART) >= 524_280);
         assert_eq!(u64::from(SPLIT) * PART_BYTES, 96);
+    }
+
+    #[test]
+    fn trail_map_runs_the_last_group_in_a_second_dispatch() {
+        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0));
+        assert_eq!(bounded_at("0f303afc7d91c03a", false, false), None);
+        assert_eq!(bounded_at("0f303afc7d91c03b", false, false), Some(Bound::Unread));
     }
 
     #[test]
