@@ -285,9 +285,9 @@ pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
 const STUBS_LEN: usize = 64 * 1024;
 
 #[cfg(windows)]
-fn alloc_near_exec(near_addr: usize) -> Option<usize> {
+fn alloc_near_rw(near_addr: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
     };
     const STEP: usize = 64 * 1024;
     const LIMIT: usize = 0x7000_0000;
@@ -298,13 +298,14 @@ fn alloc_near_exec(near_addr: usize) -> Option<usize> {
             if cand < 0x10000 {
                 continue;
             }
-            // SAFETY: reserving a fresh RWX stub page near `near_addr`.
+            // SAFETY: reserving a fresh RW stub page near `near_addr`; `DetourPool::seal()`
+            // transitions it to `PAGE_EXECUTE_READ` + `FlushInstructionCache` before title threads run.
             let ptr = unsafe {
                 VirtualAlloc(
                     cand as *const _,
                     STUBS_LEN,
                     MEM_RESERVE | MEM_COMMIT,
-                    PAGE_EXECUTE_READWRITE,
+                    PAGE_READWRITE,
                 )
             };
             if !ptr.is_null() {
@@ -348,7 +349,7 @@ pub(crate) struct DetourPool {
 #[cfg(windows)]
 impl DetourPool {
     pub(crate) fn new(near_addr: usize) -> Option<Self> {
-        Some(Self { base: alloc_near_exec(near_addr)?, used: 0 })
+        Some(Self { base: alloc_near_rw(near_addr)?, used: 0 })
     }
 
     pub(crate) fn emit_tail_jump(&mut self, replacement: usize) -> Option<usize> {
@@ -360,12 +361,28 @@ impl DetourPool {
         let addr = self.base + self.used;
         unsafe {
             std::ptr::copy_nonoverlapping(stub.as_ptr(), addr as *mut u8, stub.len());
-            use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            FlushInstructionCache(GetCurrentProcess(), addr as *const _, stub.len());
         }
         self.used += align_len;
         Some(addr)
+    }
+
+    /// Transitions the detour stub pool from `PAGE_READWRITE` to `PAGE_EXECUTE_READ`
+    /// and flushes the instruction cache once all detours have been emitted (Wave C.3, W^X).
+    pub(crate) fn seal(&self) {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut old = 0u32;
+        // SAFETY: `self.base..self.base + STUBS_LEN` is our RW allocation; no title threads run yet.
+        unsafe {
+            let ok = VirtualProtect(self.base as *const _, STUBS_LEN, PAGE_EXECUTE_READ, &mut old);
+            if ok == 0 {
+                tracing::warn!("larp-recomp: VirtualProtect(PAGE_EXECUTE_READ) on DetourPool failed");
+            }
+            if self.used > 0 {
+                FlushInstructionCache(GetCurrentProcess(), self.base as *const _, self.used);
+            }
+        }
     }
 }
 
@@ -437,6 +454,7 @@ pub unsafe fn apply_asked(
     size: usize,
     cbv_min_align: u32,
     rootsize_learned: Option<render::RootSizeLearnedFn>,
+    wait_semaphores_info: Option<(usize, u8)>,
 ) -> Applied {
     let cfg = Config::from_env();
     if !cfg.any() {
@@ -456,7 +474,7 @@ pub unsafe fn apply_asked(
         applied.ring_entries_owned = entries_owned;
     }
     if cfg.sync {
-        applied.sync_replaced = unsafe { sync::apply(base, size, &mut pool) };
+        applied.sync_replaced = unsafe { sync::apply(base, size, &mut pool, wait_semaphores_info) };
     }
     if cfg.render {
         applied.render_replaced = unsafe { render::apply(base, size, &mut pool, rootsize_learned) };
@@ -482,6 +500,7 @@ pub unsafe fn apply_asked(
     if cfg.stream_gc {
         applied.stream_gc_replaced = unsafe { stream_gc::apply(base, size, &mut pool) };
     }
+    pool.seal();
     tracing::info!(
         total = applied.total(),
         ring = applied.ring_replaced,
@@ -494,7 +513,7 @@ pub unsafe fn apply_asked(
         core_rt = applied.core_rt_replaced,
         jobs = applied.jobs_replaced,
         stream_gc = applied.stream_gc_replaced,
-        "larp-recomp: native Rust title functions installed (LARP_RECOMP=0 disables)"
+        "larp-recomp: native Rust title functions installed (W^X RX slab, LARP_RECOMP=0 disables)"
     );
     applied
 }

@@ -167,19 +167,31 @@ unsafe fn lookup_shader_param_avx512(
     needle: u32,
 ) -> u8 {
     use std::arch::x86_64::{
-        __m512i, _MM_HINT_T0, _mm_prefetch, _mm512_and_si512, _mm512_loadu_si512,
-        _mm512_mask_cmpeq_epi32_mask, _mm512_maskz_loadu_epi32, _mm512_set1_epi32,
+        __m256i, __m512i, _MM_HINT_T0, _mm_prefetch, _mm256_and_si256, _mm256_castsi256_ps,
+        _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_movemask_ps, _mm256_set1_epi32,
+        _mm512_and_si512, _mm512_loadu_si512, _mm512_mask_cmpeq_epi32_mask, _mm512_set1_epi32,
     };
 
+    let target = needle << 2;
     let v_mask = _mm512_set1_epi32(!3u32 as i32);
-    let v_needle = _mm512_set1_epi32((needle << 2) as i32);
+    let v_needle = _mm512_set1_epi32(target as i32);
+    let v256_mask = _mm256_set1_epi32(!3u32 as i32);
+    let v256_needle = _mm256_set1_epi32(target as i32);
 
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
+    // Wave C.3 (uProf C-MID fix: `CPI=6.37`, `119.4` misaligned loads PTI!):
+    // - Software-pipeline the 3-level pointer chase (`array[i+2]`, `obj[i+1]+0xc98`, `table[i+1]`).
+    // - Avoid `_mm512_maskz_loadu_epi32` on short tables (`rem < 8`) which triggered
+    //   64B cache-line-splitting masked loads on Zen 4; use 256-bit AVX2 for `4..7` and
+    //   zero-split scalar loads for `1..3` pairs!
     unsafe {
         for i in 0..count {
+            if i + 2 < count {
+                _mm_prefetch((*array.add(i + 2)).cast(), _MM_HINT_T0);
+            }
             if i + 1 < count {
-                // Prefetch the next object's `+0xc98` table-pointer cache line.
-                _mm_prefetch((*(*array.add(i + 1))).add(0xc98).cast(), _MM_HINT_T0);
+                let next_obj = *(*array.add(i + 1));
+                _mm_prefetch(next_obj.add(0xc98).cast(), _MM_HINT_T0);
             }
             let obj = *(*array.add(i));
             let table = (obj.add(0xc98) as *const *const u8).read().add(8);
@@ -191,7 +203,7 @@ unsafe fn lookup_shader_param_avx512(
             let pairs = table.add(off) as *const u32;
             let mut j = 0usize;
             let mut matched = false;
-            // 2x8 = 16-pair unroll halves loop & branch overhead on larger tables.
+            // 2x8 = 16-pair unroll for large tables.
             while j + 16 <= n {
                 let p = pairs.add(j * 2);
                 let v0 = _mm512_loadu_si512(p as *const __m512i);
@@ -224,20 +236,31 @@ unsafe fn lookup_shader_param_avx512(
                 }
                 j += 8;
             }
-            if !matched && j < n {
-                let rem = n - j; // 1..=7 pairs -> 2..=14 dwords
-                let load_mask = ((1u32 << (rem * 2)) - 1) as u16;
-                let key_mask = load_mask & 0x5555;
+            if !matched && j + 4 <= n {
                 let p = pairs.add(j * 2);
-                // Fault-suppressing masked load never reads past `pairs[2 * n]`.
-                let v = _mm512_maskz_loadu_epi32(load_mask, p.cast());
-                let hit = _mm512_mask_cmpeq_epi32_mask(key_mask, _mm512_and_si512(v, v_mask), v_needle);
+                let v = _mm256_loadu_si256(p as *const __m256i);
+                let eq = _mm256_cmpeq_epi32(_mm256_and_si256(v, v256_mask), v256_needle);
+                let hit = (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32) & 0x55;
                 if hit != 0 {
                     let lane = hit.trailing_zeros() as usize;
                     let packed = p.add(lane).read();
                     if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
                         return 1;
                     }
+                    matched = true;
+                }
+                j += 4;
+            }
+            if !matched {
+                while j < n {
+                    let packed = pairs.add(j * 2).read();
+                    if (packed & !3u32) == target {
+                        if (packed & 3) == 0 && pairs.add(j * 2 + 1).read() != u32::MAX {
+                            return 1;
+                        }
+                        break;
+                    }
+                    j += 1;
                 }
             }
         }

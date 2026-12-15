@@ -493,10 +493,72 @@ struct Held {
     left: Option<(usize, usize)>,
 }
 
-/// Per context (its page state's address): the page it kept at its last
-/// keep-enqueue of the graphics queue and its cursor there, which is that
-/// page's mark until the page is released.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// Lock-free per-context cache-line-aligned slot storing `(cmdbuf, memory, cursor)`
+/// replacing the global `LAST_KEPT: Mutex<BTreeMap>` (Wave C.3).
+/// Each `cmdbuf` belongs to a single render context; 64 fixed slots cover up to 24
+/// render contexts with zero mutex acquisitions and zero heap allocations (fallback
+/// map handles any overflow >64 distinct contexts).
+#[repr(align(64))]
+struct LastKeptSlot {
+    cmdbuf: AtomicUsize,
+    memory: AtomicUsize,
+    cursor: AtomicUsize,
+}
+
+const LAST_KEPT_SLOTS: usize = 64;
+static LAST_KEPT_FAST: [LastKeptSlot; LAST_KEPT_SLOTS] = [const {
+    LastKeptSlot {
+        cmdbuf: AtomicUsize::new(0),
+        memory: AtomicUsize::new(0),
+        cursor: AtomicUsize::new(0),
+    }
+}; LAST_KEPT_SLOTS];
+static LAST_KEPT_OVERFLOW: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+/// Lock-free swap of `(memory, cursor)` for `cmdbuf` (`None` clears the entry).
+fn last_kept_swap(cmdbuf: usize, next: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    if cmdbuf != 0 {
+        let start = ((cmdbuf >> 6) ^ (cmdbuf >> 14)) & (LAST_KEPT_SLOTS - 1);
+        for probe in 0..LAST_KEPT_SLOTS {
+            let slot = &LAST_KEPT_FAST[(start + probe) & (LAST_KEPT_SLOTS - 1)];
+            let owner = slot.cmdbuf.load(Ordering::Acquire);
+            if owner == cmdbuf {
+                let prev_mem = slot.memory.load(Ordering::Relaxed);
+                let prev_cur = slot.cursor.load(Ordering::Relaxed);
+                let (new_mem, new_cur) = next.unwrap_or((0, 0));
+                slot.memory.store(new_mem, Ordering::Relaxed);
+                slot.cursor.store(new_cur, Ordering::Release);
+                return (prev_mem != 0).then_some((prev_mem, prev_cur));
+            }
+            if owner == 0 {
+                let Some((new_mem, new_cur)) = next else {
+                    return None;
+                };
+                if slot
+                    .cmdbuf
+                    .compare_exchange(0, cmdbuf, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    slot.memory.store(new_mem, Ordering::Relaxed);
+                    slot.cursor.store(new_cur, Ordering::Release);
+                    return None;
+                }
+                if slot.cmdbuf.load(Ordering::Acquire) == cmdbuf {
+                    let prev_mem = slot.memory.load(Ordering::Relaxed);
+                    let prev_cur = slot.cursor.load(Ordering::Relaxed);
+                    slot.memory.store(new_mem, Ordering::Relaxed);
+                    slot.cursor.store(new_cur, Ordering::Release);
+                    return (prev_mem != 0).then_some((prev_mem, prev_cur));
+                }
+            }
+        }
+    }
+    let mut last = LAST_KEPT_OVERFLOW.lock().unwrap_or_else(PoisonError::into_inner);
+    match next {
+        Some(pair) => last.insert(cmdbuf, pair),
+        None => last.remove(&cmdbuf),
+    }
+}
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -701,13 +763,11 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(now) = now else {
-        last.remove(&keeping.cmdbuf);
+        let _ = last_kept_swap(keeping.cmdbuf, None);
         return Held::default();
     };
-    let before = last.insert(keeping.cmdbuf, (now.memory, now.cursor));
-    drop(last);
+    let before = last_kept_swap(keeping.cmdbuf, Some((now.memory, now.cursor)));
     if now.record == keeping.entry.record {
         let expected = trimmed(t, keeping.entry);
         if now.cursor < expected {
@@ -1551,6 +1611,14 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         let groups: usize = global(image + v.map + size_of::<u64>());
         let map_group = v.map_group;
         let unheld = |i: usize| -> Option<(usize, u32, usize)> {
+            #[cfg(target_arch = "x86_64")]
+            if i + 2 < count {
+                // Hide pointer-chase latency across the view-entry array.
+                std::arch::x86_64::_mm_prefetch(
+                    (entries + v.entry * (i + 2)) as *const i8,
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
             if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {

@@ -58,6 +58,11 @@ const FLUSH_STATE_FULL_RVA: usize = 0x003_2520;
 const CLEAR_SLOTS_PRE_RVA: usize = 0x4e8_aa10;
 
 const GFX_TABLE_FILL_RVA: usize = 0x4d9_efd0;
+const GFX_SRV_DIRTY_HELPER_RVA: usize = 0x4d9_f1f0;
+const GFX_CBV_DIRTY_HELPER_RVA: usize = 0x4d9_f500;
+const GFX_NULL_SRV_DESCS_RVA: usize = 0x75e_7540;
+const GFX_NULL_UAV_DESCS_RVA: usize = 0x75e_7570;
+const GFX_NULL_CBV_DESC_RVA: usize = 0x75e_7598;
 const CMP_TABLE_FILL_RVA: usize = 0x4ee_c8e0;
 
 const GFX_ENSURE_CMDLIST_RVA: usize = 0x018_8430;
@@ -805,6 +810,116 @@ unsafe fn emit_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_o
     }
 }
 
+type GfxDirtySlotHelperFn = unsafe extern "win64" fn(*mut u8, usize, *const u8, usize) -> *const u8;
+
+/// Native Rust inlined replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
+/// **Rank #5 exclusive guest hotspot** in Admin ETW C-MID!).
+///
+/// Verified instruction-for-instruction against `0x144D9EFD0..0x144D9F1F0`: copies
+/// 32-byte SRV (`[layout+0x0B]`), UAV (`[layout+0x0D]`), and CBV (`[layout+0x0F]`)
+/// descriptors straight into the bump-allocated descriptor table with zero guest
+/// call/ret/`vzeroupper` round-trips on the fast path.
+#[inline(always)]
+unsafe fn fill_gfx_table_native(
+    base: usize,
+    ring_ctx: *mut u8,
+    layout: *const u8,
+    dst: *mut u8,
+) {
+    // SAFETY: offsets verified directly against `0x144D9EFD0..0x144D9F1F0` disassembly.
+    unsafe {
+        let ctx = ring_ctx.sub(0x12780);
+        let mut entries = layout.add(0x18) as *const u32;
+
+        // 1. SRV entries (`[layout + 0x0B]`).
+        let n_srv = usize::from(*layout.add(0x0B));
+        if n_srv != 0 {
+            let srv_flags = ring_ctx.sub(0xC580) as *mut u16;
+            let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
+            let null_srvs = (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8;
+            for _ in 0..n_srv {
+                let e = *entries;
+                entries = entries.add(1);
+                let slot = (e & 0x7FF) as usize;
+                let flag_ptr = srv_flags.add(slot);
+                let view_ptr = srv_views.add(slot);
+                let flag_val = *flag_ptr;
+                let view = if flag_val != 0 {
+                    *flag_ptr = 0;
+                    let helper: GfxDirtySlotHelperFn =
+                        std::mem::transmute(base + GFX_SRV_DIRTY_HELPER_RVA);
+                    let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
+                    *view_ptr = updated;
+                    updated
+                } else {
+                    *view_ptr
+                };
+                let desc_ptr = if !view.is_null() {
+                    *(view.add(0x18) as *const *const u8)
+                } else {
+                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
+                    *null_srvs.add(kind)
+                };
+                let dst_off = ((e >> 11) & 0x7FE0) as usize;
+                std::ptr::copy_nonoverlapping(desc_ptr, dst.add(dst_off), 32);
+            }
+        }
+
+        // 2. UAV entries (`[layout + 0x0D]`).
+        let n_uav = usize::from(*layout.add(0x0D));
+        if n_uav != 0 {
+            let uav_views = ring_ctx.sub(0xEDC0) as *const *const u8;
+            let null_uavs = (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8;
+            for _ in 0..n_uav {
+                let e = *entries;
+                entries = entries.add(1);
+                let slot = (e & 0x7FF) as usize;
+                let view = *uav_views.add(slot);
+                let desc_ptr = if !view.is_null() {
+                    *(view.add(0x18) as *const *const u8)
+                } else {
+                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
+                    *null_uavs.add(kind)
+                };
+                let dst_off = ((e >> 11) & 0x7FE0) as usize;
+                std::ptr::copy_nonoverlapping(desc_ptr, dst.add(dst_off), 32);
+            }
+        }
+
+        // 3. CBV entries (`[layout + 0x0F]`).
+        let n_cbv = usize::from(*layout.add(0x0F));
+        if n_cbv != 0 {
+            let cbv_flags = ring_ctx.sub(0xB6C0) as *mut u16;
+            let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
+            let null_cbv = (base + GFX_NULL_CBV_DESC_RVA) as *const *const u8;
+            for k in 0..n_cbv {
+                let e = *entries.add(k);
+                let slot = (e & 0x7FF) as usize;
+                let flag_ptr = cbv_flags.add(slot);
+                let view_ptr = cbv_views.add(slot);
+                let flag_val = *flag_ptr;
+                let view = if flag_val != 0 {
+                    *flag_ptr = 0;
+                    let helper: GfxDirtySlotHelperFn =
+                        std::mem::transmute(base + GFX_CBV_DIRTY_HELPER_RVA);
+                    let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
+                    *view_ptr = updated;
+                    updated
+                } else {
+                    *view_ptr
+                };
+                let desc_ptr = if !view.is_null() {
+                    *(view.add(0x38) as *const *const u8)
+                } else {
+                    *null_cbv
+                };
+                let dst_off = ((e >> 11) & 0x7FE0) as usize;
+                std::ptr::copy_nonoverlapping(desc_ptr, dst.add(dst_off), 32);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base: usize) {
     let ring_off: usize = if IS_COMPUTE { 0x12300 } else { 0x12780 };
@@ -938,7 +1053,11 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
                                 let slow: RingAllocSlowFn = std::mem::transmute(base + alloc_slow_rva);
                                 cpu_ptr = slow(ring_ctx, bytes, stride);
                             }
-                            fill(ring_ctx, layout, cpu_ptr);
+                            if IS_COMPUTE {
+                                fill(ring_ctx, layout, cpu_ptr);
+                            } else {
+                                fill_gfx_table_native(base, ring_ctx, layout, cpu_ptr);
+                            }
                             (cpu_ptr as u64, layout as u64)
                         };
                         (ctx.add(cached_gpu_off + i * 8) as *mut u64).write(gpu_handle);
@@ -1231,7 +1350,6 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
         let force_rebind = (dirty & (1u64 << 16)) != 0;
 
         if use_bridge {
-            let fill: FillTableFn = std::mem::transmute(orig_fill);
             let mut batch = [DirectTableEntry::default(); 4];
             let mut batch_len = 0usize;
 
@@ -1260,7 +1378,7 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                         if cpu_ptr.is_null() {
                             cpu_ptr = alloc_gfx_ring_slow_cold(ring_ctx, bytes, stride, base);
                         }
-                        fill(ring_ctx, layout, cpu_ptr);
+                        fill_gfx_table_native(base, ring_ctx, layout, cpu_ptr);
                         (cpu_ptr as u64, layout as u64)
                     };
                     (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);

@@ -121,10 +121,10 @@ pub(crate) const RWLOCK_REL_SHARED_DIRECT_PROLOGUE: &[u8] = &[
     0xbf, 0xff, 0xff, 0xff,
 ];
 
-#[allow(dead_code)]
+/// First 13 bytes of `D3D12_WaitGfxFlushSyncSignal` (`+0x0037a50`), stopping cleanly
+/// BEFORE `+0x0037a5d` (`tag_index`) which `subrender.rs` patches for 8-10 workers (Wave C.3).
 pub(crate) const WAIT_GFX_FLUSH_PROLOGUE: &[u8] = &[
-    0x56, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8b,
-    0x00, 0x44, 0x0f, 0xb6, 0x90, 0x94, 0x12, 0x00, 0x00, 0x44, 0x8b, 0x09,
+    0x56, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x00,
 ];
 
 // ---------------------------------------------------------------------------
@@ -137,6 +137,10 @@ static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Cached `larp_loader::title_tls_index().unwrap_or(0)` populated once in `init_base`,
 /// eliminating `Option<u32>` sentinel checks on every critical-section lock/unlock.
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// Relocated `wait_semaphores` table address & first added worker index byte from
+/// `subrender::wait_semaphores_info()` (or stock `base + GFX_FLUSH_EVENT_TABLE_RVA`, 0).
+static WAIT_SEM_TABLE_ADDR: AtomicUsize = AtomicUsize::new(0);
+static WAIT_SEM_FIRST_ADDED: AtomicU32 = AtomicU32::new(0);
 
 // ---------------------------------------------------------------------------
 // 1. `vic_CriticalSectionLock` (`+0x4b40`).
@@ -988,11 +992,15 @@ type FlushWaitObjFn = unsafe extern "win64" fn(*mut u8, u32);
 
 pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, flag: u8) {
     let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified against `+0x0037a50`.
+    // SAFETY: verified against `+0x0037a50` + `subrender::tag_stub` (`+0x0037a5d`).
     unsafe {
         let tls = current_title_tls_block();
-        let thread_idx = tls.add(TLS_GFX_THREAD_IDX_OFFSET).read() as usize;
-        let signal_bit = ((thread_idx as u32) << 28).wrapping_add(0x1000_0000);
+        let mut thread_idx = tls.add(TLS_GFX_THREAD_IDX_OFFSET).read() as u32;
+        let first_added = WAIT_SEM_FIRST_ADDED.load(Relaxed);
+        if first_added != 0 && thread_idx >= first_added {
+            thread_idx = thread_idx.wrapping_sub(first_added - 5);
+        }
+        let signal_bit = (thread_idx << 28).wrapping_add(0x1000_0000);
         let word = &*(sync_ptr as *const AtomicU32);
         let mut cur = word.load(Relaxed);
         if mode != 0 {
@@ -1024,8 +1032,10 @@ pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, f
                 }
             }
         }
-        let table = (base + GFX_FLUSH_EVENT_TABLE_RVA) as *const *mut u8;
-        let event = table.add(thread_idx).read();
+        let table_addr = WAIT_SEM_TABLE_ADDR.load(Relaxed);
+        let table = (if table_addr != 0 { table_addr } else { base + GFX_FLUSH_EVENT_TABLE_RVA })
+            as *const *mut u8;
+        let event = table.add(thread_idx as usize).read();
         let wait_obj: FlushWaitObjFn = std::mem::transmute(base + GFX_FLUSH_WAIT_OBJ_RVA);
         wait_obj(event, 1);
     }
@@ -1106,8 +1116,20 @@ pub(crate) fn init_base(base: usize) {
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+pub(crate) unsafe fn apply(
+    base: usize,
+    size: usize,
+    pool: &mut super::DetourPool,
+    wait_semaphores_info: Option<(usize, u8)>,
+) -> usize {
     init_base(base);
+    if let Some((table_addr, first_added)) = wait_semaphores_info {
+        WAIT_SEM_TABLE_ADDR.store(table_addr, Relaxed);
+        WAIT_SEM_FIRST_ADDED.store(u32::from(first_added), Relaxed);
+    } else {
+        WAIT_SEM_TABLE_ADDR.store(base + GFX_FLUSH_EVENT_TABLE_RVA, Relaxed);
+        WAIT_SEM_FIRST_ADDED.store(0, Relaxed);
+    }
 
     let targets = [
         FunctionTarget {
@@ -1182,9 +1204,15 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: RWLOCK_REL_SHARED_DIRECT_PROLOGUE,
             replacement: recomp_rwlock_release_shared_direct as *const () as usize,
         },
-        // NOTE: `D3D12_WaitGfxFlushSyncSignal` (`+0x003_7a50`) is intentionally
-        // omitted because ButterCreme's 8-worker `subrender.rs` patches
-        // `+0x3_7A5D` (`tag_index`) and relocates `GFX_FLUSH_EVENT_TABLE`.
+        // Wave C.3: Now coexists cleanly with 8-10 worker `subrender.rs` via
+        // `wait_semaphores_info` (`WAIT_SEM_TABLE_ADDR` + `WAIT_SEM_FIRST_ADDED`)
+        // and 13-byte prologue stopping before `+0x3_7A5D` (`tag_index`).
+        FunctionTarget {
+            name: "D3D12_WaitGfxFlushSyncSignal",
+            offset: WAIT_GFX_FLUSH_RVA,
+            prologue: WAIT_GFX_FLUSH_PROLOGUE,
+            replacement: recomp_wait_gfx_flush_sync as *const () as usize,
+        },
     ];
 
     let mut replaced = 0usize;
