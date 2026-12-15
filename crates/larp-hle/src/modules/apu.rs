@@ -13,6 +13,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
@@ -227,15 +228,9 @@ struct ConnQueue {
     /// stream activation/deactivation avoids heap traffic on the audio thread.
     spare: Vec<Decoder>,
     spare_pcm: Vec<Vec<f32>>,
-    /// Commands queued (in-flight + ready-not-dequeued), per stream.
-    queued: Vec<u32>,
     results: VecDeque<ApuResult>,
     completed_oob: BTreeMap<u64, (ApuResult, bool)>,
-    next_seq: u64,
     next_publish: u64,
-    in_flight: usize,
-    commands: u32,
-    dequeued: u32,
 }
 
 struct ConnectionInner {
@@ -247,7 +242,16 @@ struct ConnectionInner {
     /// `XApuProcessType`, and the frames of each converted output.
     process: u32,
     chunk: usize,
-    handle_addr: std::sync::atomic::AtomicUsize,
+    handle_addr: AtomicUsize,
+    /// Wave B.4 (Wall V2-18): lock-free per-stream queued counts & sequence/result
+    /// counters eliminate `inner.queue` mutex acquisition from `XApuEnqueueCommand`,
+    /// `XApuGetResultCount`, and empty `XApuDequeueResult` polls!
+    queued: Box<[AtomicU32]>,
+    next_seq: AtomicU64,
+    commands: AtomicU32,
+    in_flight: AtomicUsize,
+    ready_count: AtomicU32,
+    dequeued: AtomicU32,
     streams: Vec<Mutex<StreamSlot>>,
     queue: Mutex<ConnQueue>,
     idle_cv: Condvar,
@@ -430,9 +434,11 @@ impl ConnectionInner {
     fn publish_result(&self, seq: u64, result: ApuResult, signal: bool) {
         let mut should_signal = false;
         let mut q = self.lock_queue();
+        let mut published = 0u32;
         if seq == q.next_publish {
             q.results.push_back(result);
             q.next_publish += 1;
+            published += 1;
             should_signal |= signal;
             loop {
                 let want = q.next_publish;
@@ -441,13 +447,18 @@ impl ConnectionInner {
                 };
                 q.results.push_back(res);
                 q.next_publish += 1;
+                published += 1;
                 should_signal |= sig;
             }
         } else {
             q.completed_oob.insert(seq, (result, signal));
         }
-        q.in_flight -= 1;
-        let idle = q.in_flight == 0;
+        if published > 0 {
+            self.ready_count.fetch_add(published, Ordering::Release);
+        }
+        // Decrement `in_flight` while holding `queue` so `wait_idle` never misses a notify.
+        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        let idle = prev == 1;
         drop(q);
         if should_signal && !self.event.is_null() {
             // SAFETY: our event, alive until `XApuDisconnect` waits for `in_flight == 0`.
@@ -476,7 +487,7 @@ impl ConnectionInner {
 
     fn wait_idle(&self) {
         let mut q = self.lock_queue();
-        while q.in_flight > 0 {
+        while self.in_flight.load(Ordering::Acquire) > 0 {
             q = self.idle_cv.wait(q).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -543,7 +554,13 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         process: input.process,
         chunk: input.frames_per_output as usize,
-        handle_addr: std::sync::atomic::AtomicUsize::new(0),
+        handle_addr: AtomicUsize::new(0),
+        queued: (0..streams).map(|_| AtomicU32::new(0)).collect(),
+        next_seq: AtomicU64::new(0),
+        commands: AtomicU32::new(0),
+        in_flight: AtomicUsize::new(0),
+        ready_count: AtomicU32::new(0),
+        dequeued: AtomicU32::new(0),
         streams: (0..streams)
             .map(|_| {
                 Mutex::new(StreamSlot {
@@ -556,14 +573,9 @@ pub extern "system" fn XApuConnect(
         queue: Mutex::new(ConnQueue {
             spare: Vec::with_capacity(streams),
             spare_pcm: Vec::with_capacity(streams),
-            queued: vec![0; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             completed_oob: BTreeMap::new(),
-            next_seq: 0,
             next_publish: 0,
-            in_flight: 0,
-            commands: 0,
-            dequeued: 0,
         }),
         idle_cv: Condvar::new(),
     });
@@ -634,18 +646,21 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         _ => return INVALID_COMMAND,
     };
-    let (seq, cmds_total) = {
-        let mut q = inner.lock_queue();
-        if q.queued[stream] >= inner.per_stream {
+    // Reserve a slot on `stream` lock-free (no `inner.queue` mutex acquisition!).
+    let q_atomic = &inner.queued[stream];
+    let mut cur = q_atomic.load(Ordering::Relaxed);
+    loop {
+        if cur >= inner.per_stream {
             return QUEUE_FULL;
         }
-        let seq = q.next_seq;
-        q.next_seq += 1;
-        q.queued[stream] += 1;
-        q.commands = q.commands.wrapping_add(1);
-        q.in_flight += 1;
-        (seq, q.commands)
-    };
+        match q_atomic.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    let seq = inner.next_seq.fetch_add(1, Ordering::AcqRel);
+    let cmds_total = inner.commands.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    inner.in_flight.fetch_add(1, Ordering::Release);
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(cmds_total) };
@@ -1714,13 +1729,19 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
         return E_INVALIDARG;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let mut state = unsafe { &*handle }.inner.lock_queue();
+    let inner = &unsafe { &*handle }.inner;
+    if inner.ready_count.load(Ordering::Acquire) == 0 {
+        return PENDING_RESULTS;
+    }
+    let mut state = inner.lock_queue();
     let Some(result) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
+    inner.ready_count.fetch_sub(1, Ordering::Release);
     let stream = result.id.stream as usize;
-    state.queued[stream] -= 1;
-    state.dequeued = state.dequeued.wrapping_add(1);
+    inner.queued[stream].fetch_sub(1, Ordering::AcqRel);
+    inner.dequeued.fetch_add(1, Ordering::Relaxed);
+    drop(state);
     // SAFETY: the title passes room for one result.
     unsafe { out.write_unaligned(result) };
     S_OK
@@ -1731,12 +1752,12 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = unsafe { &*handle }.inner.lock_queue();
+    let inner = &unsafe { &*handle }.inner;
     if !total.is_null() {
         // SAFETY: optional out parameter.
-        unsafe { total.write(state.dequeued) };
+        unsafe { total.write(inner.dequeued.load(Ordering::Acquire)) };
     }
-    state.results.len() as u32
+    inner.ready_count.load(Ordering::Acquire)
 }
 
 pub(crate) fn module() -> HleModule {
