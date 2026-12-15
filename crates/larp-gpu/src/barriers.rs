@@ -3722,6 +3722,121 @@ fn record_plain(
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
+/// Outlined cold path for aliased render-target clears & copy-zero preparation
+/// so `title_groups` keeps its hot barrier loop compact in L1I.
+#[cold]
+#[inline(never)]
+fn prepare_aliased_zeros(read: &mut Read, do_clears: bool, do_copies: bool) {
+    if do_clears {
+        for &(tex_idx, _, _) in &read.aliased_clears {
+            let t = &mut read.textures[tex_idx];
+            wait_for_the_memory(t);
+            if t.layout[1] == LAYOUT_RENDER_TARGET {
+                if t.sync[1] == SYNC_NONE {
+                    t.sync[1] = SYNC_RENDER_TARGET;
+                    t.access[1] = ACCESS_RENDER_TARGET;
+                } else if t.access[1] == ACCESS_NO_ACCESS {
+                    t.access[1] = ACCESS_RENDER_TARGET;
+                }
+            } else {
+                read.post_clear_barriers.push(Texture {
+                    sync: [SYNC_RENDER_TARGET, t.sync[1]],
+                    access: [ACCESS_RENDER_TARGET, t.access[1]],
+                    layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
+                    resource: t.resource,
+                    sub: t.sub,
+                    flags: 0,
+                });
+                t.sync[1] = SYNC_RENDER_TARGET;
+                t.access[1] = ACCESS_RENDER_TARGET;
+                t.layout[1] = LAYOUT_RENDER_TARGET;
+            }
+        }
+    }
+    if do_copies {
+        for &(tex_idx, _) in &read.aliased_copies {
+            wait_for_the_memory(&mut read.textures[tex_idx]);
+        }
+        copied_batch_into(
+            &read.textures,
+            &read.aliased_copies,
+            &mut read.copy_zero_there,
+            &mut read.copy_zero_back,
+            &mut read.copy_zero_copies,
+            &mut read.copy_zero_seen,
+        );
+    }
+}
+
+/// Outlined cold pre-barrier side effects (`loom::work`, depth `twin_out` fusion, `twin_uavs`).
+#[cold]
+#[inline(never)]
+fn apply_side_effects_before(list: &HostList, read: &mut Read, is_compute: bool) {
+    loom::work(list);
+    for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+        use windows::core::Interface;
+        let depth = &read.copies[*at];
+        let depth_raw = depth.texture.as_raw();
+        // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
+        // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
+        // double depth-pipeline flush.
+        let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
+            let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
+            let t = &read.textures[first];
+            (t.layout[0] == LAYOUT_COMMON && t.sub == WHOLE).then_some(first)
+        }).flatten();
+        if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
+            && let Some(idx) = fuse_idx
+        {
+            let t = &mut read.textures[idx];
+            t.sync[0] = SYNC_DEPTH_STENCIL;
+            t.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
+            t.layout[0] = LAYOUT_DEPTH_STENCIL_WRITE;
+        }
+    }
+    if !read.twin_uavs.is_empty() {
+        list.twin_uavs(&read.twin_uavs);
+    }
+}
+
+/// Outlined cold post-barrier side effects (aliased RT clears, zero copies, twin aliases/in).
+#[cold]
+#[inline(never)]
+fn apply_side_effects_after(
+    list: &HostList,
+    read: &mut Read,
+    is_compute: bool,
+    do_clears: bool,
+    invalidates_twin: bool,
+) {
+    if invalidates_twin && !read.twins.is_empty() {
+        list.invalidate_twin_contents();
+    }
+    if do_clears {
+        for &(_, at, sub) in &read.aliased_clears {
+            clear_aliased_rt(list, &read.copies[at], sub);
+        }
+        if !read.post_clear_barriers.is_empty() {
+            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
+        }
+    }
+    if !read.copy_zero_there.is_empty()
+        && let Some(zeros) = zero_texels()
+    {
+        record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
+        for (t, &at) in read.copy_zero_there.iter().zip(&read.copy_zero_copies) {
+            copy_zeros(&list.list7, &read.copies[at], t.sub, zeros);
+        }
+        record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
+    }
+    if !read.twin_aliases.is_empty() {
+        list.twin_aliases(&read.twin_aliases);
+    }
+    for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        list.twin_in(&read.copies[*at], twin, *sub);
+    }
+}
+
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
@@ -3754,48 +3869,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
-        read.post_clear_barriers.clear();
-        if do_clears {
-            for &(tex_idx, _, _) in &read.aliased_clears {
-                let t = &mut read.textures[tex_idx];
-                wait_for_the_memory(t);
-                if t.layout[1] == LAYOUT_RENDER_TARGET {
-                    if t.sync[1] == SYNC_NONE {
-                        t.sync[1] = SYNC_RENDER_TARGET;
-                        t.access[1] = ACCESS_RENDER_TARGET;
-                    } else if t.access[1] == ACCESS_NO_ACCESS {
-                        t.access[1] = ACCESS_RENDER_TARGET;
-                    }
-                } else {
-                    read.post_clear_barriers.push(Texture {
-                        sync: [SYNC_RENDER_TARGET, t.sync[1]],
-                        access: [ACCESS_RENDER_TARGET, t.access[1]],
-                        layout: [LAYOUT_RENDER_TARGET, t.layout[1]],
-                        resource: t.resource,
-                        sub: t.sub,
-                        flags: 0,
-                    });
-                    t.sync[1] = SYNC_RENDER_TARGET;
-                    t.access[1] = ACCESS_RENDER_TARGET;
-                    t.layout[1] = LAYOUT_RENDER_TARGET;
-                }
-            }
+        if !read.post_clear_barriers.is_empty() {
+            read.post_clear_barriers.clear();
         }
-        read.copy_zero_there.clear();
-        read.copy_zero_back.clear();
-        read.copy_zero_copies.clear();
-        if do_copies {
-            for &(tex_idx, _) in &read.aliased_copies {
-                wait_for_the_memory(&mut read.textures[tex_idx]);
-            }
-            copied_batch_into(
-                &read.textures,
-                &read.aliased_copies,
-                &mut read.copy_zero_there,
-                &mut read.copy_zero_back,
-                &mut read.copy_zero_copies,
-                &mut read.copy_zero_seen,
-            );
+        if !read.copy_zero_there.is_empty() {
+            read.copy_zero_there.clear();
+            read.copy_zero_back.clear();
+            read.copy_zero_copies.clear();
+        }
+        if do_zeros {
+            prepare_aliased_zeros(read, do_clears, do_copies);
         }
         if !is_compute
             && exact_barrier_sync_enabled()
@@ -3892,31 +3975,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             !read.twins.is_empty() || do_zeros || !read.twin_aliases.is_empty() || !read.twin_uavs.is_empty();
         let pure_global = read.buffers.is_empty() && read.textures.is_empty() && !has_side_effects;
         if has_side_effects {
-            loom::work(list);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
-            use windows::core::Interface;
-            let depth = &read.copies[*at];
-            let depth_raw = depth.texture.as_raw();
-            // Fuse `twin_out`'s trailing `DEPTH_STENCIL_WRITE -> COMMON` barrier directly into
-            // the matching `COMMON -> target` barrier in `read.textures` when safe, avoiding a
-            // double depth-pipeline flush.
-            let fuse_idx = (!read.textures.is_empty() && !is_compute).then(|| {
-                let first = read.textures.iter().position(|t| t.resource == depth_raw)?;
-                let t = &read.textures[first];
-                (t.layout[0] == LAYOUT_COMMON && t.sub == WHOLE).then_some(first)
-            }).flatten();
-            if list.twin_out(depth, twin, *sub, fuse_idx.is_some())
-                && let Some(idx) = fuse_idx
-            {
-                let t = &mut read.textures[idx];
-                t.sync[0] = SYNC_DEPTH_STENCIL;
-                t.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
-                t.layout[0] = LAYOUT_DEPTH_STENCIL_WRITE;
-            }
-        }
-        if !read.twin_uavs.is_empty() {
-            list.twin_uavs(&read.twin_uavs);
+            apply_side_effects_before(list, read, is_compute);
         }
         if pure_global && dedup_global_barriers_enabled() && !read.kept.is_empty() {
             if let Some(prev) = list.last_global_barrier() {
@@ -3943,40 +4002,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        if invalidates_twin && !read.twins.is_empty() {
-            list.invalidate_twin_contents();
-        }
-        if do_clears {
-            for &(_, at, sub) in &read.aliased_clears {
-                clear_aliased_rt(list, &read.copies[at], sub);
-            }
-            if !read.post_clear_barriers.is_empty() {
-                record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
-            }
-        }
-        if !read.copy_zero_there.is_empty()
-            && let Some(zeros) = zero_texels()
-        {
-            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
-            for (t, &at) in read.copy_zero_there.iter().zip(&read.copy_zero_copies) {
-                copy_zeros(&list.list7, &read.copies[at], t.sub, zeros);
-            }
-            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
-        }
-        if !read.twin_aliases.is_empty() {
-            list.twin_aliases(&read.twin_aliases);
-        }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
-            list.twin_in(&read.copies[*at], twin, *sub);
+        if has_side_effects {
+            apply_side_effects_after(list, read, is_compute, do_clears, invalidates_twin);
         }
         // Release `Arc`-owning scratch vectors so TLS does not keep host COM
         // resources alive between calls (`Copy`-only vectors are cleared at
-        // the start of the next `read_into`).
-        read.buffer_copies.clear();
-        read.copies.clear();
-        read.twins.clear();
-        read.twin_aliases.clear();
-        read.twin_uavs.clear();
+        // the start of the next `read_into`). Skip writes when already empty
+        // to avoid dirtying cold L1D cache lines on pure-global barriers.
+        if !read.buffer_copies.is_empty() {
+            read.buffer_copies.clear();
+        }
+        if !read.copies.is_empty() {
+            read.copies.clear();
+        }
+        if has_side_effects {
+            read.twins.clear();
+            read.twin_aliases.clear();
+            read.twin_uavs.clear();
+        }
         read.orders_indirect
     })
 }

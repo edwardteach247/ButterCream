@@ -147,6 +147,22 @@ const STAGE_BIND_WAYS: usize = 4;
 #[cfg(not(feature = "diagnostics"))]
 const STAGE_BIND_DEFAULT_WAYS: usize = 0;
 
+#[cfg(not(feature = "diagnostics"))]
+struct StageBindCacheInsert<'a> {
+    bl: BoundLists<'a>,
+    plan: &'a crate::pipeline::host::Plan,
+    compute: bool,
+    bind_idx: usize,
+    stage_idx: usize,
+    cache_ways: usize,
+    list_id: u64,
+    pso_raw: usize,
+    now: Counts,
+    list_view_ptr: u64,
+    made_mask: u64,
+    made_offsets: &'a [u32; MADE_INLINE_SLOTS],
+}
+
 #[cfg_attr(feature = "diagnostics", allow(dead_code))]
 #[derive(Clone, Copy)]
 struct StageBindCache {
@@ -7233,7 +7249,78 @@ impl State {
         self.pipeline_epoch = cur_epoch;
         traces
     }
+}
 
+/// Per-thread 32-entry direct-mapped L1D cache of `(title_pipeline, &'static HostPipeline)`
+/// self-invalidated on `pipeline::invalidation_epoch()` or `frame::current()` change.
+/// Eliminates repeated `Pipeline` -> `Arc<Pending>` -> `OnceLock` L3 cache misses and
+/// cross-core `last_used` checks when a recording thread alternates between hot PSOs.
+const PIPELINE_TLS_SLOTS: usize = 32;
+
+struct PipelineTlsCache {
+    epoch: u64,
+    frame: u64,
+    entries: [(usize, Option<&'static HostPipeline>); PIPELINE_TLS_SLOTS],
+}
+
+impl PipelineTlsCache {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            frame: u64::MAX,
+            entries: [(0, None); PIPELINE_TLS_SLOTS],
+        }
+    }
+
+    #[inline(always)]
+    fn slot(ptr: usize) -> usize {
+        ((ptr >> 6) ^ (ptr >> 11)) & (PIPELINE_TLS_SLOTS - 1)
+    }
+}
+
+thread_local! {
+    static PIPELINE_TLS: std::cell::UnsafeCell<PipelineTlsCache> =
+        const { std::cell::UnsafeCell::new(PipelineTlsCache::new()) };
+}
+
+#[inline]
+fn lookup_pipeline_cached(pipeline: This, cur_epoch: u64) -> Option<&'static HostPipeline> {
+    let ptr = pipeline as usize;
+    if ptr == 0 {
+        return None;
+    }
+    let cur_frame = crate::frame::current();
+    PIPELINE_TLS.with(|cell| {
+        // SAFETY: strictly thread-local; no reference escapes across `bind_and_peek`.
+        unsafe {
+            let cache = &mut *cell.get();
+            if cache.epoch == cur_epoch && cache.frame == cur_frame {
+                let idx = PipelineTlsCache::slot(ptr);
+                let entry = cache.entries[idx];
+                if entry.0 == ptr {
+                    return entry.1;
+                }
+            }
+        }
+        let resolved = crate::pipeline::bind_and_peek(pipeline);
+        if let Some(h) = resolved {
+            // SAFETY: strictly thread-local; single non-reentrant write after `bind_and_peek`.
+            unsafe {
+                let cache = &mut *cell.get();
+                if cache.epoch != cur_epoch || cache.frame != cur_frame {
+                    cache.entries = [(0, None); PIPELINE_TLS_SLOTS];
+                    cache.epoch = cur_epoch;
+                    cache.frame = cur_frame;
+                }
+                let idx = PipelineTlsCache::slot(ptr);
+                cache.entries[idx] = (ptr, Some(h));
+            }
+        }
+        resolved
+    })
+}
+
+impl State {
     pub(crate) fn set_pipeline(&mut self, pipeline: This) -> bool {
         let next = pipeline as usize;
         let prev = self.pipeline;
@@ -7255,7 +7342,7 @@ impl State {
             return false;
         }
         self.pipeline = next;
-        let hp = crate::pipeline::bind_and_peek(pipeline);
+        let hp = lookup_pipeline_cached(pipeline, cur_epoch);
         if let Some(h) = hp {
             self.resolved_pipeline = (next, Some(h));
             self.pipeline_traces = (next, h.traces_structures);
@@ -8847,7 +8934,6 @@ impl State {
                 crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
             }
         }
-        let l = &list.list;
         if self.cast_use_dirty {
             self.cast_use_dirty = false;
             self.cast_use.clear();
@@ -8868,82 +8954,51 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them. Fast-exit when heaps, root signature, and PSO all match.
         {
-        let _zp = larp_tracy::zone_fine!("bind: heaps_root_pso");
-        if self.host_heaps != self.heaps
-            || self.host_roots[bind_idx] != root
-            || self.host_pipeline != pso_raw
-        {
-            if self.host_heaps != self.heaps {
-                let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-                let mut n = 0usize;
-                let mut staged0 = false;
-                for (hi, &h) in self.heaps.iter().enumerate() {
-                    if h != 0
-                        && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                    {
-                        if hi == 0 {
-                            staged0 = crate::descriptor::stage::region_in(&host_heap.heap);
-                        }
-                        list.keep(&host_heap.heap);
-                        if n < heaps.len() {
-                            heaps[n] = Some(host_heap.heap.clone());
-                            n += 1;
-                        }
-                    }
-                }
-                // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
-                list.set_bound_view_heap(self.heaps[0]);
-                self.host_heaps = self.heaps;
-                self.host_heaps_staged = staged0;
-                self.host_roots = [0; 2];
-            }
-            if self.host_roots[bind_idx] != root {
-                // SAFETY: an open list and a live root signature.
-                unsafe {
-                    if compute {
-                        l.SetComputeRootSignature(&p.root);
-                    } else {
-                        l.SetGraphicsRootSignature(&p.root);
-                    }
-                }
-                self.host_roots[bind_idx] = root;
-                self.sent.begin(compute);
-            }
-            // By host object: a title pipeline released and another made at its
-            // address is another host pipeline (pipeline eviction uses `host::retire`
-            // so `p.pso` and `p.root` stay alive for all in-flight command lists).
-            let changed_pipeline = self.host_pipeline != pso_raw;
-            if changed_pipeline {
-                // SAFETY: an open list and a live pipeline.
-                unsafe { l.SetPipelineState(active_pso) };
-                if let Some(v) = variant {
-                    list.keep(&v.pso);
-                }
-                self.host_pipeline = pso_raw;
-                list.used_pipeline(p.name_id);
-                match p.depth_bias {
-                    Some(bias) if self.host_depth_bias != Some(bias) => {
-                        if let Some(list9) = list.list9.as_ref() {
-                            // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
-                            unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
-                            self.host_depth_bias = Some(bias);
-                        }
-                    }
-                    None => {
-                        self.host_depth_bias = None;
-                    }
-                    _ => {}
-                }
-            } else if let Some(bias) = p.depth_bias
-                && self.host_depth_bias != Some(bias)
-                && let Some(list9) = list.list9.as_ref()
+            let _zp = larp_tracy::zone_fine!("bind: heaps_root_pso");
+            if self.host_heaps != self.heaps
+                || self.host_roots[bind_idx] != root
+                || self.host_pipeline != pso_raw
+                || (p.depth_bias.is_some() && self.host_depth_bias != p.depth_bias)
             {
-                // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
-                unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
-                self.host_depth_bias = Some(bias);
+                if self.host_heaps != self.heaps {
+                    self.bind_descriptor_heaps(list);
+                }
+                let l = &list.list;
+                if self.host_roots[bind_idx] != root {
+                    // SAFETY: an open list and a live root signature.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootSignature(&p.root);
+                        } else {
+                            l.SetGraphicsRootSignature(&p.root);
+                        }
+                    }
+                    self.host_roots[bind_idx] = root;
+                    self.sent.begin(compute);
+                }
+                if self.host_pipeline != pso_raw {
+                    // SAFETY: an open list and a live pipeline.
+                    unsafe { l.SetPipelineState(active_pso) };
+                    if let Some(v) = variant {
+                        list.keep(&v.pso);
+                    }
+                    self.host_pipeline = pso_raw;
+                    list.used_pipeline(p.name_id);
+                    match p.depth_bias {
+                        Some(bias) if self.host_depth_bias != Some(bias) => {
+                            self.bind_depth_bias(list, bias);
+                        }
+                        None => {
+                            self.host_depth_bias = None;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(bias) = p.depth_bias
+                    && self.host_depth_bias != Some(bias)
+                {
+                    self.bind_depth_bias(list, bias);
+                }
             }
-        }
         }
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
         let mut stage_counts: Option<Counts> = None;
@@ -9131,91 +9186,20 @@ impl State {
                                 if cache_ways > 0
                                     && let Some(now) = stage_counts
                                 {
-                                    let mut made_cache_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
-                                    let mut made_cache_len: usize = 0;
-                                    let mut fits = true;
-                                    let mut bits = made_mask;
-                                    while bits != 0 {
-                                        let slot = bits.trailing_zeros() as u8;
-                                        bits &= bits - 1;
-                                        if made_cache_len >= STAGE_BIND_MADE_MAX {
-                                            fits = false;
-                                            break;
-                                        }
-                                        let off = if (slot as usize) < MADE_INLINE_SLOTS {
-                                            made_offsets[slot as usize]
-                                        } else {
-                                            match find_made_offset(&self.scratch.made, slot) {
-                                                Some(off) => off,
-                                                None => {
-                                                    fits = false;
-                                                    break;
-                                                }
-                                            }
-                                        };
-                                        made_cache_inline[made_cache_len] = (slot, off);
-                                        made_cache_len += 1;
-                                    }
-                                    if fits {
-                                        let v = _v;
-                                        let mut p_len = 0usize;
-                                        let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
-                                        let mut p_fits = true;
-                                        let mut has_indexed = false;
-                                        let slots_ref = &self.table_slots[bind_idx];
-                                        let roots_ref = self.roots_ref(compute);
-                                        for tp in &plan.tables {
-                                            if !tp.indexed.is_empty() {
-                                                has_indexed = true;
-                                            }
-                                            if let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot))
-                                                && bl.heap.index(table).is_some()
-                                                && let Some(s) = slots_ref.get(usize::from(tp.slot)).filter(|s| s.table == table)
-                                                && let Described::Persistent(pi) = s.described
-                                            {
-                                                if p_len < STAGE_BIND_PERSISTENT_MAX {
-                                                    p_arr[p_len] = (pi, crate::tablefill::writes(pi));
-                                                    p_len += 1;
-                                                } else {
-                                                    p_fits = false;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if p_fits {
-                                            let cache = self
-                                                .stage_bind_cache
-                                                .get_or_insert_with(|| Box::new([[[StageBindCache::default(); STAGE_BIND_WAYS]; 4]; 2]));
-                                            let set = &mut cache[bind_idx][stage_idx];
-                                            if cache_ways > 1 {
-                                                // Evict an existing slot for the same PSO if present, else shift LRU.
-                                                let slot = (0..cache_ways)
-                                                    .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
-                                                    .unwrap_or(cache_ways - 1);
-                                                for w in (1..=slot).rev() {
-                                                    set[w] = set[w - 1];
-                                                }
-                                            }
-                                            set[0] = StageBindCache {
-                                                list_id,
-                                                part: self.part,
-                                                live: self.live.serial(),
-                                                heap_key: bl.heap_key,
-                                                pso_raw,
-                                                stage_idx: stage_idx as u8,
-                                                table_gen: self.table_gen[bind_idx],
-                                                constants_gen: self.constants_gen[bind_idx],
-                                                has_indexed,
-                                                counts: now,
-                                                persistent_len: p_len as u8,
-                                                persistent: p_arr,
-                                                list_view_ptr: v.1,
-                                                made_mask,
-                                                made_len: made_cache_len as u8,
-                                                made: made_cache_inline,
-                                            };
-                                        }
-                                    }
+                                    self.populate_stage_bind_cache(&StageBindCacheInsert {
+                                        bl,
+                                        plan,
+                                        compute,
+                                        bind_idx,
+                                        stage_idx,
+                                        cache_ways,
+                                        list_id,
+                                        pso_raw,
+                                        now,
+                                        list_view_ptr: _v.1,
+                                        made_mask,
+                                        made_offsets: &made_offsets,
+                                    });
                                 }
                             } else {
                                 lists_failed = true;
@@ -9311,54 +9295,17 @@ impl State {
                     // SAFETY: an open list; `values` covers the parameter.
                     unsafe { self.sent.constants(list, compute, param, values) };
                 } else {
-                    let mut v = std::mem::take(&mut self.scratch.values);
-                    v.clear();
-                    v.resize(dwords_usize, 0);
-                    for u in &t.host.user_data {
-                        let val = match u.root {
-                            RootType::Constants => {
-                                let roots = if compute { &self.compute } else { &self.graphics };
-                                match roots.get(usize::from(u.slot)) {
-                                    Some(Root::Constants) => self.root_constants[idx]
-                                        .get(usize::from(u.slot))
-                                        .and_then(|c| c.get(u.dword as usize))
-                                        .unwrap_or(0),
-                                    _ => {
-                                        once!(
-                                            u.slot,
-                                            root = ?u.root,
-                                            "root argument: a shader reads one the title did not set, it reads 0"
-                                        );
-                                        0
-                                    }
-                                }
-                            }
-                            RootType::Table => {
-                                if (u.slot as usize) < 64 && (made_mask & (1u64 << u.slot)) != 0 {
-                                    if (u.slot as usize) < MADE_INLINE_SLOTS {
-                                        made_offsets[u.slot as usize]
-                                    } else {
-                                        find_made_offset(&self.scratch.made, u.slot)
-                                            .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
-                                    }
-                                } else {
-                                    self.user_value(compute, u.slot, RootType::Table, u.dword)
-                                }
-                            }
-                            RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
-                                let roots = if compute { &self.compute } else { &self.graphics };
-                                view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo)
-                            }
-                            RootType::Other(kind) => {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            }
-                            _ => self.user_value(compute, u.slot, u.root, u.dword),
-                        };
-                        v[u.index as usize] = val;
-                    }
-                    // SAFETY: an open list; `v` covers the parameter.
-                    unsafe { self.sent.constants(list, compute, param, &v) };
-                    self.scratch.values = v;
+                    self.send_large_user_data(
+                        list,
+                        compute,
+                        idx,
+                        param,
+                        dwords_usize,
+                        &t.host.user_data,
+                        made_mask,
+                        &made_offsets,
+                        memory.as_ref(),
+                    );
                 }
             }
             // The layer's constants (`crate::tonemap`, `b13 space50`), where the stage's replacement binds them.
@@ -9466,7 +9413,6 @@ impl State {
                 }
             }
             const SPECIAL_SRV_MIN: u8 = larp_shader::emit::SLOT_DIRECT_BASE;
-            const RTAS_SLOT_END: u8 = larp_shader::emit::sites::SLOT_RTAS + larp_shader::emit::sites::RTAS_VIEWS;
             const _: () = assert!(larp_shader::emit::SLOT_MEMORY >= SPECIAL_SRV_MIN);
             const _: () = assert!(larp_shader::emit::sites::SLOT_RTAS >= SPECIAL_SRV_MIN);
             if !stage.root_srvs.is_empty() {
@@ -9475,41 +9421,19 @@ impl State {
             let mut srv_epochs: Option<(u64, u64)> = None;
             for &(slot, param) in &stage.root_srvs {
                 if slot >= SPECIAL_SRV_MIN {
-                    if larp_shader::emit::is_direct_constant_slot(slot) {
-                        let gpu = plan
-                            .direct
-                            .iter()
-                            .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d, false));
-                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
-                            return false;
-                        }
-                        continue;
+                    if !self.bind_special_root_srv(
+                        list,
+                        plan,
+                        &stage.shader.hash,
+                        compute,
+                        slot,
+                        param,
+                        memory.as_ref(),
+                        &mut arrays,
+                    ) {
+                        return false;
                     }
-                    if slot == larp_shader::emit::SLOT_MEMORY {
-                        // Ours: the directory of title memory by address.
-                        if let Some(m) = &memory {
-                            // SAFETY: an open list; the directory lives as
-                            // long as the process and the list holds it.
-                            unsafe { self.sent.set_srv(list, compute, param, m.directory) };
-                        }
-                        continue;
-                    }
-                    if slot >= larp_shader::emit::sites::SLOT_RTAS && slot < RTAS_SLOT_END {
-                        // Ours: the host top level of the structure view the shader's
-                        // query traces (`crate::rt`).
-                        let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
-                        let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
-                        };
-                        // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
-                        arrays[k as usize] = Some(array);
-                        // SAFETY: an open list; the structure lives while the list holds it.
-                        unsafe { self.sent.set_srv(list, compute, param, gpu) };
-                        continue;
-                    }
+                    continue;
                 }
                 let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                 else {
@@ -9546,37 +9470,12 @@ impl State {
             if !stage.root_uavs.is_empty() {
             let _zuv = larp_tracy::zone_fine!("bind: root_uavs");
             for &(slot, param) in &stage.root_uavs {
-                if crate::rt::is_positions_slot(slot) {
-                    // Ours: the positions' pool, or the instance array of the top level bound
-                    // to structure view k (`crate::rt`; a replacement that declares positions).
-                    let gpu = match crate::rt::instances_view(slot) {
-                        Some(k) => arrays[k],
-                        None => crate::rt::pool(),
-                    };
-                    let Some(gpu) = gpu else {
-                        once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
+                if crate::rt::is_positions_slot(slot)
+                    || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                    || slot == larp_shader::emit::SLOT_FAULTS
+                {
+                    if !self.bind_special_root_uav(list, compute, slot, param, memory.as_ref(), &arrays) {
                         return false;
-                    };
-                    list.note_rt_read();
-                    // SAFETY: an open list; the pool lives as long as the process, the array
-                    // while the list holds it.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
-                    continue;
-                }
-                if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
-                    // Ours: comparison mode's counters (`crate::rt`).
-                    let Some(gpu) = crate::rt::counters() else { return false };
-                    list.note_rt_read();
-                    // SAFETY: an open list; the buffer lives as long as the process.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
-                    continue;
-                }
-                if slot == larp_shader::emit::SLOT_FAULTS {
-                    // Ours: where shaders note the pages they found empty.
-                    if let Some(m) = &memory {
-                        // SAFETY: an open list; the buffer lives as long as
-                        // the process and the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Uav, m.faults) };
                     }
                     continue;
                 }
@@ -9600,6 +9499,292 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if self.cast_use_dirty && self.cast_use.both {
             crate::formatviews::both_ways(&p.name);
+        }
+        true
+    }
+
+    /// Outlined cold path for `SetDescriptorHeaps` (1-2 calls per command list;
+    /// keeps `[Option<ID3D12DescriptorHeap>; 2]` COM clone/drop glue out of `bind_inner`).
+    #[cold]
+    #[inline(never)]
+    fn bind_descriptor_heaps(&mut self, list: &HostList) {
+        let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+        let mut n = 0usize;
+        let mut staged0 = false;
+        for (hi, &h) in self.heaps.iter().enumerate() {
+            if h != 0
+                && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+            {
+                if hi == 0 {
+                    staged0 = crate::descriptor::stage::region_in(&host_heap.heap);
+                }
+                list.keep(&host_heap.heap);
+                if n < heaps.len() {
+                    heaps[n] = Some(host_heap.heap.clone());
+                    n += 1;
+                }
+            }
+        }
+        // SAFETY: an open list and shader-visible heaps.
+        unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+        list.set_bound_view_heap(self.heaps[0]);
+        self.host_heaps = self.heaps;
+        self.host_heaps_staged = staged0;
+        self.host_roots = [0; 2];
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bind_depth_bias(&mut self, list: &HostList, bias: [f32; 3]) {
+        if let Some(list9) = list.list9.as_ref() {
+            // SAFETY: an open list and a dynamic-depth-bias pipeline (`D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`).
+            unsafe { list9.RSSetDepthBias(bias[0], bias[1], bias[2]) };
+            self.host_depth_bias = Some(bias);
+        }
+    }
+
+    /// Outlined `StageBindCache` miss insertion path passed via a single
+    /// register reference (zero Win64 stack-arg spills; reduces `bind_inner` L1I/iTLB pressure).
+    #[cfg(not(feature = "diagnostics"))]
+    #[cold]
+    #[inline(never)]
+    fn populate_stage_bind_cache(&mut self, ins: &StageBindCacheInsert<'_>) {
+        let StageBindCacheInsert {
+            bl,
+            plan,
+            compute,
+            bind_idx,
+            stage_idx,
+            cache_ways,
+            list_id,
+            pso_raw,
+            now,
+            list_view_ptr,
+            made_mask,
+            made_offsets,
+        } = *ins;
+        let mut made_cache_inline: [(u8, u32); STAGE_BIND_MADE_MAX] = [(0, 0); STAGE_BIND_MADE_MAX];
+        let mut made_cache_len: usize = 0;
+        let mut bits = made_mask;
+        while bits != 0 {
+            let slot = bits.trailing_zeros() as u8;
+            bits &= bits - 1;
+            if made_cache_len >= STAGE_BIND_MADE_MAX {
+                return;
+            }
+            let off = if (slot as usize) < MADE_INLINE_SLOTS {
+                made_offsets[slot as usize]
+            } else {
+                match find_made_offset(&self.scratch.made, slot) {
+                    Some(off) => off,
+                    None => return,
+                }
+            };
+            made_cache_inline[made_cache_len] = (slot, off);
+            made_cache_len += 1;
+        }
+        let mut p_len = 0usize;
+        let mut p_arr = [(0u32, 0u64); STAGE_BIND_PERSISTENT_MAX];
+        let mut has_indexed = false;
+        let slots_ref = &self.table_slots[bind_idx];
+        let roots_ref = self.roots_ref(compute);
+        for tp in &plan.tables {
+            if !tp.indexed.is_empty() {
+                has_indexed = true;
+            }
+            if let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot))
+                && bl.heap.index(table).is_some()
+                && let Some(s) = slots_ref.get(usize::from(tp.slot)).filter(|s| s.table == table)
+                && let Described::Persistent(pi) = s.described
+            {
+                if p_len < STAGE_BIND_PERSISTENT_MAX {
+                    p_arr[p_len] = (pi, crate::tablefill::writes(pi));
+                    p_len += 1;
+                } else {
+                    return;
+                }
+            }
+        }
+        let cache = self
+            .stage_bind_cache
+            .get_or_insert_with(|| Box::new([[[StageBindCache::default(); STAGE_BIND_WAYS]; 4]; 2]));
+        let set = &mut cache[bind_idx][stage_idx];
+        if cache_ways > 1 {
+            // Evict an existing slot for the same PSO if present, else shift LRU.
+            let slot = (0..cache_ways)
+                .find(|&w| set[w].list_id == list_id && set[w].pso_raw == pso_raw)
+                .unwrap_or(cache_ways - 1);
+            for w in (1..=slot).rev() {
+                set[w] = set[w - 1];
+            }
+        }
+        set[0] = StageBindCache {
+            list_id,
+            part: self.part,
+            live: self.live.serial(),
+            heap_key: bl.heap_key,
+            pso_raw,
+            stage_idx: stage_idx as u8,
+            table_gen: self.table_gen[bind_idx],
+            constants_gen: self.constants_gen[bind_idx],
+            has_indexed,
+            counts: now,
+            persistent_len: p_len as u8,
+            persistent: p_arr,
+            list_view_ptr,
+            made_mask,
+            made_len: made_cache_len as u8,
+            made: made_cache_inline,
+        };
+    }
+
+    /// Outlined rare `> 64` dwords `user_data` path (keeps `bind_inner` compact in L1I).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn send_large_user_data(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        idx: usize,
+        param: u32,
+        dwords_usize: usize,
+        user_data: &[larp_shader::emit::UserData],
+        made_mask: u64,
+        made_offsets: &[u32; MADE_INLINE_SLOTS],
+        memory: Option<&crate::memory::Ready>,
+    ) {
+        let mut v = std::mem::take(&mut self.scratch.values);
+        v.clear();
+        v.resize(dwords_usize, 0);
+        for u in user_data {
+            let val = match u.root {
+                RootType::Constants => {
+                    let roots = if compute { &self.compute } else { &self.graphics };
+                    match roots.get(usize::from(u.slot)) {
+                        Some(Root::Constants) => self.root_constants[idx]
+                            .get(usize::from(u.slot))
+                            .and_then(|c| c.get(u.dword as usize))
+                            .unwrap_or(0),
+                        _ => {
+                            once!(
+                                u.slot,
+                                root = ?u.root,
+                                "root argument: a shader reads one the title did not set, it reads 0"
+                            );
+                            0
+                        }
+                    }
+                }
+                RootType::Table => {
+                    if (u.slot as usize) < 64 && (made_mask & (1u64 << u.slot)) != 0 {
+                        if (u.slot as usize) < MADE_INLINE_SLOTS {
+                            made_offsets[u.slot as usize]
+                        } else {
+                            find_made_offset(&self.scratch.made, u.slot)
+                                .unwrap_or_else(|| self.user_value(compute, u.slot, RootType::Table, u.dword))
+                        }
+                    } else {
+                        self.user_value(compute, u.slot, RootType::Table, u.dword)
+                    }
+                }
+                RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
+                    let roots = if compute { &self.compute } else { &self.graphics };
+                    view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo)
+                }
+                RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, memory),
+                _ => self.user_value(compute, u.slot, u.root, u.dword),
+            };
+            v[u.index as usize] = val;
+        }
+        // SAFETY: an open list; `v` covers the parameter.
+        unsafe { self.sent.constants(list, compute, param, &v) };
+        self.scratch.values = v;
+    }
+
+    /// Outlined special system root-SRV binder (`SLOT_DIRECT_BASE`, `SLOT_MEMORY`, `SLOT_RTAS`).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn bind_special_root_srv(
+        &mut self,
+        list: &HostList,
+        plan: &crate::pipeline::host::Plan,
+        shader_hash: &str,
+        compute: bool,
+        slot: u8,
+        param: u32,
+        memory: Option<&crate::memory::Ready>,
+        arrays: &mut [Option<u64>; larp_shader::emit::sites::RTAS_VIEWS as usize],
+    ) -> bool {
+        const RTAS_SLOT_END: u8 = larp_shader::emit::sites::SLOT_RTAS + larp_shader::emit::sites::RTAS_VIEWS;
+        if larp_shader::emit::is_direct_constant_slot(slot) {
+            let gpu = plan
+                .direct
+                .iter()
+                .find(|d| d.root_slot == slot)
+                .and_then(|&d| self.direct_constants(list, compute, d, false));
+            return root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute);
+        }
+        if slot == larp_shader::emit::SLOT_MEMORY {
+            if let Some(m) = memory {
+                // SAFETY: an open list; the directory lives as long as the process and the list holds it.
+                unsafe { self.sent.set_srv(list, compute, param, m.directory) };
+            }
+            return true;
+        }
+        if slot >= larp_shader::emit::sites::SLOT_RTAS && slot < RTAS_SLOT_END {
+            let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
+            let title = plan.structure_user[k as usize]
+                .and_then(|(s, dword)| self.structure_view_address(compute, s, dword));
+            let Some((gpu, array)) = crate::rt::structure(list, title, shader_hash, k) else {
+                return false;
+            };
+            arrays[k as usize] = Some(array);
+            // SAFETY: an open list; the structure lives while the list holds it.
+            unsafe { self.sent.set_srv(list, compute, param, gpu) };
+        }
+        true
+    }
+
+    /// Outlined special system root-UAV binder (RT positions, RT counts, page faults).
+    #[cold]
+    #[inline(never)]
+    fn bind_special_root_uav(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        slot: u8,
+        param: u32,
+        memory: Option<&crate::memory::Ready>,
+        arrays: &[Option<u64>; larp_shader::emit::sites::RTAS_VIEWS as usize],
+    ) -> bool {
+        if crate::rt::is_positions_slot(slot) {
+            let gpu = match crate::rt::instances_view(slot) {
+                Some(k) => arrays[k],
+                None => crate::rt::pool(),
+            };
+            let Some(gpu) = gpu else {
+                once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
+                return false;
+            };
+            list.note_rt_read();
+            // SAFETY: an open list; the pool lives as long as the process, the array while the list holds it.
+            unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+            return true;
+        }
+        if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
+            let Some(gpu) = crate::rt::counters() else { return false };
+            list.note_rt_read();
+            // SAFETY: an open list; the buffer lives as long as the process.
+            unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+            return true;
+        }
+        if slot == larp_shader::emit::SLOT_FAULTS
+            && let Some(m) = memory
+        {
+            // SAFETY: an open list; the buffer lives as long as the process and the list holds it.
+            unsafe { self.sent.set(list, compute, param, Arg::Uav, m.faults) };
         }
         true
     }
