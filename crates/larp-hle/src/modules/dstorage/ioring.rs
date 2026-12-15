@@ -16,7 +16,7 @@ use std::io;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const IORING_VERSION_3: u32 = 300;
 const IORING_FEATURE_UM_EMULATION: u32 = 0x0000_0001;
@@ -33,13 +33,15 @@ const NTSTATUS_EOF: i32 = 0xC000_0011_u32 as i32;
 /// `S_FALSE` (`1`) — returned by `PopIoRingCompletion` when the CQ is empty.
 const S_FALSE: i32 = 1;
 
-/// Stage 3.5: QD=128 ring (`128` SQ/CQ entries, up to `32` concurrent 512 KiB
-/// SQEs per `SubmitIoRing` syscall) + optional 2 MiB per-worker kernel-registered
-/// bounce buffer (`BuildIoRingRegisterBuffers`) avoiding per-SQE MDL lock/unlock.
+/// Wave B.4 (Wall V2-17): True multi-op batched QD=128 ring (`128` SQ/CQ
+/// entries, up to `64` concurrent SQEs across up to 16–32 distinct file reads
+/// per `SubmitIoRing` syscall) + 4 MiB per-worker kernel-registered staging
+/// ring (`BuildIoRingRegisterBuffers`) avoiding per-SQE MDL lock/unlock.
 const PIPELINE_CHUNK: usize = 512 * 1024;
-const MAX_BATCH_SQES: usize = 32;
+const MAX_BATCH_SQES: usize = 64;
 const RING_ENTRIES: u32 = 128;
-const REG_BOUNCE_BYTES: usize = 2 * 1024 * 1024;
+const REG_BOUNCE_BYTES: usize = 4 * 1024 * 1024;
+const CLOSED_RING_LEN: usize = 64;
 
 type HIoRing = *mut c_void;
 
@@ -122,11 +124,16 @@ struct Api {
 }
 
 static READS_OK: AtomicU64 = AtomicU64::new(0);
+static BATCH_SUBMITS_OK: AtomicU64 = AtomicU64::new(0);
 static REG_READS_OK: AtomicU64 = AtomicU64::new(0);
 static REG_BUF_READS_OK: AtomicU64 = AtomicU64::new(0);
 static BYTES_OK: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static FILE_CLOSE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Ring of recently closed raw Win32 file handles (`0` = wildcard full clear)
+/// so worker rings only re-register when one of THEIR registered handles closed
+/// instead of wiping all registered handles on every unrelated file close.
+static CLOSED_HANDLES: [AtomicUsize; CLOSED_RING_LEN] = [const { AtomicUsize::new(0) }; CLOSED_RING_LEN];
 
 /// Whether the Win11 kernel `IoRing` v3 backend is enabled
 /// (`LARP_DSTORAGE_IORING`, default ON unless `0`/`false`/`off`, or
@@ -151,10 +158,18 @@ pub(super) fn enabled() -> bool {
     })
 }
 
-/// Bumps the file-close epoch so worker rings using `IORING_REF_REGISTERED`
-/// discard cached raw handles before the OS can recycle the handle value.
-pub(super) fn on_file_closed() {
+/// Records a specific closing handle (called BEFORE closing the OS handle) so
+/// only worker rings holding that handle drop their registration table.
+pub(super) fn on_file_closed_handle(raw_handle: *mut c_void) {
+    let slot = FILE_CLOSE_EPOCH.load(Ordering::Relaxed) as usize & (CLOSED_RING_LEN - 1);
+    CLOSED_HANDLES[slot].store(raw_handle as usize, Ordering::Relaxed);
     FILE_CLOSE_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Wildcard invalidation forcing worker rings to clear cached registrations.
+#[allow(dead_code)]
+pub(super) fn on_file_closed() {
+    on_file_closed_handle(std::ptr::null_mut());
 }
 
 /// `LARP_DSTORAGE_IORING_REG`: pre-register frequently read archive file handles
@@ -394,7 +409,20 @@ impl ThreadRing {
         };
         let epoch = FILE_CLOSE_EPOCH.load(Ordering::Acquire);
         if self.reg_epoch != epoch {
-            self.clear_registered();
+            let delta = epoch.wrapping_sub(self.reg_epoch);
+            let mut need_clear = delta as usize > CLOSED_RING_LEN;
+            if !need_clear && !self.registered_files.is_empty() {
+                for e in self.reg_epoch..epoch {
+                    let h = CLOSED_HANDLES[e as usize & (CLOSED_RING_LEN - 1)].load(Ordering::Relaxed);
+                    if h == 0 || self.registered_files.contains(&(h as *mut c_void)) {
+                        need_clear = true;
+                        break;
+                    }
+                }
+            }
+            if need_clear {
+                self.clear_registered();
+            }
             self.reg_epoch = epoch;
         }
         if let Some(idx) = self.registered_files.iter().position(|&h| h == raw_handle) {
@@ -684,6 +712,294 @@ fn read_on_ring(
     Ok((done, used_reg))
 }
 
+/// One file read inside a true multi-op concurrent [`read_batch`] submission.
+pub(super) struct BatchReadOp<'a> {
+    pub(super) ioring_file: &'a File,
+    pub(super) fallback_file: &'a File,
+    pub(super) offset: u64,
+    pub(super) out: &'a mut [u8],
+    pub(super) done: usize,
+    pub(super) err: Option<io::Error>,
+}
+
+/// Submits up to `MAX_BATCH_SQES` (64) concurrent file read SQEs across
+/// multiple distinct DirectStorage requests in a SINGLE `SubmitIoRing` syscall
+/// per round (true NVMe QD=16–32 per worker, QD=64–128 process-wide!).
+pub(super) fn read_batch(ops: &mut [BatchReadOp<'_>]) {
+    if ops.is_empty() {
+        return;
+    }
+    if ops.len() == 1 {
+        let op = &mut ops[0];
+        if op.out.is_empty() {
+            return;
+        }
+        let mut done = 0usize;
+        while done < op.out.len() {
+            match read_with_fallback(op.ioring_file, op.fallback_file, &mut op.out[done..], op.offset + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) => {
+                    op.err = Some(e);
+                    break;
+                }
+            }
+        }
+        op.done = done;
+        return;
+    }
+    let use_reg = register_handles_on();
+    if with_ring(|ring| read_batch_on_ring(ring, ops, use_reg)).is_none() {
+        for op in ops.iter_mut() {
+            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            fallback_read_op(op);
+        }
+    }
+}
+
+fn fallback_read_op(op: &mut BatchReadOp<'_>) {
+    while op.done < op.out.len() {
+        match op.fallback_file.seek_read(&mut op.out[op.done..], op.offset + op.done as u64) {
+            Ok(0) => break,
+            Ok(n) => op.done += n,
+            Err(e) => {
+                op.err = Some(e);
+                break;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BatchSqe {
+    op_idx: usize,
+    op_off: usize,
+    chunk_len: usize,
+    /// `Some(offset)` inside `ring.reg_bounce` when `IORING_REF_REGISTERED` was used.
+    bounce_off: Option<usize>,
+}
+
+fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_reg: bool) {
+    let n_ops = ops.len();
+    let mut eof = vec![false; n_ops];
+    let mut need_fallback = vec![false; n_ops];
+    let mut file_refs: Vec<(IoRingHandleRef, bool)> = Vec::with_capacity(n_ops);
+
+    loop {
+        // Resolve all registered file handles BEFORE building any read SQEs so
+        // `sync_register` never interleaves with queued read SQEs.
+        file_refs.clear();
+        let mut any_pending = false;
+        let mut any_used_reg = false;
+        for (i, op) in ops.iter().enumerate() {
+            if !eof[i] && !need_fallback[i] && op.err.is_none() && op.done < op.out.len() {
+                let raw = op.ioring_file.as_raw_handle().cast::<c_void>();
+                let (fref, ureg) = ring.handle_ref(raw, use_reg);
+                any_used_reg |= ureg;
+                file_refs.push((fref, ureg));
+                any_pending = true;
+            } else {
+                file_refs.push((
+                    IoRingHandleRef {
+                        kind: IORING_REF_RAW,
+                        _pad: 0,
+                        handle: std::ptr::null_mut(),
+                    },
+                    false,
+                ));
+            }
+        }
+        if !any_pending {
+            break;
+        }
+
+        let has_reg_bounce = ring.reg_bounce.is_some();
+        let mut reg_cursor = 0usize;
+        let mut sqes = [BatchSqe::default(); MAX_BATCH_SQES];
+        let mut sqe_count = 0usize;
+        let mut used_reg_buf_round = false;
+
+        // Pack up to MAX_BATCH_SQES (64) concurrent read SQEs across ALL pending ops!
+        'pack: for (op_idx, op) in ops.iter_mut().enumerate() {
+            if eof[op_idx] || need_fallback[op_idx] || op.err.is_some() || op.done >= op.out.len() {
+                continue;
+            }
+            let (file_ref, _) = file_refs[op_idx];
+            let mut cursor = op.done;
+            while cursor < op.out.len() {
+                if sqe_count >= MAX_BATCH_SQES {
+                    break 'pack;
+                }
+                let chunk_len = (op.out.len() - cursor).min(PIPELINE_CHUNK);
+                let bounce_off = if has_reg_bounce && reg_cursor + chunk_len <= REG_BOUNCE_BYTES {
+                    let off = reg_cursor;
+                    reg_cursor += chunk_len;
+                    used_reg_buf_round = true;
+                    Some(off)
+                } else {
+                    None
+                };
+                let buf_ref = match bounce_off {
+                    Some(off) => IoRingBufferRef {
+                        kind: IORING_REF_REGISTERED,
+                        _pad: 0,
+                        address: ((off) << 32) as *mut c_void,
+                    },
+                    None => IoRingBufferRef {
+                        kind: IORING_REF_RAW,
+                        _pad: 0,
+                        // SAFETY: disjoint slice inside `op.out`, kept valid until all CQEs drain.
+                        address: unsafe { op.out.as_mut_ptr().add(cursor) }.cast::<c_void>(),
+                    },
+                };
+                let hr = unsafe {
+                    (ring.api.build_read)(
+                        ring.handle,
+                        file_ref,
+                        buf_ref,
+                        chunk_len as u32,
+                        op.offset + cursor as u64,
+                        sqe_count + 1,
+                        IOSQE_FLAGS_NONE,
+                    )
+                };
+                if hr < 0 {
+                    if sqe_count == 0 {
+                        if any_used_reg {
+                            ring.clear_registered();
+                        }
+                        need_fallback[op_idx] = true;
+                        break;
+                    }
+                    break 'pack;
+                }
+                sqes[sqe_count] = BatchSqe {
+                    op_idx,
+                    op_off: cursor,
+                    chunk_len,
+                    bounce_off,
+                };
+                sqe_count += 1;
+                cursor += chunk_len;
+            }
+        }
+
+        if sqe_count == 0 {
+            continue;
+        }
+
+        let mut submitted = 0u32;
+        // SAFETY: submit ALL `sqe_count` reads concurrently in ONE kernel transition and wait for all CQEs.
+        let shr = unsafe { (ring.api.submit)(ring.handle, sqe_count as u32, INFINITE, &mut submitted) };
+        if shr < 0 {
+            if any_used_reg {
+                ring.clear_registered();
+            }
+            for s in &sqes[..sqe_count] {
+                need_fallback[s.op_idx] = true;
+            }
+            continue;
+        }
+        BATCH_SUBMITS_OK.fetch_add(1, Ordering::Relaxed);
+
+        let mut cqe_res = [(0i32, 0usize); MAX_BATCH_SQES];
+        let mut popped = 0usize;
+        let mut pop_failed = false;
+        while popped < sqe_count {
+            let mut cqe = IoRingCqe::default();
+            let phr = unsafe { (ring.api.pop)(ring.handle, &mut cqe) };
+            if phr == S_FALSE {
+                let mut dummy = 0u32;
+                let whr = unsafe {
+                    (ring.api.submit)(ring.handle, (sqe_count - popped) as u32, INFINITE, &mut dummy)
+                };
+                if whr < 0 {
+                    pop_failed = true;
+                    break;
+                }
+                continue;
+            }
+            if phr < 0 {
+                pop_failed = true;
+                break;
+            }
+            popped += 1;
+            let idx = cqe.user_data.saturating_sub(1);
+            if idx < sqe_count {
+                cqe_res[idx] = (cqe.result_code, cqe.information);
+            }
+        }
+        if pop_failed {
+            if any_used_reg {
+                ring.clear_registered();
+            }
+            for s in &sqes[..sqe_count] {
+                need_fallback[s.op_idx] = true;
+            }
+            continue;
+        }
+
+        let mut saw_error = false;
+        let mut bytes_round = 0u64;
+        for i in 0..sqe_count {
+            let s = sqes[i];
+            if eof[s.op_idx] || need_fallback[s.op_idx] {
+                continue;
+            }
+            let (code, info) = cqe_res[i];
+            if code == S_OK {
+                if info > 0 {
+                    if let Some(boff) = s.bounce_off {
+                        if let Some(bounce) = ring.reg_bounce.as_deref() {
+                            ops[s.op_idx].out[s.op_off..s.op_off + info]
+                                .copy_from_slice(&bounce[boff..boff + info]);
+                        }
+                    }
+                    ops[s.op_idx].done = s.op_off + info;
+                    bytes_round += info as u64;
+                }
+                if info < s.chunk_len {
+                    eof[s.op_idx] = true;
+                }
+            } else if code == HRESULT_EOF || code == NTSTATUS_EOF {
+                eof[s.op_idx] = true;
+            } else {
+                need_fallback[s.op_idx] = true;
+                saw_error = true;
+            }
+        }
+        if saw_error && any_used_reg {
+            ring.clear_registered();
+        }
+        if bytes_round > 0 {
+            BYTES_OK.fetch_add(bytes_round, Ordering::Relaxed);
+        }
+        if used_reg_buf_round {
+            REG_BUF_READS_OK.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut ok_ops = 0u64;
+    let mut reg_ops = 0u64;
+    for (i, op) in ops.iter_mut().enumerate() {
+        if need_fallback[i] {
+            FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            fallback_read_op(op);
+        } else if op.err.is_none() {
+            ok_ops += 1;
+            if file_refs.get(i).is_some_and(|(_, u)| *u) {
+                reg_ops += 1;
+            }
+        }
+    }
+    if ok_ops > 0 {
+        READS_OK.fetch_add(ok_ops, Ordering::Relaxed);
+    }
+    if reg_ops > 0 {
+        REG_READS_OK.fetch_add(reg_ops, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,6 +1093,62 @@ mod tests {
         on_file_closed();
         assert_eq!(read_with_reg(&f1, &f1, &mut slice, 0, true).unwrap(), 8192);
         assert_eq!(slice, s1[..8192]);
+        drop(f1);
+        drop(f2);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn ioring_v3_read_batch_multi_file_concurrent_parity() {
+        let p1 = std::env::temp_dir().join(format!("larp-ioring-batch1-{}.bin", std::process::id()));
+        let p2 = std::env::temp_dir().join(format!("larp-ioring-batch2-{}.bin", std::process::id()));
+        let s1: Vec<u8> = (0..1_200_000u32).map(|x| (x.wrapping_mul(37) ^ (x >> 5)) as u8).collect();
+        let s2: Vec<u8> = (0..1_200_000u32).map(|x| (x.wrapping_mul(53) ^ 0xA5) as u8).collect();
+        std::fs::write(&p1, &s1).unwrap();
+        std::fs::write(&p2, &s2).unwrap();
+        assert!(available());
+
+        let f1 = File::open(&p1).unwrap();
+        let f2 = File::open(&p2).unwrap();
+        let specs: Vec<(bool, usize, usize)> = (0..18usize)
+            .map(|i| {
+                let off = (i * 57_344) % (s1.len() - 4096);
+                // Mix small, medium, multi-chunk (>512 KiB), and EOF-straddling reads.
+                let len = match i {
+                    0 => 700_000,
+                    17 => 8192, // straddles EOF if near end
+                    _ => 8192 + (i * 4093) % 65_536,
+                };
+                let off = if i == 17 { s1.len() - 1234 } else if i == 0 { 16_384 } else { off };
+                (i % 2 == 0, off, len)
+            })
+            .collect();
+        let mut bufs: Vec<Vec<u8>> = specs.iter().map(|&(_, _, len)| vec![0u8; len]).collect();
+        let before = BATCH_SUBMITS_OK.load(Ordering::Relaxed);
+        {
+            let mut ops: Vec<BatchReadOp<'_>> = specs
+                .iter()
+                .zip(bufs.iter_mut())
+                .map(|(&(use_f1, off, _), buf)| BatchReadOp {
+                    ioring_file: if use_f1 { &f1 } else { &f2 },
+                    fallback_file: if use_f1 { &f1 } else { &f2 },
+                    offset: off as u64,
+                    out: buf.as_mut_slice(),
+                    done: 0,
+                    err: None,
+                })
+                .collect();
+            read_batch(&mut ops);
+            for (i, (&(use_f1, off, len), op)) in specs.iter().zip(ops.iter()).enumerate() {
+                assert!(op.err.is_none(), "op {i} failed: {:?}", op.err);
+                let src = if use_f1 { &s1 } else { &s2 };
+                let expected_len = len.min(src.len().saturating_sub(off));
+                assert_eq!(op.done, expected_len, "op {i} short/over read");
+                assert_eq!(&op.out[..expected_len], &src[off..off + expected_len], "op {i} mismatch");
+            }
+        }
+        assert!(BATCH_SUBMITS_OK.load(Ordering::Relaxed) > before);
         drop(f1);
         drop(f2);
         let _ = std::fs::remove_file(&p1);

@@ -83,10 +83,30 @@ pub fn patch_inflated(out: &mut [u8]) {
 }
 
 fn bind_exit(out: &mut [u8]) -> bool {
-    if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT {
+    let needle = EXIT_BINDING;
+    if out.len() < needle.len() || out.len() > LOOKED_AT {
         return false;
     }
-    let Some(at) = out.windows(EXIT_BINDING.len()).position(|w| w == EXIT_BINDING) else {
+    // Wave B.4 (Wall V2-17): fast anchor-byte scan on the rare `0xfd` lead byte
+    // + 4-byte prefix check instead of O(N*M) `windows(needle.len())` equality.
+    let first = needle[0];
+    let second = needle[1];
+    let last_idx = needle.len() - 1;
+    let last = needle[last_idx];
+    let limit = out.len() - needle.len();
+    let mut i = 0usize;
+    let mut found = None;
+    while i <= limit {
+        // SAFETY: `i <= limit`, so `i + needle.len() <= out.len()`.
+        if out[i] == first && out[i + 1] == second && out[i + last_idx] == last {
+            if &out[i..i + needle.len()] == needle {
+                found = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let Some(at) = found else {
         return false;
     };
     out[at + NAME_AT..][..BOUND_TO.len()].copy_from_slice(BOUND_TO);

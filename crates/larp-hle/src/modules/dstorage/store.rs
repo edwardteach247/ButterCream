@@ -555,7 +555,7 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         };
-        if let Err(error) = write_one(store, &mut files, &entry, &mut write_buf) {
+        if let Err(error) = write_one_with(store, &mut files, &entry, &mut write_buf, crc_check_on()) {
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
             WRITING.store(false, Release);
@@ -568,7 +568,18 @@ fn write(store: &Store, mut files: Files) {
 /// Stores one entry not already stored: data record first (at the head, or
 /// back at the start past the cap, the entries it overwrites let go before),
 /// then its index record, then makes it visible.
+#[cfg_attr(not(test), allow(dead_code))]
 fn write_one(store: &Store, files: &mut Files, entry: &Entry, write_buf: &mut Vec<u8>) -> std::io::Result<()> {
+    write_one_with(store, files, entry, write_buf, true)
+}
+
+fn write_one_with(
+    store: &Store,
+    files: &mut Files,
+    entry: &Entry,
+    write_buf: &mut Vec<u8>,
+    compute_crc: bool,
+) -> std::io::Result<()> {
     if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
         DUPLICATES.fetch_add(1, Relaxed);
         return Ok(());
@@ -578,7 +589,10 @@ fn write_one(store: &Store, files: &mut Files, entry: &Entry, write_buf: &mut Ve
         offset: 0,
         path_len: entry.path.len() as u32,
         len: bytes.len() as u32,
-        crc: zlib_rs::crc32::crc32(0, bytes),
+        // Wave B.4 (Wall V2-17): skip megabytes/sec of software CRC-32 when
+        // `LARP_DSTORAGE_CRC` is off (reader skips CRC check; header magic,
+        // 48-byte key, path, and exact length still verify every cache hit).
+        crc: if compute_crc { zlib_rs::crc32::crc32(0, bytes) } else { 0 },
     };
     let len = loc.record_len();
     if HEADER + len > store.cap {
@@ -592,7 +606,12 @@ fn write_one(store: &Store, files: &mut Files, entry: &Entry, write_buf: &mut Ve
         NO_ROOM.fetch_add(1, Relaxed);
         return Ok(());
     }
-    {
+    // Wave B.4: only take `store.index.write()` before I/O when `files.by_off`
+    // (writer-owned) shows an actual overlapping record to evict — coalesces
+    // normal append writes to a SINGLE `store.index.write()` lock!
+    let has_overlap = files.by_off.range(..loc.offset).next_back().is_some()
+        || files.by_off.range(loc.offset..end).next().is_some();
+    if has_overlap && (turn || files.by_off.range(loc.offset..end).next().is_some() || loc.offset < files.data_len) {
         let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
         evict(&mut index, &mut files.by_off, loc.offset, end);
         ENTRIES.store(index.len() as u64, Relaxed);

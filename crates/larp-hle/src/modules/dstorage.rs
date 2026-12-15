@@ -26,8 +26,8 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -225,11 +225,21 @@ extern "system" fn create_queue(
     let id = lanes.next_id;
     lanes.next_id += 1;
     let lane = Lane::new(desc.priority, desc.capacity);
+    let local = Arc::clone(&lane.local);
+    let submitted_entries = Arc::clone(&lane.submitted_entries);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(
+            Object::new("dstorage queue", &QUEUE_VTABLE),
+            Queue {
+                id,
+                capacity: usize::from(desc.capacity),
+                local,
+                submitted_entries,
+            },
+        ),
     )
 }
 
@@ -476,7 +486,12 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
 
 impl Drop for File {
     fn drop(&mut self) {
-        ioring::on_file_closed();
+        // Record specific closing handles BEFORE Rust drops the OS handles so
+        // worker IoRings only invalidate when one of their registered handles closes.
+        if let Some(ov) = &self.overlapped {
+            ioring::on_file_closed_handle(ov.as_raw_handle().cast::<c_void>());
+        }
+        ioring::on_file_closed_handle(self.file.as_raw_handle().cast::<c_void>());
     }
 }
 
@@ -650,9 +665,24 @@ static STATUS_VTABLE: Methods<5> = Methods([
 
 // Queues.
 
-/// A queue object: its lane in the scheduler.
+/// Per-COM-queue local staging buffer shared between `Queue` and `Lane`.
+/// Lets `enqueue_request` / `enqueue_status` accumulate up to 4,095 commands
+/// without touching `Scheduler::lanes`, dropping title lock traffic 4,095x!
+/// Lock order invariant: ALWAYS `Scheduler::lanes` -> `LocalQueue` (never reverse).
+struct LocalQueue {
+    commands: Vec<Command>,
+    closed: bool,
+}
+
+// SAFETY: `Command` holds title pointers / refcounted handles identical to `Lane`.
+unsafe impl Send for LocalQueue {}
+
+/// A queue object: its lane in the scheduler plus its lock-isolated local batch.
 struct Queue {
     id: u64,
+    capacity: usize,
+    local: Arc<Mutex<LocalQueue>>,
+    submitted_entries: Arc<AtomicUsize>,
 }
 
 impl Drop for Queue {
@@ -670,6 +700,8 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Active waiters blocked on `finished` (avoids spurious `notify_all` syscalls).
+    finished_waiters: AtomicUsize,
 }
 
 /// Priority weights per class (low=-1, normal=0, high=1, real-time=2), as the
@@ -768,6 +800,10 @@ struct Lane {
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
+    /// Per-queue local unsubmitted batch shared with the COM `Queue` object.
+    local: Arc<Mutex<LocalQueue>>,
+    /// Approximate submitted + running + status count for fast-path capacity check.
+    submitted_entries: Arc<AtomicUsize>,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started (with when they
@@ -825,6 +861,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                finished_waiters: AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -883,6 +920,93 @@ impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         larp_tracy::lock_mutex(&self.lanes, larp_tracy::location!("lock wait: dstorage::lanes"))
     }
+
+    #[inline]
+    fn notify_finished(&self) {
+        if self.finished_waiters.load(Ordering::Acquire) > 0 {
+            self.finished.notify_all();
+        }
+    }
+
+    fn wait_finished<'a>(&self, guard: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        self.finished_waiters.fetch_add(1, Ordering::AcqRel);
+        let guard = self.finished.wait(guard).unwrap_or_else(|e| e.into_inner());
+        self.finished_waiters.fetch_sub(1, Ordering::Release);
+        guard
+    }
+}
+
+/// Async detile pool (`dstorage-detile-*`, Wave B.4 / Wall V2-17):
+/// Offloads `larp_gpu::mips::landed()` (up to 12 ms CPU detile/copy-queueing)
+/// off the NVMe IoRing I/O workers so workers immediately pump the next read
+/// batch. `Lanes::finish()` is called ONLY AFTER `landed()` returns, preserving
+/// 100% strict status ordering!
+struct DetileTask {
+    job: Job,
+    into: Destination,
+    result: Result<Served, HRESULT>,
+}
+
+struct DetilePool {
+    queue: Mutex<VecDeque<DetileTask>>,
+    wake: Condvar,
+}
+
+fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
+    static POOL: OnceLock<DetilePool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = DetilePool {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        };
+        let pool_ptr = &raw const pool as usize;
+        // Initialize in static first? Use OnceLock static below instead.
+        let _ = pool_ptr;
+        pool
+    });
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let pool = POOL.get().expect("initialized");
+    STARTED.call_once(|| {
+        for i in 0..2usize {
+            let _ = std::thread::Builder::new()
+                .name(format!("dstorage-detile-{i}"))
+                .spawn(move || {
+                    crate::modules::placement::bulk_thread("dstorage-detile");
+                    below_normal();
+                    loop {
+                        let task = {
+                            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = pool.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front().unwrap()
+                        };
+                        let DetileTask { mut job, into, result } = task;
+                        larp_gpu::mips::landed(into, result.is_ok());
+                        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+                        job.request.release_file();
+                        let mut lanes = scheduler.lock();
+                        lanes.finish(&job, result.map(drop));
+                        let starved = std::mem::take(&mut lanes.starved);
+                        drop(lanes);
+                        if starved {
+                            scheduler.work.notify_all();
+                        }
+                        scheduler.notify_finished();
+                    }
+                });
+        }
+        tracing::info!("dstorage: 2 async detile workers started (dstorage-detile-0/1)");
+    });
+    pool
+}
+
+fn enqueue_detile(scheduler: &'static Scheduler, job: Job, into: Destination, result: Result<Served, HRESULT>) {
+    let pool = detile_pool(scheduler);
+    let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+    q.push_back(DetileTask { job, into, result });
+    drop(q);
+    pool.wake.notify_one();
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -940,23 +1064,97 @@ fn prefetch_enabled() -> bool {
 }
 
 const BURST_BOOST_PENDING: usize = 4;
+const WORK_BATCH_BULK: usize = 16;
+const WORK_BATCH_FAST: usize = 8;
+const WORK_BATCH_MAX_SRC_BYTES: u64 = 16 << 20;
 
-/// A worker: runs the next read of the most deserving queue.
-///
-/// Bulk workers stay at `NORMAL` during initial boot (`holding_input()`) and
-/// during queued area-load bursts (`pending >= 4` when `LARP_DSTORAGE_BOOST` is on),
-/// dropping back to `BELOW_NORMAL` in steady play so background decompression never
-/// preempts the 8 `NORMAL` recording threads (while still outranking `LOWEST`
-/// background pipeline compiles).
+/// Per-worker reusable scratch vectors for multi-op concurrent `ioring::read_batch`.
+struct BatchScratch {
+    bufs: Vec<Vec<u8>>,
+}
+
+impl BatchScratch {
+    const fn new() -> Self {
+        Self { bufs: Vec::new() }
+    }
+
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        let mut v = self.bufs.pop().unwrap_or_default();
+        v.resize(len, 0);
+        v
+    }
+
+    fn give(&mut self, mut v: Vec<u8>) {
+        if self.bufs.len() < WORK_BATCH_BULK && v.capacity() <= (4 << 20) {
+            v.clear();
+            self.bufs.push(v);
+        }
+    }
+}
+
+/// Checks whether a job inside a worker batch should be pre-read concurrently
+/// via `ioring::read_batch` (skipping memory sources, disk-store hits, and
+/// zlib-RAM-cache hits so we never waste disk I/O on cached data).
+fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bool {
+    let options = request.options;
+    if options & (PAGE_DESTINATION | MEMORY_SOURCE) != 0
+        || options & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0
+        || request.source.is_null()
+        || request.destination.is_null()
+        || request.source_size == 0
+    {
+        return false;
+    }
+    if options & (ZLIB | BCPACK) == 0 {
+        if request.source_size > request.destination_size {
+            return false;
+        }
+        if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
+            return false;
+        }
+        return check_file_range(request).is_ok();
+    }
+    let bc = ((options & BCPACK) >> 1) as u8;
+    if bc != 0 {
+        if let Some(wanted) = store::wanted(request, file_id(request)) {
+            if wanted.may_be_cached() {
+                return false;
+            }
+        }
+    } else if options & ZLIB != 0 {
+        let size = request.destination_size as usize;
+        if zlib_ram_cache().accepts(size) {
+            if let Some(fid) = file_id(request) {
+                if zlib_ram_cache().contains(&ZlibKey::File(store::Key::of(fid, request))) {
+                    return false;
+                }
+            }
+        }
+    }
+    check_file_range(request).is_ok()
+}
+
+/// A worker: pops batches of up to 16 ready requests in ONE `scheduler.lock()`,
+/// submits all archive file reads concurrently in ONE Win11 `IoRing` batch
+/// (`QD=16–64` per worker!), decompresses/writes destinations, and offloads
+/// `mips::landed()` detiling to `dstorage-detile-*` so I/O workers stay saturated.
 fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
     let mut is_below_normal = false;
     let mut burst_boosted = false;
     let boost_on = burst_boost_enabled();
     let do_prefetch = prefetch_enabled();
+    let use_ioring = ioring::enabled();
+    let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
+    let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
+    let mut done_now: Vec<(Job, Result<Served, HRESULT>)> = Vec::with_capacity(max_batch);
+    let mut to_detile: Vec<(Job, Destination, Result<Served, HRESULT>)> = Vec::with_capacity(max_batch);
+    let mut scratch = BatchScratch::new();
     let mut lanes = scheduler.lock();
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
-        let Some(mut job) = lanes.start(fast_only) else {
+        batch.clear();
+        lanes.start_batch(fast_only, if use_ioring { max_batch } else { 1 }, &mut batch);
+        if batch.is_empty() {
             if drop_in_play && burst_boosted {
                 burst_boosted = false;
                 if !is_below_normal && !larp_gpu::pipeline::holding_input() {
@@ -989,11 +1187,11 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 Err(e) => e.into_inner().0,
             };
             continue;
-        };
-        let next = if do_prefetch {
+        }
+        let next = if do_prefetch && batch.len() == 1 {
             lanes
                 .lanes
-                .get(&job.lane)
+                .get(&batch[0].lane)
                 .and_then(|l| l.reads.front())
                 .map(|r| r.1.request)
         } else {
@@ -1029,36 +1227,125 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 }
             }
         }
-        stats::started(job.queued);
-        let result = caught(&job.request, || execute(&job.request, job.into.as_ref(), next.as_ref()));
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
-                scheduler.work.notify_all();
+
+        // Phase 1+2: When multiple jobs were popped and Win11 IoRing is active,
+        // issue ALL archive file reads concurrently in ONE batched `SubmitIoRing`!
+        let mut preread_bufs: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut preread_res: Vec<Option<Result<usize, HRESULT>>> = Vec::new();
+        if batch.len() > 1 && use_ioring {
+            preread_bufs.resize_with(batch.len(), || None);
+            preread_res.resize_with(batch.len(), || None);
+            let mut read_indices: Vec<usize> = Vec::with_capacity(batch.len());
+            for (idx, job) in batch.iter().enumerate() {
+                if batch_needs_archive_read(&job.request, job.into.as_ref()) {
+                    let sz = job.request.source_size as usize;
+                    preread_bufs[idx] = Some(scratch.take(sz));
+                    read_indices.push(idx);
+                }
+            }
+            if read_indices.len() >= 2 {
+                let _zone = larp_tracy::zone!("dstorage: read");
+                stats::timed(Phase::Read, || {
+                    // SAFETY: every job in `batch` holds a `QueuedRequest` ref on its `File`
+                    // and `preread_bufs[idx]` owns a distinct heap allocation per `idx`.
+                    let mut ops: Vec<ioring::BatchReadOp<'_>> = Vec::with_capacity(read_indices.len());
+                    for &idx in &read_indices {
+                        let req = &batch[idx].request;
+                        let entry = unsafe { &*req.source.cast::<Instance<File>>() };
+                        let sync_file = &entry.state.file;
+                        let ioring_file = entry.state.overlapped.as_ref().unwrap_or(sync_file);
+                        let buf = preread_bufs[idx].as_mut().unwrap();
+                        // SAFETY: disjoint `Vec<u8>` allocations per distinct `idx` in `read_indices`.
+                        let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
+                        ops.push(ioring::BatchReadOp {
+                            ioring_file,
+                            fallback_file: sync_file,
+                            offset: req.offset,
+                            out,
+                            done: 0,
+                            err: None,
+                        });
+                    }
+                    ioring::read_batch(&mut ops);
+                    for (op_i, &idx) in read_indices.iter().enumerate() {
+                        let op = &ops[op_i];
+                        let want = batch[idx].request.source_size as usize;
+                        preread_res[idx] = Some(if let Some(ref e) = op.err {
+                            Err(from_win32(e))
+                        } else if op.done < want {
+                            Err(END_OF_FILE)
+                        } else {
+                            Ok(op.done)
+                        });
+                    }
+                });
+            } else {
+                // Only 0 or 1 archive miss in this batch; return scratch and let single path run.
+                for slot in &mut preread_bufs {
+                    if let Some(v) = slot.take() {
+                        scratch.give(v);
+                    }
+                }
             }
         }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
+
+        // Phase 3: Decompress + write destinations for every job in the batch.
+        done_now.clear();
+        to_detile.clear();
+        for (idx, mut job) in batch.drain(..).enumerate() {
+            stats::started(job.queued);
+            let pre_buf = preread_bufs.get_mut(idx).and_then(Option::take);
+            let pre_res = preread_res.get_mut(idx).and_then(Option::take);
+            let result = caught(&job.request, || match (pre_buf.as_deref(), pre_res) {
+                (Some(bytes), Some(Ok(_))) => {
+                    execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), Some(bytes))
+                }
+                (_, Some(Err(hr))) => Err(fail(&job.request, hr, "reading the source")),
+                _ => execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None),
+            });
+            if let Some(v) = pre_buf {
+                scratch.give(v);
+            }
+            if matches!(job.into, Some(Destination::Buffer(_))) {
+                let into = job.into.take().unwrap();
+                to_detile.push((job, into, result));
+            } else {
+                if let Some(into) = job.into.take() {
+                    larp_gpu::mips::landed(into, result.is_ok());
+                }
+                stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+                job.request.release_file();
+                done_now.push((job, result));
+            }
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // Release the file handle before taking the scheduler lock and before
-        // `Lanes::finish` publishes status completion.
-        job.request.release_file();
+
+        // Phase 4: Reacquire `scheduler.lanes` ONCE for the whole batch!
+        // Release staging for async-detile jobs and finish non-detile jobs in one lock.
         lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        for (job, _, _) in &mut to_detile {
+            if job.staging > 0 {
+                lanes.release_staging(job);
+            }
+        }
+        for (job, result) in done_now.drain(..) {
+            lanes.finish(&job, result.map(drop));
+        }
+        let starved = std::mem::take(&mut lanes.starved);
+        if starved {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
+        if !to_detile.is_empty() {
+            // Release lock before pushing to detile pool to avoid lock nesting.
+            drop(lanes);
+            for (mut job, into, result) in to_detile.drain(..) {
+                job.request.release_file();
+                enqueue_detile(scheduler, job, into, result);
+            }
+            scheduler.notify_finished();
+            lanes = scheduler.lock();
+        } else {
+            scheduler.notify_finished();
+        }
     }
 }
 
@@ -1223,6 +1510,27 @@ impl Lanes {
         })
     }
 
+    /// Pops up to `max_batch` non-conflicting eligible jobs in ONE lock
+    /// acquisition, bounded by `WORK_BATCH_MAX_SRC_BYTES` so no single worker
+    /// starves peer workers during huge multi-MiB texture bursts.
+    fn start_batch(&mut self, fast_only: bool, max_batch: usize, out: &mut Vec<Job>) {
+        let mut bytes = 0u64;
+        for _ in 0..max_batch.max(1) {
+            let Some(job) = self.start(fast_only) else {
+                break;
+            };
+            let src_sz = u64::from(job.request.source_size);
+            let is_large_bcpack = (job.request.options & BCPACK) != 0 && job.request.destination_size >= (1 << 20);
+            bytes = bytes.saturating_add(src_sz);
+            out.push(job);
+            // Large BCPack textures take milliseconds of CPU decode; let peer
+            // workers grab subsequent jobs immediately instead of hoarding them.
+            if is_large_bcpack || bytes >= WORK_BATCH_MAX_SRC_BYTES {
+                break;
+            }
+        }
+    }
+
     fn release_staging(&mut self, job: &mut Job) {
         self.staged -= std::mem::take(&mut job.staging);
     }
@@ -1235,12 +1543,33 @@ impl Lanes {
                 lane.failures.insert(job.seq, hr);
             }
             lane.flush();
+            lane.sync_submitted_count();
         }
     }
 
-    /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
+    /// Moves a queue's enqueued commands (both COM-local and lane-buffered)
+    /// to the workers (on the title's Submit, or because the queue fills).
     fn submit(&mut self, id: u64) {
+        // Drain COM-local unsubmitted batch first so all 4,095 enqueue calls
+        // amortize into this single `scheduler.lanes` acquisition!
+        let drained_local = self.lanes.get(&id).map(|l| {
+            let mut local = l.local.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut local.commands)
+        });
+        if let Some(local_cmds) = drained_local {
+            if !local_cmds.is_empty() {
+                let Lanes { lanes: queues, destinations, .. } = self;
+                if let Some(lane) = queues.get_mut(&id) {
+                    lane.unsubmitted.reserve(local_cmds.len());
+                    for cmd in local_cmds {
+                        if let Command::Read(r, _) = &cmd {
+                            destinations.add(r.address_destination());
+                        }
+                        lane.unsubmitted.push(cmd);
+                    }
+                }
+            }
+        }
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
             return;
         };
@@ -1283,6 +1612,7 @@ impl Lanes {
         }
         costliest_first(&mut lane.reads, batch);
         lane.flush();
+        lane.sync_submitted_count();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
     }
 }
@@ -1293,6 +1623,11 @@ impl Lane {
             class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
+            local: Arc::new(Mutex::new(LocalQueue {
+                commands: Vec::new(),
+                closed: false,
+            })),
+            submitted_entries: Arc::new(AtomicUsize::new(0)),
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
@@ -1302,9 +1637,27 @@ impl Lane {
         }
     }
 
-    /// Requests and status entries held, submitted or not.
+    #[inline]
+    fn sync_submitted_count(&self) {
+        let count = self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len();
+        self.submitted_entries.store(count, Ordering::Relaxed);
+    }
+
+    /// Requests and status entries held, submitted or not (including COM-local batch).
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        let local_len = self.local.lock().unwrap_or_else(|e| e.into_inner()).commands.len();
+        local_len + self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+    }
+
+    fn local_meets_dest(&self, at: usize, len: usize) -> bool {
+        let query = (at, len.max(1));
+        let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        local.commands.iter().any(|cmd| match cmd {
+            Command::Read(r, _) => r
+                .address_destination()
+                .is_some_and(|(a, n)| ranges_overlap((a, n.max(1)), query)),
+            Command::Status(_) => false,
+        })
     }
 
     /// Writes the status entries whose earlier reads have all finished.
@@ -1369,6 +1722,18 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    {
+        let mut local = lane.local.lock().unwrap_or_else(|e| e.into_inner());
+        local.closed = true;
+        for command in local.commands.drain(..) {
+            if let Command::Read(r, into) = command {
+                dropped_requests.push(r);
+                if let Some(into) = into {
+                    dropped.push(into);
+                }
+            }
+        }
+    }
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
             destinations.remove(r.address_destination());
@@ -1386,14 +1751,12 @@ fn close_lane(id: u64) {
         }
     }
     lane.statuses.clear(); // releases their arrays
+    lane.sync_submitted_count();
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    scheduler.notify_finished();
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
@@ -1517,7 +1880,9 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    let lanes = scheduler.lock();
+    lanes.destinations.meets(at, len)
+        || lanes.lanes.values().any(|l| l.local_meets_dest(at, len))
 }
 
 // Request options.
@@ -1625,7 +1990,23 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// fit).
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
-    let id = unsafe { &*this }.state.id;
+    let q = &unsafe { &*this }.state;
+    // Wave B.4 (Wall V2-17): Fast path pushes into the COM queue's local Vec
+    // without touching `Scheduler::lanes`, dropping 4,095 global locks/burst -> 1!
+    {
+        let mut local = q.local.lock().unwrap_or_else(|e| e.into_inner());
+        if local.closed {
+            drop(local);
+            drop_unrun_command(command);
+            return;
+        }
+        let approx = q.submitted_entries.load(Ordering::Relaxed) + local.commands.len();
+        if approx + 1 < q.capacity.max(2) {
+            local.commands.push(command);
+            return;
+        }
+    }
+    let id = q.id;
     let Some(scheduler) = scheduler() else {
         drop_unrun_command(command);
         return;
@@ -1643,15 +2024,14 @@ fn queue(this: QueueRef, command: Command) {
         }
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
-        if !lane.unsubmitted.is_empty() {
+        let has_unsubmitted = !lane.unsubmitted.is_empty()
+            || !lane.local.lock().unwrap_or_else(|e| e.into_inner()).commands.is_empty();
+        if has_unsubmitted {
             lanes.submit(id);
             scheduler.work.notify_all();
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -1661,6 +2041,7 @@ fn queue(this: QueueRef, command: Command) {
     };
     if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
     lane.unsubmitted.push(command);
+    lane.sync_submitted_count();
 }
 
 extern "system" fn submit(this: QueueRef) {
@@ -1671,10 +2052,14 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+    let pending = lanes.lanes.get(&id).map_or(0, |l| {
+        l.unsubmitted.len() + l.local.lock().unwrap_or_else(|e| e.into_inner()).commands.len()
+    });
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
-    scheduler.work.notify_all();
+    if pending > 0 {
+        scheduler.work.notify_all();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1702,8 +2087,14 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
-/// served.
-fn execute(request: &Request, into: Option<&Destination>, next: Option<&Request>) -> Result<Served, HRESULT> {
+/// served. When `preread` is `Some(bytes)`, the archive bytes were already
+/// fetched concurrently via `ioring::read_batch` (saving a serial disk read).
+fn execute_with_preread(
+    request: &Request,
+    into: Option<&Destination>,
+    next: Option<&Request>,
+    preread: Option<&[u8]>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1737,6 +2128,16 @@ fn execute(request: &Request, into: Option<&Destination>, next: Option<&Request>
         let size = request.source_size as usize;
         if !matches!(into, Some(Destination::Title | Destination::Buffer(_))) {
             return Err(fail(E_INVALIDARG, "copying"));
+        }
+        if let Some(bytes) = preread {
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    out.copy_from_slice(&bytes[..size]);
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
         }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
@@ -1843,10 +2244,21 @@ fn execute(request: &Request, into: Option<&Destination>, next: Option<&Request>
     let mut kept = None;
     let mut cache_bytes: Option<Arc<[u8]>> = None;
     let mut prefetched = false;
+    let mut preread_once = preread;
     let mut decode = || -> Result<(), HRESULT> {
         kept = None;
         cache_bytes = None;
-        let source = unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?;
+        let source = if let Some(raw) = preread_once.take() {
+            if bc != 0 && request.options & ZLIB != 0 {
+                let mut packed = bounce_slot.get(request.intermediate_size as usize);
+                let n = inflate(raw, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+                reuse::Source::Inflated(packed, n)
+            } else {
+                reuse::Source::Title(raw)
+            }
+        } else {
+            unpacked_source(request, bc, &mut source_slot, &mut bounce_slot)?
+        };
         if !prefetched {
             prefetched = true;
             if let Some(next) = next {
@@ -1993,14 +2405,15 @@ fn unpack_bcpack(
     }
 }
 
-/// The threads that help pack BCPack BC6H/BC7 blocks: bounded to 1-2 helpers
-/// at below-normal priority so parallel BCPack packing assists big textures
-/// without oversubscribing 8-core CPUs alongside bulk DirectStorage workers.
+/// Wave B.4 (Wall V2-17): Scale parallel BCPack helpers with CPU topology
+/// `(cpus / 4).clamp(2, 6)` at Tier 3 `BELOW_NORMAL` priority (4 helpers on
+/// 16T 7700X, 6 on 24T+ CPUs) so big BC6H/BC7 texture bursts unpack fast
+/// without preempting Tier 1 render/recording threads.
 fn bcpack_helpers() -> Option<&'static bcpack::Pool> {
     static POOL: OnceLock<bcpack::Pool> = OnceLock::new();
     let pool = POOL.get_or_init(|| {
         let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let threads = (cpus / 8).clamp(1, 2);
+        let threads = (cpus / 4).clamp(2, 6);
         let pool = bcpack::Pool::new(threads, "larp bcpack", below_normal);
         tracing::info!(helpers = pool.threads(), "dstorage: BCPack helpers");
         pool
@@ -2101,6 +2514,18 @@ impl ZlibRamCache {
         h.max(1)
     }
 
+    #[inline]
+    fn contains(&self, key: &ZlibKey) -> bool {
+        if self.shard_budget == 0 {
+            return false;
+        }
+        self.shards[Self::shard_of(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map
+            .contains_key(key)
+    }
+
     fn lookup_or_admit(&self, key: &ZlibKey) -> ZlibLookup {
         if self.shard_budget == 0 {
             return ZlibLookup::Skip;
@@ -2160,7 +2585,9 @@ impl ZlibRamCache {
 
 fn default_zlib_cache_mb(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(15..) | None => 192,
+        Some(48..) => 1024,
+        Some(24..=47) => 512,
+        Some(15..=23) | None => 192,
         Some(_) => 0,
     }
 }
@@ -2607,8 +3034,8 @@ mod queue_tests {
         }
         assert_eq!(default_zlib_cache_mb(Some(8)), 0);
         assert_eq!(default_zlib_cache_mb(Some(16)), 192);
-        assert_eq!(default_zlib_cache_mb(Some(32)), 192);
-        assert_eq!(default_zlib_cache_mb(Some(64)), 192);
+        assert_eq!(default_zlib_cache_mb(Some(32)), 512);
+        assert_eq!(default_zlib_cache_mb(Some(64)), 1024);
     }
 
     #[test]

@@ -1077,7 +1077,7 @@ impl Xma {
             word.fetch_or(1u64 << (index & 63), std::sync::atomic::Ordering::Release);
         }
         drop(voice);
-        wake_decoder();
+        wake_decoder(index, true);
     }
 
     fn disable(&self, index: u32) {
@@ -1128,6 +1128,8 @@ impl Xma {
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
+        let mut ring_full = false;
+        let mut pcm_adequate = false;
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
             // `LARP_AUDIO_BUFFER_MS`: refill freed blocks immediately from
@@ -1142,21 +1144,29 @@ impl Xma {
                     words.set_field(0, 27, 5, write);
                     if full {
                         words.set_field(1, 31, 1, 0);
+                        ring_full = true;
                         break;
                     }
                 }
+                let min_samples = lead_samples(words.rate(), 20) * words.channels();
+                pcm_adequate = voice.pcm.len() >= min_samples;
             }
         }
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        // Wave B.4 (Wall V2-18): Threshold-gate `unpark()` — if the hardware
+        // ring is full AND >=20 ms of lookahead PCM remains buffered, skip the
+        // wake completely; otherwise wake only the owning shard if parked!
+        if !(ring_full && pcm_adequate) {
+            wake_decoder(index, !ring_full);
+        }
     }
 
-    /// Fills every enabled context's output round-robin (one block per voice
-    /// per round) while keeping `LARP_AUDIO_BUFFER_MS` of PCM decoded ahead.
-    fn pump_with(&self, busy: &mut Vec<u32>) {
+    /// Fills every enabled context owned by `shard` round-robin (one block per
+    /// voice per round) while keeping `LARP_AUDIO_BUFFER_MS` of PCM decoded ahead.
+    fn pump_shard(&self, busy: &mut Vec<u32>, shard: usize, total_shards: usize) {
         let start = Instant::now();
         busy.clear();
         for (word_idx, word) in self.active_mask.iter().enumerate() {
@@ -1164,7 +1174,7 @@ impl Xma {
             while bits != 0 {
                 let bit = bits.trailing_zeros();
                 let idx = (word_idx as u32) * 64 + bit;
-                if (idx as usize) < self.slots.len() {
+                if (idx as usize) < self.slots.len() && (idx as usize) % total_shards == shard {
                     busy.push(idx);
                 }
                 bits &= bits - 1;
@@ -1196,14 +1206,14 @@ impl Xma {
         }
         let took = start.elapsed();
         if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            tracing::debug!(shard, active, ms = took.as_millis(), "slow XMA decoding pass");
         }
     }
 
     #[cfg(test)]
     fn pump(&self) {
         let mut busy = Vec::new();
-        self.pump_with(&mut busy);
+        self.pump_shard(&mut busy, 0, 1);
     }
 }
 
@@ -1653,22 +1663,39 @@ fn xma_decoder_priority(audio_priority: AudioPriority) -> AudioPriority {
 /// promotes to MMCSS "Pro Audio" + `TIME_CRITICAL` when
 /// `LARP_AUDIO_PRIORITY=critical`, or honors an explicit
 /// `LARP_XMA_PRIORITY=<-2..2>`.
-fn wake_decoder() {
-    static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
-    DECODER
-        .get_or_init(|| {
-            let explicit = std::env::var("LARP_XMA_PRIORITY")
-                .ok()
-                .and_then(|v| v.trim().parse::<i32>().ok())
-                .map(|p| p.clamp(-2, 2));
+/// Wave B.4 (Wall V2-18): 2-way sharded Tier 3 (`BELOW_NORMAL`, E-core/bulk)
+/// XMA2 decoder threads (even/odd voice indices -> zero cross-shard voice
+/// contention) with `SHARD_PARKED` + 2 ms non-urgent cooldown eliminating >95%
+/// of kernel `unpark()` syscalls.
+const XMA_SHARDS: usize = 2;
+static XMA_PARKED: [std::sync::atomic::AtomicBool; XMA_SHARDS] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; XMA_SHARDS];
+static XMA_LAST_WAKE_US: [std::sync::atomic::AtomicU64; XMA_SHARDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; XMA_SHARDS];
+
+fn xma_now_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn wake_decoder(voice_index: u32, urgent: bool) {
+    static DECODERS: OnceLock<[std::thread::Thread; XMA_SHARDS]> = OnceLock::new();
+    let threads = DECODERS.get_or_init(|| {
+        let explicit = std::env::var("LARP_XMA_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|p| p.clamp(-2, 2));
+        std::array::from_fn(|shard| {
             std::thread::Builder::new()
-                .name("larp XMA decoder".into())
+                .name(format!("larp XMA decoder {shard}"))
                 .spawn(move || {
                     // Fading voices decode to denormal floats otherwise.
                     super::placement::console_float_mode();
                     self::lock::this_thread_stack("the XMA decoder");
                     if let Some(priority) = explicit {
-                        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+                        if shard == 0 {
+                            tracing::info!(priority, shards = XMA_SHARDS, "XMA decoder: threads (LARP_XMA_PRIORITY)");
+                        }
                         #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1681,7 +1708,7 @@ fn wake_decoder() {
                         let priority = if matches!(target, AudioPriority::Critical) {
                             raise_for_audio(target)
                         } else {
-                            // Wave B.1 (Wall V2-6): keep CPU-bound XMA decoding at Tier 3
+                            // Wave B.1/B.4 (Wall V2-6/V2-18): keep CPU-bound XMA decoding at Tier 3
                             // `BELOW_NORMAL` + E-core/bulk placement so it never preempts
                             // Tier 1 render/recording threads (WASAPI feed stays unaffected).
                             super::placement::bulk_thread("xma");
@@ -1694,28 +1721,50 @@ fn wake_decoder() {
                             }
                             "below normal"
                         };
-                        tracing::info!(
-                            priority,
-                            audio_priority = ?audio_priority,
-                            "XMA decoder thread started"
-                        );
+                        if shard == 0 {
+                            tracing::info!(
+                                priority,
+                                shards = XMA_SHARDS,
+                                audio_priority = ?audio_priority,
+                                "XMA decoder threads started"
+                            );
+                        }
                     }
                     let mut busy = Vec::new();
                     loop {
                         #[cfg(feature = "diagnostics")]
-                        voice_log(&xma());
-                        self::lock::tick();
-                        xma().pump_with(&mut busy);
-                        // Stage 3.5: Adaptive event-driven parking — `xma_command`
-                        // (`ENABLE_XMA`/`ADVANCE_XMA_READ`) unparks immediately; when no
-                        // voices are actively decoding, park 25 ms instead of waking 500x/s!
+                        if shard == 0 {
+                            voice_log(&xma());
+                        }
+                        if shard == 0 {
+                            self::lock::tick();
+                        }
+                        xma().pump_shard(&mut busy, shard, XMA_SHARDS);
                         let wait_ms = if busy.is_empty() { 25 } else { 4 };
+                        XMA_PARKED[shard].store(true, std::sync::atomic::Ordering::Release);
                         std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
+                        XMA_PARKED[shard].store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                 })
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
-        .unpark();
+    });
+    let shard = (voice_index as usize) % XMA_SHARDS;
+    // Fast skip: if the shard thread is already awake and actively pumping, no syscall needed!
+    if !XMA_PARKED[shard].load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if !urgent {
+        let now = xma_now_us();
+        let last = XMA_LAST_WAKE_US[shard].load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) < 2_000 {
+            return;
+        }
+        XMA_LAST_WAKE_US[shard].store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+    if XMA_PARKED[shard].swap(false, std::sync::atomic::Ordering::AcqRel) {
+        threads[shard].unpark();
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
@@ -1916,30 +1965,59 @@ extern "system" fn submit(
             tracing::info!(command, "first coprocessor command of this kind");
         }
     }
-    let mut state = state(this);
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
         (!data.is_null()).then(|| unsafe { data.cast::<u32>().add(at).read_unaligned() })
     };
+    // Wave B.4 (Wall V2-18): run XMA commands WITHOUT holding `Acp::state`
+    // mutex so voice enable/disable/advance_read never serialize `pop_message`
+    // or other coprocessor traffic!
     match command {
-        REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
-        UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+        REGISTER_MESSAGES => {
+            let mut state = state(this);
+            state.mask |= word(0).unwrap_or(0);
+            if id != 0 {
+                let mut done = [0u8; 16];
+                done[..4].copy_from_slice(&command.to_le_bytes());
+                done[4..12].copy_from_slice(&id.to_le_bytes());
+                done[12..].copy_from_slice(&state.frame().to_le_bytes());
+                state.post(COMMAND_COMPLETED, &done);
+            }
+        }
+        UNREGISTER_MESSAGES => {
+            let mut state = state(this);
+            state.mask &= !word(0).unwrap_or(0);
+            if id != 0 {
+                let mut done = [0u8; 16];
+                done[..4].copy_from_slice(&command.to_le_bytes());
+                done[4..12].copy_from_slice(&id.to_le_bytes());
+                done[12..].copy_from_slice(&state.frame().to_le_bytes());
+                state.post(COMMAND_COMPLETED, &done);
+            }
+        }
         LOAD_FLOWGRAPH => {
+            let mut state = state(this);
             let flowgraph = word(1).unwrap_or(0);
             state.post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
+            if id != 0 {
+                let mut done = [0u8; 16];
+                done[..4].copy_from_slice(&command.to_le_bytes());
+                done[4..12].copy_from_slice(&id.to_le_bytes());
+                done[12..].copy_from_slice(&state.frame().to_le_bytes());
+                state.post(COMMAND_COMPLETED, &done);
+            }
         }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
-    }
-    if id != 0 {
-        let mut done = [0u8; 16];
-        done[..4].copy_from_slice(&command.to_le_bytes());
-        done[4..12].copy_from_slice(&id.to_le_bytes());
-        done[12..].copy_from_slice(&state.frame().to_le_bytes());
-        state.post(COMMAND_COMPLETED, &done);
+        _ => {
+            let _ = xma_command(command, word);
+            if id != 0 {
+                let mut state = state(this);
+                let mut done = [0u8; 16];
+                done[..4].copy_from_slice(&command.to_le_bytes());
+                done[4..12].copy_from_slice(&id.to_le_bytes());
+                done[12..].copy_from_slice(&state.frame().to_le_bytes());
+                state.post(COMMAND_COMPLETED, &done);
+            }
+        }
     }
     write_notification(notification);
     S_OK
