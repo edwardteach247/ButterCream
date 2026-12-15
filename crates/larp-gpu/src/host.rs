@@ -571,11 +571,17 @@ fn try_reap_finished_small_and_copy_lists() {
     }
 }
 
+/// Total D3D12 command lists skipped by `NullExec v2` (for periodic real-GPU UMD-cost warning).
+static NULL_EXEC_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NULL_EXEC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Executes `lists` on `queue`, or skips hardware GPU submission in `NullExec v2`
 /// (`LARP_INFINITE_GPU_SIM=null_exec`) while keeping 100% of CPU recording/`Close()`.
 #[inline(always)]
 pub(crate) unsafe fn queue_execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
     if crate::draw::is_null_exec() {
+        NULL_EXEC_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+        NULL_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         return;
     }
     // SAFETY: caller upholds D3D12 ExecuteCommandLists contract.
@@ -1241,7 +1247,7 @@ fn copy_submit_worker() {
                         cmd.list.Close()?;
                         lease.closed();
                         crate::heapfeed::flush_wc();
-                        target_queue.ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                        queue_execute(target_queue, &[Some(cmd.list.clone().into())]);
                         Ok(())
                     })()
                 };
@@ -1328,7 +1334,7 @@ fn copy_submit_worker() {
                 if wait_tiles_fence > host.stream_tiles_waited.load(Ordering::Relaxed) {
                     host.stream_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
                     // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind unmaps.
-                    if let Err(e) = unsafe { host.stream_copy_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
+                    if let Err(e) = unsafe { queue_wait(&host.stream_copy_queue, &host.tiles_fence, wait_tiles_fence) } {
                         fail(format_args!("the stream copy queue could not wait for tile unmaps ({e})"));
                     }
                 }
@@ -1362,7 +1368,7 @@ fn copy_submit_worker() {
                 if wait_tiles_fence > host.rt_unmap_tiles_waited.load(Ordering::Relaxed) {
                     host.rt_unmap_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
                     // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind RT unmaps.
-                    if let Err(e) = unsafe { host.copy_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
+                    if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.tiles_fence, wait_tiles_fence) } {
                         fail(format_args!("the copy queue could not wait for RT tile unmaps ({e})"));
                     }
                 }
@@ -1371,7 +1377,7 @@ fn copy_submit_worker() {
                     if target > host.rt_tiles_host_waited[q].load(Ordering::Relaxed) {
                         host.rt_tiles_host_waited[q].store(target, Ordering::Relaxed);
                         // SAFETY: explicit Wait on our host fence signalled behind in-flight RT writes (`id=1047`).
-                        if let Err(e) = unsafe { host.copy_queue.Wait(&host.fences[q], target) } {
+                        if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.fences[q], target) } {
                             fail(format_args!("the copy queue could not wait for host RT writes ({e})"));
                         }
                     }
@@ -1381,7 +1387,7 @@ fn copy_submit_worker() {
                 {
                     host.rt_tiles_buildq_waited.store(bv, Ordering::Relaxed);
                     // SAFETY: explicit Wait on live rt::buildq fence at an already-signalled value (`id=1047`).
-                    if let Err(e) = unsafe { host.copy_queue.Wait(bf, bv) } {
+                    if let Err(e) = unsafe { queue_wait(&host.copy_queue, bf, bv) } {
                         fail(format_args!("the copy queue could not wait for RT build queue ({e})"));
                     }
                 }
@@ -1426,7 +1432,7 @@ fn copy_submit_worker() {
                     for (fence, value) in fences.iter().zip(values) {
                         // SAFETY: dedicated pieces-order fence signalled on host queue before enqueue.
                         if value != 0
-                            && let Err(e) = unsafe { target_queue.Wait(fence, value) }
+                            && let Err(e) = unsafe { queue_wait(target_queue, fence, value) }
                         {
                             fail(format_args!(
                                 "the copy queue could not be told to wait for a host queue ({e})"
@@ -1439,7 +1445,7 @@ fn copy_submit_worker() {
                         // SAFETY: live queue and fences; each value was signalled by an earlier submission.
                         if value != 0
                             && fence_completed_value(fence) < value
-                            && let Err(e) = unsafe { host.copy_queue.Wait(fence, value) }
+                            && let Err(e) = unsafe { queue_wait(&host.copy_queue, fence, value) }
                         {
                             fail(format_args!(
                                 "DelusionUMFIX: copy queue could not wait for address-table readers ({e})"
@@ -1451,7 +1457,7 @@ fn copy_submit_worker() {
                     // SAFETY: our copy queue and host queue's fence at an already-signalled Frame N-1 value.
                     if target != 0
                         && fence_completed_value(&host.fences[q]) < target
-                        && let Err(e) = unsafe { target_queue.Wait(&host.fences[q], target) }
+                        && let Err(e) = unsafe { queue_wait(target_queue, &host.fences[q], target) }
                     {
                         fail(format_args!("copy queue could not wait for host queue ({e})"));
                     }
@@ -1465,7 +1471,7 @@ fn copy_submit_worker() {
                     if wait_tiles_fence > waited.load(Ordering::Relaxed) {
                         waited.store(wait_tiles_fence, Ordering::Relaxed);
                         // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS.
-                        if let Err(e) = unsafe { target_queue.Wait(&host.tiles_fence, wait_tiles_fence) } {
+                        if let Err(e) = unsafe { queue_wait(target_queue, &host.tiles_fence, wait_tiles_fence) } {
                             fail(format_args!(
                                 "the copy queue could not be told to wait for the tile mappings ({e})"
                             ));
@@ -13488,7 +13494,7 @@ impl Host {
                 // SAFETY: live queue and fences; each value was signalled by an earlier submission.
                 if value != 0
                     && fence_completed_value(fence) < value
-                    && let Err(e) = unsafe { self.copy_queue.Wait(fence, value) }
+                    && let Err(e) = unsafe { queue_wait(&self.copy_queue, fence, value) }
                 {
                     fail(format_args!(
                         "DelusionUMFIX: copy queue could not wait for address-table readers ({e})"
@@ -13781,7 +13787,7 @@ impl Host {
                 for (queue, &target) in targets.iter().enumerate() {
                     if target > completed[queue] {
                         // SAFETY: our copy queue and host queue's fence at an already-signalled value.
-                        if let Err(e) = unsafe { target_queue.Wait(&self.fences[queue], target) } {
+                        if let Err(e) = unsafe { queue_wait(target_queue, &self.fences[queue], target) } {
                             fail(format_args!("copy queue could not wait for host queue ({e})"));
                         }
                     }
@@ -13963,7 +13969,7 @@ impl Host {
                         }
                         list.Close()?;
                         crate::heapfeed::flush_wc();
-                        target_queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+                        queue_execute(target_queue, &[Some(list.clone().into())]);
                         Ok(())
                     })
                 };
@@ -14070,7 +14076,7 @@ impl Host {
             if let Some(target) = crate::queue::ahead::queue_barrier(queue, completed) {
                 let other = crate::queues::other(queue);
                 // SAFETY: our host queue and the other host queue's fence at an already-signalled value.
-                if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[other], target) } {
+                if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[other], target) } {
                     fail(format_args!("host queue could not wait for other host queue ({e})"));
                 }
             }
@@ -14099,7 +14105,7 @@ impl Host {
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
                     if fence_completed_value(&self.copy_fence) < value {
                         // SAFETY: our queue and the copy queue's fence.
-                        if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+                        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.copy_fence, value) } {
                             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                         }
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -14111,7 +14117,7 @@ impl Host {
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
                     if fence_completed_value(&self.stream_copy_fence) < s_val {
                         // SAFETY: our queue and the stream copy queue's fence.
-                        if let Err(e) = unsafe { self.queues[queue].Wait(&self.stream_copy_fence, s_val) } {
+                        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -14128,7 +14134,7 @@ impl Host {
                 if fence_completed_value(&self.copy_fence) < value {
                     // SAFETY: our queue and the copy queue's fence, at a value whose
                     // signal is on the copy queue.
-                    if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
+                    if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.copy_fence, value) } {
                         fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
                     }
                     COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -14142,7 +14148,7 @@ impl Host {
                     self.stream_copy_waited[queue].store(s_val, Ordering::Relaxed);
                     COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
                     if fence_completed_value(&self.stream_copy_fence) < s_val {
-                        if let Err(e) = unsafe { self.queues[queue].Wait(&self.stream_copy_fence, s_val) } {
+                        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.stream_copy_fence, s_val) } {
                             fail(format_args!("a host queue could not be told to wait for the stream copy queue ({e})"));
                         }
                         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
@@ -14218,7 +14224,7 @@ impl Host {
             return;
         }
         // SAFETY: our queue and upload fence at an already-queued/signalled value.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.upload_fence, target) } {
+        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.upload_fence, target) } {
             fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
         }
     }
@@ -14683,7 +14689,7 @@ impl Host {
                     let sent = unsafe {
                         crate::submitzones::host(|| -> windows::core::Result<()> {
                             cmd.list.Close()?;
-                            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                            queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd.list.clone().into())]);
                             Ok(())
                         })
                     };
@@ -17671,7 +17677,7 @@ impl Host {
         }
         // SAFETY: our queue and the other queue's fence, at a value whose
         // signal is on that queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
+        if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.fences[crate::queues::other(queue)], value) } {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
@@ -17766,6 +17772,8 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<()> {
         if crate::draw::infinite_gpu_sim() == crate::draw::InfiniteGpuSim::NullExec {
+            NULL_EXEC_LISTS.fetch_add(lists.len() as u64, Ordering::Relaxed);
+            NULL_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
         use crate::queues::{COMPUTE, GRAPHICS};
@@ -18337,7 +18345,7 @@ impl Host {
             self.rt_tiles_waited[queue].store(target, Ordering::Relaxed);
             if d3d12_debug() || fence_completed_value(&self.rt_tiles_fence) < target {
                 // SAFETY: our host queue and RT tiles fence already queued/signalled on `larp-copy-submit`.
-                if let Err(e) = unsafe { self.queues[queue].Wait(&self.rt_tiles_fence, target) } {
+                if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.rt_tiles_fence, target) } {
                     fail(format_args!("a host queue could not wait for RT tile mappings ({e})"));
                 }
             }
@@ -18366,7 +18374,7 @@ impl Host {
         if value > self.stream_tiles_waited.load(Ordering::Relaxed) {
             self.stream_tiles_waited.store(value, Ordering::Relaxed);
             if fence_completed_value(&self.tiles_fence) < value
-                && let Err(e) = unsafe { self.stream_copy_queue.Wait(&self.tiles_fence, value) }
+                && let Err(e) = unsafe { queue_wait(&self.stream_copy_queue, &self.tiles_fence, value) }
             {
                 fail(format_args!("the stream copy queue could not wait for tile unmaps ({e})"));
             }
@@ -18417,7 +18425,7 @@ impl Host {
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
-        if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
+        if let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
@@ -18534,7 +18542,7 @@ impl Host {
         }
         // SAFETY: our queue and the relay's fence, at a value whose signal
         // is on the graphics queue.
-        if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&fence, value) } {
+        if let Err(e) = unsafe { queue_wait(&self.queues[crate::queues::COMPUTE], &fence, value) } {
             fail(format_args!("the compute queue could not be told to wait for the relay's fetch ({e})"));
         }
         crate::queues::waited(crate::queues::COMPUTE, crate::queues::WHY_FETCH);
@@ -18701,7 +18709,7 @@ impl Host {
 
     pub(crate) fn wait_graphics_fence(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: our graphics queue and caller's live fence.
-        unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) }
+        unsafe { queue_wait(&self.queues[crate::queues::GRAPHICS], fence, value) }
     }
 
     /// Orders both host graphics and compute queues behind an external init fence
@@ -18709,8 +18717,8 @@ impl Host {
     pub(crate) fn wait_all_queues_fence(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: our graphics and compute queues and caller's live fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].Wait(fence, value)?;
-            self.queues[crate::queues::COMPUTE].Wait(fence, value)?;
+            queue_wait(&self.queues[crate::queues::GRAPHICS], fence, value)?;
+            queue_wait(&self.queues[crate::queues::COMPUTE], fence, value)?;
         }
         Ok(())
     }
@@ -25117,6 +25125,105 @@ struct Presenter {
     waitable_handle: Option<windows::Win32::Foundation::HANDLE>,
 }
 
+/// Unattended programmatic GPU capture triggers for Microsoft PIX (`LARP_PIX_CAPTURE_FRAME=<N>`)
+/// and RenderDoc (`LARP_RENDERDOC_CAPTURE_FRAME=<N>`), gated strictly on gameplay frames
+/// (`draws >= 100`). Zero overhead when both env vars are unset.
+fn maybe_auto_profiler_capture(draws_delta: u64) {
+    static CONFIG: OnceLock<(u64, u64)> = OnceLock::new();
+    let &(pix_frame, rdoc_frame) = CONFIG.get_or_init(|| {
+        let parse = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        (parse("LARP_PIX_CAPTURE_FRAME"), parse("LARP_RENDERDOC_CAPTURE_FRAME"))
+    });
+    if pix_frame == 0 && rdoc_frame == 0 {
+        return;
+    }
+    if draws_delta < 100 {
+        return;
+    }
+    static GAMEPLAY_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let gf = GAMEPLAY_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+
+    if pix_frame != 0 {
+        static PIX_IFACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if gf == pix_frame {
+            // `IDXGraphicsAnalysis` IID `{9f251514-9d4d-4902-9d60-18988ab7d4b5}` (DXProgrammableCapture.h).
+            const IID_IDX_GRAPHICS_ANALYSIS: windows::core::GUID =
+                windows::core::GUID::from_u128(0x9f251514_9d4d_4902_9d60_18988ab7d4b5);
+            type GetDebugIface1Fn =
+                unsafe extern "system" fn(u32, *const windows::core::GUID, *mut *mut std::ffi::c_void) -> windows::core::HRESULT;
+            unsafe {
+                let hmod = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("DXGIDebug.dll"))
+                    .or_else(|_| windows::Win32::System::LibraryLoader::LoadLibraryA(windows::core::s!("DXGIDebug.dll")));
+                if let Ok(hmod) = hmod
+                    && let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                        hmod,
+                        windows::core::s!("DXGIGetDebugInterface1"),
+                    )
+                {
+                    let f: GetDebugIface1Fn = std::mem::transmute(proc);
+                    let mut iface: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if f(0, &IID_IDX_GRAPHICS_ANALYSIS, &mut iface).is_ok() && !iface.is_null() {
+                        let vtbl = *(iface as *const *const *const std::ffi::c_void);
+                        let begin: unsafe extern "system" fn(*mut std::ffi::c_void) = std::mem::transmute(*vtbl.add(3));
+                        begin(iface);
+                        PIX_IFACE.store(iface as usize, Ordering::Release);
+                        tracing::info!(gameplay_frame = gf, "pix: programmatic GPU capture BeginCapture() triggered");
+                    } else {
+                        tracing::warn!(gameplay_frame = gf, "pix: IDXGraphicsAnalysis not attached (launch under pixtool)");
+                    }
+                }
+            }
+        } else if gf == pix_frame + 1 {
+            let ptr = PIX_IFACE.swap(0, Ordering::AcqRel);
+            if ptr != 0 {
+                unsafe {
+                    let iface = ptr as *mut std::ffi::c_void;
+                    let vtbl = *(iface as *const *const *const std::ffi::c_void);
+                    let end: unsafe extern "system" fn(*mut std::ffi::c_void) = std::mem::transmute(*vtbl.add(4));
+                    let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+                    end(iface);
+                    release(iface);
+                }
+                tracing::info!(gameplay_frame = gf, "pix: programmatic GPU capture EndCapture() completed");
+            }
+        }
+    }
+
+    if rdoc_frame != 0 {
+        if gf == rdoc_frame {
+            type RenderDocGetApiFn = unsafe extern "C" fn(i32, *mut *mut std::ffi::c_void) -> i32;
+            unsafe {
+                if let Ok(hmod) = windows::Win32::System::LibraryLoader::GetModuleHandleA(windows::core::s!("renderdoc.dll"))
+                    && let Some(proc) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                        hmod,
+                        windows::core::s!("RENDERDOC_GetAPI"),
+                    )
+                {
+                    let get_api: RenderDocGetApiFn = std::mem::transmute(proc);
+                    let mut api_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    // `eRENDERDOC_API_Version_1_1_2 = 10102`; `TriggerCapture` is slot 15 (`renderdoc_app.h:796`).
+                    if get_api(10102, &mut api_ptr) == 1 && !api_ptr.is_null() {
+                        let slots = api_ptr as *const *const std::ffi::c_void;
+                        let trigger: unsafe extern "C" fn() = std::mem::transmute(*slots.add(15));
+                        trigger();
+                        tracing::info!(gameplay_frame = gf, "renderdoc: programmatic TriggerCapture() invoked");
+                    }
+                } else {
+                    tracing::warn!(gameplay_frame = gf, "renderdoc: renderdoc.dll not loaded");
+                }
+            }
+        } else if gf == rdoc_frame + 5 {
+            tracing::info!(gameplay_frame = gf, "renderdoc: automated capture flushed — exiting cleanly");
+            std::process::exit(0);
+        }
+    }
+}
+
 /// Shared frame-rate/interval meter updated on actual `Present()` completion
 /// (either synchronously or on `larp-present`) without holding `Host::presenter`.
 fn meter_frame(hwnd: HWND) {
@@ -25226,9 +25333,9 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                         let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
                         crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
                         let called = std::time::Instant::now();
-                        // Wave B.2 (Wall V2-12): zero-sleep `larp-present` (`framecap::pace` moved to
-                        // Frame Start `tick_begin` so `PresentFlipLane` never stalls `larp-submit`!).
-                        let result = if crate::draw::is_null_exec() && (job.frame % 60 != 0) {
+                        // V3-1.0.5: Skip ALL `Present()` calls in `NullExec v2` (even 1-in-60
+                        // caused 144 ms WDDM stalls); the window thread pumps messages directly.
+                        let result = if crate::draw::is_null_exec() {
                             windows::core::HRESULT(0)
                         } else {
                             let _qlock = lock_graphics_queue();
@@ -25611,6 +25718,7 @@ impl Meter {
             self.intervals.push(dt_us);
             let (t_ms, draws_delta) = crate::hitch::frame_end(dt_us);
             crate::queue::ahead::note_frame_draws(draws_delta);
+            maybe_auto_profiler_capture(draws_delta);
             self.samples.push((t_ms, dt_us, draws_delta));
         }
         #[cfg(feature = "diagnostics")]
@@ -25783,6 +25891,20 @@ impl Meter {
             self.logged = std::time::Instant::now();
             let frames_5s = std::mem::take(&mut self.logged_frames).max(1) as f64;
             self.intervals_line();
+            if crate::draw::is_null_exec() {
+                let n_lists = NULL_EXEC_LISTS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
+                let n_calls = NULL_EXEC_CALLS.swap(0, Ordering::Relaxed) as f64 / frames_5s;
+                if n_lists >= 80.0 {
+                    // ~4.5 us/list WDDM UMD ExecuteCommandLists CPU overhead estimate on real GPU
+                    let est_ms = n_lists * 0.0045;
+                    tracing::warn!(
+                        lists_per_frame = format_args!("{n_lists:.1}"),
+                        exec_calls_per_frame = format_args!("{n_calls:.1}"),
+                        est_real_gpu_umd_ms = format_args!("{est_ms:.2}"),
+                        "NullExec v2 UMD-cost warning: high command-list count per frame is hidden in NullExec but adds real-GPU ExecuteCommandLists CPU tax"
+                    );
+                }
+            }
             if debug_on {
                 // Passes over the heap's buffer views for shaders that pick them by index.
                 let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames_5s;
@@ -26574,7 +26696,7 @@ impl Host {
                 if xefg_live {
                     crate::xefg::before_present();
                 }
-                let result = if crate::draw::is_null_exec() && (frame % 60 != 0) {
+                let result = if crate::draw::is_null_exec() {
                     windows::core::HRESULT(0)
                 } else {
                     let _qlock = lock_graphics_queue();
@@ -27191,7 +27313,7 @@ impl Host {
         };
         for (fence, value) in fences.iter().zip(values) {
             // SAFETY: our copy queue and fence signalled right above on the host queue.
-            if let Err(e) = unsafe { target_queue.Wait(fence, value) } {
+            if let Err(e) = unsafe { queue_wait(target_queue, fence, value) } {
                 fail(format_args!("the copy queue could not be told to wait for a host queue ({e})"));
             }
         }

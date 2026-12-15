@@ -1794,10 +1794,10 @@ impl Presenting {
                 record(&own.list);
                 own.list.Close()?;
                 if after != 0 {
-                    beside.queue.Wait(&self.fence, after)?;
+                    crate::host::queue_wait(&beside.queue, &self.fence, after)?;
                 }
-                beside.queue.ExecuteCommandLists(&[Some(own.list.clone().into())]);
-                beside.queue.Signal(&self.fence, next_val)?;
+                crate::host::queue_execute(&beside.queue, &[Some(own.list.clone().into())]);
+                crate::host::queue_signal(&beside.queue, &self.fence, next_val)?;
                 Ok(())
             })()
         };

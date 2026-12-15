@@ -9,8 +9,10 @@ hotspots, lock waits, and memory pressure instead of guesswork.
 Supports:
   --cardtimes-log <path>   Parse ButterCreme diag logs (LARP_CARD_TIMES=1 + drawstat + hitch/slow_call)
   --nsys-sqlite <path>     Parse NVIDIA Nsight Systems SQLite export (`nsys export --type sqlite`)
-  --xperf-txt <path>       Parse Windows ETW `xperf -a profile` CPU sampling output
+  --xperf-txt <path>       Parse Windows ETW `xperf -a profile -detail` CPU sampling output
   --tracy-csv <path>       Parse `tracy-csvexport` zone summary CSV
+  --presentmon-csv <path>  Parse Intel PresentMon v2.6+ CSV (`--v2_metrics` or `--v1_metrics`)
+  --uprof-csv <path>       Parse AMD uProf (`AMDuProfCLI report`) CSV summary
   --out <path>             Output Markdown path (defaults to stdout)
 """
 from __future__ import annotations
@@ -236,19 +238,43 @@ def analyze_cardtimes_log(path: Path, min_draws: int = 500) -> list[str]:
 
 def analyze_nsys_sqlite(path: Path) -> list[str]:
     lines: list[str] = [f"## NVIDIA Nsight Systems SQLite Profile (`{path.name}`)\n"]
-    if not path.is_file():
-        lines.append(f"_Missing SQLite file: `{path}`_\n")
+    if not path.is_file() or path.stat().st_size == 0:
+        lines.append(f"_Missing or empty SQLite file: `{path}`_\n")
         return lines
 
     conn = sqlite3.connect(str(path))
     cur = conn.cursor()
     tables = {row[0] for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not tables:
+        conn.close()
+        lines.append(f"_SQLite export contains no tables (`{path}`)._\n")
+        return lines
     lines.append(f"- **Tables present:** `{len(tables)}` ({', '.join(sorted(t for t in tables if any(k in t.upper() for k in ('DX12', 'WDDM', 'SAMPL', 'OSRT', 'SCHED', 'GPU', 'PIX', 'NVTX')))) or 'basic'})\n")
 
     def table_cols(name: str) -> set[str]:
         if name not in tables:
             return set()
         return {row[1] for row in cur.execute(f'PRAGMA table_info("{name}")')}
+
+    # Try to discover larp.exe PID(s) so CPU sampling excludes unrelated OS processes.
+    larp_pids: set[int] = set()
+    for ptable in ("PROCESS_STREAMS", "TARGET_INFO_PROCS", "PROCS", "ThreadNames"):
+        if ptable not in tables:
+            continue
+        pcols = table_cols(ptable)
+        try:
+            if {"pid", "name"}.issubset(pcols):
+                for pid, name in cur.execute(f'SELECT pid, name FROM "{ptable}"'):
+                    if name and "larp.exe" in str(name).lower():
+                        larp_pids.add(int(pid))
+            elif {"globalTid", "nameId"}.issubset(pcols) and "StringIds" in tables:
+                for gtid, name in cur.execute(
+                    f'SELECT t.globalTid, s.value FROM "{ptable}" t JOIN StringIds s ON t.nameId = s.id'
+                ):
+                    if name and ("larp" in str(name).lower() or "title-main" in str(name).lower()):
+                        larp_pids.add((int(gtid) >> 24) & 0xFFFFFF)
+        except sqlite3.Error:
+            pass
 
     # 1. Hardware GPU Metrics (present when nsys ran with --gpu-metrics-devices=all)
     if {"GPU_METRICS", "TARGET_INFO_GPU_METRICS"}.issubset(tables):
@@ -277,7 +303,7 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
         except sqlite3.Error as e:
             lines.append(f"_Note: GPU metrics query skipped ({e})_\n")
 
-    # 2. CPU sampling hotspots (Running threads only, excluding sleeping ntdll waits)
+    # 2. CPU sampling hotspots (Running threads only, filtered to larp.exe PID when known)
     if {"COMPOSITE_EVENTS", "SAMPLING_CALLCHAINS", "StringIds"}.issubset(tables):
         cc_cols = table_cols("SAMPLING_CALLCHAINS")
         comp_cols = table_cols("COMPOSITE_EVENTS")
@@ -285,41 +311,48 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
             has_mod = "module" in cc_cols
             has_km = "kernelMode" in cc_cols
             has_state = "threadState" in comp_cols and "id" in comp_cols and "id" in cc_cols
+            pid_clause = ""
+            pid_note = "all processes"
+            if larp_pids and "globalTid" in comp_cols:
+                pid_list = ",".join(str(p) for p in sorted(larp_pids))
+                pid_clause = f" AND ((e.globalTid >> 24) & 16777215) IN ({pid_list})"
+                pid_note = f"larp.exe PID(s) {pid_list}"
             try:
                 if has_mod and has_km and has_state:
                     # 2a. Active CPU breakdown by module (Running user-mode threads)
                     mod_rows = cur.execute(
-                        """
+                        f"""
                         SELECT COALESCE(m.value, '[Unknown]') AS mod, COUNT(*) AS hits
                         FROM SAMPLING_CALLCHAINS c
                         JOIN COMPOSITE_EVENTS e ON c.id = e.id
                         LEFT JOIN StringIds m ON c.module = m.id
-                        WHERE c.stackDepth = 0 AND c.kernelMode = 0 AND e.threadState = 1
+                        WHERE c.stackDepth = 0 AND c.kernelMode = 0 AND e.threadState = 1{pid_clause}
                         GROUP BY c.module
                         ORDER BY hits DESC
-                        LIMIT 12
+                        LIMIT 15
                         """
                     ).fetchall()
                     total_mod = sum(r[1] for r in mod_rows)
                     if mod_rows:
-                        lines.append("### Running User-Mode CPU Share by Module (`threadState = Running`)")
-                        lines.append("| Module | Samples | Share (top 12) |")
+                        lines.append(f"### Running User-Mode CPU Share by Module (`threadState = Running`, {pid_note})")
+                        lines.append("| Module | Samples | Share (top 15) |")
                         lines.append("| --- | ---: | ---: |")
                         for mod, hits in mod_rows:
                             pct = (100.0 * hits / total_mod) if total_mod else 0.0
                             lines.append(f"| `{os.path.basename(mod) if mod else '[Unknown]'}` | {hits} | **{pct:.1f}%** |")
                         lines.append("")
 
-                    # 2b. Top 25 leaf hotspots in larp.exe + D3D12 + GPU drivers
+                    # 2b. Top 25 leaf hotspots in larp.exe + larp-image + D3D12 + GPU drivers
                     rows = cur.execute(
-                        """
+                        f"""
                         SELECT s.value AS sym, COALESCE(m.value, '?') AS mod, COUNT(*) AS hits
                         FROM SAMPLING_CALLCHAINS c
                         JOIN COMPOSITE_EVENTS e ON c.id = e.id
                         JOIN StringIds s ON c.symbol = s.id
                         LEFT JOIN StringIds m ON c.module = m.id
-                        WHERE c.stackDepth = 0 AND c.kernelMode = 0 AND e.threadState = 1
+                        WHERE c.stackDepth = 0 AND c.kernelMode = 0 AND e.threadState = 1{pid_clause}
                           AND (LOWER(m.value) LIKE '%larp.exe'
+                               OR LOWER(m.value) LIKE '%larp-image%'
                                OR LOWER(m.value) LIKE '%d3d12%'
                                OR LOWER(m.value) LIKE '%nvwgf%'
                                OR LOWER(m.value) LIKE '%amdxc%'
@@ -331,7 +364,7 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
                     ).fetchall()
                     total_hits = sum(r[2] for r in rows)
                     if rows:
-                        lines.append("### Top 25 Running CPU Hotspots (`larp.exe` + D3D12 + GPU Driver)")
+                        lines.append(f"### Top 25 Running CPU Hotspots (`larp.exe` + Guest `larp-image` + D3D12 + GPU Driver, {pid_note})")
                         lines.append("| Symbol | Module | Samples | Share (top 25) |")
                         lines.append("| --- | --- | ---: | ---: |")
                         for sym, mod, hits in rows:
@@ -439,19 +472,303 @@ def analyze_nsys_sqlite(path: Path) -> list[str]:
 
 def analyze_xperf_txt(path: Path) -> list[str]:
     lines: list[str] = [f"## Windows ETW (`xperf`) CPU Sampling Summary (`{path.name}`)\n"]
-    if not path.is_file():
-        lines.append(f"_Missing file: `{path}`_\n")
+    if not path.is_file() or path.stat().st_size == 0:
+        lines.append(f"_Missing or empty file: `{path}`_\n")
+        return lines
+
+    # `xperf -a profile -detail` emits CSV rows:
+    #   Process Name ( PID), Weight, Usage %, Module Name!Function Name
+    # Filter strictly to `larp.exe` so `Idle (0)` never pollutes the summary.
+    etw_unwind_syms = (
+        "RtlpUnwindPrologue",
+        "RtlpLookupFunctionEntryForStackWalks",
+        "RtlpxVirtualUnwind",
+        "RtlpWalkFrameChain",
+        "EtwpTraceStackWalk",
+    )
+    bucket_weights: dict[str, float] = defaultdict(float)
+    mod_weights: dict[str, float] = defaultdict(float)
+    host_funcs: list[tuple[float, str, str]] = []
+    guest_funcs: list[tuple[float, str, str]] = []
+    total_larp_weight = 0.0
+    etw_overhead_weight = 0.0
+    parsed_rows = 0
+
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            s = raw.strip()
+            if not s or s.lower().startswith("process name"):
+                continue
+            parts = [p.strip() for p in s.split(",", 3)]
+            if len(parts) < 4:
+                continue
+            proc, weight_s, _pct_s, sym_full = parts
+            if not proc.lower().startswith("larp.exe"):
+                continue
+            try:
+                weight = float(weight_s)
+            except ValueError:
+                continue
+            if weight <= 0:
+                continue
+            parsed_rows += 1
+            total_larp_weight += weight
+            if "!" in sym_full:
+                mod, fn = sym_full.split("!", 1)
+            else:
+                mod, fn = sym_full, "?"
+            mod_clean = mod.strip().strip('"')
+            fn_clean = fn.strip().strip('"')
+            ml = mod_clean.lower()
+
+            mod_weights[mod_clean] += weight
+            if any(u in fn_clean for u in etw_unwind_syms):
+                etw_overhead_weight += weight
+
+            if ml.startswith("larp-image") or ml in ("unknown", ""):
+                bucket_weights["Guest RAGE (`larp-image-*.dll` / Unknown)"] += weight
+                guest_funcs.append((weight, mod_clean, fn_clean))
+            elif ml == "larp.exe":
+                bucket_weights["Host Layer (`larp.exe`)"] += weight
+                host_funcs.append((weight, mod_clean, fn_clean))
+            elif any(k in ml for k in ("nvwgf", "nvlddmkm", "nvrtum", "nvgpucomp", "amdxc", "amdxx", "atidxx", "igd12")):
+                bucket_weights["GPU Driver (`nvwgf2umx`/`amdxc64`/KMD)"] += weight
+                host_funcs.append((weight, mod_clean, fn_clean))
+            elif any(k in ml for k in ("d3d12", "dxgi")):
+                bucket_weights["D3D12 / DXGI Runtime"] += weight
+                host_funcs.append((weight, mod_clean, fn_clean))
+            elif "vcruntime" in ml:
+                bucket_weights["CRT (`vcruntime140.dll` memcpy/memset)"] += weight
+                host_funcs.append((weight, mod_clean, fn_clean))
+            elif any(k in ml for k in ("ntoskrnl", "ntdll", "dxgkrnl", "dxgmms", "win32k", "hal.dll", "kernelbase", "kernel32", "ucrtbase")):
+                bucket_weights["Windows Kernel / OS / WDDM"] += weight
+                if not any(u in fn_clean for u in etw_unwind_syms):
+                    host_funcs.append((weight, mod_clean, fn_clean))
+            else:
+                bucket_weights["Other Modules"] += weight
+                host_funcs.append((weight, mod_clean, fn_clean))
+
+    if parsed_rows == 0 or total_larp_weight <= 0:
+        lines.append("_No `larp.exe` profile rows found in xperf text dump._\n")
+        return lines
+
+    etw_pct = 100.0 * etw_overhead_weight / total_larp_weight
+    lines.append(
+        f"- **Matched `larp.exe` rows:** `{parsed_rows}` | **Total Weight:** `{total_larp_weight:,.0f}` | "
+        f"**ETW stackwalk observer overhead:** `{etw_pct:.1f}%` (included in Windows Kernel bucket)\n"
+    )
+    lines.append("### Whole-Process CPU Share (`larp.exe` PID Only)")
+    lines.append("| Subsystem Bucket | Weight | Share |")
+    lines.append("| --- | ---: | ---: |")
+    for bucket, w in sorted(bucket_weights.items(), key=lambda kv: kv[1], reverse=True):
+        lines.append(f"| {bucket} | {w:,.0f} | **{100.0 * w / total_larp_weight:.2f}%** |")
+    lines.append("")
+
+    lines.append("### Top 12 Modules (`larp.exe` PID)")
+    lines.append("| Module | Weight | Share |")
+    lines.append("| --- | ---: | ---: |")
+    for mod, w in sorted(mod_weights.items(), key=lambda kv: kv[1], reverse=True)[:12]:
+        lines.append(f"| `{mod}` | {w:,.0f} | **{100.0 * w / total_larp_weight:.2f}%** |")
+    lines.append("")
+
+    host_funcs.sort(key=lambda x: x[0], reverse=True)
+    if host_funcs:
+        lines.append("### Top 25 Host / Driver / D3D12 / Kernel Functions (`larp.exe` PID, excl. ETW unwind)")
+        lines.append("| Function | Module | Weight | Share of `larp.exe` |")
+        lines.append("| --- | --- | ---: | ---: |")
+        for w, mod, fn in host_funcs[:25]:
+            fn_short = (fn[:95] + "...") if len(fn) > 98 else fn
+            lines.append(f"| `{fn_short}` | `{mod}` | {w:,.0f} | **{100.0 * w / total_larp_weight:.2f}%** |")
+        lines.append("")
+
+    return lines
+
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = int(round((len(sorted_vals) - 1) * p))
+    return sorted_vals[max(0, min(idx, len(sorted_vals) - 1))]
+
+
+def _low_fps(sorted_vals: list[float], tail_frac: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    n_tail = max(1, int(len(sorted_vals) * tail_frac))
+    mean_tail = sum(sorted_vals[-n_tail:]) / n_tail
+    return (1000.0 / mean_tail) if mean_tail > 1e-6 else 0.0
+
+
+def analyze_presentmon_csv(path: Path) -> list[str]:
+    lines: list[str] = [f"## Intel PresentMon WDDM / Display-Pacing Profile (`{path.name}`)\n"]
+    if not path.is_file() or path.stat().st_size == 0:
+        lines.append(f"_Missing or empty PresentMon CSV: `{path}`_\n")
+        return lines
+
+    frame_times: list[float] = []
+    display_times: list[float] = []
+    cpu_busy: list[float] = []
+    cpu_wait: list[float] = []
+    gpu_busy: list[float] = []
+    gpu_wait: list[float] = []
+    disp_latency: list[float] = []
+    render_complete: list[float] = []
+    present_modes: dict[str, int] = defaultdict(int)
+    allows_tearing_yes = 0
+    allows_tearing_no = 0
+    dropped = 0
+    total_rows = 0
+
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.DictReader(f)
+        if not reader.fieldnames:
+            lines.append("_Empty PresentMon CSV._\n")
+            return lines
+        cols = {c.strip(): c for c in reader.fieldnames if c}
+        has_dropped_col = "Dropped" in cols
+        has_displayed_col = any(c in cols for c in ("DisplayedTime", "MsBetweenDisplayChange", "msBetweenDisplayChange"))
+
+        def pick(row: dict[str, str], *names: str) -> str | None:
+            for nm in names:
+                key = cols.get(nm)
+                if key is not None:
+                    v = row.get(key)
+                    if v is not None and v.strip() != "" and v.strip().upper() != "NA":
+                        return v.strip()
+            return None
+
+        def pick_f(row: dict[str, str], *names: str) -> float | None:
+            v = pick(row, *names)
+            if v is None:
+                return None
+            try:
+                x = float(v)
+                return x if x >= 0.0 else None
+            except ValueError:
+                return None
+
+        for row in reader:
+            app = pick(row, "Application")
+            if app and "larp" not in app.lower():
+                continue
+            total_rows += 1
+            pm = pick(row, "PresentMode") or "Unknown"
+            present_modes[pm] += 1
+            at = pick(row, "AllowsTearing")
+            if at is not None:
+                if at in ("1", "true", "True"):
+                    allows_tearing_yes += 1
+                else:
+                    allows_tearing_no += 1
+            ft = pick_f(row, "FrameTime", "MsBetweenPresents", "msBetweenPresents")
+            if ft is not None and ft > 0.0:
+                frame_times.append(ft)
+            dt = pick_f(row, "DisplayedTime", "MsBetweenDisplayChange", "msBetweenDisplayChange")
+            if dt is not None and dt > 0.0:
+                display_times.append(dt)
+            if has_dropped_col:
+                if (pick(row, "Dropped") or "0") in ("1", "true", "True"):
+                    dropped += 1
+            elif has_displayed_col and dt is None:
+                # PresentMon v2.6 omits `Dropped` and encodes DWM-dropped/coalesced
+                # presents as `DisplayedTime == "NA"` (or empty).
+                dropped += 1
+            cb = pick_f(row, "CPUBusy", "MsCPUBusy")
+            if cb is not None:
+                cpu_busy.append(cb)
+            cw = pick_f(row, "CPUWait", "MsCPUWait")
+            if cw is not None:
+                cpu_wait.append(cw)
+            gb = pick_f(row, "GPUBusy", "GPUTime", "MsGPUActive", "msGPUActive")
+            if gb is not None:
+                gpu_busy.append(gb)
+            gw = pick_f(row, "GPUWait", "MsGPUWait")
+            if gw is not None:
+                gpu_wait.append(gw)
+            dl = pick_f(row, "DisplayLatency", "MsUntilDisplayed", "msUntilDisplayed")
+            if dl is not None:
+                disp_latency.append(dl)
+            rc = pick_f(row, "MsUntilRenderComplete", "msUntilRenderComplete")
+            if rc is not None:
+                render_complete.append(rc)
+
+    if not frame_times:
+        lines.append(f"_No `larp.exe` present frames found in `{path.name}` ({total_rows} rows scanned)._\n")
+        return lines
+
+    ft_s = sorted(frame_times)
+    mean_ft = sum(ft_s) / len(ft_s)
+    drop_pct = (100.0 * dropped / total_rows) if total_rows > 0 else 0.0
+    tearing_note = (
+        f" | **AllowsTearing:** `yes={allows_tearing_yes}` `no={allows_tearing_no}`"
+        if (allows_tearing_yes + allows_tearing_no) > 0
+        else ""
+    )
+    lines.append(
+        f"- **Captured Presents:** `{len(frame_times)}` (Dropped/Coalesced: **`{dropped}` / `{drop_pct:.1f}%`**){tearing_note} | "
+        f"**PresentMode:** {', '.join(f'`{k}` ({v})' for k, v in sorted(present_modes.items(), key=lambda kv: kv[1], reverse=True))}\n"
+    )
+    lines.append("| Metric | Avg FPS | Avg ms | Med ms | 1% Low FPS | 0.1% Low FPS | p99 ms | Worst ms |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append(
+        f"| `FrameTime` (Present-to-Present) | **{1000.0 / mean_ft:.1f}** | {mean_ft:.2f} | "
+        f"{_percentile(ft_s, 0.50):.2f} | **{_low_fps(ft_s, 0.01):.1f}** | {_low_fps(ft_s, 0.001):.1f} | "
+        f"{_percentile(ft_s, 0.99):.2f} | {ft_s[-1]:.2f} |"
+    )
+    if display_times:
+        dt_s = sorted(display_times)
+        mean_dt = sum(dt_s) / len(dt_s)
+        lines.append(
+            f"| `DisplayedTime` (Actual Display Flip) | **{1000.0 / mean_dt:.1f}** | {mean_dt:.2f} | "
+            f"{_percentile(dt_s, 0.50):.2f} | **{_low_fps(dt_s, 0.01):.1f}** | {_low_fps(dt_s, 0.001):.1f} | "
+            f"{_percentile(dt_s, 0.99):.2f} | {dt_s[-1]:.2f} |"
+        )
+    lines.append("")
+
+    sub_rows: list[tuple[str, list[float]]] = [
+        ("`CPUBusy` (ms)", cpu_busy),
+        ("`CPUWait` (ms)", cpu_wait),
+        ("`GPUBusy` / `GPUActive` (ms)", gpu_busy),
+        ("`GPUWait` (ms)", gpu_wait),
+        ("`DisplayLatency` / `UntilDisplayed` (ms)", disp_latency),
+        ("`UntilRenderComplete` (ms)", render_complete),
+    ]
+    present_subs = [(lbl, vals) for lbl, vals in sub_rows if vals]
+    if present_subs:
+        lines.append("### PresentMon CPU / GPU / Display Latency Split")
+        lines.append("| Stage | Mean ms | Med ms | p99 ms | Max ms |")
+        lines.append("| --- | ---: | ---: | ---: | ---: |")
+        for lbl, vals in present_subs:
+            vs = sorted(vals)
+            lines.append(
+                f"| {lbl} | **{sum(vs) / len(vs):.2f}** | {_percentile(vs, 0.50):.2f} | "
+                f"{_percentile(vs, 0.99):.2f} | {vs[-1]:.2f} |"
+            )
+        lines.append("")
+    return lines
+
+
+def analyze_uprof_csv(path: Path) -> list[str]:
+    lines: list[str] = [f"## AMD uProf Hardware PMC Profile (`{path.name}`)\n"]
+    if not path.is_file() or path.stat().st_size == 0:
+        lines.append(f"_Missing or empty AMD uProf CSV: `{path}`_\n")
         return lines
 
     kept: list[str] = []
+    section = ""
     with path.open("r", encoding="utf-8", errors="replace") as f:
         for raw in f:
             s = raw.strip()
             if not s:
                 continue
-            if any(k in s.lower() for k in ("larp.exe", "d3d12", "nvwgf2umx", "amdxc64", "dxgi", "ntoskrnl")):
+            upper = s.upper()
+            if any(h in upper for h in ("PROFILE SUMMARY", "HOTTEST FUNCTIONS", "HOTTEST MODULES", "FUNCTION,", "MODULE,", "IPC", "CPI", "L1", "L2", "L3", "BRANCH")):
+                if any(sh in upper for sh in ("HOTTEST FUNCTIONS", "HOTTEST MODULES", "PROFILE SUMMARY", "FUNCTION,", "MODULE,")):
+                    section = s
                 kept.append(s)
-            if len(kept) >= 40:
+            elif section and len(kept) < 60:
+                kept.append(s)
+            if len(kept) >= 60:
                 break
 
     if kept:
@@ -459,7 +776,7 @@ def analyze_xperf_txt(path: Path) -> list[str]:
         lines.extend(kept)
         lines.append("```\n")
     else:
-        lines.append("_No matching larp/D3D12/driver rows found in xperf text dump._\n")
+        lines.append("_No PMC summary rows parsed from AMD uProf report._\n")
     return lines
 
 
@@ -531,11 +848,17 @@ def main() -> int:
     ap.add_argument("--nsys-sqlite", type=Path)
     ap.add_argument("--xperf-txt", type=Path)
     ap.add_argument("--tracy-csv", type=Path)
+    ap.add_argument("--presentmon-csv", type=Path)
+    ap.add_argument("--uprof-csv", type=Path)
     ap.add_argument("--min-draws", type=int, default=500)
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
 
     out_lines: list[str] = [f"# {args.title}\n"]
+    if args.presentmon_csv:
+        out_lines.extend(analyze_presentmon_csv(args.presentmon_csv))
+    if args.uprof_csv:
+        out_lines.extend(analyze_uprof_csv(args.uprof_csv))
     if args.nsys_sqlite:
         out_lines.extend(analyze_nsys_sqlite(args.nsys_sqlite))
     if args.xperf_txt:

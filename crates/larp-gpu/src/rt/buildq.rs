@@ -253,11 +253,12 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
         q.waited[slot].fetch_max(value, Ordering::AcqRel);
         return;
     }
-    if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
+    if let Err(e) = unsafe { crate::host::queue_wait(queue, &q.fence, value) } {
         guard(TRACE_EARLY);
         tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
     } else {
         q.waited[slot].fetch_max(value, Ordering::AcqRel);
+        crate::cardzones::behind(slot, crate::cardzones::WAIT_OTHER);
     }
 }
 
@@ -526,7 +527,7 @@ unsafe impl Send for IdleList {}
 
 static IDLE: Mutex<Vec<IdleList>> = Mutex::new(Vec::new());
 const IDLE_MOST: usize = 32;
-static RUNNING: Mutex<VecDeque<(u64, IdleList)>> = Mutex::new(VecDeque::new());
+static RUNNING: Mutex<VecDeque<(u64, crate::cardzones::Sending, IdleList)>> = Mutex::new(VecDeque::new());
 static RUNNING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn take_list() -> Option<Box<HostList>> {
@@ -685,11 +686,12 @@ pub(crate) fn boundary(
                 q.waited[slot].fetch_max(target, Ordering::AcqRel);
             } else {
                 // SAFETY: our queue and compute build queue's fence at an already-signalled value.
-                if let Err(e) = unsafe { queue.Wait(&q.fence, target) } {
+                if let Err(e) = unsafe { crate::host::queue_wait(queue, &q.fence, target) } {
                     guard(TRACE_EARLY);
                     tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
                 } else {
                     q.waited[slot].fetch_max(target, Ordering::AcqRel);
+                    crate::cardzones::behind(slot, crate::cardzones::WAIT_OTHER);
                 }
             }
         }
@@ -718,6 +720,7 @@ fn launch(
     }
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
+    let mut sending = crate::cardzones::Sending::default();
     let sent = (|| -> windows::core::Result<()> {
         unsafe {
             for src in 0..2 {
@@ -729,6 +732,7 @@ fn launch(
                     }
                     crate::host::queue_wait(&q.queue, &fences[src], target)?;
                     q.waited_src[src].fetch_max(target, Ordering::AcqRel);
+                    crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_OTHER);
                 }
             }
             if let Some((tf, tv)) = rt_tiles
@@ -736,7 +740,9 @@ fn launch(
             {
                 crate::host::queue_wait(&q.queue, tf, target)?;
                 q.waited_rt_tiles.fetch_max(target, Ordering::AcqRel);
+                crate::cardzones::behind(crate::queues::COMPUTE, crate::cardzones::WAIT_COPY);
             }
+            sending = crate::cardzones::sending_now(crate::queues::COMPUTE);
             crate::host::queue_execute(&q.queue, &[Some(list.list.clone().into())]);
             crate::host::queue_signal(&q.queue, &q.fence, *value + 1)
         }
@@ -760,7 +766,7 @@ fn launch(
     q.signaled.store(sig, Ordering::Release);
     drop(value);
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
-    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((sig, IdleList(list)));
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((sig, sending, IdleList(list)));
     RUNNING_COUNT.fetch_add(1, Ordering::Release);
 }
 
@@ -781,7 +787,7 @@ fn retire(q: &Queue) {
     }
     // SAFETY: plain fence query.
     let done = unsafe { q.fence.GetCompletedValue() };
-    let ran: Vec<(u64, IdleList)> = {
+    let ran: Vec<(u64, crate::cardzones::Sending, IdleList)> = {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let n = running.iter().take_while(|r| r.0 <= done).count();
         if n > 0 {
@@ -794,8 +800,8 @@ fn retire(q: &Queue) {
     }
     let mut reap = crate::host::DeferredReap::default();
     let mut recycled = Vec::with_capacity(ran.len());
-    for (_, IdleList(mut list)) in ran {
-        crate::cardzones::landed(crate::queues::COMPUTE, &list, crate::cardzones::Sending::default());
+    for (_, sending, IdleList(mut list)) in ran {
+        crate::cardzones::landed(crate::queues::COMPUTE, &list, sending);
         list.run_writes();
         list.release_owned(&mut reap);
         recycled.push(IdleList(list));

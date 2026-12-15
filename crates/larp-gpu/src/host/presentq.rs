@@ -210,7 +210,7 @@ fn wait(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, issued: u64
         if fence.GetCompletedValue() >= value {
             return true;
         }
-        if let Err(e) = queue.Wait(fence, value) {
+        if let Err(e) = super::queue_wait(queue, fence, value) {
             super::fail(format_args!("present queue: {what}: queue.Wait failed ({e})"));
         }
     }
@@ -353,7 +353,7 @@ pub(crate) fn wait_present_fence(host: &Host, fence: &ID3D12Fence, value: u64) -
         && let Some(pq) = &s.present_queue
     {
         // SAFETY: live present queue and caller's fence.
-        return unsafe { pq.Wait(fence, value) };
+        return unsafe { super::queue_wait(pq, fence, value) };
     }
     host.wait_graphics_fence(fence, value)
 }

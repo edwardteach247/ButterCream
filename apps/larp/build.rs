@@ -28,6 +28,25 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // V3-1.0.3: Track `.git/HEAD` + its resolved ref + `packed-refs` so `BC_BUILD_ID`
+    // in `stdout.log` never prints a stale commit SHA after new commits.
+    let git_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join(".git");
+    let head_path = git_dir.join("HEAD");
+    if head_path.is_file() {
+        println!("cargo:rerun-if-changed={}", head_path.display());
+        if let Ok(head_text) = std::fs::read_to_string(&head_path) {
+            if let Some(ref_rel) = head_text.trim().strip_prefix("ref:") {
+                let ref_path = git_dir.join(ref_rel.trim());
+                if ref_path.is_file() {
+                    println!("cargo:rerun-if-changed={}", ref_path.display());
+                }
+            }
+        }
+        let packed_refs = git_dir.join("packed-refs");
+        if packed_refs.is_file() {
+            println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
+    }
     let rev = Command::new("git")
         .args(["rev-parse", "--short=8", "HEAD"])
         .output()
