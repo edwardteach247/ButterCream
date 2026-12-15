@@ -453,6 +453,25 @@ fn keep_small(number: u64, (lease, cmd): Small, held: Vec<std::sync::Arc<crate::
     SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
+/// Wave D.2: keeps a batch of closed `Small` prelude lists under ONE `SMALL_LISTS` lock.
+fn keep_small_batch(number: u64, batch: Vec<Small>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ordered = !pool.back().is_some_and(|e| e.0 > number);
+    for (lease, cmd) in batch {
+        lease.closed();
+        if ordered {
+            pool.push_back((number, lease, cmd, Vec::new()));
+        } else {
+            let pos = pool.partition_point(|e| e.0 <= number);
+            pool.insert(pos, (number, lease, cmd, Vec::new()));
+        }
+    }
+    SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
+}
+
 /// Immediately recycles the closed copy command list into [`READY_COPY_LISTS`]
 /// after `ExecuteCommandLists` returns, and keeps only its allocator `lease`
 /// until submission `number` finishes.
@@ -7864,30 +7883,33 @@ pub(crate) trait Reuse {
 }
 
 impl<T> Reuse for Vec<T> {
+    #[inline]
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
             *self = Vec::new();
-        } else {
+        } else if !self.is_empty() {
             self.clear();
         }
     }
 }
 
 impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+    #[inline]
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > MAP_KEEP_BYTES {
             *self = Self::default();
-        } else {
+        } else if !self.is_empty() {
             self.clear();
         }
     }
 }
 
 impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+    #[inline]
     fn reuse(&mut self) {
         if self.capacity().saturating_mul(std::mem::size_of::<K>()) > MAP_KEEP_BYTES {
             *self = Self::default();
-        } else {
+        } else if !self.is_empty() {
             self.clear();
         }
     }
@@ -8437,6 +8459,9 @@ struct Flight {
     /// True if landing this flight needs per-list `HostList` visits on `larp-relay`
     /// (readbacks, diagnostics, or non-zero `cardzones` keys).
     has_land_work: bool,
+    /// Wave D.2: immutable list count accounted into `Line::lists` when pushed so
+    /// `relay_land` decrements `line.lists` in O(1) without rescanning `line.line`.
+    lists_count: usize,
 }
 
 impl Flight {
@@ -10713,10 +10738,11 @@ pub(crate) fn settle_now(why: usize) {
     let Some(host) = host_if_initialized() else {
         return;
     };
-    let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    drop(locking);
-    host.settle(&mut submitted, why);
+    // Wave D.2 (Wall V2-7): do NOT hold `host.submitted.lock()` across blocking
+    // `relay_wait` / `wait_upload_idle`! `drain_submit_lane()` + `drain_present_flip()`
+    // already ensured prior submissions entered `LINE`, and `settle_unlocked()` never
+    // touches `host.submitted`.
+    host.settle_unlocked(why);
 }
 
 /// Wakes `larp-late-wait` asynchronously so it calls `queue::release_held`
@@ -11137,7 +11163,7 @@ fn relay_worker() {
                     if let Some((hq, hf)) = head_pending {
                         pending[hq] = Some(hf);
                     }
-                    if !cardzones_on && line.lists >= 64 {
+                    if !cardzones_on && line.lists >= 24 {
                         for item in &mut line.line {
                             let Late::Run(flight) = item else { continue };
                             let q = flight.queue;
@@ -12150,6 +12176,120 @@ impl Host {
         };
         Self::record_prelude(&small.1, prelude);
         SubmissionTail::Prelude(small)
+    }
+
+    /// Wave D.2: pops `n` closed `SmallCmd`s in ONE `READY_SMALL_LISTS` lock
+    /// (creating any shortfall lazily) for 2-stage parallel prelude recording.
+    fn take_small_cmds(&self, n: usize) -> Vec<SmallCmd> {
+        let mut out = Vec::with_capacity(n);
+        {
+            let mut pool = READY_SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            while out.len() < n {
+                let Some(cmd) = pool.pop() else { break };
+                out.push(cmd);
+            }
+        }
+        if out.len() < n {
+            reap_finished_small_and_copy_lists(FINISHED.load(Ordering::Acquire));
+            let mut pool = READY_SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            while out.len() < n {
+                let Some(cmd) = pool.pop() else { break };
+                out.push(cmd);
+            }
+        }
+        while out.len() < n {
+            let Some(list) = self.closed_list(crate::allocators::DIRECT) else {
+                fail(format_args!("no host list for parallel submission prelude"));
+            };
+            let list7 = list
+                .cast::<ID3D12GraphicsCommandList7>()
+                .unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})")));
+            out.push(SmallCmd { list, list7 });
+        }
+        out
+    }
+
+    /// Wave D.2 (2-Stage Parallel Submit Prep): records `pending` prelude groups
+    /// (`TitleBarriers`, `MdeiGather`, `Fills`, `Sync`) concurrently across
+    /// `run_parallel_handles` (each worker opening on its lock-free thread-affine
+    /// `DIRECT` allocator, recording, and closing its own command list), then
+    /// splices all closed lists into `lists` and retires all leases in ONE lock.
+    fn finish_parallel_preludes(
+        &self,
+        number: u64,
+        mut pending: Vec<(usize, Vec<PreludeWork<CardFill>>)>,
+        lists: &mut [Option<ID3D12CommandList>],
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        if pending.len() == 1 {
+            let (slot, mut work) = pending.pop().unwrap();
+            let Some((lease, cmd)) = self.small_list() else {
+                fail(format_args!("no host list for the submission prelude"));
+            };
+            Self::record_prelude(&cmd, &mut work);
+            // SAFETY: open list owned exclusively by this submission.
+            if let Err(e) = unsafe { cmd.list.Close() } {
+                fail(format_args!("a submission prelude list did not close ({e})"));
+            }
+            lists[slot] = Some(cmd.list.clone().into());
+            keep_small(number, (lease, cmd), Vec::new());
+            return;
+        }
+        let _zone = larp_tracy::zone!("submit: parallel preludes");
+        struct PreludeTask {
+            slot: usize,
+            work: Vec<PreludeWork<CardFill>>,
+            cmd: Option<SmallCmd>,
+            lease: Option<crate::allocators::Lease>,
+            closed: Option<ID3D12CommandList>,
+        }
+        // SAFETY: `SmallCmd` wraps free-threaded D3D12 command lists, `PreludeWork` holds
+        // free-threaded COM handles & `Arc<Shadow>`, and each worker exclusively accesses
+        // its own `PreludeTask` element via unique pointer.
+        unsafe impl Send for PreludeTask {}
+
+        fn run_prelude_task(ptr: u64) {
+            // SAFETY: unique `&mut PreludeTask` per handle inside `run_parallel_handles`.
+            let task = unsafe { &mut *(ptr as *mut PreludeTask) };
+            let cmd = task.cmd.as_ref().expect("SmallCmd present");
+            let lease = match crate::allocators::open(crate::allocators::DIRECT, &cmd.list) {
+                Ok(lease) => lease,
+                Err(e) => fail(format_args!("parallel submission prelude did not open ({e})")),
+            };
+            Host::record_prelude(cmd, &mut task.work);
+            // SAFETY: open list owned exclusively by this worker task.
+            if let Err(e) = unsafe { cmd.list.Close() } {
+                fail(format_args!("parallel submission prelude did not close ({e})"));
+            }
+            lease.closed();
+            task.closed = Some(cmd.list.clone().into());
+            task.lease = Some(lease);
+        }
+
+        let cmds = self.take_small_cmds(pending.len());
+        let mut tasks: Vec<PreludeTask> = pending
+            .into_iter()
+            .zip(cmds)
+            .map(|((slot, work), cmd)| PreludeTask {
+                slot,
+                work,
+                cmd: Some(cmd),
+                lease: None,
+                closed: None,
+            })
+            .collect();
+        let ptrs: Vec<u64> = tasks.iter_mut().map(|t| std::ptr::from_mut(t) as u64).collect();
+        run_parallel_handles(&ptrs, run_prelude_task);
+        let mut to_keep: Vec<Small> = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            lists[task.slot] = task.closed;
+            if let (Some(lease), Some(cmd)) = (task.lease, task.cmd) {
+                to_keep.push((lease, cmd));
+            }
+        }
+        keep_small_batch(number, to_keep);
     }
 
     fn record_prelude(cmd: &SmallCmd, prelude: &mut Vec<PreludeWork<CardFill>>) {
@@ -17208,11 +17348,17 @@ impl Host {
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut landed_lists = 0usize;
+        let mut landed_had_writes = false;
         let cardzones_on = crate::cardzones::active();
         for item in items {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    landed_lists += flight.lists_count;
+                    if !flight.back.is_empty() || !flight.backs.is_empty() || !flight.closed.is_empty() {
+                        landed_had_writes = true;
+                    }
                     if flight.has_land_work || cardzones_on || !flight.layers.is_empty() {
                         for (run, &i) in flight.order.iter().enumerate() {
                             crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
@@ -17256,30 +17402,32 @@ impl Host {
                 ..
             } = &mut *line;
             in_hand.clear();
-            // What is still in the air, from the flights that are (coalesced in place, 0 allocs).
-            written.clear();
-            by_copy.clear();
-            *lists = 0;
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    for (shadow, r) in &flight.back {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        written.extend(r.iter().copied());
-                        by_copy.extend(r.iter().map(|&(a, b)| (owner, a, b)));
-                    }
-                    written.extend(flight.backs.iter().copied());
-                    by_copy.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
-                    for (owner, a, b) in closed_in_line(&flight.closed) {
-                        written.push((a, b));
-                        by_copy.push((owner, a, b));
+            // Wave D.2: O(1) incremental `line.lists` decrement + skip rebuilding/coalescing
+            // `written`/`by_copy` and locking `IN_AIR` when no landed flight had GPU writes!
+            *lists = lists.saturating_sub(landed_lists);
+            if landed_had_writes {
+                written.clear();
+                by_copy.clear();
+                for item in items.iter() {
+                    if let Late::Run(flight) = item {
+                        for (shadow, r) in &flight.back {
+                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                            written.extend(r.iter().copied());
+                            by_copy.extend(r.iter().map(|&(a, b)| (owner, a, b)));
+                        }
+                        written.extend(flight.backs.iter().copied());
+                        by_copy.extend(flight.backs.iter().map(|&(a, b)| (0, a, b)));
+                        for (owner, a, b) in closed_in_line(&flight.closed) {
+                            written.push((a, b));
+                            by_copy.push((owner, a, b));
+                        }
                     }
                 }
+                coalesce_ranges_in_place(written);
+                coalesce_copy_ranges_in_place(by_copy);
+                in_air_changed(written, by_copy);
             }
-            coalesce_ranges_in_place(written);
             LATE_ACTIVE.store(!written.is_empty() || *pending_write_count != 0, Ordering::Release);
-            coalesce_copy_ranges_in_place(by_copy);
-            in_air_changed(written, by_copy);
             *settling = false;
             // What queues hold is looked at by the helper thread (it takes
             // locks a waiter may hold); the landed lists are reset by the
@@ -18356,29 +18504,33 @@ impl Host {
             let mut line = line();
             let flight_q = sent.queue;
             let flight_f = sent.fence;
+            let has_writes_in = !sent.back.is_empty() || !sent.backs.is_empty() || !sent.closed.is_empty();
             {
                 let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-                join_ranges(
-                    written,
-                    sent.back
-                        .iter()
-                        .flat_map(|(_, ranges)| ranges.iter().copied())
-                        .chain(sent.backs.iter().copied())
-                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-                );
-                join_copy_ranges(
-                    by_copy,
-                    sent.back
-                        .iter()
-                        .flat_map(|(shadow, ranges)| {
-                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                            ranges.iter().map(move |&(a, b)| (owner, a, b))
-                        })
-                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                        .chain(closed_in_line(&sent.closed)),
-                );
-                in_air_changed(written, by_copy);
-                *flying += order.len();
+                if has_writes_in {
+                    join_ranges(
+                        written,
+                        sent.back
+                            .iter()
+                            .flat_map(|(_, ranges)| ranges.iter().copied())
+                            .chain(sent.backs.iter().copied())
+                            .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                    );
+                    join_copy_ranges(
+                        by_copy,
+                        sent.back
+                            .iter()
+                            .flat_map(|(shadow, ranges)| {
+                                let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                                ranges.iter().map(move |&(a, b)| (owner, a, b))
+                            })
+                            .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                            .chain(closed_in_line(&sent.closed)),
+                    );
+                    in_air_changed(written, by_copy);
+                }
+                let lists_count = order.len().max(1);
+                *flying += lists_count;
                 items.push(Late::Run(Flight {
                     number: sent.number,
                     queue: flight_q,
@@ -18396,6 +18548,7 @@ impl Host {
                     sent_at: sent.sent_at,
                     effects,
                     has_land_work,
+                    lists_count,
                 }));
             }
             for (at, what, bytes, mark) in sent.writes {
@@ -18515,28 +18668,31 @@ impl Host {
             let flight_q = sent.queue;
             let flight_f = sent.fence;
             let effects = flight_effects(&sent, &[], &[]);
+            let has_writes_in = !sent.back.is_empty() || !sent.backs.is_empty() || !sent.closed.is_empty();
             {
                 let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-                join_ranges(
-                    written,
-                    sent.back
-                        .iter()
-                        .flat_map(|(_, ranges)| ranges.iter().copied())
-                        .chain(sent.backs.iter().copied())
-                        .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-                );
-                join_copy_ranges(
-                    by_copy,
-                    sent.back
-                        .iter()
-                        .flat_map(|(shadow, ranges)| {
-                            let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                            ranges.iter().map(move |&(a, b)| (owner, a, b))
-                        })
-                        .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                        .chain(closed_in_line(&sent.closed)),
-                );
-                in_air_changed(written, by_copy);
+                if has_writes_in {
+                    join_ranges(
+                        written,
+                        sent.back
+                            .iter()
+                            .flat_map(|(_, ranges)| ranges.iter().copied())
+                            .chain(sent.backs.iter().copied())
+                            .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
+                    );
+                    join_copy_ranges(
+                        by_copy,
+                        sent.back
+                            .iter()
+                            .flat_map(|(shadow, ranges)| {
+                                let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                                ranges.iter().map(move |&(a, b)| (owner, a, b))
+                            })
+                            .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
+                            .chain(closed_in_line(&sent.closed)),
+                    );
+                    in_air_changed(written, by_copy);
+                }
                 *flying += 1;
                 items.push(Late::Run(Flight {
                     number,
@@ -18555,6 +18711,7 @@ impl Host {
                     sent_at: sent.sent_at,
                     effects,
                     has_land_work: false,
+                    lists_count: 1,
                 }));
             }
             for (at, what, bytes, mark) in sent.writes {
@@ -18642,6 +18799,7 @@ impl Host {
                 sent_at: crate::cardzones::sent_at(),
                 effects: false,
                 has_land_work: false,
+                lists_count: 1,
             }));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -18670,11 +18828,6 @@ impl Host {
         drop(submitted.take());
         self.settle_unlocked(why);
         *submitted = Some(self.lock_submitted());
-    }
-
-    /// Legacy signature used by `settle_now` (caller drops/holds `self.submitted`).
-    fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
-        self.settle_unlocked(why);
     }
 
     /// Has the heaps of the alias pool's layouts the title replaced let go
@@ -19032,6 +19185,8 @@ impl Host {
             }
         };
         let passthrough = prelude_passthrough();
+        let parallel_preludes = !crate::cardzones::active();
+        let mut pending_preludes: Vec<(usize, Vec<PreludeWork<CardFill>>)> = Vec::new();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         let mut mdei_hoisted_through: usize = 0;
         let mut in_preludes = false;
@@ -19154,7 +19309,13 @@ impl Host {
                         queue_barriers(&mut prelude, batches);
                     }
                     let standalone = if write_mark || separate {
-                        self.flush_prelude(this_submission, &mut prelude, &mut lists)
+                        if parallel_preludes && !prelude.is_empty() {
+                            pending_preludes.push((lists.len(), std::mem::take(&mut prelude)));
+                            lists.push(None);
+                            true
+                        } else {
+                            self.flush_prelude(this_submission, &mut prelude, &mut lists)
+                        }
                     } else {
                         false
                     };
@@ -19187,7 +19348,13 @@ impl Host {
                         false
                     } else {
                         materialize_solo(&mut pending_solo, &mut prelude);
-                        self.flush_prelude(this_submission, &mut prelude, &mut lists)
+                        if parallel_preludes && !prelude.is_empty() {
+                            pending_preludes.push((lists.len(), std::mem::take(&mut prelude)));
+                            lists.push(None);
+                            true
+                        } else {
+                            self.flush_prelude(this_submission, &mut prelude, &mut lists)
+                        }
                     }
                 } else {
                     false
@@ -19270,6 +19437,9 @@ impl Host {
                     }
                 }
             }
+        }
+        if !pending_preludes.is_empty() {
+            self.finish_parallel_preludes(this_submission, pending_preludes, &mut lists);
         }
         let mut tail = if prelude.is_empty()
             && let Some(solo) = pending_solo.take()
@@ -29021,6 +29191,7 @@ mod pending_write_tests {
             marks: Vec::new(),
             groups_of: Vec::new(),
             lists: Vec::new(),
+            lists_count: 0,
             order: Vec::new(),
             card: None,
             back: Vec::new(),

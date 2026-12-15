@@ -80,6 +80,7 @@ pub(crate) enum Kind {
     /// Waiting for flights to land, or for the card.
     Landings,
     /// Waiting for the submission lock outside a submission.
+    #[allow(dead_code)]
     Lock,
     /// A host call of the layer's own: list resets and closes,
     /// `ExecuteCommandLists`, `UpdateTileMappings`, signals.

@@ -29,12 +29,15 @@ fn active() -> bool {
     static MODE: OnceLock<bool> = OnceLock::new();
     let requested = *MODE.get_or_init(|| {
         let v = std::env::var("LARP_SEND_AS_PREPARED").unwrap_or_default();
+        // Wave D.2: retired 3-way split by default now that Wave D.1 (COPY DMA) +
+        // Wave D.2 (2-stage parallel prelude recording) cut Host::submit prep directly
+        // without multiplying submissions/signals/landings 3x per frame. `=1` opts in.
         let flag = match v.trim().to_ascii_lowercase().as_str() {
-            "" | "1" | "on" | "true" => true,
-            "0" | "off" | "false" | "no" => false,
+            "1" | "on" | "true" => true,
+            "" | "0" | "off" | "false" | "no" => false,
             other => {
-                tracing::warn!(value = other, "LARP_SEND_AS_PREPARED: 0 or 1; anything else uses default (on)");
-                true
+                tracing::warn!(value = other, "LARP_SEND_AS_PREPARED: 0 or 1; anything else uses default (off)");
+                false
             }
         };
         let p = parts();
