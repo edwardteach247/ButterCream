@@ -41,8 +41,10 @@
 //!   past 200 characters.
 
 use std::io::{self, BufWriter, Write};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -70,6 +72,39 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 const QUEUE_CAP: usize = 8192;
 
 static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
+static FLUSH_TX: OnceLock<SyncSender<LogMsg>> = OnceLock::new();
+
+enum LogMsg {
+    Line(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+/// Flushes queued async log lines to `stderr` within `timeout` (`<= 250 ms` on
+/// `DEVICE_REMOVED` so fault/DRED diagnostics are not truncated on process exit).
+pub fn flush_bounded(timeout: Duration) {
+    let Some(tx) = FLUSH_TX.get() else {
+        let _ = io::stderr().flush();
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    let (ack_tx, ack_rx) = mpsc::sync_channel::<()>(1);
+    let mut msg = Some(LogMsg::Flush(ack_tx));
+    while let Some(pending) = msg.take() {
+        match tx.try_send(pending) {
+            Ok(()) => break,
+            Err(mpsc::TrySendError::Full(back)) => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                msg = Some(back);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return,
+        }
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let _ = ack_rx.recv_timeout(remaining);
+}
 
 /// Non-blocking `stderr` writer: formats each tracing event into a thread-local
 /// `Vec<u8>` and hands it off to a dedicated `larp-log` thread via `try_send`.
@@ -77,7 +112,7 @@ static DROPPED_LINES: AtomicU64 = AtomicU64::new(0);
 /// from stalling the present, submit, or recording threads (set
 /// `LARP_SYNC_LOG=1` to force direct synchronous writes for crash debugging).
 struct AsyncStderr {
-    tx: Option<SyncSender<Vec<u8>>>,
+    tx: Option<SyncSender<LogMsg>>,
 }
 
 impl AsyncStderr {
@@ -88,15 +123,28 @@ impl AsyncStderr {
         if sync_mode {
             return Self { tx: None };
         }
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE_CAP);
+        let (tx, rx) = mpsc::sync_channel::<LogMsg>(QUEUE_CAP);
         let spawned = std::thread::Builder::new()
             .name("larp-log".to_owned())
             .spawn(move || {
                 let mut out = BufWriter::with_capacity(64 * 1024, io::stderr());
+                let handle = |msg: LogMsg, out: &mut BufWriter<io::Stderr>| match msg {
+                    LogMsg::Line(bytes) => {
+                        let _ = out.write_all(&bytes);
+                    }
+                    LogMsg::Flush(ack) => {
+                        let dropped = DROPPED_LINES.swap(0, Ordering::Relaxed);
+                        if dropped > 0 {
+                            let _ = writeln!(out, "WARN larp_core::logging: dropped {dropped} log lines (async queue full)");
+                        }
+                        let _ = out.flush();
+                        let _ = ack.send(());
+                    }
+                };
                 while let Ok(first) = rx.recv() {
-                    let _ = out.write_all(&first);
+                    handle(first, &mut out);
                     while let Ok(more) = rx.try_recv() {
-                        let _ = out.write_all(&more);
+                        handle(more, &mut out);
                     }
                     let dropped = DROPPED_LINES.swap(0, Ordering::Relaxed);
                     if dropped > 0 {
@@ -106,14 +154,17 @@ impl AsyncStderr {
                 }
             });
         match spawned {
-            Ok(_) => Self { tx: Some(tx) },
+            Ok(_) => {
+                let _ = FLUSH_TX.set(tx.clone());
+                Self { tx: Some(tx) }
+            }
             Err(_) => Self { tx: None },
         }
     }
 }
 
 struct AsyncLineWriter<'a> {
-    tx: Option<&'a SyncSender<Vec<u8>>>,
+    tx: Option<&'a SyncSender<LogMsg>>,
     buf: Vec<u8>,
 }
 
@@ -136,7 +187,7 @@ impl Drop for AsyncLineWriter<'_> {
         match self.tx {
             Some(tx) => {
                 let msg = std::mem::take(&mut self.buf);
-                if tx.try_send(msg).is_err() {
+                if tx.try_send(LogMsg::Line(msg)).is_err() {
                     DROPPED_LINES.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -174,4 +225,17 @@ pub fn init() {
                 .with_writer(writer),
         )
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flush_bounded;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn flush_bounded_completes_quickly_when_uninitialized_or_idle() {
+        let t0 = Instant::now();
+        flush_bounded(Duration::from_millis(50));
+        assert!(t0.elapsed() < Duration::from_millis(250));
+    }
 }

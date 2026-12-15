@@ -1567,13 +1567,29 @@ struct Presenting {
 static MIDFRAME_LISTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MIDFRAME_TARGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
+/// unset defaults to on under Wine/Proton and on AMD GPUs where back-to-back
+/// graphics submissions cause sawtooth 2x FG pacing, and off elsewhere; `27-cnf-kittygasm` `8a81c83`).
 fn midframe_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::host::on_wine(),
-    })
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    if let Some(forced) = *ENV.get_or_init(|| {
+        match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    }) {
+        return forced;
+    }
+    if crate::host::on_wine() {
+        return true;
+    }
+    static ON_AMD: OnceLock<bool> = OnceLock::new();
+    match crate::host::host_if_initialized() {
+        Some(host) => *ON_AMD.get_or_init(|| host.is_amd()),
+        None => false,
+    }
 }
 
 struct Midframe {

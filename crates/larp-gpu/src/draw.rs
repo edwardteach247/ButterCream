@@ -11183,6 +11183,9 @@ impl State {
                 _ => unsafe { list.list.Dispatch(dx, dy, dz) },
             }
         }
+        if p.post_temporal_barrier {
+            crate::barriers::compute_uav_sync(list);
+        }
         // Upscaler off: frame generation and sharpening from the game's TAA pass.
         if crate::gametaa::follows(p) {
             let views = self.table_views(p, true);
@@ -16605,7 +16608,10 @@ impl State {
         let diag_capture = false;
         let prior_indirect_hazard = list.has_indirect_hazard_for(bounded_raw as usize);
         let mdei_eligible = crate::indirect::mdei_enabled()
-            && (!is_compute || (crate::indirect::mdei_compute_enabled() && !crate::native::is_candidate_enabled(p)))
+            && (!is_compute
+                || (crate::indirect::mdei_compute_enabled()
+                    && !crate::native::is_candidate_enabled(p)
+                    && !p.post_temporal_barrier))
             && max == 1
             && count.is_none()
             && parts.is_none()
@@ -16859,6 +16865,9 @@ impl State {
                 list.keep(&scratch);
                 crate::native::checked(i, number, 0);
             }
+        }
+        if kind == DISPATCH && p.post_temporal_barrier {
+            crate::barriers::compute_uav_sync(list);
         }
         if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
             list.bump_indirect_epoch();

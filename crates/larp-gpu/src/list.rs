@@ -3143,11 +3143,16 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
         uses(list, dst, COPY_DEST);
         uses(list, src, COPY_SOURCE);
         crate::texture::host_written(dst);
+        let (to_copy, back_from_copy) = crate::resource::host_copy(src)
+            .map(|copy| crate::barriers::bracket_title_copy(list, &copy, None))
+            .unwrap_or_default();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         list.mark_gpu_work();
+        crate::barriers::record_textures7(&list.list7, &to_copy);
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        crate::barriers::record_textures7(&list.list7, &back_from_copy);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -3305,6 +3310,7 @@ pub(crate) fn copy_texture_region_on(
     }
     let mut from = src;
     let _upload; // keeps the source alive while this call records it
+    let mut copy_bracket = (Vec::new(), Vec::new());
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -3353,6 +3359,9 @@ pub(crate) fn copy_texture_region_on(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
+        if let Some(src_copy) = crate::resource::host_copy(src.resource) {
+            copy_bracket = crate::barriers::bracket_title_copy(list, &src_copy, Some(src.footprint.offset as u32));
+        }
         from.resource = texture.as_raw().cast_const().cast();
     }
     uses(list, dst.resource, COPY_DEST);
@@ -3393,6 +3402,7 @@ pub(crate) fn copy_texture_region_on(
         assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
     };
     list.mark_gpu_work();
+    crate::barriers::record_textures7(&list.list7, &copy_bracket.0);
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -3405,6 +3415,7 @@ pub(crate) fn copy_texture_region_on(
             host_box,
         )
     };
+    crate::barriers::record_textures7(&list.list7, &copy_bracket.1);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -3534,15 +3545,20 @@ fn read_back(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
+        let (to_copy, back_from_copy) = crate::resource::host_copy(src.resource)
+            .map(|copy| crate::barriers::bracket_title_copy(list, &copy, Some(src.footprint.offset as u32)))
+            .unwrap_or_default();
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
         let mut to = dst;
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
-        // Source texture is already in `COPY_SOURCE` via the title's barrier; scope
-        // the host shadow buffer barrier directly to `buffer` instead of `SYNC_ALL`.
+        // Source texture is already in `COPY_SOURCE` via the title's barrier (or bracketed
+        // above for DCC-compressed `SHADER_RESOURCE`); scope the host shadow buffer barrier
+        // directly to `buffer` instead of `SYNC_ALL`.
         crate::barriers::buffer_copy_before(list, None, Some(&buffer));
         list.mark_gpu_work();
+        crate::barriers::record_textures7(&list.list7, &to_copy);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -3551,6 +3567,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
+        crate::barriers::record_textures7(&list.list7, &back_from_copy);
         crate::barriers::buffer_copy_after(list, None, Some(&buffer));
         return Ok(());
     }
@@ -3560,6 +3577,9 @@ fn read_back(
         crate::texture::used(src.resource);
     }
     uses(list, src.resource, COPY_SOURCE);
+    let (to_copy, back_from_copy) = crate::resource::host_copy(src.resource)
+        .map(|copy| crate::barriers::bracket_title_copy(list, &copy, Some(src.footprint.offset as u32)))
+        .unwrap_or_default();
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -3577,10 +3597,12 @@ fn read_back(
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
     list.mark_gpu_work();
+    crate::barriers::record_textures7(&list.list7, &to_copy);
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    crate::barriers::record_textures7(&list.list7, &back_from_copy);
     list.defer_read_back(buffer, data, layout);
     Ok(())
 }

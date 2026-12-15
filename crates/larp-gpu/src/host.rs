@@ -137,13 +137,14 @@ fn copy_enhanced_barrier_enabled(is_amd: bool) -> bool {
 }
 
 /// Whether new sparse tile mappings (`tiles_send(false, ...)`) wait behind in-flight
-/// COPY-queue uploads (`LARP_TILES_AFTER_COPIES`). Default ON on AMD, OFF on NVIDIA/Intel.
+/// COPY-queue uploads (`LARP_TILES_AFTER_COPIES`). Default ON globally (`37-legend` `8eee411`:
+/// prevents D3D12 message 1047 races on 8–12 GiB tiled-geometry GPUs, 0 cost on >=14 GiB whole-buffer GPUs).
 fn tiles_after_copies_enabled(is_amd: bool) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let env = std::env::var("LARP_TILES_AFTER_COPIES").ok();
-        let on = parse_env_override(env.as_deref(), is_amd);
-        if env.is_some() || on {
+        let on = parse_env_override(env.as_deref(), true);
+        if env.is_some() || !on {
             tracing::info!(
                 on,
                 is_amd,
@@ -4092,6 +4093,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    // Bounded <=250 ms flush of async stderr logs on DEVICE_REMOVED (`W8A-19` clean-room)
+    // so DRED / page-fault diagnostics are persisted before abort or process termination.
+    if removed {
+        larp_core::logging::flush_bounded(std::time::Duration::from_millis(250));
+    }
     // The card driver's dump of the fault, if Aftermath is on: written by
     // a thread of the driver's, which the end of the process would cut off.
     #[cfg(feature = "aftermath")]
@@ -4104,8 +4110,10 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     // would cut the report off.
     if removed && let Some(config) = vkd3d_reports_faults() {
         tracing::error!("device removal: the process ends in 6 s, after vkd3d-proton's fault report (VKD3D_CONFIG={config})");
+        larp_core::logging::flush_bounded(std::time::Duration::from_millis(250));
         std::thread::sleep(std::time::Duration::from_secs(6));
     }
+    larp_core::logging::flush_bounded(std::time::Duration::from_millis(250));
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
@@ -21727,25 +21735,74 @@ impl HostList {
 
     /// The layout of subresource `subresource` of host texture `copy` at this
     /// point in the list, starting from its submitted layout and applying this
+    /// list's own barrier entries for `copy` in order, together with whether an
+    /// in-list barrier explicitly set it (`17-revive` `e1e6790` / `#145`).
+    pub(crate) fn layout_of_now_sourced(
+        &self,
+        copy: &crate::resource::HostTexture,
+        subresource: u32,
+    ) -> Option<(u32, bool)> {
+        let initial = copy.layout_of(subresource)?;
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return Some((initial, false));
+        }
+        let entries = self.entries.lock();
+        crate::barriers::resolve_subresource_layout_sourced(
+            copy.shape(),
+            initial,
+            entries
+                .iter()
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated)),
+            subresource,
+        )
+    }
+
+    /// The layout of subresource `subresource` of host texture `copy` at this
+    /// point in the list, starting from its submitted layout and applying this
     /// list's own barrier entries for `copy` in order.
     pub(crate) fn layout_of_now(
         &self,
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         subresource: u32,
     ) -> Option<u32> {
-        let initial = copy.layout_of(subresource)?;
-        if !self.has_entries.load(Ordering::Relaxed) {
-            return Some(initial);
-        }
-        let entries = self.entries.lock();
-        crate::barriers::resolve_subresource_layout(
-            copy.shape(),
-            initial,
+        self.layout_of_now_sourced(copy, subresource).map(|(layout, _)| layout)
+    }
+
+    /// Current per-subresource (or `WHOLE`) host layouts of `copy` at this
+    /// point of the list's recording, each tagged with `from_in_list`
+    /// (`17-revive` `e1e6790` / `#145`).
+    pub(crate) fn layouts_now_sourced(
+        &self,
+        copy: &crate::resource::HostTexture,
+    ) -> Vec<([u32; 6], u32, bool)> {
+        let in_list: Vec<([u32; 6], u32)> = if self.has_entries.load(Ordering::Relaxed) {
+            let entries = self.entries.lock();
             entries
                 .iter()
-                .filter(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
-                .map(|(_, sub, stated)| (*sub, *stated)),
-            subresource,
+                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated)| (*sub, *stated))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let needs_submitted = in_list.is_empty() || !(in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX);
+        let submitted = if needs_submitted { copy.layouts() } else { Vec::new() };
+        resolve_layouts_now_sourced(copy.shape(), &submitted, &in_list)
+    }
+
+    /// The most recent layout of each subresource recorded on this list alone
+    /// (`37-legend` `4b58fe3`). Safe during parallel recording.
+    pub(crate) fn stated_layouts(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Vec<([u32; 6], u32)> {
+        if !self.has_entries.load(Ordering::Relaxed) {
+            return vec![(crate::barriers::WHOLE, crate::barriers::LAYOUT_UNDEFINED)];
+        }
+        let entries = self.entries.lock();
+        crate::resource::recorded_layouts(
+            copy.shape(),
+            entries
+                .iter()
+                .filter_map(|(held, sub, stated)| std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))),
         )
     }
 
@@ -26298,6 +26355,7 @@ impl Meter {
                 crate::pager::line(frames);
                 crate::mips::line(frames);
                 crate::slotfree::line(frames);
+                crate::texevents::view_age_line();
                 #[cfg(feature = "diagnostics")]
                 crate::shows::line();
                 #[cfg(feature = "diagnostics")]
@@ -28378,12 +28436,62 @@ impl Host {
         }
     }
 
+    /// Waits for all queued GPU copy-queue work (`copy_queue` and `stream_copy_queue`)
+    /// to complete (`07-oceandrive` `d6a8f568` `LARP_AMD_REMAP_SYNC`).
+    pub(crate) fn wait_copies_idle(&self) {
+        let wait_one = |fence: &ID3D12Fence, target: u64| {
+            if target == 0 || fence_completed_value(fence) >= target {
+                return;
+            }
+            // SAFETY: live D3D12 fence; temporary auto-reset event avoids contention.
+            unsafe {
+                if let Ok(event) = CreateEventW(None, false, false, None) {
+                    if fence.SetEventOnCompletion(target, event).is_ok() {
+                        WaitForSingleObject(event, INFINITE);
+                    }
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                }
+            }
+        };
+        if async_copy_submit_on() {
+            let cq = self.copy_queued.load(Ordering::Acquire);
+            let sq = if stream_copy_queue_on() {
+                self.stream_copy_queued.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            if cq > 0 || sq > 0 {
+                self.wait_copy_submitted(cq, sq, 0, 0);
+            }
+        }
+        wait_one(&self.copy_fence, self.copy_sent.load(Ordering::Acquire));
+        if stream_copy_queue_on() {
+            wait_one(&self.stream_copy_fence, self.stream_copy_sent.load(Ordering::Acquire));
+        }
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == crate::vendor::AMD)
+    }
+
+    /// Whether the host GPU adapter is an NVIDIA GPU (`VendorId == 0x10de`).
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de)
+    }
+
+    /// PCI `DeviceId` of the host GPU adapter, if known.
+    pub(crate) fn device_id(&self) -> Option<u32> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| d.DeviceId)
     }
 
     /// AMD discrete RDNA generation (`None` for non-AMD or APUs/unknown PCI IDs).
@@ -30351,6 +30459,74 @@ fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource
     );
     if !unique.is_empty() {
         retire_release(bytes, unique);
+    }
+}
+
+/// Pure resolver backing [`HostList::layouts_now_sourced`]: applies `in_list`
+/// barriers over `submitted` layouts, preserving `WHOLE` when uniform and
+/// tracking per-subresource `from_in_list` (`17-revive` `e1e6790` / `#145`).
+fn resolve_layouts_now_sourced(
+    shape: [u32; 3],
+    submitted: &[([u32; 6], u32)],
+    in_list: &[([u32; 6], u32)],
+) -> Vec<([u32; 6], u32, bool)> {
+    if in_list.is_empty() {
+        return submitted.iter().map(|&(sub, l)| (sub, l, false)).collect();
+    }
+    let [mips, slices, planes] = shape;
+    let total = (mips * slices * planes) as usize;
+    let mut all: Option<(u32, bool)> = None;
+    let mut each: Vec<(u32, bool)> = Vec::new();
+    let starts_whole = in_list[0].0[1] == 0 && in_list[0].0[0] == u32::MAX;
+    if !starts_whole {
+        if submitted.len() == 1 && submitted[0].0 == crate::barriers::WHOLE {
+            all = Some((submitted[0].1, false));
+        } else {
+            each = vec![(crate::barriers::LAYOUT_COMMON, false); total];
+            for &(sub, l) in submitted {
+                if sub[1] == 0 && (sub[0] as usize) < each.len() {
+                    each[sub[0] as usize] = (l, false);
+                }
+            }
+        }
+    }
+    for &(sub, layout) in in_list {
+        if sub[1] == 0 && sub[0] == u32::MAX {
+            all = Some((layout, true));
+            each.clear();
+            continue;
+        }
+        if each.is_empty() {
+            let base = all.unwrap_or((crate::barriers::LAYOUT_COMMON, false));
+            if base == (layout, true) {
+                continue;
+            }
+            each = vec![base; total];
+            all = None;
+        }
+        if sub[1] == 0 {
+            if let Some(slot) = each.get_mut(sub[0] as usize) {
+                *slot = (layout, true);
+            }
+        } else {
+            for plane in sub[4]..(sub[4] + sub[5].max(1)).min(planes) {
+                for slice in sub[2]..(sub[2] + sub[3].max(1)).min(slices) {
+                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
+                        if let Some(slot) = each.get_mut(idx) {
+                            *slot = (layout, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !each.is_empty() {
+        each.into_iter().enumerate().map(|(i, (l, s))| ([i as u32, 0, 0, 0, 0, 0], l, s)).collect()
+    } else if let Some((l, s)) = all {
+        vec![(crate::barriers::WHOLE, l, s)]
+    } else {
+        Vec::new()
     }
 }
 

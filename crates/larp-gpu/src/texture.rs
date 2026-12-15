@@ -395,6 +395,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
             }
             list.mark_gpu_work();
+            if crate::amdgen::remap_sync_active() {
+                crate::barriers::sync_wait(list);
+            }
             // SAFETY: an open list and live compatible textures in COPY_SOURCE/COPY_DEST.
             unsafe { list.list.CopyResource(to, from) };
             list.alias_refreshed(&to_copy, &from_copy, write_epoch);
@@ -456,6 +459,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 );
             }
             list.mark_gpu_work();
+            if crate::amdgen::remap_sync_active() {
+                crate::barriers::sync_wait(list);
+            }
             // SAFETY: an open list and live resources; the buffer is as big as
             // the footprints and rests in the common state between copies.
             unsafe {

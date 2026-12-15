@@ -1297,7 +1297,10 @@ impl RehydrateFingerprint {
         let mut hh = 0xcbf2_9ce4_8422_2325u64;
         hh = fnv_word(hh, u64::from(h.flags));
         hh = fnv_word(hh, u64::from(h.count));
-        let n = u64::from(h.count.min(MOST_GEOMETRIES));
+        let n = committed_array_cap(h.descs, h.count, 56) as u64;
+        if n < u64::from(h.count) {
+            return None;
+        }
         let mut ranges = Vec::with_capacity(n as usize * 2);
         for i in 0..n {
             let g = h.descs + i * 56;
@@ -3844,7 +3847,7 @@ fn clear_refusals(jobs: &[Job]) {
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
-    let count = u64::from(count.min(4096));
+    let count = committed_array_cap(descs as u64, count, 80) as u64;
     if count == 0 {
         return;
     }
@@ -4080,7 +4083,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let _ = cpu;
     let mut jobs = Vec::new();
     // (the description's index, its address, its destination)
-    let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
+    let safe_count = committed_array_cap(descs as u64, count, 48) as u64;
+    let dests: Vec<(u64, u64, u64)> = (0..safe_count)
         .filter_map(|i| {
             let d = descs as u64 + i * 48;
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
@@ -4692,7 +4696,7 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
-    let n = count.min(MOST_GEOMETRIES) as usize;
+    let n = committed_array_cap(at, count, 56);
     let mut copies = Vec::with_capacity(n * 2);
     // Batch-read all `n * 56` geometry descriptor bytes in one VEH-protected copy.
     thread_local! {
@@ -5000,9 +5004,62 @@ type Seen = Source;
 #[cfg(not(feature = "diagnostics"))]
 type Seen = ();
 
-/// Geometries of one bottom level the host builds and sizes at most (the rest of a longer
-/// list are not built).
-const MOST_GEOMETRIES: u32 = 1 << 16;
+/// Validates how many elements of `elem_bytes` starting at `base` lie inside
+/// readable `MEM_COMMIT` virtual memory using Win32 `VirtualQuery` (`W8A-19`
+/// clean-room: replaces silent `4096` / `65536` truncation while still failing
+/// closed on bogus or uncommitted pointers).
+fn committed_array_cap(base: u64, count: u32, elem_bytes: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOPY, VirtualQuery,
+    };
+    const READABLE: u32 = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    if count == 0 || base == 0 || elem_bytes == 0 {
+        return 0;
+    }
+    let want = u64::from(count).saturating_mul(elem_bytes as u64);
+    let mut cursor = base;
+    let mut avail = 0u64;
+    for _ in 0..256 {
+        let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: querying process virtual memory metadata never dereferences `cursor`.
+        let got = unsafe {
+            VirtualQuery(
+                cursor as *const core::ffi::c_void,
+                mbi.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            break;
+        }
+        // SAFETY: initialized by `VirtualQuery` above.
+        let mbi = unsafe { mbi.assume_init() };
+        if mbi.State != MEM_COMMIT
+            || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+            || (mbi.Protect & READABLE) == 0
+        {
+            break;
+        }
+        let region_start = mbi.BaseAddress as u64;
+        let region_end = region_start.saturating_add(mbi.RegionSize as u64);
+        if region_end <= cursor {
+            break;
+        }
+        avail = avail.saturating_add(region_end - cursor);
+        if avail >= want {
+            return count as usize;
+        }
+        cursor = region_end;
+    }
+    (avail / elem_bytes as u64).min(u64::from(count)) as usize
+}
 
 /// The 24-byte D3D12 inputs at `at` (type, flags, count, layout, pointer) as the host takes
 /// them: the level, the D3D12 build flags (the title's bits above them dropped), the count, the
@@ -5269,7 +5326,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
+            let n = committed_array_cap(h.descs, h.count, 56) as u64;
+            for i in 0..n {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
@@ -8068,10 +8126,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
     uint3 u = asuint(o);
-    // NaN, infinity or a coordinate past 1e10: the quiet NaN of an inactive triangle.
-    uint3 m = u & 0x7FFFFFFFu;
-    if (sanitize != 0u && (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u)) {
-        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    // Always make non-finite positions (NaN/Inf exponent bits all-ones) inactive per D3D12
+    // spec (`42-yotikz` `08eba51` RDNA 4 BVH hang fix); when `sanitize != 0u`, also clamp
+    // out-of-range coordinates past 1e10.
+    if (any((u & 0x7F800000u) == 0x7F800000u)) {
+        u = uint3(0x7FC00000u, 0u, 0u);
+    } else if (sanitize != 0u) {
+        uint3 m = u & 0x7FFFFFFFu;
+        if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+            u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        }
     }
     outb.Store3(12u * v, u);
 }
@@ -8114,6 +8178,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d3 = src.Load4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
+    // A 3x4 transform containing NaN or Inf gets instance mask 0 so rays never traverse an
+    // infinite bounding box (`42-yotikz` `08eba51` RDNA 4 BVH hang fix).
+    uint4 inf = uint4(0x7F800000u, 0x7F800000u, 0x7F800000u, 0x7F800000u);
+    bool finite = !any((d0 & inf) == inf) && !any((d1 & inf) == inf) && !any((d2 & inf) == inf);
+    if (!finite) d3.x &= 0x00FFFFFFu;
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
@@ -9718,5 +9787,17 @@ mod live_parts_tests {
         assert_eq!(transient_uav_max_bytes_for(false, 12 << 30), 64 << 20);
         assert_eq!(transient_uav_max_bytes_for(false, 16 << 30), 128 << 20);
         assert_eq!(transient_uav_max_bytes_for(false, 32 << 30), 256 << 20);
+    }
+
+    #[test]
+    fn committed_array_cap_accepts_past_4096_and_rejects_unmapped() {
+        use super::{INSTANCES, POSITIONS, committed_array_cap};
+        let buf = vec![0u8; 5000 * 80];
+        assert_eq!(committed_array_cap(buf.as_ptr() as u64, 5000, 80), 5000);
+        assert_eq!(committed_array_cap(0, 16, 80), 0);
+        assert_eq!(committed_array_cap(0x1000, 16, 80), 0);
+        // Verify updated POSITIONS and INSTANCES HLSL compile cleanly under cs_5_1.
+        assert!(crate::host::compile(POSITIONS, windows::core::s!("main"), windows::core::s!("cs_5_1")).is_ok());
+        assert!(crate::host::compile(INSTANCES, windows::core::s!("main"), windows::core::s!("cs_5_1")).is_ok());
     }
 }

@@ -549,6 +549,10 @@ pub(crate) struct Hosted {
     /// Undrained early-prewarm bytes accounted in `EARLY_UNDRAINED_BYTES` (0 when not
     /// prewarmed early or once drained/dropped).
     early_counted: AtomicU64,
+    /// Host views made of this texture (view words + submission stamp, `LARP_VIEW_AGE` / `#5655`).
+    viewed: Mutex<Vec<([u32; 10], ViewNote)>>,
+    /// View words of the event that described it ([`placed`]), made ahead when `view_age()` is on.
+    first_view: OnceLock<[u32; 10]>,
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
 }
@@ -637,6 +641,8 @@ impl Hosted {
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -662,6 +668,8 @@ impl Hosted {
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
@@ -754,6 +762,8 @@ impl Hosted {
             urgent: AtomicBool::new(self.urgent.load(Relaxed)),
             heap: AtomicU64::new(heap),
             early_counted: AtomicU64::new(0),
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
@@ -994,8 +1004,108 @@ impl Hosted {
     /// order).
     fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent
+        sent != 0 && crate::host::finished() + 1 >= sent && (!view_age() || self.views_old())
     }
+
+    /// What is noted of the host view of `words`, if anything (`#5655`).
+    pub(crate) fn view_note(&self, words: &[u32; 10]) -> Option<ViewNote> {
+        self.viewed.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(w, _)| w == words).map(|&(_, note)| note)
+    }
+
+    /// Notes of the host view of `words` that it was made, or that none is made of them.
+    pub(crate) fn view_noted(&self, words: &[u32; 10], note: ViewNote) {
+        let mut viewed = self.viewed.lock().unwrap_or_else(|e| e.into_inner());
+        note_view(&mut viewed, words, note);
+        VIEWS_MOST.fetch_max(viewed.len() as u64, Relaxed);
+    }
+
+    /// Every submission started before any of its views was made has finished.
+    fn views_old(&self) -> bool {
+        views_old_at(&self.viewed.lock().unwrap_or_else(|e| e.into_inner()), crate::host::finished())
+    }
+}
+
+/// What is noted of a texture's host view (`17-revive` `ad98511` / `larpcity/larp#5655`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ViewNote {
+    Made(u64),
+    NoView,
+}
+
+fn note_view(viewed: &mut Vec<([u32; 10], ViewNote)>, words: &[u32; 10], note: ViewNote) {
+    match viewed.iter_mut().find(|(w, _)| w == words) {
+        None => viewed.push((*words, note)),
+        Some((_, was @ ViewNote::NoView)) => *was = note,
+        Some((_, ViewNote::Made(_))) => {}
+    }
+}
+
+fn views_old_at(viewed: &[([u32; 10], ViewNote)], finished: u64) -> bool {
+    viewed.iter().all(|&(_, note)| !matches!(note, ViewNote::Made(stamp) if finished < stamp))
+}
+
+fn view_young_at(note: Option<ViewNote>, finished: u64) -> bool {
+    match note {
+        None => true,
+        Some(ViewNote::Made(stamp)) => finished < stamp,
+        Some(ViewNote::NoView) => false,
+    }
+}
+
+const VIEW_AGE_UNWATCHED: u8 = 0;
+const VIEW_AGE_COUNTED: u8 = 1;
+const VIEW_AGE_HELD: u8 = 2;
+
+/// NVIDIA+Wine `#5655` view-age gating (`LARP_VIEW_AGE`): auto-enabled strictly
+/// on Wine + NVIDIA (`VendorId == 0x10de`), unwatched on native Windows & non-NVIDIA.
+pub(crate) fn view_age() -> bool {
+    view_age_mode() == VIEW_AGE_HELD
+}
+
+pub(crate) fn view_age_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let wine = crate::host::on_wine();
+        let nvidia = wine && crate::host::host().is_some_and(crate::host::Host::is_nvidia);
+        view_age_mode_of(std::env::var("LARP_VIEW_AGE").ok().as_deref(), wine, nvidia)
+    })
+}
+
+fn view_age_mode_of(var: Option<&str>, wine: bool, nvidia: bool) -> u8 {
+    match var.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "no") => VIEW_AGE_COUNTED,
+        Some("1" | "on" | "true" | "yes") => VIEW_AGE_HELD,
+        _ if wine && nvidia => VIEW_AGE_HELD,
+        _ => VIEW_AGE_UNWATCHED,
+    }
+}
+
+pub(crate) fn view_age_watched() -> bool {
+    view_age_mode() != VIEW_AGE_UNWATCHED
+}
+
+pub(crate) static VIEW_AGES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) static VIEWS_BY_LISTS: AtomicU64 = AtomicU64::new(0);
+static VIEW_UNNOTED: AtomicU64 = AtomicU64::new(0);
+static VIEWS_MOST: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn view_age_line() {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if !view_age_watched() || !CALLS.fetch_add(1, Relaxed).is_multiple_of(60) {
+        return;
+    }
+    let ages: [u64; 3] = std::array::from_fn(|i| VIEW_AGES[i].load(Relaxed));
+    tracing::info!(
+        "  view age ({}): {} views made ahead; title slots made of a registry texture: {} old, {} young, {} idle; {} unnoted; {} by lists; max {} views/tex",
+        if view_age() { "on" } else { "off" },
+        crate::descriptor::host::PREVIEWS.load(Relaxed),
+        ages[0],
+        ages[1],
+        ages[2],
+        VIEW_UNNOTED.load(Relaxed),
+        VIEWS_BY_LISTS.load(Relaxed),
+        VIEWS_MOST.load(Relaxed),
+    );
 }
 
 impl Drop for Hosted {
@@ -1402,6 +1512,11 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
+    if view_age()
+        && let Some(words) = late.hosted.first_view.get()
+    {
+        crate::descriptor::host::preview(&late.hosted, words, if by_drain { Maker::Drain } else { Maker::Thread });
+    }
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
         if settle(Bytes::Read(None, 0)) {
             add(REFUSED, 1);
@@ -2222,6 +2337,13 @@ pub(crate) fn placed(view: &View) {
                 follow(OVERLAP, other, Some((address, serial)), frame, String::new());
             }
         }
+        // The view this event's record is made of (`LARP_VIEW_AGE` / `#5655`).
+        if view_age()
+            && let Ok((found, words)) = find(r, view).texture
+            && Arc::ptr_eq(&found, &hosted)
+        {
+            let _ = hosted.first_view.set(words);
+        }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
@@ -2637,8 +2759,8 @@ struct MakingSeen {
 /// that can read the slot is ordered after its copy: `None` if not; else
 /// whether nothing runs on the card (the copy not sent yet, every
 /// submission started has finished).
-fn exposure(new: &Hosted) -> Option<bool> {
-    (!new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
+fn exposure(new: &Hosted, young: bool) -> Option<bool> {
+    (young || !new.copied_before_any_reader()).then(|| crate::host::finished() >= crate::host::started())
 }
 
 /// Counts a write that came while a list could run before the copy (a
@@ -2792,6 +2914,11 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
+    if view_age()
+        && let Ok((hosted, words)) = with_registry(|r| find(r, view)).texture
+    {
+        crate::descriptor::host::preview(&hosted, &words, Maker::Slot);
+    }
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
@@ -2872,8 +2999,16 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         #[cfg(not(feature = "diagnostics"))]
         let diag = ();
         // Held on what it shows (below), or made of `texture` and noted so.
-        let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-        let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+        let note = match &texture.texture {
+            Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
+            _ => None,
+        };
+        let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+        if note == Some(None) {
+            VIEW_UNNOTED.fetch_add(1, Relaxed);
+        }
+        let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
+        let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
         if !keep {
             r.show(handle, view, &texture);
         }
@@ -2996,6 +3131,22 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
         }
         return Vec::new();
     }
+    // When `LARP_VIEW_AGE` is active (Wine+NVIDIA only by default), pre-create
+    // SRVs outside `REGISTRY` before judging age inside `with_registry`.
+    if view_age() {
+        let previews: Vec<(Arc<Hosted>, [u32; 10])> = with_registry(|r| {
+            items
+                .iter()
+                .filter_map(|item| match find(r, item.view).texture {
+                    Ok(pair) => Some(pair),
+                    Err(_) => None,
+                })
+                .collect()
+        });
+        for (hosted, words) in &previews {
+            crate::descriptor::host::preview(hosted, words, Maker::Slot);
+        }
+    }
     #[cfg(feature = "diagnostics")]
     let mut diag_exposed_holds: Vec<(usize, Option<bool>, u64, u64)> = Vec::new();
     let out = with_registry(|r| {
@@ -3104,8 +3255,16 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
             };
             #[cfg(not(feature = "diagnostics"))]
             let diag = ();
-            let early = if class == SHOWED_SAME { None } else { exposure(&new) };
-            let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
+            let note = match &texture.texture {
+                Ok((hosted, words)) if view_age() => Some(hosted.view_note(words)),
+                _ => None,
+            };
+            let young = note.is_some_and(|n| view_young_at(n, crate::host::finished()));
+            if note == Some(None) {
+                VIEW_UNNOTED.fetch_add(1, Relaxed);
+            }
+            let early = if class == SHOWED_SAME && !young { None } else { exposure(&new, young) };
+            let keep = early.is_some() && (young || matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING));
             if keep {
                 let hmap = held_guard.get_or_insert_with(self::held);
                 match hmap.get_mut(&handle) {
@@ -6187,5 +6346,34 @@ mod tex_queue_tests {
     fn tried_batch_is_noop_on_empty_or_unheld_handles() {
         tried_batch(&[]);
         tried_batch(&[0xDEAD_BEEF_0000_1000, 0xDEAD_BEEF_0000_2000]);
+    }
+}
+
+#[cfg(test)]
+mod view_age_tests {
+    use super::ViewNote::{Made, NoView};
+    use super::{VIEW_AGE_COUNTED, VIEW_AGE_HELD, VIEW_AGE_UNWATCHED, note_view, view_age_mode_of, view_young_at, views_old_at};
+
+    #[test]
+    fn view_age_gating_defaults_to_wine_nvidia_only_and_tracks_submissions() {
+        let (a, b) = ([1u32; 10], [2u32; 10]);
+        assert!(views_old_at(&[], 0));
+        assert!(!views_old_at(&[(a, Made(5))], 4));
+        assert!(views_old_at(&[(a, Made(5))], 5));
+        assert!(views_old_at(&[(a, NoView), (b, Made(9))], 9));
+        assert!(view_young_at(None, 0));
+        assert!(view_young_at(Some(Made(5)), 4));
+        assert!(!view_young_at(Some(Made(5)), 5));
+        assert!(!view_young_at(Some(NoView), 0));
+        let mut viewed = Vec::new();
+        note_view(&mut viewed, &a, NoView);
+        note_view(&mut viewed, &a, Made(7));
+        note_view(&mut viewed, &a, Made(12));
+        assert_eq!(viewed[0].1, Made(7));
+        assert_eq!(view_age_mode_of(None, true, true), VIEW_AGE_HELD);
+        assert_eq!(view_age_mode_of(None, true, false), VIEW_AGE_UNWATCHED);
+        assert_eq!(view_age_mode_of(None, false, true), VIEW_AGE_UNWATCHED);
+        assert_eq!(view_age_mode_of(Some("0"), true, true), VIEW_AGE_COUNTED);
+        assert_eq!(view_age_mode_of(Some("1"), false, false), VIEW_AGE_HELD);
     }
 }

@@ -1533,6 +1533,21 @@ struct Layouts {
     each: Vec<u32>,
 }
 
+/// Only entries recorded on this list are authoritative during parallel
+/// recording. An unstated subresource remains unknown for the caller to
+/// resolve from the title state. Replay in order, just as at submission
+/// (`37-legend` `4b58fe3`).
+pub(crate) fn recorded_layouts(
+    shape: [u32; 3],
+    entries: impl Iterator<Item = ([u32; 6], u32)>,
+) -> Vec<([u32; 6], u32)> {
+    let mut layouts = Layouts::new(crate::barriers::LAYOUT_UNDEFINED);
+    for (sub, layout) in entries {
+        layouts.stated(shape, sub, layout);
+    }
+    layouts.ranges()
+}
+
 impl Layouts {
     fn new(layout: u32) -> Self {
         Self { all: layout, each: Vec::new() }

@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Map, Normals, Roughness, Specular};
-use crate::barriers::{Texture, record_textures, srv_to_uav_around};
+use crate::barriers::record_legacy_transitions;
 use crate::host::HostList;
 
 pub(super) const NOV: f32 = 0.5;
@@ -550,11 +550,6 @@ fn constants(
     words
 }
 
-/// The barriers around the dispatch, for the outputs made this frame only.
-fn barriers_for(outputs: &[Option<&ID3D12Resource>; 5]) -> (Vec<Texture>, Vec<Texture>) {
-    outputs.iter().flatten().map(|t| srv_to_uav_around(t)).map(|[to_uav, to_srv]| (to_uav, to_srv)).unzip()
-}
-
 pub(super) fn record(
     list: &HostList,
     render: [u32; 2],
@@ -581,8 +576,13 @@ pub(super) fn record(
     }
     list.keep(&heap);
 
-    let (to_uav, to_srv) = barriers_for(&present);
-    record_textures(&list.list, &to_uav);
+    let out_refs: Vec<&ID3D12Resource> = present.iter().flatten().copied().collect();
+    record_legacy_transitions(
+        &list.list,
+        &out_refs,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -592,7 +592,13 @@ pub(super) fn record(
         list.list.SetComputeRootDescriptorTable(1, table);
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
-    record_textures(&list.list, &to_srv);
+    record_legacy_transitions(
+        &list.list,
+        &out_refs,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    );
+    drop(out_refs);
     Ok(outputs)
 }
 

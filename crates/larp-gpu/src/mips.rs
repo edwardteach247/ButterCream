@@ -2586,7 +2586,7 @@ fn kept_cap() -> Option<u64> {
         return env_cap;
     }
     match ASKED_KEPT_CAP.load(Relaxed) {
-        CAP_AUTO => crate::host::uma_opt().then_some(512 << 20),
+        CAP_AUTO => (crate::host::uma_opt() || crate::host::is_uma_if_ready()).then_some(512 << 20),
         CAP_UNLIMITED => Some(u64::MAX),
         bytes => Some(bytes),
     }
@@ -2594,7 +2594,11 @@ fn kept_cap() -> Option<u64> {
 
 fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
     let s = value?.trim();
-    if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("no cap") || s.eq_ignore_ascii_case("unlimited") {
+    if s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("no cap")
+        || s.eq_ignore_ascii_case("unlimited")
+    {
         return Some(u64::MAX);
     }
     let mb: u64 = s.parse().ok()?;

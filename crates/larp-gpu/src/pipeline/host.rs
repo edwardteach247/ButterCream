@@ -1260,6 +1260,9 @@ pub(crate) struct HostPipeline {
     pub(crate) indirect_bound: crate::indirect::BoundClass,
     /// Precomputed reflection indirect-dispatch record shift class for `stages[0]`.
     pub(crate) sr_shift: SrShift,
+    /// True on NVIDIA Blackwell for `c89f7bd38af4f529` (`CS_SceneColorTemporalResolveDualOutputDOFAware`)
+    /// so `draw.rs` emits a post-dispatch compute UAV barrier (`W8A-19` clean-room).
+    pub(crate) post_temporal_barrier: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -1882,6 +1885,10 @@ impl HostPipeline {
                     SrShift::None
                 }
             });
+            let post_temporal_barrier = stages
+                .first()
+                .is_some_and(|s| s.shader.hash.eq_ignore_ascii_case("c89f7bd38af4f529"))
+                && crate::host::host().is_some_and(|h| h.is_nvidia_blackwell());
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
@@ -1898,6 +1905,7 @@ impl HostPipeline {
                 group_base,
                 indirect_bound,
                 sr_shift,
+                post_temporal_barrier,
                 name,
                 name_id,
                 slots: 0,
@@ -2021,6 +2029,7 @@ impl HostPipeline {
                 group_base: None,
                 indirect_bound: crate::indirect::BoundClass::Unread,
                 sr_shift: SrShift::None,
+                post_temporal_barrier: false,
                 name,
                 name_id,
                 slots: 0,
@@ -2230,6 +2239,7 @@ impl HostPipeline {
             group_base: None,
             indirect_bound: crate::indirect::BoundClass::Unread,
             sr_shift: SrShift::None,
+            post_temporal_barrier: false,
             name,
             name_id,
             slots: if zero_gs_rect { 0 } else { g.slots() },
