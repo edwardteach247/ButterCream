@@ -339,15 +339,26 @@ fn dsp_pool() -> &'static DspPool {
             let p = Arc::clone(&pool);
             let _ = std::thread::Builder::new()
                 .name(format!("larp-dsp-{i}"))
-                .spawn(move || loop {
-                    let stream = {
-                        let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
-                        while q.is_empty() {
-                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
-                        }
-                        q.pop_front().unwrap()
-                    };
-                    stream.drain_worker();
+                .spawn(move || {
+                    #[cfg(windows)]
+                    {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                        };
+                        super::placement::bulk_thread("dsp");
+                        // SAFETY: calling thread's own pseudo handle (Tier 3 background audio DSP).
+                        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                    }
+                    loop {
+                        let stream = {
+                            let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
+                            while q.is_empty() {
+                                q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                            q.pop_front().unwrap()
+                        };
+                        stream.drain_worker();
+                    }
                 });
         }
         pool

@@ -1324,6 +1324,7 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 /// What [`menu_input`] keeps from the title after the settings menu closes (`jaxe`):
 /// per pad the buttons, and the keys, held at the close and not let go since.
 static HELD_AT_CLOSE: Mutex<([u32; PADS], Vec<u8>)> = Mutex::new(([0; PADS], Vec::new()));
+static HELD_AT_CLOSE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn keep_held_at_close(
     pads: &mut [Option<PadState>; PADS],
@@ -1415,19 +1416,48 @@ fn menu_input(
     if pad_pressed || !keys.is_empty() {
         menu::from_pad(pad_pressed && keys.is_empty());
     }
-    let raw_vks: Vec<u8> = keys.iter().map(mouse::canonical_rebind_vk).collect();
+    let mut raw_vks_buf = [0u8; 32];
+    let mut raw_vks_len = 0usize;
+    for k in &keys {
+        if raw_vks_len < raw_vks_buf.len() {
+            raw_vks_buf[raw_vks_len] = mouse::canonical_rebind_vk(k);
+            raw_vks_len += 1;
+        }
+    }
+    let raw_vks = &raw_vks_buf[..raw_vks_len];
     let anything = !keys.is_empty() || pad_buttons;
     let was_open = menu::is_open();
-    let taken = menu::input_with_keys(held, anything, &raw_vks);
-    let mut held_at_close = lock(&HELD_AT_CLOSE);
-    if was_open && !menu::is_open() {
+    let taken = menu::input_with_keys(held, anything, raw_vks);
+    let closing = was_open && !menu::is_open();
+    if closing {
+        let mut held_at_close = lock(&HELD_AT_CLOSE);
         held_at_close.0 = pads.map(|p| p.map_or(0, |p| p.buttons));
-        held_at_close.1.clone_from(&raw_vks);
+        held_at_close.1.clear();
+        held_at_close.1.extend_from_slice(raw_vks);
+        HELD_AT_CLOSE_ACTIVE.store(
+            held_at_close.0.iter().any(|&b| b != 0) || !held_at_close.1.is_empty(),
+            Ordering::Release,
+        );
+        if taken {
+            return (true, pads, keys);
+        }
+        keep_held_at_close(&mut pads, &mut keys, &mut held_at_close);
+        HELD_AT_CLOSE_ACTIVE.store(
+            held_at_close.0.iter().any(|&b| b != 0) || !held_at_close.1.is_empty(),
+            Ordering::Release,
+        );
+        return (false, pads, keys);
     }
     if taken {
         return (true, pads, keys);
     }
-    keep_held_at_close(&mut pads, &mut keys, &mut held_at_close);
+    if HELD_AT_CLOSE_ACTIVE.load(Ordering::Acquire) {
+        let mut held_at_close = lock(&HELD_AT_CLOSE);
+        keep_held_at_close(&mut pads, &mut keys, &mut held_at_close);
+        if held_at_close.0.iter().all(|&b| b == 0) && held_at_close.1.is_empty() {
+            HELD_AT_CLOSE_ACTIVE.store(false, Ordering::Release);
+        }
+    }
     (false, pads, keys)
 }
 
@@ -1707,7 +1737,16 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
-            super::placement::title_thread();
+            // Wave B.1 (Wall V2-19): keep 500 Hz input polling off title P-cores
+            // at Tier 3 `BELOW_NORMAL` / bulk E-core affinity.
+            super::placement::bulk_thread("gameinput");
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             let interval = poll_interval();
             loop {
                 std::thread::sleep(interval);

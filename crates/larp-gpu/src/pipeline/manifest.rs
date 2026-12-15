@@ -289,6 +289,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PROACTIVE_WAKE",
     "LARP_GPU_DETILE",
     "LARP_SLOW_SUBMIT_MS",
+    "LARP_HIRES_SLEEP",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [

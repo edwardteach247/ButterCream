@@ -247,9 +247,28 @@ pub fn use_console_timers() {
             );
         }
     }
-    // SAFETY: process-wide timer resolution request.
+    // SAFETY: process-wide timer resolution request (Wave B.1 / Wall V2-6: request
+    // 0.5 ms `NtSetTimerResolution(5000)` alongside `timeBeginPeriod(1)` so hot RAGE
+    // `Sleep(1)` polling loops don't overshoot to 1.5–1.8 ms).
     unsafe {
         timeBeginPeriod(1);
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
+        if !ntdll.is_null()
+            && let Some(proc) = GetProcAddress(ntdll, c"NtSetTimerResolution".as_ptr().cast::<u8>())
+        {
+            type NtSetTimerResolution = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+            let set_res: NtSetTimerResolution = std::mem::transmute(proc);
+            let mut actual: u32 = 0;
+            let status = set_res(5000, 1, &mut actual);
+            if status == 0 {
+                tracing::info!(
+                    requested_100ns = 5000,
+                    actual_100ns = actual,
+                    "timer resolution: 0.5 ms NtSetTimerResolution active"
+                );
+            }
+        }
     }
 }
 
