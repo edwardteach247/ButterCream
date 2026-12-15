@@ -46,6 +46,8 @@ param(
     [ValidateSet("CPU+GPU", "CPU", "CPU+GPU+Disk", "Light")]
     [string]$EtwProfile = "CPU+GPU",
     [switch]$NgfxUi,
+    [switch]$NgfxHotkey,
+    [int]$CaptureAfterFrames = 90,
     [switch]$TracyFine,
     [switch]$WddmMemTrace,
     [switch]$SkipZip,
@@ -1140,13 +1142,35 @@ public static class LarpWinShowBg {
         $wpix = Join-Path $runDir "capture.wpix"
         $durMs = [Math]::Max(100, $DurationSeconds * 1000)
         if ($PixCapture -eq "gpu") {
-            $pixArgs = "launch `"$exePath`" --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" take-capture --frames=3 save-capture `"$wpix`""
+            $env:LARP_PIX_CAPTURE_FRAME = "$CaptureAfterFrames"
+            $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(120, $DelaySeconds + $DurationSeconds)) -MenuOnly:$tourMode
+            $pixArgs = "launch `"$exePath`" --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" programmatic-capture save-capture `"$wpix`""
+            Write-Host "[buttercreme-profile] Launching under PIX GPU programmatic-capture (in-world frame $CaptureAfterFrames -> $wpix)..." -ForegroundColor Cyan
+            $oldEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & $inv.Tools.pixtool launch $exePath "--command-line=$($larpArgList -join ' ')" "--working-directory=$binDir" programmatic-capture save-capture $wpix 2>&1 | Tee-Object -FilePath $stderrLog
+            $ErrorActionPreference = $oldEap
         } else {
-            $pixArgs = "launch `"$exePath`" --timing --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" take-new-timing-capture `"$wpix`" --duration=$durMs"
+            $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+            Write-Host "[buttercreme-profile] Waiting for world entry before attaching PIX Timing Capture (${durMs} ms)..." -ForegroundColor Cyan
+            if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+                throw "larp.exe did not enter world before PIX timing capture."
+            }
+            if ($tourMode) {
+                Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 8s for initial city teleport..."
+                Start-Sleep -Seconds 8
+            } else {
+                Start-Sleep -Seconds 3
+                Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+            }
+            Write-Host "[buttercreme-profile] Attaching pixtool to PID $($proc.Id) for ${durMs} ms timing capture -> $wpix" -ForegroundColor Cyan
+            $oldEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & $inv.Tools.pixtool attach "$($proc.Id)" take-new-timing-capture $wpix "--duration=$durMs" 2>&1 | Tee-Object -FilePath (Join-Path $runDir "pixtool.log")
+            $ErrorActionPreference = $oldEap
+            try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+            try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
         }
-        Write-Host "[buttercreme-profile] Launching under PIX ($PixCapture capture, LARP_PIX=1, LARP_PIX_MARKERS=1): $pixArgs"
-        $proc = Start-Process -FilePath $inv.Tools.pixtool -ArgumentList $pixArgs -PassThru
-        $proc.WaitForExit()
         Write-Host "[buttercreme-profile] PIX capture saved to $wpix"
     }
     elseif ($selectedTool -eq "presentmon") {
@@ -1220,7 +1244,7 @@ public static class LarpWinShowBg {
         $sessionDir = Get-ChildItem -LiteralPath $uprofOut -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($sessionDir) {
             Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName)..."
-            & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff 25 --report-output $uprofOut 2>&1 | Out-Null
+            & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff 100 --report-output $uprofOut 2>&1 | Out-Null
             $uprofCsv = Get-ChildItem -LiteralPath $uprofOut -Recurse -Filter "*.csv" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
             if ($uprofCsv) {
                 Invoke-Analyzer @("--title", "AMD uProf $UProfConfig Profile ($Mode / $Label)", "--uprof-csv", $uprofCsv.FullName, "--out", $summaryMd)
@@ -1248,12 +1272,18 @@ public static class LarpWinShowBg {
                 "--dir", $binDir,
                 "--args", ($larpArgList -join " "),
                 "--output-dir", $runDir,
-                "--start-after-hotkey",
-                "--limit-to-frames", "2",
-                "--keep-going"
+                "--limit-to-frames", "2"
             )
-            Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (LARP_PIX_MARKERS=1)..." -ForegroundColor Cyan
-            Write-Host "  Press F11 in-world to capture a 2-frame GPU Trace into $runDir (or pass -NgfxUi for interactive GUI)." -ForegroundColor White
+            if ($NgfxHotkey) {
+                $ngfxArgs += @("--start-after-hotkey", "--keep-going")
+                Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (hotkey mode)..." -ForegroundColor Cyan
+                Write-Host "  Press F11 in-world to capture a 2-frame GPU Trace into $runDir." -ForegroundColor White
+            } else {
+                $delayMs = [Math]::Max(5000, $DelaySeconds * 1000)
+                $ngfxArgs += @("--start-after-ms", "$delayMs", "--trace-timeout", "180")
+                $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
+                Write-Host "[buttercreme-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 2 frames -> $runDir)..." -ForegroundColor Cyan
+            }
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
             & $inv.Tools.ngfx @ngfxArgs 2>&1 | Tee-Object -FilePath $stderrLog
@@ -1266,12 +1296,18 @@ public static class LarpWinShowBg {
             throw "RenderDoc (renderdoccmd.exe) is not installed. Expected under <WORKSPACE>\tools\renderdoc-1.47\."
         }
         $rdcPrefix = Join-Path $runDir "capture"
-        Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1)..." -ForegroundColor Cyan
-        Write-Host "  Press F12 or PrintScreen in-world to capture a frame -> ${rdcPrefix}_frame*.rdc" -ForegroundColor White
+        if ($CaptureAfterFrames -gt 0) {
+            $env:LARP_RENDERDOC_CAPTURE_FRAME = "$CaptureAfterFrames"
+            $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
+            Write-Host "[buttercreme-profile] Launching unattended RenderDoc capture (in-world frame $CaptureAfterFrames -> ${rdcPrefix}_frame*.rdc)..." -ForegroundColor Cyan
+        } else {
+            Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1)..." -ForegroundColor Cyan
+            Write-Host "  Press F12 or PrintScreen in-world to capture a frame -> ${rdcPrefix}_frame*.rdc" -ForegroundColor White
+        }
         $rdArgs = @("capture", "-d", $binDir, "-c", $rdcPrefix, "-w", $exePath, "run", $gameExe, "--execute") + $consoleArgs
         $oldEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & $inv.Tools.renderdoc @rdArgs
+        & $inv.Tools.renderdoc @rdArgs 2>&1 | Tee-Object -FilePath $stderrLog
         $ErrorActionPreference = $oldEap
         $qrd = Join-Path (Split-Path -Parent $inv.Tools.renderdoc) "qrenderdoc.exe"
         Write-Host "[buttercreme-profile] Captures saved under $runDir (inspect with $qrd)." -ForegroundColor Green

@@ -649,6 +649,20 @@ pub(crate) fn sent_at() -> Sending {
     SENT.take()
 }
 
+/// V3-1.0.6: Snapshots a real `Sending` timestamp + accumulated `WAITS[queue]`
+/// flags for out-of-band queue launches (such as `rt::buildq::launch`) so
+/// `landed()` attributes `Compute-wait-Gfx` / `Gfx-wait-Compute` properly
+/// instead of dumping async RT compute into `not read`.
+pub(crate) fn sending_now(queue: usize) -> Sending {
+    if !sums() {
+        return Sending::default();
+    }
+    match crate::host::host() {
+        Some(h) => Sending::now(h, queue),
+        None => Sending::default(),
+    }
+}
+
 /// In a submission's preparing on host queue `queue`, once the lists of
 /// the layer's own that run before its title list of place `run` (in the
 /// order they run) are recorded: those not placed yet are placed there.

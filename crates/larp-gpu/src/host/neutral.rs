@@ -97,8 +97,8 @@ pub(crate) fn make_neutral_texture(
         list.ResourceBarrier(&[transition(&made, D3D12_RESOURCE_STATE_COPY_DEST, NEUTRAL_SHADER_READ)]);
         list.Close()?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        direct_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-        direct_queue.Signal(&fence, 1)?;
+        super::queue_execute(direct_queue, &[Some(list.cast()?)]);
+        super::queue_signal(direct_queue, &fence, 1)?;
         fence.SetEventOnCompletion(1, HANDLE::default())?;
         Ok(made)
     }

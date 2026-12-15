@@ -188,6 +188,16 @@ def summarize_hitches(hitches: list[dict]) -> dict:
     return {"total_hitches": len(hitches), "by_culprit": ranked, "worst_15": worst}
 
 
+def filter_gameplay_frames(rows: list[tuple[int, int, int]], min_draws: int = 100) -> tuple[list[tuple[int, int, int]], int]:
+    """Exclude blank/fade loading frames (`draws < min_draws`) that spin at 900+ FPS
+    when occluded or in NullExec and inflate headline tour averages."""
+    gameplay = [r for r in rows if r[2] >= min_draws]
+    excluded = len(rows) - len(gameplay)
+    if gameplay:
+        return gameplay, excluded
+    return rows, 0
+
+
 def analyze_tour_v1(
     run_dir: Path,
     out_root: Path,
@@ -202,6 +212,7 @@ def analyze_tour_v1(
     mid_hitches: list[dict],
     error_lines: list[str],
     baseline_dir: str,
+    occluded_count: int = 0,
 ) -> int:
     def frames_in(lo: int, hi: int) -> list[tuple[int, int, int]]:
         if lo <= 0 or hi <= lo:
@@ -226,6 +237,11 @@ def analyze_tour_v1(
     all_steady_frames: list[tuple[int, int, int]] = []
     all_pan_frames: list[tuple[int, int, int]] = []
     all_tour_frames: list[tuple[int, int, int]] = []
+    raw_burst_frames: list[tuple[int, int, int]] = []
+    raw_steady_frames: list[tuple[int, int, int]] = []
+    raw_pan_frames: list[tuple[int, int, int]] = []
+    raw_tour_frames: list[tuple[int, int, int]] = []
+    total_excluded_fade = 0
     in_tour_hitches: list[dict] = []
     scene_reports: list[dict] = []
 
@@ -233,9 +249,17 @@ def analyze_tour_v1(
         bs, be = int(sc.get("streaming_burst_start_ms", 0)), int(sc.get("streaming_burst_end_ms", 0))
         ss, se = int(sc.get("steady_hold_start_ms", 0)), int(sc.get("steady_hold_end_ms", 0))
         ps, pe = int(sc.get("camera_pan_start_ms", 0)), int(sc.get("camera_pan_end_ms", 0))
-        bf = frames_in(bs, be)
-        sf = frames_in(ss, se)
-        pf = frames_in(ps, pe)
+        bf_raw = frames_in(bs, be)
+        sf_raw = frames_in(ss, se)
+        pf_raw = frames_in(ps, pe)
+        bf, ex_b = filter_gameplay_frames(bf_raw)
+        sf, ex_s = filter_gameplay_frames(sf_raw)
+        pf, ex_p = filter_gameplay_frames(pf_raw)
+        total_excluded_fade += ex_b + ex_s + ex_p
+        raw_burst_frames.extend(bf_raw)
+        raw_steady_frames.extend(sf_raw)
+        raw_pan_frames.extend(pf_raw)
+        raw_tour_frames.extend(bf_raw + sf_raw + pf_raw)
         all_burst_frames.extend(bf)
         all_steady_frames.extend(sf)
         all_pan_frames.extend(pf)
@@ -252,6 +276,8 @@ def analyze_tour_v1(
                 "streaming_burst": compute_frame_stats(bf),
                 "steady_hold": compute_frame_stats(sf),
                 "camera_pan": compute_frame_stats(pf),
+                "steady_hold_raw": compute_frame_stats(sf_raw),
+                "excluded_fade_frames": ex_b + ex_s + ex_p,
                 "ped_count": sc.get("ped_count", 0),
                 "ped_cap": sc.get("ped_cap", 0),
                 "veh_count": sc.get("veh_count", 0),
@@ -273,6 +299,10 @@ def analyze_tour_v1(
     steady_stats = compute_frame_stats(all_steady_frames)
     pan_stats = compute_frame_stats(all_pan_frames)
     overall_stats = compute_frame_stats(all_tour_frames)
+    raw_burst_stats = compute_frame_stats(raw_burst_frames)
+    raw_steady_stats = compute_frame_stats(raw_steady_frames)
+    raw_pan_stats = compute_frame_stats(raw_pan_frames)
+    raw_overall_stats = compute_frame_stats(raw_tour_frames)
     tour_lo = int(phases.get("tour_start_ms", 0))
     tour_hi = int(phases.get("tour_end_ms", 0))
     gpu_combined = gpu_stats_for(tour_lo, tour_hi)
@@ -280,6 +310,9 @@ def analyze_tour_v1(
 
     summary = {
         "schema": "tour-v1",
+        "min_gameplay_draws": 100,
+        "excluded_fade_frames": total_excluded_fade,
+        "occluded_count": occluded_count,
         "attribution": phases.get("attribution", "KLVS and Z-ROX"),
         "run_name": run_dir.name,
         "cycle": phases.get("cycle"),
@@ -296,6 +329,10 @@ def analyze_tour_v1(
         "motion": pan_stats,
         "streaming_burst": burst_stats,
         "combined": overall_stats,
+        "standing_raw": raw_steady_stats,
+        "motion_raw": raw_pan_stats,
+        "streaming_burst_raw": raw_burst_stats,
+        "combined_raw": raw_overall_stats,
         "scenes": scene_reports,
         "cpu_prep_avg_ms": round(sum(prep_list) / len(prep_list), 2) if prep_list else 0.0,
         "cpu_prep_max_ms": round(max(prep_list), 2) if prep_list else 0.0,
@@ -315,6 +352,40 @@ def analyze_tour_v1(
         bp = Path(baseline_dir) / "summary.json"
         if bp.exists():
             baseline_summary = json.loads(bp.read_text(encoding="utf-8"))
+            summary["baseline_run_name"] = baseline_summary.get("run_name", Path(baseline_dir).name)
+            summary["baseline_git_head"] = baseline_summary.get("git_head", "")
+            deltas = {}
+            for key in ("standing", "motion", "streaming_burst", "combined"):
+                cur = summary.get(key, {})
+                base = baseline_summary.get(key, {})
+                b_avg = float(base.get("avg_fps", 0.0))
+                c_avg = float(cur.get("avg_fps", 0.0))
+                b_1p = float(base.get("true_1pct_low_fps", 0.0))
+                c_1p = float(cur.get("true_1pct_low_fps", 0.0))
+                b_01 = float(base.get("true_01pct_low_fps", 0.0))
+                c_01 = float(cur.get("true_01pct_low_fps", 0.0))
+                deltas[key] = {
+                    "avg_fps": round(c_avg - b_avg, 2),
+                    "avg_fps_pct": round(((c_avg - b_avg) / b_avg * 100.0) if b_avg > 0 else 0.0, 2),
+                    "true_1pct_low_fps": round(c_1p - b_1p, 2),
+                    "true_01pct_low_fps": round(c_01 - b_01, 2),
+                    "p99_ms": round(float(cur.get("p99_ms", 0.0)) - float(base.get("p99_ms", 0.0)), 2),
+                    "worst_ms": round(float(cur.get("worst_ms", 0.0)) - float(base.get("worst_ms", 0.0)), 2),
+                    "hitches_50ms": int(cur.get("hitches_50ms", 0)) - int(base.get("hitches_50ms", 0)),
+                    "hitches_100ms": int(cur.get("hitches_100ms", 0)) - int(base.get("hitches_100ms", 0)),
+                }
+            deltas["cpu_prep_avg_ms"] = round(
+                float(summary.get("cpu_prep_avg_ms", 0.0)) - float(baseline_summary.get("cpu_prep_avg_ms", 0.0)), 2
+            )
+            deltas["ram_private_peak_mb"] = round(
+                float(summary.get("ram_private_peak_mb", 0.0)) - float(baseline_summary.get("ram_private_peak_mb", 0.0)), 1
+            )
+            deltas["peak_vram_mb"] = round(
+                float(summary.get("gpu_combined", {}).get("peak_vram_mb", 0.0))
+                - float(baseline_summary.get("gpu_combined", {}).get("peak_vram_mb", 0.0)),
+                1,
+            )
+            summary["deltas"] = deltas
 
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
@@ -333,6 +404,16 @@ def analyze_tour_v1(
         )
     if summary["hook_mean_us"] > 100:
         lines.append(f"- **WARNING:** Benchmark hook mean overhead `{summary['hook_mean_us']} us` exceeds 100 us target!")
+    if occluded_count > 0:
+        lines.append(
+            f"- **WARNING — `DXGI_STATUS_OCCLUDED` (`0x087A0001`) detected (`{occluded_count}`x):** "
+            f"Swapchain window was occluded/asleep during part of this run; raw averages may include unpaced blank fade frames. "
+            f"Headline rollups below filter strictly to gameplay frames (`draws >= 100`, excluded `{total_excluded_fade}` fade frames)."
+        )
+    elif total_excluded_fade > 0:
+        lines.append(
+            f"- **Fade Filter (`draws >= 100`):** Excluded `{total_excluded_fade}` blank/fade frames from headline Gameplay rollups (Raw totals shown alongside)."
+        )
 
     lines += [
         "",
@@ -342,10 +423,11 @@ def analyze_tour_v1(
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for title, st in [
-        ("All Steady Hold Combined", steady_stats),
-        ("All Camera Pan Combined", pan_stats),
-        ("All Streaming Burst Combined", burst_stats),
-        ("Overall Tour", overall_stats),
+        ("All Steady Hold (Gameplay `>=100d`)", steady_stats),
+        ("All Camera Pan (Gameplay `>=100d`)", pan_stats),
+        ("All Streaming Burst (Gameplay `>=100d`)", burst_stats),
+        ("Overall Tour (Gameplay `>=100d`)", overall_stats),
+        ("Overall Tour (Raw, all frames)", raw_overall_stats),
     ]:
         lines.append(
             f"| {title} | {st['frames']} | **{st['avg_fps']:.1f}** | {st['med_fps']:.1f} | "
@@ -403,14 +485,79 @@ def analyze_tour_v1(
         )
 
     if baseline_summary:
-        lines += ["", f"## Delta vs Baseline (`{baseline_summary['run_name']}`)", ""]
-        for key, label in [("standing", "All Steady"), ("motion", "All Pan"), ("combined", "Overall Tour")]:
+        b_name = baseline_summary.get("run_name", Path(baseline_dir).name)
+        b_git = baseline_summary.get("git_head", "?")
+        lines += [
+            "",
+            f"## Delta vs Baseline (`{b_name}`, commit `{b_git}` -> `{summary['git_head']}`)",
+            "",
+            "| Rollup | Avg FPS (Base -> After) | Delta Avg | 1% Low (Base -> After) | Delta 1% | 0.1% Low Delta | p99 ms Delta | >=50ms / >=100ms Delta |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for key, label in [
+            ("standing", "All Steady"),
+            ("motion", "All Pan"),
+            ("streaming_burst", "All Burst"),
+            ("combined", "Overall Tour"),
+        ]:
             cur = summary[key]
             base = baseline_summary.get(key, {})
-            d_avg = cur["avg_fps"] - base.get("avg_fps", 0.0)
-            d_1p = cur["true_1pct_low_fps"] - base.get("true_1pct_low_fps", 0.0)
-            d_01 = cur["true_01pct_low_fps"] - base.get("true_01pct_low_fps", 0.0)
-            lines.append(f"- **{label}:** Avg `{d_avg:+.1f} FPS` | 1% Low `{d_1p:+.1f} FPS` | 0.1% Low `{d_01:+.1f} FPS`")
+            b_avg, c_avg = float(base.get("avg_fps", 0.0)), float(cur.get("avg_fps", 0.0))
+            d_avg = c_avg - b_avg
+            pct_avg = (d_avg / b_avg * 100.0) if b_avg > 0 else 0.0
+            b_1p, c_1p = float(base.get("true_1pct_low_fps", 0.0)), float(cur.get("true_1pct_low_fps", 0.0))
+            d_1p = c_1p - b_1p
+            d_01 = float(cur.get("true_01pct_low_fps", 0.0)) - float(base.get("true_01pct_low_fps", 0.0))
+            d_p99 = float(cur.get("p99_ms", 0.0)) - float(base.get("p99_ms", 0.0))
+            d_h50 = int(cur.get("hitches_50ms", 0)) - int(base.get("hitches_50ms", 0))
+            d_h100 = int(cur.get("hitches_100ms", 0)) - int(base.get("hitches_100ms", 0))
+            lines.append(
+                f"| **{label}** | {b_avg:.1f} -> **{c_avg:.1f}** | `{d_avg:+.1f}` (`{pct_avg:+.1f}%`) | "
+                f"{b_1p:.1f} -> **{c_1p:.1f}** | `{d_1p:+.1f}` | `{d_01:+.1f}` | `{d_p99:+.1f} ms` | `{d_h50:+d}` / `{d_h100:+d}` |"
+            )
+
+        b_prep = float(baseline_summary.get("cpu_prep_avg_ms", 0.0))
+        c_prep = float(summary.get("cpu_prep_avg_ms", 0.0))
+        b_ram = float(baseline_summary.get("ram_private_peak_mb", 0.0))
+        c_ram = float(summary.get("ram_private_peak_mb", 0.0))
+        b_gpu = baseline_summary.get("gpu_combined", {})
+        c_gpu = summary.get("gpu_combined", {})
+        b_vram, c_vram = float(b_gpu.get("peak_vram_mb", 0.0)), float(c_gpu.get("peak_vram_mb", 0.0))
+        b_util, c_util = float(b_gpu.get("avg_util_pct", 0.0)), float(c_gpu.get("avg_util_pct", 0.0))
+        b_tot_h = int(baseline_summary.get("hitches_combined", {}).get("total_hitches", 0))
+        c_tot_h = int(summary.get("hitches_combined", {}).get("total_hitches", 0))
+        lines += [
+            "",
+            f"- **Subsystems:** CPU Prep `{b_prep:.2f} -> {c_prep:.2f} ms` (`{c_prep - b_prep:+.2f} ms`) | "
+            f"GPU Util `{b_util:.1f}% -> {c_util:.1f}%` (`{c_util - b_util:+.1f}%`) | "
+            f"Peak VRAM `{b_vram:.0f} -> {c_vram:.0f} MiB` (`{c_vram - b_vram:+.0f} MiB`) | "
+            f"Peak Private RAM `{b_ram:.0f} -> {c_ram:.0f} MB` (`{c_ram - b_ram:+.0f} MB`) | "
+            f"Tour Hitches `{b_tot_h} -> {c_tot_h}` (`{c_tot_h - b_tot_h:+d}`)",
+        ]
+
+        matched_scenes = [sc for sc in scene_reports if sc["scene_id"] in base_scenes]
+        if matched_scenes:
+            lines += [
+                "",
+                "### Per-Scene Delta vs Baseline",
+                "",
+                "| Scene | Steady Avg (Delta) | Steady 1% Low (Delta) | Pan Avg (Delta) | Pan 1% Low (Delta) |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ]
+            for sc in matched_scenes:
+                bs = base_scenes[sc["scene_id"]]
+                cs_st, bs_st = sc["steady_hold"], bs.get("steady_hold", {})
+                cs_pn, bs_pn = sc["camera_pan"], bs.get("camera_pan", {})
+                ds_avg = float(cs_st.get("avg_fps", 0.0)) - float(bs_st.get("avg_fps", 0.0))
+                ds_1p = float(cs_st.get("true_1pct_low_fps", 0.0)) - float(bs_st.get("true_1pct_low_fps", 0.0))
+                dp_avg = float(cs_pn.get("avg_fps", 0.0)) - float(bs_pn.get("avg_fps", 0.0))
+                dp_1p = float(cs_pn.get("true_1pct_low_fps", 0.0)) - float(bs_pn.get("true_1pct_low_fps", 0.0))
+                lines.append(
+                    f"| `{sc['scene_id']}` | {cs_st.get('avg_fps', 0.0):.1f} (`{ds_avg:+.1f}`) | "
+                    f"{cs_st.get('true_1pct_low_fps', 0.0):.1f} (`{ds_1p:+.1f}`) | "
+                    f"{cs_pn.get('avg_fps', 0.0):.1f} (`{dp_avg:+.1f}`) | "
+                    f"{cs_pn.get('true_1pct_low_fps', 0.0):.1f} (`{dp_1p:+.1f}`) |"
+                )
 
     hc = summary["hitches_combined"]
     if hc["total_hitches"] > 0:
@@ -507,6 +654,12 @@ def analyze_tour_v1(
 
     print("")
     print(f"=== BUTTERCREME TOUR SUMMARY (tour-v1): {run_dir.name} ===")
+    if occluded_count > 0:
+        print(f"  WARNING : DXGI_STATUS_OCCLUDED (0x087A0001) detected {occluded_count}x (excluded {total_excluded_fade} fade frames <100 draws)")
+    print(
+        f"  Gameplay: Overall {overall_stats['avg_fps']:.1f} FPS (Raw {raw_overall_stats['avg_fps']:.1f}, excl {total_excluded_fade} fade) | "
+        f"1% Low {overall_stats['true_1pct_low_fps']:.1f} FPS | 0.1% Low {overall_stats['true_01pct_low_fps']:.1f} FPS | p99 {overall_stats['p99_ms']:.1f} ms"
+    )
     print(
         f"  Steady  : Avg {steady_stats['avg_fps']:.1f} FPS | 1% Low {steady_stats['true_1pct_low_fps']:.1f} FPS | "
         f"0.1% Low {steady_stats['true_01pct_low_fps']:.1f} FPS | Worst {steady_stats['worst_ms']:.1f} ms"
@@ -519,6 +672,16 @@ def analyze_tour_v1(
         f"  Burst   : Avg {burst_stats['avg_fps']:.1f} FPS | 1% Low {burst_stats['true_1pct_low_fps']:.1f} FPS | "
         f"Hook mean/max: {summary['hook_mean_us']}/{summary['hook_max_us']} us"
     )
+    if baseline_summary:
+        d_comb = summary["deltas"]["combined"]
+        d_st = summary["deltas"]["standing"]
+        d_pn = summary["deltas"]["motion"]
+        print(
+            f"  Delta   : vs {summary['baseline_run_name']} -> "
+            f"Overall {d_comb['avg_fps']:+.1f} FPS ({d_comb['avg_fps_pct']:+.1f}%), 1% Low {d_comb['true_1pct_low_fps']:+.1f} | "
+            f"Steady {d_st['avg_fps']:+.1f} | Pan {d_pn['avg_fps']:+.1f} | "
+            f"Prep {summary['deltas']['cpu_prep_avg_ms']:+.2f} ms | VRAM {summary['deltas']['peak_vram_mb']:+.0f} MiB"
+        )
     print(f"  Report  : {run_dir / 'report.md'}")
     return 0
 
@@ -611,6 +774,7 @@ def main() -> int:
     slow_calls = collections.defaultdict(lambda: {"count": 0, "total_ms": 0.0, "max_ms": 0.0})
     mid_hitches: list[dict] = []
     error_lines: list[str] = []
+    occluded_count = 0
 
     log_path = run_dir / "buttercreme.log"
     if log_path.exists():
@@ -619,6 +783,8 @@ def main() -> int:
                 line = ANSI_RE.sub("", raw).strip()
                 if not line:
                     continue
+                if "0x087A0001" in line or "0x87a0001" in line.lower() or "DXGI_STATUS_OCCLUDED" in line:
+                    occluded_count += 1
                 if " ERROR " in line and len(error_lines) < 50:
                     error_lines.append(line[:280])
                 m = HOST_FPS_RE.search(line)
@@ -726,6 +892,7 @@ def main() -> int:
             mid_hitches,
             error_lines,
             args.baseline_dir,
+            occluded_count=occluded_count,
         )
 
     stand_stats = compute_frame_stats(stand_frames)
