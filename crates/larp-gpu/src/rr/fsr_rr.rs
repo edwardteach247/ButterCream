@@ -18,18 +18,20 @@
 //!    clean denoised HDR render-resolution texture for FSR upscaling.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::{DispatchParams, Guides, View};
-use crate::barriers::{record_textures, srv_to_uav_around};
+use crate::barriers::record_legacy_transitions;
 use crate::ffx::{self, Header, Library, Resource};
 use crate::host::HostList;
 
-const FFX_DENOISER_VERSION: u32 = (1 << 22) | (2 << 12) | 0; // 1.2.0
+const FFX_DENOISER_VERSION: u32 = (1 << 22) | (2 << 12) | 1; // 1.2.1
+const FFX_DENOISER_ENABLE_VALIDATION: u32 = 1 << 1;
 const FFX_DENOISER_SIGNAL_INDIRECT_DIFFUSE: u32 = 1 << 4;
 const FFX_DENOISER_SIGNAL_INDIRECT_SPECULAR: u32 = 1 << 5;
 const FFX_DENOISER_DISPATCH_RESET: u32 = 1 << 0;
@@ -37,6 +39,13 @@ const FFX_DENOISER_DISPATCH_NON_GAMMA_ALBEDO: u32 = 1 << 1;
 
 const FFX_DEPTH_INVERTED: u32 = 1 << 2;
 const GROUP: u32 = 8;
+/// Ring-buffered 256-byte constant buffer slots so in-flight frames never alias `PackCB`.
+const CB_SLOTS: usize = 8;
+const CB_STRIDE: usize = 256;
+/// Descriptors per frame: 13 for pack (7 SRV + 6 UAV) + 7 for compose (6 SRV + 1 UAV).
+const VIEWS: u32 = 20;
+const RING_SLOTS: usize = 6;
+const RING_MOST: usize = 48;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -126,8 +135,8 @@ struct DispatchIndirectSpecular {
 const PACK_HLSL: &str = r#"
 #define RS "CBV(b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=6))"
 cbuffer PackCB : register(b0) {
-    float4x4 inv_view;
-    float4x4 prev_view;
+    row_major float4x4 inv_view;
+    row_major float4x4 prev_view;
     uint width;
     uint height;
     float inv_scale_x;
@@ -217,8 +226,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 2u) != 0u) {
         float3 world_pos = mul(float4(view_pos, 1.0), inv_view).xyz;
         float3 prev_view_pos = mul(float4(world_pos, 1.0), prev_view).xyz;
-        depth_delta = abs(prev_view_pos.z) - lin_z;
+        depth_delta = prev_view_pos.z - lin_z;
         if (!isfinite(depth_delta)) depth_delta = 0.0;
+        else depth_delta = clamp(depth_delta, -far_plane, far_plane);
     }
     out_motion[px] = float4(mv, depth_delta, 0.0);
 
@@ -357,6 +367,7 @@ fn pipeline(device: &ID3D12Device) -> Result<&'static Pipeline, String> {
 }
 
 struct Targets {
+    size: [u32; 2],
     linear_depth: ID3D12Resource,
     motion: ID3D12Resource,
     normals: ID3D12Resource,
@@ -369,9 +380,36 @@ struct Targets {
     cb_upload: ID3D12Resource,
 }
 
+/// Ref-counted FidelityFX denoiser context held by both `STATE` and every in-flight `HostList`
+/// (`list.hold(Box::new(Arc::clone(&st.ctx)))`) so `ffxDestroyContext` runs only after the GPU
+/// retires every list referencing it (`27-cnf-kittygasm` `ac71639`).
+struct DenoiserCtx {
+    ctx: Mutex<ffx::Context>,
+    max_size: [u32; 2],
+}
+
+// SAFETY: `ffx::Context` is serialized through `ctx`'s mutex and destroyed only after GPU retirement.
+unsafe impl Send for DenoiserCtx {}
+unsafe impl Sync for DenoiserCtx {}
+
+impl Drop for DenoiserCtx {
+    fn drop(&mut self) {
+        let ctx = self.ctx.get_mut().unwrap_or_else(|e| e.into_inner());
+        if !ctx.is_null()
+            && let Some(api) = ffx::api(Library::Amd)
+        {
+            // SAFETY: valid FidelityFX denoiser context with no in-flight GPU work remaining.
+            let rc = unsafe { (api.destroy)(ctx, std::ptr::null()) };
+            if rc != ffx::OK {
+                tracing::warn!(rc, "AMD FSR Ray Regeneration: ffxDestroyContext returned non-OK");
+            }
+            *ctx = std::ptr::null_mut();
+        }
+    }
+}
+
 struct DenoiserState {
-    ctx: ffx::Context,
-    size: [u32; 2],
+    ctx: Arc<DenoiserCtx>,
     targets: Targets,
     frame_index: u32,
     last_cam_pos: [f32; 3],
@@ -379,35 +417,85 @@ struct DenoiserState {
     has_prev_view: bool,
 }
 
-impl Drop for DenoiserState {
-    fn drop(&mut self) {
-        if !self.ctx.is_null()
-            && let Some(api) = ffx::api(Library::Amd)
-        {
-            // SAFETY: valid FidelityFX denoiser context.
-            unsafe { (api.destroy)(&mut self.ctx, std::ptr::null()) };
-            self.ctx = std::ptr::null_mut();
-        }
-    }
-}
-
 // SAFETY: `DenoiserState` is accessed exclusively under `STATE`'s mutex.
 unsafe impl Send for DenoiserState {}
 
+struct HeapRing {
+    heap: ID3D12DescriptorHeap,
+    tokens: Vec<Arc<()>>,
+    next: usize,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded; slot selection is serialized under `HEAP_RING`.
+unsafe impl Send for HeapRing {}
+
+impl HeapRing {
+    fn new(device: &ID3D12Device, slots: usize) -> Result<Self, String> {
+        let heap = make_heap(device, VIEWS * slots as u32)?;
+        Ok(Self { heap, tokens: (0..slots).map(|_| Arc::new(())).collect(), next: 0 })
+    }
+
+    fn take(&mut self) -> Option<(ID3D12DescriptorHeap, usize, Arc<()>)> {
+        let len = self.tokens.len();
+        let slot = (0..len).map(|i| (self.next + i) % len).find(|&s| Arc::strong_count(&self.tokens[s]) == 1)?;
+        std::sync::atomic::fence(Ordering::Acquire);
+        self.next = (slot + 1) % len;
+        Some((self.heap.clone(), slot, self.tokens[slot].clone()))
+    }
+}
+
 static AVAILABLE: OnceLock<Result<String, String>> = OnceLock::new();
+static PROVIDER_VERSION: OnceLock<Option<(u64, String)>> = OnceLock::new();
 static STATE: Mutex<Option<DenoiserState>> = Mutex::new(None);
+static HEAP_RING: Mutex<Option<HeapRing>> = Mutex::new(None);
+static RUNTIME_WARNINGS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn denoiser_message(kind: u32, text: *const u16) {
+    let n = RUNTIME_WARNINGS.fetch_add(1, Ordering::Relaxed);
+    if text.is_null() || n >= 50 {
+        return;
+    }
+    let mut len = 0usize;
+    // SAFETY: FidelityFX passes a null-terminated UTF-16 string valid for the callback duration.
+    while unsafe { text.add(len).read() } != 0 {
+        len += 1;
+    }
+    // SAFETY: `len` valid UTF-16 code units measured above.
+    let msg = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) });
+    let level = if kind == 0 { "error" } else { "warning" };
+    tracing::warn!(level, "AMD FSR Ray Regeneration runtime: {}", msg.trim_end());
+}
+
+fn validation_enabled() -> bool {
+    std::env::var("LARP_FSR_RR_VALIDATION")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
 
 pub fn prepare() -> Result<String, String> {
     AVAILABLE
         .get_or_init(|| {
             let _ = ffx::prepare(Library::Amd);
-            if ffx::api(Library::Amd).is_none() {
+            let Some(api) = ffx::api(Library::Amd) else {
                 return Err("AMD FidelityFX loader not available".to_owned());
-            }
+            };
             let versions = ffx::versions(Library::Amd, ffx::CREATE_DENOISER);
             if versions.is_empty() {
                 return Err("amd_fidelityfx_denoiser_dx12.dll missing in bin\\fsr\\ (or GPU unsupported)".to_owned());
             }
+            let _ = PROVIDER_VERSION.set(versions.first().cloned());
+            let cfg = ffx::ConfigureGlobalDebug {
+                header: Header::new(ffx::CONFIGURE_GLOBALDEBUG),
+                effect_id: ffx::EFFECT_ID_DENOISER,
+                message: Some(denoiser_message),
+                debug_level: if validation_enabled() {
+                    ffx::GLOBALDEBUG_LEVEL_VERBOSE
+                } else {
+                    ffx::GLOBALDEBUG_LEVEL_WARNINGS
+                },
+            };
+            // SAFETY: global configure call (null context) with static callback pointer.
+            let _ = unsafe { (api.configure)(std::ptr::null_mut(), &cfg.header) };
             let names: Vec<&str> = versions.iter().map(|(_, n)| n.as_str()).collect();
             Ok(format!("AMD FidelityFX Ray Regeneration ready (versions: {})", names.join(", ")))
         })
@@ -427,8 +515,11 @@ pub fn unavailable_reason() -> String {
 }
 
 pub(super) fn release_targets() {
+    // Any in-flight HostList still holds `Arc<DenoiserCtx>` and `list.keep(res)` until GPU retirement.
     let old = STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(old);
+    let ring = HEAP_RING.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(ring);
 }
 
 const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -479,7 +570,7 @@ fn create_uav_tex(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 
 fn create_cb_upload(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
     let mut buf: Option<ID3D12Resource> = None;
-    // SAFETY: 256-byte aligned CBV upload buffer.
+    // SAFETY: 8 x 256-byte ring-buffered CBV upload buffer so in-flight frames never alias.
     unsafe {
         device
             .CreateCommittedResource(
@@ -487,7 +578,7 @@ fn create_cb_upload(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: 256,
+                    Width: (CB_SLOTS * CB_STRIDE) as u64,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -507,25 +598,10 @@ fn create_cb_upload(device: &ID3D12Device) -> Result<ID3D12Resource, String> {
     Ok(buf)
 }
 
-fn create_state(device: &ID3D12Device, size: [u32; 2]) -> Result<DenoiserState, String> {
-    let api = ffx::api(Library::Amd).ok_or("AMD FidelityFX API unavailable")?;
-    let mut backend = ffx::backend().ok_or("no host D3D12 device")?;
-    let mut desc = CreateDenoiser {
-        header: Header { kind: ffx::CREATE_DENOISER, next: &mut backend.header },
-        version: FFX_DENOISER_VERSION,
-        max_render_size: Dimensions2D { width: size[0], height: size[1] },
-        signal_flags: FFX_DENOISER_SIGNAL_INDIRECT_DIFFUSE | FFX_DENOISER_SIGNAL_INDIRECT_SPECULAR,
-        checkerboard_signal_flags: 0,
-        flags: 0,
-    };
-    let mut ctx: ffx::Context = std::ptr::null_mut();
-    // SAFETY: valid FidelityFX denoiser create chain.
-    let rc = unsafe { (api.create)(&mut ctx, &mut desc.header, std::ptr::null()) };
-    if rc != ffx::OK || ctx.is_null() {
-        return Err(format!("ffxCreateContext(DENOISER) failed ({rc})"));
-    }
+fn create_targets(device: &ID3D12Device, size: [u32; 2]) -> Result<Targets, String> {
     let f16 = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    let targets = Targets {
+    Ok(Targets {
+        size,
         linear_depth: create_uav_tex(device, size, DXGI_FORMAT_R32_FLOAT)?,
         motion: create_uav_tex(device, size, f16)?,
         normals: create_uav_tex(device, size, f16)?,
@@ -536,22 +612,45 @@ fn create_state(device: &ID3D12Device, size: [u32; 2]) -> Result<DenoiserState, 
         residual: create_uav_tex(device, size, f16)?,
         composed: create_uav_tex(device, size, f16)?,
         cb_upload: create_cb_upload(device)?,
+    })
+}
+
+fn create_ctx(max_size: [u32; 2]) -> Result<Arc<DenoiserCtx>, String> {
+    let api = ffx::api(Library::Amd).ok_or("AMD FidelityFX API unavailable")?;
+    if ffx::device_removed() {
+        return Err("host device removed".to_owned());
+    }
+    let mut backend = ffx::backend().ok_or("no host D3D12 device")?;
+    let mut override_ver = PROVIDER_VERSION.get().and_then(|v| v.as_ref()).map(|(id, _)| ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version_id: *id,
+    });
+    if let Some(ref mut ov) = override_ver {
+        backend.header.next = &mut ov.header;
+    }
+    let create_flags = if validation_enabled() { FFX_DENOISER_ENABLE_VALIDATION } else { 0 };
+    let mut desc = CreateDenoiser {
+        header: Header { kind: ffx::CREATE_DENOISER, next: &mut backend.header },
+        version: FFX_DENOISER_VERSION,
+        max_render_size: Dimensions2D { width: max_size[0], height: max_size[1] },
+        signal_flags: FFX_DENOISER_SIGNAL_INDIRECT_DIFFUSE | FFX_DENOISER_SIGNAL_INDIRECT_SPECULAR,
+        checkerboard_signal_flags: 0,
+        flags: create_flags,
     };
-    let running = ffx::provider(Library::Amd, &mut ctx);
+    let mut ctx: ffx::Context = std::ptr::null_mut();
+    // SAFETY: valid FidelityFX denoiser create chain.
+    let rc = unsafe { (api.create)(&mut ctx, &mut desc.header, std::ptr::null()) };
+    if rc != ffx::OK || ctx.is_null() {
+        return Err(format!("ffxCreateContext(DENOISER) failed ({rc})"));
+    }
+    let running = PROVIDER_VERSION.get().and_then(|v| v.as_ref()).map(|(_, name)| name.as_str()).unwrap_or("?");
     tracing::info!(
-        render = format_args!("{}x{}", size[0], size[1]),
-        provider = running.as_deref().unwrap_or("?"),
+        max_render = format_args!("{}x{}", max_size[0], max_size[1]),
+        provider = running,
+        validation = create_flags != 0,
         "AMD FSR Ray Regeneration: denoiser context created"
     );
-    Ok(DenoiserState {
-        ctx,
-        size,
-        targets,
-        frame_index: 0,
-        last_cam_pos: [0.0; 3],
-        prev_view_lh: [0.0; 16],
-        has_prev_view: false,
-    })
+    Ok(Arc::new(DenoiserCtx { ctx: Mutex::new(ctx), max_size }))
 }
 
 fn srv_format_for_depth(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
@@ -560,6 +659,21 @@ fn srv_format_for_depth(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
         DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
         DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_UNORM,
+        other => other,
+    }
+}
+
+fn srv_format_for_color(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt {
+        DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32G32B32A32_TYPELESS => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R32G32_TYPELESS => DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS => DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R8G8B8A8_TYPELESS => DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS => DXGI_FORMAT_B8G8R8A8_UNORM,
         other => other,
     }
 }
@@ -596,27 +710,74 @@ fn make_heap(device: &ID3D12Device, count: u32) -> Result<ID3D12DescriptorHeap, 
     }
 }
 
+/// Acquires a free 20-descriptor slot from the reusable shader-visible heap ring, keeping
+/// the slot's token on `list` until the GPU completes execution.
+fn views_slot(list: &HostList, device: &ID3D12Device) -> Result<(ID3D12DescriptorHeap, usize), String> {
+    let mut ring = HEAP_RING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = ring.as_mut()
+        && let Some((heap, slot, token)) = r.take()
+    {
+        list.hold(Box::new(token));
+        return Ok((heap, slot));
+    }
+    let slots = ring.as_ref().map_or(RING_SLOTS, |r| r.tokens.len() * 2);
+    if slots <= RING_MOST {
+        let r = ring.insert(HeapRing::new(device, slots)?);
+        if let Some((heap, slot, token)) = r.take() {
+            list.hold(Box::new(token));
+            return Ok((heap, slot));
+        }
+    }
+    Ok((make_heap(device, VIEWS)?, 0))
+}
+
 /// Denoises `p.colour` at render resolution using AMD FSR Ray Regeneration and returns the
 /// denoised HDR texture (in `ALL_SHADER_RESOURCE` state) to feed directly into FSR upscaling.
 pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) -> Result<ID3D12Resource, String> {
     if !available() {
         return Err(unavailable_reason());
     }
+    if p.render[0] == 0 || p.render[1] == 0 {
+        return Err("render size is zero".to_owned());
+    }
+    if ffx::device_removed() {
+        return Err("host device removed".to_owned());
+    }
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let api = ffx::api(Library::Amd).ok_or("AMD FidelityFX API unavailable")?;
     let pipe = pipeline(&host.device)?;
 
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    let needs_recreate = guard.as_ref().is_none_or(|s| s.size != p.render);
-    if needs_recreate {
-        // Drop old context before creating new one so VRAM does not spike 2x.
-        drop(guard.take());
-        *guard = Some(create_state(&host.device, p.render)?);
+    let need_max = [p.render[0].max(p.upscale[0]), p.render[1].max(p.upscale[1])];
+    let mut render_changed = false;
+    let needs_new_ctx = guard
+        .as_ref()
+        .is_none_or(|s| p.render[0] > s.ctx.max_size[0] || p.render[1] > s.ctx.max_size[1]);
+    if needs_new_ctx {
+        let ctx = create_ctx(need_max)?;
+        let targets = create_targets(&host.device, p.render)?;
+        *guard = Some(DenoiserState {
+            ctx,
+            targets,
+            frame_index: 0,
+            last_cam_pos: [0.0; 3],
+            prev_view_lh: [0.0; 16],
+            has_prev_view: false,
+        });
+        render_changed = true;
+    } else if let Some(st) = guard.as_mut()
+        && st.targets.size != p.render
+    {
+        st.targets = create_targets(&host.device, p.render)?;
+        render_changed = true;
     }
     let st = guard.as_mut().unwrap();
 
-    let reset = p.reset || super::switching(true) || !st.has_prev_view;
-    let aspect = if p.render[1] > 0 { p.render[0] as f32 / p.render[1] as f32 } else { 16.0 / 9.0 };
+    // Keep the FidelityFX context alive until this command list finishes on the GPU.
+    list.hold(Box::new(Arc::clone(&st.ctx)));
+
+    let reset = p.reset || render_changed || super::switching(true) || !st.has_prev_view;
+    let aspect = p.render[0] as f32 / p.render[1] as f32;
     let near = if p.planes[0].is_finite() && p.planes[0] > 1e-4 { p.planes[0] } else { 0.1 };
     let far = if p.planes[1].is_finite() && p.planes[1] > near + 1.0 { p.planes[1].min(100_000.0) } else { 10_000.0 };
     let fov = p.fov.clamp(0.05, std::f32::consts::PI - 0.05);
@@ -665,19 +826,24 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
             | (u32::from(guides.hit.is_some()) << 2),
         _pad: 0.0,
     };
-    // SAFETY: 256-byte upload buffer kept alive by `list.keep`.
+    let cb_slot = (st.frame_index as usize) % CB_SLOTS;
+    let cb_offset = cb_slot * CB_STRIDE;
+    let cb_gpu_va = unsafe { st.targets.cb_upload.GetGPUVirtualAddress() } + cb_offset as u64;
+    // SAFETY: `cb_upload` is `CB_SLOTS * CB_STRIDE` bytes, kept alive by `list.keep`.
     unsafe {
         let mut mapped = std::ptr::null_mut();
+        let read_none = D3D12_RANGE { Begin: 0, End: 0 };
         st.targets
             .cb_upload
-            .Map(0, None, Some(&mut mapped))
+            .Map(0, Some(&read_none), Some(&mut mapped))
             .map_err(|e| format!("FSR-RR CB map: {e}"))?;
-        std::ptr::copy_nonoverlapping(&cb as *const PackConstants as *const u8, mapped as *mut u8, std::mem::size_of::<PackConstants>());
-        st.targets.cb_upload.Unmap(0, None);
+        let dst = (mapped as *mut u8).add(cb_offset);
+        std::ptr::copy_nonoverlapping(&cb as *const PackConstants as *const u8, dst, std::mem::size_of::<PackConstants>());
+        let written = D3D12_RANGE { Begin: cb_offset, End: cb_offset + std::mem::size_of::<PackConstants>() };
+        st.targets.cb_upload.Unmap(0, Some(&written));
     }
 
-    // 13 descriptors for pack (7 SRV + 6 UAV) + 7 descriptors for compose (6 SRV + 1 UAV) = 20.
-    let heap = make_heap(&host.device, 20)?;
+    let (heap, slot) = views_slot(list, &host.device)?;
     let srv_desc = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -694,18 +860,26 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
 
     let (pack_table, comp_table) = unsafe {
         let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
-        let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-        let gpu_base = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+        let slot_bytes = slot * VIEWS as usize * step;
+        let cpu_base = heap.GetCPUDescriptorHandleForHeapStart().ptr + slot_bytes;
+        let gpu_base = heap.GetGPUDescriptorHandleForHeapStart().ptr + slot_bytes as u64;
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base + i * step };
 
+        let colour_fmt = srv_format_for_color(p.colour.GetDesc().Format);
+        let depth_fmt = srv_format_for_depth(p.depth.GetDesc().Format);
+        let motion_fmt = srv_format_for_color(p.motion.GetDesc().Format);
+        let albedo_fmt = srv_format_for_color(guides.albedo.GetDesc().Format);
+        let spec_fmt = srv_format_for_color(guides.specular.GetDesc().Format);
+        let norm_fmt = srv_format_for_color(guides.normals.GetDesc().Format);
+
         // Pack SRVs (0..7)
-        host.device.CreateShaderResourceView(p.colour, Some(&srv_desc(p.colour.GetDesc().Format)), at(0));
-        host.device.CreateShaderResourceView(p.depth, Some(&srv_desc(srv_format_for_depth(p.depth.GetDesc().Format))), at(1));
-        host.device.CreateShaderResourceView(p.motion, Some(&srv_desc(p.motion.GetDesc().Format)), at(2));
-        host.device.CreateShaderResourceView(&guides.albedo, Some(&srv_desc(guides.albedo.GetDesc().Format)), at(3));
-        host.device.CreateShaderResourceView(&guides.specular, Some(&srv_desc(guides.specular.GetDesc().Format)), at(4));
-        host.device.CreateShaderResourceView(&guides.normals, Some(&srv_desc(guides.normals.GetDesc().Format)), at(5));
-        let hit_fmt = guides.hit.as_ref().map_or(DXGI_FORMAT_R16_FLOAT, |h| h.GetDesc().Format);
+        host.device.CreateShaderResourceView(p.colour, Some(&srv_desc(colour_fmt)), at(0));
+        host.device.CreateShaderResourceView(p.depth, Some(&srv_desc(depth_fmt)), at(1));
+        host.device.CreateShaderResourceView(p.motion, Some(&srv_desc(motion_fmt)), at(2));
+        host.device.CreateShaderResourceView(&guides.albedo, Some(&srv_desc(albedo_fmt)), at(3));
+        host.device.CreateShaderResourceView(&guides.specular, Some(&srv_desc(spec_fmt)), at(4));
+        host.device.CreateShaderResourceView(&guides.normals, Some(&srv_desc(norm_fmt)), at(5));
+        let hit_fmt = guides.hit.as_ref().map_or(DXGI_FORMAT_R16_FLOAT, |h| srv_format_for_color(h.GetDesc().Format));
         host.device.CreateShaderResourceView(guides.hit.as_ref(), Some(&srv_desc(hit_fmt)), at(6));
 
         // Pack UAVs (7..13)
@@ -719,10 +893,10 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
         // Compose SRVs (13..19) + UAV (19)
         host.device.CreateShaderResourceView(&st.targets.spec_out, Some(&srv_desc(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(13));
         host.device.CreateShaderResourceView(&st.targets.diff_out, Some(&srv_desc(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(14));
-        host.device.CreateShaderResourceView(&guides.specular, Some(&srv_desc(guides.specular.GetDesc().Format)), at(15));
-        host.device.CreateShaderResourceView(&guides.albedo, Some(&srv_desc(guides.albedo.GetDesc().Format)), at(16));
+        host.device.CreateShaderResourceView(&guides.specular, Some(&srv_desc(spec_fmt)), at(15));
+        host.device.CreateShaderResourceView(&guides.albedo, Some(&srv_desc(albedo_fmt)), at(16));
         host.device.CreateShaderResourceView(&st.targets.residual, Some(&srv_desc(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(17));
-        host.device.CreateShaderResourceView(p.colour, Some(&srv_desc(p.colour.GetDesc().Format)), at(18));
+        host.device.CreateShaderResourceView(p.colour, Some(&srv_desc(colour_fmt)), at(18));
         host.device.CreateUnorderedAccessView(&st.targets.composed, None, Some(&uav_desc(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(19));
 
         (
@@ -751,7 +925,7 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
     let gx = p.render[0].div_ceil(GROUP);
     let gy = p.render[1].div_ceil(GROUP);
 
-    // 1. Pack compute pass
+    // 1. Pack compute pass (pure legacy ResourceBarrier so FidelityFX never sees enhanced/legacy mixing).
     let pack_outs = [
         &st.targets.linear_depth,
         &st.targets.motion,
@@ -760,28 +934,41 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
         &st.targets.diff_in,
         &st.targets.residual,
     ];
-    let (to_uav, to_srv): (Vec<_>, Vec<_>) = pack_outs.iter().map(|t| srv_to_uav_around(t)).map(|[a, b]| (a, b)).unzip();
-    record_textures(&list.list, &to_uav);
+    record_legacy_transitions(
+        &list.list,
+        &pack_outs,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
     // SAFETY: valid open command list, root signature, PSO, CBV, descriptor table.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
         list.list.SetComputeRootSignature(&pipe.pack_root);
         list.list.SetPipelineState(&pipe.pack_pso);
-        list.list.SetComputeRootConstantBufferView(0, st.targets.cb_upload.GetGPUVirtualAddress());
+        list.list.SetComputeRootConstantBufferView(0, cb_gpu_va);
         list.list.SetComputeRootDescriptorTable(1, pack_table);
         list.list.Dispatch(gx, gy, 1);
     }
-    record_textures(&list.list, &to_srv);
+    record_legacy_transitions(
+        &list.list,
+        &pack_outs,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    );
 
-    // 2. AMD FidelityFX Ray Regeneration dispatch
-    let [spec_to_uav, spec_to_srv] = srv_to_uav_around(&st.targets.spec_out);
-    let [diff_to_uav, diff_to_srv] = srv_to_uav_around(&st.targets.diff_out);
-    record_textures(&list.list, &[spec_to_uav, diff_to_uav]);
+    // 2. AMD FidelityFX Ray Regeneration dispatch.
+    let denoise_outs = [&st.targets.spec_out, &st.targets.diff_out];
+    record_legacy_transitions(
+        &list.list,
+        &denoise_outs,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
 
     let mut diff_desc = DispatchIndirectDiffuse {
         header: Header::new(ffx::DISPATCH_DENOISER_INDIRECT_DIFFUSE),
         signal: DenoiserSignal {
-            input: ffx::resource(&st.targets.diff_in, ffx::STATE_COMPUTE_READ),
+            input: ffx::resource(&st.targets.diff_in, ffx::STATE_PIXEL_COMPUTE_READ),
             output: ffx::resource(&st.targets.diff_out, ffx::STATE_UNORDERED_ACCESS),
             checkerboard_origin: 0,
         },
@@ -789,26 +976,25 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
     let mut spec_desc = DispatchIndirectSpecular {
         header: Header { kind: ffx::DISPATCH_DENOISER_INDIRECT_SPECULAR, next: &mut diff_desc.header },
         signal: DenoiserSignal {
-            input: ffx::resource(&st.targets.spec_in, ffx::STATE_COMPUTE_READ),
+            input: ffx::resource(&st.targets.spec_in, ffx::STATE_PIXEL_COMPUTE_READ),
             output: ffx::resource(&st.targets.spec_out, ffx::STATE_UNORDERED_ACCESS),
             checkerboard_origin: 0,
         },
     };
-    let mv_scale_x = if p.render[0] > 0 { p.vectors_scale[0] / p.render[0] as f32 } else { 1.0 };
-    let mv_scale_y = if p.render[1] > 0 { p.vectors_scale[1] / p.render[1] as f32 } else { 1.0 };
-    let jitter_ndc_x = if p.render[0] > 0 { 2.0 * p.jitter[0] / p.render[0] as f32 } else { 0.0 };
-    let jitter_ndc_y = if p.render[1] > 0 { -2.0 * p.jitter[1] / p.render[1] as f32 } else { 0.0 };
+    let mv_scale_x = p.vectors_scale[0] / p.render[0] as f32;
+    let mv_scale_y = p.vectors_scale[1] / p.render[1] as f32;
 
     let dispatch = DispatchDenoiser {
         header: Header { kind: ffx::DISPATCH_DENOISER, next: &mut spec_desc.header },
         command_list: list.list.as_raw(),
-        linear_depth: ffx::resource(&st.targets.linear_depth, ffx::STATE_COMPUTE_READ),
-        motion_vectors: ffx::resource(&st.targets.motion, ffx::STATE_COMPUTE_READ),
-        normals: ffx::resource(&st.targets.normals, ffx::STATE_COMPUTE_READ),
-        specular_albedo: ffx::resource(&guides.specular, ffx::STATE_COMPUTE_READ),
-        diffuse_albedo: ffx::resource(&guides.albedo, ffx::STATE_COMPUTE_READ),
+        linear_depth: ffx::resource(&st.targets.linear_depth, ffx::STATE_PIXEL_COMPUTE_READ),
+        motion_vectors: ffx::resource(&st.targets.motion, ffx::STATE_PIXEL_COMPUTE_READ),
+        normals: ffx::resource(&st.targets.normals, ffx::STATE_PIXEL_COMPUTE_READ),
+        specular_albedo: ffx::resource(&guides.specular, ffx::STATE_PIXEL_COMPUTE_READ),
+        diffuse_albedo: ffx::resource(&guides.albedo, ffx::STATE_PIXEL_COMPUTE_READ),
         motion_vector_scale: FloatCoords3D { x: mv_scale_x, y: mv_scale_y, z: 1.0 },
-        jitter_offsets: FloatCoords2D { x: jitter_ndc_x, y: jitter_ndc_y },
+        // Per ffx_denoiser.h: subpixel jitter offset is expressed in screen pixels.
+        jitter_offsets: FloatCoords2D { x: p.jitter[0], y: p.jitter[1] },
         camera_position_delta: FloatCoords3D { x: cam_delta[0], y: cam_delta[1], z: cam_delta[2] },
         view: Matrix4x4 { data: view_lh },
         projection: Matrix4x4 { data: proj_lh },
@@ -818,17 +1004,30 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
         flags: FFX_DENOISER_DISPATCH_NON_GAMMA_ALBEDO | if reset { FFX_DENOISER_DISPATCH_RESET } else { 0 },
     };
 
-    // SAFETY: live FidelityFX denoiser context, open command list, chained dispatch descriptors.
-    let rc = unsafe { (api.dispatch)(&mut st.ctx, &dispatch.header) };
-    record_textures(&list.list, &[spec_to_srv, diff_to_srv]);
+    let rc = {
+        let mut ctx_guard = st.ctx.ctx.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: live FidelityFX denoiser context held by `list.hold`, open command list, chained descriptors.
+        unsafe { (api.dispatch)(&mut *ctx_guard, &dispatch.header) }
+    };
+    record_legacy_transitions(
+        &list.list,
+        &denoise_outs,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    );
     if rc != ffx::OK {
         return Err(format!("ffxDispatch(DENOISER) failed ({rc})"));
     }
 
-    // 3. Compose compute pass -> denoised HDR color texture
-    let [comp_to_uav, comp_to_srv] = srv_to_uav_around(&st.targets.composed);
+    // 3. Compose compute pass -> denoised HDR color texture in ALL_SHADER_RESOURCE.
+    let comp_outs = [&st.targets.composed];
     let comp_consts: [u32; 4] = [p.render[0], p.render[1], 0.12f32.to_bits(), 0];
-    record_textures(&list.list, &[comp_to_uav]);
+    record_legacy_transitions(
+        &list.list,
+        &comp_outs,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
     // SAFETY: rebind descriptor heap (FidelityFX dispatch changed it), root signature, PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap)]);
@@ -838,7 +1037,12 @@ pub(crate) fn denoise(list: &HostList, p: &DispatchParams<'_>, guides: &Guides) 
         list.list.SetComputeRootDescriptorTable(1, comp_table);
         list.list.Dispatch(gx, gy, 1);
     }
-    record_textures(&list.list, &[comp_to_srv]);
+    record_legacy_transitions(
+        &list.list,
+        &comp_outs,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    );
 
     st.frame_index = st.frame_index.wrapping_add(1);
     st.last_cam_pos = cam_pos;
@@ -853,12 +1057,29 @@ mod tests {
 
     #[test]
     fn fsr_rr_hlsl_shaders_compile_under_fxc() {
+        assert!(PACK_HLSL.contains("row_major float4x4 inv_view"));
+        assert!(PACK_HLSL.contains("row_major float4x4 prev_view"));
         let pack = crate::host::compile(PACK_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("FSR-RR pack HLSL must compile under cs_5_1");
         let comp = crate::host::compile(COMPOSE_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("FSR-RR compose HLSL must compile under cs_5_1");
         assert!(!pack.is_empty());
         assert!(!comp.is_empty());
+    }
+
+    #[test]
+    fn ffx_denoiser_abi_matches_sdk_1_2_1() {
+        assert_eq!(FFX_DENOISER_VERSION, (1 << 22) | (2 << 12) | 1);
+        assert_eq!(std::mem::size_of::<CreateDenoiser>(), 40);
+        assert_eq!(std::mem::size_of::<DenoiserSignal>(), 104);
+        assert_eq!(std::mem::size_of::<DispatchDenoiser>(), 448);
+        assert_eq!(std::mem::size_of::<DispatchIndirectDiffuse>(), 120);
+        assert_eq!(std::mem::size_of::<DispatchIndirectSpecular>(), 120);
+        assert_eq!(std::mem::size_of::<ffx::ConfigureGlobalDebug>(), 40);
+        assert!(std::mem::size_of::<PackConstants>() <= CB_STRIDE);
+        assert_eq!(srv_format_for_color(DXGI_FORMAT_R16G16B16A16_TYPELESS), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert_eq!(srv_format_for_color(DXGI_FORMAT_R16G16_TYPELESS), DXGI_FORMAT_R16G16_FLOAT);
+        assert_eq!(srv_format_for_depth(DXGI_FORMAT_D32_FLOAT), DXGI_FORMAT_R32_FLOAT);
     }
 
     #[test]

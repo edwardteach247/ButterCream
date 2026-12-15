@@ -743,11 +743,31 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
+        // `LARP_VIEW_HEAP=<n|portable>`: override host shader-visible view heap limit.
+        // Default to `PORTABLE_VIEWS` (1,000,000) unless explicitly asked for more (`42-yotikz`
+        // `4ed99b6`): NVIDIA already uses 1,000,000, and RX 9060 XT drew black textures on the
+        // 2,097,152 heap. Zero shader-cache change on NVIDIA!
+        let env_raw = std::env::var("LARP_VIEW_HEAP").ok();
+        let asked = env_raw.as_deref().map(str::trim).and_then(|v| {
+            if v.eq_ignore_ascii_case("portable") {
+                Some(PORTABLE_VIEWS)
+            } else if v.eq_ignore_ascii_case("uncapped") || v.eq_ignore_ascii_case("wide") {
+                Some(UNCAPPED_VIEWS)
+            } else {
+                v.parse::<u32>().ok()
+            }
+        });
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
+        let views = match asked {
+            Some(n) => {
+                let most = n.clamp(PORTABLE_VIEWS, UNCAPPED_VIEWS);
+                if most > PORTABLE_VIEWS && missing_wide_variants == 0 && fits(most) {
+                    most
+                } else {
+                    PORTABLE_VIEWS
+                }
+            }
+            None => PORTABLE_VIEWS,
         };
         tracing::info!(
             views,
@@ -3692,7 +3712,7 @@ impl HostHeap {
                 // lets the lock go.
                 let found_tex = found.take();
                 let found_was_ok = found_tex.is_ok();
-                let event = make_event_found(self.cpu(index), found_tex);
+                let event = make_event_found(self.cpu(index), found_tex, true);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -3870,7 +3890,7 @@ impl HostHeap {
             n::clear();
             n::path(n::PATH_WRITTEN);
         }
-        let event = make_event_found_ref(self.cpu(index), &item.found);
+        let event = make_event_found_ref(self.cpu(index), &item.found, true);
         let mut final_made = item.key;
         match (&event, item.making) {
             (None, _) => {
@@ -5787,7 +5807,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, crate::texevents::lookup(view), false)
 }
 
 /// Count of registry textures synchronously created inside `make_event_found`
@@ -5799,11 +5819,12 @@ pub(crate) fn slot_textures_created() -> u64 {
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
-/// (`crate::texevents` `lookup`; a title slot's making: what
+/// (`crate::texevents` `lookup`; a title slot's making, `judged`: what
 /// `crate::texevents::hold` judged), borrowing `found` without cloning COM refs.
 fn make_event_found_ref<'a>(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: &'a Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    judged: bool,
 ) -> Option<(&'a ID3D12Resource, &'a std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
     let (hosted, words) = match found {
@@ -5841,20 +5862,97 @@ fn make_event_found_ref<'a>(
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    // View-age accounting (`17-revive` `ad98511` / `larpcity/larp#5655`; unwatched on native Windows).
+    if crate::texevents::view_age_watched() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        let stamp = match hosted.view_note(words) {
+            Some(crate::texevents::ViewNote::Made(stamp)) => Some(stamp),
+            Some(crate::texevents::ViewNote::NoView) | None => None,
+        };
+        if stamp.is_none() {
+            hosted.view_noted(words, crate::texevents::ViewNote::Made(started));
+        }
+        if judged {
+            let age = if finished >= started {
+                2
+            } else if stamp.is_some_and(|s| finished >= s) {
+                0
+            } else {
+                1
+            };
+            crate::texevents::VIEW_AGES[age].fetch_add(1, Relaxed);
+        } else if stamp.is_none() {
+            crate::texevents::VIEWS_BY_LISTS.fetch_add(1, Relaxed);
+        }
+    }
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((texture, hosted))
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
-/// (`crate::texevents` `lookup`; a title slot's making: what
+/// (`crate::texevents` `lookup`; a title slot's making, `judged`: what
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
+    judged: bool,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    let (texture, hosted) = make_event_found_ref(at, &found)?;
+    let (texture, hosted) = make_event_found_ref(at, &found, judged)?;
     Some((Some(texture.clone()), hosted.clone()))
 }
+
+/// Pre-creates a streamed texture's SRV in a non-shader-visible 1-slot scratch
+/// heap (`17-revive` `ad98511` / `larpcity/larp#5655`) so vkd3d-proton caches
+/// the underlying VkImageView before any title descriptor slot exposes it.
+pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
+    struct Scratch(ID3D12DescriptorHeap);
+    // SAFETY: D3D12 heaps are free-threaded; the slot is written under the lock.
+    unsafe impl Send for Scratch {}
+    static SCRATCH: std::sync::Mutex<Option<Scratch>> = std::sync::Mutex::new(None);
+    use crate::texevents::ViewNote;
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let Some(texture) = hosted.texture(by) else {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    };
+    let mut desc = srv_desc(words);
+    let tex_desc = hosted.desc();
+    if !fits_desc(tex_desc, Some(&mut desc.Format), false, &[]) || !in_texture_desc(tex_desc, &view_words(&desc), 4, false) {
+        hosted.view_noted(words, ViewNote::NoView);
+        return;
+    }
+    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
+        return;
+    }
+    if scratch.is_none() {
+        // SAFETY: plain non-shader-visible heap of one view.
+        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        };
+        let Ok(heap) = heap else { return };
+        *scratch = Some(Scratch(heap));
+    }
+    let Some(Scratch(heap)) = scratch.as_ref() else { return };
+    // SAFETY: a live texture and the scratch heap's one slot, under its lock.
+    unsafe {
+        host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+    }
+    hosted.view_noted(words, ViewNote::Made(crate::host::started()));
+    PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Views made ahead by [`preview`].
+pub(crate) static PREVIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// A shader view of a texture the title placed in memory itself, as a view
 /// of the resource made for that memory (on first use); one in another

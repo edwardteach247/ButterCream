@@ -222,7 +222,11 @@ fn key_of(d: u64) -> Result<Keyed, usize> {
     let mut places = Hasher::new(3);
     k.word(u64::from(h.flags));
     k.word(u64::from(h.count));
-    for i in 0..u64::from(h.count.min(super::MOST_GEOMETRIES)) {
+    let n = super::committed_array_cap(h.descs, h.count, 56) as u64;
+    if n < u64::from(h.count) {
+        return Err(W_UNREADABLE);
+    }
+    for i in 0..n {
         let g = h.descs + i * 56;
         let mut raw = super::read::<[u64; 7]>(g).ok_or(W_UNREADABLE)?;
         let desc = super::describe(g, 0).map_err(|_| W_UNREADABLE)?;

@@ -36,7 +36,14 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: chained to an effect's creation, pins it to one version id of [`versions`].
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
+/// `FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG` (`ffxConfigureDescGlobalDebug`).
+pub const CONFIGURE_GLOBALDEBUG: u64 = 7;
+pub const EFFECT_ID_DENOISER: u64 = 0x0005_0000;
+pub const GLOBALDEBUG_LEVEL_WARNINGS: u32 = 2;
+pub const GLOBALDEBUG_LEVEL_VERBOSE: u32 = 0x0fff_ffff;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
 pub const DISPATCH_UPSCALE: u64 = 0x0001_0001;
@@ -62,9 +69,26 @@ pub const QUERY_DENOISER_GPU_MEMORY_USAGE: u64 = 0x0005_0082;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
+pub const STATE_COMMON: u32 = 1 << 0;
 pub const STATE_UNORDERED_ACCESS: u32 = 1 << 1;
 pub const STATE_COMPUTE_READ: u32 = 1 << 2;
 pub const STATE_PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+
+/// `ffxOverrideVersion`: chained to context creation to select a specific provider version id.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
+/// `ffxConfigureDescGlobalDebug`: installs a per-effect message callback.
+#[repr(C)]
+pub struct ConfigureGlobalDebug {
+    pub header: Header,
+    pub effect_id: u64,
+    pub message: Option<unsafe extern "C" fn(u32, *const u16)>,
+    pub debug_level: u32,
+}
 
 /// `FfxApiResourceDescription`.
 #[repr(C)]
@@ -301,10 +325,22 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
+/// Whether the host D3D12 device has already been removed (`01-vodka` `a99e7d9`).
+pub fn device_removed() -> bool {
+    crate::host::host().is_some_and(|h| {
+        // SAFETY: plain status query on the live host device.
+        unsafe { h.device.GetDeviceRemovedReason() }.is_err()
+    })
+}
+
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+    // Discovery enters the provider twice; device loss can occur before or between queries.
+    if device_removed() {
+        return Vec::new();
+    }
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
@@ -315,7 +351,7 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         names: std::ptr::null_mut(),
     };
     // SAFETY: the runtime's query with no context; it writes the count.
-    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 {
+    if unsafe { (api.query)(std::ptr::null_mut(), &mut q.header) } != OK || count == 0 || device_removed() {
         return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
@@ -446,13 +482,25 @@ fn stage_fsr4_int8(amd_folder: &str) -> Option<String> {
     }
 }
 
+fn default_fsr_folder() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let at = exe.parent()?;
+    [Some(at), at.parent().and_then(std::path::Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("fsr"))
+        .find(|d| d.join("amd_fidelityfx_loader_dx12.dll").is_file())
+        .map(|d| d.to_string_lossy().into_owned())
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    let named = |var: &str| std::env::var(var).ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
     match library {
         Library::Amd => {
-            let folder =
-                named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
+            let folder = named("LARP_FSR_PATH")
+                .or_else(default_fsr_folder)
+                .ok_or("LARP_FSR_PATH unset and no fsr\\amd_fidelityfx_loader_dx12.dll found beside the executable")?;
             let trimmed = folder.trim_end_matches(['\\', '/']);
             if fsr4_int8_enabled()
                 && let Some(staged) = stage_fsr4_int8(trimmed)

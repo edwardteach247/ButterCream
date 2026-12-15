@@ -1,10 +1,15 @@
-//! AMD discrete GPU generation lookup by PCI DeviceId (`17-revive` `15e0e1b` / `iceboerg00/larp-amd`, GPL-3.0-or-later).
+//! AMD GPU generation lookup by PCI DeviceId (`17-revive` `15e0e1b`, `38-neon-tequila` `63fa2eb`,
+//! `07-oceandrive` `d6a8f568` / `iceboerg00/larp-amd`, GPL-3.0-or-later).
+
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AmdGen {
     Rdna1,
     Rdna2,
     Rdna3,
+    /// RDNA 3.5 APUs (Strix Halo, Strix Point, Krackan Point).
+    Rdna35,
     Rdna4,
 }
 
@@ -15,6 +20,7 @@ impl AmdGen {
             AmdGen::Rdna1 => "RDNA 1 (RX 5000)",
             AmdGen::Rdna2 => "RDNA 2 (RX 6000)",
             AmdGen::Rdna3 => "RDNA 3 (RX 7000)",
+            AmdGen::Rdna35 => "RDNA 3.5 (Strix Halo / Point)",
             AmdGen::Rdna4 => "RDNA 4 (RX 9000)",
         }
     }
@@ -25,14 +31,88 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
         0x7310..=0x737f => Some(AmdGen::Rdna1),
         0x73a0..=0x73ff | 0x7420..=0x743f => Some(AmdGen::Rdna2),
         0x7440..=0x749f => Some(AmdGen::Rdna3),
+        // Strix Halo (0x1586: Radeon 8060S/8050S/8040S), Strix Point (0x150e: 890M/880M),
+        // Krackan Point (0x1114: 860M/840M).
+        0x1586 | 0x150e | 0x1114 => Some(AmdGen::Rdna35),
         0x7500..=0x75ff => Some(AmdGen::Rdna4),
         _ => None,
     }
 }
 
+/// The car-glass pixel shader gated on RX 9000 / unrecognized Radeon GPUs (`07-oceandrive` `d6a8f568`).
+pub(crate) const CAR_GLASS_SHADER: &str = "b37565055f2f7d3b";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CarGlassMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl CarGlassMode {
+    pub(crate) fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1" | "on" | "true" | "yes") => Self::On,
+            Some("0" | "off" | "false" | "no") => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Car-glass shader (`b37565055f2f7d3b`) gating: allowed on non-AMD cards and
+/// verified RX 6000 (`Rdna2`) / RX 7000 (`Rdna3`), disabled by default on RX 9000
+/// (`Rdna4`) and unrecognized AMD adapters unless `LARP_AMD_CAR_GLASS=on`.
+pub(crate) fn car_glass_allowed(is_amd: bool, generation: Option<AmdGen>, mode: CarGlassMode) -> bool {
+    match mode {
+        CarGlassMode::On => true,
+        CarGlassMode::Off => false,
+        CarGlassMode::Auto => !is_amd || matches!(generation, Some(AmdGen::Rdna2 | AmdGen::Rdna3)),
+    }
+}
+
+pub(crate) fn car_glass_allowed_for_host() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let mode = CarGlassMode::parse(std::env::var("LARP_AMD_CAR_GLASS").ok().as_deref());
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let amd_gen = crate::host::host().and_then(|h| h.amd_generation());
+        let allowed = car_glass_allowed(is_amd, amd_gen, mode);
+        if is_amd && !allowed {
+            tracing::info!(
+                shader = CAR_GLASS_SHADER,
+                generation = ?amd_gen,
+                "AMD: car-glass shader disabled on this Radeon generation (LARP_AMD_CAR_GLASS=on forces)"
+            );
+        }
+        allowed
+    })
+}
+
+/// Radeon texture remap synchronization policy (`LARP_AMD_REMAP_SYNC`):
+/// defaults ON for AMD Radeon adapters, OFF otherwise (`=0` opt-out, `=1` force on).
+pub(crate) fn remap_sync_enabled_for(is_amd: bool, raw: Option<&str>) -> bool {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "off" | "no") => false,
+        Some("1" | "true" | "on" | "yes") => true,
+        _ => is_amd,
+    }
+}
+
+pub(crate) fn remap_sync_active() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let on = remap_sync_enabled_for(is_amd, std::env::var("LARP_AMD_REMAP_SYNC").ok().as_deref());
+        if on {
+            tracing::info!("AMD: synchronized texture remap enabled (LARP_AMD_REMAP_SYNC)");
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{AmdGen, generation};
+    use super::{AmdGen, CarGlassMode, car_glass_allowed, generation, remap_sync_enabled_for};
 
     #[test]
     fn pci_ids_map_to_expected_rdna_generations() {
@@ -43,8 +123,32 @@ mod tests {
         assert_eq!(generation(0x743F), Some(AmdGen::Rdna2));
         assert_eq!(generation(0x744C), Some(AmdGen::Rdna3));
         assert_eq!(generation(0x7480), Some(AmdGen::Rdna3));
+        assert_eq!(generation(0x1586), Some(AmdGen::Rdna35));
+        assert_eq!(generation(0x150E), Some(AmdGen::Rdna35));
+        assert_eq!(generation(0x1114), Some(AmdGen::Rdna35));
         assert_eq!(generation(0x7550), Some(AmdGen::Rdna4));
         assert_eq!(generation(0x7590), Some(AmdGen::Rdna4));
-        assert_eq!(generation(0x1586), None);
+        assert_eq!(generation(0x164E), None);
+    }
+
+    #[test]
+    fn car_glass_gating_respects_radeon_generation_and_overrides() {
+        assert!(car_glass_allowed(false, None, CarGlassMode::Auto));
+        assert!(car_glass_allowed(true, Some(AmdGen::Rdna2), CarGlassMode::Auto));
+        assert!(car_glass_allowed(true, Some(AmdGen::Rdna3), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna35), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna4), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna1), CarGlassMode::Auto));
+        assert!(!car_glass_allowed(true, None, CarGlassMode::Auto));
+        assert!(car_glass_allowed(true, Some(AmdGen::Rdna4), CarGlassMode::parse(Some("on"))));
+        assert!(!car_glass_allowed(true, Some(AmdGen::Rdna2), CarGlassMode::parse(Some("off"))));
+    }
+
+    #[test]
+    fn remap_sync_defaults_to_amd_and_honors_overrides() {
+        assert!(!remap_sync_enabled_for(false, None));
+        assert!(remap_sync_enabled_for(true, None));
+        assert!(!remap_sync_enabled_for(true, Some("0")));
+        assert!(remap_sync_enabled_for(false, Some("1")));
     }
 }

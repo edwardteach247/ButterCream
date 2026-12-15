@@ -285,11 +285,47 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    if ffx::device_removed() {
+        return refused("the host device is removed", ffx::ERROR);
+    }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    // Pin FidelityFX to "3.1" on pre-RDNA-4 AMD GPUs (`Rdna1`..`Rdna35` + non-RDNA4 AMD UMAs)
+    // unless overridden by `LARP_FSR_VERSION` (`38-neon-tequila` `63fa2eb`).
+    let mut override_desc = if library == ffx::Library::Amd {
+        let (amd_gen, is_amd_uma) = crate::host::host().map_or((None, false), |h| {
+            (h.amd_generation(), h.is_amd() && crate::host::is_uma_if_ready())
+        });
+        wanted_fsr_version(
+            std::env::var("LARP_FSR_VERSION").ok().as_deref(),
+            amd_gen,
+            is_amd_uma,
+        )
+        .and_then(|want| {
+            ffx::versions(library, ffx::CREATE_UPSCALE)
+                .into_iter()
+                .find(|(_, vname)| vname == &want || vname.starts_with(&format!("{want}.")))
+                .map(|(id, vname)| {
+                    tracing::info!(
+                        requested = %want,
+                        selected = %vname,
+                        id = format_args!("{id:#x}"),
+                        "FSR: overriding upscaler version (LARP_FSR_VERSION / RDNA pre-4 FP8 guard)"
+                    );
+                    ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id }
+                })
+        })
+    } else {
+        None
+    };
     if version.is_some() {
+        if let Some(ref mut ov) = override_desc {
+            version_desc.header.next = &mut ov.header;
+        }
         backend.header.next = &mut version_desc.header;
+    } else if let Some(ref mut ov) = override_desc {
+        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -424,6 +460,67 @@ fn normalized_motion_scale(scale: [f32; 2], render: [u32; 2]) -> [f32; 2] {
     [over(scale[0], render[0]), over(scale[1], render[1])]
 }
 
+/// Picks the exact enhanced texture layout to bridge through `LAYOUT_COMMON`
+/// before handing a title texture to AMD's legacy-`ResourceBarrier` FidelityFX
+/// upscaler (`37-legend` `4b58fe3`).
+fn amd_common_bridge_layout(
+    index: usize,
+    stated_in_list: Option<u32>,
+    title_state: u32,
+    needs_move: bool,
+) -> Option<u32> {
+    if let Some(layout) = stated_in_list
+        && layout != crate::barriers::LAYOUT_UNDEFINED
+    {
+        return Some(layout);
+    }
+    if index != 1 || needs_move {
+        let layout = crate::barriers::made_in(crate::barriers::state_layout(legacy_state(title_state)), false);
+        return Some(layout);
+    }
+    None
+}
+
+/// FidelityFX receives one state for the whole resource. Resolve every
+/// range before emitting any transition, especially for ambiguous depth.
+fn resolve_bridge_ranges(ranges: &mut [([u32; 6], u32)], index: usize, state: u32, needs_move: bool) -> bool {
+    ranges.iter_mut().all(|(_, layout)| {
+        let Some(resolved) = amd_common_bridge_layout(index, Some(*layout), state, needs_move) else {
+            return false;
+        };
+        *layout = resolved;
+        true
+    })
+}
+
+/// The FSR upscaler version prefix to request: explicit `LARP_FSR_VERSION`
+/// when set (`auto` / `default` lets FidelityFX pick the newest offered);
+/// otherwise `"3.1"` on pre-RDNA-4 AMD GPUs (`Rdna1`–`Rdna35` and AMD UMA
+/// APUs without RDNA 4 FP8 matrix cores) so Adrenalin 26.11+ never silently
+/// falls into FSR 4's slow FP8 software fallback (`38-neon-tequila` `63fa2eb`).
+fn wanted_fsr_version(
+    env_var: Option<&str>,
+    amd_gen: Option<crate::amdgen::AmdGen>,
+    is_amd_uma: bool,
+) -> Option<String> {
+    if let Some(raw) = env_var.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        return Some(raw.to_owned());
+    }
+    let pre_rdna4 = matches!(
+        amd_gen,
+        Some(
+            crate::amdgen::AmdGen::Rdna1
+                | crate::amdgen::AmdGen::Rdna2
+                | crate::amdgen::AmdGen::Rdna3
+                | crate::amdgen::AmdGen::Rdna35
+        )
+    ) || (is_amd_uma && amd_gen != Some(crate::amdgen::AmdGen::Rdna4));
+    pre_rdna4.then(|| "3.1".to_owned())
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -437,7 +534,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library).filter(|_| !ffx::device_removed()) else {
+        SKIPPED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    };
     if crate::nr::on() {
         neural(&title, ctx_flags, title_list);
     }
@@ -446,23 +546,55 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let named = title.resources.map(|r| r.resource as This);
-        // Each resource stated as the title states it, where that holds
-        // the runtime's use; else moved for the dispatch (module comment).
-        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
-            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
-        }
+        // Resolve aliased inputs BEFORE transitions so aliased textures can still
+        // receive their alias copy (`27-cnf-kittygasm` `c6773b2`).
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // Each resource stated as the title states it, where that holds
+        // the runtime's use; else moved for the dispatch (module comment).
+        let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+        let use_common_bridge = runtime.library == ffx::Library::Amd;
+        let mut bridged = [false; 7];
+        let mut pre_common: Vec<crate::barriers::Texture> = Vec::new();
+        let mut post_common: Vec<crate::barriers::Texture> = Vec::new();
+        let mut moved: Vec<(usize, u32, u32)> = Vec::new();
+        if use_common_bridge {
+            for i in 0..7 {
+                if host[i].is_none() {
+                    continue;
+                }
+                let Some((copy, _)) = crate::resource::host_side(named[i]) else { continue };
+                if copy.rest().is_some() {
+                    continue;
+                }
+                let needs_move = title.resources[i].state & needs(i) == 0;
+                let mut ranges = list.stated_layouts(&copy);
+                if resolve_bridge_ranges(&mut ranges, i, title.resources[i].state, needs_move) {
+                    for (sub, layout) in ranges {
+                        let [to_common, from_common] = crate::barriers::common_bridge(&copy.texture, sub, layout);
+                        pre_common.push(to_common);
+                        post_common.push(from_common);
+                    }
+                    bridged[i] = true;
+                } else if needs_move {
+                    moved.push((i, legacy_state(title.resources[i].state), legacy_state(needs(i))));
+                }
+            }
+        } else {
+            moved = (0..7)
+                .filter(|&i| host[i].is_some() && crate::resource::host_side(named[i]).is_some())
+                .filter(|&i| title.resources[i].state & needs(i) == 0)
+                .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+                .collect();
+        }
+        crate::barriers::record_textures7(&list.list7, &pre_common);
+        for &(i, from, to) in &moved {
+            crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+        }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
         let mut denoised_colour: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
@@ -477,6 +609,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 let motion_res = host[2].unwrap();
                 let output_res = host[OUTPUT].unwrap();
                 let stated_legacy = |i: usize| {
+                    if bridged[i] {
+                        return 0;
+                    }
                     let s = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                     legacy_state(s)
                 };
@@ -544,6 +679,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             // Optional WrongGPU DLSS Model M Super Resolution (pairs with FSR-RR or runs solo).
             if !rr_replaced_upscaler && crate::rr::wronggpu_sr::active() {
                 let stated_legacy = |i: usize| {
+                    if bridged[i] {
+                        return 0;
+                    }
                     let s = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                     legacy_state(s)
                 };
@@ -596,11 +734,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 d.header.next = std::ptr::null_mut();
                 d.command_list = list.list.as_raw();
                 for (i, resource) in d.resources.iter_mut().enumerate() {
-                    let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                    let stated = if bridged[i] {
+                        ffx::STATE_COMMON
+                    } else if moved.iter().any(|m| m.0 == i) {
+                        needs(i)
+                    } else {
+                        title.resources[i].state
+                    };
                     *resource = if i == 0
                         && let Some(ref clean) = denoised_colour
                     {
-                        ffx::resource(clean, ffx::STATE_COMPUTE_READ)
+                        ffx::resource(clean, ffx::STATE_PIXEL_COMPUTE_READ)
                     } else {
                         match host[i] {
                             Some(h) => ffx::resource(h, stated),
@@ -637,6 +781,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
+        crate::barriers::record_textures7(&list.list7, &post_common);
         let Some(result) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
@@ -689,4 +834,45 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod fsr_bridge_and_version_tests {
+    use super::{resolve_bridge_ranges, wanted_fsr_version};
+    use crate::amdgen::AmdGen;
+    use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS, WHOLE};
+    use crate::resource::recorded_layouts;
+
+    #[test]
+    fn pre_rdna4_defaults_to_fsr_31_and_rdna4_uses_newest() {
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna35), true).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna3), false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna2), false).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, None, true).as_deref(), Some("3.1"));
+        assert_eq!(wanted_fsr_version(None, Some(AmdGen::Rdna4), false), None);
+        assert_eq!(wanted_fsr_version(None, None, false), None);
+        assert_eq!(wanted_fsr_version(Some("3.1.6"), Some(AmdGen::Rdna4), false).as_deref(), Some("3.1.6"));
+        assert_eq!(wanted_fsr_version(Some("auto"), Some(AmdGen::Rdna35), true), None);
+    }
+
+    #[test]
+    fn amd_bridge_restores_newer_mip_slice_and_plane_overrides() {
+        let shape = [2, 2, 2];
+        let all = (WHOLE, LAYOUT_GENERIC_READ);
+        let plane = ([0, 2, 0, 2, 1, 1], LAYOUT_COPY_SOURCE);
+        let mip = ([7, 0, 0, 0, 0, 0], LAYOUT_UNORDERED_ACCESS);
+        let mut ranges = recorded_layouts(shape, [all, plane, mip].into_iter());
+        assert!(resolve_bridge_ranges(&mut ranges, 1, super::ffx::STATE_COMPUTE_READ, false));
+        assert_eq!(ranges.len(), 8);
+        for (i, &(sub, layout)) in ranges.iter().enumerate() {
+            assert_eq!(sub, [i as u32, 0, 0, 0, 0, 0]);
+            assert_eq!(layout, match i { 0..=3 => all.1, 4..=6 => plane.1, _ => mip.1 });
+        }
+        assert_eq!(recorded_layouts(shape, [plane, mip, all].into_iter()), vec![all]);
+        let mut partial = recorded_layouts(shape, [mip].into_iter());
+        assert!(!resolve_bridge_ranges(&mut partial, 1, super::ffx::STATE_COMPUTE_READ, false));
+        assert!(resolve_bridge_ranges(&mut partial, 0, super::ffx::STATE_COMPUTE_READ, false));
+        assert_eq!(partial[7], mip);
+        assert!(partial[..7].iter().all(|entry| entry.1 == LAYOUT_GENERIC_READ));
+    }
 }

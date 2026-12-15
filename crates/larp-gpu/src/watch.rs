@@ -3052,6 +3052,11 @@ impl Drop for Remapping {
 /// the call has the steps that lift it.
 pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
     use std::sync::atomic::Ordering::Relaxed;
+    if crate::amdgen::remap_sync_active()
+        && let Some(host) = crate::host::host()
+    {
+        host.wait_copies_idle();
+    }
     install_gap();
     CHANGED[0].fetch_min(at, Relaxed);
     CHANGED[1].fetch_max(at.saturating_add(len), Relaxed);

@@ -1612,7 +1612,22 @@ fn bump(p: &Arc<Pending>) {
 /// Takes `p` from the queue for the calling thread to make, if it is queued
 /// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
+/// Whether a title thread leaves a graphics pipeline's compile to a guarded
+/// worker (`12-funk-larp` `75c6f28b`): `amdxc64.dll` crashes on whichever
+/// thread calls `Create*PipelineState`, and the VEH guard parks only workers.
+fn guarded_title_wait() -> bool {
+    is_windows_amd() && GUARD_ACTIVE.load(Ordering::Acquire)
+}
+
+fn is_windows_amd() -> bool {
+    static IS_WIN_AMD: OnceLock<bool> = OnceLock::new();
+    *IS_WIN_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
+}
+
 fn claim(p: &Pending) -> bool {
+    if !p.computes() && guarded_title_wait() {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != BASE && state != REQUESTED {
@@ -1627,6 +1642,9 @@ fn claim(p: &Pending) -> bool {
 /// foreground render thread never wakes a `LOWEST`/E-core worker to race on `p`.
 /// Maintains the `WAITING` invariant balanced against `finished(p)`.
 fn claim_for_sync_wait(p: &Pending) -> bool {
+    if !p.computes() && guarded_title_wait() {
+        return false;
+    }
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.made.get().is_some() {
         return false;
@@ -4571,6 +4589,17 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Known RDNA 3 (RX 7000) Radeon display PCI DeviceIds safe to compile
+/// [`AMD_GLASS_PREPASS`] without crashing or stalling `amdxc64` (`27-cnf-kittygasm` `d73298e`).
+fn amd_glass_safe_device(device: u32) -> bool {
+    matches!(
+        device,
+        0x744C // Navi 31
+        | 0x747E // Navi 32
+        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33 (0x73F0 = RX 7600M XT)
+    )
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static SKIP_GLASS: OnceLock<bool> = OnceLock::new();
     let skip = *SKIP_GLASS.get_or_init(|| {
@@ -4589,15 +4618,12 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
             Some("0" | "off" | "false" | "no") => Some(false),
             _ => None,
         };
-        let glass_safe = matches!(
-            host.amd_generation(),
-            Some(crate::amdgen::AmdGen::Rdna2 | crate::amdgen::AmdGen::Rdna3)
-        );
+        let glass_safe = host.device_id().is_some_and(amd_glass_safe_device);
         let keep = asked.unwrap_or(glass_safe);
         if keep && glass_safe {
             tracing::info!(
-                gen = ?host.amd_generation(),
-                "pipeline: keeping car-glass prepass shader on AMD RDNA 2/3 (LARP_AMD_GLASS_PREPASS)"
+                device_id = ?host.device_id(),
+                "pipeline: keeping car-glass prepass shader on known AMD RDNA 3 (LARP_AMD_GLASS_PREPASS)"
             );
         }
         !keep
@@ -4725,6 +4751,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (LARP_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if !crate::amdgen::car_glass_allowed_for_host()
+        && shaders
+            .iter()
+            .any(|s| s.hash.eq_ignore_ascii_case(crate::amdgen::CAR_GLASS_SHADER))
+    {
+        return Some("AMD car-glass shader gated on this Radeon generation (LARP_AMD_CAR_GLASS=on draws it)");
     }
     if distant_rt_shadows_left_out(shaders) {
         return Some("distant RT shadows turned off (LARP_DISTANT_RT_SHADOWS=0)");
@@ -4995,6 +5028,7 @@ static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SL
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
+static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_JOBS: Mutex<Vec<Option<Arc<Pending>>>> = Mutex::new(Vec::new());
 
 thread_local! {
@@ -5055,6 +5089,7 @@ fn guard_start() {
         unsafe {
             AddVectoredExceptionHandler(1, Some(compiler_crashed));
         }
+        GUARD_ACTIVE.store(true, Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (LARP_COMPILER_GUARD=0: not)");
     });
 }
