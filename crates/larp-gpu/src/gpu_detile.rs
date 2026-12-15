@@ -49,9 +49,9 @@ pub(crate) struct Batch {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Batch {}
 
-/// Minimum dedicated VRAM to auto-offload large (`>= 256 KiB`) mip detiles to GPU compute.
+/// Minimum dedicated VRAM to auto-offload (`>= 16 KiB`) mip detiles to GPU compute (Wave D.4).
 const AUTO_VRAM_THRESHOLD: u64 = 20 << 30;
-const AUTO_DETILE_BYTES: u64 = 256 * 1024;
+const AUTO_DETILE_BYTES: u64 = 16 * 1024;
 
 fn parse_threshold_for_vram(val: Option<&str>, adapter_vram: u64) -> Option<u64> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
@@ -585,8 +585,8 @@ mod tests {
     fn threshold_parsing_handles_all_modes() {
         assert_eq!(parse_threshold_for_vram(None, 12 << 30), None);
         assert_eq!(parse_threshold_for_vram(Some("auto"), 12 << 30), None);
-        assert_eq!(parse_threshold_for_vram(None, 24 << 30), Some(256 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("auto"), 32 << 30), Some(256 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, 24 << 30), Some(16 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("auto"), 32 << 30), Some(16 * 1024));
         assert_eq!(parse_threshold_for_vram(Some("0"), 32 << 30), None);
         assert_eq!(parse_threshold_for_vram(Some("off"), 32 << 30), None);
         assert_eq!(parse_threshold_for_vram(Some("1"), 12 << 30), Some(64 * 1024));

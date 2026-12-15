@@ -3180,6 +3180,143 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     unsafe { list.list7.Barrier(&[group]) };
 }
 
+/// Valid `Sync` / `Access` masks for a resource-scoped `D3D12_BUFFER_BARRIER`
+/// on a regular (`ALLOW_UNORDERED_ACCESS`, non-RTAS) host shadow buffer.
+/// D3D12 Enhanced Barriers forbid `ACCESS_RTAS_READ`/`WRITE` (error ID 1332)
+/// and `SYNC_COPY_RTAS` on buffers not created with
+/// `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE`, while permitting
+/// `SYNC_RAYTRACING | SYNC_BUILD_RTAS` with `SHADER_RESOURCE`/`UNORDERED_ACCESS`.
+#[inline]
+fn scoped_buffer_copy_sync_access(raytracing: bool) -> (u32, u32) {
+    let g = Wait::BufferCopyBefore.global_for(true, raytracing);
+    let sync = g.sync[0] & !SYNC_COPY_RTAS;
+    let access = g.access[0] & !(ACCESS_RTAS_READ | ACCESS_RTAS_WRITE);
+    (sync, access)
+}
+
+/// Wave D.4: resource-scoped `D3D12_BUFFER_BARRIER` before a host card copy
+/// (`copy_owned`, `copy_from_shadow`, texture->owned-buffer `CopyTextureRegion`),
+/// ordering only `src` (to `COPY_SOURCE`) and/or `dst` (to `COPY_DEST`) instead
+/// of draining the entire GPU pipeline with `D3D12_GLOBAL_BARRIER`.
+pub(crate) fn buffer_copy_before(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: Option<&ID3D12Resource>,
+) {
+    if !scoped_copy_barriers() {
+        wait(list, Wait::BufferCopyBefore);
+        return;
+    }
+    loom::work(list);
+    list.mark_gpu_barrier_work();
+    let (buf_sync, buf_access) = scoped_buffer_copy_sync_access(crate::rt::active());
+    let mut barriers = [
+        Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX },
+        Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX },
+    ];
+    let mut n = 0usize;
+    let src_raw = src.map(|r| r.as_raw());
+    let dst_raw = dst.map(|r| r.as_raw());
+    match (src_raw, dst_raw) {
+        (Some(sr), Some(dr)) if sr == dr => {
+            barriers[0] = Buffer {
+                sync: [buf_sync, SYNC_COPY],
+                access: [buf_access, ACCESS_COMMON],
+                resource: sr,
+                offset: 0,
+                size: u64::MAX,
+            };
+            n = 1;
+        }
+        _ => {
+            if let Some(sr) = src_raw {
+                barriers[n] = Buffer {
+                    sync: [buf_sync, SYNC_COPY],
+                    access: [buf_access, ACCESS_COPY_SOURCE],
+                    resource: sr,
+                    offset: 0,
+                    size: u64::MAX,
+                };
+                n += 1;
+            }
+            if let Some(dr) = dst_raw {
+                barriers[n] = Buffer {
+                    sync: [buf_sync, SYNC_COPY],
+                    access: [buf_access, ACCESS_COPY_DEST],
+                    resource: dr,
+                    offset: 0,
+                    size: u64::MAX,
+                };
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        record(&list.list7, &[], &barriers[..n], &[]);
+    }
+}
+
+/// Wave D.4: resource-scoped `D3D12_BUFFER_BARRIER` after a host card copy,
+/// publishing `dst` (`COPY_DEST -> buffer_access`) and releasing `src`
+/// (`COPY_SOURCE -> buffer_access`) without stalling unrelated GPU passes.
+pub(crate) fn buffer_copy_after(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: Option<&ID3D12Resource>,
+) {
+    if !scoped_copy_barriers() {
+        wait(list, Wait::BufferCopyAfter);
+        return;
+    }
+    loom::work(list);
+    list.mark_gpu_barrier_work();
+    let (buf_sync, buf_access) = scoped_buffer_copy_sync_access(crate::rt::active());
+    let mut barriers = [
+        Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX },
+        Buffer { sync: [0, 0], access: [0, 0], resource: std::ptr::null_mut(), offset: 0, size: u64::MAX },
+    ];
+    let mut n = 0usize;
+    let src_raw = src.map(|r| r.as_raw());
+    let dst_raw = dst.map(|r| r.as_raw());
+    match (src_raw, dst_raw) {
+        (Some(sr), Some(dr)) if sr == dr => {
+            barriers[0] = Buffer {
+                sync: [SYNC_COPY, buf_sync],
+                access: [ACCESS_COMMON, buf_access],
+                resource: sr,
+                offset: 0,
+                size: u64::MAX,
+            };
+            n = 1;
+        }
+        _ => {
+            if let Some(sr) = src_raw {
+                barriers[n] = Buffer {
+                    sync: [SYNC_COPY, buf_sync],
+                    access: [ACCESS_COPY_SOURCE, buf_access],
+                    resource: sr,
+                    offset: 0,
+                    size: u64::MAX,
+                };
+                n += 1;
+            }
+            if let Some(dr) = dst_raw {
+                barriers[n] = Buffer {
+                    sync: [SYNC_COPY, buf_sync],
+                    access: [ACCESS_COPY_DEST, buf_access],
+                    resource: dr,
+                    offset: 0,
+                    size: u64::MAX,
+                };
+                n += 1;
+            }
+        }
+    }
+    if n > 0 {
+        record(&list.list7, &[], &barriers[..n], &[]);
+    }
+}
+
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
@@ -5855,5 +5992,24 @@ mod scoped_copy_tests {
         assert_eq!(there[2].resource as usize, 0x4000);
         assert_eq!(there[2].layout, [LAYOUT_GENERIC_READ, LAYOUT_COPY_DEST]);
         assert_eq!(back[2].layout, [LAYOUT_COPY_DEST, LAYOUT_GENERIC_READ]);
+    }
+
+    #[test]
+    fn scoped_buffer_copy_never_emits_rtas_bits() {
+        for rt in [false, true] {
+            let (sync, access) = scoped_buffer_copy_sync_access(rt);
+            assert_eq!(sync & SYNC_COPY_RTAS, 0, "SYNC_COPY_RTAS invalid on non-RTAS buffer");
+            assert_eq!(
+                access & (ACCESS_RTAS_READ | ACCESS_RTAS_WRITE),
+                0,
+                "RTAS access bits invalid on non-RTAS D3D12_BUFFER_BARRIER (D3D12 error 1332)"
+            );
+            assert_ne!(access & ACCESS_SHADER_RESOURCE, 0);
+            assert_ne!(access & ACCESS_UNORDERED_ACCESS, 0);
+            if rt {
+                assert_ne!(sync & SYNC_RAYTRACING, 0);
+                assert_ne!(sync & SYNC_BUILD_RTAS, 0);
+            }
+        }
     }
 }

@@ -2935,7 +2935,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+    crate::barriers::buffer_copy_before(list, Some(&from.buffer), Some(&to.buffer));
     list.mark_gpu_work();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
@@ -2963,7 +2963,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
+    crate::barriers::buffer_copy_after(list, Some(&from.buffer), Some(&to.buffer));
     list.note_written_buffer(windows::core::Interface::as_raw(&to.buffer) as usize);
     true
 }
@@ -3299,7 +3299,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
+    crate::barriers::buffer_copy_before(list, Some(&shadow.buffer), None);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -3409,7 +3409,9 @@ fn read_back(
         let mut to = dst;
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
-        crate::barriers::wait(list, crate::barriers::Wait::TextureCopyBefore);
+        // Source texture is already in `COPY_SOURCE` via the title's barrier; scope
+        // the host shadow buffer barrier directly to `buffer` instead of `SYNC_ALL`.
+        crate::barriers::buffer_copy_before(list, None, Some(&buffer));
         list.mark_gpu_work();
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
@@ -3419,7 +3421,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::TextureCopyAfter);
+        crate::barriers::buffer_copy_after(list, None, Some(&buffer));
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;

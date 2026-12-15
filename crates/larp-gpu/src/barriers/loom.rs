@@ -26,7 +26,7 @@ use super::{
     LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
     SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, SYNC_VERTEX_SHADING, Texture,
 };
-use crate::host::HostList;
+use crate::host::{FastMutex, HostList};
 
 fn env_on_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| {
@@ -52,10 +52,10 @@ fn compute_chain_tex() -> bool {
     *ON.get_or_init(|| env_on_by_default("LARP_COMPUTE_CHAIN_TEX"))
 }
 
-/// `LARP_BARRIER_COALESCE=1` (Loom C34; note `LARP_SYNC_AFTER_COMPUTE` also buffers/coalesces).
+/// `LARP_BARRIER_COALESCE` (Loom C34, Wave D.4 default ON; `0`/`off`/`false` disables).
 fn barrier_coalesce() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_opt_in("LARP_BARRIER_COALESCE"))
+    *ON.get_or_init(|| env_on_by_default("LARP_BARRIER_COALESCE"))
 }
 
 /// `LARP_SYNC_AFTER_COMPUTE` (Loom C41/C42 + LarpCeption `a521335` safety guard, default ON).
@@ -71,28 +71,40 @@ fn sync_after_copy() -> bool {
     *ON.get_or_init(|| env_on_by_default("LARP_SYNC_AFTER_COPY"))
 }
 
-/// Whether any Loom barrier feature or `rtpar` is enabled.
-#[inline]
+/// Whether any Loom barrier feature or `rtpar` is enabled (`AtomicU8` fast-cache:
+/// `0` = uninit, `1` = off, `2` = on — avoids `OnceLock` on every draw/dispatch).
+#[inline(always)]
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let loom = compute_chain()
-            || compute_chain_tex()
-            || barrier_coalesce()
-            || sync_after_compute();
-        let on = loom || super::rtpar::on();
-        if loom {
-            tracing::info!(
-                compute_chain = compute_chain(),
-                compute_chain_tex = compute_chain_tex(),
-                barrier_coalesce = barrier_coalesce(),
-                sync_after_compute = sync_after_compute(),
-                sync_after_copy = sync_after_copy(),
-                "barriers: Atlas Loom active (with LarpCeption a521335 & Mangrove soundness guards)"
-            );
-        }
-        on
-    })
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let loom = compute_chain()
+                || compute_chain_tex()
+                || barrier_coalesce()
+                || sync_after_compute();
+            let on = loom || super::rtpar::on();
+            if loom {
+                tracing::info!(
+                    compute_chain = compute_chain(),
+                    compute_chain_tex = compute_chain_tex(),
+                    barrier_coalesce = barrier_coalesce(),
+                    sync_after_compute = sync_after_compute(),
+                    sync_after_copy = sync_after_copy(),
+                    "barriers: Atlas Loom active (with LarpCeption a521335 & Mangrove soundness guards)"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
 }
 
 /// Shading stages: vertex, pixel, compute, all shading, non-pixel.
@@ -115,7 +127,9 @@ pub(crate) struct ListState {
     /// `AccessBefore` bits made visible by the chain's start (`Chain::covers_access`).
     chain_access: AtomicU32,
     chain_any: AtomicBool,
-    pending: Mutex<Pending>,
+    /// Wave D.4: lightweight 1-byte spinlock replacing Windows `SRWLOCK` `Mutex<Pending>`
+    /// on single-threaded `HostList` recording/reset.
+    pending: FastMutex<Pending>,
     has_pending: AtomicBool,
     /// A graphics-side visibility wait is owed before the next non-dispatch command.
     has_deferred_gfx: AtomicBool,
@@ -190,12 +204,21 @@ impl Owed {
     }
 }
 
+/// Fast 64-bit 2-bit bloom bitmask for an `ID3D12Resource` pointer (`O(1)` conflict rejection).
+#[inline(always)]
+fn ptr_bloom_bits(ptr: *mut std::ffi::c_void) -> u64 {
+    let h = (ptr as usize).wrapping_mul(0x9E37_79B9_7F4A_7C15usize);
+    (1u64 << ((h >> 58) & 63)) | (1u64 << ((h >> 52) & 63))
+}
+
 /// Buffered barriers on a `HostList` awaiting the next command.
 #[derive(Default)]
 struct Pending {
     globals: Vec<Global>,
     buffers: Vec<Buffer>,
     textures: Vec<Texture>,
+    buf_bloom: u64,
+    tex_bloom: u64,
     calls: u32,
     owed: Option<Owed>,
     /// True when the buffer holds only a held `Wait::BufferCopyAfter`/`TextureCopyAfter`.
@@ -211,6 +234,8 @@ impl Pending {
         self.globals.clear();
         self.buffers.clear();
         self.textures.clear();
+        self.buf_bloom = 0;
+        self.tex_bloom = 0;
         self.calls = 0;
         self.copy_after = false;
     }
@@ -219,15 +244,25 @@ impl Pending {
         self.globals.is_empty() && self.buffers.is_empty() && self.textures.is_empty()
     }
 
+    #[inline]
     fn conflicts(&self, buffers: &[Buffer], textures: &[Texture]) -> bool {
-        (!self.textures.is_empty()
-            && textures
-                .iter()
-                .any(|t| self.textures.iter().any(|p| p.resource == t.resource)))
-            || (!self.buffers.is_empty()
-                && buffers
-                    .iter()
-                    .any(|b| self.buffers.iter().any(|p| p.resource == b.resource)))
+        if self.tex_bloom != 0 && !textures.is_empty() {
+            for t in textures {
+                let bits = ptr_bloom_bits(t.resource);
+                if (self.tex_bloom & bits) == bits && self.textures.iter().any(|p| p.resource == t.resource) {
+                    return true;
+                }
+            }
+        }
+        if self.buf_bloom != 0 && !buffers.is_empty() {
+            for b in buffers {
+                let bits = ptr_bloom_bits(b.resource);
+                if (self.buf_bloom & bits) == bits && self.buffers.iter().any(|p| p.resource == b.resource) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn push(&mut self, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
@@ -238,6 +273,12 @@ impl Pending {
             } else if !self.globals.iter().any(|p| p.sync == g.sync && p.access == g.access) {
                 self.globals.push(g);
             }
+        }
+        for b in buffers {
+            self.buf_bloom |= ptr_bloom_bits(b.resource);
+        }
+        for t in textures {
+            self.tex_bloom |= ptr_bloom_bits(t.resource);
         }
         self.buffers.extend_from_slice(buffers);
         self.textures.extend_from_slice(textures);
@@ -284,7 +325,7 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
         return false;
     }
     let s = &list.loom;
-    let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = s.pending.lock();
     if p.calls != 0 || p.owed.is_some() {
         return false;
     }
@@ -300,7 +341,7 @@ pub(super) fn copy_before(list: &HostList) -> bool {
         return false;
     }
     let s = &list.loom;
-    let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = s.pending.lock();
     if !(p.copy_after && p.calls == 1 && p.buffers.is_empty() && p.textures.is_empty() && p.owed.is_none()) {
         return false;
     }
@@ -321,7 +362,7 @@ pub(crate) fn opened(list: &HostList) {
     s.chain_any.store(false, Relaxed);
     let had = s.has_pending.swap(false, Relaxed) | s.has_deferred_gfx.swap(false, Relaxed);
     if had {
-        let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = s.pending.lock();
         p.clear_pending();
         p.owed = None;
     }
@@ -386,7 +427,7 @@ pub(crate) fn dispatch(list: &HostList) {
 #[cold]
 fn flush_slow(list: &HostList) {
     let s = &list.loom;
-    let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = s.pending.lock();
     s.has_pending.store(false, Relaxed);
     s.has_deferred_gfx.store(false, Relaxed);
     if let Some(owed) = p.owed.take() {
@@ -403,7 +444,7 @@ fn flush_slow(list: &HostList) {
 #[cold]
 fn flush_dispatch_slow(list: &HostList) {
     let s = &list.loom;
-    let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = s.pending.lock();
     s.has_pending.store(false, Relaxed);
     if sync_after_compute() && !p.is_empty() {
         let pb = &mut *p;
@@ -500,7 +541,7 @@ pub(crate) fn title(
     if !(barrier_coalesce() || sync_after_compute()) {
         return false;
     }
-    let mut p = s.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = s.pending.lock();
     if p.copy_after || p.conflicts(buffers, textures) {
         p.record(list);
     }

@@ -422,10 +422,11 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 const WINDOW_MAPPED_MOST: u64 = 1536 << 20;
 const WINDOW_MAPPED_MOST_LOW_VRAM: u64 = 768 << 20;
 const WINDOW_MAPPED_MOST_HIGH_VRAM: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST_ULTRA_VRAM: u64 = 6144 << 20;
 
 /// Effective ReBAR `GPU_UPLOAD` budget for loose windows (`LARP_WINDOWS_BAR_MB`
-/// overrides; otherwise `768 MiB` on `<=8 GiB`, `1536 MiB` on `10-14 GiB`, and
-/// `3072 MiB` on `>=16 GiB` cards).
+/// overrides; otherwise `768 MiB` on `<=8 GiB`, `1536 MiB` on `10-14 GiB`,
+/// `4096 MiB` on `16-19 GiB`, and `6144 MiB` on `>=20 GiB` cards).
 fn window_mapped_limit() -> u64 {
     static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     if let Some(bytes) = *OVERRIDE.get_or_init(|| {
@@ -438,6 +439,8 @@ fn window_mapped_limit() -> u64 {
     }
     if crate::cardmem::low_vram() {
         WINDOW_MAPPED_MOST_LOW_VRAM
+    } else if host().is_some_and(|h| h.adapter_memory() >= (20u64 << 30)) {
+        WINDOW_MAPPED_MOST_ULTRA_VRAM
     } else if !crate::cardmem::mid_or_low_vram() {
         WINDOW_MAPPED_MOST_HIGH_VRAM
     } else {
