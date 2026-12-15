@@ -779,6 +779,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
             return unsafe { zero(ctx, limit, next) };
         }
         Op::ZeroLoopPtr { ptr, limit, start, after } => {
+            if PATCH_CLZERO.load(Relaxed) == LIVE {
+                // SAFETY: `start..next` is the verified pointer-register `clzero` loop in mapped title code.
+                unsafe { patch_clzero_ptr(start, next) };
+            }
             // SAFETY: forwarded from the caller.
             return unsafe { zero_ptr(ctx, ptr, limit, start, after, next) };
         }
@@ -1262,7 +1266,7 @@ static ROOM_AT: AtomicU64 = AtomicU64::new(0);
 static ROOM_USED: AtomicU64 = AtomicU64::new(0);
 
 const ROOM_LEN: u64 = 256 << 10;
-const STUB_SLOT: u64 = 96;
+const STUB_SLOT: u64 = 128;
 
 #[cfg(windows)]
 fn near(at: u64) -> Option<u64> {
@@ -1296,7 +1300,7 @@ fn jump(at: u64, to: u64) -> Option<[u8; 5]> {
 }
 
 /// Replaces the 12-byte zeroing loop (`clzero; add rax, 0x40; cmp rax, reg; jb -12`)
-/// with an equivalent plain-store loop in a near trampoline.
+/// with an equivalent AVX2-vectorized (when available) or scalar store loop in a near trampoline.
 fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<([u8; STUB_SLOT as usize], usize)> {
     if !matches!(cmp[0], 0x48 | 0x4c) || cmp[1] != 0x39 || cmp[2] & 0xc7 != 0xc0 || (cmp[0] == 0x48 && cmp[2] == 0xc0) {
         return None;
@@ -1309,20 +1313,132 @@ fn clzero_stub(at: u64, stub: u64, cmp: [u8; 3]) -> Option<([u8; STUB_SLOT as us
     }
     let mut code = [0u8; STUB_SLOT as usize];
     let mut n = 0;
-    put(&mut code, &mut n, &[0x51]); // push rcx
-    put(&mut code, &mut n, &[0x48, 0x89, 0xc1]); // mov rcx, rax
-    put(&mut code, &mut n, &[0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
-    for k in 0..8u8 {
-        put(&mut code, &mut n, &[0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+    let use_avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+    if use_avx2 {
+        // Save ymm0 ONCE outside the loop, zero each 64B line with TWO 32B `vmovdqa`
+        // stores (`4x` fewer store uops than scalar `mov qword`), keeping `rcx` live for `cmp rax, rcx`.
+        put(&mut code, &mut n, &[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+        put(&mut code, &mut n, &[0xc5, 0xfe, 0x7f, 0x04, 0x24]); // vmovdqu [rsp], ymm0
+        put(&mut code, &mut n, &[0xc5, 0xfd, 0xef, 0xc0]); // vpxor ymm0, ymm0, ymm0
+        let loop_start = n;
+        put(&mut code, &mut n, &[0x51]); // push rcx
+        put(&mut code, &mut n, &[0x48, 0x89, 0xc1]); // mov rcx, rax
+        put(&mut code, &mut n, &[0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
+        put(&mut code, &mut n, &[0xc5, 0xfd, 0x7f, 0x01]); // vmovdqa [rcx], ymm0
+        put(&mut code, &mut n, &[0xc5, 0xfd, 0x7f, 0x41, 0x20]); // vmovdqa [rcx+0x20], ymm0
+        put(&mut code, &mut n, &[0x59]); // pop rcx
+        put(&mut code, &mut n, &[0x48, 0x83, 0xc0, 0x40]); // add rax, 0x40
+        put(&mut code, &mut n, &cmp);
+        let back = i8::try_from((loop_start as i64) - (n as i64 + 2)).ok()?;
+        put(&mut code, &mut n, &[0x72, back as u8]); // jb loop_start
+        put(&mut code, &mut n, &[0xc5, 0xfe, 0x6f, 0x04, 0x24]); // vmovdqu ymm0, [rsp]
+        put(&mut code, &mut n, &[0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+        put(&mut code, &mut n, &[0xc5, 0xf8, 0x77]); // vzeroupper
+    } else {
+        put(&mut code, &mut n, &[0x51]); // push rcx
+        put(&mut code, &mut n, &[0x48, 0x89, 0xc1]); // mov rcx, rax
+        put(&mut code, &mut n, &[0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
+        for k in 0..8u8 {
+            put(&mut code, &mut n, &[0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]); // mov qword [rcx + 8k], 0
+        }
+        put(&mut code, &mut n, &[0x59]); // pop rcx
+        put(&mut code, &mut n, &[0x48, 0x83, 0xc0, 0x40]); // add rax, 40h
+        put(&mut code, &mut n, &cmp);
+        let back = i8::try_from(-(n as i64 + 2)).ok()?;
+        put(&mut code, &mut n, &[0x72, back as u8]); // jb start
     }
-    put(&mut code, &mut n, &[0x59]); // pop rcx
-    put(&mut code, &mut n, &[0x48, 0x83, 0xc0, 0x40]); // add rax, 40h
-    put(&mut code, &mut n, &cmp);
-    let back = i8::try_from(-(n as i64 + 2)).ok()?;
-    put(&mut code, &mut n, &[0x72, back as u8]); // jb start
     let end = stub + n as u64;
     put(&mut code, &mut n, &jump(end, at + 12)?); // jmp after loop
     (n <= code.len()).then_some((code, n))
+}
+
+/// Binary-patches `Op::ZeroLoopPtr` (`mov rax, ptr; add ptr, 0x40; clzero; cmp ptr, limit; jb start`)
+/// at `start` (first 5 bytes) to jump to an AVX2/scalar near-trampoline executing the exact loop
+/// with zero subsequent Intel VEH exceptions (Wave C.3).
+#[cfg(windows)]
+unsafe fn patch_clzero_ptr(start: u64, end_after_jb: u64) {
+    let total_len = end_after_jb.saturating_sub(start) as usize;
+    if total_len < 12 || total_len > 24 || (start & 15) + 5 > 16 {
+        return;
+    }
+    let room = ROOM_AT.load(Relaxed);
+    if room == 0 || jump(start, room).is_none() || jump(start, room + ROOM_LEN).is_none() {
+        return;
+    }
+    // SAFETY: `start..end_after_jb` was already verified readable & decoded by `classify`/`confirm_zero_ptr`.
+    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, total_len) };
+    // Locate the 3-byte `clzero` (`0F 01 FC`) inside `[start..end_after_jb]`.
+    let Some(clzero_off) = raw.windows(3).position(|w| w == [0x0f, 0x01, 0xfc]) else {
+        return;
+    };
+    let prefix = &raw[..clzero_off]; // `mov rax, ptr; add ptr, 0x40` (or `add; mov`)
+    let suffix_end = total_len.saturating_sub(2); // strip `jb rel8` (2 bytes at end)
+    if clzero_off + 3 >= suffix_end || raw[suffix_end] != 0x72 {
+        return;
+    }
+    let cmp_bytes = &raw[clzero_off + 3..suffix_end]; // `cmp ptr, limit`
+    let offset = ROOM_USED.fetch_add(STUB_SLOT, Relaxed);
+    if offset + STUB_SLOT > ROOM_LEN {
+        return;
+    }
+    let stub = room + offset;
+    fn put(buf: &mut [u8], n: &mut usize, bytes: &[u8]) {
+        if let Some(to) = buf.get_mut(*n..*n + bytes.len()) {
+            to.copy_from_slice(bytes);
+        }
+        *n += bytes.len();
+    }
+    let mut body = [0u8; STUB_SLOT as usize];
+    let mut n = 0usize;
+    let use_avx2 = cfg!(target_arch = "x86_64") && std::is_x86_feature_detected!("avx2");
+    if use_avx2 {
+        put(&mut body, &mut n, &[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+        put(&mut body, &mut n, &[0xc5, 0xfe, 0x7f, 0x04, 0x24]); // vmovdqu [rsp], ymm0
+        put(&mut body, &mut n, &[0xc5, 0xfd, 0xef, 0xc0]); // vpxor ymm0, ymm0, ymm0
+        let loop_start = n;
+        put(&mut body, &mut n, prefix); // mov rax, ptr; add ptr, 0x40
+        put(&mut body, &mut n, &[0x51]); // push rcx
+        put(&mut body, &mut n, &[0x48, 0x89, 0xc1]); // mov rcx, rax
+        put(&mut body, &mut n, &[0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
+        put(&mut body, &mut n, &[0xc5, 0xfd, 0x7f, 0x01]); // vmovdqa [rcx], ymm0
+        put(&mut body, &mut n, &[0xc5, 0xfd, 0x7f, 0x41, 0x20]); // vmovdqa [rcx+0x20], ymm0
+        put(&mut body, &mut n, &[0x59]); // pop rcx
+        put(&mut body, &mut n, cmp_bytes); // cmp ptr, limit
+        let Some(back) = i8::try_from((loop_start as i64) - (n as i64 + 2)).ok() else { return };
+        put(&mut body, &mut n, &[0x72, back as u8]); // jb loop_start
+        put(&mut body, &mut n, &[0xc5, 0xfe, 0x6f, 0x04, 0x24]); // vmovdqu ymm0, [rsp]
+        put(&mut body, &mut n, &[0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+        put(&mut body, &mut n, &[0xc5, 0xf8, 0x77]); // vzeroupper
+    } else {
+        let loop_start = n;
+        put(&mut body, &mut n, prefix);
+        put(&mut body, &mut n, &[0x51]); // push rcx
+        put(&mut body, &mut n, &[0x48, 0x89, 0xc1]); // mov rcx, rax
+        put(&mut body, &mut n, &[0x48, 0x83, 0xe1, 0xc0]); // and rcx, -64
+        for k in 0..8u8 {
+            put(&mut body, &mut n, &[0x48, 0xc7, 0x41, k * 8, 0, 0, 0, 0]);
+        }
+        put(&mut body, &mut n, &[0x59]); // pop rcx
+        put(&mut body, &mut n, cmp_bytes);
+        let Some(back) = i8::try_from((loop_start as i64) - (n as i64 + 2)).ok() else { return };
+        put(&mut body, &mut n, &[0x72, back as u8]);
+    }
+    let Some(to_end) = jump(stub + n as u64, end_after_jb) else { return };
+    put(&mut body, &mut n, &to_end);
+    if n > body.len() {
+        return;
+    }
+    let (Some(to_stub), Some(was)) = (jump(start, stub), raw.first_chunk::<5>()) else {
+        return;
+    };
+    // SAFETY: our own trampoline slab, published atomically by `patch` below.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, n);
+        FlushInstructionCache(GetCurrentProcess(), stub as *const _, n);
+    }
+    if unsafe { patch(start, *was, to_stub) } && ZERO_PATCHED.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(at = format_args!("{start:#x}"), stub = format_args!("{stub:#x}"), "console_insn: patched first clzero pointer loop");
+    }
 }
 
 fn with_patch(word: u128, at: u64, patch: &[u8]) -> Option<u128> {
@@ -1440,7 +1556,8 @@ mod patch_tests {
         assert!(!clzero_can_patch(0x14000_000c, &code));
         let (buf, len) = clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xd0]).unwrap();
         assert!(len <= STUB_SLOT as usize);
-        assert_eq!(buf[0], 0x51); // push rcx
+        assert!(buf[0] == 0x48 || buf[0] == 0x51); // AVX2 (`sub rsp, 0x20`) or scalar (`push rcx`)
+        assert!(clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xc8]).is_some()); // `cmp rax, rcx` safe
         // Reject cmp rax, rax.
         assert!(clzero_stub(0x14000_0000, 0x14010_0000, [0x48, 0x39, 0xc0]).is_none());
     }

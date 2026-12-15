@@ -1653,9 +1653,20 @@ fn frame_ahead(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+#[repr(align(64))]
+struct CacheAlignedLock(std::sync::Mutex<()>);
+
+impl std::ops::Deref for CacheAlignedLock {
+    type Target = std::sync::Mutex<()>;
+    #[inline(always)]
+    fn deref(&self) -> &std::sync::Mutex<()> {
+        &self.0
+    }
+}
+
 const GLOBAL_TABLE_STRIPES: usize = 64;
-static GLOBAL_TABLE_LOCKS: [std::sync::Mutex<()>; GLOBAL_TABLE_STRIPES] =
-    [const { std::sync::Mutex::new(()) }; GLOBAL_TABLE_STRIPES];
+static GLOBAL_TABLE_LOCKS: [CacheAlignedLock; GLOBAL_TABLE_STRIPES] =
+    [const { CacheAlignedLock(std::sync::Mutex::new(())) }; GLOBAL_TABLE_STRIPES];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
     /// This thread is inside a bind that holds a stripe lock (a block's setter

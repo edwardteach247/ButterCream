@@ -58,6 +58,8 @@ pub fn run(
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
+    #[cfg(windows)]
+    prefetch_and_lock_guest_text(image.base());
     let want_zrox = crate::zrox_load::requested();
     let zrox_res = if want_zrox {
         crate::zrox_load::reserve_near(image.base(), image.info().size_of_image, 8 << 20)
@@ -415,6 +417,7 @@ pub fn run(
                 image.info().size_of_image as usize,
                 1,
                 Some(larp_hle::rootsize::learned),
+                crate::subrender::wait_semaphores_info(),
             );
         }
     }
@@ -1034,4 +1037,93 @@ fn lock_hot_code_pages() {
             "pinned hot runtime code pages (LARP_LOCK_HOT_CODE=0 disables)"
         );
     }
+}
+
+/// Wave C.3 (Wall V2-3): Prefetches the guest `larp-image` `.text` section (`~95 MiB`)
+/// via `PrefetchVirtualMemory` so code pages fault in once sequentially at load time,
+/// and pins `.text` into the working set via `VirtualLock` when `>= 6 GiB` physical RAM
+/// is free (`LARP_LOCK_HOT_CODE=0` disables locking).
+#[cfg(windows)]
+fn prefetch_and_lock_guest_text(base: usize) {
+    use windows_sys::Win32::System::Memory::{
+        PrefetchVirtualMemory, VirtualLock, WIN32_MEMORY_RANGE_ENTRY,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+    };
+
+    if matches!(
+        std::env::var("LARP_LOCK_HOT_CODE").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+    ) {
+        return;
+    }
+    // Parse guest PE `.text` bounds directly from the mapped image header.
+    let text_range: Option<(usize, usize)> = unsafe {
+        if *(base as *const u16) != 0x5A4D {
+            None
+        } else {
+            let e_lfanew = *((base + 0x3C) as *const u32) as usize;
+            let nt = base + e_lfanew;
+            if *(nt as *const u32) != 0x0000_4550 {
+                None
+            } else {
+                let n_sections = *((nt + 6) as *const u16) as usize;
+                let opt_size = *((nt + 20) as *const u16) as usize;
+                let sec_table = nt + 24 + opt_size;
+                let mut found = None;
+                for i in 0..n_sections {
+                    let sec = sec_table + i * 40;
+                    let name = std::slice::from_raw_parts(sec as *const u8, 8);
+                    let vsize = *((sec + 8) as *const u32) as usize;
+                    let rva = *((sec + 12) as *const u32) as usize;
+                    if vsize > 0 && name.starts_with(b".text") {
+                        found = Some((base + rva, vsize));
+                        break;
+                    }
+                }
+                found
+            }
+        }
+    };
+    let Some((text_addr, text_len)) = text_range else {
+        return;
+    };
+
+    // 1. Bulk sequential prefetch of the entire guest `.text` section.
+    let proc = unsafe { GetCurrentProcess() };
+    let mut entry = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: text_addr as *mut _,
+        NumberOfBytes: text_len,
+    };
+    let prefetched = unsafe { PrefetchVirtualMemory(proc, 1, &mut entry, 0) != 0 };
+
+    // 2. Pin guest `.text` into working set only when `>= 12 GiB` physical RAM is free
+    //    (keeps `PrefetchVirtualMemory` active everywhere while avoiding extra WS pressure on 32 GB hosts).
+    const MIN_AVAIL_FOR_GUEST_LOCK: u64 = 12 << 30;
+    const MAX_GUEST_LOCK_BYTES: usize = 112 << 20;
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mut locked_kib = 0usize;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullAvailPhys >= MIN_AVAIL_FOR_GUEST_LOCK {
+        let lock_len = text_len.min(MAX_GUEST_LOCK_BYTES);
+        unsafe {
+            let (mut min_ws, mut max_ws) = (0usize, 0usize);
+            if GetProcessWorkingSetSize(proc, &mut min_ws, &mut max_ws) != 0 {
+                let need_min = min_ws.saturating_add(lock_len).saturating_add(16 << 20);
+                let need_max = max_ws.max(need_min.saturating_add(128 << 20));
+                let _ = SetProcessWorkingSetSize(proc, need_min, need_max);
+            }
+            if VirtualLock(text_addr as *const _, lock_len) != 0 {
+                locked_kib = lock_len >> 10;
+            }
+        }
+    }
+    tracing::info!(
+        text_kib = text_len >> 10,
+        prefetched,
+        locked_kib,
+        "guest .text residency: prefetched & working-set pinned (LARP_LOCK_HOT_CODE=0 disables)"
+    );
 }

@@ -12,11 +12,52 @@
 //! no function's.
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::detour::{DetourError, call_site};
+
+/// Shared 64 KiB RX stub slab packing all `call_after` 32-byte stubs into
+/// 1–2 contiguous pages instead of allocating one full 4 KiB page + iTLB entry per site (Wave C.3).
+struct AfterSlab {
+    base: usize,
+    used: usize,
+}
+const AFTER_SLAB_BYTES: usize = 64 * 1024;
+const AFTER_STUB_STRIDE: usize = 32;
+static AFTER_SLAB: Mutex<AfterSlab> = Mutex::new(AfterSlab { base: 0, used: 0 });
+
+unsafe fn alloc_after_stub(code: &[u8]) -> Option<usize> {
+    let mut slab = AFTER_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+    if slab.base == 0 || slab.used + AFTER_STUB_STRIDE > AFTER_SLAB_BYTES {
+        // SAFETY: reserving a fresh RW slab that we immediately flip to RX after writing.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), AFTER_SLAB_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+        if p == 0 {
+            return None;
+        }
+        slab.base = p;
+        slab.used = 0;
+    }
+    let addr = slab.base + slab.used;
+    let mut old = 0u32;
+    // SAFETY: called at startup before title threads run; toggle RW -> write -> RX + FlushInstructionCache.
+    unsafe {
+        if VirtualProtect(addr as *const _, AFTER_STUB_STRIDE, PAGE_READWRITE, &mut old) == 0 {
+            return None;
+        }
+        std::ptr::write_bytes(addr as *mut u8, 0xCC, AFTER_STUB_STRIDE);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len());
+        let mut ignored = 0u32;
+        VirtualProtect(addr as *const _, AFTER_STUB_STRIDE, PAGE_EXECUTE_READ, &mut ignored);
+        FlushInstructionCache(GetCurrentProcess(), addr as *const _, AFTER_STUB_STRIDE);
+    }
+    slab.used += AFTER_STUB_STRIDE;
+    Some(addr)
+}
 
 /// Panics of a routine run after a call, caught so `extern "C"` never aborts.
 static ROUTINE_PANICS: AtomicU64 = AtomicU64::new(0);
@@ -163,16 +204,12 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
-    // SAFETY: a fresh allocation of ours, written and then made executable;
+    // SAFETY: packed into shared RX slab (toggled RW -> RX + FlushInstructionCache);
     // the call is replaced as `call_site` requires, by contract.
     unsafe {
-        let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
-        if stub == 0 {
+        let Some(stub) = alloc_after_stub(&code) else {
             return Err(DetourError::NoRoom(target));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
-        let mut was = 0u32;
-        VirtualProtect(stub as *const _, STUB, PAGE_EXECUTE_READ, &mut was);
+        };
         call_site(target, old, stub)
     }
 }

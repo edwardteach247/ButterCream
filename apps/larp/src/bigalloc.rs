@@ -171,26 +171,45 @@ fn class(size: usize) -> usize {
     size.div_ceil(step) * step
 }
 
-const KEPT_BYTES: usize = 64 << 20;
-const KEPT_LARGEST: usize = 64 << 20;
-const KEPT_PLACES: usize = 128;
+/// Wave C.3: Raised `KEPT_BYTES` 64 MiB -> 256 MiB and sharded across 8
+/// cache-line-aligned size-class pools (`32 MiB` / `32` slots per shard) to
+/// eliminate single-mutex contention and `VirtualAlloc`/`VirtualFree` churn
+/// on concurrent large streaming/staging allocations.
+const KEPT_SHARDS: usize = 8;
+const KEPT_SHARD_BYTES: usize = 32 << 20; // 8 * 32 MiB = 256 MiB total
+const KEPT_LARGEST: usize = 32 << 20;
+const KEPT_SHARD_PLACES: usize = 32; // 8 * 32 = 256 total cached blocks
 
 struct Kept {
-    blocks: [(usize, usize); KEPT_PLACES],
+    blocks: [(usize, usize); KEPT_SHARD_PLACES],
     bytes: usize,
 }
 
-static KEPT: std::sync::Mutex<Kept> = std::sync::Mutex::new(Kept {
-    blocks: [(0, 0); KEPT_PLACES],
-    bytes: 0,
-});
+#[repr(align(64))]
+struct KeptShard(std::sync::Mutex<Kept>);
 
-fn kept() -> std::sync::MutexGuard<'static, Kept> {
-    KEPT.lock().unwrap_or_else(|e| e.into_inner())
+static KEPT: [KeptShard; KEPT_SHARDS] = [const {
+    KeptShard(std::sync::Mutex::new(Kept {
+        blocks: [(0, 0); KEPT_SHARD_PLACES],
+        bytes: 0,
+    }))
+}; KEPT_SHARDS];
+
+#[inline(always)]
+fn kept_shard_index(size: usize) -> usize {
+    let bucket = (usize::BITS - 1 - size.leading_zeros()) as usize;
+    (bucket ^ (size >> 18)) & (KEPT_SHARDS - 1)
+}
+
+fn kept(size: usize) -> std::sync::MutexGuard<'static, Kept> {
+    KEPT[kept_shard_index(size)]
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn take_kept(size: usize) -> Option<*mut u8> {
-    let mut kept = kept();
+    let mut kept = kept(size);
     let place = kept.blocks.iter().position(|&(at, s)| at != 0 && s == size)?;
     let (at, _) = std::mem::take(&mut kept.blocks[place]);
     kept.bytes -= size;
@@ -201,8 +220,8 @@ fn keep(at: *mut u8, size: usize) -> bool {
     if size > KEPT_LARGEST {
         return false;
     }
-    let mut kept = kept();
-    if kept.bytes + size > KEPT_BYTES {
+    let mut kept = kept(size);
+    if kept.bytes + size > KEPT_SHARD_BYTES {
         return false;
     }
     let Some(place) = kept.blocks.iter().position(|&(at, _)| at == 0) else {

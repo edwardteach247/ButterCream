@@ -99,6 +99,18 @@ pub(crate) fn region_epoch(start: usize, end: usize) -> u64 {
 /// Monotonic asking counter; 0 means "never".
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// Cache-line-aligned wrapper eliminating false sharing across striped lock/journal arrays (Wave C.3).
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
+impl<T> std::ops::Deref for CacheAligned<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Serializes `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` with recording its
 /// cleared pages into [`JOURNALS`] so concurrent askers cannot miss a reset,
 /// striped by 64 MiB address stripe so disjoint allocations run in parallel.
@@ -106,17 +118,18 @@ const WW_STRIPE_SHIFT: usize = 26;
 const WW_SHARDS: usize = 64;
 const JOURNAL_PAGE_STRIPE_SHIFT: usize = WW_STRIPE_SHIFT - 16; // 1024 * 64 KiB = 64 MiB
 const JOURNAL_SHARDS: usize = WW_SHARDS;
-static WRITE_WATCH_LOCKS: [Mutex<()>; WW_SHARDS] = [const { Mutex::new(()) }; WW_SHARDS];
-static JOURNALS: [RwLock<crate::shadow::cold_skip::Written>; JOURNAL_SHARDS] =
-    [const { RwLock::new(crate::shadow::cold_skip::Written::new()) }; JOURNAL_SHARDS];
+static WRITE_WATCH_LOCKS: [CacheAligned<Mutex<()>>; WW_SHARDS] =
+    [const { CacheAligned(Mutex::new(())) }; WW_SHARDS];
+static JOURNALS: [CacheAligned<RwLock<crate::shadow::cold_skip::Written>>; JOURNAL_SHARDS] =
+    [const { CacheAligned(RwLock::new(crate::shadow::cold_skip::Written::new())) }; JOURNAL_SHARDS];
 /// With `LARP_DIRTY_4K`: `(last_ask, prev_ask, mask_4k)` per 64 KiB page for
 /// writes reported by `GetWriteWatch`, sharded identically to [`JOURNALS`].
-static SUB_JOURNALS: [RwLock<BTreeMap<usize, (u64, u64, u16)>>; JOURNAL_SHARDS] =
-    [const { RwLock::new(BTreeMap::new()) }; JOURNAL_SHARDS];
+static SUB_JOURNALS: [CacheAligned<RwLock<BTreeMap<usize, (u64, u64, u16)>>>; JOURNAL_SHARDS] =
+    [const { CacheAligned(RwLock::new(BTreeMap::new())) }; JOURNAL_SHARDS];
 /// In-flight guarded write notes between `guard()` releasing `GUARDS` and
 /// `journal_record_and_read_marked()` updating `JOURNALS`, per journal shard.
-static PENDING_JOURNAL_NOTES: [AtomicUsize; JOURNAL_SHARDS] =
-    [const { AtomicUsize::new(0) }; JOURNAL_SHARDS];
+static PENDING_JOURNAL_NOTES: [CacheAligned<AtomicUsize>; JOURNAL_SHARDS] =
+    [const { CacheAligned(AtomicUsize::new(0)) }; JOURNAL_SHARDS];
 
 /// Whether refreshes of stale write-watched pages copy only the 4 KiB sub-pages
 /// reported by `GetWriteWatch` (`LARP_DIRTY_4K=0` disables; on by default).

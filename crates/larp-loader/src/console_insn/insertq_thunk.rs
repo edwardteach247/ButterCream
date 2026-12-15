@@ -29,8 +29,9 @@ const SWITCH: &str = "LARP_PATCH_INSERTQ";
 /// Bytes of a thunk page one thunk, its constant and its unwind data take.
 const SLOT: usize = 128;
 
-/// Sites remembered (patched or refused); past this, sites stay emulated.
-const SITES: usize = 256;
+/// Sites remembered (patched or refused); raised 256 -> 4,096 (Wave C.3) so Intel
+/// CPUs never exhaust thunk capacity and fall back to VEH exceptions mid-gameplay.
+const SITES: usize = 4096;
 
 /// The prolog: `lea rsp, [rsp - 16]`, which moves the stack pointer
 /// without touching the flags.

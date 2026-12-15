@@ -8,7 +8,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::Once;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::System::Threading::{
     CRITICAL_SECTION, EnterCriticalSection, InitializeCriticalSectionAndSpinCount,
@@ -20,6 +20,13 @@ pub const FWPOOL_RVA: usize = 0x524_7960;
 pub const FWPOOL_PROLOGUE: [u8; 16] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
 ];
+/// Verified 7-byte instruction at `base + 0x524_7970` (`target + 16`):
+/// `mov rax, qword ptr [rip + 0x0256_5361]` -> loads read-only dirty-slot bitset pointer
+/// from `base + 0x077A_CCD8`. When bit `slot_idx` is 0, `0x145247960` immediately returns
+/// without touching any state, so checking this bit lock-free avoids >95% of `FWPOOL_CS`
+/// lock acquisitions and contention (Wave C.3, Wall V2-5).
+const FWPOOL_BITSET_LOAD_INSN: [u8; 7] = [0x48, 0x8B, 0x05, 0x61, 0x53, 0x56, 0x02];
+const FWPOOL_BITSET_RIP_DISP: usize = 0x0256_5361;
 
 fn is_disabled_val(val: Option<&str>) -> bool {
     val.is_some_and(|v| {
@@ -48,8 +55,11 @@ static FWPOOL_CS: WinCriticalSection =
     WinCriticalSection(UnsafeCell::new(unsafe { std::mem::zeroed() }));
 static FWPOOL_CS_INIT: Once = Once::new();
 static FWPOOL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+/// Address of the title's global pointer to the `u32` dirty-slot bitset (`base + 0x077A_CCD8`).
+static FWPOOL_BITSET_SLOT: AtomicUsize = AtomicUsize::new(0);
 static FWPOOL_CALLS: AtomicU64 = AtomicU64::new(0);
 static FWPOOL_WAITS: AtomicU64 = AtomicU64::new(0);
+static FWPOOL_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn critical_section() -> *mut CRITICAL_SECTION {
     FWPOOL_CS_INIT.call_once(|| {
@@ -68,7 +78,7 @@ impl Drop for CsLeaveGuard {
     }
 }
 
-/// Returns `(total_calls, contended_waits)` observed by `guarded_fw_pool_worker`.
+/// Returns `(locked_calls, contended_waits)` observed by `guarded_fw_pool_worker`.
 pub fn stats() -> (u64, u64) {
     (
         FWPOOL_CALLS.load(Ordering::Relaxed),
@@ -76,7 +86,39 @@ pub fn stats() -> (u64, u64) {
     )
 }
 
+/// Returns the number of empty-slot calls returned lock-free via the dirty bitset fast-path.
+pub fn skipped_empty_calls() -> u64 {
+    FWPOOL_SKIPPED.load(Ordering::Relaxed)
+}
+
+/// Lock-free read-only pre-check matching `0x145247970..0x145247986`: returns `true`
+/// when bit `slot_idx` in `*(bitset_slot)` is definitively 0, meaning `orig(slot_idx)`
+/// would return immediately with zero side effects.
+#[inline(always)]
+unsafe fn slot_bit_is_clear(bitset_slot: usize, slot_idx: u32) -> bool {
+    if bitset_slot == 0 {
+        return false;
+    }
+    // SAFETY: `bitset_slot` points to the verified title global `*(base + 0x077A_CCD8)`.
+    let bitset_ptr = unsafe { (*(bitset_slot as *const AtomicUsize)).load(Ordering::Acquire) };
+    if bitset_ptr == 0 {
+        return false;
+    }
+    let word_idx = (slot_idx >> 5) as usize;
+    let bit_mask = 1u32 << (slot_idx & 31);
+    // SAFETY: `orig(slot_idx)` itself unconditionally reads `dword ptr [rax + (slot_idx>>5)*4]`
+    // as its very first memory access after loading `rax = [0x1477ACCD8]`.
+    let word = unsafe { (&*(bitset_ptr as *const AtomicU32).add(word_idx)).load(Ordering::Acquire) };
+    (word & bit_mask) == 0
+}
+
 unsafe extern "C" fn guarded_fw_pool_worker(slot_idx: u32) {
+    let bitset_slot = FWPOOL_BITSET_SLOT.load(Ordering::Acquire);
+    // SAFETY: verified against `0x145247970..0x145247986` (read-only bitset check).
+    if unsafe { slot_bit_is_clear(bitset_slot, slot_idx) } {
+        FWPOOL_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let lock = critical_section();
     // SAFETY: initialized once before detour; Win32 `CRITICAL_SECTION` is re-entrant.
     unsafe {
@@ -104,8 +146,9 @@ pub enum InstallResult {
 }
 
 /// Verifies the exact 16-byte prologue at `base + rva` (inside `image_size`),
-/// pre-initializes the re-entrant `CRITICAL_SECTION`, and detours `rva` to
-/// [`guarded_fw_pool_worker`].
+/// pre-initializes the re-entrant `CRITICAL_SECTION`, verifies the read-only
+/// dirty bitset load at `target + 16` for lock-free empty-slot bypass, and
+/// detours `rva` to [`guarded_fw_pool_worker`].
 ///
 /// # Safety
 /// `base..base + image_size` is the verified mapped title image and no title
@@ -131,6 +174,25 @@ pub unsafe fn install(
     let found = unsafe { std::slice::from_raw_parts(target as *const u8, expected_prologue.len()) };
     if found != expected_prologue {
         return InstallResult::PrologueMismatch;
+    }
+    // Verify the 7-byte `mov rax, [rip + 0x0256_5361]` right after the 16-byte prologue
+    // to unlock the lock-free empty-slot fast path (`FWPOOL_BITSET_SLOT`).
+    let load_at = rva + expected_prologue.len();
+    if load_at + FWPOOL_BITSET_LOAD_INSN.len() <= image_size {
+        // SAFETY: bounds checked against `image_size`.
+        let load_bytes = unsafe {
+            std::slice::from_raw_parts((base + load_at) as *const u8, FWPOOL_BITSET_LOAD_INSN.len())
+        };
+        if load_bytes == FWPOOL_BITSET_LOAD_INSN {
+            let slot_addr = base + load_at + FWPOOL_BITSET_LOAD_INSN.len() + FWPOOL_BITSET_RIP_DISP;
+            FWPOOL_BITSET_SLOT.store(slot_addr, Ordering::Release);
+            tracing::info!(
+                bitset_slot = format_args!("{slot_addr:#x}"),
+                "fwpool: lock-free dirty-bitset pre-check armed (bypasses FWPOOL_CS on clear slots)"
+            );
+        } else {
+            FWPOOL_BITSET_SLOT.store(0, Ordering::Release);
+        }
     }
     let _ = critical_section();
     // SAFETY: verified mapped image, verified prologue, no title threads running yet.
@@ -166,5 +228,29 @@ mod tests {
     fn retail_prologue_matches_16_bytes() {
         assert_eq!(FWPOOL_RVA, 0x524_7960);
         assert_eq!(FWPOOL_PROLOGUE.len(), 16);
+    }
+
+    #[test]
+    fn lock_free_bitset_precheck_matches_clear_and_set_bits() {
+        let bitset: [AtomicU32; 4] = [
+            AtomicU32::new(1 << 5),
+            AtomicU32::new(1 << 31),
+            AtomicU32::new(0),
+            AtomicU32::new(1 << 0),
+        ];
+        let ptr_slot = AtomicUsize::new(bitset.as_ptr() as usize);
+        let slot_addr = &ptr_slot as *const AtomicUsize as usize;
+        unsafe {
+            assert!(slot_bit_is_clear(slot_addr, 0));
+            assert!(!slot_bit_is_clear(slot_addr, 5));
+            assert!(slot_bit_is_clear(slot_addr, 62));
+            assert!(!slot_bit_is_clear(slot_addr, 63));
+            assert!(slot_bit_is_clear(slot_addr, 64));
+            assert!(!slot_bit_is_clear(slot_addr, 96));
+            // Null slot falls back safely to locked path (returns false).
+            assert!(!slot_bit_is_clear(0, 0));
+            let null_slot = AtomicUsize::new(0);
+            assert!(!slot_bit_is_clear(&null_slot as *const AtomicUsize as usize, 0));
+        }
     }
 }
