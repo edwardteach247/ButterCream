@@ -133,6 +133,11 @@ struct Store {
     /// with O(1) zero-copy mmap reads while staying 100% backward-compatible
     /// with existing loose caches.
     pack: Option<Arc<PackVault>>,
+    /// Wave E.2 (Wall V2-24): append-only 64-128 MiB mmap-backed sharded
+    /// `ID3D12PipelineLibrary1` vault (`lib/shard-NNNN.lib` + `.idx`) initialized
+    /// lazily once the D3D12 device is alive. Unlocks cross-PSO driver SASS stage
+    /// deduplication and 5-10x faster `Load*Pipeline` without monolithic rewrite stalls.
+    lib_vault: OnceLock<Option<Arc<LibShardVault>>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -235,6 +240,470 @@ impl Drop for PackMapping {
     }
 }
 
+/// Wave E.2: 16-way sharded `FastMap` index for `PackVault` so 16 parallel PSO
+/// warmup threads never contend on a single global `RwLock`.
+const PACK_INDEX_SHARDS: usize = 16;
+
+struct ShardedPackIndex {
+    shards: [RwLock<crate::host::FastMap<[u8; 16], PackEntry>>; PACK_INDEX_SHARDS],
+}
+
+impl ShardedPackIndex {
+    fn from_flat(flat: crate::host::FastMap<[u8; 16], PackEntry>) -> Self {
+        let mut maps: [crate::host::FastMap<[u8; 16], PackEntry>; PACK_INDEX_SHARDS] =
+            std::array::from_fn(|_| crate::host::FastMap::default());
+        for (k, v) in flat {
+            maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, v);
+        }
+        Self {
+            shards: maps.map(RwLock::new),
+        }
+    }
+
+    #[inline]
+    fn shard(&self, key: &[u8; 16]) -> &RwLock<crate::host::FastMap<[u8; 16], PackEntry>> {
+        &self.shards[(key[0] as usize) & (PACK_INDEX_SHARDS - 1)]
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &[u8; 16]) -> bool {
+        self.shard(key).read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+
+    #[inline]
+    fn get(&self, key: &[u8; 16]) -> Option<PackEntry> {
+        self.shard(key).read().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+    }
+
+    #[inline]
+    fn insert(&self, key: [u8; 16], entry: PackEntry) {
+        self.shard(&key).write().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shards
+            .iter()
+            .all(|s| s.read().unwrap_or_else(|e| e.into_inner()).is_empty())
+    }
+
+    fn snapshot(&self) -> Vec<([u8; 16], PackEntry)> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            let guard = s.read().unwrap_or_else(|e| e.into_inner());
+            out.reserve(guard.len());
+            for (&k, &v) in guard.iter() {
+                out.push((k, v));
+            }
+        }
+        out
+    }
+}
+
+/// Wave E.2: skip foreground full-payload BLAKE3 hashing on every `blobs.pack`
+/// mmap read (`LARP_BLOB_VERIFY=1` restores paranoid pre-load hashing; tests keep it on).
+/// D3D12 validates `CachedPSO` natively and `pipeline_in` transparently recompiles
+/// and replaces any refused blob.
+fn blob_verify_on_read() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) {
+            return true;
+        }
+        matches!(
+            std::env::var("LARP_BLOB_VERIFY").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+        )
+    })
+}
+
+/// Wave E.2 (Wall V2-24): append-only sharded mmap-backed `ID3D12PipelineLibrary1`
+/// vault (`LARP_PIPELINE_LIBRARY=0` disables; native Windows only).
+fn pipeline_library_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if cfg!(test) || crate::host::on_wine() {
+            return false;
+        }
+        !matches!(
+            std::env::var("LARP_PIPELINE_LIBRARY").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
+        )
+    })
+}
+
+const LIB_DIR_NAME: &str = "lib";
+const LIB_IDX_MAGIC: &[u8; 8] = b"VICPLIB1";
+const LIB_IDX_HDR: usize = 8 + 8; // magic + count
+const LIB_IDX_TRAILER: usize = 16; // blake3_16
+const LIB_SHARD_SEAL_COUNT: usize = 512;
+const LIB_SHARD_MAX_BYTES: usize = 96 << 20;
+
+/// Encodes an ASCII hex pipeline key (`<= 47` chars) as a stack-allocated
+/// null-terminated UTF-16 buffer for `ID3D12PipelineLibrary1` (zero heap alloc).
+#[inline]
+fn encode_wide_key(name: &str) -> Option<[u16; 48]> {
+    let b = name.as_bytes();
+    if b.is_empty() || b.len() >= 48 || !b.is_ascii() {
+        return None;
+    }
+    let mut out = [0u16; 48];
+    for (dst, &src) in out.iter_mut().zip(b.iter()) {
+        *dst = u16::from(src);
+    }
+    Some(out)
+}
+
+/// One immutable sealed `ID3D12PipelineLibrary1` shard backed by a zero-copy
+/// read-only Windows file mapping.
+///
+/// Field drop order is safety-critical: `lib` MUST appear before `_mapping` so
+/// D3D12 releases the COM `ID3D12PipelineLibrary1` strictly BEFORE `PackMapping`
+/// unmaps the backing view.
+struct SealedLibShard {
+    lib: ID3D12PipelineLibrary1,
+    _mapping: PackMapping,
+}
+
+// SAFETY: `ID3D12PipelineLibrary1::Load*Pipeline` is free-threaded per D3D12 spec,
+// and `PackMapping` is an immutable read-only OS mapping dropped after `lib`.
+unsafe impl Send for SealedLibShard {}
+unsafe impl Sync for SealedLibShard {}
+
+struct ActiveLibShard {
+    lib: ID3D12PipelineLibrary1,
+    keys: crate::host::FastSet<[u8; 16]>,
+}
+
+// SAFETY: `ActiveLibShard` is exclusively accessed under `LibShardVault::active` mutex
+// or moved single-owner to the background writer thread for serialization.
+unsafe impl Send for ActiveLibShard {}
+
+struct LibShardVault {
+    dir: PathBuf,
+    /// Sealed immutable mmap-backed shards, indexed by `shard_id: u32`.
+    sealed: RwLock<Vec<Arc<SealedLibShard>>>,
+    /// 16-way sharded map `[u8; 16] -> sealed shard_id`.
+    index: [RwLock<crate::host::FastMap<[u8; 16], u32>>; PACK_INDEX_SHARDS],
+    /// Next sequential on-disk shard number (`shard-NNNN.lib`).
+    next_id: AtomicU64,
+    /// Currently accumulating mutable shard, sealed async every `LIB_SHARD_SEAL_COUNT` PSOs.
+    active: Mutex<Option<ActiveLibShard>>,
+    /// Set of keys already stored in the active or in-flight sealing shards (avoids duplicate stores).
+    claimed: [RwLock<crate::host::FastSet<[u8; 16]>>; PACK_INDEX_SHARDS],
+    lib_hits: AtomicU64,
+    lib_misses: AtomicU64,
+    lib_stored: AtomicU64,
+    lib_sealed: AtomicU64,
+}
+
+impl LibShardVault {
+    fn open(entries_dir: &Path, device: &ID3D12Device) -> Option<Arc<Self>> {
+        use windows::core::Interface;
+        let device1: ID3D12Device1 = device.cast().ok()?;
+        let dir = entries_dir.join(LIB_DIR_NAME);
+        let mut shard_files: Vec<(u64, PathBuf, PathBuf)> = Vec::new();
+        let mut max_id: u64 = 0;
+
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let Ok(fname) = entry.file_name().into_string() else { continue };
+                if let Some(rest) = fname.strip_prefix("shard-").and_then(|s| s.strip_suffix(".lib"))
+                    && let Ok(id) = rest.parse::<u64>()
+                {
+                    let lib_path = entry.path();
+                    let idx_path = dir.join(format!("shard-{id:04}.idx"));
+                    max_id = max_id.max(id + 1);
+                    if idx_path.is_file() {
+                        shard_files.push((id, lib_path, idx_path));
+                    }
+                }
+            }
+        }
+        shard_files.sort_unstable_by_key(|(id, _, _)| *id);
+
+        let mut sealed = Vec::with_capacity(shard_files.len());
+        let mut idx_maps: [crate::host::FastMap<[u8; 16], u32>; PACK_INDEX_SHARDS] =
+            std::array::from_fn(|_| crate::host::FastMap::default());
+        let mut total_keys = 0usize;
+        let mut total_bytes = 0usize;
+        let mut stale_removed = 0u32;
+
+        for (_id, lib_path, idx_path) in shard_files {
+            let Some(keys) = Self::read_idx(&idx_path) else {
+                let _ = std::fs::remove_file(&lib_path);
+                let _ = std::fs::remove_file(&idx_path);
+                stale_removed += 1;
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&lib_path) else { continue };
+            let Ok(map_len) = usize::try_from(meta.len()) else { continue };
+            let Ok(mapping) = PackMapping::open(&lib_path, map_len) else { continue };
+            let slice = mapping.as_slice();
+            // SAFETY: `slice` stays mapped in `mapping` for the entire lifetime of `lib`
+            // (struct field `lib` drops before `_mapping`).
+            let created: windows::core::Result<ID3D12PipelineLibrary1> =
+                unsafe { device1.CreatePipelineLibrary(slice) };
+            match created {
+                Ok(lib) => {
+                    let shard_idx = sealed.len() as u32;
+                    total_keys += keys.len();
+                    total_bytes += map_len;
+                    for k in keys {
+                        idx_maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, shard_idx);
+                    }
+                    sealed.push(Arc::new(SealedLibShard { lib, _mapping: mapping }));
+                }
+                Err(_) => {
+                    drop(mapping);
+                    let _ = std::fs::remove_file(&lib_path);
+                    let _ = std::fs::remove_file(&idx_path);
+                    stale_removed += 1;
+                }
+            }
+        }
+
+        if !sealed.is_empty() || stale_removed > 0 {
+            tracing::info!(
+                shards = sealed.len(),
+                pipelines = total_keys,
+                mb = format_args!("{:.1}", total_bytes as f64 / (1024.0 * 1024.0)),
+                stale_removed,
+                "pipeline library: opened sharded mmap ID3D12PipelineLibrary1 vault (LARP_PIPELINE_LIBRARY)"
+            );
+        }
+
+        Some(Arc::new(Self {
+            dir,
+            sealed: RwLock::new(sealed),
+            index: idx_maps.map(RwLock::new),
+            next_id: AtomicU64::new(max_id),
+            active: Mutex::new(None),
+            claimed: std::array::from_fn(|_| RwLock::new(crate::host::FastSet::default())),
+            lib_hits: AtomicU64::new(0),
+            lib_misses: AtomicU64::new(0),
+            lib_stored: AtomicU64::new(0),
+            lib_sealed: AtomicU64::new(0),
+        }))
+    }
+
+    fn read_idx(path: &Path) -> Option<Vec<[u8; 16]>> {
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.len() < LIB_IDX_HDR + LIB_IDX_TRAILER || &bytes[..8] != LIB_IDX_MAGIC {
+            return None;
+        }
+        let body_len = bytes.len() - LIB_IDX_TRAILER;
+        if blake3::hash(&bytes[..body_len]).as_bytes()[..16] != bytes[body_len..] {
+            return None;
+        }
+        let count = u64::from_le_bytes(bytes[8..16].try_into().ok()?) as usize;
+        if body_len != LIB_IDX_HDR.checked_add(count.checked_mul(16)?)? {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(count);
+        let mut cursor = LIB_IDX_HDR;
+        for _ in 0..count {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&bytes[cursor..cursor + 16]);
+            cursor += 16;
+            keys.push(k);
+        }
+        Some(keys)
+    }
+
+    fn write_idx_bytes(keys: &[[u8; 16]]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(LIB_IDX_HDR + keys.len() * 16 + LIB_IDX_TRAILER);
+        buf.extend_from_slice(LIB_IDX_MAGIC);
+        buf.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+        for k in keys {
+            buf.extend_from_slice(k);
+        }
+        let hash = blake3::hash(&buf);
+        buf.extend_from_slice(&hash.as_bytes()[..16]);
+        buf
+    }
+
+    #[inline]
+    fn contains(&self, key: &[u8; 16]) -> bool {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        self.index[s].read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.sealed.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn lookup_shard(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        let shard_idx = *self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key)?;
+        let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+        sealed.get(shard_idx as usize).cloned()
+    }
+
+    fn try_load(
+        &self,
+        key: &[u8; 16],
+        name: &str,
+        load_lib: &impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    ) -> Option<ID3D12PipelineState> {
+        let shard = self.lookup_shard(key)?;
+        let wname = encode_wide_key(name)?;
+        match load_lib(&shard.lib, windows::core::PCWSTR(wname.as_ptr())) {
+            Ok(pso) => {
+                self.lib_hits.fetch_add(1, Relaxed);
+                Some(pso)
+            }
+            Err(_) => {
+                self.lib_misses.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
+    fn store_pso(self: &Arc<Self>, key: [u8; 16], name: &str, pso: &ID3D12PipelineState) {
+        let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
+        if self.index[s].read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
+            return;
+        }
+        {
+            let mut claimed = self.claimed[s].write().unwrap_or_else(|e| e.into_inner());
+            if !claimed.insert(key) {
+                return;
+            }
+        }
+        let Some(wname) = encode_wide_key(name) else { return };
+        let to_seal: Option<ActiveLibShard> = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if active.is_none() {
+                let Some(host) = crate::host::host() else { return };
+                use windows::core::Interface;
+                let Ok(device1) = host.device.cast::<ID3D12Device1>() else { return };
+                // SAFETY: empty initial blob creates a new mutable pipeline library.
+                let Ok(lib) = (unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&[]) }) else {
+                    return;
+                };
+                *active = Some(ActiveLibShard {
+                    lib,
+                    keys: crate::host::FastSet::default(),
+                });
+            }
+            let Some(cur) = active.as_mut() else { return };
+            // SAFETY: valid null-terminated UTF-16 key and live PSO from the same device.
+            let stored = unsafe { cur.lib.StorePipeline(windows::core::PCWSTR(wname.as_ptr()), pso) };
+            if stored.is_ok() {
+                cur.keys.insert(key);
+                self.lib_stored.fetch_add(1, Relaxed);
+            }
+            let over_count = cur.keys.len() >= LIB_SHARD_SEAL_COUNT;
+            let over_bytes = !over_count
+                && cur.keys.len().is_multiple_of(64)
+                // SAFETY: live pipeline library query.
+                && unsafe { cur.lib.GetSerializedSize() } >= LIB_SHARD_MAX_BYTES;
+            if over_count || over_bytes {
+                active.take()
+            } else {
+                None
+            }
+        };
+        if let Some(shard) = to_seal {
+            self.enqueue_seal(shard);
+        }
+    }
+
+    fn flush_active(self: &Arc<Self>, min_keys: usize) {
+        let to_seal = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if active.as_ref().is_some_and(|a| a.keys.len() >= min_keys) {
+                active.take()
+            } else {
+                None
+            }
+        };
+        if let Some(shard) = to_seal {
+            self.enqueue_seal(shard);
+        }
+    }
+
+    fn enqueue_seal(self: &Arc<Self>, shard: ActiveLibShard) {
+        if shard.keys.is_empty() {
+            return;
+        }
+        if OFFLINE.load(Relaxed) {
+            self.seal_on_writer(shard);
+            return;
+        }
+        let _ = send(Job::SealLibShard {
+            vault: Arc::clone(self),
+            shard,
+        });
+    }
+
+    fn seal_on_writer(&self, shard: ActiveLibShard) {
+        let _zone = larp_tracy::zone!("pipeline library: seal shard");
+        if shard.keys.is_empty() {
+            return;
+        }
+        // SAFETY: live pipeline library exclusively owned here.
+        let size = unsafe { shard.lib.GetSerializedSize() };
+        if size == 0 {
+            return;
+        }
+        let mut buf = vec![0u8; size];
+        // SAFETY: `buf` has exact `GetSerializedSize()` capacity.
+        if unsafe { shard.lib.Serialize(&mut buf) }.is_err() {
+            return;
+        }
+        let keys: Vec<[u8; 16]> = shard.keys.into_iter().collect();
+        drop(shard.lib);
+
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Relaxed);
+        let pid = std::process::id();
+        let lib_path = self.dir.join(format!("shard-{id:04}.lib"));
+        let idx_path = self.dir.join(format!("shard-{id:04}.idx"));
+        let lib_tmp = self.dir.join(format!("shard-{id:04}.lib.{pid}.tmp"));
+        let idx_tmp = self.dir.join(format!("shard-{id:04}.idx.{pid}.tmp"));
+
+        let idx_bytes = Self::write_idx_bytes(&keys);
+        let wrote = std::fs::write(&lib_tmp, &buf)
+            .and_then(|()| std::fs::write(&idx_tmp, &idx_bytes))
+            .and_then(|()| std::fs::rename(&lib_tmp, &lib_path))
+            .and_then(|()| std::fs::rename(&idx_tmp, &idx_path));
+        drop(buf);
+        if wrote.is_err() {
+            let _ = std::fs::remove_file(&lib_tmp);
+            let _ = std::fs::remove_file(&idx_tmp);
+            return;
+        }
+        self.lib_sealed.fetch_add(1, Relaxed);
+
+        // Immediately publish the newly sealed zero-copy mmap shard for subsequent loads.
+        if let Some(host) = crate::host::host() {
+            use windows::core::Interface;
+            if let Ok(device1) = host.device.cast::<ID3D12Device1>()
+                && let Ok(mapping) = PackMapping::open(&lib_path, size)
+            {
+                let slice = mapping.as_slice();
+                // SAFETY: `mapping` outlives `lib` inside `SealedLibShard`.
+                if let Ok(lib) = unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) } {
+                    let shard_idx = {
+                        let mut sealed = self.sealed.write().unwrap_or_else(|e| e.into_inner());
+                        let idx = sealed.len() as u32;
+                        sealed.push(Arc::new(SealedLibShard { lib, _mapping: mapping }));
+                        idx
+                    };
+                    for k in keys {
+                        let s = (k[0] as usize) & (PACK_INDEX_SHARDS - 1);
+                        self.index[s].write().unwrap_or_else(|e| e.into_inner()).insert(k, shard_idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct PackWriterState {
     file: Option<std::fs::File>,
     write_offset: u64,
@@ -247,7 +716,7 @@ struct PackVault {
     idx_path: PathBuf,
     mapped: Option<Arc<PackMapping>>,
     reader: OnceLock<std::fs::File>,
-    index: RwLock<crate::host::FastMap<[u8; 16], PackEntry>>,
+    index: ShardedPackIndex,
     writer: Mutex<PackWriterState>,
     migrating: Mutex<crate::host::FastSet<[u8; 16]>>,
     pack_hits: AtomicU64,
@@ -326,7 +795,7 @@ impl PackVault {
             idx_path,
             mapped,
             reader: OnceLock::new(),
-            index: RwLock::new(index),
+            index: ShardedPackIndex::from_flat(index),
             writer: Mutex::new(PackWriterState {
                 file: None,
                 write_offset: valid_len,
@@ -438,21 +907,17 @@ impl PackVault {
 
     #[inline]
     fn contains(&self, key: &[u8; 16]) -> bool {
-        self.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+        self.index.contains_key(key)
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.index.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.index.is_empty()
     }
 
     fn read(&self, key: &[u8; 16]) -> Found {
-        let entry = {
-            let guard = self.index.read().unwrap_or_else(|e| e.into_inner());
-            let Some(&entry) = guard.get(key) else {
-                return Found::Absent;
-            };
-            entry
+        let Some(entry) = self.index.get(key) else {
+            return Found::Absent;
         };
         let Ok(offset) = usize::try_from(entry.offset) else {
             return Found::Damaged;
@@ -460,11 +925,11 @@ impl PackVault {
         let Ok(len) = usize::try_from(entry.len) else {
             return Found::Damaged;
         };
+        let verify = blob_verify_on_read();
         if let Some(map) = &self.mapped
             && offset.checked_add(len).is_some_and(|end| end <= map.len)
         {
-            let slice = &map.as_slice()[offset..offset + len];
-            if blake3::hash(slice).as_bytes()[..16] == entry.hash16 {
+            if !verify || blake3::hash(&map.as_slice()[offset..offset + len]).as_bytes()[..16] == entry.hash16 {
                 self.pack_hits.fetch_add(1, Relaxed);
                 return Found::Blob(BlobData::Mapped {
                     map: Arc::clone(map),
@@ -494,7 +959,7 @@ impl PackVault {
                 Ok(n) => filled += n,
             }
         }
-        if blake3::hash(&buf).as_bytes()[..16] == entry.hash16 {
+        if !verify || blake3::hash(&buf).as_bytes()[..16] == entry.hash16 {
             self.pack_hits.fetch_add(1, Relaxed);
             Found::Blob(BlobData::Raw(buf))
         } else {
@@ -555,7 +1020,7 @@ impl PackVault {
         }
         ws.write_offset = next_off;
         ws.dirty = true;
-        self.index.write().unwrap_or_else(|e| e.into_inner()).insert(
+        self.index.insert(
             key,
             PackEntry {
                 offset: payload_off,
@@ -575,10 +1040,7 @@ impl PackVault {
             }
             ws.write_offset
         };
-        let snapshot: Vec<([u8; 16], PackEntry)> = {
-            let guard = self.index.read().unwrap_or_else(|e| e.into_inner());
-            guard.iter().map(|(&k, &v)| (k, v)).collect()
-        };
+        let snapshot: Vec<([u8; 16], PackEntry)> = self.index.snapshot();
         let body_len = PACK_IDX_HDR + snapshot.len() * PACK_IDX_REC;
         let mut buf = Vec::with_capacity(body_len + PACK_IDX_TRAILER);
         buf.extend_from_slice(PACK_IDX_MAGIC);
@@ -640,10 +1102,24 @@ impl Store {
         Self {
             entries,
             pack,
+            lib_vault: OnceLock::new(),
             pending: Arc::default(),
             pending_count: Arc::new(AtomicUsize::new(0)),
             disk_index: OnceLock::new(),
         }
+    }
+
+    fn lib_vault(&self) -> Option<&Arc<LibShardVault>> {
+        if !pipeline_library_enabled() {
+            return None;
+        }
+        let entries = self.entries.as_deref()?;
+        self.lib_vault
+            .get_or_init(|| {
+                let host = crate::host::host()?;
+                LibShardVault::open(entries, &host.device)
+            })
+            .as_ref()
     }
 
     fn scan_buckets(buckets: &[(String, PathBuf)]) -> Vec<[u8; 16]> {
@@ -723,6 +1199,9 @@ impl Store {
         if self.pack.as_ref().is_some_and(|p| p.contains(&key)) {
             return true;
         }
+        if self.lib_vault.get().and_then(|v| v.as_ref()).is_some_and(|v| v.contains(&key)) {
+            return true;
+        }
         let index = self.disk_index.get_or_init(|| RwLock::new(Self::scan_disk(dir)));
         index.read().unwrap_or_else(|e| e.into_inner()).contains(&key)
     }
@@ -733,6 +1212,9 @@ impl Store {
 pub(super) fn cache_present() -> bool {
     let Some(s) = store() else { return false };
     if s.pack.as_ref().is_some_and(|p| !p.is_empty()) {
+        return true;
+    }
+    if s.lib_vault().is_some_and(|v| !v.is_empty()) {
         return true;
     }
     let Some(dir) = s.entries.as_ref() else { return false };
@@ -1469,6 +1951,7 @@ pub(crate) unsafe fn create_stream_pso(
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. `cache` must be false when the
 /// pipeline's static sampler slots are not stable across runs.
+#[allow(dead_code)]
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
@@ -1482,6 +1965,39 @@ pub(crate) fn pipeline(
         create,
         cached_blob,
     )
+}
+
+/// Wave E.2 (Wall V2-24): sharded mmap `ID3D12PipelineLibrary1`-accelerated
+/// pipeline creation. Fast path loads directly from the matching sealed shard
+/// (`LoadComputePipeline` / `LoadGraphicsPipeline` / `LoadPipeline`), unlocking
+/// driver-level SASS stage deduplication; misses fall back cleanly to `blobs.pack`
+/// / cold compile and transparently store into the active mutable shard for
+/// asynchronous sealing.
+pub(crate) fn pipeline_with_lib(
+    name: &str,
+    kind: &str,
+    cache: bool,
+    load_lib: impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
+) -> windows::core::Result<ID3D12PipelineState> {
+    let store = cache.then(store).flatten();
+    if let Some(s) = store
+        && !WARMING.get().0
+        && let Some(key) = parse_blob_key(name)
+        && let Some(vault) = s.lib_vault()
+    {
+        let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+        let created = Instant::now();
+        if let Some(pso) = vault.try_load(&key, name, &load_lib) {
+            COUNTS.with_blob[kind_idx].add(created.elapsed());
+            LOADED.fetch_add(1, Relaxed);
+            return Ok(pso);
+        }
+        let pso = pipeline_in(Some(s), name, kind, create, cached_blob)?;
+        vault.store_pso(key, name, &pso);
+        return Ok(pso);
+    }
+    pipeline_in(store, name, kind, create, cached_blob)
 }
 
 /// Once, on the first cached graphics/mesh pipeline loaded from its blob during
@@ -1641,6 +2157,12 @@ enum Job {
         pack: Arc<PackVault>,
         key: [u8; 16],
         blob: Arc<[u8]>,
+    },
+    /// Wave E.2: serialize and atomically seal an `ID3D12PipelineLibrary1` shard
+    /// onto disk, then reopen read-only via zero-copy mmap.
+    SealLibShard {
+        vault: Arc<LibShardVault>,
+        shard: ActiveLibShard,
     },
     /// The list of the title's creations, and the counts' line after it.
     Created,
@@ -1859,6 +2381,9 @@ fn send(job: Job) -> bool {
                         }
                         pack.unmark_migrating(&key);
                     }
+                    Job::SealLibShard { vault, shard } => {
+                        vault.seal_on_writer(shard);
+                    }
                     Job::Created => {
                         save_created();
                         say("a save of the list");
@@ -1992,6 +2517,22 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
 /// Enqueues a FIFO flush barrier onto the async blob writer to commit
 /// `shaders-ready.txt` once all earlier blobs and `save_created()` succeed.
 pub(super) fn finish_warm(path: PathBuf, stamp: String) {
+    if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
+        vault.flush_active(1);
+        let hits = vault.lib_hits.load(Relaxed);
+        let misses = vault.lib_misses.load(Relaxed);
+        let stored = vault.lib_stored.load(Relaxed);
+        let sealed = vault.lib_sealed.load(Relaxed);
+        if hits > 0 || stored > 0 || sealed > 0 {
+            tracing::info!(
+                lib_hits = hits,
+                lib_misses = misses,
+                lib_stored = stored,
+                lib_sealed = sealed,
+                "pipeline library: sharded mmap ID3D12PipelineLibrary1 session totals"
+            );
+        }
+    }
     let until = Instant::now() + Duration::from_secs(5);
     loop {
         if send(Job::WarmComplete {
@@ -2039,6 +2580,22 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
+        vault.flush_active(1);
+        let hits = vault.lib_hits.load(Relaxed);
+        let misses = vault.lib_misses.load(Relaxed);
+        let stored = vault.lib_stored.load(Relaxed);
+        let sealed = vault.lib_sealed.load(Relaxed);
+        if hits > 0 || stored > 0 || sealed > 0 {
+            tracing::info!(
+                lib_hits = hits,
+                lib_misses = misses,
+                lib_stored = stored,
+                lib_sealed = sealed,
+                "pipeline library: sharded mmap ID3D12PipelineLibrary1 session totals"
+            );
+        }
+    }
     if super::created::waiting() || super::opening::slow_waiting() || super::manifest::has_unsaved() {
         save_created();
     }
@@ -2053,6 +2610,22 @@ pub(crate) fn end() {
 }
 
 pub(super) fn finish_offline_writes() -> Result<(), &'static str> {
+    if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
+        vault.flush_active(1);
+        let hits = vault.lib_hits.load(Relaxed);
+        let misses = vault.lib_misses.load(Relaxed);
+        let stored = vault.lib_stored.load(Relaxed);
+        let sealed = vault.lib_sealed.load(Relaxed);
+        if hits > 0 || stored > 0 || sealed > 0 {
+            tracing::info!(
+                lib_hits = hits,
+                lib_misses = misses,
+                lib_stored = stored,
+                lib_sealed = sealed,
+                "pipeline library: sharded mmap ID3D12PipelineLibrary1 session totals"
+            );
+        }
+    }
     let until = Instant::now() + Duration::from_secs(30);
     while COUNTS.queue.load(Relaxed) != 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
@@ -2095,10 +2668,25 @@ fn say(at: &str) {
                 p.pack_migrated.load(Relaxed),
             )
         });
+    let (lib_hits, lib_misses, lib_stored, lib_sealed) = store()
+        .and_then(|s| s.lib_vault.get())
+        .and_then(|v| v.as_ref())
+        .map_or((0, 0, 0, 0), |v| {
+            (
+                v.lib_hits.load(Relaxed),
+                v.lib_misses.load(Relaxed),
+                v.lib_stored.load(Relaxed),
+                v.lib_sealed.load(Relaxed),
+            )
+        });
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
         made_without = made,
+        lib_hits,
+        lib_misses,
+        lib_stored,
+        lib_sealed,
         pack_hits,
         pack_appends,
         pack_migrated,

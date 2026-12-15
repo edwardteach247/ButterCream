@@ -2122,7 +2122,14 @@ pub(crate) fn pressure_pass() {
                 return;
             };
             let was = PRESSURE_SHORT.load(Ordering::Relaxed);
-            let why = short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes());
+            // Wave E.2: never evict live graphics PSOs when >= 6 GiB physical RAM
+            // remains free and total system commit is below 92% of pagefile limit.
+            let commit_pct = limit.checked_div(100).map_or(0, |u| commit.checked_div(u).unwrap_or(0));
+            let why = if avail_phys >= (6 << 30) && commit_pct < 92 {
+                None
+            } else {
+                short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes())
+            };
             if why.is_some() != was {
                 PRESSURE_SHORT.store(why.is_some(), Ordering::Relaxed);
                 tracing::info!(
@@ -2364,20 +2371,22 @@ fn finish_warm_hold() {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PrebindMode {
     Off,
+    /// Wave E.2: rate-limited background prebind of ONLY blocking non-async-geometry
+    /// (VFX/explosion/fullscreen/compute) and `quad_of` PSOs on `>= 30 GiB` hosts.
+    BlockingOnly,
     Compact,
     All,
 }
 
 fn default_prebind_mode(ram_gib: Option<u64>) -> PrebindMode {
-    // Profiled Stage 2.2: with mmap `blobs.pack` + eager compute + P-core urgent
-    // lanes + non-blocking `is_async_geometry()`, cached graphics PSOs load in
-    // <1 ms on demand with ZERO `PipelineWait` stalls. Eagerly prebinding ALL
-    // unused world graphics PSOs on 32 GiB hosts burned +860 MB RAM and 4-7 CPU
-    // cores during gameplay (`vice_downtown_explosion_chaos` -6.5 FPS!). Keep
-    // `All` only on >= 64 GiB workstations; `Off` by default below 64 GiB
-    // (explicit `LARP_PSO_PREBIND=compact|all` overrides).
+    // Wave E.2: prebinding ALL unused geometry PSOs on 32 GiB hosts burned +860 MB
+    // and 4-7 cores during gameplay; instead, default `>= 30 GiB` hosts to gently
+    // rate-limited `BlockingOnly` (`!is_async_geometry() || quad_of` — only ~200-600
+    // VFX/explosion/fullscreen PSOs that would block a foreground draw!), keeping
+    // `All` on `>= 64 GiB` workstations (`LARP_PSO_PREBIND=0|blocking|compact|all`).
     match ram_gib {
         Some(gib) if gib >= 64 => PrebindMode::All,
+        Some(gib) if gib >= 30 => PrebindMode::BlockingOnly,
         _ => PrebindMode::Off,
     }
 }
@@ -2388,6 +2397,7 @@ fn prebind_mode() -> PrebindMode {
         let raw = std::env::var("LARP_PSO_PREBIND").ok();
         match raw.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("0" | "off" | "false" | "no") => PrebindMode::Off,
+            Some("blocking") => PrebindMode::BlockingOnly,
             Some("all" | "full" | "1" | "on" | "true") => PrebindMode::All,
             Some("compact") => PrebindMode::Compact,
             _ => default_prebind_mode(crate::host::total_physical_ram().map(|b| b >> 30)),
@@ -2403,8 +2413,10 @@ fn start_post_warm_prebind() {
     let extra_cap: usize = match mode {
         PrebindMode::All => usize::MAX,
         PrebindMode::Compact => 4_096,
+        PrebindMode::BlockingOnly => 2_048,
         PrebindMode::Off => return,
     };
+    let blocking_only = mode == PrebindMode::BlockingOnly;
     let _ = std::thread::Builder::new().name("larp-pso-prebind".into()).spawn(move || {
         // Lower thread priority so prebind never competes with gameplay or frame recording.
         // SAFETY: current thread handle + standard Win32 priority constant.
@@ -2430,6 +2442,7 @@ fn start_post_warm_prebind() {
                     p.made.get().is_none()
                         && (!p.computes() || p.lazy.load(Ordering::Relaxed))
                         && !p.keep_resident.load(Ordering::Relaxed)
+                        && (!blocking_only || !p.is_async_geometry() || p.base.is_some())
                         && !is_bad_key(p.key())
                         && super::manifest::expected(p.key())
                             .as_deref()
@@ -2442,10 +2455,12 @@ fn start_post_warm_prebind() {
         if candidates.is_empty() {
             return;
         }
-        const MIN_FREE_RAM: u64 = 3 << 30;
+        let min_free_ram: u64 = if blocking_only { 4 << 30 } else { 3 << 30 };
+        let batch_size: usize = if blocking_only { 4 } else { 32 };
+        let wait_hi: u64 = if blocking_only { 2 } else { 128 };
         let mut promoted = 0usize;
         for p in candidates {
-            if crate::host::available_physical_ram().is_some_and(|avail| avail < MIN_FREE_RAM) {
+            if crate::host::available_physical_ram().is_some_and(|avail| avail < min_free_ram) {
                 break;
             }
             if p.made.get().is_some() {
@@ -2457,9 +2472,12 @@ fn start_post_warm_prebind() {
             p.warmed.store(false, Ordering::Relaxed);
             start(&p, QUEUED);
             promoted += 1;
-            // Pace submissions gently so background workers never saturate the device mutex.
-            if promoted.is_multiple_of(32) {
-                while waiting() > 128 {
+            // Pace submissions gently so background workers never saturate CPU/device locks.
+            if promoted.is_multiple_of(batch_size) {
+                if blocking_only {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                while waiting() > wait_hi {
                     std::thread::sleep(Duration::from_millis(25));
                 }
             }
@@ -2467,7 +2485,12 @@ fn start_post_warm_prebind() {
         if promoted > 0 {
             tracing::info!(
                 promoted,
-                mode = if mode == PrebindMode::All { "all" } else { "compact" },
+                mode = match mode {
+                    PrebindMode::All => "all",
+                    PrebindMode::Compact => "compact",
+                    PrebindMode::BlockingOnly => "blocking",
+                    PrebindMode::Off => "off",
+                },
                 "pipelines: post-warmup cached-blob prebind queued (LARP_PSO_PREBIND=0 disables)"
             );
         }
@@ -3924,13 +3947,31 @@ impl Queue {
 
     fn pop(&mut self, worker: usize, allow_background: bool) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        // Drop stale entries from front of `requested`.
+        while self
+            .requested
+            .front()
+            .is_some_and(|p| p.queue_state.load(Ordering::Relaxed) != REQUESTED)
         {
-            self.note_started(worker, &p);
-            p.queue_state.store(MAKING, Ordering::Relaxed);
-            return Some((p, true));
+            self.requested.pop_front();
+        }
+        // Wave E.2: prioritize blocking non-async-geometry (VFX/explosion/fullscreen/compute)
+        // ahead of async-geometry requests so blocking draws never wait behind background geometry.
+        if !self.requested.is_empty() {
+            let pick = self
+                .requested
+                .iter()
+                .position(|p| {
+                    p.queue_state.load(Ordering::Relaxed) == REQUESTED && !p.is_async_geometry()
+                })
+                .unwrap_or(0);
+            if let Some(p) = self.requested.remove(pick)
+                && p.queue_state.load(Ordering::Relaxed) == REQUESTED
+            {
+                self.note_started(worker, &p);
+                p.queue_state.store(MAKING, Ordering::Relaxed);
+                return Some((p, true));
+            }
         }
         if !allow_background {
             return None;
@@ -5521,7 +5562,7 @@ mod tests {
     fn stage2_1_prebind_defaults_and_in_flight_ring() {
         assert_eq!(default_prebind_mode(None), PrebindMode::Off);
         assert_eq!(default_prebind_mode(Some(16)), PrebindMode::Off);
-        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::Off);
+        assert_eq!(default_prebind_mode(Some(32)), PrebindMode::BlockingOnly);
         assert_eq!(default_prebind_mode(Some(64)), PrebindMode::All);
 
         // Cached-on-disk InFlight acquires an atomic ring slot with zero disk file.

@@ -1139,7 +1139,10 @@ fn compute_pipeline(
         let mode = if cached.is_some() { "load" } else { "make" };
         super::blobs::create_compute_pso(device, &*with_cached(desc, cached, |d, c| d.CachedPSO = c), mode)
     };
-    super::blobs::pipeline(name, "compute", cache && !bypass, create)
+    let load_lib = |lib: &ID3D12PipelineLibrary1, wname: windows::core::PCWSTR| unsafe {
+        lib.LoadComputePipeline(wname, desc)
+    };
+    super::blobs::pipeline_with_lib(name, "compute", cache && !bypass, load_lib, create)
 }
 
 /// Precomputed full-res stochastic reflection indirect-dispatch shift classification
@@ -2112,10 +2115,11 @@ impl HostPipeline {
                 if depth_bounds {
                     return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, cache);
                 }
-                super::blobs::pipeline(
+                super::blobs::pipeline_with_lib(
                     name,
                     "graphics",
                     cache,
+                    |lib, wname| unsafe { lib.LoadGraphicsPipeline(wname, desc) },
                     // SAFETY: the description points at live data; the cached
                     // blob outlives the call.
                     |cached| unsafe {
@@ -2315,10 +2319,11 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let device = device.cast::<ID3D12Device2>()?;
-    super::blobs::pipeline(
+    super::blobs::pipeline_with_lib(
         name,
         kind,
         cache,
+        |lib, wname| unsafe { lib.LoadPipeline(wname, &desc) },
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
             None => unsafe { super::blobs::create_stream_pso(&device, &desc, "make") },
