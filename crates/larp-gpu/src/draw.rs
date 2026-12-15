@@ -2408,6 +2408,9 @@ impl PersistentBuilt {
     }
 
     fn retain_on_clear(&mut self, pool: &mut Vec<Box<Built>>, pool_bytes: &mut usize) {
+        if self.touched.is_empty() && self.active.is_empty() {
+            return;
+        }
         self.epoch = self.epoch.wrapping_add(1);
         for i in self.touched.drain(..) {
             if let Some(b) = self.slots[i as usize].as_mut() {
@@ -3715,7 +3718,9 @@ impl DirectMemo {
     }
 
     fn forget(&mut self) {
-        self.generation += 1;
+        if !self.slots.is_empty() {
+            self.generation += 1;
+        }
     }
 
     fn set((address, size, end): (u64, u32, u32)) -> usize {
@@ -7103,7 +7108,9 @@ impl State {
             cached_retained_bytes: _,
             retained_age: _,
         } = self;
-        mdei_run.clear_for_reuse();
+        if mdei_run.active || !mdei_run.draws.is_empty() || !mdei_run.buf_raws.is_empty() {
+            mdei_run.clear_for_reuse();
+        }
         if *cast_use_dirty {
             *cast_use_dirty = false;
             cast_use.clear();
@@ -7159,7 +7166,9 @@ impl State {
         // match across resets — skip scrubbing 32 dirty cache lines (`2 KiB`) per list reset!
         let _ = stage_bind_cache;
         *last_indirect_sig = (0, 0, 0);
-        table_slab.clear();
+        if table_slab.list_id != 0 {
+            table_slab.clear();
+        }
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
