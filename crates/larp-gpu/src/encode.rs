@@ -386,8 +386,8 @@ fn return_recycled_chunk(mut chunk: Box<EncodeChunk>) {
 /// Output of one encoded chunk: one closed `HostList` (or two if an RT trace
 /// cut split mid-chunk) plus the worker's `State` holding its dynamic slots.
 pub(crate) struct EncodedChunk {
-    pub(crate) hosts: Vec<HostList>,
-    pub(crate) state: State,
+    pub(crate) hosts: Vec<Box<HostList>>,
+    pub(crate) state: Box<State>,
 }
 
 // SAFETY: `HostList` and `State` are `Send` (D3D12 objects are free-threaded).
@@ -606,8 +606,8 @@ fn dispatch_chunk(chunk: Box<EncodeChunk>) -> ChunkHandle {
 /// draw/dispatch inside a worker chunk, splitting `host` mid-chunk if needed.
 #[inline(always)]
 fn check_rt_trace_cut(
-    host: &mut HostList,
-    done_hosts: &mut Vec<HostList>,
+    host: &mut Box<HostList>,
+    done_hosts: &mut Vec<Box<HostList>>,
     state: &mut State,
     own_rt_launches: &[Arc<crate::rt::buildq::Pending>],
 ) {
@@ -622,8 +622,8 @@ fn check_rt_trace_cut(
 #[cold]
 #[inline(never)]
 fn check_rt_trace_cut_slow(
-    host: &mut HostList,
-    done_hosts: &mut Vec<HostList>,
+    host: &mut Box<HostList>,
+    done_hosts: &mut Vec<Box<HostList>>,
     state: &mut State,
     own_rt_launches: &[Arc<crate::rt::buildq::Pending>],
 ) {
@@ -649,7 +649,7 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
     let Some(mut host) = crate::list::fresh_list(crate::allocators::DIRECT) else {
         return EncodedChunk { hosts: Vec::new(), state };
     };
-    let mut done_hosts: Vec<HostList> = Vec::new();
+    let mut done_hosts: Vec<Box<HostList>> = Vec::new();
     crate::cardzones::own(&host, crate::cardzones::START);
     chunk.initial_state.apply_to(&mut state);
     state.replay(&host);
@@ -1265,7 +1265,7 @@ mod tests {
                     let (chunk, slot) = item;
                     let is_stop = chunk.title_list == usize::MAX;
                     if !is_stop {
-                        slot.publish(EncodedChunk { hosts: Vec::new(), state: State::default() });
+                        slot.publish(EncodedChunk { hosts: Vec::new(), state: Box::new(State::default()) });
                     }
                     return_recycled_chunk(chunk);
                     if is_stop {
@@ -1323,7 +1323,7 @@ mod tests {
     #[test]
     fn try_steal_self_claims_queued_chunk_and_skips_in_flight() {
         fn dummy_runner(_chunk: &EncodeChunk) -> EncodedChunk {
-            EncodedChunk { hosts: Vec::new(), state: State::default() }
+            EncodedChunk { hosts: Vec::new(), state: Box::new(State::default()) }
         }
         let local_pool = EncodePool {
             queue: Mutex::new(VecDeque::new()),
