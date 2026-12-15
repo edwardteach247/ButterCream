@@ -600,10 +600,6 @@ pub(crate) enum OverKind {
 /// `0` before swapchain/present size is known (conservative fallback to [`SPLIT`]).
 static OUTPUT_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Loom C53 telemetry: `[clamps_elided, empty_parts_trimmed]`.
-static SMART_SPLIT_STATS: [std::sync::atomic::AtomicU64; 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
 /// Records active swapchain/output dimensions for Loom C53 (`LARP_SMART_SPLIT`).
 pub(crate) fn set_output_size(width: u32, height: u32) {
     if width != 0 && height != 0 {
@@ -925,12 +921,15 @@ impl BoundClass {
     /// guaranteed `<= PART` groups and runs directly with zero clamp/split.
     #[inline(always)]
     pub(crate) fn resolve_with_parts(self) -> (Option<Bound>, u32) {
+        if let Self::Bounded(b) = self {
+            return (Some(b), 1);
+        }
         let hw_limit = crate::hostcaps::max_1d_dispatch_size().max(PART);
         let hw_covers_all = u64::from(hw_limit) >= u64::from(SPLIT) * u64::from(PART);
         match self {
+            Self::Bounded(b) => (Some(b), 1),
             Self::Over(kind) => {
                 if hw_covers_all {
-                    SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return (Some(Bound::Screen), 1);
                 }
                 if !smart_split() {
@@ -949,19 +948,13 @@ impl BoundClass {
                 };
                 let n = split_parts_for_limit(kind, ew, eh, hw_limit);
                 if n <= 1 {
-                    SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     (Some(Bound::Screen), 1)
                 } else {
-                    if n < SPLIT {
-                        SMART_SPLIT_STATS[1]
-                            .fetch_add(u64::from(SPLIT - n), std::sync::atomic::Ordering::Relaxed);
-                    }
                     (None, n)
                 }
             }
             Self::OverIfQ3(fallback) => {
                 if hw_covers_all {
-                    SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return (Some(Bound::Screen), 1);
                 }
                 if q3_split() {
@@ -973,7 +966,6 @@ impl BoundClass {
                     }
                 }
             }
-            Self::Bounded(b) => (Some(b), 1),
             Self::Unread => {
                 if hw_covers_all || !big_render() {
                     (Some(Bound::Unread), 1)
@@ -1261,6 +1253,7 @@ const MDEI_RING_BYTES: u64 = 32 << 20;
 const MDEI_QUADRANTS: usize = 4;
 const MDEI_RING_ALIGN: u64 = 256;
 
+#[repr(align(64))]
 struct GuardedRing {
     /// Monotonically advancing byte position across `MDEI_QUADRANTS` quadrants.
     cursor: std::sync::atomic::AtomicU64,
@@ -1485,8 +1478,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint pre_dw = upload_buf[j + 2u];
     uint pre_len = upload_buf[j + 3u];
     uint arg_len = upload_buf[j + 4u];
+    uint i = 0u;
     [loop]
-    for (uint i = 0u; i < pre_len; i += 1u) {
+    for (; i + 3u < pre_len; i += 4u) {
+        uint v0 = upload_buf[pre_dw + i];
+        uint v1 = upload_buf[pre_dw + i + 1u];
+        uint v2 = upload_buf[pre_dw + i + 2u];
+        uint v3 = upload_buf[pre_dw + i + 3u];
+        dst_cmds[dst_dw + i] = v0;
+        dst_cmds[dst_dw + i + 1u] = v1;
+        dst_cmds[dst_dw + i + 2u] = v2;
+        dst_cmds[dst_dw + i + 3u] = v3;
+    }
+    [loop]
+    for (; i < pre_len; i += 1u) {
         dst_cmds[dst_dw + i] = upload_buf[pre_dw + i];
     }
     [unroll]
