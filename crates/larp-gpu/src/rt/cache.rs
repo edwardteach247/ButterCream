@@ -302,7 +302,7 @@ struct Cache {
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut c = larp_tracy::lock_mutex(&CACHE, larp_tracy::location!("lock wait: RT::CACHE"));
     f(c.get_or_insert_with(|| Cache {
         by_key: HashMap::new(),
         bytes: 0,

@@ -28,7 +28,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("auto", "inventory", "tester", "nsys", "etw", "cardtimes", "tracy", "pix", "rgp")]
+    [ValidateSet("auto", "inventory", "tester", "nsys", "etw", "cardtimes", "tracy", "pix", "presentmon", "uprof", "ngfx", "renderdoc", "rgp")]
     [string]$Tool = "inventory",
     [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
     [string]$Mode = "maxfps",
@@ -39,9 +39,17 @@ param(
     [int]$DelaySeconds = 55,
     [int]$DurationSeconds = 20,
     [int]$HitchMs = 40,
+    [ValidateSet("timing", "gpu")]
+    [string]$PixCapture = "timing",
+    [ValidateSet("assess", "assess_ext", "tbp", "hotspots", "pipeline_util", "inst_access", "data_access", "cpi", "branch")]
+    [string]$UProfConfig = "assess",
+    [ValidateSet("CPU+GPU", "CPU", "CPU+GPU+Disk")]
+    [string]$EtwProfile = "CPU+GPU",
+    [switch]$NgfxUi,
     [switch]$TracyFine,
     [switch]$WddmMemTrace,
     [switch]$SkipZip,
+    [switch]$Build,
     [string]$GameDir = "",
     [string]$OutRoot = "",
     [hashtable]$ExtraEnv = @{}
@@ -244,6 +252,13 @@ function Get-ToolInventory {
         "$env:USERPROFILE\Downloads\tracy*"
     )
 
+    $pixGlobs = @(
+        "C:\Program Files\Microsoft PIX\*\pixtool.exe",
+        "$env:LOCALAPPDATA\Programs\Microsoft PIX\*\pixtool.exe",
+        "<WORKSPACE>\tools\pix*\pixtool.exe"
+    )
+    if ($env:LARP_PIX_DIR) { $pixGlobs = @((Join-Path $env:LARP_PIX_DIR "pixtool.exe")) + $pixGlobs }
+
     $tools = [ordered]@{
         nsys       = Find-Exe "nsys.exe" @(
             "C:\Program Files\NVIDIA Corporation\Nsight Systems *\target-windows-x64\nsys.exe",
@@ -255,6 +270,9 @@ function Get-ToolInventory {
         ngfx       = Find-Exe "ngfx.exe" @(
             "C:\Program Files\NVIDIA Corporation\Nsight Graphics *\host\windows-desktop-nomad-x64\ngfx.exe",
             "C:\Program Files\NVIDIA Corporation\Nsight Graphics *\host\windows-desktop-nomad-x64\nv-nsight-gfx.exe"
+        )
+        ngfx_ui    = Find-Exe "ngfx-ui.exe" @(
+            "C:\Program Files\NVIDIA Corporation\Nsight Graphics *\host\windows-desktop-nomad-x64\ngfx-ui.exe"
         )
         wpr        = Find-Exe "wpr.exe" @(
             "C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\wpr.exe",
@@ -271,10 +289,20 @@ function Get-ToolInventory {
         wpaexport  = Find-Exe "wpaexporter.exe" @(
             "C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\wpaexporter.exe"
         ) -PreferPathsFirst
-        pixtool    = Find-Exe "pixtool.exe" @(
-            "C:\Program Files\Microsoft PIX\*\pixtool.exe",
-            "$env:LOCALAPPDATA\Programs\Microsoft PIX\*\pixtool.exe"
-        )
+        gpuview    = Find-Exe "GPUView.exe" @(
+            "C:\Program Files (x86)\Windows Kits\10\Windows Performance Toolkit\gpuview\GPUView.exe",
+            "C:\Program Files (x86)\Windows Kits\8.1\Windows Performance Toolkit\gpuview\GPUView.exe"
+        ) -PreferPathsFirst
+        perfview   = Find-Exe "PerfView.exe" @(
+            "<WORKSPACE>\tools\perfview*\PerfView.exe",
+            "C:\Tools\PerfView*\PerfView.exe"
+        ) -PreferPathsFirst
+        presentmon = Find-Exe "PresentMon.exe" @(
+            "<WORKSPACE>\tools\presentmon*\PresentMon*.exe",
+            "C:\Program Files\Intel\PresentMon*\PresentMon*.exe",
+            "C:\Tools\PresentMon*\PresentMon*.exe"
+        ) -PreferPathsFirst
+        pixtool    = Find-Exe "pixtool.exe" $pixGlobs
         tracy_cap  = Find-Exe "tracy-capture.exe" ($tracyRoots | ForEach-Object { Join-Path $_ "tracy-capture.exe" })
         tracy_gui  = Find-Exe "tracy-profiler.exe" ($tracyRoots | ForEach-Object { Join-Path $_ "tracy-profiler.exe" })
         tracy_csv  = Find-Exe "tracy-csvexport.exe" ($tracyRoots | ForEach-Object { Join-Path $_ "tracy-csvexport.exe" })
@@ -301,11 +329,13 @@ function Get-ToolInventory {
             "C:\Tools\RadeonDeveloperToolSuite*\rga.exe"
         )
         uprof      = Find-Exe "AMDuProfCLI.exe" @(
-            "C:\Program Files\AMD\AMDuProf\bin\AMDuProfCLI.exe"
+            "C:\Program Files\AMD\AMDuProf*\bin\AMDuProfCLI.exe",
+            "<WORKSPACE>\tools\amduprof*\bin\AMDuProfCLI.exe"
         )
         renderdoc  = Find-Exe "renderdoccmd.exe" @(
+            "<WORKSPACE>\tools\renderdoc*\renderdoccmd.exe",
             "C:\Program Files\RenderDoc\renderdoccmd.exe"
-        )
+        ) -PreferPathsFirst
         nvidia_smi = Find-Exe "nvidia-smi.exe"
     }
 
@@ -340,7 +370,7 @@ if ($Tool -eq "inventory") {
     }
     Write-Host ""
     Write-Host "  Binaries:"
-    foreach ($rel in @("target\release\larp.exe", "target\diag\larp.exe", "target\tracy\larp.exe", "bin\larp.exe")) {
+    foreach ($rel in @("target\fast-rel\larp.exe", "target\diag-fast\larp.exe", "target\release\larp.exe", "target\diag\larp.exe", "target\tracy\larp.exe", "bin\larp.exe")) {
         $p = Join-Path $repoRoot $rel
         if (Test-Path -LiteralPath $p) {
             Write-Host ("    {0,-24} : READY" -f $rel)
@@ -348,10 +378,15 @@ if ($Tool -eq "inventory") {
             Write-Host ("    {0,-24} : not built" -f $rel)
         }
     }
+    if (-not $inv.Tools.pixtool -or -not $inv.Tools.uprof -or (-not $inv.Tools.ngfx -and $inv.GpuVendor -eq "NVIDIA")) {
+        Write-Host ""
+        Write-Host "  INSTALLER HELPER: Run <WORKSPACE>\tools\Install-Profiling-Tools-Admin.cmd (as Admin)"
+        Write-Host "                    to finish installing Microsoft PIX, AMD uProf (Zen 4 PMCs), and NVIDIA Nsight Graphics."
+    }
     if (-not $inv.IsAdmin) {
         Write-Host ""
-        Write-Host "  NOTE: Non-elevated shell. Tester mode (CardTimes/hitch), Tracy, and CardTimes work without Admin."
-        Write-Host "        Run from an Administrator shell to unlock Windows ETW (wpr/xperf) and injection-free nsys (CPU call-stacks + WDDM VRAM + GPU metrics)."
+        Write-Host "  NOTE: Non-elevated shell. Tester mode (CardTimes/hitch), Tracy, RenderDoc, PIX, and CardTimes work without Admin."
+        Write-Host "        Run from an Administrator shell to unlock Windows ETW (wpr/xperf/GPUView), PresentMon live, AMD uProf PMCs, and injection-free nsys."
     }
     exit 0
 }
@@ -434,6 +469,38 @@ if ($effectiveProfile -in @("fast-rel", "diag-fast")) {
     }
 }
 $exePath = Join-Path $binDir "larp.exe"
+# V2-Bug #012: Check whether target\<profile>\larp.exe is older than Rust source files
+# (so -Tool tracy / cardtimes never silently profiles a stale binary).
+if ((Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -like "*\target\*")) {
+    $binTime = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc
+    $newestSrc = Get-ChildItem -Path @(
+        (Join-Path $repoRoot "crates"),
+        (Join-Path $repoRoot "apps")
+    ) -Recurse -Include "*.rs","Cargo.toml" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $binTime) {
+        $buildCmd = switch ($effectiveProfile) {
+            "diag"      { @("build", "--profile", "diag", "-p", "larp", "--features", "diagnostics") }
+            "diag-fast" { @("build", "--profile", "diag-fast", "-p", "larp", "--features", "diagnostics") }
+            "fast-rel"  { @("build", "--profile", "fast-rel", "-p", "larp") }
+            "tracy"     { @("build", "--profile", "tracy", "-p", "larp", "--features", "tracy") }
+            default     { @("build", "--release", "-p", "larp") }
+        }
+        if ($Build) {
+            Write-Host ("[buttercreme-profile] Source newer than {0} ({1}); rebuilding via cargo {2}..." -f $exePath, $newestSrc.Name, ($buildCmd -join " ")) -ForegroundColor Cyan
+            Push-Location -LiteralPath $repoRoot
+            try {
+                & cargo @buildCmd
+                if ($LASTEXITCODE -ne 0) { throw "cargo $($buildCmd -join ' ') failed with exit $LASTEXITCODE" }
+            } finally {
+                Pop-Location
+            }
+        } else {
+            Write-Warning ("[buttercreme-profile] STALE BINARY: {0} is older than {1} (pass -Build to auto-rebuild via: cargo {2})" -f $exePath, $newestSrc.FullName, ($buildCmd -join " "))
+        }
+    }
+}
 $gameExe = Resolve-GameExe -RequestedDir $GameDir -RootDir $repoRoot
 $resolvedOutRoot = Resolve-OutRoot -RequestedOut $OutRoot -RootDir $repoRoot
 
@@ -562,6 +629,12 @@ if ($tourMode) {
     $envMap["LARP_BENCH_AUTO_EXIT"] = "0"
     $envMap["LARP_SKIP_INTRO"] = "1"
     $envMap["LARP_SKIP_BINK"] = "1"
+}
+if ($selectedTool -in @("pix", "ngfx", "renderdoc")) {
+    $envMap["LARP_PIX_MARKERS"] = "1"
+}
+if ($selectedTool -eq "pix") {
+    $envMap["LARP_PIX"] = "1"
 }
 foreach ($k in $ExtraEnv.Keys) {
     $envMap[$k] = [string]$ExtraEnv[$k]
@@ -838,10 +911,10 @@ try {
             "-o", $nsysBase,
             "--delay=$DelaySeconds",
             "--duration=$DurationSeconds",
-            "--kill=true",
+            "--kill=none",
             "--trace=wddm",
             "--sample=process-tree",
-            "--cpuctxsw=none",
+            "--cpuctxsw=process-tree",
             "--resolve-symbols=true",
             "--gpu-metrics-devices=all",
             "--gpu-metrics-frequency=1000"
@@ -942,10 +1015,15 @@ public static class LarpWinShowBg {
         } else {
             Start-Sleep -Seconds 5
         }
-        & $inv.Tools.wpr -start CPU -filemode
+        $wprStartArgs = switch ($EtwProfile) {
+            "CPU"          { @("-start", "CPU", "-filemode") }
+            "CPU+GPU+Disk" { @("-start", "CPU", "-start", "GPU", "-start", "DiskIO", "-start", "FileIO", "-filemode") }
+            default        { @("-start", "CPU", "-start", "GPU", "-filemode") }
+        }
+        & $inv.Tools.wpr @wprStartArgs
         if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
         $wprActive = $true
-        Write-Host "[buttercreme-profile] Recording ETW in-world for ${DurationSeconds}s..."
+        Write-Host "[buttercreme-profile] Recording ETW ($EtwProfile) in-world for ${DurationSeconds}s..."
         if (-not $tourMode) {
             Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
         }
@@ -954,15 +1032,31 @@ public static class LarpWinShowBg {
         $wprActive = $false
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
 
-        if ((Test-Path -LiteralPath $etlFile) -and $inv.Tools.xperf) {
-            $xperfTxt = Join-Path $runDir "etw_cpu_summary.txt"
-            $env:_NT_SYMBOL_PATH = "$binDir"
-            Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (local PDBs: $binDir)..."
-            $oldEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            & $inv.Tools.xperf -i $etlFile -symbols -o $xperfTxt -a profile -detail 2>&1 | Out-Null
-            $ErrorActionPreference = $oldEap
-            Invoke-Analyzer @("--title", "ETW CPU+GPU Profile ($Mode / $Label)", "--xperf-txt", $xperfTxt, "--out", $summaryMd)
+        if (Test-Path -LiteralPath $etlFile) {
+            $analyzeArgs = @("--title", "ETW $EtwProfile Profile ($Mode / $Label)", "--out", $summaryMd)
+            if ($inv.Tools.xperf) {
+                $xperfTxt = Join-Path $runDir "etw_cpu_summary.txt"
+                $env:_NT_SYMBOL_PATH = "$binDir"
+                Write-Host "[buttercreme-profile] Symbolicating ETW CPU profile with xperf (local PDBs: $binDir)..."
+                $oldEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                & $inv.Tools.xperf -i $etlFile -symbols -o $xperfTxt -a profile -detail 2>&1 | Out-Null
+                $ErrorActionPreference = $oldEap
+                $analyzeArgs += @("--xperf-txt", $xperfTxt)
+            }
+            if ($inv.Tools.presentmon) {
+                $pmCsv = Join-Path $runDir "presentmon.csv"
+                Write-Host "[buttercreme-profile] Extracting offline PresentMon v2.6 display-pacing CSV from trace.etl..."
+                $oldEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                & $inv.Tools.presentmon --etl_file $etlFile --process_name larp.exe --output_file $pmCsv --v2_metrics --no_console_stats 2>&1 | Out-Null
+                $ErrorActionPreference = $oldEap
+                if ((Test-Path -LiteralPath $pmCsv) -and (Get-Item -LiteralPath $pmCsv).Length -gt 0) {
+                    $analyzeArgs += @("--presentmon-csv", $pmCsv)
+                }
+            }
+            Invoke-Analyzer $analyzeArgs
+            Write-Host "[buttercreme-profile] Deep interactive inspection: open $etlFile in WPA ($($inv.Tools.wpa)), GPUView ($($inv.Tools.gpuview)), or PerfView ($($inv.Tools.perfview))." -ForegroundColor Cyan
         }
     }
     elseif ($selectedTool -eq "cardtimes") {
@@ -1029,14 +1123,140 @@ public static class LarpWinShowBg {
     }
     elseif ($selectedTool -eq "pix") {
         if (-not $inv.Tools.pixtool) {
-            throw "Microsoft PIX (pixtool.exe) is not installed. Install Microsoft PIX for Windows from https://devblogs.microsoft.com/pix/download/"
+            throw "Microsoft PIX (pixtool.exe) is not installed. Run <WORKSPACE>\tools\Install-Profiling-Tools-Admin.cmd (as Admin) or download from https://devblogs.microsoft.com/pix/download/"
         }
         $wpix = Join-Path $runDir "capture.wpix"
-        $pixArgs = "launch `"$exePath`" --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" take-capture --frames=3 save-capture `"$wpix`""
-        Write-Host "[buttercreme-profile] Launching under PIX: $pixArgs"
+        $durMs = [Math]::Max(100, $DurationSeconds * 1000)
+        if ($PixCapture -eq "gpu") {
+            $pixArgs = "launch `"$exePath`" --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" take-capture --frames=3 save-capture `"$wpix`""
+        } else {
+            $pixArgs = "launch `"$exePath`" --timing --command-line=`"$($larpArgList -join ' ')`" --working-directory=`"$binDir`" take-new-timing-capture `"$wpix`" --duration=$durMs"
+        }
+        Write-Host "[buttercreme-profile] Launching under PIX ($PixCapture capture, LARP_PIX=1, LARP_PIX_MARKERS=1): $pixArgs"
         $proc = Start-Process -FilePath $inv.Tools.pixtool -ArgumentList $pixArgs -PassThru
         $proc.WaitForExit()
         Write-Host "[buttercreme-profile] PIX capture saved to $wpix"
+    }
+    elseif ($selectedTool -eq "presentmon") {
+        if (-not $inv.Tools.presentmon) {
+            throw "Intel PresentMon (PresentMon.exe) is not installed. Expected under <WORKSPACE>\tools\presentmon-2.6.1\."
+        }
+        if (-not $inv.IsAdmin) {
+            Write-Warning "Live PresentMon ETW capture normally requires Administrator privileges (or membership in 'Performance Log Users'). If capture fails, re-run from an Admin shell or use -Tool etw."
+        }
+        $pmCsv = Join-Path $runDir "presentmon.csv"
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        Write-Host "[buttercreme-profile] Waiting for world entry before starting PresentMon v2.6 capture..."
+        if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+            throw "larp.exe did not enter world before PresentMon capture window."
+        }
+        if ($tourMode) {
+            Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
+            Start-Sleep -Seconds 6
+        } else {
+            Start-Sleep -Seconds 3
+            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+        }
+        Write-Host "[buttercreme-profile] Capturing PresentMon v2.6 WDDM/DWM display pacing for ${DurationSeconds}s -> $pmCsv" -ForegroundColor Cyan
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & $inv.Tools.presentmon --process_name larp.exe --output_file $pmCsv --timed $DurationSeconds --terminate_after_timed --no_console_stats --v2_metrics --stop_existing_session
+        $pmRc = $LASTEXITCODE
+        $ErrorActionPreference = $oldEap
+        try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
+        Write-Host "[buttercreme-profile] PresentMon finished (exit $pmRc)."
+        if ((Test-Path -LiteralPath $pmCsv) -and (Get-Item -LiteralPath $pmCsv).Length -gt 0) {
+            Invoke-Analyzer @("--title", "PresentMon Display-Pacing Profile ($Mode / $Label)", "--presentmon-csv", $pmCsv, "--out", $summaryMd)
+        }
+    }
+    elseif ($selectedTool -eq "uprof") {
+        if (-not $inv.Tools.uprof) {
+            throw "AMD uProf (AMDuProfCLI.exe) is not installed. Download AMDuProf-6.x.exe from https://www.amd.com/en/developer/uprof.html and run <WORKSPACE>\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
+        }
+        if (-not $inv.IsAdmin) {
+            throw "AMD uProf hardware PMC profiling requires an Administrator shell (for the AMDuProfSys kernel driver)."
+        }
+        $uprofOut = Join-Path $runDir "uprof"
+        New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
+        $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds) -MenuOnly:$tourMode
+        Write-Host "[buttercreme-profile] Launching AMD uProf ($UProfConfig PMCs: delay=${DelaySeconds}s, duration=${DurationSeconds}s)..." -ForegroundColor Cyan
+        $uprofArgs = @(
+            "collect",
+            "--config", $UProfConfig,
+            "--start-delay", "$DelaySeconds",
+            "--duration", "$DurationSeconds",
+            "--terminate",
+            "-w", $binDir,
+            "--output-dir", $uprofOut,
+            $exePath, "run", $gameExe, "--execute"
+        ) + $consoleArgs
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        Push-Location $binDir
+        try {
+            & $inv.Tools.uprof @uprofArgs 2>&1 | Tee-Object -FilePath $stderrLog
+        } finally {
+            Pop-Location
+        }
+        $sessionDir = Get-ChildItem -LiteralPath $uprofOut -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($sessionDir) {
+            Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName)..."
+            & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff 25 --report-output $uprofOut 2>&1 | Out-Null
+            $uprofCsv = Get-ChildItem -LiteralPath $uprofOut -Recurse -Filter "*.csv" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
+            if ($uprofCsv) {
+                Invoke-Analyzer @("--title", "AMD uProf $UProfConfig Profile ($Mode / $Label)", "--uprof-csv", $uprofCsv.FullName, "--out", $summaryMd)
+            }
+        }
+        $ErrorActionPreference = $oldEap
+    }
+    elseif ($selectedTool -eq "ngfx") {
+        if (-not $inv.Tools.ngfx -and -not $inv.Tools.ngfx_ui) {
+            throw "NVIDIA Nsight Graphics is not installed. Download from https://developer.nvidia.com/nsight-graphics and run <WORKSPACE>\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
+        }
+        if ($NgfxUi -or -not $inv.Tools.ngfx) {
+            $uiExe = if ($inv.Tools.ngfx_ui) { $inv.Tools.ngfx_ui } else { $inv.Tools.ngfx }
+            Write-Host "[buttercreme-profile] Launching NVIDIA Nsight Graphics GUI ($uiExe) with LARP_PIX_MARKERS=1..." -ForegroundColor Cyan
+            Write-Host "  Target exe : $exePath"
+            Write-Host "  Work dir   : $binDir"
+            Write-Host "  Args       : $($larpArgList -join ' ')"
+            Write-Host "  Activity   : Choose 'GPU Trace Profiler' for SM occupancy / warp stalls / barrier bubbles / RT core analysis."
+            Start-Process -FilePath $uiExe -WorkingDirectory $binDir
+        } else {
+            $ngfxArgs = @(
+                "--activity", "GPU Trace Profiler",
+                "--platform", "Windows (x86_64)",
+                "--exe", $exePath,
+                "--dir", $binDir,
+                "--args", ($larpArgList -join " "),
+                "--output-dir", $runDir,
+                "--start-after-hotkey",
+                "--limit-to-frames", "2",
+                "--keep-going"
+            )
+            Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (LARP_PIX_MARKERS=1)..." -ForegroundColor Cyan
+            Write-Host "  Press F11 in-world to capture a 2-frame GPU Trace into $runDir (or pass -NgfxUi for interactive GUI)." -ForegroundColor White
+            $oldEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            & $inv.Tools.ngfx @ngfxArgs 2>&1 | Tee-Object -FilePath $stderrLog
+            $ErrorActionPreference = $oldEap
+            Write-Host "[buttercreme-profile] GPU Trace captures saved under $runDir (open in $($inv.Tools.ngfx_ui))." -ForegroundColor Green
+        }
+    }
+    elseif ($selectedTool -eq "renderdoc") {
+        if (-not $inv.Tools.renderdoc) {
+            throw "RenderDoc (renderdoccmd.exe) is not installed. Expected under <WORKSPACE>\tools\renderdoc-1.47\."
+        }
+        $rdcPrefix = Join-Path $runDir "capture"
+        Write-Host "[buttercreme-profile] Launching under RenderDoc ($($inv.Tools.renderdoc), LARP_PIX_MARKERS=1)..." -ForegroundColor Cyan
+        Write-Host "  Press F12 or PrintScreen in-world to capture a frame -> ${rdcPrefix}_frame*.rdc" -ForegroundColor White
+        $rdArgs = @("capture", "-d", $binDir, "-c", $rdcPrefix, "-w", $exePath, "run", $gameExe, "--execute") + $consoleArgs
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & $inv.Tools.renderdoc @rdArgs
+        $ErrorActionPreference = $oldEap
+        $qrd = Join-Path (Split-Path -Parent $inv.Tools.renderdoc) "qrenderdoc.exe"
+        Write-Host "[buttercreme-profile] Captures saved under $runDir (inspect with $qrd)." -ForegroundColor Green
     }
     elseif ($selectedTool -eq "rgp") {
         if (-not $inv.Tools.rds_cli -and -not $inv.Tools.rgp) {

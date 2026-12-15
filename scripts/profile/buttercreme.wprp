@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="ButterCreme-FullNative" Copyright="GPL-3.0-or-later" Company="ButterCreme">
+  <Profiles>
+    <SystemCollector Id="SystemCollector_ButterCreme" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="128" />
+    </SystemCollector>
+
+    <EventCollector Id="EventCollector_ButterCreme_GPU" Name="ButterCreme GPU Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </EventCollector>
+
+    <SystemProvider Id="SystemProvider_ButterCreme">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="Loader" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+        <Keyword Value="Interrupt" />
+        <Keyword Value="DPC" />
+        <Keyword Value="HardFaults" />
+        <Keyword Value="VirtualAllocation" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile" />
+        <Stack Value="CSwitch" />
+        <Stack Value="ReadyThread" />
+        <Stack Value="VirtualAllocation" />
+      </Stacks>
+    </SystemProvider>
+
+    <EventProvider Id="EventProvider_DxgKrnl" Name="802ec45a-1e99-4b83-9920-87c98277ba9d" Level="5">
+      <Keywords>
+        <Keyword Value="0x000000000000007F" />
+      </Keywords>
+    </EventProvider>
+    <EventProvider Id="EventProvider_DXGI" Name="CA11C036-0102-4A2D-A6AD-F03CFED5D3C9" Level="5" />
+    <EventProvider Id="EventProvider_D3D12" Name="5D8087DD-3A9B-4F56-90DF-49196CDC4F11" Level="5" />
+    <EventProvider Id="EventProvider_D3D12_Runtime" Name="DB6F6DDB-AC77-4E88-8253-819DF9BBF140" Level="5" />
+    <EventProvider Id="EventProvider_Win32k" Name="8c416c79-d49b-4f01-a467-e56d3aa8234c" Level="5">
+      <Keywords>
+        <Keyword Value="0x0000000000002000" />
+      </Keywords>
+    </EventProvider>
+
+    <Profile Id="ButterCreme.Verbose.File" Name="ButterCreme" Description="CPU SampledProfile + CSwitch/ReadyThread + D3D12/DXGI/DxgKrnl GPU Queue ETW Profile" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector_ButterCreme">
+          <SystemProviderId Value="SystemProvider_ButterCreme" />
+        </SystemCollectorId>
+        <EventCollectorId Value="EventCollector_ButterCreme_GPU">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_DxgKrnl" />
+            <EventProviderId Value="EventProvider_DXGI" />
+            <EventProviderId Value="EventProvider_D3D12" />
+            <EventProviderId Value="EventProvider_D3D12_Runtime" />
+            <EventProviderId Value="EventProvider_Win32k" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

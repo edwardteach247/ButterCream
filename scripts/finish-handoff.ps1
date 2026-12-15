@@ -1,22 +1,24 @@
-<#
+﻿<#
 .SYNOPSIS
     Automated End-of-Handoff / Port Closeout Gate for ButterCreme-FullNative.
     Runs once after all phases in a larger handoff .md / port are completed via Tier 1:
       1. Full workspace unit tests + clippy lints
-      2. Tier 2 (Fat-LTO release + diag) OR Tier 3 (2-stage LLVM PGO + Fat-LTO release + diag)
-      3. Live benchmark + visual PNG capture
-      4. Clean git commit (if needed) + annotated local semver git tag (does NOT git push)
-      5. Unified release packaging via <WORKSPACE>\Package-ButterCreme-Release.bat
+      2. Tier 2 (Fat-LTO release) OR Tier 3 (2-stage LLVM PGO + Fat-LTO release; NO diag build for releases)
+      3. Live Tour-Explosion benchmark + visual PNG capture + Baseline -> After delta table
+      4. Clean git commit (if needed) + annotated semver git tag
+      5. Slim release packaging via <WORKSPACE>\Package-ButterCreme-Release.bat
+         (Buttercream-Win11.zip + ButterCreme-Launcher.zip + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
+      6. Push branch + tag to origin and publish GitHub Release via GitHub CLI (gh)
 
 .EXAMPLE
-    # Standard full Tier 3 closeout (PGO + Fat-LTO + dual-regime city + commit + auto-tag + package):
-    .\scripts\finish-handoff.ps1 -HandoffName "GIMZZY_V404_WINS_HANDOFF" -Notes "Completed Gimzzy v4.0.4 shader & RT wins port"
+    # Standard full Tier 3 closeout (PGO + Fat-LTO + dual-regime Tour-Explosion + commit + tag + package + push + GitHub Release):
+    .\scripts\finish-handoff.ps1 -HandoffName "GIMZZY_V404_WINS_HANDOFF" -Themes "Higher 1% lows in dense city chaos; Lower CPU prep overhead" -Highlights "Fixed explosion audio stutter" -Credits "repoA/authorA; repoB/authorB"
 
-    # Faster Tier 2 closeout (Fat-LTO without PGO + standard/smoke + commit + patch tag + package):
-    .\scripts\finish-handoff.ps1 -Tier 2 -Bump patch -HandoffName "Shader-Opt-Pass"
+    # Faster Tier 2 closeout (Fat-LTO without PGO + Tour-Explosion/smoke + commit + patch tag + package + push + GitHub Release):
+    .\scripts\finish-handoff.ps1 -Tier 2 -Bump patch -HandoffName "Shader-Opt-Pass" -Themes "Faster frame submission in Vice City"
 
-    # Dry-run preview (shows exact tag, commands, and git status without modifying anything):
-    .\scripts\finish-handoff.ps1 -HandoffName "Preview" -DryRun
+    # Dry-run preview (shows exact tag, commands, gh path, and RELEASE-NOTES.md preview without modifying anything):
+    .\scripts\finish-handoff.ps1 -HandoffName "Preview" -Themes "Smoother 1% lows in city chaos" -Credits "example/repo" -DryRun
 #>
 [CmdletBinding()]
 param(
@@ -31,10 +33,21 @@ param(
     [string]$HandoffName = "Handoff Closeout",
     [string]$Notes = "",
 
+    [string[]]$Themes = @(),
+    [string[]]$Highlights = @(),
+    [string[]]$Credits = @(),
+    [string]$ReleaseBodyFile = "",
+
+    [string]$GameRepo = "edwardteach247/ButterCream",
+    [string]$LauncherRepo = "edwardteach247/ButterCream-Launcher",
+
     [ValidateSet("maxfps", "1440p")]
     [string]$PrimaryMode = "1440p",
 
     [int]$Cycle = 0,
+    [string]$BaselineMaxFpsDir = "",
+    [string]$Baseline1440pDir = "",
+    [string]$BenchOutRoot = "<WORKSPACE>\runs\buttercreme-bench",
     [switch]$SkipTests,
     [switch]$SkipClippy,
     [switch]$SkipBuild,
@@ -42,6 +55,9 @@ param(
     [switch]$SkipCommit,
     [switch]$SkipTag,
     [switch]$SkipPackage,
+    [switch]$SkipPublish,
+    [switch]$IncludeDiag,
+    [switch]$IncludeSymbols,
     [switch]$DryRun
 )
 
@@ -52,6 +68,147 @@ $workspaceRoot = Split-Path -Parent $repoRoot
 $packagerBat = Join-Path $workspaceRoot "Package-ButterCreme-Release.bat"
 $pgoScript = Join-Path $repoRoot "scripts\build-pgo.ps1"
 $benchScript = Join-Path $repoRoot "scripts\bench\buttercreme-bench.ps1"
+$deltaLedgerPath = Join-Path $BenchOutRoot "handoff_deltas.md"
+
+function Find-LatestBaselineRun([string]$OutRoot, [string]$ModeName, [string]$PreferredPreset) {
+    if (-not (Test-Path -LiteralPath $OutRoot -PathType Container)) { return $null }
+    $dirs = Get-ChildItem -LiteralPath $OutRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+    $fallback = $null
+    foreach ($d in $dirs) {
+        $sp = Join-Path $d.FullName "summary.json"
+        if (-not (Test-Path -LiteralPath $sp -PathType Leaf)) { continue }
+        try {
+            $j = Get-Content -LiteralPath $sp -Raw -Encoding UTF8 | ConvertFrom-Json
+        } catch { continue }
+        if ($j.profile -ne "release" -or $j.mode -ne $ModeName) { continue }
+        if ($j.combined -and ([double]$j.combined.frames -le 0)) { continue }
+        if ($j.preset -eq $PreferredPreset) {
+            return [PSCustomObject]@{ Path = $d.FullName; Name = $d.Name; Preset = $j.preset; GitHead = $j.git_head; Exact = $true }
+        }
+        if (-not $fallback -and ($j.schema -eq "tour-v1")) {
+            $fallback = [PSCustomObject]@{ Path = $d.FullName; Name = $d.Name; Preset = $j.preset; GitHead = $j.git_head; Exact = $false }
+        }
+    }
+    return $fallback
+}
+
+function Find-NewestRunAfter([string]$OutRoot, [string]$LabelSubstr, [datetime]$SinceUtc) {
+    if (-not (Test-Path -LiteralPath $OutRoot -PathType Container)) { return $null }
+    $cand = Get-ChildItem -LiteralPath $OutRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTimeUtc -ge $SinceUtc.AddSeconds(-2) -and $_.Name -like "*$LabelSubstr*" } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if ($cand -and (Test-Path -LiteralPath (Join-Path $cand.FullName "summary.json") -PathType Leaf)) {
+        return $cand.FullName
+    }
+    return $null
+}
+
+function Format-Signed([double]$Val, [string]$Fmt = "F1", [string]$Suffix = "") {
+    $sign = if ($Val -ge 0) { "+" } else { "" }
+    return ("{0}{1}{2}" -f $sign, $Val.ToString($Fmt, [System.Globalization.CultureInfo]::InvariantCulture), $Suffix)
+}
+
+function Build-HandoffDeltaMarkdown([string]$HandoffTitle, [string]$ReleaseTag, [string]$CommitSha, [string]$Branch, [int]$TierNum, [string]$SummaryNotes, [array]$Runs) {
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm")
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("## $HandoffTitle — Tag ``$ReleaseTag`` (Tier $TierNum | ``$CommitSha`` on ``$Branch`` | $ts)")
+    [void]$sb.AppendLine("")
+    [void]$sb.AppendLine("> $SummaryNotes")
+    [void]$sb.AppendLine("")
+
+    foreach ($r in $Runs) {
+        $cur = Get-Content -LiteralPath (Join-Path $r.AfterDir "summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        $base = $null
+        if ($r.BaseDir -and (Test-Path -LiteralPath (Join-Path $r.BaseDir "summary.json") -PathType Leaf)) {
+            $base = Get-Content -LiteralPath (Join-Path $r.BaseDir "summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+        $modeLabel = $r.Mode.ToUpperInvariant()
+        if ($base) {
+            $exactNote = if ($base.preset -ne $cur.preset) { " *(cross-preset fallback: ``$($base.preset)`` vs ``$($cur.preset)``)*" } else { "" }
+            [void]$sb.AppendLine("### $modeLabel (``$($cur.preset)``) — Baseline ``$($base.run_name)`` (``$($base.git_head)``) -> After ``$($cur.run_name)`` (``$($cur.git_head)``)$exactNote")
+            [void]$sb.AppendLine("")
+            [void]$sb.AppendLine("| Metric | Baseline | After | Delta |")
+            [void]$sb.AppendLine("| --- | ---: | ---: | ---: |")
+            foreach ($pair in @(
+                @{ Key = "combined"; Name = "Overall Tour Avg FPS"; Field = "avg_fps"; Unit = " FPS"; Pct = $true },
+                @{ Key = "combined"; Name = "Overall Tour 1% Low"; Field = "true_1pct_low_fps"; Unit = " FPS"; Pct = $false },
+                @{ Key = "combined"; Name = "Overall Tour 0.1% Low"; Field = "true_01pct_low_fps"; Unit = " FPS"; Pct = $false },
+                @{ Key = "standing"; Name = "Steady Hold Avg FPS"; Field = "avg_fps"; Unit = " FPS"; Pct = $true },
+                @{ Key = "standing"; Name = "Steady Hold 1% Low"; Field = "true_1pct_low_fps"; Unit = " FPS"; Pct = $false },
+                @{ Key = "motion"; Name = "Camera Pan Avg FPS"; Field = "avg_fps"; Unit = " FPS"; Pct = $true },
+                @{ Key = "motion"; Name = "Camera Pan 1% Low"; Field = "true_1pct_low_fps"; Unit = " FPS"; Pct = $false },
+                @{ Key = "combined"; Name = "Overall p99 Frame Time"; Field = "p99_ms"; Unit = " ms"; Pct = $false },
+                @{ Key = "combined"; Name = "Overall Worst Frame Time"; Field = "worst_ms"; Unit = " ms"; Pct = $false },
+                @{ Key = "combined"; Name = "Hitches >=50 ms"; Field = "hitches_50ms"; Unit = ""; Pct = $false; Int = $true },
+                @{ Key = "combined"; Name = "Hitches >=100 ms"; Field = "hitches_100ms"; Unit = ""; Pct = $false; Int = $true }
+            )) {
+                $bSec = $base.($pair.Key)
+                $cSec = $cur.($pair.Key)
+                if (-not $bSec -or -not $cSec) { continue }
+                $bv = [double]$bSec.($pair.Field)
+                $cv = [double]$cSec.($pair.Field)
+                $dv = $cv - $bv
+                if ($pair.Int) {
+                    $dStr = if ($dv -ge 0) { "+$([int]$dv)" } else { "$([int]$dv)" }
+                    [void]$sb.AppendLine("| $($pair.Name) | $([int]$bv) | **$([int]$cv)** | ``$dStr`` |")
+                } else {
+                    $dFmt = Format-Signed $dv "F1" $pair.Unit
+                    if ($pair.Pct -and $bv -gt 0) {
+                        $pctStr = Format-Signed (($dv / $bv) * 100.0) "F1" "%"
+                        $dFmt = "$dFmt ($pctStr)"
+                    }
+                    [void]$sb.AppendLine(("| {0} | {1:F1}{2} | **{3:F1}{2}** | ``{4}`` |" -f $pair.Name, $bv, $pair.Unit, $cv, $dFmt))
+                }
+            }
+            $bPrep = [double]$base.cpu_prep_avg_ms; $cPrep = [double]$cur.cpu_prep_avg_ms
+            $bVram = [double]$base.gpu_combined.peak_vram_mb; $cVram = [double]$cur.gpu_combined.peak_vram_mb
+            $bRam = [double]$base.ram_private_peak_mb; $cRam = [double]$cur.ram_private_peak_mb
+            [void]$sb.AppendLine(("| CPU Prep Avg | {0:F2} ms | **{1:F2} ms** | ``{2}`` |" -f $bPrep, $cPrep, (Format-Signed ($cPrep - $bPrep) "F2" " ms")))
+            [void]$sb.AppendLine(("| Peak VRAM | {0:F0} MiB | **{1:F0} MiB** | ``{2}`` |" -f $bVram, $cVram, (Format-Signed ($cVram - $bVram) "F0" " MiB")))
+            [void]$sb.AppendLine(("| Peak Private RAM | {0:F0} MB | **{1:F0} MB** | ``{2}`` |" -f $bRam, $cRam, (Format-Signed ($cRam - $bRam) "F0" " MB")))
+            [void]$sb.AppendLine("")
+
+            if ($cur.scenes -and $base.scenes) {
+                $baseMap = @{}
+                foreach ($bs in $base.scenes) { $baseMap[$bs.scene_id] = $bs }
+                $matched = @($cur.scenes | Where-Object { $baseMap.ContainsKey($_.scene_id) })
+                if ($matched.Count -gt 0) {
+                    [void]$sb.AppendLine("| Scene | Steady Avg (Delta) | Steady 1% Low (Delta) | Pan Avg (Delta) | Pan 1% Low (Delta) |")
+                    [void]$sb.AppendLine("| --- | ---: | ---: | ---: | ---: |")
+                    foreach ($cs in $matched) {
+                        $bs = $baseMap[$cs.scene_id]
+                        $dsAvg = [double]$cs.steady_hold.avg_fps - [double]$bs.steady_hold.avg_fps
+                        $ds1p = [double]$cs.steady_hold.true_1pct_low_fps - [double]$bs.steady_hold.true_1pct_low_fps
+                        $dpAvg = [double]$cs.camera_pan.avg_fps - [double]$bs.camera_pan.avg_fps
+                        $dp1p = [double]$cs.camera_pan.true_1pct_low_fps - [double]$bs.camera_pan.true_1pct_low_fps
+                        [void]$sb.AppendLine(("| ``{0}`` | {1:F1} (``{2}``) | {3:F1} (``{4}``) | {5:F1} (``{6}``) | {7:F1} (``{8}``) |" -f `
+                            $cs.scene_id,
+                            [double]$cs.steady_hold.avg_fps, (Format-Signed $dsAvg "F1"),
+                            [double]$cs.steady_hold.true_1pct_low_fps, (Format-Signed $ds1p "F1"),
+                            [double]$cs.camera_pan.avg_fps, (Format-Signed $dpAvg "F1"),
+                            [double]$cs.camera_pan.true_1pct_low_fps, (Format-Signed $dp1p "F1")))
+                    }
+                    [void]$sb.AppendLine("")
+                }
+            }
+        } else {
+            [void]$sb.AppendLine("### $modeLabel (``$($cur.preset)``) — First Baseline Captured: ``$($cur.run_name)`` (``$($cur.git_head)``)")
+            [void]$sb.AppendLine("")
+            [void]$sb.AppendLine(('- Overall Tour: Avg **{0:F1} FPS** | 1% Low **{1:F1} FPS** | 0.1% Low **{2:F1} FPS** | p99 `{3:F1} ms` | >=50ms `{4}` | >=100ms `{5}`' -f `
+                [double]$cur.combined.avg_fps, [double]$cur.combined.true_1pct_low_fps, [double]$cur.combined.true_01pct_low_fps, `
+                [double]$cur.combined.p99_ms, [int]$cur.combined.hitches_50ms, [int]$cur.combined.hitches_100ms))
+            [void]$sb.AppendLine(('- Subsystems: CPU Prep `{0:F2} ms` | Peak VRAM `{1:F0} MiB` | Peak Private RAM `{2:F0} MB`' -f `
+                [double]$cur.cpu_prep_avg_ms, [double]$cur.gpu_combined.peak_vram_mb, [double]$cur.ram_private_peak_mb))
+            [void]$sb.AppendLine("")
+        }
+        [void]$sb.AppendLine("- Full report: ``$(Join-Path $r.AfterDir 'report.md')``")
+        [void]$sb.AppendLine("")
+    }
+    [void]$sb.AppendLine("---")
+    [void]$sb.AppendLine("")
+    return $sb.ToString()
+}
 
 function Get-NextSemverTag([string]$BumpKind) {
     $prevEap = $ErrorActionPreference
@@ -92,6 +249,161 @@ function Test-TagExists([string]$TagName) {
     }
 }
 
+function Find-GitHubCli {
+    $cmd = Get-Command gh -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    $candidates = @(
+        "C:\Program Files\GitHub CLI\gh.exe",
+        "C:\Program Files (x86)\GitHub CLI\gh.exe"
+    )
+    if ($env:LOCALAPPDATA) {
+        $candidates += (Join-Path $env:LOCALAPPDATA "Programs\GitHub CLI\gh.exe")
+    }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+function Expand-ListArg([string[]]$Items, [switch]$SplitComma) {
+    $out = New-Object System.Collections.Generic.List[string]
+    $sepPattern = if ($SplitComma) { '[;|,]' } else { '[;|]' }
+    foreach ($raw in $Items) {
+        if ([string]::IsNullOrWhiteSpace($raw)) { continue }
+        foreach ($piece in ($raw -split $sepPattern)) {
+            $trimmed = $piece.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+                [void]$out.Add($trimmed)
+            }
+        }
+    }
+    return $out.ToArray()
+}
+
+function Format-ModeDisplayName([string]$ModeName) {
+    switch ($ModeName.ToLowerInvariant()) {
+        "maxfps" { return "Max FPS" }
+        "1440p"  { return "1440p" }
+        default  { return $ModeName }
+    }
+}
+
+function Build-ReleaseNotesMarkdown(
+    [string]$ReleaseTag,
+    [string]$SummaryNotes,
+    [string[]]$ThemeList,
+    [string[]]$HighlightList,
+    [string[]]$CreditList,
+    [string]$LauncherRepoSlug,
+    [array]$Runs
+) {
+    $sb = New-Object System.Text.StringBuilder
+
+    # 1. Performance-repo disclaimer (mandatory at top)
+    [void]$sb.AppendLine('> **Heads up:** ButterCreme is a **performance-focused** repo, not a visual-accuracy repo — expect graphical glitches.')
+    [void]$sb.AppendLine('')
+
+    # 2. Overarching themes & user-facing highlights (results-focused, minimal technical jargon)
+    [void]$sb.AppendLine(('## What''s New in {0}' -f $ReleaseTag))
+    [void]$sb.AppendLine('')
+    if ($ThemeList -and $ThemeList.Count -gt 0) {
+        foreach ($t in $ThemeList) {
+            [void]$sb.AppendLine(('- {0}' -f $t))
+        }
+    } else {
+        [void]$sb.AppendLine(('- {0}' -f $SummaryNotes))
+    }
+    [void]$sb.AppendLine('')
+
+    if ($HighlightList -and $HighlightList.Count -gt 0) {
+        [void]$sb.AppendLine('### Highlights & Fixes')
+        [void]$sb.AppendLine('')
+        foreach ($h in $HighlightList) {
+            [void]$sb.AppendLine(('- {0}' -f $h))
+        }
+        [void]$sb.AppendLine('')
+    }
+
+    # 3. Performance increases (Baseline -> After Tour-Explosion results)
+    if ($Runs -and $Runs.Count -gt 0) {
+        [void]$sb.AppendLine('## Performance Results (`Tour-Explosion`)')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('| Preset | Avg FPS | 1% Low | Steady Avg | Hitches (>=50ms) | Peak VRAM |')
+        [void]$sb.AppendLine('| --- | ---: | ---: | ---: | ---: | ---: |')
+
+        foreach ($r in $Runs) {
+            $curPath = Join-Path $r.AfterDir "summary.json"
+            if (-not (Test-Path -LiteralPath $curPath -PathType Leaf)) { continue }
+            $cur = Get-Content -LiteralPath $curPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $base = $null
+            if ($r.BaseDir -and (Test-Path -LiteralPath (Join-Path $r.BaseDir "summary.json") -PathType Leaf)) {
+                $base = Get-Content -LiteralPath (Join-Path $r.BaseDir "summary.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+            }
+
+            $presetLabel = Format-ModeDisplayName $r.Mode
+            $cAvg = [double]$cur.combined.avg_fps
+            $c1p = [double]$cur.combined.true_1pct_low_fps
+            $cStd = [double]$cur.standing.avg_fps
+            $cHit = [int]$cur.combined.hitches_50ms
+            $cVram = [double]$cur.gpu_combined.peak_vram_mb
+
+            if ($base) {
+                $bAvg = [double]$base.combined.avg_fps
+                $b1p = [double]$base.combined.true_1pct_low_fps
+                $bStd = [double]$base.standing.avg_fps
+                $bHit = [int]$base.combined.hitches_50ms
+                $bVram = [double]$base.gpu_combined.peak_vram_mb
+
+                $dAvg = $cAvg - $bAvg
+                $dAvgPct = if ($bAvg -gt 0) { Format-Signed (($dAvg / $bAvg) * 100.0) "F1" "%" } else { "+0.0%" }
+                $dHit = $cHit - $bHit
+                $dHitStr = if ($dHit -ge 0) { "+$dHit" } else { "$dHit" }
+
+                $avgCell = '**{0:F1} FPS** (`{1}` / `{2}`)' -f $cAvg, (Format-Signed $dAvg "F1" " FPS"), $dAvgPct
+                $lowCell = '**{0:F1} FPS** (`{1}`)' -f $c1p, (Format-Signed ($c1p - $b1p) "F1" " FPS")
+                $stdCell = '**{0:F1} FPS** (`{1}`)' -f $cStd, (Format-Signed ($cStd - $bStd) "F1" " FPS")
+                $hitCell = '**{0}** (`{1}`)' -f $cHit, $dHitStr
+                $vramCell = '**{0:F0} MiB** (`{1}`)' -f $cVram, (Format-Signed ($cVram - $bVram) "F0" " MiB")
+            } else {
+                $avgCell = '**{0:F1} FPS**' -f $cAvg
+                $lowCell = '**{0:F1} FPS**' -f $c1p
+                $stdCell = '**{0:F1} FPS**' -f $cStd
+                $hitCell = '**{0}**' -f $cHit
+                $vramCell = '**{0:F0} MiB**' -f $cVram
+            }
+
+            [void]$sb.AppendLine(('| **{0}** | {1} | {2} | {3} | {4} | {5} |' -f $presetLabel, $avgCell, $lowCell, $stdCell, $hitCell, $vramCell))
+        }
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine('_Full scene-by-scene numbers are in the attached `HANDOFF-DELTAS.md`._')
+        [void]$sb.AppendLine('')
+    }
+
+    # 4. Quickest way to get started (always included -> portable launcher)
+    $launcherLatestUrl = 'https://github.com/{0}/releases/latest' -f $LauncherRepoSlug
+    [void]$sb.AppendLine('## Quickest Way to Get Started')
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine(('1. Download **`ButterCreme-Launcher.zip`** from the [ButterCreme Launcher Releases]({0}) page (or from the assets below).' -f $launcherLatestUrl))
+    [void]$sb.AppendLine('2. Extract it anywhere and run **`ButterCreme-FullNative-Launcher.bat`**.')
+    [void]$sb.AppendLine(('3. Select **`{0}`** in the version picker and click **Install Normal Build**.' -f $ReleaseTag))
+    [void]$sb.AppendLine('4. Point the launcher to your v1.0.2.1 game files folder, click **Download DLLs** if prompted, pick your preset (**Max FPS**, **Series X**, or **1440p -> 4K**), and hit **Launch**.')
+    [void]$sb.AppendLine('')
+
+    # 5. Credits (ONLY names or repos ported in THIS tag — NO technical explanations)
+    if ($CreditList -and $CreditList.Count -gt 0) {
+        [void]$sb.AppendLine('## Credits')
+        [void]$sb.AppendLine('')
+        foreach ($c in $CreditList) {
+            [void]$sb.AppendLine(('- {0}' -f $c))
+        }
+        [void]$sb.AppendLine('')
+    }
+
+    return $sb.ToString()
+}
+
 Push-Location -LiteralPath $repoRoot
 try {
     if ([string]::IsNullOrWhiteSpace($Tag)) {
@@ -101,8 +413,21 @@ try {
         throw "Git tag '$Tag' already exists! Pass an explicit unused -Tag <X.Y.Z>."
     }
 
+    $themeList = Expand-ListArg $Themes
+    $highlightList = Expand-ListArg $Highlights
+    $creditList = Expand-ListArg $Credits -SplitComma
+    $ghExe = Find-GitHubCli
+
+    if (-not [string]::IsNullOrWhiteSpace($ReleaseBodyFile)) {
+        if (-not (Test-Path -LiteralPath $ReleaseBodyFile -PathType Leaf)) {
+            throw "ReleaseBodyFile not found: $ReleaseBodyFile"
+        }
+    }
+
     $summaryNotes = if (-not [string]::IsNullOrWhiteSpace($Notes)) {
         $Notes.Trim()
+    } elseif ($themeList.Count -gt 0) {
+        ($themeList -join "; ")
     } else {
         "Completed $HandoffName (Tier $Tier verified build)."
     }
@@ -114,6 +439,19 @@ try {
     $dirtyLines = @(& git -c safe.directory=* -C $repoRoot status --porcelain 2>$null)
     $ErrorActionPreference = $prevEap
 
+    $resolvedBaseMaxFps = $BaselineMaxFpsDir
+    $resolvedBase1440p = $Baseline1440pDir
+    if (-not $SkipBench) {
+        if ([string]::IsNullOrWhiteSpace($resolvedBaseMaxFps)) {
+            $autoMax = Find-LatestBaselineRun $BenchOutRoot "maxfps" "tour-explosion"
+            if ($autoMax) { $resolvedBaseMaxFps = $autoMax.Path }
+        }
+        if ([string]::IsNullOrWhiteSpace($resolvedBase1440p)) {
+            $auto1440 = Find-LatestBaselineRun $BenchOutRoot "1440p" "tour-explosion"
+            if ($auto1440) { $resolvedBase1440p = $auto1440.Path }
+        }
+    }
+
     Write-Host "======================================================================" -ForegroundColor Cyan
     Write-Host ("  ButterCreme Handoff Closeout Gate (Tier $Tier)" + $(if ($DryRun) { " [DRY-RUN]" } else { "" })) -ForegroundColor Cyan
     Write-Host "======================================================================" -ForegroundColor Cyan
@@ -121,98 +459,178 @@ try {
     Write-Host "  Branch     : $branchName  (uncommitted paths: $($dirtyLines.Count))" -ForegroundColor Gray
     Write-Host "  Target Tag : $Tag" -ForegroundColor White
     Write-Host "  Notes      : $summaryNotes" -ForegroundColor Gray
+    Write-Host "  Themes     : $(if ($themeList.Count -gt 0) { $themeList -join ' | ' } else { '(default from -Notes)' })" -ForegroundColor Gray
+    if ($highlightList.Count -gt 0) {
+        Write-Host "  Highlights : $($highlightList -join ' | ')" -ForegroundColor Gray
+    }
+    Write-Host "  Credits    : $(if ($creditList.Count -gt 0) { $creditList -join ', ' } else { '(none — pass -Credits if porting from other repos in this tag)' })" -ForegroundColor Gray
+    Write-Host "  Base MaxFPS: $(if ($resolvedBaseMaxFps) { $resolvedBaseMaxFps } else { '(none found — will establish new baseline)' })" -ForegroundColor Gray
+    Write-Host "  Base 1440p : $(if ($resolvedBase1440p) { $resolvedBase1440p } else { '(none found — will establish new baseline)' })" -ForegroundColor Gray
+    Write-Host "  Delta Log  : $deltaLedgerPath" -ForegroundColor Gray
     Write-Host "  Packager   : $packagerBat" -ForegroundColor Gray
+    Write-Host "  GitHub Repo: $GameRepo  (publish: $(if ($SkipPublish) { 'SKIPPED' } else { 'YES (--latest)' }))" -ForegroundColor White
+    Write-Host "  GitHub CLI : $(if ($ghExe) { $ghExe } else { '(NOT FOUND — install GitHub CLI or pass -SkipPublish)' })" -ForegroundColor $(if ($ghExe -or $SkipPublish) { "Gray" } else { "Yellow" })
     Write-Host ""
 
     if ($DryRun) {
         Write-Host "[DRY-RUN] Planned Steps:" -ForegroundColor Yellow
-        if (-not $SkipTests) { Write-Host "  1. cargo test --workspace --lib" }
+        if (-not $SkipTests) { Write-Host "  1.  cargo test --workspace --lib" }
         if (-not $SkipClippy) { Write-Host "  1b. cargo clippy --workspace --all-targets" }
         if (-not $SkipBuild) {
             if ($Tier -eq 3) {
-                Write-Host "  2. .\scripts\build-pgo.ps1 -AlsoBuildDiag  (2-stage LLVM PGO + Fat-LTO release + Fat-LTO diag)"
+                $pgoLine = if ($IncludeDiag) { ".\scripts\build-pgo.ps1 -AlsoBuildDiag  (2-stage LLVM PGO + Fat-LTO release + opt-in diag)" } else { ".\scripts\build-pgo.ps1  (2-stage LLVM PGO + Fat-LTO release only; no diag build)" }
+                Write-Host "  2.  $pgoLine"
             } else {
-                Write-Host "  2. cargo build --release -p larp; cargo build --profile diag -p larp --features diagnostics"
+                $t2Line = if ($IncludeDiag) { "cargo build --release -p larp; cargo build --profile diag -p larp --features diagnostics" } else { "cargo build --release -p larp  (Fat-LTO release only; no diag build)" }
+                Write-Host "  2.  $t2Line"
             }
         }
         if (-not $SkipBench) {
             if ($Tier -eq 3) {
-                Write-Host "  3. buttercreme-bench.ps1 -Tour explosion -Profile release -Mode maxfps AND -Mode 1440p -CaptureWorld"
+                Write-Host "  3.  buttercreme-bench.ps1 -Tour explosion -Profile release -Mode maxfps (-BaselineDir) AND -Mode 1440p -CaptureWorld (-BaselineDir)"
             } else {
                 $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
-                Write-Host "  3. buttercreme-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld AND -Tour smoke -Mode $secMode"
+                Write-Host "  3.  buttercreme-bench.ps1 -Tour explosion -Profile release -Mode $PrimaryMode -CaptureWorld (-BaselineDir) AND -Tour smoke -Mode $secMode"
             }
+            Write-Host "  3b. Print Baseline -> After delta table and append to $deltaLedgerPath"
         }
-        if (-not $SkipCommit) { Write-Host "  4a. git add -A && git commit (if working tree dirty)" }
-        if (-not $SkipTag) { Write-Host "  4b. git tag -a $Tag -m `"$HandoffName : $summaryNotes`" (local only; no git push)" }
-        if (-not $SkipPackage) { Write-Host "  5. `"$packagerBat`" -Tag $Tag -Notes `"$summaryNotes`" -NoPause" }
+        if (-not $SkipCommit) { Write-Host "  4a. git add -A; git commit (if working tree dirty)" }
+        if (-not $SkipTag) { Write-Host "  4b. git tag -a $Tag -m `"$HandoffName : $summaryNotes`"" }
+        if (-not $SkipPackage) {
+            $pkgFlags = ""
+            if ($IncludeDiag) { $pkgFlags += " -IncludeDiag" }
+            if ($IncludeSymbols) { $pkgFlags += " -IncludeSymbols" }
+            Write-Host "  5.  `"$packagerBat`" -Tag $Tag -Notes `"$summaryNotes`"$pkgFlags -NoPause  (Buttercream-Win11.zip + launcher + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)"
+        }
+        if (-not $SkipPublish -and -not $SkipTag -and -not $SkipPackage) {
+            $pushPreview = if ($branchName -eq "HEAD" -or $branchName -eq "unknown") { "git push origin refs/tags/$Tag" } else { "git push origin $branchName --follow-tags" }
+            Write-Host "  6a. $pushPreview"
+            Write-Host "  6b. gh release create $Tag Buttercream-Win11.zip ButterCreme-Launcher.zip manifest.json HANDOFF-DELTAS.md --repo $GameRepo --title `"ButterCreme FullNative $Tag`" --notes-file RELEASE-NOTES.md --latest"
+        } elseif ($SkipPublish) {
+            Write-Host "  6.  (GitHub push & release publish skipped via -SkipPublish)"
+        }
         Write-Host ""
+        Write-Host "[DRY-RUN] Preview of RELEASE-NOTES.md (performance table populates after Step 3 benchmarks):" -ForegroundColor Yellow
+        Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
+        if (-not [string]::IsNullOrWhiteSpace($ReleaseBodyFile)) {
+            Write-Host (Get-Content -LiteralPath $ReleaseBodyFile -Raw -Encoding UTF8)
+        } else {
+            Write-Host (Build-ReleaseNotesMarkdown -ReleaseTag $Tag -SummaryNotes $summaryNotes -ThemeList $themeList -HighlightList $highlightList -CreditList $creditList -LauncherRepoSlug $LauncherRepo -Runs @())
+        }
+        Write-Host "----------------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "DRY-RUN OK." -ForegroundColor Green
         exit 0
     }
 
-    # [1/5] Full workspace tests & clippy
+    # [1/6] Full workspace tests & clippy
     if (-not $SkipTests) {
-        Write-Host "[1/5] Running full workspace unit tests..." -ForegroundColor Cyan
+        Write-Host "[1/6] Running full workspace unit tests..." -ForegroundColor Cyan
         & cargo test --workspace --lib
         if ($LASTEXITCODE -ne 0) { throw "Workspace unit tests failed (exit $LASTEXITCODE)." }
     }
     if (-not $SkipClippy) {
-        Write-Host "[1b/5] Running cargo clippy..." -ForegroundColor Cyan
+        Write-Host "[1b/6] Running cargo clippy..." -ForegroundColor Cyan
         & cargo clippy --workspace --all-targets
         if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed (exit $LASTEXITCODE)." }
     }
 
-    # [2/5] Full Build Gate (Tier 3 = PGO + Fat-LTO release + diag; Tier 2 = Fat-LTO release + diag)
+    # [2/6] Release Build Gate (Tier 3 = PGO + Fat-LTO release; Tier 2 = Fat-LTO release; diag is local-only unless -IncludeDiag)
     if (-not $SkipBuild) {
         if ($Tier -eq 3) {
-            Write-Host "[2/5] Running Tier 3 build: 2-stage LLVM PGO + Fat-LTO release + Fat-LTO diag..." -ForegroundColor Cyan
-            & $pgoScript -AlsoBuildDiag
+            if ($IncludeDiag) {
+                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + Fat-LTO release + opt-in Fat-LTO diag..." -ForegroundColor Cyan
+                & $pgoScript -AlsoBuildDiag
+            } else {
+                Write-Host "[2/6] Running Tier 3 build: 2-stage LLVM PGO + Fat-LTO release (no diag build for GitHub release)..." -ForegroundColor Cyan
+                & $pgoScript
+            }
             if ($LASTEXITCODE -ne 0) { throw "build-pgo.ps1 failed (exit $LASTEXITCODE)." }
         } else {
-            Write-Host "[2/5] Running Tier 2 build: Fat-LTO release + Fat-LTO diag (no PGO)..." -ForegroundColor Cyan
-            & cargo build --release -p larp
-            if ($LASTEXITCODE -ne 0) { throw "Fat-LTO release build failed (exit $LASTEXITCODE)." }
-            & cargo build --profile diag -p larp --features diagnostics
-            if ($LASTEXITCODE -ne 0) { throw "Fat-LTO diag build failed (exit $LASTEXITCODE)." }
+            Write-Host "[2/6] Running Tier 2 build: Fat-LTO release (no PGO; no diag build for GitHub release)..." -ForegroundColor Cyan
+            $sep = [char]0x1f
+            $prevRustflags = [Environment]::GetEnvironmentVariable("CARGO_ENCODED_RUSTFLAGS", "Process")
+            $remapFlags = @(
+                "--remap-path-prefix=$($env:USERPROFILE)=~",
+                "--remap-path-prefix=$repoRoot=/src"
+            )
+            $combinedFlags = if ($prevRustflags) {
+                @($prevRustflags) + $remapFlags
+            } else {
+                $remapFlags
+            }
+            [Environment]::SetEnvironmentVariable("CARGO_ENCODED_RUSTFLAGS", ($combinedFlags -join $sep), "Process")
+            try {
+                & cargo build --release -p larp
+                if ($LASTEXITCODE -ne 0) { throw "Fat-LTO release build failed (exit $LASTEXITCODE)." }
+                if ($IncludeDiag) {
+                    & cargo build --profile diag -p larp --features diagnostics
+                    if ($LASTEXITCODE -ne 0) { throw "Fat-LTO diag build failed (exit $LASTEXITCODE)." }
+                }
+            } finally {
+                [Environment]::SetEnvironmentVariable("CARGO_ENCODED_RUSTFLAGS", $prevRustflags, "Process")
+            }
         }
     }
 
-    # [3/5] Benchmarks + Visual PNG Capture (Tour-Explosion stress test)
+    # [3/6] Benchmarks + Visual PNG Capture (Tour-Explosion stress test) + Baseline -> After Deltas
     $safeSlug = ($HandoffName -replace '[^a-zA-Z0-9._-]', '_')
+    $recordedRuns = @()
+    $deltaMarkdown = ""
     if (-not $SkipBench) {
-        Write-Host "[3/5] Running Tier $Tier Tour-Explosion verification benchmarks..." -ForegroundColor Cyan
+        Write-Host "[3/6] Running Tier $Tier Tour-Explosion verification benchmarks..." -ForegroundColor Cyan
         if ($Tier -eq 3) {
-            & $benchScript -Tour explosion -Profile release -Mode maxfps -Cycle $Cycle -Label "$safeSlug-$Tag-maxfps"
+            $lblMax = "$safeSlug-$Tag-maxfps"
+            $t0 = (Get-Date).ToUniversalTime()
+            $benchArgs = @{ Tour = "explosion"; Profile = "release"; Mode = "maxfps"; Cycle = $Cycle; Label = $lblMax; OutRoot = $BenchOutRoot }
+            if ($resolvedBaseMaxFps) { $benchArgs.BaselineDir = $resolvedBaseMaxFps }
+            & $benchScript @benchArgs
             if ($LASTEXITCODE -ne 0) { throw "Tier 3 maxfps Tour-Explosion failed (exit $LASTEXITCODE)." }
-            & $benchScript -Tour explosion -Profile release -Mode 1440p -Cycle $Cycle -Label "$safeSlug-$Tag-1440p" -CaptureWorld
+            $afterMax = Find-NewestRunAfter $BenchOutRoot $lblMax $t0
+            if ($afterMax) { $recordedRuns += [PSCustomObject]@{ Mode = "maxfps"; AfterDir = $afterMax; BaseDir = $resolvedBaseMaxFps } }
+
+            $lbl1440 = "$safeSlug-$Tag-1440p"
+            $t1 = (Get-Date).ToUniversalTime()
+            $benchArgs2 = @{ Tour = "explosion"; Profile = "release"; Mode = "1440p"; Cycle = $Cycle; Label = $lbl1440; OutRoot = $BenchOutRoot; CaptureWorld = $true }
+            if ($resolvedBase1440p) { $benchArgs2.BaselineDir = $resolvedBase1440p }
+            & $benchScript @benchArgs2
             if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p Tour-Explosion failed (exit $LASTEXITCODE)." }
+            $after1440 = Find-NewestRunAfter $BenchOutRoot $lbl1440 $t1
+            if ($after1440) { $recordedRuns += [PSCustomObject]@{ Mode = "1440p"; AfterDir = $after1440; BaseDir = $resolvedBase1440p } }
         } else {
             $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
-            & $benchScript -Tour explosion -Profile release -Mode $PrimaryMode -Cycle $Cycle -Label "$safeSlug-$Tag-$PrimaryMode" -CaptureWorld
+            $primaryBase = if ($PrimaryMode -eq "1440p") { $resolvedBase1440p } else { $resolvedBaseMaxFps }
+            $lblPri = "$safeSlug-$Tag-$PrimaryMode"
+            $t0 = (Get-Date).ToUniversalTime()
+            $benchArgs = @{ Tour = "explosion"; Profile = "release"; Mode = $PrimaryMode; Cycle = $Cycle; Label = $lblPri; OutRoot = $BenchOutRoot; CaptureWorld = $true }
+            if ($primaryBase) { $benchArgs.BaselineDir = $primaryBase }
+            & $benchScript @benchArgs
             if ($LASTEXITCODE -ne 0) { throw "Tier 2 primary Tour-Explosion failed (exit $LASTEXITCODE)." }
-            & $benchScript -Tour smoke -Profile release -Mode $secMode -Cycle $Cycle -Label "$safeSlug-$Tag-$secMode-smoke"
+            $afterPri = Find-NewestRunAfter $BenchOutRoot $lblPri $t0
+            if ($afterPri) { $recordedRuns += [PSCustomObject]@{ Mode = $PrimaryMode; AfterDir = $afterPri; BaseDir = $primaryBase } }
+
+            $lblSec = "$safeSlug-$Tag-$secMode-smoke"
+            & $benchScript -Tour smoke -Profile release -Mode $secMode -Cycle $Cycle -Label $lblSec -OutRoot $BenchOutRoot
             if ($LASTEXITCODE -ne 0) { throw "Tier 2 secondary smoke failed (exit $LASTEXITCODE)." }
         }
     }
 
-    # [4/5] Clean git commit (if dirty) + annotated local tag (NO automatic push!)
+    # [4/6] Clean git commit (if dirty) + annotated semver tag
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
         $dirtyNow = @(& git -c safe.directory=* -C $repoRoot status --porcelain 2>$null)
         if (-not $SkipCommit -and $dirtyNow.Count -gt 0) {
-            Write-Host "[4a/5] Committing handoff changes ($($dirtyNow.Count) path(s))..." -ForegroundColor Cyan
+            Write-Host "[4a/6] Committing handoff changes ($($dirtyNow.Count) path(s))..." -ForegroundColor Cyan
             & git -c safe.directory=* -C $repoRoot add -A
             if ($LASTEXITCODE -ne 0) { throw "git add failed (exit $LASTEXITCODE)." }
             & git -c safe.directory=* -C $repoRoot commit -m ("$HandoffName ($Tag): $summaryNotes")
             if ($LASTEXITCODE -ne 0) { throw "git commit failed (exit $LASTEXITCODE)." }
         } else {
-            Write-Host "[4a/5] Working tree already clean (all phases committed)." -ForegroundColor Green
+            Write-Host "[4a/6] Working tree already clean (all phases committed)." -ForegroundColor Green
         }
 
         if (-not $SkipTag) {
-            Write-Host "[4b/5] Creating annotated local git tag '$Tag'..." -ForegroundColor Cyan
+            Write-Host "[4b/6] Creating annotated git tag '$Tag'..." -ForegroundColor Cyan
             & git -c safe.directory=* -C $repoRoot tag -a $Tag -m ("$HandoffName ($Tag)`n`n$summaryNotes")
             if ($LASTEXITCODE -ne 0) { throw "git tag failed (exit $LASTEXITCODE)." }
         }
@@ -221,26 +639,149 @@ try {
         $ErrorActionPreference = $prevEap
     }
 
-    # [5/5] Unified Release Packaging (Launcher + Release + Diag + Dev Symbols PDBs + manifest.json)
+    # [4c/6] Record & display Baseline -> After Handoff Deltas
+    if ($recordedRuns.Count -gt 0) {
+        $deltaMarkdown = Build-HandoffDeltaMarkdown -HandoffTitle $HandoffName -ReleaseTag $Tag -CommitSha $headSha -Branch $branchName -TierNum $Tier -SummaryNotes $summaryNotes -Runs $recordedRuns
+        if (-not (Test-Path -LiteralPath $BenchOutRoot -PathType Container)) {
+            New-Item -ItemType Directory -Path $BenchOutRoot -Force | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $deltaLedgerPath -PathType Leaf)) {
+            $hdr = "# ButterCreme Handoff / Plan Performance Deltas (Baseline -> After)`r`n`r`nPermanent log of Fat-LTO / PGO closeout tour deltas across completed handoffs and plans.`r`n`r`n"
+            [System.IO.File]::WriteAllText($deltaLedgerPath, $hdr, [System.Text.UTF8Encoding]::new($false))
+        }
+        [System.IO.File]::AppendAllText($deltaLedgerPath, $deltaMarkdown, [System.Text.UTF8Encoding]::new($false))
+        Write-Host ""
+        Write-Host "================ BASELINE -> AFTER HANDOFF DELTAS ================" -ForegroundColor Magenta
+        Write-Host $deltaMarkdown
+        Write-Host "  Recorded in: $deltaLedgerPath" -ForegroundColor Cyan
+    }
+
+    # [5/6] Slim Release Packaging (Buttercream-Win11.zip + Launcher + manifest.json + HANDOFF-DELTAS.md + RELEASE-NOTES.md)
+    $releaseDir = Join-Path $workspaceRoot "ButterCreme-Release-Packages\$Tag"
+    $releaseNotesPath = Join-Path $releaseDir "RELEASE-NOTES.md"
     if (-not $SkipPackage) {
         if (-not (Test-Path -LiteralPath $packagerBat -PathType Leaf)) {
             throw "Missing unified packager: $packagerBat"
         }
-        Write-Host "[5/5] Packaging upload-ready release folder for tag '$Tag'..." -ForegroundColor Cyan
-        & cmd.exe /c "`"$packagerBat`" -Tag `"$Tag`" -Notes `"$summaryNotes`" -NoPause"
+        Write-Host "[5/6] Packaging slim release folder for tag '$Tag' (Buttercream-Win11.zip + metadata)..." -ForegroundColor Cyan
+        $extraPkgFlags = ""
+        if ($IncludeDiag) { $extraPkgFlags += " -IncludeDiag" }
+        if ($IncludeSymbols) { $extraPkgFlags += " -IncludeSymbols" }
+        & cmd.exe /c "`"$packagerBat`" -Tag `"$Tag`" -Notes `"$summaryNotes`"$extraPkgFlags -NoPause"
         if ($LASTEXITCODE -ne 0) { throw "Release packaging failed (exit $LASTEXITCODE)." }
+        if ($deltaMarkdown -and (Test-Path -LiteralPath $releaseDir -PathType Container)) {
+            $pkgDeltaPath = Join-Path $releaseDir "HANDOFF-DELTAS.md"
+            [System.IO.File]::WriteAllText($pkgDeltaPath, "# ButterCreme Release $Tag — Handoff Performance Deltas`r`n`r`n$deltaMarkdown", [System.Text.UTF8Encoding]::new($false))
+            Write-Host "  Saved release delta sheet: $pkgDeltaPath" -ForegroundColor Cyan
+        }
+        if (Test-Path -LiteralPath $releaseDir -PathType Container) {
+            if (-not [string]::IsNullOrWhiteSpace($ReleaseBodyFile)) {
+                $bodyContent = Get-Content -LiteralPath $ReleaseBodyFile -Raw -Encoding UTF8
+            } else {
+                $bodyContent = Build-ReleaseNotesMarkdown `
+                    -ReleaseTag $Tag `
+                    -SummaryNotes $summaryNotes `
+                    -ThemeList $themeList `
+                    -HighlightList $highlightList `
+                    -CreditList $creditList `
+                    -LauncherRepoSlug $LauncherRepo `
+                    -Runs $recordedRuns
+            }
+            [System.IO.File]::WriteAllText($releaseNotesPath, $bodyContent, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "  Saved GitHub release notes: $releaseNotesPath" -ForegroundColor Cyan
+        }
+    }
+
+    # [6/6] Push branch + tag and publish GitHub Release via GitHub CLI (gh)
+    $publishedReleaseUrl = ""
+    if (-not $SkipPublish) {
+        if ($SkipTag -or $SkipPackage) {
+            Write-Host "[6/6] Skipping GitHub Release publish because -SkipTag or -SkipPackage was set." -ForegroundColor Yellow
+        } else {
+            if (-not $ghExe) {
+                throw "GitHub CLI (gh) not found on PATH or under Program Files. Install GitHub CLI (winget install GitHub.cli) and run 'gh auth login', or pass -SkipPublish."
+            }
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                & $ghExe auth status *> $null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "GitHub CLI is not authenticated. Run '& `"$ghExe`" auth login' and retry."
+                }
+
+                Write-Host "[6a/6] Pushing branch and tag '$Tag' to origin..." -ForegroundColor Cyan
+                if ($branchName -eq "HEAD" -or $branchName -eq "unknown") {
+                    & git -c safe.directory=* -C $repoRoot push origin "refs/tags/$Tag"
+                } else {
+                    & git -c safe.directory=* -C $repoRoot push origin $branchName --follow-tags
+                }
+                if ($LASTEXITCODE -ne 0) {
+                    throw "git push to origin failed (exit $LASTEXITCODE)."
+                }
+
+                & $ghExe release view $Tag --repo $GameRepo *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    throw "GitHub Release '$Tag' already exists on $GameRepo! Delete it or choose a new -Tag."
+                }
+
+                $candidateAssetNames = @(
+                    "manifest.json",
+                    "manifest.json.sig",
+                    "ButterCreme-Launcher.zip",
+                    "Buttercream-Win11.zip",
+                    "HANDOFF-DELTAS.md"
+                )
+                if ($IncludeDiag) { $candidateAssetNames += "buttercreme-diag.zip" }
+                if ($IncludeSymbols) {
+                    if ($IncludeDiag) { $candidateAssetNames += "buttercreme-symbols-diag.zip" }
+                    $candidateAssetNames += "buttercreme-symbols-release.zip"
+                }
+                $assetPaths = @()
+                foreach ($name in $candidateAssetNames) {
+                    $fp = Join-Path $releaseDir $name
+                    if (Test-Path -LiteralPath $fp -PathType Leaf) {
+                        $assetPaths += $fp
+                    }
+                }
+                if ($assetPaths.Count -eq 0) {
+                    throw "No release assets found in '$releaseDir' to upload."
+                }
+
+                Write-Host "[6b/6] Publishing GitHub Release '$Tag' on $GameRepo ($($assetPaths.Count) assets)..." -ForegroundColor Cyan
+                $ghArgs = @("release", "create", $Tag) + $assetPaths + @(
+                    "--repo", $GameRepo,
+                    "--title", "ButterCreme FullNative $Tag",
+                    "--notes-file", $releaseNotesPath,
+                    "--latest"
+                )
+                & $ghExe @ghArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "gh release create failed (exit $LASTEXITCODE)."
+                }
+                $publishedReleaseUrl = "https://github.com/$GameRepo/releases/tag/$Tag"
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+        }
     }
 
     Write-Host ""
     Write-Host "======================================================================" -ForegroundColor Green
     Write-Host ("  HANDOFF CLOSEOUT COMPLETE in {0:N1} min!" -f $swTotal.Elapsed.TotalMinutes) -ForegroundColor Green
     Write-Host "  Commit  : $headSha ($branchName)" -ForegroundColor White
-    Write-Host "  Tag     : $Tag (local annotated tag)" -ForegroundColor White
-    Write-Host "  Package : $(Join-Path $workspaceRoot "ButterCreme-Release-Packages\$Tag")" -ForegroundColor White
-    Write-Host ""
-    Write-Host "  When ready to publish to GitHub:" -ForegroundColor Cyan
-    Write-Host "    git push origin $branchName --follow-tags" -ForegroundColor Gray
-    Write-Host "    Upload contents of ButterCreme-Release-Packages\$Tag\ to GitHub Release '$Tag'." -ForegroundColor Gray
+    Write-Host "  Tag     : $Tag$(if ($publishedReleaseUrl) { ' (pushed to origin)' } else { ' (local annotated tag)' })" -ForegroundColor White
+    if ($recordedRuns.Count -gt 0) {
+        Write-Host "  Deltas  : $deltaLedgerPath" -ForegroundColor White
+    }
+    Write-Host "  Package : $releaseDir" -ForegroundColor White
+    if ($publishedReleaseUrl) {
+        Write-Host "  Release : $publishedReleaseUrl" -ForegroundColor Cyan
+    } else {
+        Write-Host ""
+        Write-Host "  Manual GitHub publish commands (skipped this run):" -ForegroundColor Cyan
+        Write-Host "    git push origin $branchName --follow-tags" -ForegroundColor Gray
+        Write-Host "    gh release create $Tag `"$releaseDir\manifest.json`" `"$releaseDir\ButterCreme-Launcher.zip`" `"$releaseDir\Buttercream-Win11.zip`" `"$releaseDir\HANDOFF-DELTAS.md`" --repo $GameRepo --title `"ButterCreme FullNative $Tag`" --notes-file `"$releaseNotesPath`" --latest" -ForegroundColor Gray
+    }
     Write-Host "======================================================================" -ForegroundColor Green
 } finally {
     Pop-Location

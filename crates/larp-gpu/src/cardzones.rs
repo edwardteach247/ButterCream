@@ -252,6 +252,8 @@ fn pix_begin(list: &ID3D12GraphicsCommandList, name: &str) {
     buf[n] = 0;
     // SAFETY: `list` is an open command list and `buf` holds a NUL-terminated ANSI string.
     unsafe { list.BeginEvent(PIX_EVENT_ANSI_VERSION, Some(buf.as_ptr().cast()), (n + 1) as u32) };
+    #[cfg(feature = "aftermath")]
+    crate::aftermath::set_event_marker(list, name);
 }
 
 fn pix_end(list: &ID3D12GraphicsCommandList) {

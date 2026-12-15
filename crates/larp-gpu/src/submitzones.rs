@@ -91,6 +91,8 @@ thread_local! {
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
     /// Active hitch-timing stage for exclusive per-stage duration accounting.
     static STAGE_TIME: RefCell<Option<(Place, Instant)>> = const { RefCell::new(None) };
+    /// Per-submission stage accumulator for `LARP_SLOW_SUBMIT_MS` breakdown logging.
+    static SUBMIT_STAGES: RefCell<Option<[u64; crate::hitch::PLACE_COUNT]>> = const { RefCell::new(None) };
 }
 
 fn of(place: Place) -> Zone {
@@ -143,7 +145,16 @@ fn push_stage_time(place: Place) -> Option<Place> {
     STAGE_TIME.with(|cell| {
         let prev = cell.borrow_mut().replace((place, now));
         if let Some((prev_place, t0)) = prev {
-            crate::hitch::record_place(prev_place, now.saturating_duration_since(t0).as_micros() as u64);
+            let us = now.saturating_duration_since(t0).as_micros() as u64;
+            crate::hitch::record_place(prev_place, us);
+            SUBMIT_STAGES.with(|s| {
+                if let Some(arr) = s.borrow_mut().as_mut() {
+                    let idx = prev_place as usize;
+                    if idx < arr.len() {
+                        arr[idx] = arr[idx].saturating_add(us);
+                    }
+                }
+            });
             Some(prev_place)
         } else {
             None
@@ -176,6 +187,7 @@ pub(crate) fn submission() -> Opened {
     };
     let timed = crate::hitch::enabled();
     let (outer_place, submit_start) = if timed {
+        SUBMIT_STAGES.with(|s| *s.borrow_mut() = Some([0u64; crate::hitch::PLACE_COUNT]));
         (push_stage_time(Place::Lock), Some(Instant::now()))
     } else {
         (None, None)
@@ -189,14 +201,27 @@ impl Drop for Opened {
             let now = Instant::now();
             STAGE_TIME.with(|cell| {
                 if let Some((cur, t0)) = cell.borrow_mut().take() {
-                    crate::hitch::record_place(cur, now.saturating_duration_since(t0).as_micros() as u64);
+                    let us = now.saturating_duration_since(t0).as_micros() as u64;
+                    crate::hitch::record_place(cur, us);
+                    SUBMIT_STAGES.with(|s| {
+                        if let Some(arr) = s.borrow_mut().as_mut() {
+                            let idx = cur as usize;
+                            if idx < arr.len() {
+                                arr[idx] = arr[idx].saturating_add(us);
+                            }
+                        }
+                    });
                 }
                 if let Some(outer_p) = self.outer_place {
                     *cell.borrow_mut() = Some((outer_p, now));
                 }
             });
             if let Some(t0) = self.submit_start {
-                crate::hitch::record_submit(now.saturating_duration_since(t0).as_micros() as u64);
+                let stages = SUBMIT_STAGES.with(|s| s.borrow_mut().take());
+                crate::hitch::record_submit(
+                    now.saturating_duration_since(t0).as_micros() as u64,
+                    stages.as_ref(),
+                );
             }
         }
         if !larp_tracy::ON {
