@@ -16,8 +16,211 @@
 //!   newly-ready heavy phases (`>= 3 ms` EMA, e.g. `phase=78` RT BVH) immediately
 //!   while reserving `>= 2` workers for FIFO and enforcing `REACH = 60`.
 
+use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+/// Dynamic Win32 `WaitOnAddress` / `WakeByAddressAll` loader (`api-ms-win-core-synch-l1-2-0.dll`)
+/// so split-phase synchronization is 100% lock-free (no `Mutex` / `Condvar`).
+struct SynchApi {
+    wait: Option<unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32>,
+    wake_all: Option<unsafe extern "system" fn(*const c_void)>,
+}
+
+fn synch_api() -> &'static SynchApi {
+    static API: OnceLock<SynchApi> = OnceLock::new();
+    API.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetModuleHandleA, GetProcAddress, LoadLibraryA,
+        };
+        // SAFETY: standard Windows API-set DLL resolution.
+        unsafe {
+            let dll = c"api-ms-win-core-synch-l1-2-0.dll".as_ptr().cast::<u8>();
+            let mut h = GetModuleHandleA(dll);
+            if h.is_null() {
+                h = LoadLibraryA(dll);
+            }
+            if h.is_null() {
+                return SynchApi { wait: None, wake_all: None };
+            }
+            let wait = GetProcAddress(h, c"WaitOnAddress".as_ptr().cast::<u8>()).map(|f| {
+                std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(*const c_void, *const c_void, usize, u32) -> i32,
+                >(f)
+            });
+            let wake_all =
+                GetProcAddress(h, c"WakeByAddressAll".as_ptr().cast::<u8>()).map(|f| {
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(*const c_void),
+                    >(f)
+                });
+            SynchApi { wait, wake_all }
+        }
+    })
+}
+
+#[inline]
+fn wait_on_address_u64(addr: &AtomicU64, expected: u64, timeout_ms: u32) {
+    if let Some(wait_fn) = synch_api().wait {
+        // SAFETY: `addr` and `expected` are aligned 8-byte values live for the call.
+        unsafe {
+            let _ = wait_fn(
+                (addr as *const AtomicU64).cast::<c_void>(),
+                (&expected as *const u64).cast::<c_void>(),
+                std::mem::size_of::<u64>(),
+                timeout_ms,
+            );
+        }
+    } else {
+        // SAFETY: fallback yield when `WaitOnAddress` is unavailable.
+        unsafe { windows_sys::Win32::System::Threading::SwitchToThread() };
+    }
+}
+
+#[inline]
+fn wake_all_u64(addr: &AtomicU64) {
+    if let Some(wake_fn) = synch_api().wake_all {
+        // SAFETY: `addr` is a valid live `AtomicU64` address.
+        unsafe { wake_fn((addr as *const AtomicU64).cast::<c_void>()) };
+    }
+}
+
+/// Lock-free epoch-stamped binary readiness gate backed by 64-PAUSE spin +
+/// Win32 `WaitOnAddress` / `WakeByAddressAll` (zero `Mutex` / `Condvar`).
+#[repr(align(64))]
+struct ReadyGate {
+    /// `(epoch << 1) | ready_bit`.
+    state: AtomicU64,
+    waiters: AtomicU32,
+}
+
+impl ReadyGate {
+    const fn new_ready() -> Self {
+        Self {
+            state: AtomicU64::new(1),
+            waiters: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self, already_ready: bool) {
+        let cur = self.state.load(Ordering::Relaxed);
+        let next_epoch = (cur >> 1).wrapping_add(1);
+        let next = (next_epoch << 1) | u64::from(already_ready);
+        self.state.store(next, Ordering::Release);
+        if already_ready && self.waiters.load(Ordering::Acquire) != 0 {
+            wake_all_u64(&self.state);
+        }
+    }
+
+    #[inline(always)]
+    fn is_ready(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    #[inline]
+    fn signal(&self) {
+        let prev = self.state.fetch_or(1, Ordering::AcqRel);
+        if (prev & 1) == 0 && self.waiters.load(Ordering::Acquire) != 0 {
+            wake_all_u64(&self.state);
+        }
+    }
+
+    #[inline]
+    fn wait(&self) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        if (cur & 1) != 0 {
+            return;
+        }
+        let my_epoch = cur >> 1;
+        for _ in 0..64 {
+            core::hint::spin_loop();
+            cur = self.state.load(Ordering::Acquire);
+            if (cur & 1) != 0 || (cur >> 1) != my_epoch {
+                return;
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        loop {
+            cur = self.state.load(Ordering::Acquire);
+            if (cur & 1) != 0 || (cur >> 1) != my_epoch {
+                break;
+            }
+            wait_on_address_u64(&self.state, cur, 5);
+        }
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Lock-free 4-flag epoch-stamped barrier for 4-way Lighting split (`A1/A2/B/C`).
+#[repr(align(64))]
+struct LightSync {
+    /// `(epoch << 8) | flags`.
+    state: AtomicU64,
+    waiters: AtomicU32,
+}
+
+const LIGHT_BIT_PAST_46: u64 = 1 << 0;
+const LIGHT_BIT_PAST_47: u64 = 1 << 1;
+const LIGHT_BIT_PART_A: u64 = 1 << 2;
+const LIGHT_BIT_PART_B: u64 = 1 << 3;
+const LIGHT_BITS_ALL: u64 = LIGHT_BIT_PAST_46 | LIGHT_BIT_PAST_47 | LIGHT_BIT_PART_A | LIGHT_BIT_PART_B;
+
+impl LightSync {
+    const fn new_ready() -> Self {
+        Self {
+            state: AtomicU64::new(LIGHT_BITS_ALL),
+            waiters: AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self) -> u64 {
+        let cur = self.state.load(Ordering::Relaxed);
+        let next_epoch = (cur >> 8).wrapping_add(1);
+        self.state.store(next_epoch << 8, Ordering::Release);
+        next_epoch
+    }
+
+    #[inline(always)]
+    fn epoch(&self) -> u64 {
+        self.state.load(Ordering::Acquire) >> 8
+    }
+
+    #[inline]
+    fn signal(&self, bits: u64) {
+        let prev = self.state.fetch_or(bits, Ordering::AcqRel);
+        if (prev & bits) != bits && self.waiters.load(Ordering::Acquire) != 0 {
+            wake_all_u64(&self.state);
+        }
+    }
+
+    #[inline]
+    fn wait(&self, my_epoch: u64, req_bits: u64) {
+        let mut cur = self.state.load(Ordering::Acquire);
+        if (cur >> 8) != my_epoch || (cur & req_bits) == req_bits {
+            return;
+        }
+        for _ in 0..64 {
+            core::hint::spin_loop();
+            cur = self.state.load(Ordering::Acquire);
+            if (cur >> 8) != my_epoch || (cur & req_bits) == req_bits {
+                return;
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        loop {
+            cur = self.state.load(Ordering::Acquire);
+            if (cur >> 8) != my_epoch || (cur & req_bits) == req_bits {
+                break;
+            }
+            wait_on_address_u64(&self.state, cur, 5);
+        }
+        self.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
 
 const RING: usize = 0x09C3_BA30;
 const RING_LEN: usize = 128;
@@ -74,6 +277,41 @@ static mut P11_B_PHASE: RagePhase = RagePhase {
     phase_id: 0x0B,
     _pad: [0; 4],
 };
+/// Universal Draw-Bucket 2-way split Part B phases (`phase 69`, `phase 76`,
+/// `phase 25`, `phase 24`) — all verified 100% per-thread setup/teardown and
+/// clean `RenderDrawBucket` (`0x04FF_4760`) slicing.
+static mut P69_B_PHASE: RagePhase = RagePhase {
+    dep_sem: 0,
+    fn_ptr: 0,
+    this_ptr: 0,
+    arg_u32: 0,
+    phase_id: 0x45,
+    _pad: [0; 4],
+};
+static mut P76_B_PHASE: RagePhase = RagePhase {
+    dep_sem: 0,
+    fn_ptr: 0,
+    this_ptr: 0,
+    arg_u32: 0,
+    phase_id: 0x4C,
+    _pad: [0; 4],
+};
+static mut P25_B_PHASE: RagePhase = RagePhase {
+    dep_sem: 0,
+    fn_ptr: 0,
+    this_ptr: 0,
+    arg_u32: 0,
+    phase_id: 0x19,
+    _pad: [0; 4],
+};
+static mut P24_B_PHASE: RagePhase = RagePhase {
+    dep_sem: 0,
+    fn_ptr: 0,
+    this_ptr: 0,
+    arg_u32: 0,
+    phase_id: 0x18,
+    _pad: [0; 4],
+};
 
 static SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static SPLIT_3WAY_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -83,23 +321,22 @@ static SPLIT_3WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static SPLIT_4WAY_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
 static P11_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static BUCKET_SPLIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+static P69_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static P76_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static P25_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
+static P24_SPLIT_ACTIVE_THIS_FRAME: AtomicBool = AtomicBool::new(false);
 
-static P11_EPOCH: AtomicU64 = AtomicU64::new(0);
-static P11_READY_FAST: AtomicBool = AtomicBool::new(true);
-static P11_SYNC: (std::sync::Mutex<(u64, bool)>, std::sync::Condvar) =
-    (std::sync::Mutex::new((0, true)), std::sync::Condvar::new());
-
-static SPLIT_EPOCH: AtomicU64 = AtomicU64::new(0);
-static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
-static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
-static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
-static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
-// (epoch, past_46, past_47, part_a_done, part_b_done)
-static LIGHT_SYNC: (std::sync::Mutex<(u64, bool, bool, bool, bool)>, std::sync::Condvar) =
-    (std::sync::Mutex::new((0, true, true, true, true)), std::sync::Condvar::new());
+static P11_GATE: ReadyGate = ReadyGate::new_ready();
+static P69_GATE: ReadyGate = ReadyGate::new_ready();
+static P76_GATE: ReadyGate = ReadyGate::new_ready();
+static P25_GATE: ReadyGate = ReadyGate::new_ready();
+static P24_GATE: ReadyGate = ReadyGate::new_ready();
+static LIGHT_SYNC: LightSync = LightSync::new_ready();
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_MARKER_369A50: AtomicUsize = AtomicUsize::new(0);
+static ORIG_RENDER_DRAW_BUCKET: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 
 #[unsafe(no_mangle)]
@@ -116,6 +353,14 @@ const EMA_LIGHT_B: usize = 502;
 const EMA_LIGHT_C: usize = 503;
 const EMA_P11_A: usize = 504;
 const EMA_P11_B: usize = 505;
+const EMA_P69_A: usize = 506;
+const EMA_P69_B: usize = 507;
+const EMA_P76_A: usize = 508;
+const EMA_P76_B: usize = 509;
+const EMA_P25_A: usize = 510;
+const EMA_P25_B: usize = 511;
+const EMA_P24_A: usize = 499;
+const EMA_P24_B: usize = 498;
 static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 
 static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
@@ -138,15 +383,23 @@ static PART_A2_CALLS: AtomicU64 = AtomicU64::new(0);
 static PART_B_CALLS: AtomicU64 = AtomicU64::new(0);
 static PART_C_CALLS: AtomicU64 = AtomicU64::new(0);
 static P11_B_CALLS: AtomicU64 = AtomicU64::new(0);
+static P69_B_CALLS: AtomicU64 = AtomicU64::new(0);
+static P76_B_CALLS: AtomicU64 = AtomicU64::new(0);
+static P25_B_CALLS: AtomicU64 = AtomicU64::new(0);
+static P24_B_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct ExecFrame {
     light_kind: u8,
     p11_kind: u8,
+    /// 0 = none, 1/2 = P69 A/B, 3/4 = P76 A/B, 5/6 = P25 A/B, 7/8 = P24 A/B
+    bucket_kind: u8,
     rt_boost: bool,
     is_4way: bool,
     ema_slot: Option<usize>,
     prev_prio: Option<i32>,
+    phase_log_start_us: u64,
+    phase_log_key: usize,
 }
 
 thread_local! {
@@ -155,6 +408,8 @@ thread_local! {
     static TLS_LIGHT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// 0 = normal/unsplit, 1 = P11 Part A (0x58..0x6c), 2 = P11 Part B (0x6d..0x6f)
     static TLS_P11_ROLE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// Packed `(parts << 4) | part` for generalized `RenderDrawBucket` splitting (0 = off).
+    static TLS_BUCKET_SPLIT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     static TLS_DYN_HOISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TLS_EXEC_FRAME: std::cell::Cell<Option<ExecFrame>> = const { std::cell::Cell::new(None) };
     /// One-time per-worker thread priority elevation flag (replaces 10x/frame
@@ -212,6 +467,21 @@ fn p11_split_enabled() -> bool {
     *ON.get_or_init(|| env_default_on("LARP_P11_SPLIT"))
 }
 
+fn p69_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_default_on("LARP_P69_SPLIT"))
+}
+
+fn p76_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_default_on("LARP_P76_SPLIT"))
+}
+
+fn cascade_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_default_on("LARP_CASCADE_SPLIT"))
+}
+
 fn parity_phase_id() -> u32 {
     static PID: OnceLock<u32> = OnceLock::new();
     *PID.get_or_init(|| {
@@ -260,8 +530,13 @@ fn light_prof_now_us() -> u64 {
     T0.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
 }
 
-#[inline]
+#[inline(always)]
 unsafe fn read_tls_base() -> usize {
+    // Fast path: single `gs:[offset]` direct TEB read via `larp_loader::current_title_tls_block()`.
+    let direct = unsafe { larp_loader::current_title_tls_block() };
+    if direct != 0 {
+        return direct;
+    }
     let idx = TITLE_TLS_INDEX.load(Ordering::Relaxed);
     let table: *const usize;
     // SAFETY: Windows x86-64 TEB `ThreadLocalStoragePointer` at `gs:[0x58]`.
@@ -294,15 +569,31 @@ fn lpt_ema_slot(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
         EMA_LIGHT_C
     } else if phase == (&raw const P11_B_PHASE) as usize {
         EMA_P11_B
+    } else if phase == (&raw const P69_B_PHASE) as usize {
+        EMA_P69_B
+    } else if phase == (&raw const P76_B_PHASE) as usize {
+        EMA_P76_B
+    } else if phase == (&raw const P25_B_PHASE) as usize {
+        EMA_P25_B
+    } else if phase == (&raw const P24_B_PHASE) as usize {
+        EMA_P24_B
     } else {
         let fn_rva = fn_ptr.wrapping_sub(base);
         if fn_rva == 0x015B_4AA0 && SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
             EMA_LIGHT_A
         } else if fn_rva == 0x0125_8AD0 && P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
             EMA_P11_A
+        } else if fn_rva == 0x00DC_0120 && P69_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
+            EMA_P69_A
+        } else if fn_rva == 0x00F0_8D20 && P76_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
+            EMA_P76_A
+        } else if fn_rva == 0x0111_C540 && pid == 25 && P25_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
+            EMA_P25_A
+        } else if fn_rva == 0x0111_C540 && pid == 24 && P24_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed) {
+            EMA_P24_A
         } else {
             let h = ((pid as usize).wrapping_mul(0x9E37_79B9) ^ (fn_rva >> 4).wrapping_mul(0x85EB_CA6B)) >> 4;
-            h % 499
+            h % 497
         }
     }
 }
@@ -354,7 +645,12 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
         if !ready {
             return (false, 0);
         }
-        if phase == (&raw const P11_B_PHASE) as usize && !P11_READY_FAST.load(Ordering::Acquire) {
+        if (phase == (&raw const P11_B_PHASE) as usize && !P11_GATE.is_ready())
+            || (phase == (&raw const P69_B_PHASE) as usize && !P69_GATE.is_ready())
+            || (phase == (&raw const P76_B_PHASE) as usize && !P76_GATE.is_ready())
+            || (phase == (&raw const P25_B_PHASE) as usize && !P25_GATE.is_ready())
+            || (phase == (&raw const P24_B_PHASE) as usize && !P24_GATE.is_ready())
+        {
             return (false, 0);
         }
         let fn_ptr = ((phase + 0x08) as *const usize).read();
@@ -371,6 +667,14 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
             5_500
         } else if phase == (&raw const P11_B_PHASE) as usize {
             5_200
+        } else if phase == (&raw const P69_B_PHASE) as usize {
+            1_400
+        } else if phase == (&raw const P76_B_PHASE) as usize {
+            1_350
+        } else if phase == (&raw const P25_B_PHASE) as usize {
+            1_300
+        } else if phase == (&raw const P24_B_PHASE) as usize {
+            850
         } else {
             let fn_rva = fn_ptr.wrapping_sub(base);
             if fn_rva == 0x015B_4AA0 && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
@@ -379,6 +683,14 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize) -> (bool, u32) {
                 11_000
             } else if fn_rva == 0x0125_8AD0 && P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
                 4_800
+            } else if fn_rva == 0x00DC_0120 && P69_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                1_400
+            } else if fn_rva == 0x00F0_8D20 && P76_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                1_350
+            } else if fn_rva == 0x0111_C540 && pid == 25 && P25_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                1_300
+            } else if fn_rva == 0x0111_C540 && pid == 24 && P24_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                850
             } else {
                 u32::from(lpt_phase_weight(pid, fn_rva)) * 100
             }
@@ -407,7 +719,12 @@ pub(crate) unsafe fn is_task_ready(task: u64) -> bool {
         if dep_sem != 0 && (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) >= 0 {
             return false;
         }
-        if phase == (&raw const P11_B_PHASE) as usize && !P11_READY_FAST.load(Ordering::Acquire) {
+        if (phase == (&raw const P11_B_PHASE) as usize && !P11_GATE.is_ready())
+            || (phase == (&raw const P69_B_PHASE) as usize && !P69_GATE.is_ready())
+            || (phase == (&raw const P76_B_PHASE) as usize && !P76_GATE.is_ready())
+            || (phase == (&raw const P25_B_PHASE) as usize && !P25_GATE.is_ready())
+            || (phase == (&raw const P24_B_PHASE) as usize && !P24_GATE.is_ready())
+        {
             return false;
         }
         true
@@ -438,72 +755,29 @@ pub(crate) fn on_row_begin() {
 }
 
 fn light_sync_reset() -> u64 {
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.0 = g.0.wrapping_add(1);
-    g.1 = false;
-    g.2 = false;
-    g.3 = false;
-    g.4 = false;
-    let epoch = g.0;
-    SPLIT_EPOCH.store(epoch, Ordering::Release);
-    PAST_46_FAST.store(false, Ordering::Release);
-    PAST_47_FAST.store(false, Ordering::Release);
-    PART_A_DONE_FAST.store(false, Ordering::Release);
-    PART_B_DONE_FAST.store(false, Ordering::Release);
-    epoch
+    LIGHT_SYNC.reset()
 }
 
 fn light_signal_past_46() {
-    if PAST_46_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    LIGHT_SYNC.1.notify_all();
+    LIGHT_SYNC.signal(LIGHT_BIT_PAST_46);
 }
 
 fn light_signal_past_47() {
-    PAST_46_FAST.store(true, Ordering::Release);
-    if PAST_47_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    LIGHT_SYNC.1.notify_all();
+    LIGHT_SYNC.signal(LIGHT_BIT_PAST_46 | LIGHT_BIT_PAST_47);
 }
 
 fn light_signal_part_a_done() {
-    PAST_46_FAST.store(true, Ordering::Release);
-    PAST_47_FAST.store(true, Ordering::Release);
-    if PART_A_DONE_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    g.3 = true;
-    LIGHT_SYNC.1.notify_all();
+    LIGHT_SYNC.signal(LIGHT_BIT_PAST_46 | LIGHT_BIT_PAST_47 | LIGHT_BIT_PART_A);
 }
 
 fn light_signal_part_b_done() {
-    if PART_B_DONE_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.4 = true;
-    LIGHT_SYNC.1.notify_all();
+    LIGHT_SYNC.signal(LIGHT_BIT_PART_B);
 }
 
 fn light_wait_past_46() {
     let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
-    if !PAST_46_FAST.load(Ordering::Acquire) {
-        let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch && !g.1 {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_PAST_46);
     if t0 != 0 {
         LIGHT_PROF_B_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
     }
@@ -511,30 +785,15 @@ fn light_wait_past_46() {
 
 fn light_wait_part_c() {
     let mode = lighting_3way_sync();
-    if mode == ThreeWaySync::None {
-        return;
-    }
-    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
-    let ready_fast = || match mode {
-        ThreeWaySync::None => true,
-        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
+    let req_bits = match mode {
+        ThreeWaySync::None => return,
+        ThreeWaySync::Past46 => LIGHT_BIT_PAST_46,
+        ThreeWaySync::Past47 => LIGHT_BIT_PAST_47,
+        ThreeWaySync::Full => LIGHT_BIT_PART_A | LIGHT_BIT_PART_B,
     };
-    if !ready_fast() {
-        let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch
-            && !match mode {
-                ThreeWaySync::None => true,
-                ThreeWaySync::Past46 => g.1,
-                ThreeWaySync::Past47 => g.2,
-                ThreeWaySync::Full => g.3 && g.4,
-            }
-        {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    LIGHT_SYNC.wait(my_epoch, req_bits);
     if t0 != 0 {
         LIGHT_PROF_C_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
     }
@@ -545,44 +804,128 @@ fn light_wait_at_4e(role: u8) {
         return;
     }
     let t0 = if lighting_prof_enabled() { light_prof_now_us() } else { 0 };
-    if !PART_A_DONE_FAST.load(Ordering::Acquire) {
-        let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch && !g.3 {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-    }
+    let my_epoch = TLS_LIGHT_EPOCH.with(|c| c.get());
+    LIGHT_SYNC.wait(my_epoch, LIGHT_BIT_PART_A);
     if t0 != 0 {
         LIGHT_PROF_B_WAIT_US.fetch_add(light_prof_now_us().saturating_sub(t0), Ordering::Relaxed);
     }
 }
 
 fn p11_sync_reset(already_ready: bool) {
-    let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.0 = g.0.wrapping_add(1);
-    g.1 = already_ready;
-    P11_EPOCH.store(g.0, Ordering::Release);
-    P11_READY_FAST.store(already_ready, Ordering::Release);
+    P11_GATE.reset(already_ready);
 }
 
 fn p11_signal_ready() {
-    if P11_READY_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    P11_SYNC.1.notify_all();
+    P11_GATE.signal();
 }
 
 fn p11_wait_ready() {
-    if P11_READY_FAST.load(Ordering::Acquire) {
-        return;
+    P11_GATE.wait();
+}
+
+/// Computes the disjoint half-open item slice `(start, len)` for `part` of `parts`
+/// across `count` draw items in a `RenderDrawBucket`. Tiny buckets (`count < parts`)
+/// run exclusively on `part == 0` so Part B skips redundant state setup.
+#[inline(always)]
+fn compute_bucket_slice(count: i32, part: i32, parts: i32) -> (i32, i32) {
+    if count <= 0 || parts <= 1 {
+        return if part == 0 { (0, count.max(0)) } else { (0, 0) };
     }
-    let my_epoch = P11_EPOCH.load(Ordering::Acquire);
-    let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    while g.0 == my_epoch && !g.1 {
-        g = P11_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+    if count < parts {
+        return if part == 0 { (0, count) } else { (0, 0) };
     }
+    let start = (count * part) / parts;
+    let end = (count * (part + 1)) / parts;
+    (start, (end - start).max(0))
+}
+
+#[repr(C, align(16))]
+struct BucketHeader {
+    bytes: [u8; 48],
+}
+
+/// Detour on `RenderDrawBucket` (`base + 0x04FF_4760`, 8 integer args).
+/// When `TLS_BUCKET_SPLIT == 0` (every non-split phase), forwards immediately with
+/// a single TLS byte check. When active for a 2-way bucket-split phase (`phase 69`,
+/// `phase 76`, `phase 25`, `phase 24`), slices the 48-byte `BucketHeader`
+/// (`+0x24 = count: i32`, `+0x28 = items: *const [u8; 32]`) cleanly onto the stack
+/// so Part A records `[0..N/2)` and Part B records `[N/2..N)` concurrently in exact
+/// GPU submission order.
+extern "system" fn render_draw_bucket_hook(
+    bucket: usize,
+    a2: u32,
+    a3: u32,
+    a4: u32,
+    a5: u32,
+    a6: u32,
+    draw_state: usize,
+    a8: u32,
+) -> u64 {
+    let orig: extern "system" fn(usize, u32, u32, u32, u32, u32, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(ORIG_RENDER_DRAW_BUCKET.load(Ordering::Relaxed)) };
+    let split = TLS_BUCKET_SPLIT.with(|c| c.get());
+    if split == 0 || bucket == 0 {
+        return orig(bucket, a2, a3, a4, a5, a6, draw_state, a8);
+    }
+    let part = i32::from(split & 0x0F);
+    let parts = i32::from((split >> 4) & 0x0F);
+    // SAFETY: `bucket` is a live 48-byte RAGE draw bucket (`+0x24 = i32 count`,
+    // `+0x28 = *const [u8; 32] items`); `0x140139BB0` reads only those two fields.
+    unsafe {
+        let count = *((bucket + 0x24) as *const i32);
+        let items = *((bucket + 0x28) as *const usize);
+        if count <= 0 || items == 0 {
+            return if part == 0 {
+                orig(bucket, a2, a3, a4, a5, a6, draw_state, a8)
+            } else {
+                0
+            };
+        }
+        let (start, sub_count) = compute_bucket_slice(count, part, parts);
+        if sub_count <= 0 {
+            return 0;
+        }
+        let mut sub = (bucket as *const BucketHeader).read();
+        *(&raw mut sub.bytes[0x24] as *mut i32) = sub_count;
+        *(&raw mut sub.bytes[0x28] as *mut usize) = items + (start as usize) * 32;
+        orig((&raw const sub) as usize, a2, a3, a4, a5, a6, draw_state, a8)
+    }
+}
+
+#[inline(never)]
+extern "system" fn p69_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    P69_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: retail phase 69 (`g-buffer, batch lod`) body at `base + 0x00DC_0130`.
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00DC_0130) };
+    body(this_ptr, arg_u32)
+}
+
+#[inline(never)]
+extern "system" fn p76_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    P76_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: retail phase 76 (`g-buffer, trees`) body at `base + 0x00F0_8D30`.
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x00F0_8D30) };
+    body(this_ptr, arg_u32)
+}
+
+#[inline(never)]
+extern "system" fn p25_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    P25_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: retail cascade shadows (`pid=25`) body at `base + 0x0111_C550`.
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
+    body(this_ptr, arg_u32)
+}
+
+#[inline(never)]
+extern "system" fn p24_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
+    P24_B_CALLS.fetch_add(1, Ordering::Relaxed);
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: retail cascade shadows (`pid=24`) body at `base + 0x0111_C550`.
+    let body: extern "system" fn(usize, u32) -> u64 = unsafe { std::mem::transmute(base + 0x0111_C550) };
+    body(this_ptr, arg_u32)
 }
 
 #[inline(never)]
@@ -623,6 +966,10 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
         || phase == (&raw const PART_B_PHASE) as usize
         || phase == (&raw const PART_C_PHASE) as usize
         || phase == (&raw const P11_B_PHASE) as usize
+        || phase == (&raw const P69_B_PHASE) as usize
+        || phase == (&raw const P76_B_PHASE) as usize
+        || phase == (&raw const P25_B_PHASE) as usize
+        || phase == (&raw const P24_B_PHASE) as usize
     {
         // SAFETY: matches `0x4ea5b43: mov qword ptr [rax + 0x10e8], 0`.
         unsafe {
@@ -799,6 +1146,88 @@ fn inject_p11_split(list: usize, base: usize) -> bool {
     }
 }
 
+/// Generic 2-way injector for `RenderDrawBucket`-backed phases (`phase 69`,
+/// `phase 76`, `phase 25`, `phase 24`). Inserts `part_b_phase` immediately after
+/// the target phase in the row's ring so GPU command-list submission order stays
+/// `[Part A, Part B]`.
+fn inject_bucket_split(
+    list: usize,
+    base: usize,
+    target_rva: usize,
+    target_pid: u32,
+    part_b_phase: *mut RagePhase,
+    part_b_entry: usize,
+    gate: &ReadyGate,
+) -> bool {
+    if list == 0 {
+        return false;
+    }
+    // SAFETY: single Render thread at entry of `run_phases(list)` before pops begin.
+    unsafe {
+        let entries = (list + 0x50) as *mut usize;
+        let write_ptr = (list + 0x450) as *mut u32;
+        let read_idx = *((list + 0x454) as *const u32) as usize;
+        let count_ptr = (list + 0x458) as *mut u32;
+        let write_idx = write_ptr.read() as usize;
+        let count = count_ptr.read() as usize;
+
+        if count < 4 || count + 1 > 121 || (read_idx + count) % 128 != write_idx % 128 {
+            return false;
+        }
+        let flags = *((list + 0x530) as *const usize);
+        if flags == 0 || *((flags + (target_pid as usize) * 4) as *const u32) == 0x8000_0000 {
+            return false;
+        }
+
+        let target_fn = base + target_rva;
+        let part_b_addr = part_b_phase as usize;
+        let mut found_j: Option<usize> = None;
+        for j in 0..count {
+            let slot = (read_idx + 1 + j) % 128;
+            let phase = entries.add(slot).read();
+            if phase == 0 || phase == part_b_addr {
+                continue;
+            }
+            let fn_ptr = ((phase + 0x08) as *const usize).read();
+            let phase_id = ((phase + 0x1C) as *const u32).read();
+            if fn_ptr == target_fn && phase_id == target_pid {
+                found_j = Some(j);
+                break;
+            }
+        }
+        let Some(pj) = found_j else {
+            return false;
+        };
+
+        let src_phase = entries.add((read_idx + 1 + pj) % 128).read();
+        let src_dep_sem = (src_phase as *const usize).read();
+        let src_this = ((src_phase + 0x10) as *const usize).read();
+        let src_arg = ((src_phase + 0x18) as *const u32).read();
+        let already_ready = if src_dep_sem == 0 {
+            true
+        } else {
+            (*(src_dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire) < 0
+        };
+
+        (*part_b_phase).dep_sem = 0;
+        (*part_b_phase).fn_ptr = part_b_entry;
+        (*part_b_phase).this_ptr = src_this;
+        (*part_b_phase).arg_u32 = src_arg;
+        (*part_b_phase).phase_id = target_pid;
+
+        for j in (pj + 1..count).rev() {
+            let from = (read_idx + 1 + j) % 128;
+            let to = (read_idx + 1 + j + 1) % 128;
+            entries.add(to).write(entries.add(from).read());
+        }
+        entries.add((read_idx + 1 + pj + 1) % 128).write(part_b_addr);
+        write_ptr.write(((write_idx + 1) % 128) as u32);
+        count_ptr.write((count + 1) as u32);
+        gate.reset(already_ready);
+        true
+    }
+}
+
 pub(crate) fn on_run_phases_enter(list: usize) {
     on_row_begin();
     let base = LPT_BASE.load(Ordering::Acquire);
@@ -812,10 +1241,64 @@ pub(crate) fn on_run_phases_enter(list: usize) {
     } else {
         false
     };
+    let bucket_ready = base != 0 && BUCKET_SPLIT_INSTALLED.load(Ordering::Acquire);
+    let p69_split = if bucket_ready && p69_split_enabled() {
+        inject_bucket_split(
+            list,
+            base,
+            0x00DC_0120,
+            0x45,
+            &raw mut P69_B_PHASE,
+            p69_part_b_entry as *const () as usize,
+            &P69_GATE,
+        )
+    } else {
+        false
+    };
+    let p76_split = if bucket_ready && p76_split_enabled() {
+        inject_bucket_split(
+            list,
+            base,
+            0x00F0_8D20,
+            0x4C,
+            &raw mut P76_B_PHASE,
+            p76_part_b_entry as *const () as usize,
+            &P76_GATE,
+        )
+    } else {
+        false
+    };
+    let (p25_split, p24_split) = if bucket_ready && cascade_split_enabled() {
+        let s25 = inject_bucket_split(
+            list,
+            base,
+            0x0111_C540,
+            25,
+            &raw mut P25_B_PHASE,
+            p25_part_b_entry as *const () as usize,
+            &P25_GATE,
+        );
+        let s24 = inject_bucket_split(
+            list,
+            base,
+            0x0111_C540,
+            24,
+            &raw mut P24_B_PHASE,
+            p24_part_b_entry as *const () as usize,
+            &P24_GATE,
+        );
+        (s25, s24)
+    } else {
+        (false, false)
+    };
     SPLIT_ACTIVE_THIS_FRAME.store(split, Ordering::Release);
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(split_3way, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(split_4way, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
+    P69_SPLIT_ACTIVE_THIS_FRAME.store(p69_split, Ordering::Release);
+    P76_SPLIT_ACTIVE_THIS_FRAME.store(p76_split, Ordering::Release);
+    P25_SPLIT_ACTIVE_THIS_FRAME.store(p25_split, Ordering::Release);
+    P24_SPLIT_ACTIVE_THIS_FRAME.store(p24_split, Ordering::Release);
     larp_core::phase::run_phases_enter();
 }
 
@@ -824,6 +1307,10 @@ pub(crate) fn on_run_phases_exit() {
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    P69_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    P76_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    P25_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    P24_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     larp_core::phase::parity_finish_frame();
     larp_core::phase::run_phases_exit();
 }
@@ -1036,9 +1523,9 @@ larp_light_at_3f:
     add rsp, 0x28
     pop rdx
     pop rcx
-    add rsp, 8
+    mov [rsp], rax
     mov rdi, rbx
-    jmp rax
+    ret
 
     .globl larp_light_at_5120
 larp_light_at_5120:
@@ -1057,8 +1544,8 @@ larp_light_at_5120:
     add rsp, 0x28
     pop rdx
     pop rcx
-    add rsp, 8
-    jmp rax
+    mov [rsp], rax
+    ret
 
     .globl larp_light_at_49
 larp_light_at_49:
@@ -1077,8 +1564,8 @@ larp_light_at_49:
     add rsp, 0x28
     pop rdx
     pop rcx
-    add rsp, 8
-    jmp rax
+    mov [rsp], rax
+    ret
 
     .globl larp_light_at_63b4
 larp_light_at_63b4:
@@ -1097,8 +1584,8 @@ larp_light_at_63b4:
     add rsp, 0x28
     pop rdx
     pop rcx
-    add rsp, 8
-    jmp rax
+    mov [rsp], rax
+    ret
 
     .globl larp_p11_at_58
 larp_p11_at_58:
@@ -1118,8 +1605,8 @@ larp_p11_at_58:
     add rsp, 0x28
     pop rdx
     pop rcx
-    add rsp, 8
-    jmp rax
+    mov [rsp], rax
+    ret
 
     .globl larp_p11_at_6d
 larp_p11_at_6d:
@@ -1138,8 +1625,8 @@ larp_p11_at_6d:
     add rsp, 0x28
     pop rdx
     pop rcx
-    add rsp, 8
-    jmp rax
+    mov [rsp], rax
+    ret
     ",
     on_3f = sym on_light_at_3f,
     on_5120 = sym on_light_at_5120,
@@ -1284,8 +1771,12 @@ pub(crate) fn on_exec_enter(task: usize) {
     }
     let mut light_kind: u8 = 0;
     let mut p11_kind: u8 = 0;
+    let mut bucket_kind: u8 = 0;
     let mut is_rt_bvh = false;
     let mut ema_slot: Option<usize> = None;
+    let phase_log_on = larp_core::phase::enabled();
+    let phase_log_start_us = if phase_log_on { larp_core::phase::now_us() } else { 0 };
+    let mut phase_log_key: usize = 0;
     if task != 0 {
         // SAFETY: `task` is a live record in `[base + TASKS ..]`; `[task]` is the phase object.
         unsafe {
@@ -1294,6 +1785,10 @@ pub(crate) fn on_exec_enter(task: usize) {
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
                 ema_slot = Some(lpt_ema_slot(phase, base, fn_ptr, pid));
+                if phase_log_on {
+                    let rva = fn_ptr.wrapping_sub(base) & 0xFF_FFFF_FFFF;
+                    phase_log_key = ((pid as usize) << 40) | rva;
+                }
                 if phase == (&raw const PART_A2_PHASE) as usize {
                     light_kind = 5;
                 } else if phase == (&raw const PART_B_PHASE) as usize {
@@ -1302,12 +1797,28 @@ pub(crate) fn on_exec_enter(task: usize) {
                     light_kind = 3;
                 } else if phase == (&raw const P11_B_PHASE) as usize {
                     p11_kind = 2;
+                } else if phase == (&raw const P69_B_PHASE) as usize {
+                    bucket_kind = 2;
+                } else if phase == (&raw const P76_B_PHASE) as usize {
+                    bucket_kind = 4;
+                } else if phase == (&raw const P25_B_PHASE) as usize {
+                    bucket_kind = 6;
+                } else if phase == (&raw const P24_B_PHASE) as usize {
+                    bucket_kind = 8;
                 } else {
                     let fn_rva = fn_ptr.wrapping_sub(base);
                     if fn_rva == 0x015B_4AA0 {
                         light_kind = if SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) { 1 } else { 4 };
                     } else if fn_rva == 0x0125_8AD0 {
                         p11_kind = if P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) { 1 } else { 3 };
+                    } else if fn_rva == 0x00DC_0120 && P69_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                        bucket_kind = 1;
+                    } else if fn_rva == 0x00F0_8D20 && P76_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                        bucket_kind = 3;
+                    } else if fn_rva == 0x0111_C540 && pid == 25 && P25_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                        bucket_kind = 5;
+                    } else if fn_rva == 0x0111_C540 && pid == 24 && P24_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                        bucket_kind = 7;
                     } else if pid == 0x4E && fn_rva == 0x0093_CD10 {
                         is_rt_bvh = true;
                     }
@@ -1332,7 +1843,7 @@ pub(crate) fn on_exec_enter(task: usize) {
             _ => 0,
         };
         TLS_LIGHT_ROLE.with(|c| c.set(tls_role));
-        TLS_LIGHT_EPOCH.with(|c| c.set(SPLIT_EPOCH.load(Ordering::Acquire)));
+        TLS_LIGHT_EPOCH.with(|c| c.set(LIGHT_SYNC.epoch()));
         if parity_phase_id() == 1 {
             let (parity_role, parity_start_marker) = if is_4way {
                 match light_kind {
@@ -1362,16 +1873,31 @@ pub(crate) fn on_exec_enter(task: usize) {
             let (pr, pm) = if p11_kind == 2 { (2, 0x6D) } else { (1, 0x58) };
             larp_core::phase::parity_set_role(pr, pm);
         }
+    } else if bucket_kind != 0 {
+        match bucket_kind {
+            1 => { P69_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(0x20)); }
+            2 => { P69_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(0x21)); }
+            3 => { P76_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(0x20)); }
+            4 => { P76_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(0x21)); }
+            5 => { P25_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(0x20)); }
+            6 => { P25_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(0x21)); }
+            7 => { P24_GATE.signal(); TLS_BUCKET_SPLIT.with(|c| c.set(0x20)); }
+            8 => { P24_GATE.wait();   TLS_BUCKET_SPLIT.with(|c| c.set(0x21)); }
+            _ => {}
+        }
     }
 
     TLS_EXEC_FRAME.with(|c| {
         c.set(Some(ExecFrame {
             light_kind,
             p11_kind,
+            bucket_kind,
             rt_boost,
             is_4way,
             ema_slot,
             prev_prio,
+            phase_log_start_us,
+            phase_log_key,
         }));
     });
 }
@@ -1384,6 +1910,16 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
     };
     if let Some(slot) = frame.ema_slot {
         lpt_ema_update(slot, dt_us.min(u64::from(u32::MAX)) as u32);
+    }
+    if frame.phase_log_start_us != 0 && larp_core::phase::enabled() {
+        // SAFETY: cheap current Win32 thread ID for Gantt attribution.
+        let tid = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+        larp_core::phase::subrender_task(
+            tid,
+            frame.phase_log_start_us,
+            larp_core::phase::now_us(),
+            frame.phase_log_key,
+        );
     }
 
     let is_lighting = frame.light_kind != 0;
@@ -1450,6 +1986,15 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
                 }
             }
         }
+    } else if frame.bucket_kind != 0 {
+        TLS_BUCKET_SPLIT.with(|c| c.set(0));
+        match frame.bucket_kind {
+            1 => P69_GATE.signal(),
+            3 => P76_GATE.signal(),
+            5 => P25_GATE.signal(),
+            7 => P24_GATE.signal(),
+            _ => {}
+        }
     }
 
     if TLS_DYN_HOISTED.with(|c| c.replace(false)) {
@@ -1463,12 +2008,15 @@ pub(crate) fn on_exec_exit(dt_us: u64) {
 /// `subrender_order` is disabled (`LARP_RECORD_ORDER=0`).
 extern "system" fn fallback_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    let t0 = light_prof_now_us();
+    let t0 = crate::subrender_order::rdtsc_now();
     on_exec_enter(task);
     let exec: extern "system" fn(usize, usize, usize) -> u64 =
         unsafe { std::mem::transmute(base + 0x043C_4370) };
     let res = exec(task, gctx, async_ctx);
-    on_exec_exit(light_prof_now_us().saturating_sub(t0));
+    let dt_us = u64::from(crate::subrender_order::tsc_delta_us(
+        crate::subrender_order::rdtsc_now().saturating_sub(t0),
+    ));
+    on_exec_exit(dt_us);
     res
 }
 
@@ -1483,8 +2031,9 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
         return;
     }
     larp_core::phase::parity_init();
+    let _ = crate::subrender_order::calibrate_tsc();
     LPT_BASE.store(base, Ordering::Release);
-    WORKER_COUNT.store(threads.clamp(5, 8), Ordering::Release);
+    WORKER_COUNT.store(threads.clamp(5, 16), Ordering::Release);
     ORDER_ACTIVE.store(order_active, Ordering::Release);
     if let Some(tls_idx) = larp_loader::title_tls_index() {
         TITLE_TLS_INDEX.store(tls_idx as usize, Ordering::Release);
@@ -1531,7 +2080,8 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             }
         }
 
-        let need_free_hook = (lighting_split_enabled() || p11_split_enabled()) && run_phases_ready;
+        let want_bucket_splits = p69_split_enabled() || p76_split_enabled() || cascade_split_enabled();
+        let need_free_hook = (lighting_split_enabled() || p11_split_enabled() || want_bucket_splits) && run_phases_ready;
         let free_ok = if need_free_hook {
             larp_loader::detour_found(
                 base + 0x04EA_5B20,
@@ -1600,6 +2150,83 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
                 }
             }
         }
+
+        if want_bucket_splits && run_phases_ready {
+            let b_ok = larp_loader::detour_found(
+                base + 0x04FF_4760,
+                base + 0x04FF_4871,
+                render_draw_bucket_hook as *const () as usize,
+                &ORIG_RENDER_DRAW_BUCKET,
+            );
+            match (&free_ok, b_ok) {
+                (Ok(()), Ok(())) => {
+                    BUCKET_SPLIT_INSTALLED.store(true, Ordering::Release);
+                    tracing::info!(
+                        "bucket splits: installed via RenderDrawBucket (0x04ff4760) — p69={} p76={} cascade24/25={}",
+                        p69_split_enabled(),
+                        p76_split_enabled(),
+                        cascade_split_enabled()
+                    );
+                }
+                res => {
+                    tracing::warn!("bucket splits: RenderDrawBucket hook failed, disabled: {res:?}");
+                }
+            }
+        }
     }
     let _ = rt_phase_boost_enabled();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_slice_covers_every_item_exactly_once() {
+        for count in [0i32, 1, 2, 3, 4, 5, 7, 16, 17, 100, 1001] {
+            let mut covered = vec![0u32; count.max(0) as usize];
+            for part in 0..2 {
+                let (start, len) = compute_bucket_slice(count, part, 2);
+                for i in start..(start + len) {
+                    covered[i as usize] += 1;
+                }
+            }
+            assert!(
+                covered.iter().all(|&c| c == 1),
+                "count={count} coverage mismatch: {covered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_gate_lock_free_wait_and_wake() {
+        let gate = std::sync::Arc::new(ReadyGate::new_ready());
+        gate.reset(false);
+        assert!(!gate.is_ready());
+        let g2 = gate.clone();
+        let handle = std::thread::spawn(move || {
+            g2.wait();
+            assert!(g2.is_ready());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        gate.signal();
+        handle.join().unwrap();
+        assert!(gate.is_ready());
+    }
+
+    #[test]
+    fn light_sync_lock_free_progressive_flags() {
+        let sync = std::sync::Arc::new(LightSync::new_ready());
+        let epoch = sync.reset();
+        let s1 = sync.clone();
+        let s2 = sync.clone();
+        let t1 = std::thread::spawn(move || s1.wait(epoch, LIGHT_BIT_PAST_46));
+        let t2 = std::thread::spawn(move || s2.wait(epoch, LIGHT_BIT_PART_A | LIGHT_BIT_PART_B));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        sync.signal(LIGHT_BIT_PAST_46);
+        t1.join().unwrap();
+        sync.signal(LIGHT_BIT_PART_A);
+        sync.signal(LIGHT_BIT_PART_B);
+        t2.join().unwrap();
+    }
 }

@@ -146,6 +146,16 @@ type CritSectionWaitFn = unsafe extern "win64" fn(*mut u8, u32, u64) -> u8;
 
 #[inline(always)]
 pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
+    // Fast path: single `gs:[offset]` read via `larp_loader::current_title_tls_block()`
+    // (eliminates the dependent `gs:[0x58]` -> `[tls_array + index * 8]` chase on
+    // every critical section / RWLock acquisition!).
+    #[cfg(target_arch = "x86_64")]
+    {
+        let block = unsafe { larp_loader::current_title_tls_block() };
+        if block != 0 {
+            return block as *mut u8;
+        }
+    }
     let tls_array: *const *mut u8;
     // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
     unsafe {
