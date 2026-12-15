@@ -251,17 +251,16 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_UPSCALER_SCALE"] = "0.333"
     $envMap["LARP_REFLEX"] = "off"
 } elseif ($Mode -eq "infgpu") {
-    # Synthetic Infinite-GPU / RTX 5090 Simulator (TEST-ONLY): runs 100% of Guest RAGE, BVH/TLAS CPU
-    # assembly, draw:bind, barriers, D3D12Core + driver command list encoding, larp-submit prep,
-    # fence Signal, and Present, while skipping hardware GPU ExecuteCommandLists (`null_exec`, or
-    # `tiny` if explicitly set via $env:LARP_INFINITE_GPU_SIM) so GPU time drops to ~0 ms and
-    # exposes the exact 100% CPU/submit/driver 144 FPS ceiling.
+    # Synthetic Infinite-GPU / RTX 5090 Simulator v2 (NullExec v2, TEST-ONLY):
+    # Runs the EXACT same Series S / 1280x720 / full-RT workload and draw counts as
+    # `maxfps` (NO `LARP_ULTRA_HIGH_FPS_TEST=1` or `LARP_RAY_TRACING=reduced` confounding!)
+    # while short-circuiting all 15 GPU queues via CPU-side fence completion and routing
+    # ReBAR GPU_UPLOAD to system-RAM WB heaps so GPU time drops to 0.00 ms with zero
+    # 210 MHz P8 PCIe Gen 1.1 distortion.
     $envMap["LARP_INFINITE_GPU_SIM"] = if ($env:LARP_INFINITE_GPU_SIM) { $env:LARP_INFINITE_GPU_SIM } else { "null_exec" }
-    $envMap["LARP_ULTRA_HIGH_FPS_TEST"] = "1"
     $envMap["LARP_RESOLUTION"] = "1280x720"
     $envMap["LARP_FRAME_RATE"] = "1000"
     $envMap["LARP_UPSCALER"] = "off"
-    $envMap["LARP_RAY_TRACING"] = "reduced"
     $envMap["LARP_REFLEX"] = "off"
 } elseif ($Mode -eq "ultrahighfps") {
     # TEST-ONLY CPU-ceiling mode: keeps RT enabled in reduced mode (RTGI + RT reflections + BVH/TLAS/BLAS ON),

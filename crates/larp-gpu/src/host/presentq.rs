@@ -268,7 +268,7 @@ impl Side {
                 t.list.Reset(&t.allocator, None)?;
                 record(&t.list);
                 t.list.Close()?;
-                queue.ExecuteCommandLists(&[Some(t.list.cast()?)]);
+                super::queue_execute(queue, &[Some(t.list.cast()?)]);
                 Ok(())
             })()
         };
@@ -279,7 +279,7 @@ impl Side {
         let mut sent = self.main_tick_sent.lock().unwrap_or_else(|e| e.into_inner());
         *sent += 1;
         // SAFETY: our queue and tick fence.
-        if let Err(e) = unsafe { queue.Signal(&self.main_tick, *sent) } {
+        if let Err(e) = unsafe { super::queue_signal(queue, &self.main_tick, *sent) } {
             tracing::warn!(error = %e, "present queue: helper tick fence signal failed");
         }
         tiny[i].value = *sent;
@@ -406,17 +406,17 @@ pub(crate) fn execute_present_list(
         let mut sent = s.hand_sent.lock().unwrap_or_else(|e| e.into_inner());
         *sent += 1;
         // SAFETY: our graphics queue and hand fence.
-        unsafe { main.Signal(&s.hand, *sent)? };
+        unsafe { super::queue_signal(main, &s.hand, *sent)? };
         *sent
     };
     wait(pq, &s.hand, hand_val, hand_val, "present queue behind graphics frame");
     let copy_val = s.copy_done_sent.fetch_add(1, Relaxed) + 1;
     // SAFETY: closed list, present queue owns the swap chain back buffer, our fences.
     unsafe {
-        pq.ExecuteCommandLists(&[Some(list.cast()?)]);
-        pq.Signal(&s.copy_done, copy_val)?;
+        super::queue_execute(pq, &[Some(list.cast()?)]);
+        super::queue_signal(pq, &s.copy_done, copy_val)?;
         if let Some((f, v)) = extra_fence {
-            pq.Signal(f, v)?;
+            super::queue_signal(pq, f, v)?;
         }
     }
     // Keep GRAPHICS from reusing `shown`/`over` until `copy` finishes reading them,
@@ -468,7 +468,7 @@ pub(crate) fn after_present(host: &Host) {
         if let Some(pq) = &s.present_queue {
             let value = s.done_sent.load(Relaxed) + 1;
             // SAFETY: our present queue and done fence.
-            if let Err(e) = unsafe { pq.Signal(&s.done, value) } {
+            if let Err(e) = unsafe { super::queue_signal(pq, &s.done, value) } {
                 super::fail(format_args!("present queue: done fence signal failed ({e})"));
             }
             s.done_sent.store(value, Relaxed);
@@ -543,7 +543,7 @@ pub(crate) fn own_send(
             broke(Z_LAYER_BEFORE_INPUT, format_args!("refilled texture routed to own queue; falling back to graphics queue"));
         }
         // SAFETY: closed list and graphics queue.
-        if let Err(e) = unsafe { list.cast::<ID3D12CommandList>().map(|l| main.ExecuteCommandLists(&[Some(l)])) } {
+        if let Err(e) = unsafe { list.cast::<ID3D12CommandList>().map(|l| super::queue_execute(main, &[Some(l)])) } {
             super::fail(format_args!("present queue: fallback texture upload submit failed ({e})"));
         }
         if let Some(s) = side(host) {
@@ -559,8 +559,8 @@ pub(crate) fn own_send(
         // SAFETY: closed list, our own queue and fence.
         let ran = unsafe {
             (|| -> windows::core::Result<()> {
-                oq.ExecuteCommandLists(&[Some(list.cast()?)]);
-                oq.Signal(&s.own, *sent + 1)
+                super::queue_execute(oq, &[Some(list.cast()?)]);
+                super::queue_signal(oq, &s.own, *sent + 1)
             })()
         };
         if let Err(e) = ran {

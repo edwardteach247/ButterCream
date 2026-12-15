@@ -363,10 +363,10 @@ impl Init {
                     return Err(e);
                 }
             };
-            self.queue.ExecuteCommandLists(&[Some(list)]);
+            crate::host::queue_execute(&self.queue, &[Some(list)]);
             self.value += 1;
             let signal_val = self.value;
-            if let Err(e) = self.queue.Signal(&self.fence, signal_val) {
+            if let Err(e) = crate::host::queue_signal(&self.queue, &self.fence, signal_val) {
                 self.broken = true;
                 self.in_flight = true;
                 return Err(e);

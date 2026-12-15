@@ -328,7 +328,7 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
             Kind::Card | Kind::CardGeometry | Kind::CardTransient | Kind::CardPinned => {
                 D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
             }
-            Kind::CardUpload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+            Kind::CardUpload => crate::host::gpu_upload_heap_props(),
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {

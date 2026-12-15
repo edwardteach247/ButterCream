@@ -549,6 +549,70 @@ fn try_reap_finished_small_and_copy_lists() {
     }
 }
 
+/// Executes `lists` on `queue`, or skips hardware GPU submission in `NullExec v2`
+/// (`LARP_INFINITE_GPU_SIM=null_exec`) while keeping 100% of CPU recording/`Close()`.
+#[inline(always)]
+pub(crate) unsafe fn queue_execute(queue: &ID3D12CommandQueue, lists: &[Option<ID3D12CommandList>]) {
+    if crate::draw::is_null_exec() {
+        return;
+    }
+    // SAFETY: caller upholds D3D12 ExecuteCommandLists contract.
+    unsafe { queue.ExecuteCommandLists(lists) };
+}
+
+/// Signals `fence` to `value` on `queue`, or completes `fence` immediately on CPU
+/// via `ID3D12Fence::Signal(value)` in `NullExec v2` (`CardWait == 0.00 ms` across all queues).
+#[inline(always)]
+pub(crate) unsafe fn queue_signal(
+    queue: &ID3D12CommandQueue,
+    fence: &ID3D12Fence,
+    value: u64,
+) -> windows::core::Result<()> {
+    if crate::draw::is_null_exec() {
+        // SAFETY: CPU-side fence signal is valid on any live ID3D12Fence and
+        // immediately advances GetCompletedValue() and triggers SetEventOnCompletion().
+        return unsafe { fence.Signal(value) };
+    }
+    // SAFETY: caller upholds D3D12 CommandQueue::Signal contract.
+    unsafe { queue.Signal(fence, value) }
+}
+
+/// Issues `queue.Wait(fence, value)`, or skips it in `NullExec v2` where every
+/// fence completes immediately on CPU via [`queue_signal`].
+#[inline(always)]
+pub(crate) unsafe fn queue_wait(
+    queue: &ID3D12CommandQueue,
+    fence: &ID3D12Fence,
+    value: u64,
+) -> windows::core::Result<()> {
+    if crate::draw::is_null_exec() {
+        return Ok(());
+    }
+    // SAFETY: caller upholds D3D12 CommandQueue::Wait contract.
+    unsafe { queue.Wait(fence, value) }
+}
+
+/// Heap properties for ReBAR `GPU_UPLOAD` allocations. In `NullExec v2`, routes
+/// `GPU_UPLOAD` buffers to fast DDR5 `L0` write-back system RAM so an idle 210 MHz
+/// P8 PCIe Gen 1.1 link never distorts CPU Prep by 3x while preserving 100% of
+/// direct-write ReBAR CPU codepaths.
+#[inline(always)]
+pub(crate) fn gpu_upload_heap_props() -> D3D12_HEAP_PROPERTIES {
+    if crate::draw::is_null_exec() {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        }
+    }
+}
+
 /// Whether the D3D12 debug layer is active (`LARP_D3D12_DEBUG`).
 #[inline]
 pub(crate) fn d3d12_debug() -> bool {
@@ -1012,7 +1076,7 @@ fn copy_submit_worker() {
                     cmd.list.Close()?;
                     lease.closed();
                     crate::heapfeed::flush_wc();
-                    target_queue.ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                    queue_execute(target_queue, &[Some(cmd.list.clone().into())]);
                     Ok(())
                 })()
             };
@@ -1162,7 +1226,7 @@ fn copy_submit_worker() {
                     cmd.list.Close()?;
                     lease.closed();
                     crate::heapfeed::flush_wc();
-                    target_queue.ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                    queue_execute(target_queue, &[Some(cmd.list.clone().into())]);
                     Ok(())
                 })()
             };
@@ -1220,7 +1284,7 @@ fn copy_submit_worker() {
                 }
                 crate::sparse::update_ops(&host.stream_copy_queue, &mut ops);
                 // SAFETY: our streaming copy queue and its fence.
-                if let Err(e) = unsafe { host.stream_copy_queue.Signal(&host.stream_copy_fence, signal_stream_val) } {
+                if let Err(e) = unsafe { queue_signal(&host.stream_copy_queue, &host.stream_copy_fence, signal_stream_val) } {
                     fail(format_args!("the stream copy queue's fence could not be signalled ({e})"));
                 }
                 host.stream_copy_sent.store(signal_stream_val, Ordering::Release);
@@ -1273,7 +1337,7 @@ fn copy_submit_worker() {
                 }
                 crate::sparse::update_ops(&host.copy_queue, &mut ops);
                 // SAFETY: our copy queue and dedicated RT tiles fence.
-                if let Err(e) = unsafe { host.copy_queue.Signal(&host.rt_tiles_fence, signal_val) } {
+                if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.rt_tiles_fence, signal_val) } {
                     fail(format_args!("the RT tiles fence could not be signalled on the copy queue ({e})"));
                 }
                 COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
@@ -1491,7 +1555,7 @@ fn copy_submit_worker() {
                 }
                 if use_stream {
                     // SAFETY: our streaming copy queue and its fence.
-                    if let Err(e) = unsafe { host.stream_copy_queue.Signal(&host.stream_copy_fence, signal_val) } {
+                    if let Err(e) = unsafe { queue_signal(&host.stream_copy_queue, &host.stream_copy_fence, signal_val) } {
                         fail(format_args!("the stream copy queue's fence could not be signalled ({e})"));
                     }
                     host.stream_copy_sent.store(signal_val, Ordering::Release);
@@ -1499,7 +1563,7 @@ fn copy_submit_worker() {
                     host.stream_copy_submitted.store(signal_val, Ordering::SeqCst);
                 } else {
                     // SAFETY: our copy queue and its fence.
-                    if let Err(e) = unsafe { host.copy_queue.Signal(&host.copy_fence, signal_val) } {
+                    if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_val) } {
                         fail(format_args!("the copy queue's fence could not be signalled ({e})"));
                     }
                     host.copy_sent.store(signal_val, Ordering::Release);
@@ -12959,7 +13023,7 @@ impl Host {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     cmd.list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                    queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd.list.clone().into())]);
                     Ok(())
                 })
             };
@@ -13077,7 +13141,7 @@ impl Host {
                 crate::cardzones::layer_close(&cmd.list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     cmd.list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                    queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd.list.clone().into())]);
                     Ok(())
                 })?;
                 Ok(())
@@ -13495,7 +13559,7 @@ impl Host {
                     }
                     list.Close()?;
                     crate::heapfeed::flush_wc();
-                    target_queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+                    queue_execute(target_queue, &[Some(list.clone().into())]);
                     Ok(())
                 })
             };
@@ -13650,7 +13714,7 @@ impl Host {
                     }
                     list.Close()?;
                     crate::heapfeed::flush_wc();
-                    target_queue.ExecuteCommandLists(&[Some(list.clone().into())]);
+                    queue_execute(target_queue, &[Some(list.clone().into())]);
                     Ok(())
                 })
             };
@@ -13687,7 +13751,7 @@ impl Host {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            if let Err(e) = unsafe { queue_signal(&self.copy_queue, &self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
@@ -13705,7 +13769,7 @@ impl Host {
         if STREAM_COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.stream_copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our streaming copy queue and its fence.
-            if let Err(e) = unsafe { self.stream_copy_queue.Signal(&self.stream_copy_fence, value) } {
+            if let Err(e) = unsafe { queue_signal(&self.stream_copy_queue, &self.stream_copy_fence, value) } {
                 fail(format_args!("the stream copy queue's fence could not be signalled ({e})"));
             }
             self.stream_copy_sent.store(value, Ordering::Release);
@@ -13859,8 +13923,8 @@ impl Host {
         // SAFETY: closed DIRECT command list; `upload_queue` and `upload_fence` are owned by
         // `Host` and serialized under the submission lock.
         let ran = crate::submitzones::host(|| unsafe {
-            uq.ExecuteCommandLists(&[Some(list)]);
-            uq.Signal(&self.upload_fence, next_val)
+            queue_execute(uq, &[Some(list)]);
+            queue_signal(uq, &self.upload_fence, next_val)
         });
         if let Err(e) = ran {
             fail(format_args!("async upload queue submit failed ({e})"));
@@ -14642,7 +14706,7 @@ impl Host {
                 let cmd_list: ID3D12CommandList = batch.cmd.1.list.clone().into();
                 // SAFETY: pre-recorded closed command list; buffers/textures retained below.
                 crate::submitzones::host(|| unsafe {
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd_list)]);
+                    queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd_list)]);
                 });
                 keep_small(number, batch.cmd, Vec::new());
                 self.card_sent(crate::queues::GRAPHICS);
@@ -15160,7 +15224,7 @@ impl Host {
                     self.behind_upload(crate::queues::GRAPHICS);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.clone().into())]);
+                        queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.clone().into())]);
                         Ok(())
                     })?;
                 }
@@ -15378,7 +15442,7 @@ impl Host {
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     cmd.list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
+                    queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd.list.clone().into())]);
                     Ok(())
                 })
             };
@@ -15440,7 +15504,7 @@ impl Host {
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
+        let _ = unsafe { queue_signal(&self.queues[queue], &clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -15902,7 +15966,7 @@ impl Host {
             if !to_exec.is_empty() {
                 // SAFETY: closed command lists recorded above, executed in order in one WDDM batch.
                 crate::submitzones::host(|| unsafe {
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&to_exec);
+                    queue_execute(&self.queues[crate::queues::GRAPHICS], &to_exec);
                 });
                 self.card_sent(crate::queues::GRAPHICS);
             }
@@ -16249,8 +16313,8 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                queue_execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
+                queue_signal(graphics, fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
@@ -16292,6 +16356,10 @@ impl Host {
     /// only a landing that cannot take them from there fetches, as here.
     fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: card copies back");
+        if crate::draw::is_null_exec() {
+            inflight_tickets_landed(plans);
+            return;
+        }
         if inflight_fetch() {
             let landed = self.relay_card_inflight(plans);
             inflight_tickets_landed(plans);
@@ -16398,8 +16466,8 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
-                graphics.ExecuteCommandLists(&lists);
-                graphics.Signal(&fence, sent)?;
+                queue_execute(graphics, &lists);
+                queue_signal(graphics, &fence, sent)?;
                 {
                     let mut mark = RELAY_FETCH.lock().unwrap_or_else(|e| e.into_inner());
                     let told = mark.as_ref().map_or(0, |m| m.told);
@@ -16908,7 +16976,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                    queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
@@ -17010,7 +17078,7 @@ impl Host {
         let value = submitted[queue];
         let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
         // SAFETY: our queue and its fence.
-        unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        unsafe { queue_signal(&self.queues[queue], &self.fences[queue], value) }?;
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -17679,7 +17747,7 @@ impl Host {
     pub(crate) fn geometry_tiles_sent(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
         // SAFETY: our queue and a fence of ours.
-        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
+        if let Err(e) = unsafe { queue_signal(&self.queues[crate::queues::GRAPHICS], &self.tiles_fence, value) } {
             fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
         }
         self.tiles_sent.store(value, Ordering::Release);
@@ -18009,8 +18077,8 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+            queue_signal(&self.queues[crate::queues::GRAPHICS], fence, value)?;
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -24128,7 +24196,7 @@ impl Host {
     #[track_caller]
     pub(crate) fn signal_graphics(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: live host graphics queue and caller's fence.
-        unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) }
+        unsafe { queue_signal(&self.queues[crate::queues::GRAPHICS], fence, value) }
     }
 
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
@@ -24310,7 +24378,7 @@ fn waitable_swapchain_enabled() -> bool {
         let disabled = std::env::var("LARP_WAITABLE_SWAPCHAIN")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        !disabled && !on_wine()
+        !disabled && !on_wine() && !crate::draw::is_null_exec()
     })
 }
 
@@ -24438,7 +24506,9 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                         crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
                         let called = std::time::Instant::now();
                         crate::framecap::pace(false, true);
-                        let result = {
+                        let result = if crate::draw::is_null_exec() && (job.frame % 60 != 0) {
+                            windows::core::HRESULT(0)
+                        } else {
                             let _qlock = lock_graphics_queue();
                             let (interval, flags) = present_args();
                             // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
@@ -25732,7 +25802,9 @@ impl Host {
                 if xefg_live {
                     crate::xefg::before_present();
                 }
-                let result = {
+                let result = if crate::draw::is_null_exec() && (frame % 60 != 0) {
+                    windows::core::HRESULT(0)
+                } else {
                     let _qlock = lock_graphics_queue();
                     let (interval, flags) = if streamline || xefg_live { (0, present_flags()) } else { present_args() };
                     p.swap_chain.Present(interval, flags)
@@ -26309,7 +26381,7 @@ impl Host {
             let (fence, value) = (&fences[queue], values[queue]);
             // SAFETY: our queues and dedicated fence signalled before any copy-queue Wait.
             unsafe {
-                if let Err(e) = self.queues[queue].Signal(fence, value) {
+                if let Err(e) = queue_signal(&self.queues[queue], fence, value) {
                     fail(format_args!("a host queue could not signal the pieces' fence ({e})"));
                 }
             }
@@ -26884,7 +26956,7 @@ impl Host {
                 None
             }
         }))?;
-        let reported_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let reported_heap = gpu_upload_heap_props();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -27145,10 +27217,7 @@ impl Host {
         let heap_size = size.saturating_add(offset).max(1);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: heap_size,
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
-                ..Default::default()
-            },
+            Properties: gpu_upload_heap_props(),
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };

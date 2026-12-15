@@ -17480,6 +17480,12 @@ pub fn infinite_gpu_sim() -> InfiniteGpuSim {
     })
 }
 
+/// Fast-path check for `NullExec v2` (`LARP_INFINITE_GPU_SIM=null_exec`).
+#[inline(always)]
+pub fn is_null_exec() -> bool {
+    infinite_gpu_sim() == InfiniteGpuSim::NullExec
+}
+
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
     // SAFETY: an open list.
