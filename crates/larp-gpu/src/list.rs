@@ -1515,6 +1515,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         for (i, Detached { inner, _uploads, _state }) in lists.into_iter().enumerate() {
             let DetachedHost::Ready(mut host) = inner else { continue };
             if let Some(mut state) = _state {
+                let _z = larp_tracy::zone!("recycle: state.clear_into");
                 state.clear_into(&mut reap);
                 states.push(state);
             }
@@ -1539,13 +1540,19 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 dropped_hosts.push(Idle(host, 0));
                 continue;
             }
-            host.release_owned(&mut reap);
+            {
+                let _z = larp_tracy::zone!("recycle: release_owned");
+                host.release_owned(&mut reap);
+            }
             let bytes = host.scratch_kept();
             to_idle[kind].push(Idle(host, bytes));
             projected[kind] += 1;
         }
     }
-    reap.flush_recycled();
+    {
+        let _z = larp_tracy::zone!("recycle: flush_recycled");
+        reap.flush_recycled();
+    }
     if !states.is_empty() {
         keep_spare_states(states);
     }
@@ -1575,6 +1582,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         let _ = before;
     }
     if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
+        let _z = larp_tracy::zone!("recycle: reap_now");
         let upload_bytes = reap.upload_bytes();
         crate::host::reap_now(upload_bytes, (reap, dropped_hosts, dropped_uploads));
     }
