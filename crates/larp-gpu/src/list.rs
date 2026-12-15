@@ -1520,12 +1520,35 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 }
             }
         }
-        for (i, Detached { inner, _uploads, _state }) in lists.into_iter().enumerate() {
+        let mut iter = lists.into_iter().enumerate().peekable();
+        while let Some((i, Detached { inner, _uploads, _state })) = iter.next() {
+            // Wave D.2: software-prefetch the next `HostList` and `draw::State`
+            // cache lines to hide cross-core L3 RFO miss latency on `larp-land-*`.
+            #[cfg(target_arch = "x86_64")]
+            if let Some((_, next)) = iter.peek() {
+                unsafe {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if let DetachedHost::Ready(ref nh) = next.inner {
+                        let p = (&**nh as *const crate::host::HostList).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T0>(p);
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(128));
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(192));
+                    }
+                    if let Some(ref ns) = next._state {
+                        let p = (&**ns as *const crate::draw::State).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T0>(p);
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(128));
+                        _mm_prefetch::<_MM_HINT_T0>(p.add(192));
+                    }
+                }
+            }
             let DetachedHost::Ready(mut host) = inner else { continue };
             if let Some(mut state) = _state {
                 let _z = larp_tracy::zone!("recycle: state.clear_into");
                 state.clear_into(&mut reap);
-                let bytes = state.retained_bytes();
+                let bytes = state.retained_bytes_cached();
                 states.push((state, bytes));
             }
             if !_uploads.is_empty() {

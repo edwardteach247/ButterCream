@@ -976,6 +976,10 @@ pub(crate) struct State {
     /// Phase 18B: active run of consecutive mergeable `ExecuteIndirect(max=1)` calls
     /// compacted into a single root-argument `ExecuteIndirect(N)` on flush.
     mdei_run: MdeiRun,
+    /// Wave D.2: cached `retained_bytes()` refreshed every 16 resets instead of
+    /// walking 45+ container fields on all ~200k list resets/capture.
+    cached_retained_bytes: usize,
+    retained_age: u8,
 }
 
 /// Maximum draws buffered into a single MDEI `ExecuteIndirect(N)` batch.
@@ -6905,6 +6909,8 @@ impl State {
             local_drawn: _,
             local_dispatched: _,
             mdei_run,
+            cached_retained_bytes: _,
+            retained_age: _,
         } = self;
         mdei_run.clear_for_reuse();
         if *cast_use_dirty {
@@ -6952,19 +6958,15 @@ impl State {
         *ff_dirty = 0;
         *ff_host_set = 0;
         *host_topology = 0;
+        let had_tables = *table_gen != [0; 2];
         *table_gen = [0; 2];
         *constants_gen = [0; 2];
         *view_gen = [0; 2];
         *mdei_table_dirty_mask = [0; 2];
-        if let Some(cache) = stage_bind_cache.as_deref_mut() {
-            for row in cache.iter_mut() {
-                for set in row.iter_mut() {
-                    for entry in set.iter_mut() {
-                        entry.list_id = 0;
-                    }
-                }
-            }
-        }
+        // Wave D.2: `StageBindCache` entries validate `c.list_id == list_id && c.part == self.part`.
+        // Every `HostList` reset stamps a strictly monotonic `fresh_id()`, so old entries can never
+        // match across resets — skip scrubbing 32 dirty cache lines (`2 KiB`) per list reset!
+        let _ = stage_bind_cache;
         *last_indirect_sig = (0, 0, 0);
         table_slab.clear();
         *quad_mask = None;
@@ -6996,8 +6998,10 @@ impl State {
         reap.push_live_serial(live.take_serial());
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with bounded vectors' room: a list reset forgets them.)
-        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        // (Kept with bounded vectors' room: a list reset forgets them; skip when no tables were set.)
+        if had_tables {
+            table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        }
         // Keep hot persistent table entries in place across list resets for up
         // to `IDLE_RESETS` unused resets, avoiding per-list drain + rehash
         // churn while still recycling stale entries and oversized scratch vecs.
@@ -7042,6 +7046,20 @@ impl State {
             last_draw.valid = false;
             *last_draw_prev = (0, 0, 0, 0);
         }
+    }
+
+    /// Wave D.2: fast O(1) cached `retained_bytes()` for `list::recycle_batch`,
+    /// recomputing the full 45-field capacity walk on the 1st reset and every
+    /// 16th reset thereafter.
+    #[inline]
+    pub(crate) fn retained_bytes_cached(&mut self) -> usize {
+        if self.cached_retained_bytes == 0 || self.retained_age >= 15 {
+            self.cached_retained_bytes = self.retained_bytes();
+            self.retained_age = 0;
+        } else {
+            self.retained_age += 1;
+        }
+        self.cached_retained_bytes
     }
 
     /// Estimated retained allocation bytes after `clear`, including nested
@@ -8106,15 +8124,8 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.table_slab.clear();
-        if let Some(cache) = self.stage_bind_cache.as_deref_mut() {
-            for row in cache.iter_mut() {
-                for set in row.iter_mut() {
-                    for entry in set.iter_mut() {
-                        entry.list_id = 0;
-                    }
-                }
-            }
-        }
+        // `stage_bind_cache` validates `c.part == self.part` (just incremented above),
+        // so zeroing `list_id` on every cut/replay is redundant.
         for block in &mut self.upload_blocks {
             block.copy = None;
         }

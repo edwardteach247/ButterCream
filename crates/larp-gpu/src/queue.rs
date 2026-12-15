@@ -1553,9 +1553,9 @@ fn has_held_value_waits() -> bool {
     if !has_value_waiters() {
         return false;
     }
-    let queues = lock(&WAITING).clone();
-    for q in queues {
-        // SAFETY: queue entries stay live while present in `WAITING` (removed under lock).
+    let waiting = lock(&WAITING);
+    for &q in waiting.iter() {
+        // SAFETY: queue entries stay live while present in `WAITING` (held under lock).
         let held = unsafe { &(*(q as *const Queue)).held };
         if let Ok(h) = held.try_lock()
             && matches!(h.front(), Some(Held::Value(..)))
