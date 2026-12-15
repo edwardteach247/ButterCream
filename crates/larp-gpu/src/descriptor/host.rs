@@ -2918,8 +2918,8 @@ impl HostHeap {
         handle: u64,
         i: u32,
         generation: u32,
-        resource: &[u32; 14],
-        desc: &[u32; 16],
+        words24: &[u32; 24],
+        address: u64,
         precomputed_stride: Option<u32>,
         in_fed_heap: bool,
     ) {
@@ -2935,31 +2935,46 @@ impl HostHeap {
         if !self.sampler && index >= self.count {
             return;
         }
+        if !self.sampler
+            && let Some(s) = precomputed_stride
+            && self.try_fast_fed_buf_mirror(index, i, generation, Some(s), in_fed_heap, false)
+        {
+            return;
+        }
+        self.mirror_written_buffer_srv_slow(index, handle, i, generation, words24, address, precomputed_stride, in_fed_heap);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_written_buffer_srv_slow(
+        &self,
+        index: u32,
+        handle: u64,
+        i: u32,
+        generation: u32,
+        words24: &[u32; 24],
+        address: u64,
+        precomputed_stride: Option<u32>,
+        in_fed_heap: bool,
+    ) {
         if self.sampler {
             let _ = self.make_from_with(index, handle, By::Write, Again::No, true, None, None, false, None);
             return;
         }
         let wanted = NULL_KIND_BUF_SRV;
-        let (stride_and_kind, ahead) = if let Some(s) = precomputed_stride {
-            let ahead = if !in_fed_heap && crate::bufahead::on() {
-                let view = View::Placed(false, *resource, *desc);
-                ahead_range(&view).filter(|&(address, len)| !self.in_heap_view(address, len))
-            } else {
-                None
-            };
-            (Some(s), ahead)
-        } else {
-            let view = View::Placed(false, *resource, *desc);
-            let ahead = if !in_fed_heap && crate::bufahead::on() {
-                ahead_range(&view).filter(|&(address, len)| !self.in_heap_view(address, len))
-            } else {
-                None
-            };
-            (view_stride_and_kind(&view), ahead)
-        };
-        if self.try_fast_fed_buf_mirror(index, i, generation, stride_and_kind, in_fed_heap, false) {
+        let view = super::placed_srv_view_from_words(words24, address);
+        let stride_and_kind = precomputed_stride.or_else(|| view_stride_and_kind(&view));
+        if precomputed_stride.is_none()
+            && self.try_fast_fed_buf_mirror(index, i, generation, stride_and_kind, in_fed_heap, false)
+        {
             return;
         }
+        let ahead = if !in_fed_heap && crate::bufahead::on() {
+            ahead_range(&view).filter(|&(addr, len)| !self.in_heap_view(addr, len))
+        } else {
+            None
+        };
         let (guard, prev_made) = self.lock_made_slot(index);
         let reg_word = (index as usize) >> 6;
         let reg_bit = 1u64 << (index & 63);
@@ -2984,7 +2999,6 @@ impl HostHeap {
                 {
                     self.set_shift(index, 0);
                 } else {
-                    let view = View::Placed(false, *resource, *desc);
                     null_for(&view, self.cpu(index));
                     self.set_shift(index, 0);
                     self.keep(index, None);
@@ -2993,8 +3007,8 @@ impl HostHeap {
                 #[cfg(feature = "diagnostics")]
                 self.set_null_why(index, 0);
                 drop(guard);
-                if let Some((address, len)) = ahead {
-                    crate::bufahead::written(address, len);
+                if let Some((addr, len)) = ahead {
+                    crate::bufahead::written(addr, len);
                 }
                 return;
             }
@@ -4595,24 +4609,21 @@ pub(super) enum NotFed {
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
 #[inline(always)]
-pub(super) fn fed_bytes_with_stride(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32, u32), NotFed> {
-    // D3D12_SHADER_RESOURCE_VIEW_DESC::Anonymous.Buffer layout:
-    // [0]=Format, [4..6]=FirstElement, [6]=NumElements, [7]=StructureByteStride, [8]=Flags.
-    // `resource::pc_format` only remaps console depth formats 118..=120 -> 45..=47, so
-    // `R32_TYPELESS` (39) and `UNKNOWN` (0) compare identically on raw `desc[0]`.
-    let format = desc[0];
-    let stride = desc[7];
-    let flags = desc[8] as i32;
+fn fed_bytes_with_stride_inner(
+    format: u32,
+    stride: u32,
+    flags: i32,
+    first_element: u64,
+    num_elements: u32,
+    base: u64,
+    width: u64,
+) -> Result<(u64, u32, u32), NotFed> {
     // As `buffer_srv_on` tells the untyped views it makes raw (`raw_window`).
     let raw = format == DXGI_FORMAT_R32_TYPELESS.0 as u32 && (flags & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0);
     let structured = format == DXGI_FORMAT_UNKNOWN.0 as u32 && stride > 0;
     if !raw && !structured {
         return Err(NotFed::Typed);
     }
-    let first_element = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
-    let num_elements = desc[6];
-    let base = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-    let width = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
     let element = if stride > 0 { u64::from(stride) } else { 4 };
     let read = base.checked_add(first_element.saturating_mul(element)).unwrap_or(u64::MAX);
     let bytes = u64::from(num_elements) * element;
@@ -4628,6 +4639,30 @@ pub(super) fn fed_bytes_with_stride(resource: &[u32; 14], desc: &[u32; 16]) -> R
     } else {
         Err(NotFed::Outside)
     }
+}
+
+#[inline(always)]
+pub(super) fn fed_bytes_with_stride_words(words24: &[u32; 24], address: u64) -> Result<(u64, u32, u32), NotFed> {
+    // `words24[0..14]` = resource, `words24[14..24]` = desc[0..10].
+    let format = words24[14];
+    let first_element = u64::from(words24[18]) | (u64::from(words24[19]) << 32);
+    let num_elements = words24[20];
+    let stride = words24[21];
+    let flags = words24[22] as i32;
+    let width = u64::from(words24[4]) | (u64::from(words24[5]) << 32);
+    fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
+}
+
+#[inline(always)]
+pub(super) fn fed_bytes_with_stride(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32, u32), NotFed> {
+    let format = desc[0];
+    let first_element = u64::from(desc[4]) | (u64::from(desc[5]) << 32);
+    let num_elements = desc[6];
+    let stride = desc[7];
+    let flags = desc[8] as i32;
+    let base = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    let width = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+    fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, base, width)
 }
 
 pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, u32), NotFed> {

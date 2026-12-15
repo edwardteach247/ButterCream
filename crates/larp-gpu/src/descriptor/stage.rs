@@ -3997,8 +3997,8 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// host-slot mirror avoids re-parsing the descriptor.
 #[inline]
 pub(crate) fn carry_placed_buffer_srv(
-    resource: &[u32; 14],
-    desc: &[u32; 16],
+    words24: &[u32; 24],
+    address: u64,
     i: u32,
     generation: u32,
 ) -> ([u32; 5], Option<u32>) {
@@ -4014,7 +4014,7 @@ pub(crate) fn carry_placed_buffer_srv(
     } else {
         return ([0; 5], None);
     };
-    let way = match super::host::fed_bytes_with_stride(resource, desc) {
+    let way = match super::host::fed_bytes_with_stride_words(words24, address) {
         Ok((at, len, stride_val)) => {
             if !crate::pieces::holds(at, 1) {
                 if kind == PLACED || guard == super::bound::Guard::On {
@@ -4033,8 +4033,20 @@ pub(crate) fn carry_placed_buffer_srv(
         Err(super::host::NotFed::Typed) => Way::Typed,
         Err(super::host::NotFed::Outside) => Way::Outside,
     };
-    let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-    let len = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+    carry_placed_buffer_srv_non_fed(words24, address, i, generation, kind, way)
+}
+
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_srv_non_fed(
+    words24: &[u32; 24],
+    address: u64,
+    i: u32,
+    generation: u32,
+    kind: u32,
+    way: Way,
+) -> ([u32; 5], Option<u32>) {
+    let len = u64::from(words24[4]) | (u64::from(words24[5]) << 32);
     let range = (address, address.saturating_add(len.max(1)));
     if crate::pieces::holds(range.0, 1) {
         if kind == 0 {
@@ -4056,7 +4068,8 @@ pub(crate) fn carry_placed_buffer_srv(
             return None;
         }
         m.begin_frame();
-        let Ok((framed, position)) = m.frame(heap, View::Placed(false, *resource, *desc), range) else {
+        let view = super::placed_srv_view_from_words(words24, address);
+        let Ok((framed, position)) = m.frame(heap, view, range) else {
             return None;
         };
         count(N::Carried);

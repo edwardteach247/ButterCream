@@ -233,14 +233,6 @@ fn barrier_flags() -> u8 {
     if f != 0 { f } else { init_barrier_flags() }
 }
 
-/// Default ON (`LARP_DEDUP_GLOBAL_BARRIERS=0` disables): elides consecutive
-/// identical or subsumed pure global barriers when no GPU command was recorded
-/// on this command list between them.
-#[inline(always)]
-fn dedup_global_barriers_enabled() -> bool {
-    (barrier_flags() & BF_DEDUP_GLOBAL) != 0
-}
-
 /// True when global barrier `g` adds no new sync/access ordering over an
 /// immediately preceding global barrier `prev` with zero intervening GPU work.
 #[inline]
@@ -261,19 +253,6 @@ fn buffer_subsumed_by(b: Buffer, prev: Buffer) -> bool {
         && sync_covers(prev.sync[1], b.sync[1])
         && access_covers(prev.access[0], b.access[0])
         && access_covers(prev.access[1], b.access[1])
-}
-
-#[inline(always)]
-fn narrow_barriers_enabled() -> bool {
-    (barrier_flags() & BF_NARROW) != 0
-}
-
-/// Phase 15B (`LARP_EXACT_BARRIER_SYNC`, default ON; `0`/`off`/`false`/`no` disables):
-/// per-resource list-local exact `SyncBefore` narrowing, same-list redundant `UAV -> UAV`
-/// elision, and intra-call `UAV -> UAV` texture barrier coalescing on `DIRECT` lists.
-#[inline(always)]
-fn exact_barrier_sync_enabled() -> bool {
-    (barrier_flags() & BF_EXACT_BARRIER_SYNC) != 0
 }
 
 /// Default ON (`LARP_SCOPED_INDIRECT_WIDEN=0` disables): skip widening all
@@ -1025,6 +1004,7 @@ impl ListBarrierTracker {
     /// Title-keyed buffer barrier narrowing & same-list `UAV -> UAV` elision
     /// (MUST run before `coalesce_buffers` so aliased host resources safely
     /// preserve `ALL_SHADING` when any constituent title buffer was not narrowed).
+    #[inline(never)]
     pub(crate) fn process_buffers(
         &mut self,
         buffers: &mut Vec<Buffer>,
@@ -1204,6 +1184,7 @@ impl ListBarrierTracker {
     /// Texture barrier narrowing & same-list `UAV -> UAV` elision enforcing the
     /// `WHOLE` subresource invalidation rule, preserving `SYNC_COPY`, and never
     /// eliding discarding, depth-twin, or aliased-clear barriers.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn process_textures(
         &mut self,
@@ -2285,7 +2266,7 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 #[allow(dead_code)]
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
-    read_into(None, count, groups, read);
+    read_into(None, count, groups, read, barrier_flags());
 }
 
 #[cold]
@@ -2325,26 +2306,28 @@ fn read_buffer_single_copy(
     true
 }
 
-fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read) {
-    read.kept.clear();
-    read.buffers.clear();
-    read.buf_title_keys.clear();
+#[inline(never)]
+fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u8) {
+    if !read.kept.is_empty() {
+        read.kept.clear();
+    }
+    if !read.buffers.is_empty() {
+        read.buffers.clear();
+        read.buf_title_keys.clear();
+    }
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.has_full = false;
     read.widened = 0;
     read.any_access = 0;
-    read.textures.clear();
-    read.tex_no_elide.clear();
+    if !read.textures.is_empty() {
+        read.textures.clear();
+        read.tex_no_elide.clear();
+        read.says.clear();
+    }
     if !read.copies.is_empty() {
         read.copies.clear();
     }
-    read.copy_gen = read.copy_gen.wrapping_add(1);
-    if read.copy_gen == 0 {
-        read.copy_lut.0.fill((0, 0, 0));
-        read.copy_gen = 1;
-    }
-    read.says.clear();
     if !read.buffer_copies.is_empty()
         || !read.twins.is_empty()
         || !read.aliased_clears.is_empty()
@@ -2377,6 +2360,8 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
         let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let objects = objects.get_or_insert_with(Default::default);
+        let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
+        let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -2393,8 +2378,6 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
-                    let scoped_buf = scoped_buffer_barriers();
-                    let scoped_multi = scoped_buf && scoped_multi_barriers();
                     let mut last_key: (usize, [u32; 2], [u32; 2]) = (0, [0; 2], [0; 2]);
                     let mut last_res: usize = 0;
                     let mut last_bytes: Option<(*mut u8, u64)> = None;
@@ -2846,14 +2829,28 @@ impl Read {
         let after = side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
         let tex_raw = copy.texture.as_raw();
         let copy_ptr = std::sync::Arc::as_ptr(copy);
-        let copy_key = copy_ptr as usize;
-        let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
-        let epoch = self.copy_gen;
-        let at = if let Some(last) = self.copies.last()
-            && std::sync::Arc::as_ptr(last) == copy_ptr
-        {
+        let at = if self.copies.is_empty() {
+            // 1st texture in this barrier call: skip `copy_gen` / `copy_lut` completely.
+            self.copies.push(std::sync::Arc::clone(copy));
+            0
+        } else if std::sync::Arc::as_ptr(self.copies.last().unwrap()) == copy_ptr {
             self.copies.len() - 1
         } else {
+            // Transitioning to >=2 distinct textures: lazily bump `copy_gen` on `len == 1`
+            // and seed `copy_lut` with `copies[0]` so 0/1-texture calls never touch the 1 KiB LUT.
+            if self.copies.len() == 1 {
+                self.copy_gen = self.copy_gen.wrapping_add(1);
+                if self.copy_gen == 0 {
+                    self.copy_lut.0.fill((0, 0, 0));
+                    self.copy_gen = 1;
+                }
+                let k0 = std::sync::Arc::as_ptr(&self.copies[0]) as usize;
+                let s0 = ((k0 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
+                self.copy_lut.0[s0] = (self.copy_gen, k0, 0);
+            }
+            let copy_key = copy_ptr as usize;
+            let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
+            let epoch = self.copy_gen;
             let entry = self.copy_lut.0[lut_slot];
             if entry.0 == epoch && entry.1 == copy_key {
                 entry.2 as usize
@@ -3903,17 +3900,22 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        read_into(Some(list), count, groups, read);
-        if !scoped_indirect_widen_enabled() {
+        let bflags = barrier_flags();
+        read_into(Some(list), count, groups, read, bflags);
+        if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 && (!read.kept.is_empty() || !read.buffers.is_empty()) {
             read.widen();
         }
-        read.host_access();
-        read.coalesce_globals();
+        if !read.kept.is_empty() {
+            read.host_access();
+            if read.kept.len() > 1 {
+                read.coalesce_globals();
+            }
+        }
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
         let do_clears = !read.aliased_clears.is_empty() && !is_compute;
         let do_copies = !read.aliased_copies.is_empty() && !is_compute;
         let do_zeros = do_clears || do_copies;
-        {
+        if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
             if read.twins.is_empty() && !do_zeros && read.textures.len() == read.copies.len() {
                 list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
@@ -3937,7 +3939,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             prepare_aliased_zeros(read, do_clears, do_copies);
         }
         if !is_compute
-            && exact_barrier_sync_enabled()
+            && (bflags & BF_EXACT_BARRIER_SYNC) != 0
             && ((!read.buffers.is_empty() && !read.has_full)
                 || !read.textures.is_empty()
                 || !read.post_clear_barriers.is_empty())
@@ -3970,7 +3972,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             });
         }
-        read.coalesce_buffers();
+        if !read.buffers.is_empty() {
+            read.coalesce_buffers();
+        }
         if !is_compute
             && !do_zeros
             && read.twins.is_empty()
@@ -3979,7 +3983,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         {
             deep::refine_textures(&mut read.textures, &read.tex_no_elide);
         }
-        if narrow_barriers_enabled()
+        if (bflags & BF_NARROW) != 0
             && (!read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty())
         {
             let prev_st = list.stage_state();
@@ -4033,7 +4037,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if has_side_effects {
             apply_side_effects_before(list, read, is_compute);
         }
-        if pure_global && dedup_global_barriers_enabled() && !read.kept.is_empty() {
+        if pure_global && (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
             if let Some(prev) = list.last_global_barrier() {
                 read.kept.retain(|&g| !global_subsumed_by(g, prev));
             }
