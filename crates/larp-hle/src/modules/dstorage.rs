@@ -936,6 +936,16 @@ impl Scheduler {
     }
 }
 
+#[inline]
+fn wake_status_addrs(wakes: &mut Vec<usize>) {
+    #[cfg(windows)]
+    for addr in wakes.drain(..) {
+        wait_addr::wake_all(addr as *const c_void);
+    }
+    #[cfg(not(windows))]
+    wakes.clear();
+}
+
 /// Async detile pool (`dstorage-detile-*`, Wave B.4 / Wall V2-17):
 /// Offloads `larp_gpu::mips::landed()` (up to 12 ms CPU detile/copy-queueing)
 /// off the NVMe IoRing I/O workers so workers immediately pump the next read
@@ -973,6 +983,7 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
                 .spawn(move || {
                     crate::modules::placement::bulk_thread("dstorage-detile");
                     below_normal();
+                    let mut wakes: Vec<usize> = Vec::with_capacity(8);
                     loop {
                         let task = {
                             let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -985,10 +996,12 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
                         larp_gpu::mips::landed(into, result.is_ok());
                         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
                         job.request.release_file();
-                        let mut lanes = scheduler.lock();
-                        lanes.finish(&job, result.map(drop));
-                        let starved = std::mem::take(&mut lanes.starved);
-                        drop(lanes);
+                        let starved = {
+                            let mut lanes = scheduler.lock();
+                            lanes.finish_into(&job, result.map(drop), &mut wakes);
+                            std::mem::take(&mut lanes.starved)
+                        };
+                        wake_status_addrs(&mut wakes);
                         if starved {
                             scheduler.work.notify_all();
                         }
@@ -1001,12 +1014,29 @@ fn detile_pool(scheduler: &'static Scheduler) -> &'static DetilePool {
     pool
 }
 
-fn enqueue_detile(scheduler: &'static Scheduler, job: Job, into: Destination, result: Result<Served, HRESULT>) {
+fn enqueue_detile_batch(
+    scheduler: &'static Scheduler,
+    tasks: &mut Vec<(Job, Destination, Result<Served, HRESULT>)>,
+) -> u64 {
+    let mut staging_freed = 0u64;
+    let count = tasks.len();
+    if count == 0 {
+        return 0;
+    }
     let pool = detile_pool(scheduler);
     let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
-    q.push_back(DetileTask { job, into, result });
+    for (mut job, into, result) in tasks.drain(..) {
+        staging_freed += std::mem::take(&mut job.staging);
+        job.request.release_file();
+        q.push_back(DetileTask { job, into, result });
+    }
     drop(q);
-    pool.wake.notify_one();
+    if count == 1 {
+        pool.wake.notify_one();
+    } else {
+        pool.wake.notify_all();
+    }
+    staging_freed
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
@@ -1148,65 +1178,96 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
     let mut batch: Vec<Job> = Vec::with_capacity(max_batch);
     let mut done_now: Vec<(Job, Result<Served, HRESULT>)> = Vec::with_capacity(max_batch);
     let mut to_detile: Vec<(Job, Destination, Result<Served, HRESULT>)> = Vec::with_capacity(max_batch);
+    let mut wakes: Vec<usize> = Vec::with_capacity(max_batch);
+    let mut detile_staging: u64 = 0;
     let mut scratch = BatchScratch::new();
-    let mut lanes = scheduler.lock();
     let mut idle_since: Option<std::time::Instant> = None;
     loop {
-        batch.clear();
-        lanes.start_batch(fast_only, if use_ioring { max_batch } else { 1 }, &mut batch);
-        if batch.is_empty() {
-            if drop_in_play && burst_boosted {
-                burst_boosted = false;
-                if !is_below_normal && !larp_gpu::pipeline::holding_input() {
-                    is_below_normal = true;
-                    // SAFETY: plain priority adjustment on our own worker thread.
-                    unsafe {
-                        use windows_sys::Win32::System::Threading::{
-                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        // Combine finishing the previous batch + releasing detile staging +
+        // popping the next batch into ONE `scheduler.lock()` acquisition, with
+        // ZERO `SetThreadPriority`, `WakeByAddressAll`, or `Condvar::notify_all`
+        // syscalls while holding the mutex.
+        let mut pending_starved = false;
+        let mut pending_finished = false;
+        let next = {
+            let mut lanes = scheduler.lock();
+            if detile_staging > 0 {
+                lanes.staged -= std::mem::take(&mut detile_staging);
+                pending_finished = true;
+            }
+            if !done_now.is_empty() {
+                for (job, result) in done_now.drain(..) {
+                    lanes.finish_into(&job, result.map(drop), &mut wakes);
+                }
+                pending_finished = true;
+            }
+            if std::mem::take(&mut lanes.starved) {
+                pending_starved = true;
+            }
+            batch.clear();
+            lanes.start_batch(fast_only, if use_ioring { max_batch } else { 1 }, &mut batch);
+            if batch.is_empty() && (pending_starved || pending_finished || !wakes.is_empty()) {
+                drop(lanes);
+                wake_status_addrs(&mut wakes);
+                if pending_starved {
+                    scheduler.work.notify_all();
+                }
+                if pending_finished {
+                    scheduler.notify_finished();
+                }
+                continue;
+            }
+            while batch.is_empty() {
+                if drop_in_play && burst_boosted {
+                    burst_boosted = false;
+                }
+                if !reuse::holding() {
+                    idle_since = None;
+                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                } else {
+                    let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                    let left = reuse::IDLE.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        drop(lanes);
+                        reuse::hand_back();
+                        idle_since = None;
+                        lanes = scheduler.lock();
+                    } else {
+                        lanes = match scheduler.work.wait_timeout(lanes, left) {
+                            Ok((lanes, _)) => lanes,
+                            Err(e) => e.into_inner().0,
                         };
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                 }
+                lanes.start_batch(fast_only, if use_ioring { max_batch } else { 1 }, &mut batch);
             }
-            if !reuse::holding() {
-                idle_since = None;
-                lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-                continue;
-            }
-            let since = *idle_since.get_or_insert_with(std::time::Instant::now);
-            let left = reuse::IDLE.saturating_sub(since.elapsed());
-            if left.is_zero() {
-                drop(lanes);
-                reuse::hand_back();
-                idle_since = None;
-                lanes = scheduler.lock();
-                continue;
-            }
-            lanes = match scheduler.work.wait_timeout(lanes, left) {
-                Ok((lanes, _)) => lanes,
-                Err(e) => e.into_inner().0,
+            let next = if do_prefetch && batch.len() == 1 {
+                lanes
+                    .lanes
+                    .get(&batch[0].lane)
+                    .and_then(|l| l.reads.front())
+                    .map(|r| r.1.request)
+            } else {
+                None
             };
-            continue;
-        }
-        let next = if do_prefetch && batch.len() == 1 {
-            lanes
-                .lanes
-                .get(&batch[0].lane)
-                .and_then(|l| l.reads.front())
-                .map(|r| r.1.request)
-        } else {
-            None
-        };
-        if drop_in_play && boost_on {
-            let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
-            if pending >= BURST_BOOST_PENDING {
-                burst_boosted = true;
-            } else if pending == 0 {
-                burst_boosted = false;
+            if drop_in_play && boost_on {
+                let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+                if pending >= BURST_BOOST_PENDING {
+                    burst_boosted = true;
+                } else if pending == 0 {
+                    burst_boosted = false;
+                }
             }
+            idle_since = None;
+            next
+        };
+        wake_status_addrs(&mut wakes);
+        if pending_starved {
+            scheduler.work.notify_all();
         }
-        idle_since = None;
-        drop(lanes);
+        if pending_finished {
+            scheduler.notify_finished();
+        }
         if drop_in_play {
             crate::modules::placement::bulk_thread("dstorage");
             let want_below = !larp_gpu::pipeline::holding_input() && !burst_boosted;
@@ -1319,32 +1380,12 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             }
         }
 
-        // Phase 4: Reacquire `scheduler.lanes` ONCE for the whole batch!
-        // Release staging for async-detile jobs and finish non-detile jobs in one lock.
-        lanes = scheduler.lock();
-        for (job, _, _) in &mut to_detile {
-            if job.staging > 0 {
-                lanes.release_staging(job);
-            }
-        }
-        for (job, result) in done_now.drain(..) {
-            lanes.finish(&job, result.map(drop));
-        }
-        let starved = std::mem::take(&mut lanes.starved);
-        if starved {
-            scheduler.work.notify_all();
-        }
+        // Phase 4: Push detile tasks in ONE unlocked batch (zeroing their
+        // `job.staging` into `detile_staging`), then let the top of the next
+        // iteration finish `done_now`, release `detile_staging`, and pop the
+        // next batch inside ONE single `scheduler.lock()` acquisition!
         if !to_detile.is_empty() {
-            // Release lock before pushing to detile pool to avoid lock nesting.
-            drop(lanes);
-            for (mut job, into, result) in to_detile.drain(..) {
-                job.request.release_file();
-                enqueue_detile(scheduler, job, into, result);
-            }
-            scheduler.notify_finished();
-            lanes = scheduler.lock();
-        } else {
-            scheduler.notify_finished();
+            detile_staging = enqueue_detile_batch(scheduler, &mut to_detile);
         }
     }
 }
@@ -1531,25 +1572,32 @@ impl Lanes {
         }
     }
 
-    fn release_staging(&mut self, job: &mut Job) {
-        self.staged -= std::mem::take(&mut job.staging);
-    }
-
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    fn finish_into(&mut self, job: &Job, result: Result<(), HRESULT>, wakes: &mut Vec<usize>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                self.destinations.remove(dest);
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush_into(wakes);
             lane.sync_submitted_count();
         }
     }
 
+    #[cfg(test)]
+    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        let mut wakes = Vec::new();
+        self.finish_into(job, result, &mut wakes);
+        wake_status_addrs(&mut wakes);
+    }
+
     /// Moves a queue's enqueued commands (both COM-local and lane-buffered)
-    /// to the workers (on the title's Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// to the workers (on the title's Submit, or because the queue fills),
+    /// returning the number of commands submitted and collecting any
+    /// immediately-flushed status addresses into `wakes`.
+    fn submit_into(&mut self, id: u64, wakes: &mut Vec<usize>) -> usize {
         // Drain COM-local unsubmitted batch first so all 4,095 enqueue calls
         // amortize into this single `scheduler.lanes` acquisition!
         let drained_local = self.lanes.get(&id).map(|l| {
@@ -1571,7 +1619,7 @@ impl Lanes {
             }
         }
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -1583,7 +1631,7 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
@@ -1597,6 +1645,7 @@ impl Lanes {
                     .sort_by_key(|(_, r, ..)| std::cmp::Reverse(cost(r)));
             }
         };
+        let submitted = lane.unsubmitted.len();
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
@@ -1611,9 +1660,17 @@ impl Lanes {
             }
         }
         costliest_first(&mut lane.reads, batch);
-        lane.flush();
+        lane.flush_into(wakes);
         lane.sync_submitted_count();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        submitted
+    }
+
+    #[cfg(test)]
+    fn submit(&mut self, id: u64) {
+        let mut wakes = Vec::new();
+        let _ = self.submit_into(id, &mut wakes);
+        wake_status_addrs(&mut wakes);
     }
 }
 
@@ -1660,8 +1717,9 @@ impl Lane {
         })
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    /// Writes the status entries whose earlier reads have all finished, pushing
+    /// their addresses into `wakes` so `WakeByAddressAll` runs after `lanes` drops.
+    fn flush_into(&mut self, wakes: &mut Vec<usize>) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
             if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
@@ -1676,8 +1734,7 @@ impl Lane {
                 .next();
             let entry = status.entry();
             entry.store(first.unwrap_or(S_OK), Ordering::Release);
-            #[cfg(windows)]
-            wait_addr::wake_all((entry as *const AtomicI32).cast::<c_void>());
+            wakes.push((entry as *const AtomicI32) as usize);
             stats::status_written(status.submitted);
         }
     }
@@ -1836,6 +1893,11 @@ impl Request {
 /// A queued read request, holding a reference on its file source (if any) so
 /// releasing an `IDStorageFile` after enqueueing cannot free it while the
 /// request is still queued or running.
+/// Live count of `QueuedRequest`s whose destination is a title memory address
+/// (`address_destination().is_some()`). Maintained via RAII (`new`/`Drop`) so
+/// `destination_in_flight()` returns `false` lock-free when zero are active.
+static ACTIVE_ADDR_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
 struct QueuedRequest {
     request: Request,
 }
@@ -1844,6 +1906,9 @@ impl QueuedRequest {
     fn new(request: Request) -> Self {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
+        }
+        if request.address_destination().is_some() {
+            ACTIVE_ADDR_REQUESTS.fetch_add(1, Ordering::Release);
         }
         Self { request }
     }
@@ -1861,6 +1926,9 @@ impl QueuedRequest {
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
         self.release_file();
+        if self.request.address_destination().is_some() {
+            ACTIVE_ADDR_REQUESTS.fetch_sub(1, Ordering::Release);
+        }
     }
 }
 
@@ -1877,6 +1945,9 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    if ACTIVE_ADDR_REQUESTS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let Some(scheduler) = scheduler() else {
         return false;
     };
@@ -2027,8 +2098,12 @@ fn queue(this: QueueRef, command: Command) {
         let has_unsubmitted = !lane.unsubmitted.is_empty()
             || !lane.local.lock().unwrap_or_else(|e| e.into_inner()).commands.is_empty();
         if has_unsubmitted {
-            lanes.submit(id);
+            let mut wakes = Vec::new();
+            let _ = lanes.submit_into(id, &mut wakes);
+            drop(lanes);
+            wake_status_addrs(&mut wakes);
             scheduler.work.notify_all();
+            lanes = scheduler.lock();
             continue;
         }
         lanes = scheduler.wait_finished(lanes);
@@ -2051,13 +2126,16 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| {
-        l.unsubmitted.len() + l.local.lock().unwrap_or_else(|e| e.into_inner()).commands.len()
-    });
-    tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    if pending > 0 {
+    let mut wakes = Vec::new();
+    let submitted = {
+        let mut lanes = scheduler.lock();
+        lanes.submit_into(id, &mut wakes)
+    };
+    tracing::trace!(commands = submitted, "dstorage: submit");
+    wake_status_addrs(&mut wakes);
+    if submitted == 1 {
+        scheduler.work.notify_one();
+    } else if submitted > 1 {
         scheduler.work.notify_all();
     }
 }
