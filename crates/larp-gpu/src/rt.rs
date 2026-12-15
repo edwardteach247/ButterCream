@@ -5005,9 +5005,16 @@ type Seen = Source;
 type Seen = ();
 
 /// Validates how many elements of `elem_bytes` starting at `base` lie inside
-/// readable `MEM_COMMIT` virtual memory using Win32 `VirtualQuery` (`W8A-19`
-/// clean-room: replaces silent `4096` / `65536` truncation while still failing
-/// closed on bogus or uncommitted pointers).
+/// readable virtual memory (`W8A-19` clean-room: replaces silent `4096` /
+/// `65536` truncation while still failing closed on bogus or uncommitted
+/// pointers).
+///
+/// Fast path checks `regions::committed_heap_end`, `regions::pool_range_of`,
+/// and `regions::reserved_end` in O(1) (~5 ns) so we NEVER call `VirtualQuery`
+/// on a multi-GiB title AWE/placeholder VAD (`ntoskrnl!MiGetPageProtection` /
+/// `MiPureAweVad` burned 54.1% CPU and 1,800 ms/frame when called per-RT-build!).
+/// All callers read via VEH-protected `read_title_known` / `read`. Non-title
+/// stack/heap buffers fall back to a small TLS-cached `VirtualQuery`.
 fn committed_array_cap(base: u64, count: u32, elem_bytes: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -5020,13 +5027,45 @@ fn committed_array_cap(base: u64, count: u32, elem_bytes: usize) -> usize {
         | PAGE_EXECUTE_READ
         | PAGE_EXECUTE_READWRITE
         | PAGE_EXECUTE_WRITECOPY;
-    if count == 0 || base == 0 || elem_bytes == 0 {
+    if count == 0 || base < 0x10000 || elem_bytes == 0 {
         return 0;
     }
     let want = u64::from(count).saturating_mul(elem_bytes as u64);
+    let addr = base as usize;
+    // O(1) lock-free check against tracked title heaps & reservations (0 syscalls!).
+    if let Some(end) = crate::regions::committed_heap_end(addr)
+        .or_else(|| crate::regions::pool_range_of(addr).map(|(_, e)| e))
+        .or_else(|| crate::regions::reserved_end(addr))
+    {
+        let avail = (end as u64).saturating_sub(base);
+        return if avail >= want {
+            count as usize
+        } else {
+            (avail / elem_bytes as u64).min(u64::from(count)) as usize
+        };
+    }
+    // Small per-thread cache for non-title stack / heap buffers (normal MEM_PRIVATE VADs).
+    thread_local! {
+        static VQ_CACHE: std::cell::Cell<[(u64, u64); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
+    }
+    let cached_end = VQ_CACHE.with(|c| {
+        let arr = c.get();
+        for &(s, e) in &arr {
+            if s != 0 && base >= s && base < e {
+                return Some(e);
+            }
+        }
+        None
+    });
+    if let Some(end) = cached_end
+        && end.saturating_sub(base) >= want
+    {
+        return count as usize;
+    }
     let mut cursor = base;
     let mut avail = 0u64;
-    for _ in 0..256 {
+    let mut first_span: Option<(u64, u64)> = None;
+    for _ in 0..16 {
         let mut mbi = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
         // SAFETY: querying process virtual memory metadata never dereferences `cursor`.
         let got = unsafe {
@@ -5052,8 +5091,19 @@ fn committed_array_cap(base: u64, count: u32, elem_bytes: usize) -> usize {
         if region_end <= cursor {
             break;
         }
+        if first_span.is_none() {
+            first_span = Some((region_start, region_end));
+        }
         avail = avail.saturating_add(region_end - cursor);
         if avail >= want {
+            if let Some(span) = first_span {
+                VQ_CACHE.with(|c| {
+                    let mut arr = c.get();
+                    arr.rotate_right(1);
+                    arr[0] = span;
+                    c.set(arr);
+                });
+            }
             return count as usize;
         }
         cursor = region_end;

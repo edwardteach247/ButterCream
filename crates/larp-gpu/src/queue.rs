@@ -1257,8 +1257,8 @@ fn submit_cut(this: This, lists: &[This]) {
     });
     let split_held = if first < lists.len() && crate::copyback::buffers::whole_enabled() {
         let head_has_lists =
-            first > 0 && lists[..first].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
-        let tail_has_lists = lists[first..].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+            first > 0 && lists[..first].iter().any(|&l| crate::list::has_any_host_lists(l));
+        let tail_has_lists = lists[first..].iter().any(|&l| crate::list::has_any_host_lists(l));
         if head_has_lists && tail_has_lists {
             let held = std::sync::Arc::new(crate::copyback::buffers::Held::default());
             for &l in &lists[..first] {
@@ -1300,7 +1300,7 @@ fn submit_cut(this: This, lists: &[This]) {
     // the present runs what the queues still hold before it shows anything.
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
-        let parts = crate::list::detach_parts(&lists[first..]);
+        let mut parts = crate::list::detach_parts(&lists[first..]);
         if crate::copyback::buffers::whole_enabled() {
             let last_nonempty = parts.iter().rposition(|(_, taken, _)| !taken.is_empty());
             let nonempty_parts = parts.iter().filter(|(_, taken, _)| !taken.is_empty()).count();
@@ -1308,9 +1308,10 @@ fn submit_cut(this: This, lists: &[This]) {
                 (nonempty_parts >= 2).then(|| std::sync::Arc::new(crate::copyback::buffers::Held::default()))
             });
             if let (Some(held), Some(last_idx)) = (held, last_nonempty) {
-                for (idx, (_, taken, _)) in parts.iter().enumerate() {
-                    for d in taken {
-                        d.host().hold_readbacks(std::sync::Arc::clone(&held), idx == last_idx);
+                for (idx, (_, taken, _)) in parts.iter_mut().enumerate() {
+                    let part_is_last = idx == last_idx;
+                    for d in taken.iter_mut() {
+                        d.hold_readbacks(std::sync::Arc::clone(&held), part_is_last);
                     }
                 }
             }

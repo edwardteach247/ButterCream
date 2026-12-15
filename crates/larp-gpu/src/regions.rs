@@ -860,6 +860,19 @@ fn coherent(base: usize, len: usize, protect: u32) {
 /// one of them: a read outside a live allocation commits its page.
 static COMMITTED: RangeSet<HEAP_INLINE> = RangeSet::new();
 
+/// Every top-level title reservation (`XMemVirtualAlloc`, including AWE /
+/// placeholder pools), so O(1) bounds checks (`rt::committed_array_cap`) never
+/// call `VirtualQuery` on an AWE VAD (`ntoskrnl!MiGetPageProtection` /
+/// `MiPureAweVad`, which walked millions of PTEs under the kernel VAD lock).
+static ALL_RESERVED: RangeSet<64> = RangeSet::new();
+
+/// If `at` lies inside any tracked title reservation, returns the end of that
+/// reservation in O(1) without calling `VirtualQuery`.
+#[inline]
+pub(crate) fn reserved_end(at: usize) -> Option<usize> {
+    ALL_RESERVED.end_at(at)
+}
+
 /// Whether all of `[at, at + len)` lies in one of the title's heaps
 /// committed at their reservation; a `len` of 0 asks about the byte at
 /// `at`.
@@ -1834,6 +1847,9 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     wc_heap(base, len, kind, flags, protect);
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect, title_placed);
+    if !title_placed {
+        ALL_RESERVED.add(base, len);
+    }
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     let end = base.saturating_add(len);
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
