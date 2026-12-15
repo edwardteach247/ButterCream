@@ -2,9 +2,11 @@
 //! and its backing Heap 2 WC slab (`P6D`, adapted from ReVIctory `c6f7cbb`/`70624b8`).
 //!
 //! Policy (`LARP_RT_BVH_HEAP_MB`):
-//! - Unset / `"0"` / `"off"` / `"false"` / `"500"`: **default OFF** (no-op; zero
-//!   bytes patched, keeping stock 500 MiB Series X / 250 MiB Series S so 12 GB
-//!   GPUs pay zero extra Heap 2 WC commit overhead).
+//! - Unset: auto-scales on `>=16 GiB` VRAM + `>=32 GiB` RAM hosts (`1024 MiB`
+//!   for 16–23 GiB, `1536 MiB` for `>=24 GiB`), staying at stock 500 MiB Series X
+//!   / 250 MiB Series S on `<=12 GiB` GPUs to avoid extra Heap 2 WC commit overhead.
+//! - `"0"` / `"off"` / `"false"` / `"500"`: explicitly disabled (no-op; zero
+//!   bytes patched).
 //! - Explicit `501..=1536` (MiB): expands `RtBvhHeap` to the requested size and
 //!   grows Heap 2 WC by the exact same `delta = target_mb - 500` MiB, preserving
 //!   all non-BVH Heap 2 headroom. Recommended for 16+ GB GPUs / 32+ GB RAM.

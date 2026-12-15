@@ -195,7 +195,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_GEOMETRY_CHUNK_MB",
     "LARP_RT_BUILD_QUEUE",
     "LARP_RT_FAST_TRACE",
-    "LARP_OWNED",
     "LARP_KEPT_MIPS_MB",
     "LARP_COMPILER_GUARD",
     "LARP_BORDERLESS_SHORT",
@@ -217,7 +216,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TREE_LOD_SYNC",
     "LARP_EXPOSURE_READ_SYNC",
     "LARP_EXPOSURE_READ_LOG",
-    "LARP_GAME_LANGUAGE",
     "LARP_MOUSE_THREAD",
     "LARP_PAD_MERGE",
     "LARP_DRAW_SCALE",
@@ -231,27 +229,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DIRECT_BUFFERS_HOST",
     "LARP_DIRECT_SRV_ALIGN",
     "LARP_CACHE_KEY_RV",
-    "LARP_AMBIENT",
     "LARP_AMBIENT_DIFFUSE",
-    "LARP_AMBIENT_AIR",
-    "LARP_AMBIENT_ALPHA",
-    "LARP_AMBIENT_SPECULAR",
     "LARP_AMBIENT_GLOSS",
     "LARP_RED_SCRUB",
-    "LARP_RT_OFF_FOG",
-    "LARP_RT_OFF_SKY_GATHER",
-    "LARP_MIP_BIAS",
-    "LARP_VRAM_BREAKDOWN",
-    "LARP_FG_MIDFRAME",
-    "LARP_STALL_WATCH",
-    "LARP_SAFE_MODE",
     "LARP_SAFE_STRICT",
-    "LARP_F10_STAGED",
     "LARP_MENU_INPUT_HOLD",
-    "LARP_OWNED",
-    "LARP_FSR_RR",
-    "LARP_WRONGGPU",
-    "LARP_NR",
     "LARP_DS_HID",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_BT_HAPTICS",
@@ -263,9 +245,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEYBOARD_LAYOUT",
     "LARP_GAMEPAD_HIDE_CURSOR",
     "LARP_SCOPE_ZOOM",
-    "LARP_NATIVE_MINIGAME_POINTING",
-    "LARP_KEY_QUARANTINE",
-    "LARP_UI_MOUSE",
     "LARP_PANEL_STYLE",
     "LARP_PANEL_CORNER",
     "LARP_PANEL_OPACITY",
@@ -275,7 +254,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_SMALL_DETAIL",
     "LARP_LAUNCHER_SYNC",
     "LARP_RR",
-    "LARP_RR_FRESH_FRAMES",
     "LARP_WRONGGPU_SR",
     "LARP_DLSSG",
     "LARP_XESS_UNLOCK",
@@ -307,6 +285,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_PRESET",
     "LARP_CLZERO_PTR_LOOP",
     "LARP_THIN_FAR",
+    "LARP_LOOSE_WINDOW_KB",
+    "LARP_PROACTIVE_WAKE",
+    "LARP_GPU_DETILE",
+    "LARP_SLOW_SUBMIT_MS",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
@@ -632,6 +614,7 @@ struct Parts {
     driver: Option<u32>,
     blackwell: bool,
     sm_6_10: bool,
+    dxr12_ser: bool,
     samplers: Vec<u8>,
     modules: [Vec<u8>; 2],
     env: Vec<(Vec<u8>, Vec<u8>)>,
@@ -648,7 +631,7 @@ impl Parts {
         part(&self.dir);
         part(&self.exe);
         part(&self.translation);
-        part(&[u8::from(self.diagnostics), u8::from(self.sm_6_10)]);
+        part(&[u8::from(self.diagnostics), u8::from(self.sm_6_10), u8::from(self.dxr12_ser)]);
         part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
@@ -685,6 +668,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         sm_6_10: crate::shader_replace::triangle_positions_supported(),
+        dxr12_ser: crate::shader_replace::dxr12_ser_supported(),
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
         env: blob_env(std::env::vars_os()),
@@ -848,9 +832,20 @@ mod tests {
         assert!(!affects_blobs(OsStr::new("LARP_UPSCALER_SCALE")));
         assert!(!affects_blobs(OsStr::new("LARP_PERF_OVERLAY")));
         assert!(!affects_blobs(OsStr::new("LARP_OVERLAY_THEME")));
+        assert!(!affects_blobs(OsStr::new("LARP_LOOSE_WINDOW_KB")));
+        assert!(!affects_blobs(OsStr::new("LARP_PROACTIVE_WAKE")));
+        assert!(!affects_blobs(OsStr::new("LARP_GPU_DETILE")));
         assert!(affects_blobs(OsStr::new("LARP_GLOBAL_ROOT_SIG")));
         assert!(affects_blobs(OsStr::new("LARP_DISTANT_RT_SHADOWS")));
         assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
+    }
+
+    #[test]
+    fn runtime_only_has_no_duplicate_keys() {
+        let mut seen = std::collections::HashSet::with_capacity(RUNTIME_ONLY.len());
+        for &key in RUNTIME_ONLY {
+            assert!(seen.insert(key), "duplicate key in manifest::RUNTIME_ONLY: {key}");
+        }
     }
 }

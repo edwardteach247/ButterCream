@@ -320,6 +320,11 @@ pub(crate) fn triangle_positions_supported() -> bool {
     TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
 }
 
+/// Whether the host device reports shader model 6.9 / DXR 1.2 SER support.
+pub(crate) fn dxr12_ser_supported() -> bool {
+    DXR12_SER.get().copied().unwrap_or(false)
+}
+
 /// Content identity of the replacement shader folder for `pipeline::manifest`.
 pub(crate) fn identity() -> [u8; 32] {
     if let Some(id) = READ_IDENTITY.get() {

@@ -1306,8 +1306,8 @@ impl Guards {
 }
 
 /// How long a block the title writes again soon after it was guarded is
-/// left open (`LARP_GUARD_HOT=<ms>`; 20 under Wine unless set, off
-/// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
+/// left open (`LARP_GUARD_HOT=<ms>`; 20 ms default outside unit tests, `0`: off).
+/// Ported from the Darner fork (`DARNER_GUARD_HOT`,
 /// commit de5c6f678): a write fault that opens a block within that time of
 /// its guarding makes it rest that long unguarded. Meanwhile every
 /// guarding of a range holding it reports it written (it is not clean), so

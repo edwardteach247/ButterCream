@@ -930,10 +930,11 @@ pub extern "system" fn SetThreadGroupAffinity(
 /// What `LARP_PRIORITY_BOOST` asks for about the title's
 /// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
 /// the whole process at startup, so the layer's threads lose it too):
-/// - unset/`0`: passed on as asked (default);
-/// - `report`: counted and logged, passed on as asked;
-/// - `keep`: calls asking to disable priority boost are answered done without
-///   calling Windows, keeping wake boost on; calls asking it on pass through.
+/// - unset/`keep`/`1`/`on`: calls asking to disable priority boost are answered
+///   done without calling Windows, keeping wake boost on (default); calls asking
+///   it on pass through;
+/// - `0`/`off`: passed on as asked;
+/// - `report`: counted and logged, passed on as asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Boost {
     Off,

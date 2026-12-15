@@ -6764,9 +6764,10 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::host::retire_release(0, shadow);
     }
     if take.is_some() {
+        let lookback = loose_range_lookback();
         let windows = {
             let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-            loose.range((start.saturating_sub(WINDOW), 0)..(end, 0)).filter(|(k, _)| k.0 + k.1 > start).count()
+            loose.range((start.saturating_sub(lookback), 0)..(end, 0)).filter(|(k, _)| k.0 + k.1 > start).count()
         };
         for _ in 0..windows {
             crate::regions::refused(crate::regions::Refused::WindowBefore, start as usize, len as usize);
@@ -8568,8 +8569,9 @@ pub(crate) fn existing_copies_with(
     };
     // Check loose windows only when at least one window is alive (0 in steady-state gameplay).
     if LOOSE_COUNT.load(Ordering::Acquire) > 0 {
+        let lookback = loose_range_lookback();
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        for (k, s) in loose.range((address.saturating_sub(WINDOW), 0)..(end, 0)) {
+        for (k, s) in loose.range((address.saturating_sub(lookback), 0)..(end, 0)) {
             if k.0 + k.1 <= address {
                 continue;
             }
@@ -9898,19 +9900,17 @@ fn missed<M: std::ops::Deref<Target = BuffersTable>>(map: M, address: u64, end: 
 /// battle-tested `WINDOW_LOW_VRAM`, cutting per-window over-allocation 4x without
 /// 256 KiB overlap thrash; override via `LARP_LOOSE_WINDOW_KB`, `256..=4096`).
 const WINDOW: u64 = 1 << 20;
-const WINDOW_LOW_VRAM: u64 = 1 << 20;
+
+fn parse_loose_window_grid(raw: Option<&str>) -> u64 {
+    if let Some(kb) = raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return (kb.clamp(256, 4096).next_power_of_two()) << 10;
+    }
+    WINDOW
+}
 
 fn loose_window_grid() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *GRID.get_or_init(|| {
-        if let Some(kb) = std::env::var("LARP_LOOSE_WINDOW_KB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-        {
-            return (kb.clamp(256, 4096).next_power_of_two()) << 10;
-        }
-        if crate::cardmem::low_vram() { WINDOW_LOW_VRAM } else { WINDOW }
-    })
+    *GRID.get_or_init(|| parse_loose_window_grid(std::env::var("LARP_LOOSE_WINDOW_KB").ok().as_deref()))
 }
 
 /// The window (start, bytes) of title memory for an ask of `[address,
@@ -9952,6 +9952,15 @@ static LOOSE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// Monotonic generation bumped on every [`LOOSE`] insert or removal so
 /// `BARRIER_COPY_CACHE` stays active even when loose windows exist.
 static LOOSE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Largest loose window byte length ever inserted into [`LOOSE`], so range
+/// queries never miss overlapping windows when `LARP_LOOSE_WINDOW_KB > 1024`
+/// or a single request spanned multiple grid blocks (V2-Bug #001).
+static LOOSE_MAX_LEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn loose_range_lookback() -> u64 {
+    LOOSE_MAX_LEN.load(Ordering::Acquire).max(loose_window_grid())
+}
 
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
@@ -10037,6 +10046,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
         note(&fresh);
         map.insert((start, len), fresh.clone());
+        LOOSE_MAX_LEN.fetch_max(len, Ordering::Release);
         LOOSE_COUNT.store(map.len(), Ordering::Release);
         LOOSE_GEN.fetch_add(1, Ordering::Release);
         crate::descriptor::stage::changed(start, start + len);
@@ -10105,6 +10115,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     note(&fresh);
     crate::cardmem::placeline::note(&fresh);
     map.insert((start, len), fresh.clone());
+    LOOSE_MAX_LEN.fetch_max(len, Ordering::Release);
     LOOSE_COUNT.store(map.len(), Ordering::Release);
     LOOSE_GEN.fetch_add(1, Ordering::Release);
     crate::descriptor::stage::changed(start, start + len);
@@ -11514,5 +11525,40 @@ mod shadow_dir_tests {
         // Second pass on identical bytes writes zero.
         let w2 = unsafe { super::diff_copy_wb(dst.as_mut_ptr(), &src) };
         assert_eq!(w2, 0);
+    }
+
+    #[test]
+    fn loose_window_range_lookback_catches_4mib_and_multigrid_windows() {
+        // V2-Bug #001: a 4 MiB loose window (e.g. LARP_LOOSE_WINDOW_KB=4096)
+        // or multi-grid spanning window starting >1 MiB below a queried address
+        // must still be matched by the BTreeMap range lookback.
+        let win_start: u64 = 0x1000_0000;
+        let win_len: u64 = 4 << 20; // 4 MiB
+        let query_addr: u64 = win_start + (3 << 20); // +3 MiB inside the 4 MiB window
+        let query_end: u64 = query_addr + 0x1000;
+
+        let mut map: std::collections::BTreeMap<(u64, u64), u64> = std::collections::BTreeMap::new();
+        map.insert((win_start, win_len), 1);
+
+        // Old 1 MiB hardcoded WINDOW lookback misses this window completely!
+        let old_hits = map
+            .range((query_addr.saturating_sub(super::WINDOW), 0)..(query_end, 0))
+            .filter(|(k, _)| k.0 + k.1 > query_addr)
+            .count();
+        assert_eq!(old_hits, 0);
+
+        // Verify LARP_LOOSE_WINDOW_KB=4096 parser produces 4 MiB and finds the window cleanly.
+        let grid_4m = super::parse_loose_window_grid(Some("4096"));
+        assert_eq!(grid_4m, 4 << 20);
+        let lookback = win_len.max(grid_4m);
+        let new_hits = map
+            .range((query_addr.saturating_sub(lookback), 0)..(query_end, 0))
+            .filter(|(k, _)| k.0 + k.1 > query_addr)
+            .count();
+        assert_eq!(new_hits, 1);
+
+        // Also verify LOOSE_MAX_LEN updates loose_range_lookback().
+        super::LOOSE_MAX_LEN.fetch_max(win_len, Ordering::Release);
+        assert!(super::loose_range_lookback() >= win_len);
     }
 }

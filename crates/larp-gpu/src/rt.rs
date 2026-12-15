@@ -5444,20 +5444,28 @@ fn record_jobs(
         });
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
-    // level's instance array.
+    // level's instance array (skipped when SM 6.10 Position Fetch or slim mode doesn't read copies: V2-Bug #006).
+    let write_array = crate::shader_replace::positions_read()
+        && !crate::posfetch::skip_copies()
+        && !slim::skip_positions();
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
     let mut pool_barriered = false;
     let mut seen_arrays: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
-        if job.top {
+        if job.top && write_array {
             job.array = instance_array(job);
         }
         let Some((source, bias)) = job.instances else { continue };
-        let Some(array) = job.array.clone() else {
-            // No room for its instance array: the top level gets no host structure.
-            continue;
+        let array = if write_array {
+            let Some(array) = job.array.clone() else {
+                // No room for its instance array: the top level gets no host structure.
+                continue;
+            };
+            Some(array)
+        } else {
+            None
         };
         let Some((out, mut recycle, init_state)) = take_transient_rt_io(u64::from(job.count) * 64, "ray tracing instances")
         else {
@@ -5498,13 +5506,18 @@ fn record_jobs(
         if compute {
             defer_list.note_rt_write();
         }
-        l.hold(Box::new(array.clone()));
+        if let Some(ref arr) = array {
+            l.hold(Box::new(arr.clone()));
+        }
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
-        let array_gpu = ready.copies.gpu + array.at;
+        let array_gpu = match &array {
+            Some(arr) => ready.copies.gpu + arr.at,
+            None => ready.copies.gpu,
+        };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, (table.len() / 2) as u32, bias, u32::from(write_array)];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -5518,30 +5531,34 @@ fn record_jobs(
             // The array may be written again in place: barrier once before the
             // batch (or if the exact same array offset is rewritten in this call)
             // so distinct TLAS instance passes can overlap on the GPU.
-            if !pool_barriered || seen_arrays.contains(&array.at) {
-                if enhanced_barriers() {
-                    rt_buffer_barriers(
-                        l,
-                        &[RawBufferBarrier::new(
-                            &ready.copies._pool,
-                            [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                            [
-                                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                            ],
-                        )],
-                    );
-                } else {
-                    l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            if let Some(ref arr) = array {
+                if !pool_barriered || seen_arrays.contains(&arr.at) {
+                    if enhanced_barriers() {
+                        rt_buffer_barriers(
+                            l,
+                            &[RawBufferBarrier::new(
+                                &ready.copies._pool,
+                                [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                                [
+                                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                                        | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                ],
+                            )],
+                        );
+                    } else {
+                        l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                    }
+                    pool_barriered = true;
                 }
-                pool_barriered = true;
+                seen_arrays.push(arr.at);
             }
-            seen_arrays.push(array.at);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
-        POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+        if write_array {
+            POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
+        }
         passes = true;
         tables.push((k, out.clone(), holds, ranges));
         written.push((out, recycle));
@@ -5549,7 +5566,9 @@ fn record_jobs(
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
         barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
+        if write_array {
+            barriers.push(uav_barrier_for(&ready.copies._pool));
+        }
         barriers.extend(written.iter().map(|(w, _)| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -5674,7 +5693,7 @@ fn record_jobs(
         let mut batch_map = all_blocked.then(map);
         for (k, job) in jobs.iter_mut().enumerate() {
             let instances = tables.iter().find(|t| t.0 == k);
-            if job.top && job.count > 0 && job.array.is_none() {
+            if job.top && write_array && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
                 if let Some(bm) = batch_map.as_mut() {
                     if let Some(old) = bm.as_mut().and_then(|m| gone(m, job.dest)) {
@@ -7233,7 +7252,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint write_array; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
@@ -7270,7 +7289,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         if (found) {
             d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
+            if (write_array != 0u) copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -7282,7 +7301,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb.Store4(64u * i + 16u, d1);
     outb.Store4(64u * i + 32u, d2);
     outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
+    if (write_array != 0u) arrayb.Store(4u * i, copy);
 }
 ";
 
