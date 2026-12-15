@@ -397,6 +397,10 @@ fn mirror_now_ref(handle: &u64) {
     mirror_now(*handle);
 }
 
+fn remake_drain_ref(handle: &u64) {
+    remake(*handle, host::By::Drain);
+}
+
 /// 2-phase batch-resolved equivalent of calling [`mirror_now`] on every
 /// handle in `handles` (`Host::texture_drain`, `17A-2`):
 /// - Step 0: claims each registry-texture slot with `BATCH_PENDING` under its
@@ -407,16 +411,37 @@ fn mirror_now_ref(handle: &u64) {
 ///   publication in parallel via `host::run_parallel_slice` with zero
 ///   `REGISTRY` / `HELD` locks.
 pub(crate) fn mirror_batch(handles: &[u64]) {
+    mirror_batch_inner(handles, false);
+}
+
+/// Forced-remake counterpart of [`mirror_batch`] (`again = true`) for
+/// `finish_mips_slots`: batches mip-handle descriptor refreshes under one
+/// `REGISTRY` + `HELD` lock and parallel lock-free `CreateSRV` writes.
+pub(crate) fn remake_batch(handles: &[u64]) {
+    mirror_batch_inner(handles, true);
+}
+
+fn mirror_batch_inner(handles: &[u64], again: bool) {
     if handles.is_empty() {
         return;
     }
     if !batch_mirrors_enabled() || handles.len() < 8 {
-        if handles.len() >= 256 {
-            crate::host::run_parallel_slice(handles, mirror_now_ref);
+        if handles.len() >= 64 {
+            if again {
+                crate::host::run_parallel_slice(handles, remake_drain_ref);
+            } else {
+                crate::host::run_parallel_slice(handles, mirror_now_ref);
+            }
         } else {
             let _retire_batch = (handles.len() >= 8).then(host::batch_retire_guard);
-            for &handle in handles {
-                mirror_now(handle);
+            if again {
+                for &handle in handles {
+                    remake(handle, host::By::Drain);
+                }
+            } else {
+                for &handle in handles {
+                    mirror_now(handle);
+                }
             }
         }
         return;
@@ -477,7 +502,7 @@ pub(crate) fn mirror_batch(handles: &[u64]) {
         let Some(host_ref) = host_opt.as_ref() else {
             continue;
         };
-        match host_ref.try_claim_batch_mirror(index, handle) {
+        match host_ref.try_claim_batch_mirror(index, handle, again) {
             host::BatchClaim::Skip => {}
             host::BatchClaim::Reverted => reverted.push(handle),
             host::BatchClaim::Fallback => fallback.push(handle),
@@ -542,11 +567,21 @@ pub(crate) fn mirror_batch(handles: &[u64]) {
     // Step 3: rare non-registry / buffer / null / uninitialized fallback slots.
     if !fallback.is_empty() {
         if fallback.len() >= 64 {
-            crate::host::run_parallel_slice(&fallback, mirror_now_ref);
+            if again {
+                crate::host::run_parallel_slice(&fallback, remake_drain_ref);
+            } else {
+                crate::host::run_parallel_slice(&fallback, mirror_now_ref);
+            }
         } else {
             let _retire_batch = (fallback.len() >= 8).then(host::batch_retire_guard);
-            for handle in fallback {
-                mirror_now(handle);
+            if again {
+                for handle in fallback {
+                    remake(handle, host::By::Drain);
+                }
+            } else {
+                for handle in fallback {
+                    mirror_now(handle);
+                }
             }
         }
     }

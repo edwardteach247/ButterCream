@@ -3620,10 +3620,12 @@ impl HostHeap {
         Some(view)
     }
 
-    /// Step 0 of `descriptor::mirror_batch` (`17A-2`): briefly locks
-    /// `made_locks[stripe]` to verify the slot's record and claim exclusive
-    /// ownership via `BATCH_PENDING` for registry texture views.
-    pub(super) fn try_claim_batch_mirror(&self, index: u32, handle: u64) -> BatchClaim {
+    /// Step 0 of `descriptor::mirror_batch` / `remake_batch` (`17A-2`): briefly
+    /// locks `made_locks[stripe]` to verify the slot's record and claim exclusive
+    /// ownership via `BATCH_PENDING` for registry texture views. When `again` is
+    /// true (`remake_batch`), skips the `prev_made == key` early return so
+    /// mip-handle upgrades refresh slots whose descriptor key is unchanged.
+    pub(super) fn try_claim_batch_mirror(&self, index: u32, handle: u64, again: bool) -> BatchClaim {
         if self.sampler || index >= self.count {
             return BatchClaim::Fallback;
         }
@@ -3631,6 +3633,9 @@ impl HostHeap {
         {
             use std::sync::atomic::Ordering::Relaxed;
             DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
+            if again {
+                super::RECORDS[super::REMADE].fetch_add(1, Relaxed);
+            }
         }
         let stripe = &self.made_locks[made_stripe(index)].0;
         let _guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -3646,19 +3651,19 @@ impl HostHeap {
             .get(reg_word)
             .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
         if tag != VIEW_TAG {
-            if !was_reg_tex && prev_made == 0 && Self::copy_run_fast_enabled() {
+            if !again && !was_reg_tex && prev_made == 0 && Self::copy_run_fast_enabled() {
                 return BatchClaim::Skip;
             }
             return BatchClaim::Fallback;
         }
         let key = u64::from(generation) << 32 | u64::from(i);
-        if prev_made == key && prev_made != 0 && super::key_never_expires(i, generation) {
+        if !again && prev_made == key && prev_made != 0 && super::key_never_expires(i, generation) {
             return if was_reg_tex { BatchClaim::Reverted } else { BatchClaim::Skip };
         }
         let Some(view) = view_at(i, generation) else {
             return BatchClaim::Fallback;
         };
-        if prev_made == key {
+        if !again && prev_made == key {
             return if was_reg_tex { BatchClaim::Reverted } else { BatchClaim::Skip };
         }
         if !crate::texevents::takes(&view) {

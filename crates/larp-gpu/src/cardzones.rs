@@ -293,6 +293,12 @@ impl OnList {
         self.marks.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether this list has any recorded timestamp marks (`key != 0`).
+    #[inline]
+    pub(crate) fn has_key(&self) -> bool {
+        self.key.load(Ordering::Relaxed) != 0
+    }
+
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
         if !on() && self.key.load(Ordering::Relaxed) == 0 {
