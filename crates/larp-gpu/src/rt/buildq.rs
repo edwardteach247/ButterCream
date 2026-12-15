@@ -797,16 +797,21 @@ fn retire(q: &Queue) {
         return;
     }
     let mut reap = crate::host::DeferredReap::default();
-    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut recycled = Vec::with_capacity(ran.len());
     for (_, IdleList(mut list)) in ran {
         crate::cardzones::landed(crate::queues::COMPUTE, &list, crate::cardzones::Sending::default());
         list.run_writes();
         list.release_owned(&mut reap);
-        if idle.len() < IDLE_MOST {
-            idle.push(IdleList(list));
+        recycled.push(IdleList(list));
+    }
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for item in recycled {
+            if idle.len() < IDLE_MOST {
+                idle.push(item);
+            }
         }
     }
-    drop(idle);
     reap.flush();
 }
 

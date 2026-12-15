@@ -242,6 +242,9 @@ pub(crate) struct Host {
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
     waited: Mutex<[u64; 2]>,
+    /// Lock-free atomic mirror of `waited` (updated under `waited` lock) for
+    /// fast `flies_above` / `flights_lazy` short-circuiting.
+    waited_atomic: [std::sync::atomic::AtomicU64; 2],
     /// Per host queue, the other queue's fence value the title's waits put
     /// its work behind, the highest so far ([`Host::title_ordered`]).
     ordered: [std::sync::atomic::AtomicU64; 2],
@@ -523,6 +526,7 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
 static REAP_SMALL_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn try_reap_finished_small_and_copy_lists() {
+    let _zone = larp_tracy::zone!("land: reap small/copy");
     if REAP_SMALL_BUSY.swap(true, Ordering::Acquire) {
         return;
     }
@@ -3608,6 +3612,9 @@ struct PresentsAhead {
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 static PRESENTS_FLYING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Submission number of the oldest unlanded present (`u64::MAX` when empty),
+/// letting `presents_landed` skip ~96% of `PRESENTS_AHEAD` mutex locks.
+static PRESENTS_FRONT_SUB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 /// Highest `crate::frame::current()` whose present submission has landed on the GPU
 /// (used by fence-guarded ring allocators such as the 32 MiB MDEI ring!).
 static LAST_LANDED_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3635,12 +3642,13 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
     p.flying.push_back((flown, frame, std::time::Instant::now()));
+    PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
-    if PRESENTS_FLYING.load(Ordering::Acquire) == 0 {
+    if last < PRESENTS_FRONT_SUB.load(Ordering::Acquire) {
         return;
     }
     let mut p = presents_ahead();
@@ -3658,6 +3666,7 @@ fn presents_landed(last: u64) {
     if max_frame > 0 {
         LAST_LANDED_FRAME.fetch_max(max_frame, Ordering::Release);
     }
+    PRESENTS_FRONT_SUB.store(p.flying.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     PRESENTS_FLYING.store(p.flying.len(), Ordering::Release);
 }
 
@@ -4327,6 +4336,7 @@ fn create() -> windows::core::Result<Host> {
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
+            waited_atomic: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
@@ -8873,6 +8883,72 @@ fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
 /// put `t` behind, [`Host::title_ordered`]). With `LARP_FINE_TOUCH_FENCES=1`,
 /// returns the highest conflicting per-group fence watermark strictly above
 /// `floor` instead of escalating to `flight.fence`.
+/// Lazy reverse-scan counterpart of [`across`]: inspects flights newest-to-oldest
+/// and stops before materializing `FlightTouch::Later` (`Touch::of`) on any older
+/// flight whose fence is already `<= shared.max(latest).max(waited)`.
+fn across_lazy(
+    queue: usize,
+    t: &Touch,
+    flights: &[&Flight],
+    waited: u64,
+    floor: u64,
+) -> (u64, Option<(u64, [u32; 2])>) {
+    let fine = fine_touch_fences_enabled();
+    let mut shared = 0u64;
+    let mut pairs = [0u64; 3];
+    let (mut latest, mut found) = (0u64, [0u32; 2]);
+    let min_needed = if cfg!(feature = "diagnostics") { 0 } else { waited };
+    for (rev_idx, &flight) in flights.iter().rev().enumerate() {
+        let fence = flight.fence;
+        if !cfg!(feature = "diagnostics") && fence <= shared.max(latest).max(min_needed) {
+            break;
+        }
+        let Some(other) = flight.touch_ref() else {
+            shared = shared.max(fence);
+            if !cfg!(feature = "diagnostics") {
+                break;
+            }
+            continue;
+        };
+        if fine {
+            let (mark, s) = t.meet_above_detail(other, floor);
+            if let Some(m) = mark {
+                shared = shared.max(m.min(fence));
+            }
+            for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
+                *n += u64::from(on);
+            }
+        } else {
+            let s = meet(t, other);
+            if s.order {
+                shared = shared.max(fence);
+            }
+            for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
+                *n += u64::from(on);
+            }
+        }
+        if fence > waited {
+            if rev_idx == 0 {
+                let n = untold(t, other);
+                if n > 0 {
+                    latest = latest.max(fence);
+                    found[0] = n;
+                }
+            }
+            if cfg!(feature = "diagnostics") || fence > latest {
+                let n = bracketed(t, other, floor);
+                if n > 0 {
+                    latest = latest.max(fence);
+                    found[1] += n;
+                }
+            }
+        }
+    }
+    crate::queues::unordered(queue, pairs);
+    (shared, (latest > 0).then_some((latest, found)))
+}
+
+#[allow(dead_code)]
 fn across(
     queue: usize,
     t: &Touch,
@@ -14058,7 +14134,7 @@ impl Host {
             let any_ready = drained.uploads.iter().any(|u| u.hosted.ready());
             let use_upload_q = !any_ready && self.upload_queue().is_some();
             if any_ready {
-                self.graphics_send_mode(crate::queues::SEND_EVENT_TEXTURES, pre.is_some(), |_| false);
+                self.graphics_send_all(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
             } else if !use_upload_q && pre.is_none() {
                 self.sends_made.store(true, Ordering::Relaxed);
             }
@@ -14555,7 +14631,7 @@ impl Host {
             self.submit_upload_list(number, batch.cmd);
         } else {
             if batch.needs_compute_wait {
-                self.graphics_send_mode(crate::queues::SEND_MIP_HANDLES, pre.is_some(), |_| false);
+                self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
             } else if pre.is_none() {
                 self.sends_made.store(true, Ordering::Relaxed);
             }
@@ -14785,7 +14861,7 @@ impl Host {
         });
         let use_upload_q = !needs_compute_wait && self.upload_queue().is_some();
         if needs_compute_wait {
-            self.graphics_send_mode(crate::queues::SEND_MIP_HANDLES, pre.is_some(), |_| false);
+            self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
         } else if !use_upload_q && pre.is_none() {
             self.sends_made.store(true, Ordering::Relaxed);
         }
@@ -15235,7 +15311,7 @@ impl Host {
             }
         }
         if any_bindless {
-            self.graphics_send_mode(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some(), |_| false);
+            self.graphics_send_all(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some());
         } else {
             let any_run_names = pre.is_none()
                 && runs.iter().any(|r| {
@@ -15603,23 +15679,28 @@ impl Host {
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
         let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
+            .flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
+                let mut latest = 0u64;
                 let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
-                            t.iter_held()
-                                .chain(t.reads.keys().copied())
-                                .chain(t.writes.keys().copied())
-                                .chain(t.steps.keys().copied())
-                                .chain(t.card.iter().copied()),
-                        ),
-                        _ => named = None,
+                for &flight in flights {
+                    if flight.fence <= waited {
+                        continue;
+                    }
+                    latest = flight.fence;
+                    if let Some(n) = named.as_mut() {
+                        match flight.touch_ref() {
+                            Some(t) => n.extend(
+                                t.iter_held()
+                                    .chain(t.reads.keys().copied())
+                                    .chain(t.writes.keys().copied())
+                                    .chain(t.steps.keys().copied())
+                                    .chain(t.card.iter().copied()),
+                            ),
+                            None => named = None,
+                        }
                     }
                 }
-                Some((latest, named))
+                (latest > 0).then_some((latest, named))
             })
             .flatten();
         // With the relay: the order of the queue is held from here until
@@ -16684,7 +16765,6 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             presents_landed(last);
         }
-        crate::rt::buildq::retire_completed();
         self.log_messages();
         {
             let mut line = line();
@@ -16760,6 +16840,7 @@ impl Host {
         if last > 0 {
             bury(last);
         }
+        crate::rt::buildq::retire_completed();
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -16896,6 +16977,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
+        self.waited_atomic[queue].store(value, Ordering::Release);
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -17215,13 +17297,23 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     /// Lock-free check whether host queue `of` may still be running work signalled
     /// above `floor` (`larpcity/larp` #1447 `LARP_LAZY_TOUCH`).
+    #[inline]
+    fn waited_val(&self, queue: usize) -> u64 {
+        self.waited_atomic[queue].load(Ordering::Acquire)
+    }
+
     fn flies_above(&self, of: usize, floor: u64) -> bool {
         let latest = self.signalled[of].load(Ordering::Acquire);
-        if latest <= floor {
+        let eff_floor = if cfg!(feature = "diagnostics") {
+            floor
+        } else {
+            floor.max(self.waited_val(crate::queues::other(of)))
+        };
+        if latest <= eff_floor {
             return false;
         }
         let done = fence_completed_value(&self.fences[of]);
-        latest > floor.max(done)
+        latest > eff_floor.max(done)
     }
 
     /// [`Host::compute_lists`] fast path when no graphics flight is in the air above `floor`.
@@ -17241,6 +17333,85 @@ impl Host {
         self.order(COMPUTE, value, why);
     }
 
+    /// Lazy counterpart of [`Host::flights`]: skips flights already behind `waited`
+    /// (in non-diagnostics) and passes `&[&Flight]` without eagerly materializing
+    /// `FlightTouch::Later` (`Touch::of`) under `LINE.lock()`.
+    fn flights_lazy<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[&Flight], u64) -> R) -> Option<R> {
+        let latest = self.signalled[of].load(Ordering::Acquire);
+        let waited = self.waited_val(crate::queues::other(of));
+        let eff_floor = if cfg!(feature = "diagnostics") { floor } else { floor.max(waited) };
+        if latest <= eff_floor {
+            return None;
+        }
+        let done = fence_completed_value(&self.fences[of]);
+        let eff_floor = eff_floor.max(done);
+        if latest <= eff_floor {
+            return None;
+        }
+        let line = line();
+        let mut inline: [Option<&Flight>; 8] = [None; 8];
+        let mut n = 0;
+        let mut iter = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > eff_floor => Some(flight),
+            _ => None,
+        });
+        for entry in iter.by_ref().take(inline.len()) {
+            inline[n] = Some(entry);
+            n += 1;
+        }
+        if n == 0 {
+            return None;
+        }
+        let Some(next) = iter.next() else {
+            // SAFETY: first `n` elements of `inline` were populated with `Some`.
+            let mut refs: [&Flight; 8] = [inline[0].unwrap(); 8];
+            for i in 1..n {
+                refs[i] = inline[i].unwrap();
+            }
+            return Some(f(&refs[..n], waited));
+        };
+        let mut overflow: Vec<&Flight> = Vec::with_capacity(line.line.len());
+        for slot in &inline {
+            overflow.push(slot.unwrap());
+        }
+        overflow.push(next);
+        overflow.extend(iter);
+        Some(f(&overflow, waited))
+    }
+
+    /// Fast unconditional counterpart of [`Host::graphics_send_mode`] when `touches`
+    /// is always false (bindless textures, mip handles, tile mappings): never
+    /// materializes `FlightTouch::Later` (`Touch::of`) under `LINE.lock()`.
+    fn graphics_send_all(&self, kind: usize, deferred_in_pre: bool) {
+        if !deferred_in_pre {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
+            let mut latest = 0u64;
+            let mut named = false;
+            for &flight in flights.iter().rev() {
+                if flight.fence <= waited {
+                    break;
+                }
+                if latest == 0 {
+                    latest = flight.fence;
+                }
+                if flight.touch.is_none() {
+                    named = true;
+                    break;
+                }
+            }
+            (latest > 0).then_some((latest, named))
+        });
+        if let Some(Some((latest, named))) = decided {
+            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
+            if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+                crate::queues::untold_send(kind);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         if latest <= floor {
@@ -17296,15 +17467,19 @@ impl Host {
         if !deferred_in_pre {
             self.sends_made.store(true, Ordering::Relaxed);
         }
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+        let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut latest = 0u64;
             let mut named = false;
-            for &(fence, t) in flights {
-                if fence > waited {
-                    latest = fence;
-                    if !named && t.is_none_or(&touches) {
-                        named = true;
-                    }
+            for &flight in flights.iter().rev() {
+                if flight.fence <= waited {
+                    break;
+                }
+                if latest == 0 {
+                    latest = flight.fence;
+                }
+                if !named && flight.touch_ref().is_none_or(&touches) {
+                    named = true;
+                    break;
                 }
             }
             (latest > 0).then_some((latest, named))
@@ -17326,18 +17501,22 @@ impl Host {
         if mark_sends_made {
             self.sends_made.store(true, Ordering::Relaxed);
         }
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+        let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut target = 0u64;
             let mut unknown = false;
-            for &(fence, t) in flights {
-                if fence <= waited {
-                    continue;
+            for &flight in flights.iter().rev() {
+                if flight.fence <= waited {
+                    break;
                 }
-                match t {
-                    Some(t) if touches(t) => target = target.max(fence),
+                match flight.touch_ref() {
+                    Some(t) if touches(t) => {
+                        target = flight.fence;
+                        break;
+                    }
                     None => {
-                        target = target.max(fence);
+                        target = flight.fence;
                         unknown = true;
+                        break;
                     }
                     _ => {}
                 }
@@ -17391,7 +17570,7 @@ impl Host {
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
-            self.graphics_send(crate::queues::SEND_TILES, |_| false);
+            self.graphics_send_all(crate::queues::SEND_TILES, false);
             // Order unmaps behind any in-flight `copy_queue` / `stream_copy_queue` uploads
             // (e.g. `early_copy_kick` `pieces` copies) so `UpdateTileMappings(NULL)` never
             // overlaps with active DMA into the same reserved buffer.
@@ -17569,7 +17748,7 @@ impl Host {
     fn graphics_lists(&self, g: &Touch, floor: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let Some((shared, untold)) =
-            self.flights(COMPUTE, floor, |flights, waited| across(GRAPHICS, g, flights, waited, floor))
+            self.flights_lazy(COMPUTE, floor, |flights, waited| across_lazy(GRAPHICS, g, flights, waited, floor))
         else {
             return;
         };
@@ -17613,7 +17792,7 @@ impl Host {
         }
         raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
         let mut found = [0; 2];
-        if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
+        if let Some((shared, untold)) = self.flights_lazy(GRAPHICS, floor, |flights, waited| across_lazy(COMPUTE, c, flights, waited, floor)) {
             let (value, why) = Self::list_wait(shared, untold);
             raise(value, why);
             if let Some((_, textures)) = untold {
@@ -17921,17 +18100,23 @@ impl Host {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let compute_wait = self
-            .flights(crate::queues::COMPUTE, 0, |flights, _| {
+            .flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
                 let mut need = 0u64;
-                for &(fence, touch) in flights {
-                    match touch {
-                        None => need = need.max(fence),
+                for &flight in flights.iter().rev() {
+                    if flight.fence <= need.max(waited) {
+                        break;
+                    }
+                    match flight.touch_ref() {
+                        None => {
+                            need = need.max(flight.fence);
+                            break;
+                        }
                         Some(t) => {
                             for &k in present_keys {
                                 if let Some(u) = t.textures.get(&k) {
                                     let w = u.write.max(u.bracket);
                                     if w != 0 {
-                                        need = need.max(w.min(fence));
+                                        need = need.max(w.min(flight.fence));
                                     }
                                 }
                             }
@@ -18739,6 +18924,7 @@ impl Host {
         let compute_active = last_c != 0 && crate::frame::current().saturating_sub(last_c) <= 8;
         let compute_in_flight = late
             && queue == crate::queues::GRAPHICS
+            && !compute_active
             && {
                 let sig = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
                 sig > 0 && fence_completed_value(&self.fences[crate::queues::COMPUTE]) < sig
