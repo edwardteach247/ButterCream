@@ -885,9 +885,19 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    // Wave B.5 (Wall V2-22): Default `SEC_RESERVE` demand commit for ALL
+    // `XMemAllocatePhysicalPages` sections (reclaiming 1.0–1.5 GB of unused
+    // Private Commit; `LARP_XMEM_COMMIT_WHOLE=1` opts back into eager commit).
+    static COMMIT_WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let commit_whole = !pool
+        && *COMMIT_WHOLE.get_or_init(|| {
+            std::env::var("LARP_XMEM_COMMIT_WHOLE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        });
+    let mut handle = if commit_whole { make(SEC_COMMIT) } else { make(SEC_RESERVE) };
+    let whole = commit_whole && !handle.is_null();
+    if !whole && commit_whole {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1320,11 +1330,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     1
 }
 
-/// The most a view grows to by joining its neighbours ([`map_joined`]). A
-/// view is taken away and mapped again whole for every page that joins it
-/// and for every page of it the title changes, and for that moment none of
-/// it is mapped.
-const VIEW_MOST: usize = 64 * PAGE;
+/// Wave B.5 (Wall V2-20): Cap coalesced view size to 16 pages (1 MiB) instead
+/// of 64 pages (4 MiB) so single-page eviction does 4x less unmap+split+remap
+/// work while still collapsing 47k startup pages into ~3k VADs.
+const VIEW_MOST: usize = 16 * PAGE;
 
 /// [`map`], after joining the view to its neighbours: where the view that
 /// ends at `base` shows the places just before `slice`'s in the same

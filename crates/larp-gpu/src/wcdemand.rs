@@ -133,6 +133,12 @@ pub(crate) fn decommit_owned(start: usize) {
         return;
     };
     let bytes = to - from;
+    // Wave B.5 (Wall V2-22): Skip tiny `< 64 KiB` allocations on discrete GPUs
+    // so we reclaim 99% of multi-GB GPU-owned WC buffers without triggering
+    // thousands of tiny 4 KiB TLB shootdowns.
+    if bytes < (64 << 10) && !crate::host::uma_opt() {
+        return;
+    }
     let started = std::time::Instant::now();
     // SAFETY: whole interior pages of a live GPU-owned allocation in our heap
     // reservation that no neighbouring allocation shares.

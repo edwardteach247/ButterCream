@@ -24,19 +24,24 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::Interface;
 
-/// Whether `LARP_COMMITTED_RT_PLACED_TEST` is on (read once, logged when active).
+/// Whether `LARP_COMMITTED_RT_PLACED_TEST` is on (Wave B.5 / D-OFF #3:
+/// auto-enabled on `low_vram()` NVIDIA GPUs `<= 10 GiB` where committed RTs
+/// can cost 3x VRAM, auto-disabled on `>= 12 GiB` where `texheap` headroom
+/// avoids extra init-queue clears; explicit `=1`/`=0` overrides).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = matches!(
-            std::env::var("LARP_COMMITTED_RT_PLACED_TEST")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("1" | "on" | "true" | "yes")
-        );
+        let on = match std::env::var("LARP_COMMITTED_RT_PLACED_TEST")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => crate::cardmem::low_vram() && crate::vendor::vendor() == crate::vendor::NVIDIA,
+        };
         if on {
             tracing::info!(
                 "committed render targets (2D, one sample, R8G8B8A8_UNORM, _SRGB, B8G8R8A8_UNORM, \

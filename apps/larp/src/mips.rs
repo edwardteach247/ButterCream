@@ -2064,10 +2064,10 @@ pub unsafe fn plain_layout(block: usize) -> usize {
     Box::leak(Box::new(layout)) as *mut PlainLayout as usize
 }
 
-/// The plain images given to the views, kept for the process's life (as
-/// the title keeps the address it put in a view; a fill after the title's
-/// teardown cleared a view adds one).
-static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+/// The plain images given to the views, keyed by view address so re-filling a
+/// view after the title's teardown clears it replaces the prior allocation
+/// instead of leaking unbounded `Box<[u8]>` buffers (Wave B.5 / Wall V2-22).
+static VIEW_IMAGES: LazyLock<Mutex<HashMap<usize, Box<[u8]>>>> = LazyLock::new(Default::default);
 
 /// The fill of view `index` (`larp_game::mips::Mips::fills`), the
 /// title's lines: once (the view's address 0 until then), the texture
@@ -2126,7 +2126,7 @@ fn fill(index: usize) {
         let title_layout = get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
         let size = u64::from(high) << 32 | u64::from(width);
         let (layout, texels) = match loaded_handle(texture) {
-            Some(handle) => loaded_view(texture, handle, title_layout, function),
+            Some(handle) => loaded_view(view, texture, handle, title_layout, function),
             None => (title_layout, t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20))),
         };
         put::<usize>(view + 24, layout);
@@ -2142,7 +2142,7 @@ fn fill(index: usize) {
 ///
 /// # Safety
 /// The title's texture and its layout object (or 0).
-unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, u64) {
+unsafe fn loaded_view(view: usize, texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, u64) {
     // SAFETY: by the caller.
     unsafe {
         let level = if title_layout != 0 {
@@ -2178,7 +2178,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
         lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
         let texels = plain.as_ptr() as u64;
-        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).insert(view, plain);
         (layout, texels)
     }
 }

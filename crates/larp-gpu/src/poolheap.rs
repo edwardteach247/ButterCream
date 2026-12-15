@@ -69,20 +69,22 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource,
 };
 
-/// Opt-in `LARP_POOLHEAP_NOT_ZEROED=1` adds `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`
-/// to main alias-pool heaps; default OFF (depth-twin heaps always use NOT_ZEROED
-/// since our blit/copy pass unconditionally initializes them before read).
+/// Wave B.5 (Wall V2-20): Default `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` ON for
+/// alias-pool heaps (`LARP_POOLHEAP_NOT_ZEROED=0` opts out), eliminating the
+/// recurring 44–123 ms single-frame `create_heap` zeroing stall on every run.
+/// Every placed resource in the alias pool is initialized by title writes,
+/// clears, or copies before read.
 fn poolheap_not_zeroed_flag() -> D3D12_HEAP_FLAGS {
     static FLAG: std::sync::OnceLock<D3D12_HEAP_FLAGS> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
-        let opt_in = matches!(
+        let opt_out = matches!(
             std::env::var("LARP_POOLHEAP_NOT_ZEROED").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+            Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
         );
-        if opt_in {
-            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
-        } else {
+        if opt_out {
             D3D12_HEAP_FLAG_NONE
+        } else {
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
         }
     })
 }
@@ -1074,12 +1076,14 @@ pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC
 
 // --- 18-larpcity-neo BitMatrix + O(n) FirstFit/BestFitGap + DSATUR/Clique packer ---
 
+/// Wave B.5 (D-OFF #8): auto-select `smallest` tighter VRAM packing on
+/// `low_vram()` cards (`<=10 GiB`), while keeping fast packing on `>=12 GiB`.
 fn poolheap_fit_smallest() -> bool {
     static SMALLEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SMALLEST.get_or_init(|| {
-        std::env::var("LARP_POOLHEAP_FIT")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("smallest"))
+    *SMALLEST.get_or_init(|| match std::env::var("LARP_POOLHEAP_FIT").ok().as_deref().map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("smallest") => true,
+        Some(v) if !v.is_empty() => false,
+        _ => crate::cardmem::low_vram(),
     })
 }
 

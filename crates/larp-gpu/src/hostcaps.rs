@@ -16,8 +16,34 @@
 //! cannot imitate the card's speed, or a driver that refuses something this card's accepts.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// `D3D12_FEATURE_D3D12_OPTIONS22` (Agility SDK 1.620+).
+const FEATURE_OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+static MAX_1D_DISPATCH_SIZE: AtomicU32 = AtomicU32::new(65_535);
+static MAX_1D_DISPATCH_MESH_SIZE: AtomicU32 = AtomicU32::new(65_535);
+static SER_ACTUALLY_REORDERS: AtomicBool = AtomicBool::new(false);
+
+/// Hardware `D3D12_OPTIONS22.Max1DDispatchSize` (default 65,535; up to 16,777,215+
+/// on Agility 1.620 + modern GPUs when `LARP_MAX_1D_DISPATCH != 0`).
+#[inline]
+pub(crate) fn max_1d_dispatch_size() -> u32 {
+    MAX_1D_DISPATCH_SIZE.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn max_1d_dispatch_mesh_size() -> u32 {
+    MAX_1D_DISPATCH_MESH_SIZE.load(Ordering::Relaxed)
+}
+
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn ser_actually_reorders() -> bool {
+    SER_ACTUALLY_REORDERS.load(Ordering::Relaxed)
+}
 
 /// The budget the system gives an 11 GB card (the share a 16 GB card shows, 93 %).
 pub(crate) const PASCAL_BUDGET_MB: u64 = 10_496;
@@ -103,6 +129,12 @@ pub(crate) struct Caps {
     pub(crate) render_passes_tier: i32,
     /// `D3D12_WORK_GRAPHS_TIER` (0: unsupported, 10: tier 1.0).
     pub(crate) work_graphs_tier: i32,
+    /// `D3D12_OPTIONS22.Max1DDispatchSize` (at least 65,535).
+    pub(crate) max_1d_dispatch_size: u32,
+    /// `D3D12_OPTIONS22.Max1DDispatchMeshSize` (at least 65,535).
+    pub(crate) max_1d_dispatch_mesh_size: u32,
+    /// `D3D12_OPTIONS22.ShaderExecutionReorderingActuallyReorders`.
+    pub(crate) ser_actually_reorders: bool,
 }
 
 impl Caps {
@@ -125,6 +157,9 @@ impl Caps {
             native_16bit: true,
             render_passes_tier: 0,
             work_graphs_tier: 0,
+            max_1d_dispatch_size: 65_535,
+            max_1d_dispatch_mesh_size: 65_535,
+            ser_actually_reorders: false,
         }
     }
 
@@ -138,6 +173,9 @@ impl Caps {
             upload_heaps: false,
             heap_tier: 1,
             native_16bit: false,
+            max_1d_dispatch_size: 65_535,
+            max_1d_dispatch_mesh_size: 65_535,
+            ser_actually_reorders: false,
             ..self
         }
     }
@@ -252,6 +290,19 @@ impl Caps {
             D3D12_FEATURE_D3D12_OPTIONS21,
             D3D12_FEATURE_DATA_D3D12_OPTIONS21::default(),
         );
+        // `D3D12_FEATURE_DATA_D3D12_OPTIONS22`:
+        // [0] BOOL ShaderExecutionReorderingActuallyReorders,
+        // [1] BOOL CreateByteOffsetViewsSupported,
+        // [2] UINT Max1DDispatchSize,
+        // [3] UINT Max1DDispatchMeshSize.
+        let mut o22 = [0u32; 4];
+        let o22_ok = unsafe {
+            device.CheckFeatureSupport(FEATURE_OPTIONS22, o22.as_mut_ptr().cast(), size_of_val(&o22) as u32)
+        }
+        .is_ok();
+        let max_1d_dispatch_size = if o22_ok { o22[2].max(65_535) } else { 65_535 };
+        let max_1d_dispatch_mesh_size = if o22_ok { o22[3].max(65_535) } else { 65_535 };
+        let ser_actually_reorders = o22_ok && o22[0] != 0;
         Caps {
             shader_model,
             mesh: o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
@@ -269,6 +320,9 @@ impl Caps {
             native_16bit: o4.Native16BitShaderOpsSupported.as_bool(),
             render_passes_tier: o5.RenderPassesTier.0,
             work_graphs_tier: o21.WorkGraphsTier.0,
+            max_1d_dispatch_size,
+            max_1d_dispatch_mesh_size,
+            ser_actually_reorders,
         }
     }
 
@@ -316,7 +370,23 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
     static CAPS: OnceLock<Caps> = OnceLock::new();
     CAPS.get_or_init(|| {
         let caps = Caps::query(device);
-        if pretend_pascal() { caps.into_pascal() } else { caps }
+        let caps = if pretend_pascal() { caps.into_pascal() } else { caps };
+        let disable_1d = std::env::var("LARP_MAX_1D_DISPATCH")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let eff_1d = if disable_1d { 65_535 } else { caps.max_1d_dispatch_size };
+        let eff_mesh_1d = if disable_1d { 65_535 } else { caps.max_1d_dispatch_mesh_size };
+        MAX_1D_DISPATCH_SIZE.store(eff_1d, Ordering::Relaxed);
+        MAX_1D_DISPATCH_MESH_SIZE.store(eff_mesh_1d, Ordering::Relaxed);
+        SER_ACTUALLY_REORDERS.store(caps.ser_actually_reorders, Ordering::Relaxed);
+        tracing::info!(
+            max_1d_dispatch_size = eff_1d,
+            max_1d_dispatch_mesh_size = eff_mesh_1d,
+            ser_actually_reorders = caps.ser_actually_reorders,
+            work_graphs_tier = caps.work_graphs_tier,
+            "hostcaps: D3D12_OPTIONS22 wired (LARP_MAX_1D_DISPATCH=0 disables extended 1D dispatch)"
+        );
+        caps
     })
 }
 
