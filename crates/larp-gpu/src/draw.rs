@@ -896,6 +896,11 @@ pub(crate) struct State {
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
     table_slots: [Vec<SlotTable>; 2],
+    /// Bitmask of dirty `table_slots[c]` indices (`< 64`) so `State::clear_into`
+    /// only forgets touched slots instead of sweeping all cold cross-core `SlotTable`s.
+    table_slots_dirty: [u64; 2],
+    /// Set when any `table_slots` index `>= 64` became dirty.
+    table_slots_dirty_hi: bool,
     /// The lists of the title's persistent tables, direct-indexed by the
     /// table's index in its array (`crate::tablefill`): a persistent table is
     /// bound again at whatever slot with no fill, and its list stands while
@@ -7065,6 +7070,8 @@ impl State {
             seen,
             root_uav_slots,
             table_slots,
+            table_slots_dirty,
+            table_slots_dirty_hi,
             persistent,
             built_pool,
             built_pool_bytes,
@@ -7156,7 +7163,7 @@ impl State {
         *ff_dirty = 0;
         *ff_host_set = 0;
         *host_topology = 0;
-        let had_tables = *table_gen != [0; 2];
+        let _had_tables = *table_gen != [0; 2];
         *table_gen = [0; 2];
         *constants_gen = [0; 2];
         *view_gen = [0; 2];
@@ -7198,9 +7205,28 @@ impl State {
         reap.push_live_serial(live.take_serial());
         seen.clear();
         root_uav_slots.reuse();
-        // (Kept with bounded vectors' room: a list reset forgets them; skip when no tables were set.)
-        if had_tables {
-            table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        // (Kept with bounded vectors' room: a list reset forgets only the slots touched.)
+        for c in 0..2 {
+            let mut mask = table_slots_dirty[c];
+            if mask != 0 {
+                let slots = &mut table_slots[c];
+                while mask != 0 {
+                    let s = mask.trailing_zeros() as usize;
+                    if let Some(st) = slots.get_mut(s) {
+                        st.forget();
+                    }
+                    mask &= mask - 1;
+                }
+                table_slots_dirty[c] = 0;
+            }
+        }
+        if *table_slots_dirty_hi {
+            *table_slots_dirty_hi = false;
+            for slots in table_slots.iter_mut() {
+                if slots.len() > 64 {
+                    slots[64..].iter_mut().for_each(SlotTable::forget);
+                }
+            }
         }
         // Keep hot persistent table entries in place across list resets for up
         // to `IDLE_RESETS` unused resets, avoiding per-list drain + rehash
@@ -7989,6 +8015,11 @@ impl State {
             mutated = true;
             at.dirty = true;
             at.cached_bytes = usize::MAX;
+            if s < 64 {
+                self.table_slots_dirty[c] |= 1u64 << s;
+            } else {
+                self.table_slots_dirty_hi = true;
+            }
             let live_built = at.built.made || at.built.prior;
             if live_built && at.built.layout != 0 && layout != 0 && at.built.layout != layout {
                 Self::swap_table_alt_layout(at, &mut self.built_pool, &mut self.built_pool_bytes, layout);
@@ -8001,6 +8032,11 @@ impl State {
             mutated = true;
             at.dirty = true;
             at.cached_bytes = usize::MAX;
+            if s < 64 {
+                self.table_slots_dirty[c] |= 1u64 << s;
+            } else {
+                self.table_slots_dirty_hi = true;
+            }
             // Preserve `at.built` (transient carry-build history) across interleaved
             // persistent table binds; `at.built` is only ever read for `Described::Transient`.
             (at.table, at.described) = (handle, crate::tablefill::unfilled(handle));
@@ -14298,7 +14334,14 @@ impl State {
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
             At::Slot(slot) => {
-                let s = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                let c = usize::from(compute);
+                let idx = usize::from(slot);
+                if idx < 64 {
+                    self.table_slots_dirty[c] |= 1u64 << idx;
+                } else {
+                    self.table_slots_dirty_hi = true;
+                }
+                let s = &mut self.table_slots[c][idx];
                 s.dirty = true;
                 s.cached_bytes = usize::MAX;
                 &mut s.built
@@ -19248,6 +19291,11 @@ impl LogicalState {
                 at.built.made = false;
                 at.dirty = true;
                 at.cached_bytes = usize::MAX;
+                if slot < 64 {
+                    s.table_slots_dirty[c] |= 1u64 << slot;
+                } else {
+                    s.table_slots_dirty_hi = true;
+                }
             }
             for at in &mut dst_ts[self.table_slots[c].len()..] {
                 at.forget();
