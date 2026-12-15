@@ -358,22 +358,6 @@ fn queue() -> Option<&'static Queue> {
         .as_ref()
 }
 
-/// Per-`Pending` destination metadata recorded alongside builds/copies and
-/// stamped with the signaled compute-queue fence value inside `launch()`.
-/// Leaf lock: never acquires `Pending::list`, `Queue::value`, `rt::MAP`, or
-/// `rt::TOP_CACHE` while held.
-#[derive(Default)]
-struct PendingMeta {
-    /// Direct handles to destination `Structure::ready_fence` atomics so
-    /// `launch()` stamps them without acquiring `rt::MAP` or `rt::TOP_CACHE`.
-    dest_fences: Vec<Arc<AtomicU64>>,
-    /// Per-structure abandonment flags marked `true` only if this `Pending`
-    /// drops without ever launching on the compute queue.
-    dest_abandoned: Vec<Arc<AtomicBool>>,
-    writes_positions: bool,
-    writes_any_blas: bool,
-}
-
 /// Pending compute command list recorded for moved RT builds/copies at a title-list boundary.
 pub(crate) struct Pending {
     list: Mutex<Option<Box<HostList>>>,
@@ -382,60 +366,42 @@ pub(crate) struct Pending {
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
     /// by the compute `HostList` can inspect completion without creating a reference cycle.
     fence: Arc<AtomicU64>,
-    /// Recorded destinations and write flags stamped on `launch()`.
-    meta: Mutex<PendingMeta>,
+    /// Shared per-batch destination `Structure::ready_fence` (`READY_PENDING` until `launch()`
+    /// stamps `sig` once for every build/copy recorded onto this `Pending`).
+    ready_fence: Arc<AtomicU64>,
+    /// Shared per-batch abandonment flag marked `true` only if this `Pending` drops without
+    /// ever launching on the compute queue.
+    abandoned: Arc<AtomicBool>,
+    writes_positions: AtomicBool,
+    writes_any_blas: AtomicBool,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
         if !*self.launched.get_mut() {
             self.fence.store(u64::MAX, Ordering::Release);
-            let meta = self.meta.get_mut().unwrap_or_else(|e| e.into_inner());
-            for flag in meta.dest_abandoned.drain(..) {
-                flag.store(true, Ordering::Release);
-            }
+            self.abandoned.store(true, Ordering::Release);
             PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
 
-/// Records one async-compute RT build/copy destination on `p` (safe while
-/// `with_list` holds `p.list` because `p.meta` is a strictly separate leaf lock).
-pub(super) fn note_build(
-    p: &Pending,
-    _dest: u64,
-    ready_fence: Arc<AtomicU64>,
-    abandoned: Arc<AtomicBool>,
-    is_blas: bool,
-    writes_positions: bool,
-) {
-    let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
-    meta.dest_fences.push(ready_fence);
-    meta.dest_abandoned.push(abandoned);
-    meta.writes_any_blas |= is_blas;
-    meta.writes_positions |= writes_positions;
+/// Shared `(ready_fence, abandoned)` handles for every RT structure recorded onto `p`
+/// (zero per-job heap allocations or lock acquisitions).
+#[inline]
+pub(super) fn handles(p: &Pending) -> (Arc<AtomicU64>, Arc<AtomicBool>) {
+    (Arc::clone(&p.ready_fence), Arc::clone(&p.abandoned))
 }
 
-/// Batch variant of [`note_build`]: locks `p.meta` once per `record_jobs` call.
-pub(super) fn note_builds(
-    p: &Pending,
-    notes: impl IntoIterator<Item = (u64, Arc<AtomicU64>, Arc<AtomicBool>, bool, bool)>,
-) {
-    let mut iter = notes.into_iter().peekable();
-    if iter.peek().is_none() {
-        return;
+/// Records batch-level BLAS/positions write flags on `p` (lock-free; safe while `with_list`
+/// holds `p.list`).
+#[inline]
+pub(super) fn note_writes(p: &Pending, is_blas: bool, writes_positions: bool) {
+    if is_blas && !p.writes_any_blas.load(Ordering::Relaxed) {
+        p.writes_any_blas.store(true, Ordering::Release);
     }
-    let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
-    let (hint, _) = iter.size_hint();
-    if hint > 0 {
-        meta.dest_fences.reserve(hint);
-        meta.dest_abandoned.reserve(hint);
-    }
-    for (_dest, ready_fence, abandoned, is_blas, writes_positions) in iter {
-        meta.dest_fences.push(ready_fence);
-        meta.dest_abandoned.push(abandoned);
-        meta.writes_any_blas |= is_blas;
-        meta.writes_positions |= writes_positions;
+    if writes_positions && !p.writes_positions.load(Ordering::Relaxed) {
+        p.writes_positions.store(true, Ordering::Release);
     }
 }
 
@@ -592,7 +558,10 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         list: Mutex::new(Some(list)),
         launched: AtomicBool::new(false),
         fence: Arc::new(AtomicU64::new(0)),
-        meta: Mutex::new(PendingMeta::default()),
+        ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
+        abandoned: Arc::new(AtomicBool::new(false)),
+        writes_positions: AtomicBool::new(false),
+        writes_any_blas: AtomicBool::new(false),
     });
     after.rt_launch_before(p.clone());
     Some(p)
@@ -777,20 +746,14 @@ fn launch(
     }
     *value += 1;
     let sig = *value;
-    // Stamp per-AS `ready_fence`s and BLAS/positions watermarks BEFORE
+    // Stamp shared batch `ready_fence` and BLAS/positions watermarks BEFORE
     // publishing `q.signaled` so readers observe a consistent snapshot.
-    {
-        let mut meta = p.meta.lock().unwrap_or_else(|e| e.into_inner());
-        meta.dest_abandoned.clear();
-        for rf in &meta.dest_fences {
-            rf.store(sig, Ordering::Release);
-        }
-        if meta.writes_any_blas {
-            q.last_blas_fence.fetch_max(sig, Ordering::AcqRel);
-        }
-        if meta.writes_positions {
-            q.last_positions_fence.fetch_max(sig, Ordering::AcqRel);
-        }
+    p.ready_fence.store(sig, Ordering::Release);
+    if p.writes_any_blas.load(Ordering::Acquire) {
+        q.last_blas_fence.fetch_max(sig, Ordering::AcqRel);
+    }
+    if p.writes_positions.load(Ordering::Acquire) {
+        q.last_positions_fence.fetch_max(sig, Ordering::AcqRel);
     }
     // Publish fence value BEFORE `signaled` and before decrementing `PENDING_UNLAUNCHED`.
     p.fence.store(sig, Ordering::Release);

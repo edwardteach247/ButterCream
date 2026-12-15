@@ -4395,8 +4395,12 @@ fn record_copy(
     if let Some(lease) = from_lease {
         l.hold(Box::new(lease));
     }
-    let ready_fence = compute.then(|| Arc::new(AtomicU64::new(buildq::READY_PENDING)));
-    let abandoned = Arc::new(AtomicBool::new(false));
+    let (ready_fence, abandoned) = if let Some(p) = compute_pending {
+        let (rf, ab) = buildq::handles(p);
+        (Some(rf), ab)
+    } else {
+        (None, Arc::new(AtomicBool::new(false)))
+    };
     let old = put(
         m,
         dest,
@@ -4418,14 +4422,14 @@ fn record_copy(
             updated,
             decoded,
             rehydrate_fp: None,
-            ready_fence: ready_fence.clone(),
+            ready_fence,
             abandoned: Arc::clone(&abandoned),
         },
     );
     drop(map_guard);
     drop(old);
-    if let (Some(p), Some(rf)) = (compute_pending, ready_fence) {
-        buildq::note_build(p, dest, rf, abandoned, !top, copy_positions);
+    if let Some(p) = compute_pending {
+        buildq::note_writes(p, !top, copy_positions);
     } else {
         l.note_rt_builds(vec![abandoned]);
     }
@@ -5755,6 +5759,7 @@ fn record_jobs(
         && !crate::posfetch::skip_copies()
         && !slim::skip_positions();
     let mut tables: Vec<(usize, ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>)> = Vec::new();
+    let mut held_arrays: Vec<Arc<Range>> = Vec::new();
     let mut pool_barriered = false;
     let mut seen_arrays: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
@@ -5817,7 +5822,7 @@ fn record_jobs(
             defer_list.note_rt_write();
         }
         if let Some(ref arr) = array {
-            l.hold(Box::new(arr.clone()));
+            held_arrays.push(arr.clone());
         }
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -5873,6 +5878,9 @@ fn record_jobs(
         tables.push((k, out.clone(), holds, ranges));
         written.push((out, recycle));
     }
+    if !held_arrays.is_empty() {
+        l.hold(Box::new(held_arrays));
+    }
     if !written.is_empty() {
         if enhanced_io {
             let pool_after_sync = if l.alloc_kind() == crate::allocators::COMPUTE {
@@ -5880,37 +5888,79 @@ fn record_jobs(
             } else {
                 D3D12_BARRIER_SYNC_ALL_SHADING
             };
-            let mut buf_barriers = Vec::with_capacity(written.len() + 2);
-            buf_barriers.push(RawBufferBarrier::new(
-                &ready.counts,
-                [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
-                [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
-            ));
-            if write_array {
-                buf_barriers.push(RawBufferBarrier::new(
-                    &ready.copies._pool,
-                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, pool_after_sync],
-                    [
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    ],
+            let total = written.len() + 1 + usize::from(write_array);
+            if total <= 8 {
+                let mut stack = [std::mem::MaybeUninit::<RawBufferBarrier>::uninit(); 8];
+                let mut n = 0usize;
+                stack[n].write(RawBufferBarrier::new(
+                    &ready.counts,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                    [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
                 ));
-            }
-            for (w, _) in &written {
+                n += 1;
+                if write_array {
+                    stack[n].write(RawBufferBarrier::new(
+                        &ready.copies._pool,
+                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, pool_after_sync],
+                        [
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        ],
+                    ));
+                    n += 1;
+                }
+                for (w, _) in &written {
+                    stack[n].write(RawBufferBarrier::new(
+                        w,
+                        [
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        ],
+                    ));
+                    n += 1;
+                }
+                // SAFETY: `stack[..n]` is initialized; open list; transient IO buffers kept alive.
+                unsafe {
+                    let slice = std::slice::from_raw_parts(stack.as_ptr().cast::<RawBufferBarrier>(), n);
+                    rt_buffer_barriers(l, slice);
+                }
+            } else {
+                let mut buf_barriers = Vec::with_capacity(total);
                 buf_barriers.push(RawBufferBarrier::new(
-                    w,
-                    [
-                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                    ],
-                    [
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                    ],
+                    &ready.counts,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                    [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
                 ));
+                if write_array {
+                    buf_barriers.push(RawBufferBarrier::new(
+                        &ready.copies._pool,
+                        [D3D12_BARRIER_SYNC_COMPUTE_SHADING, pool_after_sync],
+                        [
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        ],
+                    ));
+                }
+                for (w, _) in &written {
+                    buf_barriers.push(RawBufferBarrier::new(
+                        w,
+                        [
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                        ],
+                        [
+                            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        ],
+                    ));
+                }
+                // SAFETY: an open list; all transient IO buffers stay alive via `l.keep`/`l.hold`.
+                unsafe { rt_buffer_barriers(l, &buf_barriers) };
             }
-            // SAFETY: an open list; all transient IO buffers stay alive via `l.keep`/`l.hold`.
-            unsafe { rt_buffer_barriers(l, &buf_barriers) };
         } else {
             let mut barriers = Vec::with_capacity(written.len() + 2);
             barriers.push(uav_barrier_for(&ready.counts));
@@ -6000,12 +6050,13 @@ fn record_jobs(
     // Collect replaced `Structure`s to drop AFTER `MAP.write()` is released so
     // `Span`/`Lease`/`Range` drops never nest `POOL`/`SPARSE`/`SLABS` locks inside `MAP`.
     let mut dropped_structures: Vec<Structure> = Vec::new();
-    // Per-AS `ready_fence` registrations for `compute_pending`, flushed once
-    // outside `MAP.write()` after scratch allocation succeeds.
-    let mut pending_notes: Vec<(u64, Arc<AtomicU64>, Arc<AtomicBool>, bool, bool)> = Vec::new();
-    // All inline (`!compute`) structures recorded in this batch live on the exact same
-    // `HostList` `l`, so they share ONE `Arc<AtomicBool>` abandonment flag instead of N
-    // heap allocations + N `Deferred::rt_built` entries.
+    // Shared per-batch handles for `compute_pending` (0 per-job `Arc` allocations
+    // or `PendingMeta` lock acquisitions) or inline (`!compute`) lists.
+    let compute_handles = compute_pending.map(|p| buildq::handles(p));
+    let mut pending_writes_blas = false;
+    let mut pending_writes_pos = false;
+    let mut held_leases: Vec<Arc<Lease>> = Vec::new();
+    let mut held_tlas_ranges: Vec<Arc<Vec<Arc<Range>>>> = Vec::new();
     let batch_abandoned: Option<Arc<AtomicBool>> = (!compute).then(|| Arc::new(AtomicBool::new(false)));
     // Pre-allocate position-copy ranges OUTSIDE `MAP.write()` for non-top jobs that need new ones.
     // Skip `MAP.read()` and both `Vec` allocations on pure-TLAS batches or when positions are skipped.
@@ -6225,7 +6276,7 @@ fn record_jobs(
             // (a prebuilt structure's range: not handed out again before this list has run,
             // should its memory be taken back first)
             if let Some(lease) = &lease {
-                l.hold(Box::new(lease.clone()));
+                held_leases.push(lease.clone());
             }
             let holds = instances.map(|t| t.2.clone());
             if let Some(h) = &holds {
@@ -6236,7 +6287,7 @@ fn record_jobs(
                 && !r.is_empty()
                 && l.first(Arc::as_ptr(r) as usize)
             {
-                l.hold(Box::new(r.clone()));
+                held_tlas_ranges.push(r.clone());
             }
             // A bottom level's copy: in its own range again where its structure is built in
             // place (an update always is) and the range is large enough, else in a new one. A
@@ -6307,12 +6358,10 @@ fn record_jobs(
             } else {
                 None
             };
-            let (ready_fence, abandoned) = if compute {
-                let rf = Arc::new(AtomicU64::new(buildq::READY_PENDING));
-                let ab = Arc::new(AtomicBool::new(false));
-                let writes_pos = if job.top { instances.is_some() } else { range.is_some() };
-                pending_notes.push((job.dest, Arc::clone(&rf), Arc::clone(&ab), !job.top, writes_pos));
-                (Some(rf), ab)
+            let (ready_fence, abandoned) = if let Some((ref rf, ref ab)) = compute_handles {
+                pending_writes_blas |= !job.top;
+                pending_writes_pos |= if job.top { instances.is_some() } else { range.is_some() };
+                (Some(Arc::clone(rf)), Arc::clone(ab))
             } else {
                 (None, Arc::clone(batch_abandoned.as_ref().expect("inline batch flag")))
             };
@@ -6407,6 +6456,12 @@ fn record_jobs(
             }
         }
     }
+    if !held_leases.is_empty() {
+        l.hold(Box::new(held_leases));
+    }
+    if !held_tlas_ranges.is_empty() {
+        l.hold(Box::new(held_tlas_ranges));
+    }
     if !dropped_structures.is_empty() {
         crate::host::reap_now(0, dropped_structures);
     }
@@ -6431,7 +6486,7 @@ fn record_jobs(
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
     if let Some(p) = compute_pending {
-        buildq::note_builds(p, pending_notes);
+        buildq::note_writes(p, pending_writes_blas, pending_writes_pos);
     } else if let Some(ab) = batch_abandoned {
         l.note_rt_builds(vec![ab]);
     }
@@ -6518,9 +6573,10 @@ fn record_jobs(
     }
     static RT_BUILDS_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*RT_BUILDS_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: host ray-tracing builds]")));
+    let has_writes = !writes.is_empty();
     // The copies of the positions, from what the builds read.
-    if !writes.is_empty() {
-        write_copies(&ready.copies, l, &jobs, &writes);
+    if has_writes {
+        write_copies(&ready.copies, l, &jobs, writes);
         passes = true;
         if barrier_after_copies() {
             // SAFETY: open list; discrete NVIDIA under Wine requires position copies
@@ -6666,7 +6722,7 @@ fn record_jobs(
             let as_after = shading
                 | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
-            let total_barriers = built_resources.len() + usize::from(!writes.is_empty()) + usize::from(post.is_some());
+            let total_barriers = built_resources.len() + usize::from(has_writes) + usize::from(post.is_some());
             let emit_barriers = |push: &mut dyn FnMut(RawBufferBarrier)| {
                 for res in &built_resources {
                     push(RawBufferBarrier::new(
@@ -6679,7 +6735,7 @@ fn record_jobs(
                         ],
                     ));
                 }
-                if !writes.is_empty() {
+                if has_writes {
                     push(RawBufferBarrier::new(
                         &ready.copies._pool,
                         [D3D12_BARRIER_SYNC_COMPUTE_SHADING, shading | D3D12_BARRIER_SYNC_COPY],
@@ -6723,11 +6779,11 @@ fn record_jobs(
             }
         } else {
             let mut after: Vec<D3D12_RESOURCE_BARRIER> =
-                Vec::with_capacity(built_resources.len() + usize::from(!writes.is_empty()));
+                Vec::with_capacity(built_resources.len() + usize::from(has_writes));
             for res in &built_resources {
                 after.push(uav_barrier_for(res));
             }
-            if !writes.is_empty() {
+            if has_writes {
                 after.push(uav_barrier_for(&ready.copies._pool));
             }
             if !after.is_empty() {
@@ -7164,7 +7220,7 @@ fn instance_array(job: &Job) -> Option<Arc<Range>> {
 /// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
 /// one dispatch a geometry, from the geometry descriptions as the build takes them (the
 /// decoded indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, Arc<Range>)]) {
+fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: Vec<(usize, Arc<Range>)>) {
     static POS_COPIES_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*POS_COPIES_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: position copies]")));
     crate::cardzones::own(l, "layer: position copies for the builds");
@@ -7174,8 +7230,11 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     let mut last_ib = u64::MAX;
     let mut last_tf = u64::MAX;
     let mut last_uav = u64::MAX;
+    let mut total_triangles = 0u64;
+    let count = writes.len() as u64;
+    let mut held_ranges: Vec<Arc<Range>> = Vec::with_capacity(writes.len());
     for (k, range) in writes {
-        let job = &jobs[*k];
+        let job = &jobs[k];
         let geometries = job.geometries.len() as u32;
         let uav = copies.gpu + range.at;
         let mut first = 0u32;
@@ -7237,9 +7296,13 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             }
             first += triangles;
         }
-        l.hold(Box::new(range.clone()));
-        POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
-        POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
+        held_ranges.push(range);
+        total_triangles += u64::from(first);
+    }
+    if !held_ranges.is_empty() {
+        l.hold(Box::new(held_ranges));
+        POS[X_WRITTEN].fetch_add(count, Ordering::Relaxed);
+        POS[X_TRIANGLES].fetch_add(total_triangles, Ordering::Relaxed);
     }
 }
 

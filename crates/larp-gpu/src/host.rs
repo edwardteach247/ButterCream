@@ -21026,6 +21026,7 @@ impl HostList {
         self.uses_slow(resource, copy, wanted, write, key, slot, no_rest)
     }
 
+    #[inline(never)]
     #[cfg_attr(feature = "diagnostics", track_caller)]
     fn uses_slow(
         &self,
@@ -23449,7 +23450,6 @@ impl HostList {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn hold_copy_miss(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, copy: usize, slot: usize) -> bool {
         let first = {

@@ -1531,13 +1531,13 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
                     if let DetachedHost::Ready(ref nh) = next.inner {
                         let p = (&**nh as *const crate::host::HostList).cast::<i8>();
-                        for off in (0..512).step_by(64) {
+                        for off in (0..1024).step_by(64) {
                             _mm_prefetch::<_MM_HINT_T0>(p.add(off));
                         }
                     }
                     if let Some(ref ns) = next._state {
                         let p = (&**ns as *const crate::draw::State).cast::<i8>();
-                        for off in (0..512).step_by(64) {
+                        for off in (0..1024).step_by(64) {
                             _mm_prefetch::<_MM_HINT_T0>(p.add(off));
                         }
                     }
