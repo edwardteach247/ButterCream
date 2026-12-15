@@ -694,6 +694,33 @@ impl<const INLINE: usize> RangeSet<INLINE> {
             .any(|&(b, e)| b <= at && end <= e)
     }
 
+    /// If `at` lies inside any stored `[b, e)`, returns the highest `e`
+    /// covering `at` so VAS scanners can skip permanent reservations in O(1).
+    #[inline]
+    fn end_at(&self, at: usize) -> Option<usize> {
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return None;
+        }
+        let mut best: Option<usize> = None;
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b <= at && at < e {
+                best = Some(best.map_or(e, |cur| cur.max(e)));
+            }
+        }
+        if count > INLINE {
+            for &(b, e) in self.overflow.read().unwrap_or_else(|e| e.into_inner()).iter() {
+                if b <= at && at < e {
+                    best = Some(best.map_or(e, |cur| cur.max(e)));
+                }
+            }
+        }
+        best
+    }
+
     /// Whether any byte of `[at, at + len)` lies inside a range; `len == 0`
     /// asks about the single byte at `at`.
     #[inline]
@@ -839,6 +866,14 @@ static COMMITTED: RangeSet<HEAP_INLINE> = RangeSet::new();
 #[inline]
 pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
     COMMITTED.contains(at, len)
+}
+
+/// If `at` lies inside one of the title's permanent committed heaps, returns
+/// the end of that heap reservation so VAS scanners (`drivercache`) skip it in
+/// O(1) without calling `VirtualQuery` (`ntoskrnl!MiGetPageProtection`).
+#[inline]
+pub(crate) fn committed_heap_end(at: usize) -> Option<usize> {
+    COMMITTED.end_at(at)
 }
 
 /// A reservation of `[base, base + len)` with these arguments: noted if it

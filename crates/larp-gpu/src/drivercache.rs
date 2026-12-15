@@ -48,6 +48,10 @@ const MIN_PRESSURE_GAIN_BYTES: u64 = 8 << 20;
 const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
 /// Idle poll period once initial warmup views are handled (seconds).
 const IDLE_POLL_SECS: u64 = 300;
+/// Reuse a recent VAS scan result across `drivercache::run()` and `LARP_MEM`
+/// (`trim_now`) so low-RAM pressure ticks never re-walk the 128 TB VAS every
+/// 10s burning `ntoskrnl!MiGetPageProtection`.
+const FIND_CACHE_TTL: Duration = Duration::from_secs(120);
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 2048;
 /// On `>= 64 GB` RAM workstations (`>= 48 GiB` usable), keep NVIDIA `*.nvph` shader
@@ -208,12 +212,13 @@ fn run(every: u64) {
             continue;
         }
         let t_find = Instant::now();
-        let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        let found: Vec<(usize, usize)> = find_full().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
         let find_ms = t_find.elapsed().as_millis();
         if found.is_empty() {
-            // Once initial warmup looks finish with no large (>= 32 MiB) driver cache
-            // mapped, back off to 300s to avoid pointless VAS scans during gameplay.
-            if looks >= LOOKS {
+            // Once post-warmup + 1 follow-up look find no large (>= 32 MiB)
+            // driver cache mapped, back off immediately to 300s to avoid
+            // repeated VAS scans during gameplay.
+            if looks >= 2 {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
@@ -314,13 +319,33 @@ struct TrimCursor {
     views: Vec<(usize, usize)>,
     idx: usize,
     offset: usize,
+    /// Incremental VAS scan resume cursor when a budgeted `trim_now` scan hits
+    /// its deadline mid-scan (`0` = no scan in flight).
+    scan_at: usize,
+    scan_views: Vec<(usize, usize)>,
 }
 
 static TRIM_CURSOR: Mutex<TrimCursor> = Mutex::new(TrimCursor {
     views: Vec::new(),
     idx: 0,
     offset: 0,
+    scan_at: 0,
+    scan_views: Vec::new(),
 });
+
+static LAST_FIND: Mutex<Option<(Instant, Vec<(usize, usize)>)>> = Mutex::new(None);
+
+fn cached_find() -> Option<Vec<(usize, usize)>> {
+    let g = LAST_FIND.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()
+        .filter(|(at, _)| at.elapsed() < FIND_CACHE_TTL)
+        .map(|(_, v)| v.clone())
+}
+
+fn store_find_cache(views: &[(usize, usize)]) {
+    let mut g = LAST_FIND.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some((Instant::now(), views.to_vec()));
+}
 
 /// Takes mapped driver cache views out of the working set incrementally within
 /// `budget` (used by `LARP_MEM`), preventing multi-second `WorkingSetMutex`
@@ -331,7 +356,22 @@ pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
     let deadline = Instant::now() + budget;
     let mut cursor = TRIM_CURSOR.lock().unwrap_or_else(|e| e.into_inner());
     if cursor.idx >= cursor.views.len() {
-        let found: Vec<(usize, usize)> = find().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        let found = if cursor.scan_at == 0
+            && let Some(cached) = cached_find()
+        {
+            cached
+        } else {
+            let start_at = cursor.scan_at;
+            if let Some(resume_at) = find_stepped(start_at, &mut cursor.scan_views, Some(deadline)) {
+                cursor.scan_at = resume_at;
+                return 0;
+            }
+            cursor.scan_at = 0;
+            let completed = std::mem::take(&mut cursor.scan_views);
+            store_find_cache(&completed);
+            completed
+        };
+        let found: Vec<(usize, usize)> = found.into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
         let views = if include_done {
             found
         } else {
@@ -373,109 +413,236 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
     (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
 }
 
+/// Skips permanent private title heaps (`regions::COMMITTED`) and our own
+/// streaming pager arena (`pager::arena_range`) in O(1) without issuing
+/// `VirtualQuery` (which walks millions of PTEs in `ntoskrnl!MiGetPageProtection`).
+/// Neither range can ever hold an NVIDIA `DXCache\*.nvph` file mapping.
+#[inline]
+fn skip_known_private_end(at: usize) -> Option<usize> {
+    let mut best = crate::regions::committed_heap_end(at);
+    let (p_base, p_len) = crate::pager::arena_range();
+    if p_len != 0 && at >= p_base {
+        let p_end = p_base.saturating_add(p_len);
+        if at < p_end {
+            best = Some(best.map_or(p_end, |cur| cur.max(p_end)));
+        }
+    }
+    best
+}
+
 /// Finds the end of a contiguous `AllocationBase` starting from `from` in O(log N)
-/// `VirtualQuery` calls (galloping + 4 KiB binary search, VODKA `abd2817`), with
-/// a 1-call fast exit when `from` is already outside `alloc_base`.
-fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+/// `VirtualQuery` calls (galloping + 4 KiB binary search, VODKA `abd2817`),
+/// returning `(end, next_mbi, timed_out)` so callers never re-query `end` and
+/// strictly obey `deadline`.
+fn skip_allocation_next(
+    alloc_base: usize,
+    from: usize,
+    prefetched: Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>,
+    deadline: Option<Instant>,
+) -> (usize, Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>, bool) {
     const PAGE: usize = 4096;
-    let Some(first) = query(from) else {
-        return from;
+    let Some(first) = prefetched.or_else(|| query(from)) else {
+        return (from, None, false);
     };
     if first.AllocationBase as usize != alloc_base {
-        return from;
+        return (from, Some(first), false);
     }
     let mut lo = (first.BaseAddress as usize).saturating_add(first.RegionSize);
     let mut step = 64usize << 10;
     let mut hi: Option<usize> = None;
+    let mut hi_mbi: Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> = None;
     while let Some(probe) = lo.checked_add(step) {
-        if let Some(m) = query(probe)
-            && m.AllocationBase as usize == alloc_base
-        {
-            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
-            step = step.saturating_mul(2).min(1usize << 30);
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return (lo, None, true);
+        }
+        if let Some(m) = query(probe) {
+            if m.AllocationBase as usize == alloc_base {
+                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+                step = step.saturating_mul(2).min(1usize << 30);
+            } else {
+                hi = Some(probe);
+                hi_mbi = Some(m);
+                break;
+            }
         } else {
             hi = Some(probe);
             break;
         }
     }
     let Some(mut hi) = hi else {
-        return lo;
+        return (lo, None, false);
     };
     while lo < hi {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return (lo, None, true);
+        }
         let mid = lo + ((hi - lo) / 2);
         let aligned = mid & !(PAGE - 1);
         if aligned <= lo {
-            if let Some(m) = query(lo)
-                && m.AllocationBase as usize == alloc_base
-            {
-                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            if let Some(m) = query(lo) {
+                if m.AllocationBase as usize == alloc_base {
+                    lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+                    return (lo, None, false);
+                }
+                return (lo, Some(m), false);
             }
-            break;
+            return (lo, None, false);
         }
-        if let Some(m) = query(aligned)
-            && m.AllocationBase as usize == alloc_base
-        {
-            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+        if let Some(m) = query(aligned) {
+            if m.AllocationBase as usize == alloc_base {
+                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            } else {
+                hi = aligned;
+                hi_mbi = Some(m);
+            }
         } else {
             hi = aligned;
+            hi_mbi = None;
         }
     }
-    lo
+    let reuse = hi_mbi.filter(|m| {
+        let b = m.BaseAddress as usize;
+        b <= lo && lo < b.saturating_add(m.RegionSize)
+    });
+    (lo, reuse, false)
 }
 
-/// The views of the driver's shader cache in the process: base and length.
-fn find() -> Vec<(usize, usize)> {
-    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+#[cfg(test)]
+fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+    skip_allocation_next(alloc_base, from, None, None).0
+}
+
+fn mapped_is_driver_cache(base: usize, name: &mut [u16; 1024]) -> bool {
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // Match `MIN_VIEW_BYTES` (32 MiB) so we NEVER call `K32GetMappedFileNameW`
-    // (kernel VAD lock + file-object lookup) on XMem's thousands of 4 MiB views!
+    // SAFETY: our own process; `name` holds that many UTF-16 code units.
+    let n = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            base as *const _,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize]))
+}
+
+/// Scans the process VAS starting at `start_at` for NVIDIA `DXCache\*.nvph`
+/// views (`>= MIN_VIEW_BYTES`), appending hits to `views`.
+/// Returns `None` when the scan finishes, or `Some(resume_at)` if `deadline`
+/// expired mid-scan.
+///
+/// Carries the next `MEMORY_BASIC_INFORMATION` forward across iterations to
+/// eliminate the 2x double-`VirtualQuery` per region, skips permanent title
+/// committed heaps & the pager arena in O(1), and only engages galloping
+/// binary search (`skip_allocation_next`) after 8 consecutive sub-regions of
+/// the same `AllocationBase` so normal allocations never trigger binary-search
+/// PTE walks inside `ntoskrnl!MiGetPageProtection`.
+fn find_stepped(
+    start_at: usize,
+    views: &mut Vec<(usize, usize)>,
+    deadline: Option<Instant>,
+) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION};
     const MIN_CACHE_REGION: usize = MIN_VIEW_BYTES;
-    let mut views = Vec::new();
-    let mut at = 0usize;
+    const FRAGMENTED_STREAK_TRIGGER: u32 = 8;
+    let mut at = start_at;
+    let mut cur: Option<MEMORY_BASIC_INFORMATION> = None;
     let mut steps = 0u32;
+    let mut prev_alloc = 0usize;
+    let mut same_alloc_streak = 0u32;
     let mut name = [0u16; 1024];
-    while let Some(m) = query(at) {
+    loop {
+        while let Some(skip_end) = skip_known_private_end(at) {
+            if skip_end <= at {
+                break;
+            }
+            at = skip_end;
+            cur = None;
+            prev_alloc = 0;
+            same_alloc_streak = 0;
+        }
+        if let Some(dl) = deadline
+            && steps.is_multiple_of(16)
+            && Instant::now() >= dl
+        {
+            return Some(at);
+        }
+        let Some(m) = cur.take().or_else(|| query(at)) else {
+            break;
+        };
         let base = m.BaseAddress as usize;
         let region_end = base.checked_add(m.RegionSize);
-        let mut next = region_end;
         let alloc = m.AllocationBase as usize;
-        if m.Type == MEM_MAPPED {
-            if alloc == base {
-                let end = region_end.map_or(base, |re| skip_allocation(base, re));
-                let len = end.saturating_sub(base);
-                if len >= MIN_CACHE_REGION {
-                    // SAFETY: our own process; `name` holds that many characters.
-                    let n = unsafe {
-                        K32GetMappedFileNameW(
-                            GetCurrentProcess(),
-                            base as *const _,
-                            name.as_mut_ptr(),
-                            name.len() as u32,
-                        )
+        let mut next = region_end;
+        if m.Type == MEM_MAPPED && alloc == base {
+            prev_alloc = alloc;
+            same_alloc_streak = 1;
+            if m.RegionSize >= MIN_CACHE_REGION {
+                if mapped_is_driver_cache(base, &mut name) {
+                    let (end, after, timed_out) = match region_end {
+                        Some(re) => skip_allocation_next(base, re, None, deadline),
+                        None => (base, None, false),
                     };
-                    if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                        views.push((base, len));
+                    if timed_out {
+                        return Some(base);
+                    }
+                    let len = end.saturating_sub(base).max(m.RegionSize);
+                    views.push((base, len));
+                    if end > base {
+                        next = Some(end);
+                        cur = after;
                     }
                 }
-                if end > base {
-                    next = Some(end);
-                }
-            } else if alloc != 0 {
-                let end = region_end.map_or(base, |re| skip_allocation(alloc, re));
-                if end > base {
-                    next = Some(end);
+            } else if let Some(re) = region_end {
+                // Single-region < 32 MiB MEM_MAPPED views (XMem's thousands of
+                // 64 KiB physical-page views) have a distinct `AllocationBase`
+                // on the very next region: carry `peek` forward as `cur` so we
+                // never query `re` twice and never call `skip_allocation_next`.
+                if let Some(peek) = query(re) {
+                    if peek.AllocationBase as usize == base {
+                        let (end, after, timed_out) = skip_allocation_next(base, re, Some(peek), deadline);
+                        if timed_out {
+                            return Some(base);
+                        }
+                        let len = end.saturating_sub(base);
+                        if len >= MIN_CACHE_REGION && mapped_is_driver_cache(base, &mut name) {
+                            views.push((base, len));
+                        }
+                        if end > base {
+                            next = Some(end);
+                            cur = after;
+                        }
+                    } else {
+                        cur = Some(peek);
+                    }
+                } else {
+                    break;
                 }
             }
-        } else if alloc != 0 {
-            // Skip entire MEM_PRIVATE / MEM_IMAGE reservations in O(log N).
-            let end = region_end.map_or(base, |re| skip_allocation(alloc, re));
-            if end > base {
-                next = Some(end);
+        } else {
+            if alloc != 0 && alloc == prev_alloc {
+                same_alloc_streak = same_alloc_streak.saturating_add(1);
+                if same_alloc_streak >= FRAGMENTED_STREAK_TRIGGER
+                    && let Some(re) = region_end
+                {
+                    let (end, after, timed_out) = skip_allocation_next(alloc, re, None, deadline);
+                    if timed_out {
+                        return Some(end.max(re));
+                    }
+                    if end > base {
+                        next = Some(end);
+                        cur = after;
+                    }
+                    same_alloc_streak = 0;
+                }
+            } else {
+                prev_alloc = alloc;
+                same_alloc_streak = u32::from(alloc != 0);
             }
         }
         steps = steps.wrapping_add(1);
-        if steps.is_multiple_of(128) {
+        if deadline.is_none() && steps.is_multiple_of(128) {
             std::thread::sleep(Duration::from_millis(1));
         }
         match next {
@@ -483,6 +650,14 @@ fn find() -> Vec<(usize, usize)> {
             _ => break,
         }
     }
+    None
+}
+
+/// The views of the driver's shader cache in the process: base and length.
+fn find_full() -> Vec<(usize, usize)> {
+    let mut views = Vec::new();
+    let _ = find_stepped(0, &mut views, None);
+    store_find_cache(&views);
     views
 }
 
@@ -657,7 +832,18 @@ mod tests {
             }
             let base = view as usize;
             assert_eq!(resident(base), LEN / 4096);
+            let (end, next_mbi, timed_out) = skip_allocation_next(base, base, None, None);
+            assert!(!timed_out);
+            assert_eq!(end.saturating_sub(base), LEN);
+            if let Some(m) = next_mbi {
+                let mb = m.BaseAddress as usize;
+                assert!(mb <= end && end < mb.saturating_add(m.RegionSize));
+            }
             assert_eq!(skip_allocation(base, base).saturating_sub(base), LEN);
+            // Verify `find_stepped` honors an already-expired deadline immediately.
+            let mut partial = Vec::new();
+            let resumed = find_stepped(0, &mut partial, Some(Instant::now()));
+            assert!(resumed.is_some());
             take_out(base, LEN, Duration::ZERO);
             assert!(
                 resident(base) < LEN / 4096 / 8,
