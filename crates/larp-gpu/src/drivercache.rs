@@ -50,12 +50,13 @@ const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
 const IDLE_POLL_SECS: u64 = 300;
 /// Available memory under which views are taken out again, in MB.
 const DEFAULT_LOW_MB: u64 = 2048;
-/// On `>= 32 GB` RAM hosts (`>= 30 GiB` usable), keep NVIDIA `*.nvph` shader
+/// On `>= 64 GB` RAM workstations (`>= 48 GiB` usable), keep NVIDIA `*.nvph` shader
 /// cache views warm in physical RAM while `>= 4 GiB` physical RAM remains
-/// available (`LARP_DRIVER_CACHE_KEEP_WARM=0` disables). Avoids burning
-/// ~4,000 ms of NT kernel `WorkingSetMutex` time mid-gameplay for minimal
-/// working-set gain, while trimming cleanly before `memman` reaches `Pressure`/`Red`.
-const KEEP_WARM_MIN_TOTAL: u64 = 30 << 30;
+/// available (`LARP_DRIVER_CACHE_KEEP_WARM=0` disables). On 32 GB hosts, letting
+/// `drivercache` perform its single gentle 4 MiB-chunk trim moves ~5.0 GB of boot-
+/// scanned `*.nvph` pages to Standby once (preventing `LARP_MEM` Red-band stalls),
+/// after which `done` suppresses further VAS scans unless free RAM drops < 2 GiB.
+const KEEP_WARM_MIN_TOTAL: u64 = 48 << 30;
 const KEEP_WARM_MIN_AVAIL: u64 = 4 << 30;
 
 fn keep_warm_for(total: Option<u64>, available: u64, env: Option<&str>) -> bool {
@@ -191,7 +192,7 @@ fn run(every: u64) {
             if !LOGGED_KEEP_WARM.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(
                     avail_mb = available >> 20,
-                    "driver shader cache: keeping *.nvph warm in RAM (>= 32 GB host with >= 2 GB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
+                    "driver shader cache: keeping *.nvph warm in RAM (>= 48 GiB host with >= 4 GiB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
                 );
             }
             if looks >= LOOKS {
@@ -600,14 +601,16 @@ mod tests {
     fn keep_warm_gates_trim_by_ram_and_headroom() {
         let g16 = Some(16u64 << 30);
         let g32 = Some(32u64 << 30);
+        let g64 = Some(64u64 << 30);
         let avail_high = 6u64 << 30;
         let avail_low = 2u64 << 30;
         assert!(!keep_warm_for(g16, avail_high, None));
-        assert!(keep_warm_for(g32, avail_high, None));
-        assert!(!keep_warm_for(g32, avail_low, None));
-        assert!(!keep_warm_for(g32, avail_high, Some("0")));
-        assert!(keep_warm_for(g16, avail_high, Some("1")));
-        assert!(!keep_warm_for(g16, avail_low, Some("1")));
+        assert!(!keep_warm_for(g32, avail_high, None));
+        assert!(keep_warm_for(g64, avail_high, None));
+        assert!(!keep_warm_for(g64, avail_low, None));
+        assert!(!keep_warm_for(g64, avail_high, Some("0")));
+        assert!(keep_warm_for(g32, avail_high, Some("1")));
+        assert!(!keep_warm_for(g32, avail_low, Some("1")));
     }
 
     /// A touched view of a section is in the working set, and out of it
