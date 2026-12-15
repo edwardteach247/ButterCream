@@ -82,6 +82,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _189;
 static bool _39349;
@@ -1163,7 +1164,7 @@ void comp_main()
                 float _1667 = asfloat(_1648);
                 precise float _1668 = (-0.0f) - _1667;
                 float _1674 = sqrt(mad(_1668, _1667, 1.0f));
-                uint _1681 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _415) | (114688u & (_226 << 12u))) | (16256u & (_416 << 7u))), 134217727u)).x);
+                uint _1681 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _415) | (114688u & (_226 << 12u))) | (16256u & (_416 << 7u))), _226, 12u), 134217727u)).x);
                 precise float _1691 = 0.5f + float(_1681 & 255u);
                 precise float _1692 = 0.5f + float((_1681 >> 8u) & 255u);
                 precise float _1693 = 0.5f + float((_1681 >> 16u) & 255u);
@@ -5892,7 +5893,7 @@ void comp_main()
                 }
                 float _20228 = asfloat(_20212);
                 precise float _20229 = (-0.0f) - _20228;
-                uint _20238 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _248) | (114688u & (_226 << 12u))) | (16256u & (_249 << 7u))), 134217727u)).x);
+                uint _20238 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _248) | (114688u & (_226 << 12u))) | (16256u & (_249 << 7u))), _226, 12u), 134217727u)).x);
                 float _20246 = float((_20238 >> 16u) & 255u);
                 uint _20247 = asuint(_20246);
                 float _20248 = sqrt(mad(_20229, _20228, 1.0f));

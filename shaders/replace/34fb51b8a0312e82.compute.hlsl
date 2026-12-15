@@ -253,6 +253,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 gatherUV = (floor(prevPixF) + 1.0f) * screenParams.zw;
 
     // 5. Temporal reprojection and diffuse GI accumulation.
+    bool4  specValid = false;
     float4 reprojW = 0.0f;
     float3 diffOut = curDiff;
     float  blendFactor = 0.0f;
@@ -271,7 +272,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         Texture2D<float4> prevNormTex  = ResourceDescriptorHeap[min(tab1_384.z, NULL_VIEW_SLOT)];
         Texture2D<float4> prevMetaTex  = ResourceDescriptorHeap[min(tab1_128.x, NULL_VIEW_SLOT)];
 
-        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        float4 signedDepth = prevDepthTex.GatherRed(s0, gatherUV);
+        // Signed linear depth encodes whether the previous pixel wrote specular GI (`16-darlinglucia` `b72889c`).
+        specValid = signedDepth < 0.0f;
+        float4 gPrevDepth = abs(signedDepth);
         float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
         float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
@@ -306,7 +310,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float normalRejParam = asfloat(cbMain128.z);
 
         // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
-        int2 basePos = int2(prevPixF);
+        int2 basePos = int2(floor(prevPixF));
         int2 maxCoordI = int2(maxCoord);
         bool x0Ok = (basePos.x >= 0) & (basePos.x < maxCoordI.x);
         bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < maxCoordI.x);
@@ -321,6 +325,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 tapRough2 = (float4)((gPrevMeta >> 4u) & 3u) * 0.333333343f;
         float4 tapHist = (float4)(gPrevMeta & 15u);
 
+        // Reject zero-history taps and disocclusions before renormalization (`16-darlinglucia` `b72889c`).
+        tapValid = and(tapValid, and(tapHist > 0.0f, relDz < 0.05f));
         float4 disocc = select(tapClass == surfaceClass, saturate(relDz * depthRejScale), 1.0f);
         float accNormalConf = 0.0f;
 
@@ -495,9 +501,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 gSpecR = prevSpecTex.GatherRed(s1, gatherUV);
             float4 gSpecG = prevSpecTex.GatherGreen(s1, gatherUV);
             float4 gSpecB = prevSpecTex.GatherBlue(s1, gatherUV);
-            float3 prevSpec = weighted_gather_rgb(reprojW, gSpecR, gSpecG, gSpecB) * prevExp;
-            float3 tmPrevSpec = tonemap_fwd(prevSpec, tonemapScale);
-            tmSpec = lerp(tmSpec, tmPrevSpec, (blendFactor * specHistFactor) * viewAlign);
+            float4 sw = select(specValid, reprojW, 0.0f);
+            float support = dot(sw, float4(1, 1, 1, 1));
+            if (support > 0.00001f)
+            {
+                float3 prevSpec = weighted_gather_rgb(
+                    sw / support,
+                    select(specValid, gSpecR, 0.0f),
+                    select(specValid, gSpecG, 0.0f),
+                    select(specValid, gSpecB, 0.0f)
+                ) * prevExp;
+                tmSpec = lerp(tmSpec, tonemap_fwd(prevSpec, tonemapScale), (blendFactor * specHistFactor) * viewAlign * saturate(support));
+            }
         }
 
         float3 specFinal = tonemap_inv(tmSpec, tonemapScale) * expCur.y;

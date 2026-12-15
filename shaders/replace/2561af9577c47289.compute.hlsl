@@ -1,3 +1,7 @@
+// On an Intel card under Windows (the build with LARP_COMMITTED_GUARD) this program is the light-atlas form of 2561af9577c47289.arcvi.hlsli (fewer meetings between the host's two waves); every other host builds the form below, unchanged.
+#ifdef LARP_COMMITTED_GUARD
+#include "2561af9577c47289.arcvi.hlsli"
+#else
 // 2561af9577c47289, compute: ptfx_CS_lightAtlas_Sprite_7939318e_Wrapped (64 x 1 x 1). Offsets are the console
 // program's.
 //
@@ -9950,3 +9954,4 @@ void main(SPIRV_Cross_Input stage_input)
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
+#endif /* LARP_COMMITTED_GUARD */

@@ -184,6 +184,8 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
     return _6911;
 }
 
+#include "shadow_history.hlsli"
+
 void comp_main()
 {
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
@@ -2074,6 +2076,31 @@ void comp_main()
                                     {
                                         _19767 = _17800;
                                         _19769 = 1065353216u;
+#ifdef LARP_SHADOW_HISTORY
+                                        // (shadow_history.hlsli: a word refused only because the turn or the jitter changed the surface it is)
+                                        ShadowHistoryIn _shadow = (ShadowHistoryIn)0;
+                                        _shadow.table = _89;
+                                        _shadow.view_entry = _18252;
+                                        _shadow.camera = _18232;
+                                        _shadow.pixel = uint2(_18071, _18072);
+                                        _shadow.depth = _18390;
+                                        _shadow.old_uv = float2(_18129, _18124);
+                                        _shadow.size = float2(_18097, _18101);
+                                        _shadow.inv_size = float2(_18105, _18109);
+                                        _shadow.light = float3(shadow_history_camera(_18147, 272u), shadow_history_camera(_18147, 276u), shadow_history_camera(_18147, 280u));
+                                        _shadow.tolerance = 0.25f * asfloat(_17980 ? 1109393408u : asuint(_17971));
+                                        _shadow.most = asfloat(_17987);
+                                        _shadow.sampled = true; // (a ray for every word; none beside it, so `beside` stays 0)
+                                        _shadow.rays = asfloat(_17800).xxxx;
+                                        _shadow.depths = 1.0f.xxxx;
+                                        float _shadow_light;
+                                        float _shadow_count;
+                                        if (shadow_history_keep(_shadow, _shadow_light, _shadow_count))
+                                        {
+                                            _19767 = asuint(_shadow_light);
+                                            _19769 = asuint(_shadow_count);
+                                        }
+#endif
                                     }
                                     _19768 = _19767;
                                     _19770 = _19769;

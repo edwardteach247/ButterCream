@@ -4,8 +4,7 @@
 //
 // Interface (matches translation 1:1):
 // - b0, space0: UserData (12 dwords): ud[2].x = slot 0 table (A), ud[2].y = slot 1 table (B)
-// - t252, space1: descriptor table slot lists
-// - t253, space1: per-slot raw buffer view byte shifts
+// - t252, space1: descriptor table slot lists (packed t252: 28-bit slot + 2-bit dword shift in bits 28..29; bit 31 = CONSTANTS_IN_HEAP)
 // - s0 (linear clamp), s1 (point clamp), s2 (trilinear clamp), space0
 // - ISG1: SV_Position0 (reg 0, xyzw, noperspective), TEXCOORD0 (reg 1, xy, linear)
 // - OSG1: SV_Target0 (reg 0, xyzw)
@@ -28,7 +27,6 @@ cbuffer UserData : register(b0, space0)
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
-ByteAddressBuffer t_shifts : register(t253, space1);
 
 SamplerState s0 : register(s0, space0); // linear clamp
 SamplerState s1 : register(s1, space0); // point clamp
@@ -36,7 +34,7 @@ SamplerState s2 : register(s2, space0); // trilinear clamp
 
 #include "view_heap_layout.hlsli"
 static const uint NULL_VIEW_SLOT = NULL_SLOT;
-static const uint SHIFT_MAX_SLOT = 2097151u;
+static const uint TABLE_SLOT_MASK = 0x0fffffffu;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
@@ -44,12 +42,17 @@ uint table_word(uint table_base, uint byte_off)
     return WaveReadLaneFirst(t_tables.Load(((table_base + byte_off) >> 5u) << 2u));
 }
 
+uint view_slot(uint table_base, uint byte_off)
+{
+    return min(table_word(table_base, byte_off) & TABLE_SLOT_MASK, NULL_VIEW_SLOT);
+}
+
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
 {
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : (w & TABLE_SLOT_MASK), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
@@ -58,8 +61,8 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : WaveReadLaneFirst(t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u));
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    base_off = hi ? (w << 4u) : ((w >> 26u) & 12u);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : (w & TABLE_SLOT_MASK), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
@@ -83,7 +86,7 @@ float4 main(PSInput input) : SV_Target0
     const float2 uv = input.uv;
 
     // Sample pre-pass CoC texture (table B + 0x60, s0 linear clamp).
-    Texture2D<float4> cocTex = ResourceDescriptorHeap[min(table_word(tabB, 96u), NULL_VIEW_SLOT)];
+    Texture2D<float4> cocTex = ResourceDescriptorHeap[view_slot(tabB, 96u)];
     float cocBias = cocTex.SampleLevel(s0, uv, 0.0f).x - 1.0f;
 
     // Win 1A: Whenever |cocBias| <= 0.5, |min(cocBias, |physCoc|)| <= 0.5 is guaranteed for all
@@ -133,7 +136,7 @@ float4 main(PSInput input) : SV_Target0
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 
-        Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word(tabB, 160u), NULL_VIEW_SLOT)];
+        Texture2D<float4> depthTex = ResourceDescriptorHeap[view_slot(tabB, 160u)];
         float rawDepth = depthTex.SampleLevel(s1, uv, 0.0f).x;
 
         const float2 depthProj = WaveReadLaneFirst(asfloat(cb1.Load2(min(cb1Base + 8u, RAW_MAX_OFFSET))));
@@ -289,7 +292,7 @@ float4 main(PSInput input) : SV_Target0
             int iy = int(float(screenDim.y) * uv.y);
             uint bnIdx = ((uint(iy) << 7u) & 0x3f80u) | (uint(ix) & 0x7fu) | ((frameIdx << 14u) & 0x1c000u);
 
-            Buffer<float4> blueNoise = ResourceDescriptorHeap[min(table_word(tabA, 256u), NULL_VIEW_SLOT)];
+            Buffer<float4> blueNoise = ResourceDescriptorHeap[view_slot(tabA, 256u)];
             uint bnRaw = asuint(blueNoise.Load(bnIdx).x);
 
             float2 jitter = mad(3.90625e-3f, float2(float(bnRaw & 255u), float((bnRaw >> 8u) & 255u)) + 0.5f, -0.5f);
@@ -318,7 +321,7 @@ float4 main(PSInput input) : SV_Target0
     float2 uv0 = invBokehSize * mad(p1, rcp(sum0), tc - 0.5f);
     float2 uv1 = invBokehSize * mad(f2 * f, rcp(sum1), tc + 1.5f);
 
-    Texture2D<float4> bokehTex = ResourceDescriptorHeap[min(table_word(tabB, 64u), NULL_VIEW_SLOT)];
+    Texture2D<float4> bokehTex = ResourceDescriptorHeap[view_slot(tabB, 64u)];
     min16float3 c00 = min16float3(bokehTex.SampleLevel(s0, float2(uv0.x, uv0.y), 0.0f).rgb);
     min16float3 c01 = min16float3(bokehTex.SampleLevel(s0, float2(uv0.x, uv1.y), 0.0f).rgb);
     min16float3 c10 = min16float3(bokehTex.SampleLevel(s0, float2(uv1.x, uv0.y), 0.0f).rgb);

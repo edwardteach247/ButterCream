@@ -1831,7 +1831,14 @@ void comp_main()
                     {
                     }
                     rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                     rq_t = rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                    [branch] if (rq_hit)
+                    {
+                        rq_t = rq.CommittedRayT();
+                    }
+#endif /* LARP_COMMITTED_GUARD */
                 }
                 uint _5017 = rq_hit ? asuint(rq_t) : _2224;
                 uint _5018 = rq_hit ? 1u : 0u;
@@ -2084,6 +2091,7 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
         }
     }
+    GroupMemoryBarrier();
     uint _5692 = _67[0u];
     if (!(256u > _5692))
     {
@@ -2162,6 +2170,7 @@ void comp_main()
         uint _5887 = _5803 - (_5827 * _5704);
         uint _5888 = ((_94 + (((7u < _5828) ? 7u : _5828) << 3u)) << 1u) + 2052u;
         bool _5897 = _5704 <= _5887;
+        GroupMemoryBarrier();
         float2 _5902 = spvUnpackHalf2x16(((_67[_5856 >> 2u] >> ((_5856 & 3u) << 3u)) & 65535u) & 65535u);
         float _5903 = _5902.x;
         uint _5904 = WaveReadLaneFirst(_5897 ? (1u + _5827) : _5827);
@@ -2218,12 +2227,16 @@ void comp_main()
             }
             else
             {
-                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952, _5935)] = asfloat(uint(mad(255.0f, _5997, 0.5f))).xxxx;
+                float _od_recon = asfloat(uint(mad(255.0f, _5997, 0.5f)));
+                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952 ^ 1u, _5935)] = _od_recon.xxxx;
+                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952 ^ 1u, _5935)] = _od_recon.xxxx;
                 _6138 = (255u < _67[0u]) ? 4294967295u : 0u;
             }
             if (4294967295u == _6138)
             {
-                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952, _5935)] = asfloat(uint(mad(255.0f, _5276, 0.5f))).xxxx;
+                float _od_trace = asfloat(uint(mad(255.0f, _5276, 0.5f)));
+                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((_5710 >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952, _5935)] = _od_trace.xxxx;
+                heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 352u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT))[uint2(_5952, _5935)] = _od_trace.xxxx;
             }
         }
         else

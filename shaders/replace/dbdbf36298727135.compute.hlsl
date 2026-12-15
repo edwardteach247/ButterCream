@@ -55,6 +55,7 @@
 // crates/larp-shader/src/emit/by_hash/code.rs) still store round(63 sqrt(v)) << 2, which a read here takes for v.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _141;
 static bool _35296;
@@ -1975,7 +1976,7 @@ void comp_main()
                     uint _2342 = (_264 << 3u) | 4u;
                     uint _2343 = _2325 + _2254;
                     uint _2351 = asuint(asfloat(heap_ByteAddressBuffer(_2245).Load<uint>((min(((_2343 < _2254) ? _2325 : _2343), 2147483584u) >> 2u) * 4 + 0)));
-                    uint _2355 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(((((_378 << 13u) & 114688u) | (16256u & (uint(_796) << 7u))) | (127u & uint(_553))), 134217727u)).x);
+                    uint _2355 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT(((((_378 << 13u) & 114688u) | (16256u & (uint(_796) << 7u))) | (127u & uint(_553))), _378, 13u), 134217727u)).x);
                     uint _2356 = _2342 + _2239;
                     bool _2364 = 1u == (3u & _586);
                     uint _2365 = _2364 ? 0u : asuint(_2271);
@@ -6076,7 +6077,7 @@ void comp_main()
                             uint _19743 = _19702 + _19699;
                             uint _19774 = (_264 << 3u) | 4u;
                             precise float _19775 = 0.5f * _18464;
-                            uint _19779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & uint(_17835)) | ((_378 << 13u) & 114688u)) | (16256u & (uint(_17836) << 7u))), 134217727u)).x);
+                            uint _19779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_110 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & uint(_17835)) | ((_378 << 13u) & 114688u)) | (16256u & (uint(_17836) << 7u))), _378, 13u), 134217727u)).x);
                             uint _19780 = _17489 + _19699;
                             uint _19788 = asuint(asfloat(heap_ByteAddressBuffer(_19690).Load<uint>((min(((_19780 < _19699) ? _17489 : _19780), 2147483584u) >> 2u) * 4 + 0)));
                             uint _19789 = _19774 + _19684;

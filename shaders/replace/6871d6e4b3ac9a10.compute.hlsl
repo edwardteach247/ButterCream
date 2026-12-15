@@ -419,6 +419,7 @@ Sums group_sums(bool act, float3 s, float3 t)
 // ---- what every lane of a copy computes before the march, without the other lanes (0x194-0x1f64) ----
 struct Setup
 {
+    float coverage;
     uint px, py;
     float u, v;
     float o19, o20;                  // the two depths the transmittance's output tests (0x57f4)
@@ -490,12 +491,21 @@ Setup setup(uint lx, uint ly, uint3 gid)
     bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
     float4 g = front ? g160 : g100;                               // 0x1d8-0x1f0
 
+    // Neon3 water-fringe coverage union (`16-darlinglucia` `b72889c`): full coverage leaves march unchanged.
+    float4 wet = max(float4(g160 != 0.0f), float4(g100 != 0.0f));
+    k.coverage = dot(wet, float4(0.25f, 0.25f, 0.25f, 0.25f));
+
     // 0x200-0x274: the least of the four depths (0 taken as 1) and its texel's offset.
     P float c19 = g.x != 0.0f ? g.x : 1.0f;
     P float c20 = g.y != 0.0f ? g.y : 1.0f;
     P float cz = g.z != 0.0f ? g.z : 1.0f;
     P float cw = g.w != 0.0f ? g.w : 1.0f;
     P float d21 = fmin_c(fmin_c(fmin_c(c19, c20), cz), cw);     // 0x220, 0x22c
+    // Neon3 depth split guard: across a depth discontinuity prefer the near wet texel for depth & UV.
+    float nearWet = max(m18, m19);
+    float denom = 1.0f + raw_f(b40, 0xcu) - nearWet;
+    if (nearWet > 0.0f && denom > 0.0f && nearWet - d21 > 0.05f * denom)
+        d21 = nearWet;
     bool e0 = c19 == d21, e1 = c20 == d21, e2 = cz == d21, e3 = cw == d21;   // 0x230, 0x234, 0x248, 0x260
     P float o19 = e0 ? -0.5f : 0.0f;                              // 0x23c
     P float o20 = (e1 || e0) ? 0.5f : 0.0f;                       // 0x244, 0x24c
@@ -517,6 +527,12 @@ Setup setup(uint lx, uint ly, uint3 gid)
         P float c = g160.z == 0.0f ? 1.0f : g160.z;
         P float d = g160.w == 0.0f ? 1.0f : g160.w;
         d20 = fmin_c(fmin_c(fmin_c(a, b), c), d);                 // 0x320, 0x328
+    }
+
+    // Neon3 rear-layer composite guard: only composite the overlapping front sample at its chosen UV.
+    if (!front && m18 > 0.0f) {
+        float paired = e3 ? g160.w : (e2 ? g160.z : (e1 ? g160.y : g160.x));
+        d20 = paired > 0.0f && paired <= d21 ? paired : 0.0f;
     }
 
     // 0x338-0x560: the distances, the ray, the dither.
@@ -2597,10 +2613,22 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o1c0 = ResourceDescriptorHeap[sB_1c0];
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[sB_220];
         bool none = 0.0f == fmax_c(K.o19, K.o20);                 // 0x57f4, 0x5808
-        o260[uint2(K.px, K.py)] = float4(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z), 0.0f);   // 0x585c
-        o240[uint2(K.px, K.py)] = float4(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z, 1.0f);   // 0x5864
+        float3 scatter = float3(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z));
+        float3 transmission = none ? float3(0, 0, 0) : T;
+        float3 farLight = float3(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z));
+        // Bit-level finite guard + edge coverage blend (`16-darlinglucia` `b72889c`).
+        if (any((asuint(scatter) & 0x7fffffffu) >= 0x7f800000u)) scatter = 0;
+        if (any((asuint(transmission) & 0x7fffffffu) >= 0x7f800000u)) transmission = 1;
+        if (any((asuint(farLight) & 0x7fffffffu) >= 0x7f800000u)) farLight = 0;
+        if (K.coverage < 1.0f) {
+            scatter *= K.coverage;
+            farLight *= K.coverage;
+            transmission = lerp(float3(1, 1, 1), transmission, K.coverage);
+        }
+        o260[uint2(K.px, K.py)] = float4(scatter, 0.0f);          // 0x585c
+        o240[uint2(K.px, K.py)] = float4(transmission, 1.0f);     // 0x5864
         o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
-        o220[uint2(K.px, K.py)] = float4(lmul(a120_4, F.x), lmul(a120_4, F.y), lmul(a120_4, F.z), 0.0f);   // 0x5874
+        o220[uint2(K.px, K.py)] = float4(farLight, 0.0f);         // 0x5874
     }
 }
 

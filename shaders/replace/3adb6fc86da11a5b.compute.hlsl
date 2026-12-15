@@ -870,6 +870,7 @@ void comp_main()
                                         if (_q1_traced)
                                         {
                                             _q1_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                             _q1_t = _shared_rq.CommittedRayT();
                                             _q1_front = _shared_rq.CommittedTriangleFrontFace();
                                             _q1_bary = _shared_rq.CommittedTriangleBarycentrics();
@@ -877,6 +878,25 @@ void comp_main()
                                             _q1_instance_index = _q1_hit ? _shared_rq.CommittedInstanceIndex() : 0u;
                                             _q1_geometry = _q1_hit ? (_shared_rq.CommittedGeometryIndex() << 8u) : 0u;
                                             _q1_primitive = _q1_hit ? _shared_rq.CommittedPrimitiveIndex() : 0u;
+#else /* LARP_COMMITTED_GUARD */
+                                            [branch] if (_q1_hit)
+                                            {
+                                                _q1_t = _shared_rq.CommittedRayT();
+                                                _q1_front = _shared_rq.CommittedTriangleFrontFace();
+                                                _q1_bary = _shared_rq.CommittedTriangleBarycentrics();
+                                                _q1_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                                _q1_instance_index = _shared_rq.CommittedInstanceIndex();
+                                                _q1_geometry = (_shared_rq.CommittedGeometryIndex() << 8u);
+                                                _q1_primitive = _shared_rq.CommittedPrimitiveIndex();
+                                            }
+                                            else
+                                            {
+                                                _q1_contribution = 0u;
+                                                _q1_instance_index = 0u;
+                                                _q1_geometry = 0u;
+                                                _q1_primitive = 0u;
+                                            }
+#endif /* LARP_COMMITTED_GUARD */
                                         }
                                         _4505 = _2730;
                                         _4506 = _q1_count;
@@ -1343,7 +1363,14 @@ void comp_main()
                                     if (_q2_traced)
                                     {
                                         _q2_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                         _q2_t = _shared_rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                        [branch] if (_q2_hit)
+                                        {
+                                            _q2_t = _shared_rq.CommittedRayT();
+                                        }
+#endif /* LARP_COMMITTED_GUARD */
                                     }
                                     _7758 = _q2_hit ? asuint(_q2_t) : 1176256512u;
                                     _7759 = _6529;
@@ -1535,7 +1562,14 @@ void comp_main()
                                         if (_q3_traced)
                                         {
                                             _q3_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                             _q3_t = _shared_rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                            [branch] if (_q3_hit)
+                                            {
+                                                _q3_t = _shared_rq.CommittedRayT();
+                                            }
+#endif /* LARP_COMMITTED_GUARD */
                                         }
                                         _10619 = _q3_hit ? asuint(_q3_t) : 1176256512u;
                                         _10620 = _9390;

@@ -307,6 +307,7 @@ float eval_contact_step(
     }
 }
 
+[WaveSize(32)]
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 {

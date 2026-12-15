@@ -1,3 +1,7 @@
+// On an Intel card under Windows (the build with LARP_COMMITTED_GUARD) this program is from before its ray query walks were shared (fb515ca95d694c18.unshared.hlsli): Intel's compiler crashes making the shared form below.
+#ifdef LARP_COMMITTED_GUARD
+#include "fb515ca95d694c18.unshared.hlsli"
+#else
 // fb515ca95d694c18, compute: RTShadowTrace32HQ_Tiled.
 //
 // The layer's translation of the console program, its walks left in, turned into HLSL
@@ -112,6 +116,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _1126;
 static bool _172426;
@@ -4538,7 +4543,7 @@ void comp_main()
                         uint _1698 = min((_1694 ? HEAP_VIEW_SLOT : _1692), NULL_SLOT);
                         uint _1714 = min((((_133 + 576u) >> 5u) << 2u), 2147483584u);
                         uint _1728 = _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_1698).Load<uint>(((min(((_1694 ? (_1692 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w) << 14u) & 114688u);
-                        uint _1734 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1714 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _489) | _1728) | (16256u & (_490 << 7u))), 134217727u)).x);
+                        uint _1734 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1714 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _489) | _1728) | (16256u & (_490 << 7u))), _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_1698).Load<uint>(((min(((_1694 ? (_1692 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w))), 14u), 134217727u)).x);
                         precise float _1743 = 0.5f + float(_1734 & 255u);
                         precise float _1744 = 0.5f + float((_1734 >> 8u) & 255u);
                         precise float _1745 = 0.5f + float((_1734 >> 16u) & 255u);
@@ -9931,7 +9936,7 @@ void comp_main()
                                     precise float _29045 = (-0.0f) - _29044;
                                     precise float _29046 = _29045 * _29044;
                                     precise float _29047 = _29046 + 1.0f;
-                                    uint _29054 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1714 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_283 << 7u)) | (127u & _282)) | _1728), 134217727u)).x);
+                                    uint _29054 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1714 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_283 << 7u)) | (127u & _282)) | _1728), _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_1698).Load<uint>(((min(((_1694 ? (_1692 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w))), 14u), 134217727u)).x);
                                     float _29063 = sqrt(_29047);
                                     precise float _29064 = 0.5f + float(_29054 & 255u);
                                     precise float _29065 = 0.5f + float((_29054 >> 8u) & 255u);
@@ -15714,7 +15719,7 @@ void comp_main()
                         uint _55618 = min((_55614 ? HEAP_VIEW_SLOT : _55612), NULL_SLOT);
                         uint _55633 = min((((_133 + 576u) >> 5u) << 2u), 2147483584u);
                         uint _55644 = _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_55618).Load<uint>(((min(((_55614 ? (_55612 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w) << 14u) & 114688u);
-                        uint _55650 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_55633 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _489) | _55644) | (16256u & (_490 << 7u))), 134217727u)).x);
+                        uint _55650 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_55633 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _489) | _55644) | (16256u & (_490 << 7u))), _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_55618).Load<uint>(((min(((_55614 ? (_55612 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w))), 14u), 134217727u)).x);
                         precise float _55659 = 0.5f + float(_55650 & 255u);
                         precise float _55660 = 0.5f + float((_55650 >> 8u) & 255u);
                         precise float _55661 = 0.5f + float((_55650 >> 16u) & 255u);
@@ -21026,7 +21031,7 @@ void comp_main()
                                     precise float _82709 = (-0.0f) - _82708;
                                     precise float _82710 = _82709 * _82708;
                                     precise float _82711 = _82710 + 1.0f;
-                                    uint _82718 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_55633 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_283 << 7u)) | (127u & _282)) | _55644), 134217727u)).x);
+                                    uint _82718 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_55633 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_283 << 7u)) | (127u & _282)) | _55644), _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_55618).Load<uint>(((min(((_55614 ? (_55612 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w))), 14u), 134217727u)).x);
                                     float _82727 = sqrt(_82711);
                                     precise float _82728 = 0.5f + float(_82718 & 255u);
                                     precise float _82729 = 0.5f + float((_82718 >> 8u) & 255u);
@@ -26722,7 +26727,7 @@ void comp_main()
                     uint _109382 = min((_109378 ? HEAP_VIEW_SLOT : _109376), NULL_SLOT);
                     uint _109397 = min((((_133 + 576u) >> 5u) << 2u), 2147483584u);
                     uint _109408 = _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_109382).Load<uint>(((min(((_109378 ? (_109376 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w) << 14u) & 114688u);
-                    uint _109414 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_109397 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(((_109365 | _109408) | _109370), 134217727u)).x);
+                    uint _109414 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_109397 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT(((_109365 | _109408) | _109370), _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_109382).Load<uint>(((min(((_109378 ? (_109376 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w))), 14u), 134217727u)).x);
                     precise float _109423 = 0.5f + float(_109414 & 255u);
                     precise float _109424 = 0.5f + float((_109414 >> 8u) & 255u);
                     precise float _109425 = 0.5f + float((_109414 >> 16u) & 255u);
@@ -31824,7 +31829,7 @@ void comp_main()
                                 precise float _136424 = (-0.0f) - _136423;
                                 precise float _136425 = _136424 * _136423;
                                 precise float _136426 = _136425 + 1.0f;
-                                uint _136432 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_109397 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(((_109370 | _109365) | _109408), 134217727u)).x);
+                                uint _136432 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_109397 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT(((_109370 | _109365) | _109408), _329 ? 0u : ((asuint(asfloat(uint4(_1126, _1126, _1126, heap_ByteAddressBuffer(_109382).Load<uint>(((min(((_109378 ? (_109376 << 4u) : 0u) + 208u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w))), 14u), 134217727u)).x);
                                 float _136441 = sqrt(_136426);
                                 precise float _136442 = 0.5f + float(_136432 & 255u);
                                 precise float _136443 = 0.5f + float((_136432 >> 8u) & 255u);
@@ -36807,3 +36812,4 @@ void main(SPIRV_Cross_Input stage_input)
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
+#endif /* LARP_COMMITTED_GUARD */

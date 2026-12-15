@@ -182,6 +182,8 @@ bool candidate_commits(float _3595, uint _3656, uint _3759, uint _3838, float3 r
     return 4294967295u == _4072;
 }
 
+#include "shadow_history.hlsli"
+
 void comp_main()
 {
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
@@ -634,9 +636,18 @@ void comp_main()
                             }
                         }
                         rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                         rq_t = _shared_rq.CommittedRayT();
                         rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                         rq_geometry = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                        [branch] if (rq_hit)
+                        {
+                            rq_t = _shared_rq.CommittedRayT();
+                            rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                            rq_geometry = _shared_rq.CommittedGeometryIndex();
+                        }
+#endif /* LARP_COMMITTED_GUARD */
                     }
                     _4297 = rq_hit ? 1u : 0u;
                     _4298 = rq_hit ? 1u : 0u;
@@ -793,9 +804,18 @@ void comp_main()
                                     }
                                 }
                                 rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                 rq_t = _shared_rq.CommittedRayT();
                                 rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                                 rq_geometry = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                [branch] if (rq_hit)
+                                {
+                                    rq_t = _shared_rq.CommittedRayT();
+                                    rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                    rq_geometry = _shared_rq.CommittedGeometryIndex();
+                                }
+#endif /* LARP_COMMITTED_GUARD */
                             }
                             _7720 = rq_hit ? asuint(rq_t) : _4549;
                             _7721 = rq_hit ? 1u : 0u;
@@ -1217,9 +1237,18 @@ void comp_main()
                                             }
                                         }
                                         rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                         rq_t = _shared_rq.CommittedRayT();
                                         rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                                         rq_geometry = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                        [branch] if (rq_hit)
+                                        {
+                                            rq_t = _shared_rq.CommittedRayT();
+                                            rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                            rq_geometry = _shared_rq.CommittedGeometryIndex();
+                                        }
+#endif /* LARP_COMMITTED_GUARD */
                                     }
                                     _11444 = rq_hit ? 1u : 0u;
                                     _11445 = rq_hit ? 1u : 0u;
@@ -1373,9 +1402,18 @@ void comp_main()
                                                     }
                                                 }
                                                 rq_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                 rq_t = _shared_rq.CommittedRayT();
                                                 rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
                                                 rq_geometry = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                                [branch] if (rq_hit)
+                                                {
+                                                    rq_t = _shared_rq.CommittedRayT();
+                                                    rq_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                                    rq_geometry = _shared_rq.CommittedGeometryIndex();
+                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                             }
                                             _14863 = rq_hit ? asuint(rq_t) : _11690;
                                             _14864 = rq_hit ? 1u : 0u;
@@ -1899,6 +1937,31 @@ void comp_main()
                                 {
                                     _16697 = _14947;
                                     _16699 = 1065353216u;
+#ifdef LARP_SHADOW_HISTORY
+                                    // (shadow_history.hlsli: a word refused only because the turn or the jitter changed the surface it is)
+                                    ShadowHistoryIn _shadow = (ShadowHistoryIn)0;
+                                    _shadow.table = _89;
+                                    _shadow.view_entry = _15392;
+                                    _shadow.camera = _15372;
+                                    _shadow.pixel = uint2(_15211, _15212);
+                                    _shadow.depth = _15530;
+                                    _shadow.old_uv = float2(_15269, _15264);
+                                    _shadow.size = float2(_15237, _15241);
+                                    _shadow.inv_size = float2(_15245, _15249);
+                                    _shadow.light = float3(shadow_history_camera(_15287, 272u), shadow_history_camera(_15287, 276u), shadow_history_camera(_15287, 280u));
+                                    _shadow.tolerance = 0.25f * asfloat(_15121 ? 1109393408u : asuint(_15117));
+                                    _shadow.most = _15126;
+                                    _shadow.sampled = true; // (a ray for every word; none beside it, so `beside` stays 0)
+                                    _shadow.rays = asfloat(_14947).xxxx;
+                                    _shadow.depths = 1.0f.xxxx;
+                                    float _shadow_light;
+                                    float _shadow_count;
+                                    if (shadow_history_keep(_shadow, _shadow_light, _shadow_count))
+                                    {
+                                        _16697 = asuint(_shadow_light);
+                                        _16699 = asuint(_shadow_count);
+                                    }
+#endif
                                 }
                                 _16698 = _16697;
                                 _16700 = _16699;

@@ -853,6 +853,7 @@ void comp_main()
                                             if (_q1_traced)
                                             {
                                                 _q1_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                 _q1_t = _shared_rq.CommittedRayT();
                                                 _q1_front = _shared_rq.CommittedTriangleFrontFace();
                                                 _q1_bary = _shared_rq.CommittedTriangleBarycentrics();
@@ -860,6 +861,25 @@ void comp_main()
                                                 _q1_instance_index = _q1_hit ? _shared_rq.CommittedInstanceIndex() : 0u;
                                                 _q1_geometry = _q1_hit ? (_shared_rq.CommittedGeometryIndex() << 8u) : 0u;
                                                 _q1_primitive = _q1_hit ? _shared_rq.CommittedPrimitiveIndex() : 0u;
+#else /* LARP_COMMITTED_GUARD */
+                                                [branch] if (_q1_hit)
+                                                {
+                                                    _q1_t = _shared_rq.CommittedRayT();
+                                                    _q1_front = _shared_rq.CommittedTriangleFrontFace();
+                                                    _q1_bary = _shared_rq.CommittedTriangleBarycentrics();
+                                                    _q1_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                                    _q1_instance_index = _shared_rq.CommittedInstanceIndex();
+                                                    _q1_geometry = (_shared_rq.CommittedGeometryIndex() << 8u);
+                                                    _q1_primitive = _shared_rq.CommittedPrimitiveIndex();
+                                                }
+                                                else
+                                                {
+                                                    _q1_contribution = 0u;
+                                                    _q1_instance_index = 0u;
+                                                    _q1_geometry = 0u;
+                                                    _q1_primitive = 0u;
+                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                             }
                                             _4296 = _q1_hit ? (_q1_front ? 254u : 255u) : 0u;
                                             _4297 = _q1_count;
@@ -1585,6 +1605,7 @@ void comp_main()
                                                 if (_q2_traced)
                                                 {
                                                     _q2_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                     _q2_t = _shared_rq.CommittedRayT();
                                                     _q2_front = _shared_rq.CommittedTriangleFrontFace();
                                                     _q2_bary = _shared_rq.CommittedTriangleBarycentrics();
@@ -1592,6 +1613,25 @@ void comp_main()
                                                     _p23_instance_index = _q2_hit ? _shared_rq.CommittedInstanceIndex() : 0u;
                                                     _p23_geometry = _q2_hit ? (_shared_rq.CommittedGeometryIndex() << 8u) : 0u;
                                                     _p23_primitive = _q2_hit ? _shared_rq.CommittedPrimitiveIndex() : 0u;
+#else /* LARP_COMMITTED_GUARD */
+                                                    [branch] if (_q2_hit)
+                                                    {
+                                                        _q2_t = _shared_rq.CommittedRayT();
+                                                        _q2_front = _shared_rq.CommittedTriangleFrontFace();
+                                                        _q2_bary = _shared_rq.CommittedTriangleBarycentrics();
+                                                        _p23_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                                        _p23_instance_index = _shared_rq.CommittedInstanceIndex();
+                                                        _p23_geometry = (_shared_rq.CommittedGeometryIndex() << 8u);
+                                                        _p23_primitive = _shared_rq.CommittedPrimitiveIndex();
+                                                    }
+                                                    else
+                                                    {
+                                                        _p23_contribution = 0u;
+                                                        _p23_instance_index = 0u;
+                                                        _p23_geometry = 0u;
+                                                        _p23_primitive = 0u;
+                                                    }
+#endif /* LARP_COMMITTED_GUARD */
                                                 }
                                                 _8187 = _q2_count;
                                                 _8188 = _4937;
@@ -1833,6 +1873,7 @@ void comp_main()
                                                             if (_q3_traced)
                                                             {
                                                                 _q3_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                                 _q3_t = _shared_rq.CommittedRayT();
                                                                 _q3_front = _shared_rq.CommittedTriangleFrontFace();
                                                                 _q3_bary = _shared_rq.CommittedTriangleBarycentrics();
@@ -1840,6 +1881,25 @@ void comp_main()
                                                                 _p23_instance_index = _q3_hit ? _shared_rq.CommittedInstanceIndex() : 0u;
                                                                 _p23_geometry = _q3_hit ? (_shared_rq.CommittedGeometryIndex() << 8u) : 0u;
                                                                 _p23_primitive = _q3_hit ? _shared_rq.CommittedPrimitiveIndex() : 0u;
+#else /* LARP_COMMITTED_GUARD */
+                                                                [branch] if (_q3_hit)
+                                                                {
+                                                                    _q3_t = _shared_rq.CommittedRayT();
+                                                                    _q3_front = _shared_rq.CommittedTriangleFrontFace();
+                                                                    _q3_bary = _shared_rq.CommittedTriangleBarycentrics();
+                                                                    _p23_contribution = _shared_rq.CommittedInstanceContributionToHitGroupIndex();
+                                                                    _p23_instance_index = _shared_rq.CommittedInstanceIndex();
+                                                                    _p23_geometry = (_shared_rq.CommittedGeometryIndex() << 8u);
+                                                                    _p23_primitive = _shared_rq.CommittedPrimitiveIndex();
+                                                                }
+                                                                else
+                                                                {
+                                                                    _p23_contribution = 0u;
+                                                                    _p23_instance_index = 0u;
+                                                                    _p23_geometry = 0u;
+                                                                    _p23_primitive = 0u;
+                                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                                             }
                                                             _21064 = _q3_count;
                                                             _21067 = _8316;
@@ -2473,7 +2533,14 @@ void comp_main()
                                         if (_q4_traced)
                                         {
                                             _q4_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                             _q4_t = _shared_rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                            [branch] if (_q4_hit)
+                                            {
+                                                _q4_t = _shared_rq.CommittedRayT();
+                                            }
+#endif /* LARP_COMMITTED_GUARD */
                                         }
                                         _14609 = _q4_hit ? asuint(_q4_t) : 1176256512u;
                                         _14610 = _q4_front_min;
@@ -2666,7 +2733,14 @@ void comp_main()
                                             if (_q5_traced)
                                             {
                                                 _q5_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                 _q5_t = _shared_rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                                [branch] if (_q5_hit)
+                                                {
+                                                    _q5_t = _shared_rq.CommittedRayT();
+                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                             }
                                             _17472 = _q5_hit ? asuint(_q5_t) : 1176256512u;
                                             _17473 = _q5_front_min;

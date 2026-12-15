@@ -129,6 +129,7 @@
 //   to the screen and an image read there (0x2af8 onward) [I: screen-space colour of the reflected point].
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _158;
 
@@ -223,7 +224,7 @@ void comp_main()
             float _372 = asfloat(heap_ByteAddressBuffer(_228).Load<uint>((min(((_364 < _238) ? 36u : _364), 2147483584u) >> 2u) * 4 + 0));
             float4 _373 = heap_Texture2D_float4(min(asuint(asfloat(table_lists.Load<uint>((_243 >> 2u) * 4 + 0))), NULL_SLOT)).Load(int3(uint2(_210, _212), 0u));
             float _378 = _373.w;
-            uint _383 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_129 + 1536u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_212 << 7u)) | (127u & _210)) | ((_166 << 14u) & 114688u)), 134217727u)).x);
+            uint _383 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_129 + 1536u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_212 << 7u)) | (127u & _210)) | ((_166 << 14u) & 114688u)), _166, 14u), 134217727u)).x);
             uint _388 = min((((_129 + 896u) >> 5u) << 2u), 2147483584u);
             uint _393 = asuint(asfloat(table_lists.Load<uint>((_388 >> 2u) * 4 + 0)));
             uint _394 = min(_393, NULL_SLOT);
@@ -924,8 +925,18 @@ void comp_main()
                                             if (_1569)
                                             {
                                                 uint _1580 = _shared_rq.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                                 float _1582 = _shared_rq.CommittedRayT();
                                                 uint _1583 = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                                float _1582 = 0.0f;
+                                                uint _1583 = 0u;
+                                                [branch] if (_1580 == 1u)
+                                                {
+                                                    _1582 = _shared_rq.CommittedRayT();
+                                                    _1583 = _shared_rq.CommittedGeometryIndex();
+                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                                 _1585 = _1580 == 1u;
                                                 _1586 = _1582;
                                                 _1587 = _1583 << 8u;
@@ -1265,8 +1276,18 @@ void comp_main()
                                                 if (_1899)
                                                 {
                                                     uint _1908 = _shared_rq.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                                     float _1910 = _shared_rq.CommittedRayT();
                                                     uint _1911 = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                                    float _1910 = 0.0f;
+                                                    uint _1911 = 0u;
+                                                    [branch] if (_1908 == 1u)
+                                                    {
+                                                        _1910 = _shared_rq.CommittedRayT();
+                                                        _1911 = _shared_rq.CommittedGeometryIndex();
+                                                    }
+#endif /* LARP_COMMITTED_GUARD */
                                                     _1913 = _1908 == 1u;
                                                     _1914 = _1910;
                                                     _1915 = _1911 << 8u;
@@ -1412,8 +1433,18 @@ void comp_main()
                                                             if (_1975)
                                                             {
                                                                 uint _1984 = _shared_rq.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
                                                                 float _1986 = _shared_rq.CommittedRayT();
                                                                 uint _1987 = _shared_rq.CommittedGeometryIndex();
+#else /* LARP_COMMITTED_GUARD */
+                                                                float _1986 = 0.0f;
+                                                                uint _1987 = 0u;
+                                                                [branch] if (_1984 == 1u)
+                                                                {
+                                                                    _1986 = _shared_rq.CommittedRayT();
+                                                                    _1987 = _shared_rq.CommittedGeometryIndex();
+                                                                }
+#endif /* LARP_COMMITTED_GUARD */
                                                                 _1989 = _1984 == 1u;
                                                                 _1990 = _1986;
                                                                 _1991 = _1987 << 8u;
