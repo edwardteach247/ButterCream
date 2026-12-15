@@ -44,8 +44,10 @@ use crate::detour::{DetourError, detour};
 pub const MAX_ADDED: usize = 16;
 
 /// Where the thread's TLS array holds the title's block (the index by 8),
+/// optional direct TEB `gs:[offset]` slot for the title's TLS block (0 = fallback),
 /// and the offsets in the block of the flag and the index bytes.
 static TLS_SLOT: AtomicUsize = AtomicUsize::new(0);
+static DIRECT_BLOCK_OFF: AtomicUsize = AtomicUsize::new(0);
 static FLAG_AT: AtomicUsize = AtomicUsize::new(0);
 static INDEX_AT: AtomicUsize = AtomicUsize::new(0);
 /// The index byte of each added slot's thread, and how many there are.
@@ -77,7 +79,13 @@ struct Entry {
 }
 
 /// The calling thread's block of the title's static TLS.
+#[inline(always)]
 fn block() -> usize {
+    // SAFETY: title static TLS was initialized before replay hooks run.
+    let direct = unsafe { crate::tls::current_title_tls_block() };
+    if direct != 0 {
+        return direct;
+    }
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
@@ -187,9 +195,17 @@ std::arch::global_asm!(
         .def larp_replay_thunk; .scl 2; .type 32; .endef
         .seh_proc larp_replay_thunk
     larp_replay_thunk:
+        mov rax, [rip + {direct_off}]
+        test rax, rax
+        jz 1f
+        mov rax, gs:[rax]
+        test rax, rax
+        jnz 5f
+    1:
         mov rax, gs:[0x58]
         add rax, [rip + {tls_slot}]
         mov rax, [rax]
+    5:
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
         je 2f
@@ -256,6 +272,7 @@ std::arch::global_asm!(
         .seh_endproc
         "
     ),
+    direct_off = sym DIRECT_BLOCK_OFF,
     tls_slot = sym TLS_SLOT,
     flag_at = sym FLAG_AT,
     begin = sym begin,
@@ -353,6 +370,7 @@ pub unsafe fn detour_found(target: usize, end: usize, hook: usize, original: &At
 /// index, and the offsets of the flag and the index bytes in its block.
 pub fn replay_bytes(tls_index: u32, flag_at: usize, index_at: usize) {
     TLS_SLOT.store(tls_index as usize * 8, Ordering::Relaxed);
+    DIRECT_BLOCK_OFF.store(crate::tls::direct_tls_block_offset().unwrap_or(0), Ordering::Relaxed);
     FLAG_AT.store(flag_at, Ordering::Relaxed);
     INDEX_AT.store(index_at, Ordering::Relaxed);
 }

@@ -61,6 +61,76 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// Byte offset inside the Windows x86-64 TEB (`gs:[offset]`) that directly holds
+/// the calling thread's title static TLS block pointer (`TEB->TlsSlots[slot_block]`),
+/// or `None` when `LARP_TLS_DIRECT` is disabled or not yet initialized.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn direct_tls_block_offset() -> Option<usize> {
+    let slot = DIRECT_BLOCK_SLOT.load(Ordering::Relaxed);
+    (slot != u32::MAX).then_some(TEB_TLS_SLOTS_OFFSET + (slot as usize) * 8)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub fn direct_tls_block_offset() -> Option<usize> {
+    None
+}
+
+/// Returns the calling thread's static TLS block pointer for the mapped title.
+///
+/// Uses a single `gs:[offset]` read into our dedicated inline `TEB->TlsSlots`
+/// entry when `LARP_TLS_DIRECT` is active (avoiding the dependent `gs:[0x58]` ->
+/// `[tls_array + index * 8]` double dereference), with an automatic fallback to
+/// the TLS array if direct TLS is disabled or not yet populated on this thread.
+///
+/// # Safety
+/// Must be called after the title image's static TLS has been redirected on a
+/// Windows thread that has a valid TEB.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub unsafe fn current_title_tls_block() -> usize {
+    let slot = DIRECT_BLOCK_SLOT.load(Ordering::Relaxed);
+    if slot != u32::MAX {
+        let off = TEB_TLS_SLOTS_OFFSET + (slot as usize) * 8;
+        let block: usize;
+        // SAFETY: `gs:[off]` is our exclusively owned Win32 `TlsAlloc()` slot in
+        // `TEB->TlsSlots[0..64]`, verified at redirect time and populated per thread.
+        unsafe {
+            std::arch::asm!(
+                "mov {out}, gs:[{off}]",
+                off = in(reg) off,
+                out = out(reg) block,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        if block != 0 {
+            return block;
+        }
+    }
+    let index = TITLE_INDEX.load(Ordering::Relaxed);
+    if index == u32::MAX {
+        return 0;
+    }
+    let array: *const usize;
+    // SAFETY: `gs:[0x58]` is `TEB::ThreadLocalStoragePointer`; `index` is the
+    // title image's OS-assigned TLS slot index.
+    unsafe {
+        std::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) array,
+            options(nostack, readonly, preserves_flags),
+        );
+        *array.add(index as usize)
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub unsafe fn current_title_tls_block() -> usize {
+    0
+}
+
 fn direct_tls_enabled() -> bool {
     !matches!(
         std::env::var("LARP_TLS_DIRECT").ok().as_deref(),

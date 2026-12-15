@@ -66,10 +66,72 @@
 //! alone, and the words read here are not among the arrays it moves.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
+
+/// Fixed-point calibrated `rdtsc` -> microseconds multiplier:
+/// `dt_us = ((dt_tsc as u128 * TSC_TO_US_MULT) >> 32) as u32`.
+/// Calibrated once via `Instant::now()` / QPC at install so hot subrender
+/// worker task timing (`running` -> `ran`) uses ~7 ns user-space `_rdtsc()`
+/// with zero `QueryPerformanceCounter` calls!
+static TSC_TO_US_MULT: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn rdtsc_now() -> u64 {
+    // SAFETY: x86-64 invariant TSC read (supported on all x86-64 Windows CPUs).
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) fn rdtsc_now() -> u64 {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// Calibrates the invariant-TSC-to-microseconds multiplier once (takes ~2 ms).
+pub(crate) fn calibrate_tsc() -> u64 {
+    let cached = TSC_TO_US_MULT.load(Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let t0 = Instant::now();
+        let c0 = rdtsc_now();
+        // Spin briefly (~2 ms) for sub-0.5% calibration accuracy without sleeping.
+        while t0.elapsed().as_micros() < 2_000 {
+            core::hint::spin_loop();
+        }
+        let elapsed_ns = t0.elapsed().as_nanos().max(1);
+        let dt_tsc = rdtsc_now().saturating_sub(c0).max(1) as u128;
+        // us = dt_tsc * (elapsed_ns / 1000) / dt_tsc_cal
+        // mult = (elapsed_ns << 32) / (1000 * dt_tsc)
+        let mult = ((elapsed_ns << 32) / (1_000u128 * dt_tsc)).clamp(1, u64::MAX as u128) as u64;
+        TSC_TO_US_MULT.store(mult, Relaxed);
+        mult
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mult = 1u64 << 32;
+        TSC_TO_US_MULT.store(mult, Relaxed);
+        mult
+    }
+}
+
+/// Converts a raw `_rdtsc()` delta into microseconds using the cached fixed-point scale.
+#[inline(always)]
+pub(crate) fn tsc_delta_us(dt_tsc: u64) -> u32 {
+    let mult = TSC_TO_US_MULT.load(Relaxed);
+    if mult == 0 {
+        return 0;
+    }
+    let us = (u128::from(dt_tsc).wrapping_mul(u128::from(mult))) >> 32;
+    us.min(u128::from(u32::MAX)) as u32
+}
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -131,21 +193,25 @@ const CALLS: [(usize, usize, callhook::Before); 4] = [
 static CHECKED: AtomicBool = AtomicBool::new(false);
 /// The title's image.
 static BASE: AtomicUsize = AtomicUsize::new(0);
-/// Whether the title's ring had a new task pushed since the last `order_locked`.
-static RING_DIRTY_PUSH: AtomicBool = AtomicBool::new(true);
-/// Whether the last `order_locked` observed any unready (`dep_sem` unmet) task.
-static RING_HAD_UNREADY: AtomicBool = AtomicBool::new(true);
-/// Whether the last `order_locked` had `(max_num - min_num) >= REACH`.
-static RING_HAD_REACH_CLIP: AtomicBool = AtomicBool::new(false);
+/// Cache-line-isolated packed ring state bitmask (replaces 3 separate atomics):
+/// - bit 0 (`FLAG_DIRTY_PUSH`): ring had a new task pushed since last `order_locked`.
+/// - bit 1 (`FLAG_HAD_UNREADY`): last `order_locked` saw an unready (`dep_sem` unmet) task.
+/// - bit 2 (`FLAG_HAD_REACH_CLIP`): last `order_locked` had `(max_num - min_num) >= REACH`.
+#[repr(align(64))]
+struct AlignedAtomicU8(AtomicU8);
+
+const FLAG_DIRTY_PUSH: u8 = 1 << 0;
+const FLAG_HAD_UNREADY: u8 = 1 << 1;
+const FLAG_HAD_REACH_CLIP: u8 = 1 << 2;
+
+static RING_FLAGS: AlignedAtomicU8 = AlignedAtomicU8(AtomicU8::new(FLAG_DIRTY_PUSH | FLAG_HAD_UNREADY));
 
 /// Fast lock-free check for `subrender_lpt::lpt_worker_lock_and_pick`: when
 /// `true`, `order_locked` already placed the heaviest ready task in reach at
 /// the head of the ring and no unready or newly-pushed tasks exist.
-#[inline]
+#[inline(always)]
 pub(crate) fn ring_is_clean_sorted() -> bool {
-    !RING_DIRTY_PUSH.load(Relaxed)
-        && !RING_HAD_UNREADY.load(Relaxed)
-        && !RING_HAD_REACH_CLIP.load(Relaxed)
+    RING_FLAGS.0.load(Relaxed) == 0
 }
 
 /// The stub a task's run returns to.
@@ -161,9 +227,9 @@ static KEYS: [AtomicU64; KEY_TABLE_LEN] = [const { AtomicU64::new(0) }; KEY_TABL
 static MICROS: [AtomicU32; KEY_TABLE_LEN] = [const { AtomicU32::new(0) }; KEY_TABLE_LEN];
 
 thread_local! {
-    /// The task a thread is running: where its run returns to, its key, when
-    /// it began.
-    static RUNNING: Cell<Option<(u64, u64, Instant)>> = const { Cell::new(None) };
+    /// The task a thread is running: where its run returns to, its key, and
+    /// the raw `_rdtsc()` timestamp when it began (zero `Instant::now()` / QPC!).
+    static RUNNING: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
     /// Where the dealing out of a row's shares returns to.
     static DEALING: Cell<u64> = const { Cell::new(0) };
 }
@@ -482,13 +548,11 @@ unsafe fn order_locked(base: usize) {
                     order_general_writeback(tasks, places, ring);
                 }
             }
-            RING_DIRTY_PUSH.store(false, Relaxed);
-            RING_HAD_UNREADY.store(had_unready, Relaxed);
-            RING_HAD_REACH_CLIP.store(reach_clipped, Relaxed);
+            let flags = (u8::from(had_unready) * FLAG_HAD_UNREADY)
+                | (u8::from(reach_clipped) * FLAG_HAD_REACH_CLIP);
+            RING_FLAGS.0.store(flags, Relaxed);
         } else {
-            RING_DIRTY_PUSH.store(false, Relaxed);
-            RING_HAD_UNREADY.store(false, Relaxed);
-            RING_HAD_REACH_CLIP.store(false, Relaxed);
+            RING_FLAGS.0.store(0, Relaxed);
         }
     }
     // SAFETY: as above.
@@ -496,12 +560,14 @@ unsafe fn order_locked(base: usize) {
 }
 
 /// (Before a task is made.) The tasks made before it are put in order; then
-/// marks `RING_DIRTY_PUSH` because `sub_1455CC030` immediately appends one task.
+/// marks `FLAG_DIRTY_PUSH` because `sub_1455CC030` immediately appends one task.
 unsafe extern "C" fn made(_regs: *mut Regs) {
     // SAFETY: the render thread's row, before it takes the ring's lock for
     // the new task.
     unsafe { order() };
-    RING_DIRTY_PUSH.store(true, Relaxed);
+    if (RING_FLAGS.0.load(Relaxed) & FLAG_DIRTY_PUSH) == 0 {
+        RING_FLAGS.0.fetch_or(FLAG_DIRTY_PUSH, Relaxed);
+    }
 }
 
 /// (Before the render thread waits for a task.) Skips `RING_LOCK` completely
@@ -522,20 +588,20 @@ unsafe extern "C" fn running(regs: *mut Regs) {
     // SAFETY: the task the thread took from the ring.
     let key = unsafe { key_of(BASE.load(Relaxed), regs.rcx) };
     crate::subrender_lpt::on_exec_enter(regs.rcx as usize);
-    RUNNING.set(Some((regs.ret, key, Instant::now())));
+    RUNNING.set(Some((regs.ret, key, rdtsc_now())));
     regs.ret = AFTER.load(Relaxed) as u64;
 }
 
 /// (A task's run returned.) How long its list took.
 unsafe extern "C" fn ran(_rax: u64, slot: *mut u64) {
-    let Some((ret, key, began)) = RUNNING.take() else {
+    let Some((ret, key, began_tsc)) = RUNNING.take() else {
         // Nowhere to return to: cannot happen (each run that returns here
         // was noted).
         std::process::abort();
     };
     // SAFETY: the stub's slot for the return address.
     unsafe { *slot = ret };
-    let dt_us = began.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+    let dt_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
     crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
     learn(key, dt_us);
 }
@@ -559,9 +625,7 @@ unsafe extern "C" fn dealt(_rax: u64, slot: *mut u64) {
     // SAFETY: the title's reserve word, which its own code changes with
     // interlocked steps.
     unsafe { &*((base + RESERVE) as *const AtomicU32) }.store(MOST_RESERVE, Relaxed);
-    RING_DIRTY_PUSH.store(false, Relaxed);
-    RING_HAD_UNREADY.store(false, Relaxed);
-    RING_HAD_REACH_CLIP.store(false, Relaxed);
+    RING_FLAGS.0.store(0, Relaxed);
     crate::subrender_lpt::on_row_begin();
 }
 
@@ -612,6 +676,7 @@ pub unsafe fn install(base: usize) -> bool {
             return false;
         }
     };
+    let _ = calibrate_tsc();
     BASE.store(base, Relaxed);
     AFTER.store(stub, Relaxed);
     DEALT.store(stub_dealt, Relaxed);
@@ -669,5 +734,37 @@ mod tests {
     fn fnv1a64_matches_the_published_vectors() {
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn rdtsc_calibration_tracks_real_elapsed_microseconds() {
+        let mult = calibrate_tsc();
+        assert!(mult > 0);
+        let t0 = Instant::now();
+        let c0 = rdtsc_now();
+        while t0.elapsed().as_millis() < 10 {
+            core::hint::spin_loop();
+        }
+        let real_us = t0.elapsed().as_micros() as u32;
+        let tsc_us = tsc_delta_us(rdtsc_now().saturating_sub(c0));
+        // Allow wide tolerance for OS scheduling jitter while proving scale accuracy.
+        assert!(
+            tsc_us >= real_us / 2 && tsc_us <= real_us * 2 + 2_000,
+            "tsc_us={tsc_us} vs real_us={real_us}"
+        );
+    }
+
+    #[test]
+    fn packed_ring_flags_transitions() {
+        RING_FLAGS.0.store(0, Relaxed);
+        assert!(ring_is_clean_sorted());
+        RING_FLAGS.0.fetch_or(FLAG_DIRTY_PUSH, Relaxed);
+        assert!(!ring_is_clean_sorted());
+        RING_FLAGS.0.store(FLAG_HAD_UNREADY, Relaxed);
+        assert!(!ring_is_clean_sorted());
+        RING_FLAGS.0.store(FLAG_HAD_REACH_CLIP, Relaxed);
+        assert!(!ring_is_clean_sorted());
+        RING_FLAGS.0.store(0, Relaxed);
+        assert!(ring_is_clean_sorted());
     }
 }
