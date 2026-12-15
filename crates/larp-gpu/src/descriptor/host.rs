@@ -3532,15 +3532,22 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let found_tex = found.take();
+                let found_was_ok = found_tex.is_ok();
+                let event = make_event_found(self.cpu(index), found_tex);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
+                    // When `found_tex` was `Err`, `texevents::hold` already
+                    // called `r.forget_slot(handle)` under `REGISTRY`, so only
+                    // take the registry lock again if `Ok` failed to materialize.
                     (None, _) => {
                         final_made = 0;
-                        crate::texevents::unshown(handle);
+                        if found_was_ok {
+                            crate::texevents::unshown(handle);
+                        }
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
                     (Some(_), None) => {}
@@ -3705,7 +3712,13 @@ impl HostHeap {
         match (&event, item.making) {
             (None, _) => {
                 final_made = 0;
-                crate::texevents::unshown(handle);
+                // When `item.found` is `Err`, Phase 1 (`texevents::hold_batch`)
+                // already called `r.forget_slot(handle)` under its single
+                // `REGISTRY` lock; skip re-locking `REGISTRY` across parallel
+                // mirror workers unless an `Ok` entry failed to materialize.
+                if item.found.is_ok() {
+                    crate::texevents::unshown(handle);
+                }
             }
             (Some(_), Some(m)) => crate::texevents::slot_made(m),
             (Some(_), None) => {}

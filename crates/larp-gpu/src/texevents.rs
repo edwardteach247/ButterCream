@@ -2745,7 +2745,10 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
-    let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
+    let View::Placed(false, resource, desc) = view else {
+        with_registry(|r| r.forget_slot(handle));
+        return Hold::Make(None, Found::none(Miss::Other, None));
+    };
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
         && h.key == key
@@ -2981,6 +2984,7 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
             let key = item.key;
             let view = item.view;
             let View::Placed(false, resource, desc) = view else {
+                r.forget_slot(handle);
                 out.push(Hold::Make(None, Found::none(Miss::Other, None)));
                 continue;
             };
@@ -4711,6 +4715,27 @@ pub(crate) fn take_objects() -> Vec<ObjectUpload> {
         return Vec::new();
     }
     with_queue(|q| {
+        OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut q.objects)
+    })
+}
+
+/// Conditional variant of [`take_objects`] for `COMPUTE` submissions: leaves
+/// non-bindless, unreferenced video-plane uploads queued for the next
+/// `GRAPHICS` `PreBatch` instead of triggering a standalone `GRAPHICS`
+/// `ExecuteCommandLists` stall inside a compute submission's `Begin` stage.
+pub(crate) fn take_objects_if(pred: impl FnOnce(&[ObjectUpload]) -> bool) -> Vec<ObjectUpload> {
+    if !OBJECTS_WAITING.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    with_queue(|q| {
+        if q.objects.is_empty() {
+            OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
+            return Vec::new();
+        }
+        if !pred(&q.objects) {
+            return Vec::new();
+        }
         OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut q.objects)
     })
