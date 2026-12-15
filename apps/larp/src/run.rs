@@ -1099,14 +1099,25 @@ fn prefetch_and_lock_guest_text(base: usize) {
     };
     let prefetched = unsafe { PrefetchVirtualMemory(proc, 1, &mut entry, 0) != 0 };
 
-    // 2. Pin guest `.text` into working set only when `>= 12 GiB` physical RAM is free
-    //    (keeps `PrefetchVirtualMemory` active everywhere while avoiding extra WS pressure on 32 GB hosts).
-    const MIN_AVAIL_FOR_GUEST_LOCK: u64 = 12 << 30;
+    // 2. Pin guest `.text` into working set ONLY on >= 48 GiB workstations with >= 24 GiB free
+    //    (or explicit `LARP_LOCK_GUEST_TEXT=1`): on 32 GiB hosts, calling `SetProcessWorkingSetSize`
+    //    + `VirtualLock(97.5 MiB)` prevents Windows from balancing the process working set, bloating
+    //    Peak WS by +4.5-5.0 GB (11.3 -> 16.4 GB) and triggering `memman` Red-band / `vm_map` stalls.
+    //    `PrefetchVirtualMemory` above remains always ON (-5.1s boot, zero WS penalty).
+    const MIN_TOTAL_FOR_GUEST_LOCK: u64 = 48 << 30;
+    const MIN_AVAIL_FOR_GUEST_LOCK: u64 = 24 << 30;
     const MAX_GUEST_LOCK_BYTES: usize = 112 << 20;
+    let force_guest_lock = matches!(
+        std::env::var("LARP_LOCK_GUEST_TEXT").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
+    );
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     let mut locked_kib = 0usize;
-    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullAvailPhys >= MIN_AVAIL_FOR_GUEST_LOCK {
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0
+        && (force_guest_lock
+            || (mem.ullTotalPhys >= MIN_TOTAL_FOR_GUEST_LOCK && mem.ullAvailPhys >= MIN_AVAIL_FOR_GUEST_LOCK))
+    {
         let lock_len = text_len.min(MAX_GUEST_LOCK_BYTES);
         unsafe {
             let (mut min_ws, mut max_ws) = (0usize, 0usize);
@@ -1124,6 +1135,6 @@ fn prefetch_and_lock_guest_text(base: usize) {
         text_kib = text_len >> 10,
         prefetched,
         locked_kib,
-        "guest .text residency: prefetched & working-set pinned (LARP_LOCK_HOT_CODE=0 disables)"
+        "guest .text residency: prefetched (LARP_LOCK_GUEST_TEXT=1 forces working-set pin on <48 GiB hosts)"
     );
 }
