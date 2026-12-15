@@ -169,6 +169,9 @@ struct File {
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
     heap: bool,
+    /// W8B-5: its `.views` file has `keep-translation-views` — keeps packed `t252`
+    /// shifts (no `t253` `view_shifts` bind) and preserves translation `slot_views`.
+    keep_translation_views: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
@@ -179,12 +182,27 @@ struct File {
     /// Same program compiled at shader model 6.10 (`6_10/` subdir), used where
     /// the host device runs that model with `CommittedTriangleObjectPositions()`.
     at_6_10: Option<Box<File>>,
+    /// W8B-6 (`02-larpcity #6591`): compiled with `LARP_COMMITTED_GUARD` (`intel/`),
+    /// selected on native Windows Intel Arc (or `LARP_COMMITTED_GUARD=1`).
+    intel: Option<Box<File>>,
+    /// W8B-4 (Mangrove `origin/vir`): opt-in distant shadow history (`LARP_SHADOW_HISTORY`).
+    shadow_history: Option<Box<File>>,
+    /// W8B-4 (Mangrove `origin/vir`): opt-in blue-noise shuffle (`LARP_RT_NOISE_SHUFFLE=1`).
+    noise_shuffle: Option<Box<File>>,
+    /// W8B-4 (Mangrove `origin/vir`): opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
+    tile64: Option<Box<File>>,
 }
 
 /// The folder of containers compiled at shader model 6.9 (DXR 1.2 SER).
 const AT_6_9: &str = "6_9";
 /// The folder of containers compiled at shader model 6.10.
 const AT_6_10: &str = "6_10";
+/// W8B-6: Intel Arc Windows guarded ray-query + unshared/arcvi variants.
+const INTEL_DIR: &str = "intel";
+/// W8B-4: opt-in blue-noise decorrelation (`LARP_RT_NOISE_SHUFFLE=1`).
+const NOISE_SHUFFLE_DIR: &str = "noise-shuffle";
+/// W8B-4: opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
+const TILE64_DIR: &str = "tile64";
 
 /// Whether the host device supports SM 6.9 + DXR 1.2 Shader Execution Reordering.
 static DXR12_SER: OnceLock<bool> = OnceLock::new();
@@ -230,16 +248,88 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// Selects the active variant of `file`: wide-heap (`heap-2097152/`) on 2M-slot
-/// heaps, then SM 6.10 (`6_10/` Triangle Position Fetch — compatible with inline
-/// `RayQuery` compute shaders), then SM 6.9 (`6_9/` — gated on SM 6.9 + RT Tier
-/// 1.2 + `OPTIONS22.SERActuallyReorders`; note that DXR 1.2 `dx::HitObject` SER
-/// itself is RayGen-only `lib_6_9` `ID3D12StateObject`, not `cs_6_9`), else base (SM 6.6).
+/// W8B-6: pure predicate for `LARP_COMMITTED_GUARD` (defaults to Intel Arc on native Windows).
+fn committed_guard_for(override_val: Option<&str>, is_intel_win: bool) -> bool {
+    match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => is_intel_win,
+    }
+}
+
+/// W8B-6: true on native Windows Intel Arc (or `LARP_COMMITTED_GUARD=1`), zero impact on NVIDIA/AMD.
+fn committed_guard() -> bool {
+    let env = std::env::var("LARP_COMMITTED_GUARD").ok();
+    if NO_HOST.load(Relaxed) {
+        return committed_guard_for(env.as_deref(), false);
+    }
+    committed_guard_for(env.as_deref(), crate::host::is_intel_windows())
+}
+
+/// W8B-4: `LARP_SHADOW_HISTORY` (`careful`/`1` -> `shadow-history`, `strong`/`2` -> `shadow-history-strong`).
+fn shadow_history_folder_of(val: Option<&str>) -> Option<&'static str> {
+    let word = val?.trim().trim_matches('"').trim().to_ascii_lowercase();
+    match word.as_str() {
+        "careful" | "1" | "on" | "true" | "yes" => Some("shadow-history"),
+        "strong" | "2" => Some("shadow-history-strong"),
+        "" | "0" | "off" | "false" | "no" => None,
+        _ => {
+            tracing::warn!("LARP_SHADOW_HISTORY={word}: unknown value (expected careful/1 or strong/2); off");
+            None
+        }
+    }
+}
+
+fn shadow_history_folder() -> Option<&'static str> {
+    static FOLDER: OnceLock<Option<&'static str>> = OnceLock::new();
+    *FOLDER.get_or_init(|| shadow_history_folder_of(std::env::var("LARP_SHADOW_HISTORY").ok().as_deref()))
+}
+
+/// W8B-4: `LARP_RT_NOISE_SHUFFLE=1` (default OFF).
+fn noise_shuffle_enabled_for(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn noise_shuffle_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| noise_shuffle_enabled_for(std::env::var("LARP_RT_NOISE_SHUFFLE").ok().as_deref()))
+}
+
+/// W8B-4: `LARP_TILE_64=1` (default OFF — opt-in exact Wave64 XOR-tree tile reduction).
+fn tile64_enabled_for(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn tile64_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| tile64_enabled_for(std::env::var("LARP_TILE_64").ok().as_deref()))
+}
+
+/// Selects the active variant of `file`: Intel Arc Windows (`intel/`), or active opt-in
+/// W8B-4 variant (`shadow-history*`, `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`)
+/// on 2M-slot heaps, then SM 6.10 (`6_10/` Triangle Position Fetch), then SM 6.9 (`6_9/`), else base (SM 6.6).
 fn select_variant(file: &File) -> Option<&File> {
-    let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        file.wide.as_deref()?
+    let overlay = if committed_guard() {
+        file.intel.as_deref().unwrap_or(file)
+    } else if shadow_history_folder().is_some()
+        && let Some(sh) = file.shadow_history.as_deref()
+    {
+        sh
+    } else if noise_shuffle_enabled()
+        && let Some(ns) = file.noise_shuffle.as_deref()
+    {
+        ns
+    } else if tile64_enabled()
+        && let Some(t64) = file.tile64.as_deref()
+    {
+        t64
     } else {
         file
+    };
+    let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        overlay.wide.as_deref()?
+    } else {
+        overlay
     };
     if let Some(at) = &base.at_6_10
         && TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
@@ -344,7 +434,29 @@ pub(crate) fn identity() -> [u8; 32] {
 fn folder_identity(dir: &Path) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(b"shader-replace-v1");
-    for sub in ["", AT_6_9, AT_6_10, "heap-2097152", "heap-2097152/6_9", "heap-2097152/6_10"] {
+    let mut subdirs: Vec<String> = vec![
+        String::new(),
+        AT_6_9.to_owned(),
+        AT_6_10.to_owned(),
+        "heap-2097152".to_owned(),
+        "heap-2097152/6_9".to_owned(),
+        "heap-2097152/6_10".to_owned(),
+        INTEL_DIR.to_owned(),
+        format!("{INTEL_DIR}/heap-2097152"),
+    ];
+    if let Some(sh) = shadow_history_folder() {
+        subdirs.push(sh.to_owned());
+        subdirs.push(format!("{sh}/heap-2097152"));
+    }
+    if noise_shuffle_enabled() {
+        subdirs.push(NOISE_SHUFFLE_DIR.to_owned());
+        subdirs.push(format!("{NOISE_SHUFFLE_DIR}/heap-2097152"));
+    }
+    if tile64_enabled() {
+        subdirs.push(TILE64_DIR.to_owned());
+        subdirs.push(format!("{TILE64_DIR}/heap-2097152"));
+    }
+    for sub in &subdirs {
         let sub_dir = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         hash.update(&(sub.len() as u64).to_le_bytes());
         hash.update(sub.as_bytes());
@@ -540,10 +652,11 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             }
             let views = views(&path);
             match views {
-                Ok((views, heap)) => {
+                Ok((views, heap, keep_translation_views)) => {
                     let file = files.get_mut(&key).expect("checked above");
                     file.views = views;
                     file.heap = heap;
+                    file.keep_translation_views = keep_translation_views;
                     Ok(())
                 }
                 Err(why) => {
@@ -578,6 +691,33 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     }
     // A wide variant inherits the portable file's interface and structure views.
     // Only installed replacements qualify, so removing one also removes its variant.
+    let load_child = |parent: &File, path: &Path, label: &str, refused: &mut u64| -> Option<File> {
+        if !path.is_file() {
+            return None;
+        }
+        match load(path) {
+            Ok((_, mut child)) => {
+                child.views.clone_from(&parent.views);
+                child.interface.clone_from(&parent.interface);
+                child.heap = parent.heap;
+                child.keep_translation_views = parent.keep_translation_views;
+                Some(child)
+            }
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(file = %path.display(), "shader replacement ({label}) refused: {why}");
+                None
+            }
+        }
+    };
+    let load_overlay = |parent: &File, sub: &Path, label: &str, refused: &mut u64| -> Option<Box<File>> {
+        let fname = parent.path.file_name()?;
+        let mut child = load_child(parent, &sub.join(fname), label, refused)?;
+        if let Some(wide) = load_child(parent, &sub.join("heap-2097152").join(fname), &format!("{label} wide"), refused) {
+            child.wide = Some(Box::new(wide));
+        }
+        Some(Box::new(child))
+    };
     let attach_model = |parent: &mut File, sub: &Path, label: &str, is_6_10: bool, refused: &mut u64| {
         let Some(fname) = parent.path.file_name() else { return };
         let path = sub.join(fname);
@@ -587,6 +727,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     at.views.clone_from(&parent.views);
                     at.interface.clone_from(&parent.interface);
                     at.heap = parent.heap;
+                    at.keep_translation_views = parent.keep_translation_views;
                     if is_6_10 {
                         parent.at_6_10 = Some(Box::new(at));
                     } else {
@@ -608,6 +749,10 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let wide_dir = dir.join("heap-2097152");
     let wide_6_9 = wide_dir.join(AT_6_9);
     let wide_6_10 = wide_dir.join(AT_6_10);
+    let intel_dir = dir.join(INTEL_DIR);
+    let sh_dir = shadow_history_folder().map(|s| dir.join(s));
+    let ns_dir = noise_shuffle_enabled().then(|| dir.join(NOISE_SHUFFLE_DIR));
+    let t64_dir = tile64_enabled().then(|| dir.join(TILE64_DIR));
     for file in files.values_mut() {
         attach_model(file, &dir_6_9, "6.9", false, &mut refused);
         attach_model(file, &dir_6_10, "6.10", true, &mut refused);
@@ -618,6 +763,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     wide.views.clone_from(&file.views);
                     wide.interface.clone_from(&file.interface);
                     wide.heap = file.heap;
+                    wide.keep_translation_views = file.keep_translation_views;
                     attach_model(&mut wide, &wide_6_9, "6.9", false, &mut refused);
                     attach_model(&mut wide, &wide_6_10, "6.10", true, &mut refused);
                     file.wide = Some(Box::new(wide));
@@ -627,6 +773,16 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     tracing::warn!(file = %path.display(), "wide shader replacement refused: {why}");
                 }
             }
+        }
+        file.intel = load_overlay(file, &intel_dir, "Intel", &mut refused);
+        if let Some(ref d) = sh_dir {
+            file.shadow_history = load_overlay(file, d, "shadow-history", &mut refused);
+        }
+        if let Some(ref d) = ns_dir {
+            file.noise_shuffle = load_overlay(file, d, "noise-shuffle", &mut refused);
+        }
+        if let Some(ref d) = t64_dir {
+            file.tile64 = load_overlay(file, d, "tile64", &mut refused);
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -663,12 +819,18 @@ fn key(name: &str, suffix: &str) -> Option<(ReplacementHash, &'static str, Shade
 /// parameter> <dword>` (decimal; `#` begins a comment), `k` below
 /// `RTAS_VIEWS` and each at most once, the dword a multiple of 8 (a view
 /// descriptor is 32 bytes), optionally followed by the word `positions`
-/// ([`View`]); and a line `heap` for a replacement that also picks
-/// structures from the view heap. Whether it has that line.
-fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
+/// ([`View`]); a line `heap` for a replacement that also picks structures from
+/// the view heap; and `keep-translation-views` (W8B-5) for a replacement that
+/// reads packed `t252` shifts directly and preserves translation `slot_views`.
+fn views(path: &Path) -> Result<(Vec<View>, bool, bool), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    parse_views(&text)
+}
+
+fn parse_views(text: &str) -> Result<(Vec<View>, bool, bool), String> {
     let mut views: Vec<View> = Vec::new();
     let mut heap = false;
+    let mut keep_translation_views = false;
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
@@ -676,6 +838,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         if line == "heap" {
             heap = true;
+            continue;
+        }
+        if line == "keep-translation-views" {
+            keep_translation_views = true;
             continue;
         }
         let bad =
@@ -705,10 +871,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
         }
         views.push(View { k: k as u8, slot, dword, positions });
     }
-    if views.is_empty() {
+    if views.is_empty() && !keep_translation_views {
         return Err("it declares no structure view".to_owned());
     }
-    Ok((views, heap))
+    Ok((views, heap, keep_translation_views))
 }
 
 /// What an `.interface` file declares ([`Interface`]).
@@ -792,10 +958,15 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         bindings,
         views: Vec::new(),
         heap: false,
+        keep_translation_views: false,
         interface: None,
         wide: None,
         at_6_9: None,
         at_6_10: None,
+        intel: None,
+        shadow_history: None,
+        noise_shuffle: None,
+        tile64: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1152,11 +1323,24 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
     };
     // Phase 20A/20B compatibility: precompiled HLSL replacements bind `b0, space0`,
-    // `t252, space1` (unpacked heap slots), and `t253, space1` (`view_shifts`). Adapt the
-    // translated interface before binding validation so replacements never refuse when
-    // translated shaders use `GlobalGfx` (`b1`/`t247`) or packed `t252` (no `t253`).
+    // `t252, space1` (unpacked heap slots), and `t253, space1` (`view_shifts`), EXCEPT
+    // W8B-5 `keep-translation-views` replacements which unpack packed `t252` shifts
+    // directly and keep `with.packed_t252 = true` + translation `slot_views` (no `t253`).
     with.user_data_reg = 0;
-    with.packed_t252 = false;
+    if file.keep_translation_views {
+        if !with.packed_t252 {
+            REFUSED.fetch_add(1, Relaxed);
+            tracing::warn!(
+                hash,
+                stage,
+                file = %file.path.display(),
+                "shader replacement refused: keep-translation-views requires packed t252 (LARP_PACKED_T252=1); the translation is used"
+            );
+            return None;
+        }
+    } else {
+        with.packed_t252 = false;
+    }
     let mut had_ps_tables = false;
     for slot in &mut with.root_srvs {
         if *slot == SLOT_TABLES_PS {
@@ -1213,19 +1397,21 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // EXCEPT replacements verified to unpack bit-31 `BYTES_IN_HEAP`
     // (`(w >> 31) != 0 ? (HEAP_VIEW_SLOT, w << 4) : (w, shifts[w])`) on every
     // raw `ByteAddressBuffer` SRV read from `t252`.
-    let bytes_in_heap_safe = bytes_in_heap_replace_enabled()
-        && is_bytes_in_heap_safe_replacement(replacement_hash);
-    if bytes_in_heap_safe {
-        host.slot_views.clear();
-    } else {
-        host.slot_views = host
-            .user_data
-            .iter()
-            .filter(|u| u.root == RootType::Table)
-            .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+    if !file.keep_translation_views {
+        let bytes_in_heap_safe = bytes_in_heap_replace_enabled()
+            && is_bytes_in_heap_safe_replacement(replacement_hash);
+        if bytes_in_heap_safe {
+            host.slot_views.clear();
+        } else {
+            host.slot_views = host
+                .user_data
+                .iter()
+                .filter(|u| u.root == RootType::Table)
+                .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
     }
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
@@ -1491,6 +1677,35 @@ mod tests {
         assert!(key("0000023456789abC.compute.dxil", ".dxil").is_none());
         assert!(key("23456789abc.compute.dxil", ".dxil").is_none());
         assert!(key("0000023456789abc.Compute.dxil", ".dxil").is_none());
+    }
+
+    #[test]
+    fn views_parses_keep_translation_views() {
+        let (v, heap, keep) = parse_views("# packed t252\nkeep-translation-views\n").unwrap();
+        assert!(v.is_empty());
+        assert!(!heap);
+        assert!(keep);
+        assert!(parse_views("# empty\n").is_err());
+    }
+
+    #[test]
+    fn w8b4_w8b6_variant_switches_parse_correctly() {
+        assert!(!committed_guard_for(None, false));
+        assert!(committed_guard_for(None, true));
+        assert!(committed_guard_for(Some("1"), false));
+        assert!(!committed_guard_for(Some("0"), true));
+
+        assert_eq!(shadow_history_folder_of(None), None);
+        assert_eq!(shadow_history_folder_of(Some("0")), None);
+        assert_eq!(shadow_history_folder_of(Some("careful")), Some("shadow-history"));
+        assert_eq!(shadow_history_folder_of(Some("1")), Some("shadow-history"));
+        assert_eq!(shadow_history_folder_of(Some("strong")), Some("shadow-history-strong"));
+        assert_eq!(shadow_history_folder_of(Some("2")), Some("shadow-history-strong"));
+
+        assert!(!noise_shuffle_enabled_for(None));
+        assert!(noise_shuffle_enabled_for(Some("1")));
+        assert!(!tile64_enabled_for(None));
+        assert!(tile64_enabled_for(Some("1")));
     }
 
     #[test]

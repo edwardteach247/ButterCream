@@ -1,3 +1,7 @@
+// On an Intel card under Windows (the build with LARP_COMMITTED_GUARD) this program is from before its ray query walks were shared (ffd9788ba9fec033.unshared.hlsli): Intel's compiler crashes making the shared form below.
+#ifdef LARP_COMMITTED_GUARD
+#include "ffd9788ba9fec033.unshared.hlsli"
+#else
 // ffd9788ba9fec033, compute: RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled.
 //
 // The layer's translation of the console program, its walks left in, turned into HLSL
@@ -112,6 +116,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _354;
 static bool _180960;
@@ -4576,7 +4581,7 @@ void comp_main()
                         precise float _1839 = _1838 * _1837;
                         precise float _1840 = _1839 + 1.0f;
                         uint _1841 = 114688u & (((_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_1350 ? (_1340 - _1096) : _1340) >= _1096))))) ? (1u + _1351) : _1351) << 14u);
-                        uint _1850 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_563 << 7u)) | (127u & _562)) | _1841), 134217727u)).x);
+                        uint _1850 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_563 << 7u)) | (127u & _562)) | _1841), (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_1350 ? (_1340 - _1096) : _1340) >= _1096))))) ? (1u + _1351) : _1351, 14u), 134217727u)).x);
                         float _1859 = sqrt(_1840);
                         precise float _1860 = 0.5f + float(_1850 & 255u);
                         precise float _1861 = 0.5f + float((_1850 >> 8u) & 255u);
@@ -9992,7 +9997,7 @@ void comp_main()
                                     precise float _29185 = (-0.0f) - _29184;
                                     precise float _29186 = _29185 * _29184;
                                     precise float _29187 = _29186 + 1.0f;
-                                    uint _29194 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_709 << 7u)) | (127u & _708)) | _1841), 134217727u)).x);
+                                    uint _29194 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_1822 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_709 << 7u)) | (127u & _708)) | _1841), (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_1350 ? (_1340 - _1096) : _1340) >= _1096))))) ? (1u + _1351) : _1351, 14u), 134217727u)).x);
                                     float _29203 = sqrt(_29187);
                                     precise float _29204 = 0.5f + float(_29194 & 255u);
                                     precise float _29205 = 0.5f + float((_29194 >> 8u) & 255u);
@@ -16845,7 +16850,7 @@ void comp_main()
                         precise float _58770 = _58769 * _58768;
                         precise float _58771 = _58770 + 1.0f;
                         uint _58772 = 114688u & (((_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_58299 ? (_58286 - _58058) : _58286) >= _58058))))) ? (1u + _58300) : _58300) << 14u);
-                        uint _58779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_563 << 7u)) | _58767) | _58772), 134217727u)).x);
+                        uint _58779 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_563 << 7u)) | _58767) | _58772), (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_58299 ? (_58286 - _58058) : _58286) >= _58058))))) ? (1u + _58300) : _58300, 14u), 134217727u)).x);
                         float _58788 = sqrt(_58771);
                         precise float _58789 = 0.5f + float(_58779 & 255u);
                         precise float _58790 = 0.5f + float((_58779 >> 8u) & 255u);
@@ -22117,7 +22122,7 @@ void comp_main()
                                     precise float _85920 = (-0.0f) - _85919;
                                     precise float _85921 = _85920 * _85919;
                                     precise float _85922 = _85921 + 1.0f;
-                                    uint _85929 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_57691 << 7u)) | (127u & _57690)) | _58772), 134217727u)).x);
+                                    uint _85929 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_58756 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_57691 << 7u)) | (127u & _57690)) | _58772), (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_58299 ? (_58286 - _58058) : _58286) >= _58058))))) ? (1u + _58300) : _58300, 14u), 134217727u)).x);
                                     float _85938 = sqrt(_85922);
                                     precise float _85939 = 0.5f + float(_85929 & 255u);
                                     precise float _85940 = 0.5f + float((_85929 >> 8u) & 255u);
@@ -28662,7 +28667,7 @@ void comp_main()
                     precise float _115259 = _115258 * _115257;
                     precise float _115260 = _115259 + 1.0f;
                     uint _115261 = 114688u & (((_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_114777 ? (_114752 - _114545) : _114752) >= _114545))))) ? (1u + _114778) : _114778) << 14u);
-                    uint _115268 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_392 << 7u)) | (127u & _391)) | _115261), 134217727u)).x);
+                    uint _115268 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_392 << 7u)) | (127u & _391)) | _115261), (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_114777 ? (_114752 - _114545) : _114752) >= _114545))))) ? (1u + _114778) : _114778, 14u), 134217727u)).x);
                     float _115277 = sqrt(_115260);
                     precise float _115278 = 0.5f + float(_115268 & 255u);
                     precise float _115279 = 0.5f + float((_115268 >> 8u) & 255u);
@@ -33824,7 +33829,7 @@ void comp_main()
                                 precise float _142349 = (-0.0f) - _142348;
                                 precise float _142350 = _142349 * _142348;
                                 precise float _142351 = _142350 + 1.0f;
-                                uint _142358 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((16256u & (_114177 << 7u)) | (127u & _114176)) | _115261), 134217727u)).x);
+                                uint _142358 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_115245 >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((16256u & (_114177 << 7u)) | (127u & _114176)) | _115261), (_400 ? false : (_402 ? false : (_404 ? false : (_405 ? false : ((_114777 ? (_114752 - _114545) : _114752) >= _114545))))) ? (1u + _114778) : _114778, 14u), 134217727u)).x);
                                 float _142367 = sqrt(_142351);
                                 precise float _142368 = 0.5f + float(_142358 & 255u);
                                 precise float _142369 = 0.5f + float((_142358 >> 8u) & 255u);
@@ -39648,3 +39653,4 @@ void main(SPIRV_Cross_Input stage_input)
     gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
+#endif /* LARP_COMMITTED_GUARD */

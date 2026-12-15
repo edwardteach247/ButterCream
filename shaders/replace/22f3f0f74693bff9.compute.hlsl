@@ -82,6 +82,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _348;
 static bool _53047;
@@ -1237,7 +1238,7 @@ void comp_main()
                         float _1866 = asfloat(_1847);
                         precise float _1867 = (-0.0f) - _1866;
                         float _1873 = sqrt(mad(_1867, _1866, 1.0f));
-                        uint _1879 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _554) | (114688u & (_365 << 12u))) | (16256u & (_555 << 7u))), 134217727u)).x);
+                        uint _1879 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _554) | (114688u & (_365 << 12u))) | (16256u & (_555 << 7u))), _365, 12u), 134217727u)).x);
                         precise float _1888 = 0.5f + float(_1879 & 255u);
                         precise float _1889 = 0.5f + float((_1879 >> 8u) & 255u);
                         uint _1890 = asuint(_1889);
@@ -6547,7 +6548,7 @@ void comp_main()
                         float _18863 = asfloat(_18847);
                         precise float _18864 = (-0.0f) - _18863;
                         float _18868 = sqrt(mad(_18864, _18863, 1.0f));
-                        uint _18874 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _554) | (114688u & (_365 << 12u))) | (16256u & (_555 << 7u))), 134217727u)).x);
+                        uint _18874 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _554) | (114688u & (_365 << 12u))) | (16256u & (_555 << 7u))), _365, 12u), 134217727u)).x);
                         precise float _18883 = 0.5f + float(_18874 & 255u);
                         precise float _18884 = 0.5f + float((_18874 >> 8u) & 255u);
                         uint _18885 = asuint(_18884);
@@ -11830,7 +11831,7 @@ void comp_main()
                     }
                     float _35619 = asfloat(_35603);
                     precise float _35620 = (-0.0f) - _35619;
-                    uint _35629 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _386) | (114688u & (_365 << 12u))) | (16256u & (_387 << 7u))), 134217727u)).x);
+                    uint _35629 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_140 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _386) | (114688u & (_365 << 12u))) | (16256u & (_387 << 7u))), _365, 12u), 134217727u)).x);
                     float _35638 = sqrt(mad(_35620, _35619, 1.0f));
                     precise float _35639 = 0.5f + float(_35629 & 255u);
                     precise float _35640 = 0.5f + float((_35629 >> 8u) & 255u);

@@ -133,6 +133,7 @@ fn compile(
     heap_size: Option<u32>,
     ieee_strict: bool,
     enable_16bit: bool,
+    defines: &[&str],
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -163,6 +164,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    for define in defines {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .arg(from)
@@ -276,11 +280,34 @@ fn replacements() {
     let mut compiler: Option<PathBuf> = Some(primary_dxc);
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool, bool, bool)> = Vec::new();
-    let mut expected_root: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut expected_wide: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut expected_6_10: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut expected_wide_6_10: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool, bool, bool, &'static [&'static str])> = Vec::new();
+    let mut expected_by_dir: std::collections::BTreeMap<PathBuf, std::collections::HashSet<String>> =
+        std::collections::BTreeMap::new();
+    for rel in [
+        "",
+        "heap-2097152",
+        "6_10",
+        "heap-2097152/6_10",
+        "intel",
+        "intel/heap-2097152",
+        "shadow-history",
+        "shadow-history/heap-2097152",
+        "shadow-history-strong",
+        "shadow-history-strong/heap-2097152",
+        "noise-shuffle",
+        "noise-shuffle/heap-2097152",
+        "tile64",
+        "tile64/heap-2097152",
+    ] {
+        let dir = if rel.is_empty() { out.clone() } else { out.join(rel) };
+        expected_by_dir.insert(dir, std::collections::HashSet::new());
+    }
+    const NONE_DEFINES: &[&str] = &[];
+    const INTEL_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD"];
+    const SHADOW_HIST_1: &[&str] = &["LARP_SHADOW_HISTORY=1"];
+    const SHADOW_HIST_2: &[&str] = &["LARP_SHADOW_HISTORY=2"];
+    const NOISE_SHUFFLE_DEF: &[&str] = &["LARP_NOISE_SHUFFLE=1"];
+    const TILE_64_DEF: &[&str] = &["LARP_TILE_64=1"];
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -297,7 +324,7 @@ fn replacements() {
         let from = modified(path);
         if kind != "hlsl" {
             let file_name = format!("{name}.{kind}");
-            expected_root.insert(file_name.clone());
+            expected_by_dir.entry(out.clone()).or_default().insert(file_name.clone());
             let to = out.join(&file_name);
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
@@ -312,29 +339,45 @@ fn replacements() {
         let enable_16bit = !uses_min16;
         let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
         let file_name = format!("{name}.dxil");
-        for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
-            if wide && !uses_layout {
-                continue;
+        let mut queue_variant = |base_dir: PathBuf, target_profile: &'static str, use_6_10: bool, defs: &'static [&'static str]| {
+            for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
+                if wide && !uses_layout {
+                    continue;
+                }
+                expected_by_dir.entry(dir.clone()).or_default().insert(file_name.clone());
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(&file_name);
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((
+                    path.clone(),
+                    to,
+                    target_profile,
+                    uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                    use_6_10,
+                    ieee_strict,
+                    enable_16bit,
+                    defs,
+                ));
             }
-            if wide {
-                expected_wide.insert(file_name.clone());
-            } else {
-                expected_root.insert(file_name.clone());
-            }
-            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            let to = dir.join(&file_name);
-            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                continue;
-            }
-            jobs.push((
-                path.clone(),
-                to,
-                profile,
-                uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                false,
-                ieee_strict,
-                enable_16bit,
-            ));
+        };
+        // Default SM 6.6 output (+ heap-2097152 when view_heap_layout.hlsli is used).
+        queue_variant(out.clone(), profile, false, NONE_DEFINES);
+        // W8B-6 (02-larpcity #6591): Intel Arc Windows guarded variants (`intel/`).
+        if source.contains("LARP_COMMITTED_GUARD") {
+            queue_variant(out.join("intel"), profile, false, INTEL_DEFINES);
+        }
+        // W8B-4 (Mangrove origin/vir): opt-in distant shadow history, blue-noise shuffle, and Wave64 tile variants.
+        if source.contains("#include \"shadow_history.hlsli\"") {
+            queue_variant(out.join("shadow-history"), profile, false, SHADOW_HIST_1);
+            queue_variant(out.join("shadow-history-strong"), profile, false, SHADOW_HIST_2);
+        }
+        if source.contains("LARP_NOISE_AT(") {
+            queue_variant(out.join("noise-shuffle"), profile, false, NOISE_SHUFFLE_DEF);
+        }
+        if source.contains("#include \"tile_wave.hlsli\"") {
+            queue_variant(out.join("tile64"), profile, false, TILE_64_DEF);
         }
         // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
         if profile == "cs_6_6" && source.contains("CommittedTriangleObjectPositions") {
@@ -343,11 +386,7 @@ fn replacements() {
                     if wide && !uses_layout {
                         continue;
                     }
-                    if wide {
-                        expected_wide_6_10.insert(file_name.clone());
-                    } else {
-                        expected_6_10.insert(file_name.clone());
-                    }
+                    expected_by_dir.entry(dir.clone()).or_default().insert(file_name.clone());
                     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
                     let to = dir.join(&file_name);
                     if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
@@ -361,6 +400,7 @@ fn replacements() {
                         true,
                         ieee_strict,
                         enable_16bit,
+                        NONE_DEFINES,
                     ));
                 }
             } else if !warned_no_6_10 {
@@ -395,11 +435,7 @@ fn replacements() {
                 if wide && !uses_layout {
                     continue;
                 }
-                if wide {
-                    expected_wide.insert(out_name.clone());
-                } else {
-                    expected_root.insert(out_name.clone());
-                }
+                expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
                 std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
                 let to = dir.join(&out_name);
                 if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
@@ -413,16 +449,12 @@ fn replacements() {
                     false,
                     ieee_strict,
                     enable_16bit,
+                    NONE_DEFINES,
                 ));
             }
         }
     }
-    for (dir, expected) in [
-        (&out, &expected_root),
-        (&out.join("heap-2097152"), &expected_wide),
-        (&out.join("6_10"), &expected_6_10),
-        (&out.join("heap-2097152").join("6_10"), &expected_wide_6_10),
-    ] {
+    for (dir, expected) in &expected_by_dir {
         if let Ok(existing) = std::fs::read_dir(dir) {
             for entry in existing.flatten() {
                 let path = entry.path();
@@ -449,13 +481,13 @@ fn replacements() {
                 let errs = &errs;
                 s.spawn(move || loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((from, to, profile, heap_size, use_6_10, ieee_strict, enable_16bit)) = jobs.get(i) else { break };
+                    let Some((from, to, profile, heap_size, use_6_10, ieee_strict, enable_16bit, defines)) = jobs.get(i) else { break };
                     let tool = if *use_6_10 {
                         compiler_6_10.as_deref().unwrap_or(dxc_path.as_path())
                     } else {
                         dxc_path.as_path()
                     };
-                    if let Err(e) = compile(tool, from, to, profile, *heap_size, *ieee_strict, *enable_16bit) {
+                    if let Err(e) = compile(tool, from, to, profile, *heap_size, *ieee_strict, *enable_16bit, defines) {
                         errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);
                     }
                 });

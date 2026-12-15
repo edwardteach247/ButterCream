@@ -78,6 +78,7 @@
 // The rest is the translation as it came: every name is a number of the decompile.
 
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _189;
 static bool _32396;
@@ -813,7 +814,7 @@ void comp_main()
                 float _1726 = asfloat(_1706);
                 precise float _1727 = (-0.0f) - _1726;
                 float _1733 = sqrt(mad(_1727, _1726, 1.0f));
-                uint _1740 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _413) | (114688u & (_226 << 11u))) | (16256u & (_414 << 7u))), 134217727u)).x);
+                uint _1740 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _413) | (114688u & (_226 << 11u))) | (16256u & (_414 << 7u))), _226, 11u), 134217727u)).x);
                 precise float _1750 = 0.5f + float(_1740 & 255u);
                 precise float _1751 = 0.5f + float((_1740 >> 8u) & 255u);
                 uint _1752 = asuint(_1751);
@@ -6601,7 +6602,7 @@ void comp_main()
                 }
                 float _17295 = asfloat(_17279);
                 precise float _17296 = (-0.0f) - _17295;
-                uint _17305 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & _249) | (114688u & (_226 << 11u))) | (16256u & (_250 << 7u))), 134217727u)).x);
+                uint _17305 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_164 + 576u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & _249) | (114688u & (_226 << 11u))) | (16256u & (_250 << 7u))), _226, 11u), 134217727u)).x);
                 float _17314 = sqrt(mad(_17296, _17295, 1.0f));
                 precise float _17315 = 0.5f + float(_17305 & 255u);
                 precise float _17316 = 0.5f + float((_17305 >> 8u) & 255u);

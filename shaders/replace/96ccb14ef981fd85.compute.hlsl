@@ -31,6 +31,7 @@
 // shortcut: the atlas' two translated writers (e6ac855a4cddb16d and eb9a057a81d18c42,
 // crates/larp-shader/src/emit/by_hash/code.rs) still store round(63 sqrt(v)) << 2, which a read here takes for v.
 #include "view_heap_layout.hlsli"
+#include "noise_shuffle.hlsli"
 
 static uint _4259;
 static bool _24107;
@@ -1858,7 +1859,7 @@ void comp_main()
                     uint _2023 = asuint(asfloat(heap_srv_raw(_2009).Load<uint>(shifted(_2009, (min((_1996 + 4u), 2147483584u) >> 2u) * 4 + 0))));
                     uint _2044 = min((((_119 + 224u) >> 5u) << 2u), 2147483584u);
                     uint _2055 = min(asuint(asfloat(_54.Load<uint>((min((((_119 + 320u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                    uint _2066 = asuint(heap_buf(min(asuint(asfloat(_54.Load<uint>((min((((_119 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min((((127u & uint(_553)) | (114688u & (_309 << 11u))) | (16256u & (uint(_559) << 7u))), 134217727u)).x);
+                    uint _2066 = asuint(heap_buf(min(asuint(asfloat(_54.Load<uint>((min((((_119 + 1312u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT)).Load(min(LARP_NOISE_AT((((127u & uint(_553)) | (114688u & (_309 << 11u))) | (16256u & (uint(_559) << 7u))), _309, 11u), 134217727u)).x);
                     precise float _2067 = 0.5f * _938;
                     float2 _2071 = spvUnpackHalf2x16(asuint(asfloat(heap_srv_raw(_1926).Load<uint>(shifted(_1926, (min(_1919, 2147483584u) >> 2u) * 4 + 0)))) & 65535u);
                     float _2072 = _2071.x;

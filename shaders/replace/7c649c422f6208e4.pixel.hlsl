@@ -27,7 +27,6 @@ cbuffer UserData : register(b0, space0)
 };
 
 ByteAddressBuffer t_tables : register(t252, space1);
-ByteAddressBuffer t_shifts : register(t253, space1);
 
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
@@ -35,7 +34,7 @@ SamplerState s2 : register(s2, space0);
 
 #include "view_heap_layout.hlsli"
 static const uint NULL_VIEW_SLOT = NULL_SLOT;
-static const uint SHIFT_MAX_SLOT = 2097151u;
+static const uint TABLE_SLOT_MASK = 0x0fffffffu;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)
@@ -45,22 +44,27 @@ uint table_word(uint table_base, uint byte_off)
 
 uint view_slot(uint table_base, uint byte_off)
 {
-    return min(table_word(table_base, byte_off), NULL_VIEW_SLOT);
+    return min(table_word(table_base, byte_off) & TABLE_SLOT_MASK, NULL_VIEW_SLOT);
 }
 
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
 {
     uint w = table_word(table_base, byte_off);
-    bool hi = (w >> 31u) != 0u;
+    bool hi = (w & 0x80000000u) != 0u;
     base_off = hi ? (w << 4u) : 0u;
-    uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : (w & TABLE_SLOT_MASK), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
 }
 
-uint raw_shift(uint word)
+ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
-    return WaveReadLaneFirst(t_shifts.Load(min(word, SHIFT_MAX_SLOT) << 2u));
+    uint w = table_word(table_base, byte_off);
+    bool hi = (w & 0x80000000u) != 0u;
+    base_off = hi ? (w << 4u) : ((w >> 26u) & 12u);
+    uint slot = min(hi ? HEAP_VIEW_SLOT : (w & TABLE_SLOT_MASK), NULL_VIEW_SLOT);
+    ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
+    return buf;
 }
 
 #define CB4(off) asfloat(WaveReadLaneFirst(cb.Load4(min(cbBase + (off##u), RAW_MAX_OFFSET))))
@@ -189,9 +193,9 @@ float4 main(PSInput inp) : SV_Target0
     }
 
     // Pre-exposure scale (table A + 0x80) and scene luminance.
-    uint expWord = table_word(tabA, 128u);
-    ByteAddressBuffer expBuf = ResourceDescriptorHeap[min(expWord, NULL_VIEW_SLOT)];
-    const float expScale = asfloat(expBuf.Load(raw_shift(expWord)));
+    uint expBase;
+    ByteAddressBuffer expBuf = open_raw(tabA, 128u, expBase);
+    const float expScale = asfloat(expBuf.Load(expBase));
     color *= expScale;
 
     const float luma = mad(0.07209999859333038330078125f, color.b,
@@ -208,9 +212,9 @@ float4 main(PSInput inp) : SV_Target0
 
     // Blue-noise 2D array (table A + 0x2a0) & temporal slice (table A + 0xc0, +0x5f0).
     // Sample (ix, iy) ONCE here and reuse for both bloom jitter and final output dither.
-    uint frmWord = table_word(tabA, 192u);
-    ByteAddressBuffer frmBuf = ResourceDescriptorHeap[min(frmWord, NULL_VIEW_SLOT)];
-    const uint noiseLayer = frmBuf.Load(1520u + raw_shift(frmWord)) & 31u;
+    uint frmBase;
+    ByteAddressBuffer frmBuf = open_raw(tabA, 192u, frmBase);
+    const uint noiseLayer = frmBuf.Load(min(frmBase + 1520u, RAW_MAX_OFFSET)) & 31u;
     Texture2DArray<float4> noiseTex = ResourceDescriptorHeap[view_slot(tabA, 672u)];
     const uint ix = uint(inp.svPos.x) & 63u;
     const uint iy = uint(inp.svPos.y) & 63u;
@@ -302,9 +306,8 @@ float4 main(PSInput inp) : SV_Target0
         color = lut3d1.SampleLevel(s1, lutCoord1, 0.0f).rgb;
 
         // Optional depth-graded secondary & tertiary 3D LUTs (table B + 0x60).
-        uint toneWord = table_word(tabB, 96u);
-        uint toneShift = raw_shift(toneWord);
-        ByteAddressBuffer toneBuf = ResourceDescriptorHeap[min(toneWord, NULL_VIEW_SLOT)];
+        uint toneShift;
+        ByteAddressBuffer toneBuf = open_raw(tabB, 96u, toneShift);
         [branch]
         if (int(toneBuf.Load(toneShift)) >= 1)
         {

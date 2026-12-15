@@ -95,6 +95,8 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
+#include "shadow_history.hlsli"
+
 void comp_main()
 {
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
@@ -513,7 +515,14 @@ void comp_main()
                             {
                             }
                             rq1_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                             rq1_t = _shared_rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                            [branch] if (rq1_hit)
+                            {
+                                rq1_t = _shared_rq.CommittedRayT();
+                            }
+#endif /* LARP_COMMITTED_GUARD */
                         }
                         _3898 = rq1_hit ? 1u : 0u;
                         _3899 = 0u;
@@ -963,7 +972,14 @@ void comp_main()
                                             }
                                         }
                                         rq3_hit = _shared_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                         rq3_t = _shared_rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                                        [branch] if (rq3_hit)
+                                        {
+                                            rq3_t = _shared_rq.CommittedRayT();
+                                        }
+#endif /* LARP_COMMITTED_GUARD */
                                     }
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;
@@ -1495,6 +1511,33 @@ void comp_main()
                             _11719 = _15102;
                             _11720 = _15103;
                         }
+#ifdef LARP_SHADOW_HISTORY
+                        // (shadow_history.hlsli: a word refused only because the jitter changed the surface under it)
+                        ShadowHistoryIn _shadow;
+                        _shadow.table = _89;
+                        _shadow.view_entry = _39.Load<uint>((_258 >> 2u) * 4 + 0);
+                        _shadow.camera = _10846;
+                        _shadow.size = float2(_11072, _11076);
+                        _shadow.inv_size = float2(_11080, _11084);
+                        _shadow.light = float3(_11138, _11144, _11150);
+                        _shadow.tolerance = asfloat(_10940);
+                        _shadow.most = asfloat(_10815);
+                        _shadow.rays = asfloat(uint4(_10732, _10935, _10929, _10962));
+                        _shadow.depths = abs(float4(_950, asfloat(_10900), asfloat(_10947), asfloat(_10952)));
+                        _shadow.beside = _10944;
+                        float _shadow_light;
+                        float _shadow_count;
+                        _shadow.pixel = uint2(_11047, _11048);
+                        _shadow.depth = _11179;
+                        _shadow.old_uv = float2(_11186, _11191);
+                        _shadow.sampled = _11173;
+                        if (!_11124 && 4294967295u == _11719 && shadow_history_keep(_shadow, _shadow_light, _shadow_count))
+                        {
+                            _11720 = asuint(_shadow_light);
+                            _11717 = asuint(_shadow_count);
+                            _11719 = 0u;
+                        }
+#endif
                         bool _11721 = 4294967295u == _11719;
                         float _11722 = asfloat(_10815);
                         bool _11725 = (0.0f < _11722) || (0.0f > _11722);
@@ -1837,6 +1880,18 @@ void comp_main()
                             _12577 = _15098;
                             _12578 = _15099;
                         }
+#ifdef LARP_SHADOW_HISTORY
+                        _shadow.pixel = uint2(_11955, _11956);
+                        _shadow.depth = _12004;
+                        _shadow.old_uv = float2(_12011, _12015);
+                        _shadow.sampled = _426 && _12007;
+                        if (!_11124 && 4294967295u == _12577 && shadow_history_keep(_shadow, _shadow_light, _shadow_count))
+                        {
+                            _12578 = asuint(_shadow_light);
+                            _12576 = asuint(_shadow_count);
+                            _12577 = 0u;
+                        }
+#endif
                         bool _12579 = 4294967295u == _12577;
                         bool _12580 = !_12579;
                         uint _12667;
@@ -2181,6 +2236,18 @@ void comp_main()
                             _13427 = _15095;
                             _13428 = _15096;
                         }
+#ifdef LARP_SHADOW_HISTORY
+                        _shadow.pixel = uint2(_12804, _12807);
+                        _shadow.depth = _12856;
+                        _shadow.old_uv = float2(_12862, _12866);
+                        _shadow.sampled = _12850 && _428;
+                        if (!_11124 && 4294967295u == _13427 && shadow_history_keep(_shadow, _shadow_light, _shadow_count))
+                        {
+                            _13428 = asuint(_shadow_light);
+                            _13426 = asuint(_shadow_count);
+                            _13427 = 0u;
+                        }
+#endif
                         bool _13429 = 4294967295u == _13427;
                         bool _13430 = !_13429;
                         uint _13517;
@@ -2517,6 +2584,18 @@ void comp_main()
                             _14269 = _15092;
                             _14270 = _15093;
                         }
+#ifdef LARP_SHADOW_HISTORY
+                        _shadow.pixel = uint2(_13649, _13650);
+                        _shadow.depth = _13715;
+                        _shadow.old_uv = float2(_13693, _13698);
+                        _shadow.sampled = _426 && _428;
+                        if (!_11124 && 4294967295u == _14268 && shadow_history_keep(_shadow, _shadow_light, _shadow_count))
+                        {
+                            _14270 = asuint(_shadow_light);
+                            _14269 = asuint(_shadow_count);
+                            _14268 = 0u;
+                        }
+#endif
                         bool _14271 = 4294967295u == _14268;
                         bool _14272 = !_14271;
                         uint _14359;
