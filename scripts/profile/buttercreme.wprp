@@ -6,7 +6,17 @@
       <Buffers Value="128" />
     </SystemCollector>
 
+    <SystemCollector Id="SystemCollector_ButterCremeLight" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="192" />
+    </SystemCollector>
+
     <EventCollector Id="EventCollector_ButterCreme_GPU" Name="ButterCreme GPU Collector">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </EventCollector>
+
+    <EventCollector Id="EventCollector_ButterCremeLight_GPU" Name="ButterCreme Light GPU Collector">
       <BufferSize Value="1024" />
       <Buffers Value="64" />
     </EventCollector>
@@ -32,6 +42,20 @@
       </Stacks>
     </SystemProvider>
 
+    <SystemProvider Id="SystemProvider_ButterCremeLight">
+      <Keywords>
+        <Keyword Value="CpuConfig" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="Loader" />
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="SampledProfile" />
+      </Stacks>
+    </SystemProvider>
+
     <EventProvider Id="EventProvider_DxgKrnl" Name="802ec45a-1e99-4b83-9920-87c98277ba9d" Level="5">
       <Keywords>
         <Keyword Value="0x000000000000007F" />
@@ -45,6 +69,7 @@
         <Keyword Value="0x0000000000002000" />
       </Keywords>
     </EventProvider>
+    <EventProvider Id="EventProvider_DwmCore" Name="9e9bba3c-2e38-40cb-99f4-9e8281425164" Level="5" />
 
     <Profile Id="ButterCreme.Verbose.File" Name="ButterCreme" Description="CPU SampledProfile + CSwitch/ReadyThread + D3D12/DXGI/DxgKrnl GPU Queue ETW Profile" LoggingMode="File" DetailLevel="Verbose">
       <Collectors>
@@ -58,6 +83,22 @@
             <EventProviderId Value="EventProvider_D3D12" />
             <EventProviderId Value="EventProvider_D3D12_Runtime" />
             <EventProviderId Value="EventProvider_Win32k" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="ButterCremeLight.Light.Memory" Name="ButterCremeLight" Description="Compact bounded-RAM CPU SampledProfile (stacks) + PresentMon DXGI/DxgKrnl/DWM ETW Profile (~256 MB max)" LoggingMode="Memory" DetailLevel="Light">
+      <Collectors>
+        <SystemCollectorId Value="SystemCollector_ButterCremeLight">
+          <SystemProviderId Value="SystemProvider_ButterCremeLight" />
+        </SystemCollectorId>
+        <EventCollectorId Value="EventCollector_ButterCremeLight_GPU">
+          <EventProviders>
+            <EventProviderId Value="EventProvider_DxgKrnl" />
+            <EventProviderId Value="EventProvider_DXGI" />
+            <EventProviderId Value="EventProvider_Win32k" />
+            <EventProviderId Value="EventProvider_DwmCore" />
           </EventProviders>
         </EventCollectorId>
       </Collectors>

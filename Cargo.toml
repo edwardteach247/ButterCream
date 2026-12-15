@@ -103,3 +103,11 @@ inherits = "diag"
 lto = false
 codegen-units = 16
 incremental = true
+
+# Fast inner-loop Tracy build (incremental, no LTO, 16 CGUs) in
+# target/tracy-fast/ for Level 2 mini-profiler checkpoints in ~25s instead of 7m.
+[profile.tracy-fast]
+inherits = "tracy"
+lto = false
+codegen-units = 16
+incremental = true

@@ -32,7 +32,7 @@ param(
     [string]$Tool = "inventory",
     [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
     [string]$Mode = "maxfps",
-    [ValidateSet("release", "diag", "tracy", "fast-rel", "diag-fast")]
+    [ValidateSet("release", "diag", "tracy", "tracy-fast", "fast-rel", "diag-fast")]
     [string]$Profile = "release",
     [string]$Label = "profile",
     [string]$Tour = "",
@@ -43,7 +43,7 @@ param(
     [string]$PixCapture = "timing",
     [ValidateSet("assess", "assess_ext", "tbp", "hotspots", "pipeline_util", "inst_access", "data_access", "cpi", "branch")]
     [string]$UProfConfig = "assess",
-    [ValidateSet("CPU+GPU", "CPU", "CPU+GPU+Disk")]
+    [ValidateSet("CPU+GPU", "CPU", "CPU+GPU+Disk", "Light")]
     [string]$EtwProfile = "CPU+GPU",
     [switch]$NgfxUi,
     [switch]$TracyFine,
@@ -422,7 +422,9 @@ $effectiveProfile = $Profile
 if ($selectedTool -eq "cardtimes") {
     $effectiveProfile = if ($Profile -eq "diag-fast") { "diag-fast" } else { "diag" }
 }
-elseif ($selectedTool -eq "tracy") { $effectiveProfile = "tracy" }
+elseif ($selectedTool -eq "tracy") {
+    $effectiveProfile = if ($Profile -eq "tracy-fast") { "tracy-fast" } else { "tracy" }
+}
 elseif ($selectedTool -eq "tester") { $effectiveProfile = "release" }
 
 $binDir = Resolve-BinaryDir -RootDir $repoRoot -RequestedProfile $effectiveProfile
@@ -438,12 +440,13 @@ if (-not $binDir) {
         "diag"      { "cargo build --profile diag -p larp --features diagnostics" }
         "diag-fast" { "cargo build --profile diag-fast -p larp --features diagnostics" }
         "fast-rel"  { "cargo build --profile fast-rel -p larp" }
-        "tracy"     { "cargo build --profile tracy -p larp --features tracy" }
+        "tracy"      { "cargo build --profile tracy -p larp --features tracy" }
+        "tracy-fast" { "cargo build --profile tracy-fast -p larp --features tracy" }
         default     { "cargo build --release -p larp" }
     }
     throw "Missing larp.exe in target\$effectiveProfile\ or bin\. Build first: $hint"
 }
-if ($effectiveProfile -in @("fast-rel", "diag-fast")) {
+if ($effectiveProfile -in @("fast-rel", "diag-fast", "tracy-fast")) {
     $seedSrc = Join-Path $repoRoot "target\release"
     if (Test-Path -LiteralPath $seedSrc -PathType Container) {
         foreach ($sub in @("D3D12", "fsr", "zrox")) {
@@ -484,7 +487,8 @@ if ((Test-Path -LiteralPath (Join-Path $repoRoot "Cargo.toml")) -and ($binDir -l
             "diag"      { @("build", "--profile", "diag", "-p", "larp", "--features", "diagnostics") }
             "diag-fast" { @("build", "--profile", "diag-fast", "-p", "larp", "--features", "diagnostics") }
             "fast-rel"  { @("build", "--profile", "fast-rel", "-p", "larp") }
-            "tracy"     { @("build", "--profile", "tracy", "-p", "larp", "--features", "tracy") }
+            "tracy"      { @("build", "--profile", "tracy", "-p", "larp", "--features", "tracy") }
+            "tracy-fast" { @("build", "--profile", "tracy-fast", "-p", "larp", "--features", "tracy") }
             default     { @("build", "--release", "-p", "larp") }
         }
         if ($Build) {
@@ -1015,7 +1019,15 @@ public static class LarpWinShowBg {
         } else {
             Start-Sleep -Seconds 5
         }
-        $wprStartArgs = switch ($EtwProfile) {
+        $wprpPath = Join-Path $PSScriptRoot "buttercreme.wprp"
+        $effectiveEtwProfile = $EtwProfile
+        $cFreeGb = [Math]::Round((Get-PSDrive C).Free / 1GB, 2)
+        if ($effectiveEtwProfile -eq "CPU+GPU" -and (Test-Path -LiteralPath $wprpPath) -and $cFreeGb -lt 25) {
+            Write-Host "[buttercreme-profile] C: free space is ${cFreeGb} GB (<25 GB); using compact bounded-RAM ButterCremeLight WPRP (~256 MB max) to prevent disk exhaustion." -ForegroundColor Yellow
+            $effectiveEtwProfile = "Light"
+        }
+        $wprStartArgs = switch ($effectiveEtwProfile) {
+            "Light"        { @("-start", "${wprpPath}!ButterCremeLight.light") }
             "CPU"          { @("-start", "CPU", "-filemode") }
             "CPU+GPU+Disk" { @("-start", "CPU", "-start", "GPU", "-start", "DiskIO", "-start", "FileIO", "-filemode") }
             default        { @("-start", "CPU", "-start", "GPU", "-filemode") }
@@ -1023,7 +1035,7 @@ public static class LarpWinShowBg {
         & $inv.Tools.wpr @wprStartArgs
         if ($LASTEXITCODE -ne 0) { throw "wpr -start failed ($LASTEXITCODE)" }
         $wprActive = $true
-        Write-Host "[buttercreme-profile] Recording ETW ($EtwProfile) in-world for ${DurationSeconds}s..."
+        Write-Host "[buttercreme-profile] Recording ETW ($effectiveEtwProfile) in-world for ${DurationSeconds}s..."
         if (-not $tourMode) {
             Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
         }
@@ -1179,26 +1191,32 @@ public static class LarpWinShowBg {
         }
         $uprofOut = Join-Path $runDir "uprof"
         New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
-        $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ($DelaySeconds + $DurationSeconds) -MenuOnly:$tourMode
-        Write-Host "[buttercreme-profile] Launching AMD uProf ($UProfConfig PMCs: delay=${DelaySeconds}s, duration=${DurationSeconds}s)..." -ForegroundColor Cyan
+        $proc = Start-Process -FilePath $exePath -ArgumentList ($larpArgList -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        Write-Host "[buttercreme-profile] Waiting for world entry before attaching AMD uProf ($UProfConfig PMCs)..."
+        if (-not (Wait-ForWorld -Proc $proc -LogPath $stderrLog)) {
+            throw "larp.exe did not enter world before AMD uProf capture window."
+        }
+        if ($tourMode) {
+            Write-Host "[buttercreme-profile] Tour active ($Tour): waiting 6s for initial scene transition..."
+            Start-Sleep -Seconds 6
+        } else {
+            Start-Sleep -Seconds 3
+            Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 2))
+        }
+        Write-Host "[buttercreme-profile] Attaching AMD uProf ($UProfConfig PMCs) to PID $($proc.Id) for ${DurationSeconds}s..." -ForegroundColor Cyan
         $uprofArgs = @(
             "collect",
             "--config", $UProfConfig,
-            "--start-delay", "$DelaySeconds",
+            "-p", "$($proc.Id)",
             "--duration", "$DurationSeconds",
-            "--terminate",
-            "-w", $binDir,
-            "--output-dir", $uprofOut,
-            $exePath, "run", $gameExe, "--execute"
-        ) + $consoleArgs
+            "--output-dir", $uprofOut
+        )
         $oldEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        Push-Location $binDir
-        try {
-            & $inv.Tools.uprof @uprofArgs 2>&1 | Tee-Object -FilePath $stderrLog
-        } finally {
-            Pop-Location
-        }
+        $uprofLog = Join-Path $runDir "uprof_cli.log"
+        & $inv.Tools.uprof @uprofArgs 2>&1 | Tee-Object -FilePath $uprofLog
+        try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 2 } } catch {}
+        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
         $sessionDir = Get-ChildItem -LiteralPath $uprofOut -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($sessionDir) {
             Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName)..."
