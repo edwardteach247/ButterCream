@@ -5300,7 +5300,11 @@ pub(crate) struct HostList {
     has_staged_dirs: std::sync::atomic::AtomicBool,
     /// Presence flags skipping empty `self.deferred()` lock acquisitions on
     /// `larp-submit` (`plan_card_order`, `blocked_by`, `stale_under_flights`,
-    /// `AskOnce`, `Touch::of`, and `submit_prepare_and_run`).
+    /// `AskOnce`, `Touch::of`, and `submit_prepare_and_run`) and `larp-land`
+    /// (`release_owned` / `clear_into`).
+    has_deferred_any: std::sync::atomic::AtomicBool,
+    has_heap_pass_unsubmitted: std::sync::atomic::AtomicBool,
+    has_rt_built: std::sync::atomic::AtomicBool,
     has_copies: std::sync::atomic::AtomicBool,
     has_watched_refreshes: std::sync::atomic::AtomicBool,
     has_copies_held: std::sync::atomic::AtomicBool,
@@ -11718,6 +11722,9 @@ impl Host {
                 has_at_close: std::sync::atomic::AtomicBool::new(false),
                 has_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_staged_dirs: std::sync::atomic::AtomicBool::new(false),
+                has_deferred_any: std::sync::atomic::AtomicBool::new(false),
+                has_heap_pass_unsubmitted: std::sync::atomic::AtomicBool::new(false),
+                has_rt_built: std::sync::atomic::AtomicBool::new(false),
                 has_copies: std::sync::atomic::AtomicBool::new(false),
                 has_watched_refreshes: std::sync::atomic::AtomicBool::new(false),
                 has_copies_held: std::sync::atomic::AtomicBool::new(false),
@@ -18236,35 +18243,47 @@ impl Host {
         let passthrough = prelude_passthrough();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         let mut mdei_hoisted_through: usize = 0;
+        let mut in_preludes = false;
         for (i, list) in runs.iter().enumerate() {
-            crate::submitzones::to(crate::submitzones::Place::Steps);
-            // Fills of this list to be done on the CPU once the flights
-            // that write their bytes have landed ([`fill_late`]): waited
-            // for here, with no list's steps under way.
-            if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
-                if !waits.is_empty() {
-                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                    if met(&line()) {
-                        let waiting = std::time::Instant::now();
-                        {
-                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                            relay_wait(WHY_READ, |line| !met(line));
+            let needs_steps = any_waits || list.needs_submit_steps();
+            let was_untouched = if needs_steps {
+                crate::submitzones::to(crate::submitzones::Place::Steps);
+                in_preludes = false;
+                // Fills of this list to be done on the CPU once the flights
+                // that write their bytes have landed ([`fill_late`]): waited
+                // for here, with no list's steps under way.
+                if any_waits {
+                    let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
+                        p.borrow().values().filter_map(|v| match v {
+                            &Planned::Wait(l, a, b) if l == i => Some((a, b)),
+                            _ => None,
+                        }).collect()
+                    });
+                    if !waits.is_empty() {
+                        let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
+                        if met(&line()) {
+                            let waiting = std::time::Instant::now();
+                            {
+                                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                                relay_wait(WHY_READ, |line| !met(line));
+                            }
+                            let waited = waiting.elapsed();
+                            FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
+                            FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                            settled += waited;
                         }
-                        let waited = waiting.elapsed();
-                        FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                        settled += waited;
                     }
                 }
+                list.submit_prepare_and_run(this_submission, &mut batch)
+            } else if list.has_gpu_work() {
+                false
+            } else {
+                list.untouched()
+            };
+            if !in_preludes {
+                crate::submitzones::to(crate::submitzones::Place::Preludes);
+                in_preludes = true;
             }
-            let was_untouched = list.submit_prepare_and_run(this_submission, &mut batch);
-            crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
             let rt_boundary = list.rt_boundary_now();
@@ -18988,7 +19007,11 @@ impl Host {
         // shader writes, no value written when it is done. The wait for
         // such a one is only for order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if back.is_empty() && runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        if back.is_empty()
+            && runs
+                .iter()
+                .all(|l| !l.has_writes.load(Ordering::Relaxed) || l.deferred_ro().writes.is_empty())
+        {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
@@ -18998,8 +19021,10 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+            if list.has_writes.load(Ordering::Relaxed) {
+                for &(at, what, bytes) in &list.deferred_ro().writes {
+                    what.write(at as *mut u8, bytes);
+                }
             }
         }
         self.log_messages();
@@ -19502,7 +19527,11 @@ impl HostList {
                     *read.get_mut() = 0;
                 }
             }
-            self.deferred.get_mut().clear(reap);
+            if std::mem::replace(self.has_deferred_any.get_mut(), false) {
+                self.deferred.get_mut().clear(reap);
+            }
+            *self.has_heap_pass_unsubmitted.get_mut() = false;
+            *self.has_rt_built.get_mut() = false;
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -19743,8 +19772,12 @@ impl HostList {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
-            let mut deferred = self.deferred();
-            deferred.clear(reap);
+            if self.has_deferred_any.swap(false, Ordering::Relaxed) {
+                let mut deferred = self.deferred_ro();
+                deferred.clear(reap);
+            }
+            self.has_heap_pass_unsubmitted.store(false, Ordering::Relaxed);
+            self.has_rt_built.store(false, Ordering::Relaxed);
             let next_g = self.lately_gen.load(Ordering::Relaxed).wrapping_add(1);
             if next_g == 0 {
                 for held in &self.held_lately {
@@ -21247,8 +21280,8 @@ impl HostList {
         if self.fed_held_ptr.load(Ordering::Relaxed) != 0 {
             return false;
         }
-        {
-            let deferred = self.deferred();
+        if self.has_deferred_any.load(Ordering::Relaxed) {
+            let deferred = self.deferred_ro();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
@@ -21296,6 +21329,12 @@ impl HostList {
 
     #[inline(always)]
     fn deferred(&self) -> FastMutexGuard<'_, Deferred> {
+        self.has_deferred_any.store(true, Ordering::Relaxed);
+        self.deferred.lock()
+    }
+
+    #[inline(always)]
+    fn deferred_ro(&self) -> FastMutexGuard<'_, Deferred> {
         self.deferred.lock()
     }
 
@@ -21642,6 +21681,7 @@ impl HostList {
                     && !deferred.heap_pass_unsubmitted
                 {
                     deferred.heap_pass_unsubmitted = true;
+                    self.has_heap_pass_unsubmitted.store(true, Ordering::Relaxed);
                     crate::shadow::note_heap_pass_recorded();
                 }
                 deferred.held_spans.push(std::sync::Arc::clone(spans));
@@ -22490,6 +22530,7 @@ impl HostList {
     pub(crate) fn note_rt_builds(&self, flags: Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         if !flags.is_empty() {
             self.deferred().rt_built.extend(flags);
+            self.has_rt_built.store(true, Ordering::Relaxed);
         }
     }
 
@@ -22555,6 +22596,21 @@ impl HostList {
         self.has_copies.store(true, Ordering::Relaxed);
     }
 
+    /// Fast lock-free predicate for whether `submit_prepare_and_run` has any
+    /// deferred steps, shadow submission notes, or diagnostics hooks to run.
+    #[inline(always)]
+    fn needs_submit_steps(&self) -> bool {
+        cfg!(feature = "diagnostics")
+            || self.has_copies.load(Ordering::Relaxed)
+            || self.has_direct_held.load(Ordering::Relaxed)
+            || (!crate::shadow::direct_heap_trust() && self.has_held_spans.load(Ordering::Relaxed))
+            || self.has_heap_pass_unsubmitted.load(Ordering::Relaxed)
+            || self.has_rt_built.load(Ordering::Relaxed)
+            || self.has_at_close.load(Ordering::Relaxed)
+            || self.has_card_declared.load(Ordering::Relaxed)
+            || self.has_card_closed.load(Ordering::Relaxed)
+    }
+
     /// Fuses `submit_prepare` (`untouched()`, direct-shadow `note_submitted`,
     /// `heap_pass_unsubmitted`, unclosed `at_close.run(false)`) and
     /// `run_deferred_steps` into a single `self.deferred()` lock acquisition
@@ -22575,7 +22631,7 @@ impl HostList {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let deferred_empty = {
-            let mut deferred = self.deferred();
+            let mut deferred = self.deferred_ro();
             let deferred_empty = deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
@@ -22601,11 +22657,13 @@ impl HostList {
                     }
                 }
             }
-            if deferred.heap_pass_unsubmitted {
+            if self.has_heap_pass_unsubmitted.swap(false, Ordering::Relaxed)
+                && deferred.heap_pass_unsubmitted
+            {
                 deferred.heap_pass_unsubmitted = false;
                 crate::shadow::note_heap_pass_submitted();
             }
-            if !deferred.rt_built.is_empty() {
+            if self.has_rt_built.swap(false, Ordering::Relaxed) && !deferred.rt_built.is_empty() {
                 deferred.rt_built.clear();
             }
             // Fills held for a close that did not come; with the check,

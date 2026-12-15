@@ -438,6 +438,21 @@ fn resolve_pending_parts(list: &mut List) {
         return;
     }
     let old = std::mem::take(&mut list.earlier);
+    // Steal and encode any still-queued chunks belonging to this list inline
+    // while workers finish earlier in-flight chunks, avoiding tail condvar waits.
+    loop {
+        let mut stole = false;
+        for part in &old {
+            if let PartHost::Pending(ref handle) = part.host
+                && handle.try_steal_self()
+            {
+                stole = true;
+            }
+        }
+        if !stole {
+            break;
+        }
+    }
     let mut resolved = Vec::with_capacity(old.len());
     for part in old {
         match part.host {
@@ -886,6 +901,23 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
         return;
     }
     let old = std::mem::take(lists);
+    // Steal and encode any still-queued chunks belonging to THIS submission
+    // inline while background encode workers finish earlier in-flight chunks,
+    // achieving 3-way parallelism on critical-path chunks without stealing
+    // unrelated future lists.
+    loop {
+        let mut stole = false;
+        for item in &old {
+            if let DetachedHost::Pending(ref handle) = item.inner
+                && handle.try_steal_self()
+            {
+                stole = true;
+            }
+        }
+        if !stole {
+            break;
+        }
+    }
     let mut map: Vec<std::ops::Range<usize>> = Vec::with_capacity(old.len());
     lists.reserve(old.len());
     for item in old {
