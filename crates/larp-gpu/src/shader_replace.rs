@@ -417,10 +417,48 @@ pub(super) fn missing_wide_variants() -> usize {
         .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
 }
 
+/// Candidate default `shader-replace` folders for an executable living in `at`.
+/// Both 1-level-up (`target\release\larp.exe`) and 2-levels-up
+/// (`target\<triple>\release\larp.exe`) ancestors count ONLY when named `target`
+/// (`09-darner f98c0f45`), so a release exe never picks up an unrelated parent
+/// `shader-replace/` folder further up the drive.
+fn candidates(at: &Path) -> Vec<PathBuf> {
+    let is_target = |d: &&Path| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("target"));
+    let up = at.parent().filter(is_target);
+    let two_up = at.parent().and_then(Path::parent).filter(is_target);
+    [Some(at), up, two_up]
+        .into_iter()
+        .flatten()
+        .map(|d| d.join("shader-replace"))
+        .collect()
+}
+
+fn dir_has_dxil(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil"))
+    })
+}
+
+/// Skip an empty or HLSL-source-only `shader-replace` beside a Cargo exe when
+/// `target/shader-replace` has compiled `.dxil` replacements (`#6839`).
+fn first_folder(looked: &[PathBuf]) -> Option<PathBuf> {
+    let first = looked.iter().find(|d| d.is_dir())?;
+    if let [beside, output, ..] = looked
+        && first == beside
+        && output.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        && !dir_has_dxil(beside)
+        && dir_has_dxil(output)
+    {
+        return Some(output.clone());
+    }
+    Some(first.clone())
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
-/// [`switched_off`]), else the
-/// first that exists of `<executable's folder>\shader-replace` and
-/// `<executable's folder>\..\..\shader-replace`.
+/// [`switched_off`]), else the first valid candidate of [`candidates`].
 pub(crate) fn folder() -> Result<PathBuf, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
         return Ok(PathBuf::from(dir));
@@ -428,9 +466,8 @@ pub(crate) fn folder() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked: Vec<PathBuf> =
-        [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+    let looked = candidates(at);
+    first_folder(&looked).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
             "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",

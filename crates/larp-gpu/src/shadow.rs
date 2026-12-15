@@ -7007,34 +7007,32 @@ pub(crate) fn readback_written_shadow(shadow: &Arc<Shadow>) {
     owned_upload(shadow, Upload::Readback);
 }
 
-/// The taken buffer at `start` is released (`crate::wcheap`): out of the
-/// table with its copy, which the lists that hold it keep alive. Returns
-/// whether one was there.
-pub(crate) fn let_go_taken(start: u64) -> bool {
-    let (gone, drained): (Vec<Option<Arc<Shadow>>>, Vec<RetiredDirObj>) = {
+/// Removes the taken copy and tells the heap pass which addresses can be mirrored
+/// again (`#5071`). The ownership range can outlive the shadow table entry.
+pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
+    let (gone, drained): (Vec<Arc<Shadow>>, Vec<RetiredDirObj>) = {
         let mut map = buffers_write();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        let gone = keys
-            .into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
-                crate::descriptor::stage::changed(start, e.end);
-                if let Some(rb) = e.shadow.as_ref().and_then(|s| s.readback()) {
+        let mut end = released_end.map_or(start, |end| end as u64);
+        let mut gone = Vec::new();
+        for key in keys {
+            if let Some(entry) = map.remove(&key) {
+                end = end.max(entry.end);
+                if let Some(rb) = entry.shadow.as_ref().and_then(|s| s.readback()) {
                     rb.invalidate_copy();
                 }
-                e.shadow
-            })
-            .collect();
+                gone.extend(entry.shadow);
+            }
+        }
+        crate::descriptor::stage::changed(start, end);
         let drained = map.reclaim_dir_retired(false);
         (gone, drained)
     };
     reap_dir_retired(drained);
-    let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
+    for shadow in gone {
         crate::host::retire_release(0, shadow);
     }
-    any
 }
 
 /// Why a taken buffer's or a buffer object's bytes go up from title
@@ -8703,8 +8701,9 @@ pub(crate) fn existing_single_copy(address: u64, len: u64) -> Option<Arc<Shadow>
 #[track_caller]
 pub(crate) fn find_bounded(address: u64, len: u64) -> Option<Bounded> {
     let end = address.checked_add(len.max(1))?;
-    if crate::pieces::holds(address, len) {
-        let copy = crate::pieces::answer(address)?;
+    if crate::pieces::meets_reservation(address, end) {
+        let copy = crate::pieces::answer(address)
+            .filter(|copy| copy.left(address) >= end - address)?;
         return Some(Bounded {
             from: address,
             until: address.saturating_add(1),
@@ -8755,17 +8754,33 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Keep the ordinary mirror path for any watch touching the pieces reservation
+/// or covered by a registered buffer (`#5071`). Does not resolve a view or open a window.
+pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return false;
+    };
+    if crate::pieces::meets_reservation(address, end) {
+        return true;
+    }
+    let map = buffers();
+    holding_span(&map, address, end).is_some()
+}
+
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
+    // Raw pages and rounded views can extend past a suballocation, but never
+    // past its backing buffer. Synthetic bytes cannot use a loose CPU window (`#5071`).
+    if crate::pieces::meets_reservation(address, end) {
         if let Some(copy) = crate::pieces::answer_static(address) {
-            return Some(Found::Static(copy));
+            return (copy.left(address) >= end - address).then_some(Found::Static(copy));
         }
-        return crate::pieces::answer(address).map(Found::Shared);
+        return crate::pieces::answer(address)
+            .filter(|copy| copy.left(address) >= end - address)
+            .map(Found::Shared);
     }
     // Fed graphics heap: zero TLS, zero lock, zero Arc refcount churn.
     if let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1)) {

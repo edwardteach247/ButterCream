@@ -813,7 +813,111 @@ unsafe impl Send for Allocator {}
 // SAFETY: as above.
 unsafe impl Sync for Allocator {}
 
-static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
+/// Base rest after a failed allocator make; repeated failures back off exponentially up to 60s (`#4950`).
+const RETRY_AFTER_MS: u64 = 1000;
+const MAX_RETRY_AFTER_MS: u64 = 60_000;
+
+static MAKE_FAILURE_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn retry_delay_ms(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(6);
+    RETRY_AFTER_MS
+        .saturating_mul(1u64 << shift)
+        .min(MAX_RETRY_AFTER_MS)
+}
+
+fn retry_due(last_fail_ms: u64, failures: u32, now_ms: u64) -> bool {
+    last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= retry_delay_ms(failures)
+}
+
+struct MakingGuard<'a>(&'a Mutex<bool>);
+
+impl Drop for MakingGuard<'_> {
+    fn drop(&mut self) {
+        let mut making = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *making = false;
+    }
+}
+
+struct AllocatorCell {
+    allocator: OnceLock<Allocator>,
+    making: Mutex<bool>,
+    last_fail_ms: AtomicU64,
+    failures: std::sync::atomic::AtomicU32,
+}
+
+impl AllocatorCell {
+    const fn new() -> Self {
+        Self {
+            allocator: OnceLock::new(),
+            making: Mutex::new(false),
+            last_fail_ms: AtomicU64::new(0),
+            failures: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    fn get(&self) -> Option<&Allocator> {
+        self.allocator.get()
+    }
+
+    fn get_or_make(
+        &self,
+        now: impl Fn() -> u64,
+        make: impl FnOnce() -> Option<Allocator>,
+    ) -> Option<&Allocator> {
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        let now_ms = now();
+        if !retry_due(
+            self.last_fail_ms.load(Ordering::Acquire),
+            self.failures.load(Ordering::Relaxed),
+            now_ms,
+        ) {
+            return None;
+        }
+        let mut making = match self.making.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if *making {
+            return None;
+        }
+        *making = true;
+        drop(making);
+        let _making = MakingGuard(&self.making);
+        if let Some(a) = self.get() {
+            return Some(a);
+        }
+        if !retry_due(
+            self.last_fail_ms.load(Ordering::Acquire),
+            self.failures.load(Ordering::Relaxed),
+            now(),
+        ) {
+            return None;
+        }
+        match make() {
+            Some(a) => {
+                self.failures.store(0, Ordering::Relaxed);
+                self.last_fail_ms.store(0, Ordering::Release);
+                let _ = self.allocator.set(a);
+                self.get()
+            }
+            None => {
+                let _ = self
+                    .failures
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |failures| {
+                        Some(failures.saturating_add(1))
+                    });
+                self.last_fail_ms.store(now().max(1), Ordering::Release);
+                None
+            }
+        }
+    }
+}
+
+static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 /// Pre-registers BOTH active D3D12MA texture heap buckets at startup:
 /// - Non-RT/DS (`CREATE_NOT_ZEROED | ALLOW_ONLY_NON_RT_DS_TEXTURES`, 64 KiB align)
@@ -884,47 +988,52 @@ pub(crate) fn prewarm_boot() {
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR
-        .get_or_init(|| {
-            let block = block_size();
-            preseed_boot_spares(block);
-            // SAFETY: plain queries and object creation; the allocator
-            // holds the device and the adapter it is given.
-            let made = unsafe {
-                (|| -> windows::core::Result<Allocator> {
-                    let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
-                        .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
-                    let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(
-                        host.device.as_raw(),
-                        adapter.as_raw(),
-                        block,
-                        i32::from(crate::residency::enabled()),
-                        &mut allocator,
-                    )
-                    .ok()?;
-                    Ok(Allocator(allocator))
-                })()
-            };
-            match made {
-                Ok(allocator) => {
-                    // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
-                    let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
-                    tracing::info!(
-                        tight_alignment = tight,
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
-                        block >> 20
-                    );
-                    Some(allocator)
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
-                    None
-                }
+    ALLOCATOR.get_or_make(crate::host::now_ms, || make_allocator(host))
+}
+
+fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
+    let block = block_size();
+    preseed_boot_spares(block);
+    // SAFETY: plain queries and object creation; the allocator
+    // holds the device and the adapter it is given.
+    let made = unsafe {
+        (|| -> windows::core::Result<Allocator> {
+            let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+            let mut allocator = std::ptr::null_mut();
+            larp_d3d12ma_create(
+                host.device.as_raw(),
+                adapter.as_raw(),
+                block,
+                i32::from(crate::residency::enabled()),
+                &mut allocator,
+            )
+            .ok()?;
+            Ok(Allocator(allocator))
+        })()
+    };
+    match made {
+        Ok(allocator) => {
+            MAKE_FAILURE_LOGGED.store(false, Ordering::Relaxed);
+            // SAFETY: live allocator pointer just returned by `larp_d3d12ma_create`.
+            let tight = unsafe { larp_d3d12ma_tight_alignment(allocator.0) } != 0;
+            tracing::info!(
+                tight_alignment = tight,
+                "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
+                 layer's pools, a heap made while the card's budget allows",
+                block >> 20
+            );
+            Some(allocator)
+        }
+        Err(e) => {
+            if MAKE_FAILURE_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %e, "placed textures: no allocator for their host textures: none is made");
+            } else {
+                tracing::error!(error = %e, "placed textures: no allocator for their host textures: none is made");
             }
-        })
-        .as_ref()
+            None
+        }
+    }
 }
 
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
@@ -1123,7 +1232,7 @@ pub(crate) fn place_texture2(
 /// textures go lowers the second figure and, as a rule, not the card's
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.0, &mut heaps, &mut taken) };
@@ -1139,7 +1248,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 /// `[block_count, pooled_bytes, all_bytes, taken_bytes]` for `#5691` compaction.
 pub(crate) fn block_usage() -> Option<[u64; 4]> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: live allocator and our own out pointers.
     unsafe {
@@ -1164,7 +1273,7 @@ pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, card_over: 
 
 /// The pool heap holding `texture` as a non-zero ID (`None` for own-heap or unplaced).
 pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
     // SAFETY: live allocator & resource, our own out pointers.
     unsafe { larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut heap, &mut taken, &mut size) };
@@ -1174,7 +1283,7 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
 /// Non-target pool heaps holding at most `most_milli` thousandths of a block,
 /// sparsest first (up to `cap`), plus free bytes in denser heaps (`LarpCity #5691`).
 pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
     // SAFETY: live allocator and our own output buffer of `cap` u64s.
@@ -1188,7 +1297,7 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
 /// for hardware `COPY` DMA uploads or `COPY_DEST` otherwise.
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let allocator = ALLOCATOR.get()?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
     // SAFETY: plain desc query on a live resource.

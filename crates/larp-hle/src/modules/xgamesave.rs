@@ -810,13 +810,68 @@ fn reportable_size(size: u64) -> Option<u32> {
 fn read_blob(dir: &Path, path: &Path, name: &str) -> Result<Vec<u8>, HRESULT> {
     let mut file = std::fs::File::open(path).map_err(|e| io_error(dir, &e))?;
     let len = file.metadata().map_err(|e| io_error(dir, &e))?.len();
-    let Some(size) = reportable_size(len) else {
-        tracing::warn!(blob = name, size = len, "game save: refusing to read blob larger than 4 GiB");
+    #[cfg(test)]
+    read_tests::resize_after_metadata(path).map_err(|e| io_error(dir, &e))?;
+    read_blob_from(&mut file, len, dir, name)
+}
+
+fn read_blob_from<R: std::io::Read>(
+    mut reader: R,
+    expected_len: u64,
+    dir: &Path,
+    name: &str,
+) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read as _;
+    use std::sync::Once;
+
+    if reportable_size(expected_len).is_none() {
+        static TOO_LARGE: Once = Once::new();
+        TOO_LARGE.call_once(|| {
+            tracing::warn!(
+                dir = %dir.display(),
+                blob = name,
+                bytes = expected_len,
+                "game save: blob too large to read (said once)"
+            );
+        });
         return Err(NO_ACCESS);
-    };
-    let mut data = Vec::with_capacity(size as usize);
-    use std::io::Read;
-    file.read_to_end(&mut data).map_err(|e| io_error(dir, &e))?;
+    }
+
+    // Reserve the probe byte too: appending it to a full buffer in
+    // read_to_end could otherwise abort on allocation failure (#6905).
+    let expected = usize::try_from(expected_len).map_err(|_| NO_ACCESS)?;
+    let cap = expected.checked_add(1).ok_or(NO_ACCESS)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(cap).map_err(|e| {
+        static NO_MEMORY: Once = Once::new();
+        NO_MEMORY.call_once(|| {
+            tracing::warn!(
+                dir = %dir.display(),
+                blob = name,
+                bytes = cap,
+                %e,
+                "game save: could not reserve the blob buffer (said once)"
+            );
+        });
+        NO_ACCESS
+    })?;
+    std::io::Read::by_ref(&mut reader)
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| io_error(dir, &e))?;
+    if data.len() != expected {
+        static RESIZED: Once = Once::new();
+        RESIZED.call_once(|| {
+            tracing::warn!(
+                dir = %dir.display(),
+                blob = name,
+                expected = expected_len,
+                actual = data.len(),
+                "game save: blob length in bytes changed during read (said once)"
+            );
+        });
+        return Err(NO_ACCESS);
+    }
     Ok(data)
 }
 
@@ -1370,5 +1425,51 @@ mod migrate_tests {
         let v = current_named(&legacy_dir, "slot").unwrap().expect("pre-sentinel readable");
         assert_eq!(v.blobs, ["a"]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use std::io::Read;
+    use super::*;
+
+    struct Counted<'a> {
+        bytes: &'a [u8],
+        consumed: usize,
+    }
+
+    impl Read for Counted<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.bytes.read(buf)?;
+            self.consumed += n;
+            Ok(n)
+        }
+    }
+
+    thread_local! {
+        static RESIZE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn resize_after_metadata(path: &Path) -> std::io::Result<()> {
+        if let Some(len) = RESIZE.take() {
+            std::fs::OpenOptions::new().write(true).open(path)?.set_len(len)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_truncated_and_grown_blobs_handled() {
+        let dir = Path::new(".");
+        assert_eq!(read_blob_from(&b""[..], 0, dir, "a"), Ok(vec![]));
+        assert_eq!(read_blob_from(&b"abc"[..], 3, dir, "a"), Ok(b"abc".to_vec()));
+        assert_eq!(read_blob_from(&b"ab"[..], 3, dir, "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&b"a"[..], 0, dir, "a"), Err(NO_ACCESS));
+        assert_eq!(read_blob_from(&b"abcd"[..], 3, dir, "a"), Err(NO_ACCESS));
+        let mut reader = Counted { bytes: &[7; 3 + 4096], consumed: 0 };
+        assert_eq!(read_blob_from(&mut reader, 3, dir, "a"), Err(NO_ACCESS));
+        assert_eq!(reader.consumed, 4);
+        let mut huge = Counted { bytes: b"abc", consumed: 0 };
+        assert_eq!(read_blob_from(&mut huge, u64::from(u32::MAX) + 1, dir, "a"), Err(NO_ACCESS));
+        assert_eq!(huge.consumed, 0);
     }
 }

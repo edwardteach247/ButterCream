@@ -458,28 +458,37 @@ struct TitleArgs {
 
 static TITLE_ARGS: std::sync::OnceLock<TitleArgs> = std::sync::OnceLock::new();
 
+/// Builds the value in `cell` on the first call only so repeat `set_title_args`
+/// calls neither race nor leak a losing allocation (`#4970`).
+fn init_once<T>(cell: &std::sync::OnceLock<T>, build: impl FnOnce() -> T) -> &T {
+    cell.get_or_init(build)
+}
+
 /// The title's executable and the arguments given for it. Set once, before
 /// the title starts; without it the title reads ours from the host's C
 /// runtime, where its first argument is our subcommand (the title compares
 /// `argv[1]` alone with `-skipToIIS`, title+0x2216220).
 pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
-    let strings: Vec<*mut std::ffi::c_char> = std::iter::once(exe.to_string_lossy().into_owned())
-        .chain(args.iter().cloned())
-        .filter_map(|arg| std::ffi::CString::new(arg).ok())
-        .map(std::ffi::CString::into_raw)
-        .collect();
-    let argc = Box::leak(Box::new(strings.len() as i32));
-    // The vector ends with a null pointer, as the C runtime's does.
-    let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
-        strings
-            .into_iter()
-            .chain(std::iter::once(std::ptr::null_mut()))
-            .collect(),
-    );
-    let argv = Box::leak(Box::new(vector.as_mut_ptr()));
-    let _ = TITLE_ARGS.set(TitleArgs {
-        argc: std::ptr::from_mut(argc) as usize,
-        argv: std::ptr::from_mut(argv) as usize,
+    init_once(&TITLE_ARGS, || {
+        let strings: Vec<*mut std::ffi::c_char> =
+            std::iter::once(exe.to_string_lossy().into_owned())
+                .chain(args.iter().cloned())
+                .filter_map(|arg| std::ffi::CString::new(arg).ok())
+                .map(std::ffi::CString::into_raw)
+                .collect();
+        let argc = Box::leak(Box::new(strings.len() as i32));
+        // The vector ends with a null pointer, as the C runtime's does.
+        let vector: &'static mut [*mut std::ffi::c_char] = Box::leak(
+            strings
+                .into_iter()
+                .chain(std::iter::once(std::ptr::null_mut()))
+                .collect(),
+        );
+        let argv = Box::leak(Box::new(vector.as_mut_ptr()));
+        TitleArgs {
+            argc: std::ptr::from_mut(argc) as usize,
+            argv: std::ptr::from_mut(argv) as usize,
+        }
     });
 }
 

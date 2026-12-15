@@ -409,7 +409,7 @@ impl File {
 /// Whether the drive under `file` incurs a seek penalty (spinning HDD), where
 /// concurrent reopened handles could thrash seeks instead of scaling IOPS.
 /// Returns `None` if the host cannot determine it (`larpcity/larp`).
-fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+pub(super) fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -2877,6 +2877,28 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
+/// The waits between reads that Windows refused for want of a resource, in ms
+/// (`17-revive c704d81` / `iceboerg00/larp-amd`, GPL-3.0-or-later).
+const RETRY_WAITS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES` (1451),
+/// `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA` (1453),
+/// `ERROR_COMMITMENT_LIMIT` (1455), `ERROR_NOT_ENOUGH_MEMORY` (8),
+/// `ERROR_OUTOFMEMORY` (14): a read that may succeed a moment later.
+fn transient_read_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+fn note_retried_read(error: &std::io::Error) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            %error,
+            "dstorage: Windows refused a read for want of a resource; retrying after a short wait (said once)"
+        );
+    }
+}
+
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
@@ -2890,6 +2912,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let sync_file = owned.as_ref().unwrap_or(&entry.file);
     let ioring_file = entry.overlapped.as_ref().unwrap_or(sync_file);
     let mut done = 0;
+    let mut waited = 0;
     let result = loop {
         if done == out.len() {
             break Ok(());
@@ -2901,7 +2924,15 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         };
         match read_res {
             Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
+            Ok(n) => {
+                done += n;
+                waited = 0;
+            }
+            Err(error) if transient_read_error(&error) && waited < RETRY_WAITS.len() => {
+                note_retried_read(&error);
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_WAITS[waited]));
+                waited += 1;
+            }
             Err(error) => break Err(from_win32(&error)),
         }
     };

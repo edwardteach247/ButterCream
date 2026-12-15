@@ -4626,6 +4626,9 @@ fn run_heap_pass_core(
     let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
     let entries = crate::descriptor::ended_in(picks.ended, ended);
     let mut slots = host.buffer_changes();
+    let mut written_slots = slots.clone();
+    written_slots.sort_unstable();
+    written_slots.dedup();
     let mut why = [0u64; 5];
     let all = match (picks.passes, changes, entries) {
         (1.., Some(changes), Some(entries)) => {
@@ -4636,10 +4639,7 @@ fn run_heap_pass_core(
                 }
             }
             let released = slots.len();
-            if !changes.is_empty() {
-                let changes = joined(changes);
-                picks.extend_matching_watches(&changes, &mut slots);
-            }
+            picks.name_changed(&mut slots, changes);
             why[0] = written as u64;
             why[1] = (released - written) as u64;
             why[2] = (slots.len() - released) as u64;
@@ -4691,6 +4691,24 @@ fn run_heap_pass_core(
     picks.seq = seq;
     picks.ended = ended;
     picks.passes += 1;
+    // Skip untouched pre-reset slots whose previously watched range overlaps
+    // GPU-taken memory with no registered buffer (`#5071`), before both the
+    // parallel `HeapMirrorPool` and serial mirroring paths.
+    slots.retain(|&index| {
+        let was_written = written_slots.binary_search(&index).is_ok();
+        !picks.defer_taken(
+            index,
+            was_written,
+            |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+            |from, to| crate::shadow::keep_mirror(from, to - from),
+            || {
+                matches!(
+                    heap.handle(index).and_then(crate::descriptor::view),
+                    Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                )
+            },
+        )
+    });
     #[cfg(feature = "diagnostics")]
     let named = slots.len();
     #[cfg(feature = "diagnostics")]
@@ -4754,6 +4772,23 @@ fn run_heap_pass_core(
                 (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count())
             });
             let handle = heap.handle(index);
+            #[cfg(feature = "diagnostics")]
+            if n >= named
+                && picks.defer_taken(
+                    index,
+                    written_slots.binary_search(&index).is_ok(),
+                    |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                    |from, to| crate::shadow::keep_mirror(from, to - from),
+                    || {
+                        matches!(
+                            handle.and_then(crate::descriptor::view),
+                            Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                        )
+                    },
+                )
+            {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             let (view, entry_watched) = match handle.and_then(|h| host.mirror_for_pass(index, h)) {
                 Some((v, entry, watched)) => (Some(v), Some((entry, watched))),
@@ -5709,6 +5744,41 @@ impl Picks {
         }
         let watch_pos = self.insert_watch(slot, picked.watch);
         *self.slot_cell_or_alloc(slot) = Some(PickedSlot { picked, entry_pos, watch_pos });
+    }
+
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh (`#5071`).
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slot_get(slot) else { return false };
+        let (watch, entry, has_copy) = (pick.watch, pick.entry, pick.copy.is_some());
+        let (from, to) = watch;
+        if !should_skip_stale_taken_slot(written, watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if has_copy {
+            self.replace(slot, Some(Picked { copy: None, watch, entry }));
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        self.extend_matching_watches(&changes, slots);
     }
 
     fn extend_matching_watches(&self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
@@ -11048,6 +11118,7 @@ impl State {
             return;
         }
         if !crate::rt::active() && self.sky_miss_left_out(p) {
+            self.clear_miss_image(list, p);
             return;
         }
         if !self.bind(list, p, true) {
@@ -16336,6 +16407,7 @@ impl State {
         }
         if !crate::rt::active() && kind == DISPATCH && self.sky_miss_left_out(p) {
             once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
+            self.clear_miss_image(list, p);
             return IndirectOutcome::Dropped;
         }
         // Full-res stochastic reflection spatial filters (`+64`) & water temporal
@@ -19909,6 +19981,82 @@ impl State {
         )
     }
 
+    /// A left-out dispatch of the miss program `p` (`LARP_RAYMISS_CLEAR`, on unless `=0`): its
+    /// image is cleared to zero so rays that found nothing do not show stale or aliased bytes
+    /// (ported from `09-darner`, GPL-3.0-or-later).
+    fn clear_miss_image(&mut self, list: &HostList, p: &HostPipeline) {
+        static CLEAR_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *CLEAR_ON.get_or_init(|| {
+            let v = std::env::var("LARP_RAYMISS_CLEAR")
+                .or_else(|_| std::env::var("DARNER_RAYMISS_CLEAR"))
+                .ok();
+            miss_clear_asked(v.as_deref())
+        });
+        if !on {
+            return;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return;
+        };
+        let uavs = || {
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+        };
+        let resource_at = |(slot, offset): (u8, u32)| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            match crate::descriptor::host::placed_texture(&view).unwrap_or(view) {
+                View::Unordered(r, ..) => Some(r),
+                _ => None,
+            }
+        };
+        let is_image = |r: usize| {
+            // SAFETY: a live resource.
+            crate::resource::host_resource(r as This).is_some_and(|h| {
+                let d = unsafe { h.GetDesc() };
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+            })
+        };
+        let usual = uavs()
+            .any(|u| (u.slot, u.table_offset_dwords) == crate::ambient::MISS_LIGHT)
+            .then(|| resource_at(crate::ambient::MISS_LIGHT))
+            .flatten();
+        let others = uavs()
+            .filter_map(|u| resource_at((u.slot, u.table_offset_dwords)))
+            .map(|r| (r, is_image(r)));
+        let Some(resource) = rays_image(usual, others) else {
+            return;
+        };
+        let Some(host) = crate::resource::host_resource(resource as This) else {
+            return;
+        };
+        if let Some((copy, _)) = crate::resource::host_side(resource as This)
+            && let Some(layout) = list.layout_now(&copy)
+        {
+            const OK_LAYOUTS: [u32; 4] = [
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32,
+                D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32,
+                D3D12_BARRIER_LAYOUT_COMMON.0 as u32,
+                D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32,
+            ];
+            if !OK_LAYOUTS.contains(&layout) {
+                once!("LARP_RAYMISS_CLEAR: the miss program's image is in another layout here; not cleared");
+                return;
+            }
+        }
+        if crate::ambient::clear_to_zero(
+            list,
+            host,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT,
+        ) {
+            once!("reflections' miss program's image cleared where the program is left out (LARP_RAYMISS_CLEAR=0 disables)");
+            self.after_foreign(list);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ambient_table_handle(
         &mut self,
@@ -20299,6 +20447,57 @@ fn ambient_indirect_eligible(
 
 fn sky_gather_size_ok(width: u64, height: u32) -> bool {
     width == 2304 && (256..=1152).contains(&height) && height % 16 == 0
+}
+
+/// Returns true when a heap-pass slot was NOT written since the last pass,
+/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
+/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
+/// `#3064`/`#5071`), and no registered buffer covers that range.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+        assert!(!should_skip_stale_taken_slot(true, (0x1000, 0x2000), || panic!("must not check taken"), || panic!("must not check reg")));
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || false, || panic!("must not check reg")));
+    }
+
+    #[test]
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::default();
+        picks.replace(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.get(&4).is_some_and(|e| e.contains(7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.replace(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch_small.is_empty());
+        assert!(picks.by_watch_large.is_empty());
+    }
+}
+
+fn miss_clear_asked(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+fn rays_image<T>(usual: Option<T>, mut others: impl Iterator<Item = (T, bool)>) -> Option<T> {
+    usual.or_else(|| others.find(|(_, fits)| *fits).map(|(view, _)| view))
 }
 
 fn sky_miss_should_skip(

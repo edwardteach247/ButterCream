@@ -710,6 +710,12 @@ pub(super) fn background(work: Background) -> Result<(), Background> {
     })
 }
 
+#[derive(Default)]
+struct CallState {
+    done: Option<HRESULT>,
+    retiring: bool,
+}
+
 /// One call in flight, until its result is taken or it fails.
 struct Call {
     provider: Provider,
@@ -721,7 +727,7 @@ struct Call {
     /// so completion delivery stays valid even if the title closes its queue
     /// handle before disk work finishes.
     host_completion: Mutex<Option<(Arc<Queue>, Option<CompletionRoutine>)>>,
-    done: Mutex<Option<HRESULT>>,
+    state: Mutex<CallState>,
     finished: Condvar,
 }
 
@@ -763,12 +769,22 @@ fn status(block: *mut AsyncBlock) -> HRESULT {
     words(block).0.load(Ordering::Acquire) as u32 as i32
 }
 
-fn release(block: *mut AsyncBlock) {
-    // Unlocked before the provider runs: it may call back into us.
-    let removed = lock(&CALLS).remove(&(block as usize));
-    if let Some(call) = removed {
-        call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+/// Whether the block's system area is all zero, as in a freshly initialized
+/// `AsyncBlock`. A completed call still awaiting `XAsyncGetResult` keeps a
+/// non-zero result size in `internal[2]` (`#6493`).
+fn zeroed(block: *mut AsyncBlock) -> bool {
+    // SAFETY: `block` is a valid non-null `AsyncBlock`; `internal` is 4 `usize`-aligned words.
+    unsafe {
+        let internal = std::ptr::addr_of!((*block).internal).cast::<AtomicUsize>();
+        // Acquire pairs with Release stores on the status/size words.
+        (0..4).all(|i| (*internal.add(i)).load(Ordering::Acquire) == 0)
     }
+}
+
+fn retiring(calls: &HashMap<usize, Arc<Call>>, block: *mut AsyncBlock) -> bool {
+    calls
+        .get(&(block as usize))
+        .is_some_and(|c| lock(&c.state).retiring)
 }
 
 fn release_call(block: *mut AsyncBlock, target: &Arc<Call>) {
@@ -798,22 +814,49 @@ pub fn XAsyncBegin(
     let Some(provider) = provider else {
         return E_INVALIDARG;
     };
-    if block.is_null() || call(block).is_some() {
+    if block.is_null() {
         return E_INVALIDARG;
     }
-    let (status, size) = words(block);
-    status.store(E_PENDING as u32 as usize, Ordering::Release);
-    size.store(0, Ordering::Release);
     let call = Arc::new(Call {
         provider,
         context: context as usize,
         identity: identity as usize,
         block: block as usize,
         host_completion: Mutex::new(None),
-        done: Mutex::new(None),
+        state: Mutex::default(),
         finished: Condvar::new(),
     });
-    lock(&CALLS).insert(block as usize, call.clone());
+    let file = |calls: &mut HashMap<usize, Arc<Call>>| {
+        let (status, size) = words(block);
+        status.store(E_PENDING as u32 as usize, Ordering::Release);
+        size.store(0, Ordering::Release);
+        calls.insert(block as usize, call.clone());
+    };
+    let left_behind = {
+        let mut calls = lock(&CALLS);
+        match calls.get(&(block as usize)) {
+            None => {
+                file(&mut calls);
+                None
+            }
+            // A completed call left behind with an unfetched result is kept
+            // reserved in `CALLS` (`retiring = true`, lock order `CALLS` ->
+            // `call.state`) until `OP_CLEANUP` returns outside `CALLS` (`#6493`).
+            Some(prev) => {
+                let mut state = lock(&prev.state);
+                if !(state.done.is_some() && !state.retiring && zeroed(block)) {
+                    return E_INVALIDARG;
+                }
+                state.retiring = true;
+                Some(Arc::clone(prev))
+            }
+        }
+    };
+    if let Some(prev) = left_behind {
+        prev.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        let mut calls = lock(&CALLS);
+        file(&mut calls);
+    }
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
     if hr < 0 {
@@ -854,7 +897,7 @@ pub(super) fn pending_status(
         identity: identity as usize,
         block: block as usize,
         host_completion: Mutex::new(Some((q, routine))),
-        done: Mutex::new(None),
+        state: Mutex::default(),
         finished: Condvar::new(),
     });
     let (status, size) = words(block);
@@ -883,7 +926,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
         let scheduled = unsafe { Arc::from_raw(context.cast_const().cast::<Call>()) };
         let block = scheduled.block as *mut AsyncBlock;
         let current = call(block).is_some_and(|call| Arc::ptr_eq(&call, &scheduled));
-        if !current || lock(&scheduled.done).is_some() {
+        if !current || lock(&scheduled.state).done.is_some() {
             return;
         }
         let hr = if canceled {
@@ -906,6 +949,9 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
     let Some(call) = call(block) else {
         return E_INVALIDARG;
     };
+    if lock(&call.state).retiring {
+        return E_INVALIDARG;
+    }
     // SAFETY: a block in flight is valid.
     let handle = unsafe { (*block).queue };
     let Some(queue) = queue(handle) else {
@@ -964,8 +1010,8 @@ fn publish_call(
     if result == E_PENDING {
         return None;
     }
-    let mut done = lock(&call.done);
-    if done.is_some() {
+    let mut state = lock(&call.state);
+    if state.done.is_some() {
         return None;
     }
     // Read and retain before publishing: once the status is set, the title may
@@ -986,9 +1032,9 @@ fn publish_call(
     }
     size.store(required_size, Ordering::Release);
     status.store(result as u32 as usize, Ordering::Release);
-    *done = Some(result);
+    state.done = Some(result);
     call.finished.notify_all();
-    drop(done);
+    drop(state);
     Some(Completion {
         address: block as usize,
         queue: completion_queue,
@@ -1000,13 +1046,24 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
     if block.is_null() {
         return E_INVALIDARG;
     }
-    if wait && let Some(call) = call(block) {
-        let done = lock(&call.done);
-        let done = call
+    let call = {
+        let calls = lock(&CALLS);
+        let call = calls.get(&(block as usize)).cloned();
+        if call.as_ref().is_some_and(|c| lock(&c.state).retiring) {
+            return E_ILLEGAL_METHOD_CALL;
+        }
+        if !wait {
+            return status(block);
+        }
+        call
+    };
+    if let Some(call) = call {
+        let state = lock(&call.state);
+        let state = call
             .finished
-            .wait_while(done, |d| d.is_none())
+            .wait_while(state, |s| s.done.is_none())
             .unwrap_or_else(|e| e.into_inner());
-        return done.expect("finished async call has a result");
+        return state.done.expect("finished async call has a result");
     }
     status(block)
 }
@@ -1014,6 +1071,10 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
 pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
     if block.is_null() || out.is_null() {
         return E_INVALIDARG;
+    }
+    let calls = lock(&CALLS);
+    if retiring(&calls, block) {
+        return E_ILLEGAL_METHOD_CALL;
     }
     let hr = status(block);
     // Any nonnegative completion carries a result, not just S_OK: S_FALSE
@@ -1028,7 +1089,9 @@ pub fn XAsyncGetResultSize(block: *mut AsyncBlock, out: *mut usize) -> HRESULT {
 /// Asks the provider to cancel; the call fails with `E_ABORT` unless the
 /// provider completed it first.
 pub fn XAsyncCancel(block: *mut AsyncBlock) {
-    if let Some(call) = call(block) {
+    if let Some(call) = call(block)
+        && !lock(&call.state).retiring
+    {
         call.provider(OP_CANCEL, block, 0, std::ptr::null_mut());
         XAsyncComplete(block, E_ABORT, 0);
     }
@@ -1045,30 +1108,40 @@ pub fn XAsyncGetResult(
     if block.is_null() {
         return E_INVALIDARG;
     }
-    let hr = status(block);
-    let size = words(block).1.load(Ordering::Acquire);
-    if hr < 0 || size == 0 {
-        if hr >= 0 && !used.is_null() {
-            // SAFETY: checked non-null.
-            unsafe { used.write(0) };
+    // Check `retiring` under `CALLS` before the `hr < 0 || size == 0` early
+    // return so a zeroed abandoned block mid-cleanup cannot report premature
+    // `S_OK` / `used = 0`, and validate/remove atomically (`#6493`).
+    let (call, size) = {
+        let mut calls = lock(&CALLS);
+        if retiring(&calls, block) {
+            return E_ILLEGAL_METHOD_CALL;
         }
-        return hr;
-    }
-    let Some(call) = call(block) else {
-        return E_ILLEGAL_METHOD_CALL;
+        let hr = status(block);
+        let size = words(block).1.load(Ordering::Acquire);
+        if hr < 0 || size == 0 {
+            if hr >= 0 && !used.is_null() {
+                // SAFETY: checked non-null.
+                unsafe { used.write(0) };
+            }
+            return hr;
+        }
+        let Some(call) = calls.get(&(block as usize)) else {
+            return E_ILLEGAL_METHOD_CALL;
+        };
+        if call.identity != identity as usize {
+            return E_INVALIDARG;
+        }
+        if buffer_size < size || buffer.is_null() {
+            return E_NOT_SUFFICIENT_BUFFER;
+        }
+        (calls.remove(&(block as usize)).expect("checked present"), size)
     };
-    if call.identity != identity as usize {
-        return E_INVALIDARG;
-    }
-    if buffer_size < size || buffer.is_null() {
-        return E_NOT_SUFFICIENT_BUFFER;
-    }
     let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
     if !used.is_null() {
         // SAFETY: checked non-null.
         unsafe { used.write(size) };
     }
-    release(block);
+    call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     hr
 }
 

@@ -31,7 +31,7 @@
 
 use std::f32::consts::TAU;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -74,8 +74,70 @@ static GAIN: AtomicU32 = AtomicU32::new(0);
 /// True while WASAPI playback is actively streaming on the 4-ch USB DualSense endpoint.
 static STREAMING: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Serializes player startup, streaming transitions, shutdown, and player exit.
+/// Lock order: `PLAYER_STARTED` -> `RING_STATE` (`#6861`).
+static PLAYER_STARTED: Mutex<bool> = Mutex::new(false);
+/// Odd generations capture, even ones are suspended. Checked under `RING_STATE`
+/// so a delayed mixer callback across disconnect/reconnect cannot enter the next session.
+static CAPTURE_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Latest scalar rumble levels from `SetRumbleState`, packed as `(low_u16 | (high_u16 << 16))`.
 static RUMBLE_LEVELS: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Capture(u64);
+
+impl Capture {
+    fn current() -> Option<Self> {
+        let generation = CAPTURE_GENERATION.load(Ordering::Relaxed);
+        (generation & 1 != 0).then_some(Self(generation))
+    }
+
+    fn try_push(self, left: &[f32], right: &[f32]) {
+        if let Ok(mut guard) = RING_STATE.try_lock()
+            && let Some(ring) = guard.as_mut()
+            && Self::current() == Some(self)
+        {
+            ring.push(left, right);
+        }
+    }
+}
+
+fn player_started() -> std::sync::MutexGuard<'static, bool> {
+    PLAYER_STARTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn set_capture(active: bool) {
+    // Caller holds `PLAYER_STARTED`.
+    if Capture::current().is_some() == active {
+        return;
+    }
+    let mut ring = lock();
+    if let Some(ring) = ring.as_mut() {
+        ring.clear();
+    }
+    let generation = CAPTURE_GENERATION.load(Ordering::Relaxed);
+    CAPTURE_GENERATION.store(generation.wrapping_add(1), Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn player_exited() {
+    let mut started = player_started();
+    STREAMING.store(false, Ordering::Release);
+    set_capture(false);
+    *started = false;
+}
+
+#[cfg(windows)]
+struct PlayerExit;
+
+#[cfg(windows)]
+impl Drop for PlayerExit {
+    fn drop(&mut self) {
+        player_exited();
+    }
+}
 
 /// True while USB DualSense haptics audio is actively playing on channels 3 & 4.
 pub(super) fn is_streaming() -> bool {
@@ -102,7 +164,10 @@ pub(super) fn set_gain_db(db: Option<f32>) {
 }
 
 pub(super) fn shutdown() {
+    let _started = player_started();
     STOPPING.store(true, Ordering::Release);
+    STREAMING.store(false, Ordering::Release);
+    set_capture(false);
 }
 
 /// Soft-clipper exposed to `bt_haptics`.
@@ -505,18 +570,15 @@ unsafe fn take(group: usize) {
         if left.is_null() || right.is_null() {
             return;
         }
-        let usb = STREAMING.load(Ordering::Relaxed);
+        let capture = Capture::current();
         let bt = super::bt_haptics::feeding();
-        if !usb && !bt {
+        if capture.is_none() && !bt {
             return;
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if usb
-            && let Ok(mut guard) = RING_STATE.try_lock()
-            && let Some(ring) = guard.as_mut()
-        {
-            ring.push(left, right);
+        if let Some(capture) = capture {
+            capture.try_push(left, right);
         }
         if bt {
             super::bt_haptics::feed(left, right);
@@ -556,12 +618,19 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         tracing::warn!(error = %e, "haptics: not hooked, the mixer's output step is not the expected code (another build?)");
         return;
     }
-    if let Err(e) = std::thread::Builder::new()
-        .name("larp-haptics".into())
-        .spawn(player::run)
     {
-        tracing::warn!(error = %e, "haptics: the player thread did not start");
-        return;
+        let mut started = player_started();
+        if let Err(e) = std::thread::Builder::new()
+            .name("larp-haptics".into())
+            .spawn(|| {
+                let _exit = PlayerExit;
+                player::run();
+            })
+        {
+            tracing::warn!(error = %e, "haptics: the player thread did not start");
+            return;
+        }
+        *started = true;
     }
     super::bt_haptics::start();
     tracing::info!(
@@ -587,13 +656,19 @@ mod player {
     struct StreamingGuard;
     impl StreamingGuard {
         fn enter() -> Self {
-            STREAMING.store(true, Ordering::Release);
+            let _started = super::player_started();
+            if !super::STOPPING.load(Ordering::Acquire) {
+                STREAMING.store(true, Ordering::Release);
+                super::set_capture(true);
+            }
             Self
         }
     }
     impl Drop for StreamingGuard {
         fn drop(&mut self) {
+            let _started = super::player_started();
             STREAMING.store(false, Ordering::Release);
+            super::set_capture(false);
         }
     }
 
@@ -632,7 +707,7 @@ mod player {
         }
         let mut announced = false;
         let mut since = Instant::now();
-        loop {
+        while !super::STOPPING.load(Ordering::Acquire) {
             let seen = super::super::hidwatch::changes();
             let usb_dualsense = super::super::hidwatch::paths(Duration::from_secs(1))
                 .iter()

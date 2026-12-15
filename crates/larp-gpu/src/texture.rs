@@ -345,8 +345,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     };
     let plan = &cached.plan;
     let first = list.first_use(placed as usize);
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    // Refresh on first use and whenever the source's write generation changes.
+    // A source SRV read between a write and this alias copy must not hide it (`#6697`).
+    let Some(to_copy) = crate::resource::host_copy(placed) else {
+        return false;
+    };
+    let Some((from_copy, _)) = crate::resource::host_side(source) else {
+        return false;
+    };
+    let written = list.uses(source, &from_copy, COPY_SOURCE);
+    let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
+    if !first && !written && !alias_dirty {
         return true;
     }
     crate::barriers::loom_work(list);
@@ -388,6 +397,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             list.mark_gpu_work();
             // SAFETY: an open list and live compatible textures in COPY_SOURCE/COPY_DEST.
             unsafe { list.list.CopyResource(to, from) };
+            list.alias_refreshed(&to_copy, &from_copy, write_epoch);
             true
         }
         AliasPlan::Through(through) => {
@@ -464,6 +474,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 list.list
                     .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
             }
+            list.alias_refreshed(&to_copy, &from_copy, write_epoch);
             list.keep(&through.buffer);
             true
         }

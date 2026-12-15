@@ -1458,10 +1458,10 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
 }
 
 /// The taken buffer at `start` is no longer the GPU's (its release, or a
-/// creation that failed). False if none was taken there.
-pub(crate) fn untake(start: usize) -> bool {
+/// creation that failed). Returns the exclusive end of the released range (`#5071`).
+pub(crate) fn untake(start: usize) -> Option<usize> {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
-    let Some(&(end, Owner::Taken)) = owned.get(&start) else { return false };
+    let &(end, Owner::Taken) = owned.get(&start)? else { return None };
     owned.remove(&start);
     taken_pages_remove(&owned, start, end);
     let prev_min = OWNED_TAKEN_MIN.load(Relaxed);
@@ -1478,7 +1478,7 @@ pub(crate) fn untake(start: usize) -> bool {
         ANY_TAKEN.store(false, Release);
     }
     OWNED_GEN.fetch_add(1, Release);
-    true
+    Some(end)
 }
 
 /// Taken buffers now and their bytes.
@@ -2675,7 +2675,7 @@ mod tests {
         assert!(ANY_TAKEN.load(Acquire));
         assert!(in_taken(base, 0x1000));
         assert!(touches_taken(base + 0x800, 0x1000));
-        assert!(untake(base));
+        assert_eq!(untake(base), Some(base + 0x1000));
         assert!(!in_taken(base, 0x1000));
         assert!(!touches_taken(base, 0x1000));
         if TAKEN_NOW[0].load(Relaxed) == 0 {
@@ -2818,13 +2818,13 @@ mod tests {
         assert!(!touches_taken(taken_a + 0x20000, 0x1000)); // empty 64 KiB page gap inside [taken_min, taken_max)
         assert!(!touches_owned(0x7200_0000_0000, 0x1000));
 
-        assert!(untake(taken_a));
+        assert!(untake(taken_a).is_some());
         assert!(!touches_taken(taken_a, 0x4000));
         assert!(in_taken(taken_a + 0x5000, 0x2000)); // shared page bit stays set!
-        assert!(untake(taken_a + 0x5000));
+        assert!(untake(taken_a + 0x5000).is_some());
         assert!(!touches_taken(taken_a, 0x10000));
         assert!(in_taken(taken_b + 0x100, 0x100));
-        assert!(untake(taken_b));
+        assert!(untake(taken_b).is_some());
         assert!(!touches_taken(taken_b, 0x28000));
 
         // Cut the pool away to restore global state.
@@ -2964,8 +2964,8 @@ mod tests {
         assert_parity(0x7200_0000_0000, 0x4000);
 
         // Removing one co-located object must NOT clear the shared 64 KiB page bit.
-        assert!(untake(coloc_wc_a));
-        assert!(untake(coloc_coh_a));
+        assert!(untake(coloc_wc_a).is_some());
+        assert!(untake(coloc_coh_a).is_some());
         assert_eq!(TAKEN_OVERFLOW_COUNT.load(Acquire), 0);
         assert!(!taken_pages_empty(coloc_wc_b, coloc_wc_b + 0x3000));
         assert!(!taken_pages_empty(coloc_coh_b, coloc_coh_b + 0x2000));
@@ -2975,22 +2975,22 @@ mod tests {
         assert_parity(coloc_coh_b, 0x2000);
 
         // Removing the second co-located object must clear the shared 64 KiB page bit.
-        assert!(untake(coloc_wc_b));
-        assert!(untake(coloc_coh_b));
+        assert!(untake(coloc_wc_b).is_some());
+        assert!(untake(coloc_coh_b).is_some());
         assert!(taken_pages_empty(0x7100_9000_0000, 0x7100_9001_0000));
         assert!(taken_pages_empty(0x7101_4000_0000, 0x7101_4001_0000));
         assert_parity(coloc_wc_b, 0x3000);
         assert_parity(coloc_coh_b, 0x2000);
 
         // Removing the cross-4 GiB span clears both chunks' boundary pages.
-        assert!(untake(cross_start));
+        assert!(untake(cross_start).is_some());
         assert!(taken_pages_empty(cross_start, cross_start + cross_len));
         assert_parity(cross_start, cross_len);
         assert_parity(0x7100_FFFF_F000, 0x2000);
 
         // Clean up all remaining test objects and verify zero overflow.
         for s in taken_starts {
-            assert!(untake(s));
+            assert!(untake(s).is_some());
         }
         assert_eq!(TAKEN_OVERFLOW_COUNT.load(Acquire), 0);
         assert!(taken_pages_empty(wc_base, wc_base + 8 * 0x4_0000));

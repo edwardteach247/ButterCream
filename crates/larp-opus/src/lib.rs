@@ -58,12 +58,18 @@ impl Decoder {
     }
 
     /// Decodes `packet` into `pcm` (interleaved, room for `max_frames` frames of every channel): the frames
-    /// decoded per channel.
+    /// decoded per channel. Pass an empty packet for libopus packet loss concealment (PLC).
     pub fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Result<usize, Error> {
-        let frames = max_frames.min(pcm.len() / self.channels.max(1));
-        // SAFETY: a live decoder; the packet and the output hold what is passed.
+        let channels = self.channels.max(1);
+        let frames = max_frames.min(pcm.len() / channels);
+        if frames == 0 || packet.len() > opus_int32::MAX as usize || frames > c_int::MAX as usize {
+            return Err(Error(-1));
+        }
+        // Empty packet invokes libopus packet loss concealment (NULL data pointer, len 0).
+        let data = if packet.is_empty() { std::ptr::null() } else { packet.as_ptr() };
+        // SAFETY: a live decoder; the packet (or NULL when empty for PLC) and output hold what is passed.
         let n = unsafe {
-            opus_decode_float(self.st, packet.as_ptr(), packet.len() as opus_int32, pcm.as_mut_ptr(), frames as c_int, 0)
+            opus_decode_float(self.st, data, packet.len() as opus_int32, pcm.as_mut_ptr(), frames as c_int, 0)
         };
         if n < 0 { Err(Error(n)) } else { Ok(n as usize) }
     }

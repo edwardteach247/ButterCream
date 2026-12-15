@@ -1404,7 +1404,17 @@ pub unsafe fn applying(block: *mut u8) {
     let keep_taa = keep_game_taa();
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
+    let mut frame_rate_over_30 = false;
+    let mut sync_interval_written = false;
+    let mut sync_interval_target = None;
     for o in &mut s.opts {
+        if o.def.key == "sync_interval" {
+            sync_interval_target = Some(o.def.target);
+            sync_interval_written = o.written().is_some();
+        }
+        if o.def.key == "frame_rate" {
+            frame_rate_over_30 = o.written().is_some_and(|v| v.round() as u32 > 30);
+        }
         if o.def.key == "scaling_mode" {
             larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
@@ -1461,6 +1471,23 @@ pub unsafe fn applying(block: *mut u8) {
                     println!(
                         "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
                     );
+                }
+            }
+        }
+    }
+    // On Xbox Series profiles the title's default `video.vSync` (sync_interval, +0x664) is 2
+    // (half-refresh 30 FPS). When the user raises frame_rate above 30 without explicitly pinning
+    // sync_interval, drop sync_interval to 1 so the title does not quantize frames to 30 FPS /
+    // 15 FPS base with 2x FG (16-darlinglucia ea217f1).
+    if frame_rate_over_30 && !sync_interval_written {
+        if let Some(target) = sync_interval_target {
+            // SAFETY: caller's writable settings block; target offset is verified in the table.
+            let was = unsafe { get(block, target) };
+            if was.is_some_and(|w| w > 1.0) {
+                // SAFETY: as above.
+                unsafe { put(block, target, 1.0) };
+                if first {
+                    ours.push(format!("sync_interval 1 (the title's {})", was.unwrap_or(2.0) as u32));
                 }
             }
         }

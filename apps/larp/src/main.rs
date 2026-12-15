@@ -285,6 +285,8 @@ fn dpi_aware() -> bool {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: no other thread runs yet. First: every switch read after it sees trimmed values.
+    unsafe { larp_core::sense::trim_env() };
     agility::choose();
     #[cfg(windows)]
     let dpi_aware = dpi_aware();

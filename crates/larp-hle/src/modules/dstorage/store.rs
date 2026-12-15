@@ -242,14 +242,36 @@ struct Entry {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
+fn parse_cap_bytes(raw: Option<&str>) -> Option<u64> {
+    raw?.trim().parse::<u64>().ok().map(|gb| gb.saturating_mul(1 << 30))
+}
+
+// Probe the cache volume, which may be on a different drive from the archives.
+// An explicit zero keeps the existing read-only (no new entries) cap (`37-legend 48cdf3a`).
+fn store_cap(raw: Option<&str>, penalty: impl FnOnce() -> Option<bool>) -> Option<u64> {
+    parse_cap_bytes(raw).or_else(|| (penalty() != Some(true)).then_some(DEFAULT_CAP_GB << 30))
+}
+
+fn cache_seek_penalty(dir: &Path) -> Option<bool> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    let directory = OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .ok()?;
+    super::seek_penalty(&directory)
+}
+
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
 /// store is read on a thread of its own; until it is, nothing is served.
 pub(crate) fn open(dir: PathBuf) {
-    let cap = std::env::var("LARP_DSTORAGE_CACHE_GB")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CAP_GB)
-        .saturating_mul(1 << 30);
+    let setting = std::env::var("LARP_DSTORAGE_CACHE_GB").ok();
+    let Some(cap) = store_cap(setting.as_deref(), || cache_seek_penalty(&dir)) else {
+        tracing::info!(dir = %dir.display(), "dstorage store: disabled on cache volume with seek penalty");
+        return;
+    };
     let store = Store {
         data: dir.join("data.bin"),
         cap,

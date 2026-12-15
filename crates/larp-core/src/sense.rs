@@ -130,6 +130,30 @@ fn held_back<'a>(env: impl Fn(&str) -> Option<String>) -> Vec<(&'a Breaking, Str
         .collect()
 }
 
+/// `value` of the variable `name` without the white space around it, when it is one of ours
+/// (`LARP_*`, `DARNER_*`) and has any.
+fn trimmed<'a>(name: &str, value: &'a str) -> Option<&'a str> {
+    let ours = name.starts_with("LARP_") || name.starts_with("DARNER_");
+    Some(value.trim()).filter(|t| ours && t.len() != value.len())
+}
+
+/// Takes the white space around the values of our variables out of this process's environment, so
+/// every switch reads `1 ` as `1`: cmd's `set LARP_X=1 && larp ...` stores the space before `&&`.
+///
+/// # Safety
+/// Call at the start, before any other thread runs (it changes the environment).
+pub unsafe fn trim_env() {
+    let vars: Vec<_> = std::env::vars_os().collect();
+    for (name, value) in &vars {
+        if let (Some(n), Some(v)) = (name.to_str(), value.to_str())
+            && let Some(t) = trimmed(n, v)
+        {
+            // SAFETY: the caller's: no other thread yet.
+            unsafe { std::env::set_var(name, t) };
+        }
+    }
+}
+
 /// Removes known-breaking env switches unless `LARP_DEV=1`.
 ///
 /// # Safety
@@ -197,5 +221,15 @@ mod tests {
         assert_eq!(budget_mb("--card-budget", Some(0)), None);
         assert_eq!(budget_mb("--card-budget", Some(64)), Some(LEAST_BUDGET_MB));
         assert_eq!(budget_mb("--stream-budget", Some(6144)), Some(6144));
+    }
+
+    #[test]
+    fn white_space_around_our_values_is_trimmed() {
+        assert_eq!(trimmed("LARP_DEV", "1 "), Some("1"));
+        assert_eq!(trimmed("LARP_STALL_S", " 30\t"), Some("30"));
+        assert_eq!(trimmed("DARNER_DS_TRIGGER_RUMBLE", "wall "), Some("wall"));
+        assert_eq!(trimmed("LARP_DEV", "1"), None);
+        assert_eq!(trimmed("LARP_CACHE_DIR", "C:\\a b"), None);
+        assert_eq!(trimmed("PATH", "C:\\x "), None);
     }
 }

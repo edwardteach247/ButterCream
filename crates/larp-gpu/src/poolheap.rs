@@ -903,6 +903,23 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// `LARP_POOL_PACKED_APART=0` (or `off`/`false`/`no`) allows packed float
+/// (`R11G11B10_FLOAT`) alias-pool textures to share heap memory with other
+/// members; on by default when VRAM budget has room (`ravana 74e3ae83`, GPL-3.0-or-later).
+fn packed_apart_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_POOL_PACKED_APART")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn is_packed_float(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.Format == DXGI_FORMAT_R11G11B10_FLOAT
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -1000,81 +1017,132 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         }
     }
     let limit_overlap = alias_overlap_limit();
+    let keep_packed_apart = packed_apart_on();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    if limit_overlap {
-        // Overlap-limited packer: checks exact host byte overlap <= allowed_overlap().
-        let mut order: Vec<usize> = (0..ones.len()).collect();
-        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
-        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-        for &i in &order {
-            let one = &ones[i];
-            let there = &mut placed[one.heap];
-            let at = ends[one.heap]
-                .iter()
-                .map(|&end| end.next_multiple_of(one.alignment))
-                .find(|&at| {
-                    there.iter().all(|&(from, to, j)| {
-                        if to <= at || from >= at + one.size {
-                            return true;
-                        }
-                        if !shares[i][j] {
-                            return false;
-                        }
-                        if incompatible_float_alias((&one.desc, one.bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
-                            return false;
-                        }
-                        let overlap = to.min(at + one.size) - from.max(at);
-                        overlap <= allowed_overlap(common[i][j], one.bytes, one.size, ones[j].bytes, ones[j].size)
+    let pack = |isolate_packed: bool| -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
+        let mut offsets = vec![0u64; ones.len()];
+        if limit_overlap {
+            // Overlap-limited packer: checks exact host byte overlap <= allowed_overlap().
+            let mut order: Vec<usize> = (0..ones.len()).collect();
+            order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+            let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
+            for &i in &order {
+                let one = &ones[i];
+                let one_apart = isolate_packed && is_packed_float(&one.desc);
+                let there = &mut placed[one.heap];
+                let at = ends[one.heap]
+                    .iter()
+                    .map(|&end| end.next_multiple_of(one.alignment))
+                    .find(|&at| {
+                        there.iter().all(|&(from, to, j)| {
+                            if to <= at || from >= at + one.size {
+                                return true;
+                            }
+                            if !shares[i][j] || one_apart || (isolate_packed && is_packed_float(&ones[j].desc)) {
+                                return false;
+                            }
+                            if incompatible_float_alias((&one.desc, one.bytes), (&ones[j].desc, ones[j].bytes), common[i][j]) {
+                                return false;
+                            }
+                            let overlap = to.min(at + one.size) - from.max(at);
+                            overlap <= allowed_overlap(common[i][j], one.bytes, one.size, ones[j].bytes, ones[j].size)
+                        })
                     })
-                })
-                .unwrap_or(0);
-            offsets[i] = at;
-            there.push((at, at + one.size, i));
-            let end = at + one.size;
-            let ends = &mut ends[one.heap];
-            if let Err(spot) = ends.binary_search(&end) {
-                ends.insert(spot, end);
-            }
-        }
-    } else {
-        // `18-larpcity-neo` O(n)-per-member BitMatrix packer (`FirstFit` default, or
-        // `LARP_POOLHEAP_FIT=smallest` portfolio with `BestFitGap` + `heavy_clique` +
-        // weighted DSATUR + vertex/chain promotion). Preserves `#443` `incompatible_float_alias`.
-        let smallest = poolheap_fit_smallest();
-        for heap_idx in 0..heaps_n {
-            let of: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == heap_idx).collect();
-            let m = of.len();
-            if m == 0 {
-                continue;
-            }
-            let items: Vec<(u64, u64)> = of.iter().map(|&i| (ones[i].size, ones[i].alignment)).collect();
-            let mut conflict = BitMatrix::new(m);
-            for a in 0..m {
-                let ia = of[a];
-                for b in (a + 1)..m {
-                    let ib = of[b];
-                    let apart = !shares[ia][ib]
-                        || incompatible_float_alias(
-                            (&ones[ia].desc, ones[ia].bytes),
-                            (&ones[ib].desc, ones[ib].bytes),
-                            common[ia][ib],
-                        );
-                    if apart {
-                        conflict.set(a, b);
-                        conflict.set(b, a);
-                    }
+                    .unwrap_or(0);
+                offsets[i] = at;
+                there.push((at, at + one.size, i));
+                let end = at + one.size;
+                let ends = &mut ends[one.heap];
+                if let Err(spot) = ends.binary_search(&end) {
+                    ends.insert(spot, end);
                 }
             }
-            let at = pack_heap_bitmatrix(&items, &conflict, smallest);
-            for a in 0..m {
-                let i = of[a];
-                offsets[i] = at[a];
-                placed[heap_idx].push((at[a], at[a] + ones[i].size, i));
+        } else {
+            // `18-larpcity-neo` O(n)-per-member BitMatrix packer (`FirstFit` default, or
+            // `LARP_POOLHEAP_FIT=smallest` portfolio). Preserves `#443` `incompatible_float_alias`.
+            let smallest = poolheap_fit_smallest();
+            for heap_idx in 0..heaps_n {
+                let of: Vec<usize> = (0..ones.len()).filter(|&i| ones[i].heap == heap_idx).collect();
+                let m = of.len();
+                if m == 0 {
+                    continue;
+                }
+                let items: Vec<(u64, u64)> = of.iter().map(|&i| (ones[i].size, ones[i].alignment)).collect();
+                let mut conflict = BitMatrix::new(m);
+                for a in 0..m {
+                    let ia = of[a];
+                    let a_apart = isolate_packed && is_packed_float(&ones[ia].desc);
+                    for b in (a + 1)..m {
+                        let ib = of[b];
+                        let apart = !shares[ia][ib]
+                            || a_apart
+                            || (isolate_packed && is_packed_float(&ones[ib].desc))
+                            || incompatible_float_alias(
+                                (&ones[ia].desc, ones[ia].bytes),
+                                (&ones[ib].desc, ones[ib].bytes),
+                                common[ia][ib],
+                            );
+                        if apart {
+                            conflict.set(a, b);
+                            conflict.set(b, a);
+                        }
+                    }
+                }
+                let at = pack_heap_bitmatrix(&items, &conflict, smallest);
+                for a in 0..m {
+                    let i = of[a];
+                    offsets[i] = at[a];
+                    placed[heap_idx].push((at[a], at[a] + ones[i].size, i));
+                }
             }
         }
-    }
+        (offsets, placed)
+    };
+    let placed_bytes = |placed: &[Vec<(u64, u64, usize)>]| -> u64 {
+        placed
+            .iter()
+            .map(|there| {
+                let top = there
+                    .iter()
+                    .map(|p| p.1)
+                    .max()
+                    .unwrap_or(0)
+                    .max(PAGE as u64)
+                    .next_multiple_of(PAGE as u64);
+                let align = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+                top.next_multiple_of(align)
+            })
+            .sum()
+    };
+    let packed_apart_members = if keep_packed_apart {
+        ones.iter().filter(|o| is_packed_float(&o.desc)).count()
+    } else {
+        0
+    };
+    let (mut offsets, placed) = if packed_apart_members > 0 {
+        let (off_apart, pl_apart) = pack(true);
+        let (off_together, pl_together) = pack(false);
+        let extra = placed_bytes(&pl_apart).saturating_sub(placed_bytes(&pl_together));
+        let room = crate::cardmem::figures().map(|f| f.budget.saturating_sub(f.used));
+        if room.is_some_and(|r| r > extra) {
+            tracing::debug!(
+                packed_apart = packed_apart_members,
+                extra_mib = extra >> 20,
+                "alias pool: R11G11B10_FLOAT members kept apart (LARP_POOL_PACKED_APART)"
+            );
+            (off_apart, pl_apart)
+        } else {
+            tracing::debug!(
+                packed_apart = packed_apart_members,
+                extra_mib = extra >> 20,
+                "alias pool: R11G11B10_FLOAT isolation skipped (tight VRAM budget)"
+            );
+            (off_together, pl_together)
+        }
+    } else {
+        pack(false)
+    };
     let nz = poolheap_not_zeroed_flag();
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [nz; 3]
