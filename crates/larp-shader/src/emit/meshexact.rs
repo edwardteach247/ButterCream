@@ -135,13 +135,20 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         return Err("requests");
     };
     let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut phi_def: HashMap<Value, usize> = HashMap::new();
     for (b, blk) in p.blocks.iter().enumerate() {
+        for phi in &blk.phis {
+            phi_def.insert(phi.value, b);
+        }
         for (i, inst) in blk.insts.iter().enumerate() {
             for &(_, w) in &inst.writes {
                 def.insert(w, (b, i));
             }
         }
     }
+    let def_block_of = |v: Value| -> Option<usize> {
+        def.get(&v).map(|&(b, _)| b).or_else(|| phi_def.get(&v).copied())
+    };
     let inst_at = |(b, i): (usize, usize)| &p.blocks[b].insts[i];
     let scalar_src = |inst: &crate::ir::Inst, k: usize| -> Option<Value> {
         let Fields::Sop { src, .. } = &inst.fields else { return None };
@@ -193,9 +200,57 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         index[b] = n;
     }
     let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let d = idom[a];
+    let dominates = |anc: usize, mut node: usize| -> bool {
+        let mut steps = 0usize;
+        while node != usize::MAX && steps <= p.blocks.len() {
+            if node == anc {
+                return true;
+            }
+            if node == 0 {
+                return false;
+            }
+            node = idom[node];
+            steps += 1;
+        }
+        false
+    };
+    let in_loop = |cand: usize| -> bool {
+        let mut again = vec![false; p.blocks.len()];
+        let mut stack: Vec<usize> = p.blocks[cand].exit.successors().to_vec();
+        while let Some(b) = stack.pop() {
+            if b == cand {
+                return true;
+            }
+            if !std::mem::replace(&mut again[b], true) {
+                stack.extend(p.blocks[b].exit.successors());
+            }
+        }
+        false
+    };
+    let mut d = idom[a];
     if d == usize::MAX || d == a {
         return Err("request in the entry");
+    }
+    // Wave E.1: if `idom[a]` lies inside a loop (455 dynamic mesh shaders), walk
+    // up the dominator tree to the lowest non-loop ancestor where both `vertices`
+    // and `primitives` are already computed (`def_block` dominates `d`) and every
+    // export/exit still lies behind `d`.
+    while in_loop(d) {
+        if d == 0 {
+            return Err("in a loop");
+        }
+        let parent = idom[d];
+        if parent == usize::MAX || parent == d {
+            return Err("in a loop");
+        }
+        d = parent;
+        for v in [vertices, primitives] {
+            if let Some(db) = def_block_of(v)
+                && !dominates(db, d)
+            {
+                return Err("in a loop");
+            }
+        }
     }
     // every block reached from the entry without passing D
     let without_d = reached(p, 0, d);
@@ -205,17 +260,6 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
     let ends = |b: usize| matches!(p.blocks[b].exit, Exit::End | Exit::Indirect);
     if d != 0 && (0..p.blocks.len()).any(|b| without_d[b] && ends(b)) {
         return Err("not every lane");
-    }
-    // D again from its own successors: a loop
-    let mut again = vec![false; p.blocks.len()];
-    let mut stack: Vec<usize> = p.blocks[d].exit.successors().to_vec();
-    while let Some(b) = stack.pop() {
-        if b == d {
-            return Err("in a loop");
-        }
-        if !std::mem::replace(&mut again[b], true) {
-            stack.extend(p.blocks[b].exit.successors());
-        }
     }
     Ok(Plan { block: d, vertices, primitives })
 }

@@ -183,11 +183,31 @@ enum LegacyGuard {
     Only(V),
 }
 
+/// Summary returned by [`Module::optimise_with`] so `Shader::finish` can pick
+/// the exact `IDxcOptimizer` pass list (Wave E.1: never run `-early-cse` after
+/// `sink_and_rematerialize()`!).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OptSummary {
+    pub used_sink_remat: bool,
+    pub est_vgprs: usize,
+    #[allow(dead_code)]
+    pub peak_predicates: usize,
+    pub has_rt_proceed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PressureProfile {
+    est_vgprs: usize,
+    peak_predicates: usize,
+    has_rt_proceed: bool,
+}
+
 /// Structural metadata supplied by `Shader::finish` to D2 & profile module passes.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct OptContext {
     pub is_compute: bool,
     pub is_mesh: bool,
+    #[allow(dead_code)]
     pub pixel_stage: bool,
     pub threads: Option<[u32; 3]>,
     pub wave_size: Option<u32>,
@@ -903,9 +923,14 @@ impl Module {
 
     /// Runs clean-up passes plus any requested D2 lifting passes ([`D2`], enabled
     /// by default via `LARP_SHADER_D2`) and per-shader `OptProfile` pressure tuning.
-    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) {
+    pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) -> OptSummary {
         let profile = crate::emit::by_hash::current_opt_profile();
-        let cfg = self.opt_config_for(passes, profile, ctx.pixel_stage);
+        let pressure = if passes & DEAD != 0 && !self.blocks.is_empty() {
+            self.compute_pressure_profile()
+        } else {
+            PressureProfile::default()
+        };
+        let cfg = self.opt_config_for(passes, profile, ctx, &pressure);
         if passes & RAYQ != 0 {
             self.coalesce_ray_queries();
         }
@@ -1155,6 +1180,15 @@ impl Module {
         // Last: side-entered loop tail duplication (`17-revive` / `Edynu`, 1/8 budget rollback).
         if passes & TAILS != 0 && !self.blocks.is_empty() {
             self.tails();
+        }
+        OptSummary {
+            used_sink_remat: passes & DEAD != 0
+                && passes & REUSE != 0
+                && cfg.sink_remat != SinkRematMode::None
+                && !self.blocks.is_empty(),
+            est_vgprs: pressure.est_vgprs,
+            peak_predicates: pressure.peak_predicates,
+            has_rt_proceed: pressure.has_rt_proceed,
         }
     }
 
@@ -1901,6 +1935,148 @@ impl Module {
         }
     }
 
+    /// Wave E.1 occupancy-aware pressure estimator: separates 1-bit `i1` predicates
+    /// (NVIDIA hardware cliff at 7 predicate registers `P0..P6`) from 32/64-bit VGPRs
+    /// (`i64`/`f64` count as 2 VGPRs) and detects inline `RayQuery::Proceed` loops.
+    fn compute_pressure_profile(&self) -> PressureProfile {
+        if self.blocks.is_empty() {
+            return PressureProfile::default();
+        }
+        let has_rt_proceed = self
+            .funcs
+            .iter()
+            .any(|f| f.name == "dx.op.rayQuery_Proceed" || f.name.starts_with("dx.op.rayQuery_"));
+        let tree = self.dominator_tree();
+        let (cross_idx, words, _live_in, live_out, _peak_in_blk, peak_raw) =
+            self.compute_liveness_info(&tree);
+        if peak_raw == 0 {
+            return PressureProfile {
+                est_vgprs: 0,
+                peak_predicates: 0,
+                has_rt_proceed,
+            };
+        }
+        let ni = self.insts.len();
+        // Classify each counted scalar into `(vgpr_weight, is_predicate)`.
+        let mut vgpr_w = vec![0u8; ni];
+        let mut is_pred = vec![false; ni];
+        for id in 0..ni {
+            if !self.is_counted_scalar(id as u32) {
+                continue;
+            }
+            match &self.types[self.insts[id].ty.0 as usize] {
+                TypeDef::Int(1) => is_pred[id] = true,
+                TypeDef::Int(w) if *w > 32 => vgpr_w[id] = 2,
+                TypeDef::Double => vgpr_w[id] = 2,
+                _ => vgpr_w[id] = 1,
+            }
+        }
+        // Build reverse map from `cross_idx -> inst id` so we can weight cross-block live sets.
+        let n_cross = words * 64;
+        let mut cross_to_inst = vec![u32::MAX; n_cross];
+        for (id, &ci) in cross_idx.iter().enumerate() {
+            if ci != u32::MAX {
+                cross_to_inst[ci as usize] = id as u32;
+            }
+        }
+        let effects = self.effects();
+        let mut max_vgprs = 0usize;
+        let mut max_preds = 0usize;
+        let mut live_cross = vec![0u64; words];
+        let mut live_local: HashSet<u32> = HashSet::new();
+        for &b in &tree.order {
+            let mut cur_v = 0usize;
+            let mut cur_p = 0usize;
+            if words > 0 {
+                let bb = b * words;
+                for w in 0..words {
+                    let mut bits = live_out[bb + w];
+                    live_cross[w] = bits;
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ci = w * 64 + tz;
+                        let id = cross_to_inst[ci] as usize;
+                        if id < ni {
+                            cur_v += usize::from(vgpr_w[id]);
+                            cur_p += usize::from(is_pred[id]);
+                        }
+                    }
+                }
+            }
+            live_local.clear();
+            let add_val = |u: u32,
+                               live_cross: &mut [u64],
+                               live_local: &mut HashSet<u32>,
+                               cur_v: &mut usize,
+                               cur_p: &mut usize| {
+                let ui = u as usize;
+                if vgpr_w[ui] == 0 && !is_pred[ui] {
+                    return;
+                }
+                let ci = cross_idx[ui];
+                let newly_live = if ci != u32::MAX {
+                    let w = (ci as usize) / 64;
+                    let bit = 1u64 << (ci & 63);
+                    if live_cross[w] & bit == 0 {
+                        live_cross[w] |= bit;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    live_local.insert(u)
+                };
+                if newly_live {
+                    *cur_v += usize::from(vgpr_w[ui]);
+                    *cur_p += usize::from(is_pred[ui]);
+                }
+            };
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = self.blocks[b].term {
+                add_val(u, &mut live_cross, &mut live_local, &mut cur_v, &mut cur_p);
+            }
+            max_vgprs = max_vgprs.max(cur_v);
+            max_preds = max_preds.max(cur_p);
+            for &id in self.blocks[b].body.iter().rev() {
+                let ii = id as usize;
+                let mut was_live = false;
+                if vgpr_w[ii] != 0 || is_pred[ii] {
+                    let ci = cross_idx[ii];
+                    if ci != u32::MAX {
+                        let w = (ci as usize) / 64;
+                        let bit = 1u64 << (ci & 63);
+                        if live_cross[w] & bit != 0 {
+                            live_cross[w] &= !bit;
+                            cur_v = cur_v.saturating_sub(usize::from(vgpr_w[ii]));
+                            cur_p = cur_p.saturating_sub(usize::from(is_pred[ii]));
+                            was_live = true;
+                        }
+                    } else if live_local.remove(&id) {
+                        cur_v = cur_v.saturating_sub(usize::from(vgpr_w[ii]));
+                        cur_p = cur_p.saturating_sub(usize::from(is_pred[ii]));
+                        was_live = true;
+                    }
+                }
+                if !was_live && !self.has_effect(&effects, id) {
+                    continue;
+                }
+                for_each_operand(&self.insts[ii].op, |v| {
+                    if let V::Inst(u) = v {
+                        add_val(u, &mut live_cross, &mut live_local, &mut cur_v, &mut cur_p);
+                    }
+                });
+                max_vgprs = max_vgprs.max(cur_v);
+                max_preds = max_preds.max(cur_p);
+            }
+        }
+        PressureProfile {
+            est_vgprs: max_vgprs,
+            peak_predicates: max_preds,
+            has_rt_proceed,
+        }
+    }
+
+    #[allow(dead_code)]
     fn peak_live_scalars(&self) -> usize {
         if self.blocks.is_empty() {
             return 0;
@@ -2005,40 +2181,43 @@ impl Module {
         &self,
         passes: u32,
         profile: crate::emit::by_hash::OptProfile,
-        pixel_stage: bool,
+        ctx: &OptContext,
+        pressure: &PressureProfile,
     ) -> OptConfig {
         use crate::emit::by_hash::OptProfile;
-        let resolved = match profile {
-            OptProfile::Auto => {
-                const HIGH_PRESSURE_LIVE: usize = 64;
-                const HIGH_PRESSURE_INV_HANDLES: usize = 10;
-                const VERY_HIGH_PRESSURE_LIVE: usize = 84;
-                const LOW_PRESSURE_WIDE_MAX: usize = 56;
-                if passes & DEAD != 0 && !self.blocks.is_empty() {
-                    let peak = self.peak_live_scalars();
-                    let inv = self.count_invariant_heap_handles();
-                    if peak >= VERY_HIGH_PRESSURE_LIVE
-                        || (peak >= HIGH_PRESSURE_LIVE && inv >= HIGH_PRESSURE_INV_HANDLES)
-                    {
-                        OptProfile::Balanced
-                    } else if peak < LOW_PRESSURE_WIDE_MAX {
-                        OptProfile::WideLoads
-                    } else {
-                        OptProfile::Standard
-                    }
-                } else {
-                    OptProfile::Standard
-                }
-            }
-            other => other,
-        };
-        if profile == OptProfile::Auto && resolved == OptProfile::Balanced && pixel_stage {
-            return OptConfig {
-                sink_remat: SinkRematMode::CrossBlockAndRemat,
-                ..self.opt_config_of(resolved)
-            };
+        if profile != OptProfile::Auto {
+            return self.opt_config_of(profile);
         }
-        self.opt_config_of(resolved)
+        // Wave E.1 Blackwell/Ampere Occupancy Cost Model for `OptProfile::Auto`:
+        // - Excludes `i1` SSA predicates from VGPR pressure (pre-DXC SSA `i1` counts
+        //   collapse inside `-instcombine` and previously false-triggered `Balanced`,
+        //   disabling `dom_loads`/`LICM` on hot loops; empirically caught in E-MID!).
+        // - Counts 64-bit scalars (`i64`/`f64`) as 2 VGPRs and factors high-LDS
+        //   occupancy ceilings (`>= 24 KiB` LDS + `>= 72` VGPRs).
+        // - Enables `CrossBlockAndRemat` + `wide_shifted_loads` for ALL stages on
+        //   true high-VGPR shaders, and `wide_shifted_loads` on low/moderate shaders.
+        const HIGH_PRESSURE_VGPRS: usize = 64;
+        const HIGH_PRESSURE_INV_HANDLES: usize = 10;
+        const VERY_HIGH_PRESSURE_VGPRS: usize = 84;
+        const HIGH_LDS_BYTES: u32 = 24 * 1024;
+        const HIGH_LDS_VGPR_CLIFF: usize = 72;
+        if passes & DEAD != 0 && !self.blocks.is_empty() {
+            let vgprs = pressure.est_vgprs;
+            let inv = self.count_invariant_heap_handles();
+            let lds_bytes = ctx.total_lds_dwords.saturating_mul(4);
+            let high_pressure = vgprs >= VERY_HIGH_PRESSURE_VGPRS
+                || (vgprs >= HIGH_PRESSURE_VGPRS && inv >= HIGH_PRESSURE_INV_HANDLES)
+                || (lds_bytes >= HIGH_LDS_BYTES && vgprs >= HIGH_LDS_VGPR_CLIFF);
+            if high_pressure {
+                return OptConfig {
+                    sink_remat: SinkRematMode::CrossBlockAndRemat,
+                    wide_shifted_loads: true,
+                    ..self.opt_config_of(OptProfile::Balanced)
+                };
+            }
+            return self.opt_config_of(OptProfile::WideLoads);
+        }
+        self.opt_config_of(OptProfile::Standard)
     }
 
     fn opt_config_of(&self, resolved: crate::emit::by_hash::OptProfile) -> OptConfig {

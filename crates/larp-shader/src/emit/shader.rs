@@ -1116,6 +1116,7 @@ impl Shader {
         // On native Windows AMD D3D12, pixel shaders with no whole-quad ops never run
         // helper lanes (`17-revive` `99dafbf` / `Edynu/larp-amd-rdna` `171fe5e0`).
         let helpers = self.pixel && super::host_native_amd() && self.m.helpers_never_run() > 0;
+        let mut opt_summary = super::bitcode::opt::OptSummary::default();
         if passes != 0 || helpers {
             if passes != 0
                 && super::shader_d2()
@@ -1133,7 +1134,7 @@ impl Shader {
                 title_lds_dwords: self.lds_dwords,
                 total_lds_dwords: self.lds_dwords,
             };
-            self.m.optimise_with(passes, &ctx);
+            opt_summary = self.m.optimise_with(passes, &ctx);
             if super::lower::flag_gates_wanted() {
                 super::lower::note_flag_gates(self.m.flag_gates());
             }
@@ -1561,7 +1562,16 @@ impl Shader {
         dxil_header[16..20].copy_from_slice(&16u32.to_le_bytes());
         let mut reflected_sfi0 = None;
         if dxc_active {
-            if let Some((opt_bc, sfi0)) = super::dxc_opt::optimize_with_sfi0(&bitcode, &dxil_header)
+            let dxc_mode = if !opt_summary.used_sink_remat
+                && !opt_summary.has_rt_proceed
+                && opt_summary.est_vgprs < 48
+            {
+                super::dxc_opt::DxcOptMode::LowPressure
+            } else {
+                super::dxc_opt::DxcOptMode::Standard
+            };
+            if let Some((opt_bc, sfi0)) =
+                super::dxc_opt::optimize_with_sfi0_mode(&bitcode, &dxil_header, dxc_mode)
                 && sfi0.is_some()
             {
                 bitcode = opt_bc;
