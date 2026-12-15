@@ -156,13 +156,16 @@ impl Budget {
             Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
-            // Wave B.1 (Wall V2-2): empirical A/B on 8C/16T (7700X) proved 8 recording
+            // Wave B.1 + C.2 (Wall V2-2): empirical A/B on 8C/16T (7700X) proved 8 recording
             // workers wins ALL 3 regimes cleanly vs 5 (`NullExec v2` 64.3 -> 69.5 +8.1%,
-            // `maxfps` Pan360 50.1 -> 53.2 +6.2%, `1440p` Pan360 34.3 -> 35.7 +4.1%).
+            // `maxfps` Pan360 50.1 -> 53.2 +6.2%, `1440p` Pan360 34.3 -> 35.7 +4.1%);
+            // Wave C.2 widened `context_slots` & inline `track_slots` to 16 slots so
+            // >= 24T CPUs (12C/16C X3D & Core Ultra) scale cleanly to 10 recording workers.
             Pool::Recording => match logical {
                 0..=11 => 5,
                 12..=15 => 6,
-                _ => 8,
+                16..=23 => 8,
+                _ => 10,
             },
         }
     }
@@ -287,7 +290,7 @@ mod tests {
             (Topology::of(6, 0, false), [4, 3, 3, 5]),
             (Topology::of(6, 0, true), [9, 3, 6, 6]),
             (Topology::of(8, 0, true), [12, 4, 8, 8]),
-            (Topology::of(16, 0, true), [24, 6, 8, 8]),
+            (Topology::of(16, 0, true), [24, 6, 8, 10]),
             (Topology::of(6, 8, true), [15, 3, 8, 8]),
             (Topology::of(3, 0, true), [4, 2, 3, 5]),
         ];

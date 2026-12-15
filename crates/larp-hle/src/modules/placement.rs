@@ -218,6 +218,59 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
+/// Pure dual-CCD topology detector (Wave C.2 Wall V2-2): given `(size, mask)` L3
+/// domains over `fast` cores and the process `allowed` mask, returns
+/// `Some((ccd0_preferred, ccd1_secondary))` when at least 2 disjoint fast-core L3
+/// domains exist (e.g., dual-CCD Ryzen 9 7950X3D/9950X3D/7900X3D/9900X3D) with
+/// `>= 8` logical CPUs on each CCD. Returns `None` on single-CCD / hybrid Intel CPUs.
+pub(super) fn detect_dual_ccd_masks(caches: &[(u64, u64)], fast: u64, allowed: u64) -> Option<(u64, u64)> {
+    let mut domains: Vec<(u64, u64)> = caches
+        .iter()
+        .map(|&(size, mask)| (size, mask & fast & allowed))
+        .filter(|&(_, m)| m.count_ones() >= 8)
+        .collect();
+    domains.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.trailing_zeros().cmp(&b.1.trailing_zeros())));
+    domains.dedup_by_key(|d| d.1);
+    if domains.len() < 2 {
+        return None;
+    }
+    let ccd0 = domains[0].1;
+    let ccd1 = domains[1..].iter().fold(0u64, |acc, &(_, m)| acc | (m & !ccd0));
+    (ccd0.count_ones() >= 8 && ccd1.count_ones() >= 8).then_some((ccd0, ccd1))
+}
+
+/// Returns `(ccd0_preferred, ccd1_secondary)` on dual-CCD AMD CPUs when
+/// `LARP_CORES=fast` is active, or `None` on single-CCD / Intel hybrid hosts.
+pub(super) fn dual_ccd_masks() -> Option<(u64, u64)> {
+    static MASKS: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *MASKS.get_or_init(|| {
+        if mode() != Mode::Fast {
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        const ENTRY: usize = 56;
+        let cores = classed_cores().ok()?;
+        let fastest = cores.iter().map(|core| core.0).max()?;
+        // Only split across symmetric/X3D dual-CCD fast domains (not P+E hybrid).
+        if !cores.iter().all(|core| core.0 == fastest) {
+            return None;
+        }
+        let fast = cores.iter().fold(0u64, |all, core| all | core.1);
+        let caches: Vec<(u64, u64)> = described(CACHE)
+            .unwrap_or_default()
+            .iter()
+            .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
+            .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
+            .collect();
+        detect_dual_ccd_masks(&caches, fast, allowed as u64)
+    })
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches

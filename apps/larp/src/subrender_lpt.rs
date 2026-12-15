@@ -892,6 +892,22 @@ extern "system" fn render_draw_bucket_hook(
     }
 }
 
+#[cfg(feature = "tracy")]
+extern "system" fn p78_tracy_build_a(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> u64 {
+    let _zone = larp_tracy::zone!("p78: build_a (BLAS/dyn)");
+    let f: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0326_0DB0) };
+    f(a1, a2, a3, a4, a5)
+}
+
+#[cfg(feature = "tracy")]
+extern "system" fn p78_tracy_build_b(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> u64 {
+    let _zone = larp_tracy::zone!("p78: build_b (TLAS)");
+    let f: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0326_0DB0) };
+    f(a1, a2, a3, a4, a5)
+}
+
 #[inline(never)]
 extern "system" fn p69_part_b_entry(this_ptr: usize, arg_u32: u32) -> u64 {
     P69_B_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -2172,6 +2188,22 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
                     tracing::warn!("bucket splits: RenderDrawBucket hook failed, disabled: {res:?}");
                 }
             }
+        }
+
+        #[cfg(feature = "tracy")]
+        {
+            const P78_BUILD_A_OLD: [u8; 5] = [0xE8, 0xD1, 0xEC, 0xB6, 0x01];
+            const P78_BUILD_B_OLD: [u8; 5] = [0xE8, 0x90, 0xEB, 0xB6, 0x01];
+            let _ = larp_loader::call_site(
+                base + 0x016F_20DA,
+                &P78_BUILD_A_OLD,
+                p78_tracy_build_a as *const () as usize,
+            );
+            let _ = larp_loader::call_site(
+                base + 0x016F_221B,
+                &P78_BUILD_B_OLD,
+                p78_tracy_build_b as *const () as usize,
+            );
         }
     }
     let _ = rt_phase_boost_enabled();

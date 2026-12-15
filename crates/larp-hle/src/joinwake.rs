@@ -250,6 +250,101 @@ fn title_wake(pool: usize, ask: u32) {
     }
 }
 
+/// Computes scaled RAGE internal job-pool worker count for high-core PCs
+/// (`>= 24` logical CPUs, Wave C.2 Wall V2-2) while keeping `<= 16T` CPUs
+/// (e.g., 8C/16T 7700X) at stock counts to avoid oversubscription.
+/// `LARP_JOB_POOL_WORKERS=0|off` disables; `=N` sets an explicit Pool 0 target (up to 16).
+fn scaled_job_pool_workers(
+    pool_idx: u32,
+    orig_workers: u32,
+    logical_cpus: usize,
+    env_override: Option<&str>,
+) -> u32 {
+    if orig_workers == 0 || orig_workers >= 16 {
+        return orig_workers;
+    }
+    let trimmed = env_override.map(str::trim).unwrap_or("");
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+        return orig_workers;
+    }
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+        if let Ok(explicit) = trimmed.parse::<u32>() {
+            let cap = explicit.clamp(1, 16);
+            return match pool_idx {
+                0 => orig_workers.max(cap),
+                1 => orig_workers.max((cap * 2 / 3).max(1)),
+                _ => orig_workers,
+            };
+        }
+    }
+    if logical_cpus < 24 {
+        return orig_workers;
+    }
+    match pool_idx {
+        0 => orig_workers.max(((logical_cpus / 3) as u32).clamp(orig_workers, 12)),
+        1 => orig_workers.max(((logical_cpus / 4) as u32).clamp(orig_workers, 8)),
+        _ => orig_workers,
+    }
+}
+
+/// RAGE `Job_CreatePoolN` descriptor (`desc` at `rdx`, verified at `0x141AD0D60`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PoolDesc {
+    max_priority_level: u32,
+    worker_count: u32,
+    priority: u32,
+    _pad: u32,
+    affinity_array: usize,
+}
+
+unsafe extern "C" fn on_create_pool(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved registers at `Job_CreatePoolN(pool_idx=rcx, desc=rdx)`.
+    let (pool_idx, desc_ptr) = unsafe { ((*regs).rcx as u32, (*regs).rdx as usize) };
+    if pool_idx >= 4 || !(0x1_0000..0x0000_8000_0000_0000).contains(&desc_ptr) || (desc_ptr & 7) != 0 {
+        return;
+    }
+    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let env_raw = std::env::var("LARP_JOB_POOL_WORKERS").ok();
+    // SAFETY: `desc_ptr` is a live `PoolDesc` passed by the title during pool startup.
+    let desc = unsafe { (desc_ptr as *const PoolDesc).read() };
+    let target = scaled_job_pool_workers(pool_idx, desc.worker_count, logical, env_raw.as_deref());
+    if target <= desc.worker_count {
+        return;
+    }
+    // Extend optional per-worker affinity array so `0x141AD0EA5` never reads past
+    // the caller's original array when `r13 >= orig_workers`.
+    let new_aff = if desc.affinity_array != 0 {
+        let mut aff = vec![u32::MAX; target as usize];
+        // SAFETY: title provided `desc.worker_count` u32 affinities.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                desc.affinity_array as *const u32,
+                aff.as_mut_ptr(),
+                desc.worker_count as usize,
+            );
+        }
+        let leaked: &'static [u32] = Vec::leak(aff);
+        leaked.as_ptr() as usize
+    } else {
+        0
+    };
+    let leaked_desc: &'static PoolDesc = Box::leak(Box::new(PoolDesc {
+        worker_count: target,
+        affinity_array: new_aff,
+        ..desc
+    }));
+    // SAFETY: redirecting `rdx` to our longer-lived identical `PoolDesc`.
+    unsafe { (*regs).rdx = (leaked_desc as *const PoolDesc as usize) as u64 };
+    tracing::info!(
+        pool = pool_idx,
+        orig = desc.worker_count,
+        scaled = target,
+        logical_cpus = logical,
+        "job pool: scaled worker count for high-core host (LARP_JOB_POOL_WORKERS=0 disables)"
+    );
+}
+
 // ---- hooks ----
 
 unsafe extern "C" fn wait_entered(regs: *mut Regs) {
@@ -433,6 +528,12 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
         return;
     }
+    // Wave C.2 (Wall V2-2): Hook `Job_CreatePoolN` (`+0x582cab0`, first 5 bytes
+    // `89 C8 49 89 D0`, zero RIP-relative) to scale RAGE's internal job pools
+    // above Xbox's 7-core topology on >= 24T CPUs (no-op on <= 16T CPUs).
+    if let Err(e) = unsafe { callhook::hook_entry_int(base + CREATE_POOL, &CREATE_POOL_BYTES[..5], on_create_pool) } {
+        tracing::warn!("job pool scaling: failed to hook Job_CreatePoolN ({e}); keeping stock pool sizes");
+    }
     // Stage 3.4: Proactive worker wake (`LARP_PROACTIVE_WAKE`, default ON when waking):
     // retail `Job_PoolSignalPending` (`+0x4da4200`) computes `ask = (pending + 15) >> 4`,
     // waking only 1 worker for up to 16 queued jobs until the main thread stalls at a join!
@@ -606,5 +707,22 @@ mod tests {
 
         let all_busy = PoolState { n: 8, busy: 8, queued: 4 };
         assert_eq!(compute_wake_ask(Mode::Queued, all_busy), (8, 0));
+    }
+
+    #[test]
+    fn job_pool_scaling_preserves_8c_and_scales_high_core_hosts() {
+        // 8C/16T (7700X) keeps stock counts by default to avoid oversubscription.
+        assert_eq!(scaled_job_pool_workers(0, 6, 16, None), 6);
+        assert_eq!(scaled_job_pool_workers(1, 4, 16, None), 4);
+        // 12C/24T scales Pool 0 -> 8, Pool 1 -> 6.
+        assert_eq!(scaled_job_pool_workers(0, 6, 24, None), 8);
+        assert_eq!(scaled_job_pool_workers(1, 4, 24, None), 6);
+        // 16C/32T scales Pool 0 -> 10, Pool 1 -> 8, leaves Pool 2/3 untouched.
+        assert_eq!(scaled_job_pool_workers(0, 6, 32, None), 10);
+        assert_eq!(scaled_job_pool_workers(1, 4, 32, None), 8);
+        assert_eq!(scaled_job_pool_workers(2, 2, 32, None), 2);
+        // Explicit env kill-switch and override.
+        assert_eq!(scaled_job_pool_workers(0, 6, 32, Some("0")), 6);
+        assert_eq!(scaled_job_pool_workers(0, 6, 16, Some("9")), 9);
     }
 }

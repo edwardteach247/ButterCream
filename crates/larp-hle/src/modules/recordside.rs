@@ -70,9 +70,49 @@ struct Sets {
     rest_slow: u64,
 }
 
+fn dual_ccd_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_DUAL_CCD_SPLIT")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Pure role-to-CCD mask mapper for dual-CCD X3D / Ryzen 9 CPUs (Wave C.2 Wall V2-2):
+/// - CCD0 (3D V-Cache / Render CCD): `Main`, `Render`, `Recorder`, `Submit`, `Relay`
+/// - CCD1 (Secondary / Frequency CCD): `Pool0`, `Pool1`, `Pool3`, `PoolLow`, `Lander`, `Helper`
+fn dual_ccd_role_mask(class: Class, ccd0: u64, ccd1: u64) -> Option<usize> {
+    match class {
+        Class::Main | Class::Render | Class::Recorder | Class::Submit | Class::Relay => Some(ccd0 as usize),
+        Class::Pool0 | Class::Pool1 | Class::Pool3 | Class::PoolLow | Class::Lander | Class::Helper => {
+            Some(ccd1 as usize)
+        }
+        Class::Other => None,
+    }
+}
+
 fn split() -> Result<Sets, &'static str> {
     static SPLIT: OnceLock<Result<Sets, &'static str>> = OnceLock::new();
     *SPLIT.get_or_init(|| {
+        // Wave C.2: Dual-CCD X3D role splitting keeps Render+Recorders+Submit+Relay
+        // on the 3D V-Cache CCD (CCD0) and shifts Pool0/Pool1/Pool3/Lander/Helper
+        // onto the frequency CCD (CCD1) with zero cross-CCD render-loop chatter!
+        if dual_ccd_split_enabled()
+            && let Some((ccd0, ccd1)) = super::dual_ccd_masks()
+        {
+            let sets = Sets { record: ccd0, rest: ccd1, rest_slow: ccd1 };
+            tracing::info!(
+                ccd0_render = super::listed(ccd0),
+                ccd1_pools = super::listed(ccd1),
+                "record side: dual-CCD X3D role split active (CCD0=Render/Recorders/Submit/Relay, CCD1=Pools/Landers/Helpers; LARP_DUAL_CCD_SPLIT=0 disables)"
+            );
+            return Ok(sets);
+        }
         let Some(fast) = super::bound_to() else {
             return Err("nothing is bound (uniform CPU or LARP_CORES != fast)");
         };
@@ -122,6 +162,11 @@ pub(super) enum Class {
 
 impl Class {
     fn mapped_mask(self) -> Option<usize> {
+        if dual_ccd_split_enabled()
+            && let Some((ccd0, ccd1)) = super::dual_ccd_masks()
+        {
+            return dual_ccd_role_mask(self, ccd0, ccd1);
+        }
         let sets = split().ok()?;
         let wide = std::env::var("LARP_RECORD_SIDE_POOLS")
             .ok()
@@ -255,4 +300,30 @@ pub(crate) fn priority_override(thread: *mut c_void, asked: i32) -> Option<i32> 
     }
     let class = CLASSES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&id).copied()?;
     class.priority_boost()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dual_ccd_x3d_role_split_assigns_render_to_vcache_and_pools_to_freq_ccd() {
+        // Synthetic Ryzen 9 9950X3D: CCD0 = 96 MiB L3 (CPUs 0..15), CCD1 = 32 MiB L3 (CPUs 16..31).
+        let caches = [(96 << 20, 0x0000_FFFFu64), (32 << 20, 0xFFFF_0000u64)];
+        let (ccd0, ccd1) = super::super::detect_dual_ccd_masks(&caches, 0xFFFF_FFFF, 0xFFFF_FFFF)
+            .expect("9950X3D detected as dual-CCD");
+        assert_eq!(ccd0, 0x0000_FFFF);
+        assert_eq!(ccd1, 0xFFFF_0000);
+        // Render-critical roles stay on V-Cache CCD0.
+        for c in [Class::Main, Class::Render, Class::Recorder, Class::Submit, Class::Relay] {
+            assert_eq!(dual_ccd_role_mask(c, ccd0, ccd1), Some(ccd0 as usize), "{c:?}");
+        }
+        // Background / job pools / landers offload to frequency CCD1.
+        for c in [Class::Pool0, Class::Pool1, Class::Pool3, Class::PoolLow, Class::Lander, Class::Helper] {
+            assert_eq!(dual_ccd_role_mask(c, ccd0, ccd1), Some(ccd1 as usize), "{c:?}");
+        }
+        // Single-CCD 7700X (1 L3 domain) must NOT trigger dual-CCD splitting.
+        let single = [(32 << 20, 0xFFFFu64)];
+        assert_eq!(super::super::detect_dual_ccd_masks(&single, 0xFFFF, 0xFFFF), None);
+    }
 }

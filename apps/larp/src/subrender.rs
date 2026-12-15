@@ -44,9 +44,72 @@
 //! at five: the moved arrays alone change nothing it does.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
+
+/// Maximum context slots supported by widened `CONTEXT_SLOT_MASK` + `+0x130` inline `track_slots`
+/// (24 slots = render thread + up to 11 workers × 2 contexts when Guest Async Compute is enabled).
+const MAX_TRACK_SLOTS: usize = 24;
+const EXTRA_TRACK_SLOTS: usize = MAX_TRACK_SLOTS - BUILT; // 19 slots (5..=23)
+
+/// 32-bit lock-free replacement for RAGE's 8-bit `context_slots` mask (`0x1475DDB7C`),
+/// unlocking >8 recording threads and simultaneous Guest Async Compute (`LARP_GUEST_ASYNC_COMPUTE=1`).
+static CONTEXT_SLOT_MASK: AtomicU32 = AtomicU32::new(0x1F);
+
+/// Allocates the lowest available context slot index (`0..31`) or `u32::MAX` (`-1`) if exhausted.
+extern "system" fn alloc_context_slot() -> u32 {
+    let mut cur = CONTEXT_SLOT_MASK.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return u32::MAX;
+        }
+        let bit = cur & cur.wrapping_neg();
+        let next = cur ^ bit;
+        match CONTEXT_SLOT_MASK.compare_exchange_weak(
+            cur,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return bit.trailing_zeros(),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Returns a context slot index (`0..31`) back to `CONTEXT_SLOT_MASK` (replaces `0x142483AB0`).
+extern "system" fn free_context_slot(slot: i32) {
+    if (0..32).contains(&slot) {
+        CONTEXT_SLOT_MASK.fetch_or(1u32 << (slot as u32), Ordering::AcqRel);
+    }
+}
+
+/// Returns `(relocated_wait_semaphores_table_addr, added_first_index_byte)` when
+/// `subrender::recording_threads` has relocated `wait_semaphores`, allowing
+/// `larp-recomp`'s `D3D12_WaitGfxFlushSyncSignal` (`+0x37a50`) to coexist cleanly.
+pub fn wait_semaphores_info() -> Option<(usize, u8)> {
+    let live = LIVE.get()?;
+    let table_addr = live.homes[live.table.wait_semaphores];
+    let first_added = *live.table.added.first()?;
+    Some((table_addr, first_added))
+}
+
+/// Opt-in toggle (`LARP_GUEST_ASYNC_COMPUTE=1`) allowing RAGE's guest async compute
+/// queue to remain active alongside `w > 5` recording threads (default OFF while
+/// Wave D.1 lockstep elimination is pending; ready for Wave D.1 A/B testing).
+fn guest_async_compute_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_GUEST_ASYNC_COMPUTE")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -136,23 +199,22 @@ type FastSubMap<K, V> =
 struct PaddedShard<T>(std::sync::RwLock<Option<T>>);
 
 /// The pointers a texture's state record would hold for the queue slots
-/// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
+/// behind the build's five (`5..=15`, two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. Sharded 32 ways with cache-line padding so
 /// concurrent subrender recording threads never contend on a shared `RwLock`.
 const SUBRENDER_SHARDS: usize = 32;
-type TrackMap = FastSubMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>;
+type TrackMap = FastSubMap<usize, &'static [std::sync::atomic::AtomicU64; EXTRA_TRACK_SLOTS * 2]>;
 static TRACK: [PaddedShard<TrackMap>; SUBRENDER_SHARDS] =
     [const { PaddedShard(std::sync::RwLock::new(None)) }; SUBRENDER_SHARDS];
 
-/// Direct-mapped per-thread cache for `track_cell` / `track_made` (64 KiB/thread
-/// across the 3 added subrender threads = 192 KiB total). Safe without invalidation
-/// because every `entry -> &'static [AtomicU64; 6]` mapping in `TRACK` is `Box::leak`'d
-/// eternally (`track_made` only zeroes the 6 atomics in-place).
+/// Direct-mapped per-thread cache for `track_cell` / `track_made`. Safe without
+/// invalidation because every `entry -> &'static [AtomicU64; 22]` mapping in `TRACK`
+/// is `Box::leak`'d eternally (`track_made` only zeroes the atomics in-place).
 const TRACK_TLS_SIZE: usize = 4096;
 const SHADOW_TLS_SIZE: usize = 128;
 
 thread_local! {
-    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; 6]); TRACK_TLS_SIZE]> =
+    static TRACK_TLS: std::cell::UnsafeCell<[(usize, *const [std::sync::atomic::AtomicU64; EXTRA_TRACK_SLOTS * 2]); TRACK_TLS_SIZE]> =
         const { std::cell::UnsafeCell::new([(0, std::ptr::null()); TRACK_TLS_SIZE]) };
     static SHADOW_TLS: std::cell::UnsafeCell<[((usize, usize, usize), usize); SHADOW_TLS_SIZE]> =
         const { std::cell::UnsafeCell::new([((0, 0, 0), 0); SHADOW_TLS_SIZE]) };
@@ -170,18 +232,18 @@ fn track_tls_slot(entry: usize) -> usize {
 
 #[cold]
 #[inline(never)]
-fn track_cells_slow(entry: usize) -> *const [std::sync::atomic::AtomicU64; 6] {
+fn track_cells_slow(entry: usize) -> *const [std::sync::atomic::AtomicU64; EXTRA_TRACK_SLOTS * 2] {
     let shard = track_shard(entry);
-    let cells: &'static [std::sync::atomic::AtomicU64; 6] =
+    let cells: &'static [std::sync::atomic::AtomicU64; EXTRA_TRACK_SLOTS * 2] =
         if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
             cells
         } else {
             let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
             *map.get_or_insert_with(Default::default)
                 .entry(entry)
-                .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+                .or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; EXTRA_TRACK_SLOTS * 2])))
         };
-    let ptr: *const [std::sync::atomic::AtomicU64; 6] = cells;
+    let ptr: *const [std::sync::atomic::AtomicU64; EXTRA_TRACK_SLOTS * 2] = cells;
     if entry != 0 {
         let idx = track_tls_slot(entry);
         TRACK_TLS.with(|tls| {
@@ -193,9 +255,9 @@ fn track_cells_slow(entry: usize) -> *const [std::sync::atomic::AtomicU64; 6] {
 }
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
-/// (5 to 7).
+/// (`5..=15`).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
-    let at = ((slot - BUILT) * 2 + kind).min(5);
+    let at = ((slot - BUILT) * 2 + kind).min(EXTRA_TRACK_SLOTS * 2 - 1);
     if entry != 0 {
         let idx = track_tls_slot(entry);
         let hit = TRACK_TLS.with(|tls| {
@@ -204,12 +266,12 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
             (k == entry).then_some(ptr)
         });
         if let Some(ptr) = hit {
-            // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 6]`.
+            // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 22]`.
             return unsafe { &(*ptr)[at] };
         }
     }
     let ptr = track_cells_slow(entry);
-    // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 6]`.
+    // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 22]`.
     unsafe { &(*ptr)[at] }
 }
 
@@ -223,7 +285,7 @@ fn track_made(entry: usize, _: usize) {
             (k == entry).then_some(ptr)
         });
         if let Some(ptr) = hit {
-            // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 6]`.
+            // SAFETY: `ptr` points to a `Box::leak`'d `[AtomicU64; 22]`.
             for cell in unsafe { &*ptr }.iter() {
                 cell.store(0, Ordering::Relaxed);
             }
@@ -234,7 +296,7 @@ fn track_made(entry: usize, _: usize) {
     if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
         if entry != 0 {
             let idx = track_tls_slot(entry);
-            let ptr: *const [std::sync::atomic::AtomicU64; 6] = cells;
+            let ptr: *const [std::sync::atomic::AtomicU64; EXTRA_TRACK_SLOTS * 2] = cells;
             TRACK_TLS.with(|tls| {
                 // SAFETY: thread-local cache accessed only synchronously on this thread.
                 unsafe { (*tls.get())[idx] = (entry, ptr) };
@@ -309,11 +371,13 @@ unsafe extern "C" {
     fn larp_track_inline_load_second();
     fn larp_track_inline_store_second();
     fn larp_track_inline_clear_first();
+    fn larp_alloc_context_slot_trampoline();
 }
 
-/// Phase 19A: Default ON (`LARP_INLINE_TRACK_SLOTS=0` falls back to legacy
-/// `larp_track_cell` + 6-YMM saves + `TRACK` map). Grows `tex_alloc_state_track`
-/// allocations by `+0x40` B so slots `5..=7` live inline at `[rec + word[rec+0x82] - 0x40]`.
+/// Phase 19A + Wave C.2: Default ON (`LARP_INLINE_TRACK_SLOTS=0` falls back to
+/// `larp_track_cell` + `TRACK` map). Grows `tex_alloc_state_track` allocations by
+/// `+0xC0` B (192 B) so slots `5..=15` (11 extra context slots -> 16 total) live
+/// inline at `[rec + word[rec+0x82] - 0xC0]`.
 fn inline_track_slots_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -323,15 +387,15 @@ fn inline_track_slots_enabled() -> bool {
     })
 }
 
-/// `cmove rbx, rdx; add rbx, 0x40; mov rdx, rbx; ret` — preserves entry ZF from
-/// `test sil, 0x60` at `0x48_D868`, adds 64-byte tail for slots `5..=7`
-/// (`first_use_rec` at `tail+0x00..0x18`, `worker_xrec` at `tail+0x18..0x30`),
-/// which `memset` immediately zeroes and `[r15 + 0x82]` records verbatim.
+/// `cmove rbx, rdx; add rbx, 0x130; mov rdx, rbx; ret` — preserves entry ZF from
+/// `test sil, 0x60` at `0x48_D868`, adds 304-byte tail for slots `5..=23`
+/// (`first_use_rec[5..24]` at `tail+0x00..0x98`, `worker_xrec[5..24]` at
+/// `tail+0x98..0x130`), which `memset` immediately zeroes and `[r15 + 0x82]` records verbatim.
 const TRACK_ALLOC_SIZE_STUB: &[u8] = &[
-    0x48, 0x0F, 0x44, 0xDA, // cmove rbx, rdx
-    0x48, 0x83, 0xC3, 0x40, // add rbx, 0x40
-    0x48, 0x89, 0xDA,       // mov rdx, rbx
-    0xC3,                   // ret
+    0x48, 0x0F, 0x44, 0xDA,             // cmove rbx, rdx
+    0x48, 0x81, 0xC3, 0x30, 0x01, 0x00, 0x00, // add rbx, 0x130
+    0x48, 0x89, 0xDA,                   // mov rdx, rbx
+    0xC3,                               // ret
 ];
 
 // One routine for each of the six instructions (`track_slots`), called in
@@ -567,7 +631,7 @@ larp_track_inline_load_first:
     mov r12, [r13 + rdi*8]
     ret
 1:  movzx r12d, word ptr [r13 + 0x82]
-    lea r12, [r13 + r12 - 0x68]
+    lea r12, [r13 + r12 - 0x158]
     mov r12, [r12 + rdi*8]
     ret
 
@@ -579,7 +643,7 @@ larp_track_inline_store_first:
     ret
 1:  push rax
     movzx eax, word ptr [r13 + 0x82]
-    lea rax, [r13 + rax - 0x68]
+    lea rax, [r13 + rax - 0x158]
     mov [rax + rdi*8], r12
     pop rax
     ret
@@ -594,7 +658,7 @@ larp_track_inline_clear_second:
     ret
 1:  push rax
     movzx eax, word ptr [r13 + 0x82]
-    lea rax, [r13 + rax - 0x50]
+    lea rax, [r13 + rax - 0xC0]
     mov qword ptr [rax + rdi*8], 0
     pop rax
     popfq
@@ -607,7 +671,7 @@ larp_track_inline_load_second:
     mov rbx, [r14 + r12*8 + 0x28]
     ret
 1:  movzx ebx, word ptr [r14 + 0x82]
-    lea rbx, [r14 + rbx - 0x50]
+    lea rbx, [r14 + rbx - 0xC0]
     mov rbx, [rbx + r12*8]
     ret
 
@@ -619,7 +683,7 @@ larp_track_inline_store_second:
     ret
 1:  push rax
     movzx eax, word ptr [r14 + 0x82]
-    lea rax, [r14 + rax - 0x50]
+    lea rax, [r14 + rax - 0xC0]
     mov [rax + r12*8], rbx
     pop rax
     ret
@@ -634,14 +698,32 @@ larp_track_inline_clear_first:
     ret
 1:  push rax
     movzx eax, word ptr [r14 + 0x82]
-    lea rax, [r14 + rax - 0x68]
+    lea rax, [r14 + rax - 0x158]
     mov qword ptr [rax + r12*8], 0
     pop rax
     popfq
     ret
+
+    .globl larp_alloc_context_slot_trampoline
+larp_alloc_context_slot_trampoline:
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp, rsp
+    and rsp, -16
+    sub rsp, 0x20
+    call {alloc_slot}
+    mov rsp, rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    ret
     ",
     cell = sym track_cell,
     view = sym shadow_view,
+    alloc_slot = sym alloc_context_slot,
 );
 
 /// `frame_run_render_phases` as it was.
@@ -951,8 +1033,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> usize {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return BUILT;
     };
-    // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+    // Up to 15 recording threads (`tag_index` 4-bit tag limit; retail table `s.added`
+    // currently provides 5 added slots `[21..=25]` -> up to 10 recording threads) with
+    // 32-bit `CONTEXT_SLOT_MASK` + 16-slot inline `track_slots`.
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(MAX_TRACK_SLOTS - 1)) else {
         return BUILT;
     };
     let added = &s.added[..threads - BUILT];
@@ -991,7 +1075,9 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> usize {
         Ok(replayed) => {
             tracing::info!(
                 inline_track_slots = inline_track_slots_enabled(),
-                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                guest_async_compute = guest_async_compute_enabled(),
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+                if guest_async_compute_enabled() { "ON (LARP_GUEST_ASYNC_COMPUTE=1)" } else { "off" }
             );
             threads
         }
@@ -1122,9 +1208,84 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
             .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     }
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    // Wave C.2 (Wall V2-2): Replace the 8-bit `context_slots` mask (`0x1475DDB7C`)
+    // alloc (`0x583_645C..0x583_648D`) & free (`0x248_3AB0..0x248_3AC7`) with our
+    // 32-bit `CONTEXT_SLOT_MASK` so >8 workers & Guest Async Compute never run out of slots.
+    const CTX_ALLOC_RVA: usize = 0x583_645C;
+    const CTX_ALLOC_OLD: [u8; 49] = [
+        0x8A, 0x0D, 0x1A, 0x77, 0xDA, 0x01,
+        0x89, 0xCA,
+        0x41, 0x89, 0xC8,
+        0x89, 0xC8,
+        0xF6, 0xDA,
+        0x20, 0xCA,
+        0x41, 0x28, 0xD0,
+        0xF0, 0x44, 0x0F, 0xB0, 0x05, 0x03, 0x77, 0xDA, 0x01,
+        0x38, 0xC1,
+        0x89, 0xC1,
+        0x75, 0xE3,
+        0x0F, 0xB6, 0xC2,
+        0xF3, 0x0F, 0xBD, 0xC8,
+        0xB8, 0x1F, 0x00, 0x00, 0x00,
+        0x29, 0xC8,
+    ];
+    const CTX_FREE_RVA: usize = 0x248_3AB0;
+    const CTX_FREE_OLD: [u8; 23] = [
+        0x83, 0xF9, 0xFF,
+        0x74, 0x11,
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0xC4, 0xE2, 0x71, 0xF7, 0xC0,
+        0xF0, 0x08, 0x05, 0xB6, 0xA0, 0x15, 0x05,
+        0xC3,
+    ];
+    let keep_async = guest_async_compute_enabled();
+    let slot_count = if keep_async {
+        (1 + threads * 2).min(MAX_TRACK_SLOTS)
+    } else {
+        (1 + threads).min(MAX_TRACK_SLOTS)
+    };
+    let wide_mask = (1u32 << slot_count).wrapping_sub(1);
+    let mut wide_ctx_ok = false;
+    if s.run_phases == 0x43C_38A0 {
+        let mut alloc_patch = [0x90u8; 49];
+        alloc_patch[0..2].copy_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+        alloc_patch[2..10].copy_from_slice(&(larp_alloc_context_slot_trampoline as *const () as usize as u64).to_le_bytes());
+        alloc_patch[10..12].copy_from_slice(&[0xFF, 0xD0]); // call rax
+        alloc_patch[12..14].copy_from_slice(&[0xEB, 0x23]); // jmp +35 -> +0x583_648D
+
+        let mut free_patch = [0xCCu8; 23];
+        free_patch[0..2].copy_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+        free_patch[2..10].copy_from_slice(&(free_context_slot as *const () as usize as u64).to_le_bytes());
+        free_patch[10..12].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+
+        let alloc_res = unsafe { larp_loader::patch(base + CTX_ALLOC_RVA, &CTX_ALLOC_OLD, &alloc_patch) };
+        let free_res = unsafe { larp_loader::patch(base + CTX_FREE_RVA, &CTX_FREE_OLD, &free_patch) };
+        if alloc_res.is_ok() && free_res.is_ok() {
+            CONTEXT_SLOT_MASK.store(wide_mask, Ordering::Release);
+            wide_ctx_ok = true;
+            tracing::info!(
+                slots = slot_count,
+                mask = format_args!("{wide_mask:#x}"),
+                "recording threads: widened context_slots mask to 24-slot AtomicU32"
+            );
+        } else {
+            tracing::warn!(
+                ?alloc_res,
+                ?free_res,
+                "recording threads: widened context_slots patch skipped; falling back to 8-bit mask"
+            );
+        }
+    }
+    if !wide_ctx_ok {
+        if threads > 8 {
+            return Err(format!("requested {threads} recording threads but widened context_slots failed"));
+        }
+        patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    }
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if !keep_async || !wide_ctx_ok {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
@@ -1158,13 +1319,13 @@ mod tests {
 
     #[test]
     fn inline_track_slots_tail_offsets_match_allocated_tail() {
-        // Synthetic texture state-track record: 0x90 base + 0x40 inline tail = 0xD0 bytes.
-        let mut rec = [0u64; 0xD0 / 8];
+        // Synthetic texture state-track record: 0x90 base + 0x130 inline tail = 0x1C0 bytes (24 slots!).
+        let mut rec = [0u64; 0x1C0 / 8];
         let base = rec.as_mut_ptr().cast::<u8>();
         unsafe {
-            *(base.add(0x82).cast::<u16>()) = 0xD0;
-            // Verify slots 0..8 store/load/clear for both first_use_rec and worker_xrec without clobbering neighbors.
-            for slot in 0usize..8 {
+            *(base.add(0x82).cast::<u16>()) = 0x1C0;
+            // Verify all 24 slots (0..24) store/load/clear for both first_use_rec and worker_xrec without clobbering neighbors.
+            for slot in 0usize..24 {
                 let v1 = 0x1111_0000_0000_0000u64 | (slot as u64);
                 let v2 = 0x2222_0000_0000_0000u64 | (slot as u64);
                 std::arch::asm!(
@@ -1206,7 +1367,7 @@ mod tests {
                 );
                 assert_eq!(got2, v2, "worker_xrec mismatch at slot {slot}");
             }
-            // Clear slot 6 second and slot 7 first, verifying flags preserved and adjacent slots untouched.
+            // Clear slot 6 second and slot 15 first, verifying flags preserved and adjacent slots untouched.
             std::arch::asm!(
                 "call {clear_second}",
                 in("r13") base,
@@ -1217,18 +1378,34 @@ mod tests {
             std::arch::asm!(
                 "call {clear_first}",
                 in("r14") base,
-                in("r12") 7usize,
+                in("r12") 15usize,
                 clear_first = sym larp_track_inline_clear_first,
                 clobber_abi("C"),
             );
-            assert_eq!(*(base.add(0x82).cast::<u16>()), 0xD0);
-            // Tail starts at 0x90: first[5..8] at 0x90,0x98,0xA0; second[5..8] at 0xA8,0xB0,0xB8.
+            assert_eq!(*(base.add(0x82).cast::<u16>()), 0x1C0);
+            // Tail starts at 0x90: first[5..24] at 0x90..0x128; second[5..24] at 0x128..0x1C0.
             assert_eq!(*(base.add(0x90).cast::<u64>()), 0x1111_0000_0000_0005);
-            assert_eq!(*(base.add(0x98).cast::<u64>()), 0x1111_0000_0000_0006);
-            assert_eq!(*(base.add(0xA0).cast::<u64>()), 0);
-            assert_eq!(*(base.add(0xA8).cast::<u64>()), 0x2222_0000_0000_0005);
-            assert_eq!(*(base.add(0xB0).cast::<u64>()), 0);
-            assert_eq!(*(base.add(0xB8).cast::<u64>()), 0x2222_0000_0000_0007);
+            assert_eq!(*(base.add(0xD8).cast::<u64>()), 0x1111_0000_0000_000E);
+            assert_eq!(*(base.add(0xE0).cast::<u64>()), 0); // slot 15 first cleared
+            assert_eq!(*(base.add(0x120).cast::<u64>()), 0x1111_0000_0000_0017); // slot 23 first
+            assert_eq!(*(base.add(0x128).cast::<u64>()), 0x2222_0000_0000_0005);
+            assert_eq!(*(base.add(0x130).cast::<u64>()), 0); // slot 6 second cleared
+            assert_eq!(*(base.add(0x1B8).cast::<u64>()), 0x2222_0000_0000_0017); // slot 23 second
         }
+    }
+
+    #[test]
+    fn context_slot_mask_alloc_and_free_24_slots() {
+        CONTEXT_SLOT_MASK.store(0x00FF_FFFF, Ordering::Release);
+        for expected in 0u32..24 {
+            assert_eq!(alloc_context_slot(), expected);
+        }
+        assert_eq!(alloc_context_slot(), u32::MAX);
+        free_context_slot(21);
+        free_context_slot(3);
+        assert_eq!(alloc_context_slot(), 3);
+        assert_eq!(alloc_context_slot(), 21);
+        assert_eq!(alloc_context_slot(), u32::MAX);
+        CONTEXT_SLOT_MASK.store(0x1F, Ordering::Release);
     }
 }
