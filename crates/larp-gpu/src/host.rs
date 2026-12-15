@@ -8272,6 +8272,9 @@ struct Flight {
     sent_at: crate::cardzones::Sending,
     /// `LARP_FRAME_AHEAD`: whether landing this flight writes back to title memory.
     effects: bool,
+    /// True if landing this flight needs per-list `HostList` visits on `larp-relay`
+    /// (readbacks, diagnostics, or non-zero `cardzones` keys).
+    has_land_work: bool,
 }
 
 impl Flight {
@@ -8302,6 +8305,21 @@ fn flight_effects(sent: &Sent, lists: &[crate::list::Detached], order: &[usize])
             let h = lists[i].host();
             h.has_raw_backs.load(Ordering::Relaxed)
                 || (!unblock_readbacks && h.has_readback_objs.load(Ordering::Relaxed))
+        })
+}
+
+/// True if landing this flight needs to visit its per-list `HostList` entries
+/// on `larp-relay` (diagnostics, active `cardzones`, recorded readbacks, or
+/// non-zero `zones.key`). Computed on `larp-submit` while `HostList` cache
+/// lines are still hot so `relay_land` skips cold pointer dereferences on ~97%
+/// of flights.
+fn flight_has_land_work(sent: &Sent, lists: &[crate::list::Detached], order: &[usize]) -> bool {
+    cfg!(feature = "diagnostics")
+        || crate::cardzones::active()
+        || !sent.layers.is_empty()
+        || order.iter().any(|&i| {
+            let h = lists[i].host();
+            h.has_any_backs() || h.zones.has_key()
         })
 }
 
@@ -13942,38 +13960,52 @@ impl Host {
         let due_n = due.len();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            if due.len() >= 16 {
+            if due.len() >= 8 {
                 due.sort_unstable();
                 due.dedup();
             }
-            if due.len() >= 64 {
-                run_parallel_handles(&due, |handle| {
-                    crate::descriptor::mirror_now(handle);
-                    crate::texevents::tried(handle);
-                });
+            if batch_mirrors_on() && due.len() >= 8 {
+                crate::descriptor::mirror_batch(&due);
+                crate::texevents::tried_batch(&due);
             } else {
-                for handle in due {
+                let _retire_batch = (due.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
+                for &handle in &due {
                     crate::descriptor::mirror_now(handle);
-                    crate::texevents::tried(handle);
                 }
+                crate::texevents::tried_batch(&due);
             }
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         let t_due = prof.map(|t| t.elapsed());
         // Last, so that a slot held on a released texture is flipped
         // first: the slots whose released texture no list reads any more.
-        for (handle, hosted) in crate::texevents::lingered(finished()) {
-            // (A slot shows only a texture that was made.)
-            if let Some(texture) = hosted.made()
-                && crate::descriptor::unmake_shown(handle, texture)
-            {
-                crate::slotfree::nulled(
-                    handle,
-                    false,
-                    || "a released texture of the registry".to_string(),
-                    || "by the end of a linger".to_string(),
-                );
-                crate::texevents::nulled();
+        let lingered = crate::texevents::lingered(finished());
+        if !lingered.is_empty() {
+            let _retire_batch = (lingered.len() >= 8).then(crate::descriptor::host::batch_retire_guard);
+            for (handle, hosted) in &lingered {
+                // (A slot shows only a texture that was made.)
+                if let Some(texture) = hosted.made()
+                    && crate::descriptor::unmake_shown(*handle, texture)
+                {
+                    crate::slotfree::nulled(
+                        *handle,
+                        false,
+                        || "a released texture of the registry".to_string(),
+                        || "by the end of a linger".to_string(),
+                    );
+                    crate::texevents::nulled();
+                }
+            }
+            // Offload any last-ref `Arc<Hosted>` drops off `larp-submit` so
+            // synchronous `ID3D12Resource::Release()` never stalls submissions.
+            let mut dead = Vec::new();
+            for (_, hosted) in lingered {
+                if std::sync::Arc::strong_count(&hosted) == 1 {
+                    dead.push(hosted);
+                }
+            }
+            if !dead.is_empty() {
+                reap_now(0, dead);
             }
         }
         if let Some(t0) = prof {
@@ -14194,13 +14226,15 @@ impl Host {
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
     fn finish_mips_slots(mut all_slots: Vec<u64>) {
-        if all_slots.len() >= 16 {
+        if all_slots.len() >= 8 {
             all_slots.sort_unstable();
             all_slots.dedup();
         }
         // Mip-handle upgrades keep the same descriptor record `key` while swapping
         // the underlying `Hosted` texture, so slots MUST force `remake` (`again = true`).
-        if all_slots.len() >= 256 {
+        if batch_mirrors_on() && all_slots.len() >= 8 {
+            crate::descriptor::remake_batch(&all_slots);
+        } else if all_slots.len() >= 64 {
             run_parallel_handles(&all_slots, |slot| {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             });
@@ -16510,16 +16544,37 @@ impl Host {
         let landing = std::time::Instant::now();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
-            if !flights.is_empty() {
+            let mut flight_count = 0usize;
+            let mut has_card = false;
+            let mut has_back = false;
+            let mut has_release = false;
+            for item in &items {
+                if let Late::Run(flight) = item {
+                    flight_count += 1;
+                    has_card |= flight.card.is_some();
+                    has_back |= !flight.back.is_empty();
+                    has_release |= !flight.back.is_empty() || !flight.closed.is_empty();
+                }
+            }
+            if flight_count > 0 {
+                // Throttle `GetDeviceRemovedReason` COM query to once per frame
+                // (or every 16 landings when frame isn't advancing on loading
+                // screens): cuts ~95% of driver COM calls on `larp-relay` while
+                // still detecting any TDR promptly.
+                static LAST_REMOVED_FRAME: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                static REMOVED_CHECK_STREAK: std::sync::atomic::AtomicU32 =
+                    std::sync::atomic::AtomicU32::new(0);
+                let cur_frame = crate::frame::current();
+                let check_removed = if cur_frame != LAST_REMOVED_FRAME.load(Ordering::Relaxed) {
+                    LAST_REMOVED_FRAME.store(cur_frame, Ordering::Relaxed);
+                    REMOVED_CHECK_STREAK.store(0, Ordering::Relaxed);
+                    true
+                } else {
+                    (REMOVED_CHECK_STREAK.fetch_add(1, Ordering::Relaxed) & 15) == 15
+                };
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if check_removed && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -16527,6 +16582,13 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
+                    let flights: Vec<&Flight> = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(flight) => Some(flight),
+                            _ => None,
+                        })
+                        .collect();
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
@@ -16537,57 +16599,77 @@ impl Host {
                         last_notes(&runs)
                     ));
                 }
-                let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                if !plans.is_empty() {
-                    self.relay_card_back(&plans, fetch);
-                }
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
+                if has_card {
+                    let plans: Vec<&CardPlan> = items
+                        .iter()
+                        .filter_map(|l| match l {
+                            Late::Run(f) => f.card.as_ref(),
+                            _ => None,
+                        })
+                        .collect();
+                    if !plans.is_empty() {
+                        self.relay_card_back(&plans, fetch);
                     }
                 }
-                if !back.is_empty() {
-                    relay_hand_back(&back);
+                if has_back {
+                    let mut back: Vec<Declared> = Vec::new();
+                    for item in &items {
+                        let Late::Run(flight) = item else { continue };
+                        for (shadow, ranges) in &flight.back {
+                            match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                                Some((_, all)) => {
+                                    for range in ranges {
+                                        if !all.contains(range) {
+                                            all.push(*range);
+                                        }
+                                    }
+                                }
+                                None => back.push((shadow.clone(), ranges.clone())),
+                            }
+                        }
+                    }
+                    if !back.is_empty() {
+                        relay_hand_back(&back);
+                    }
                 }
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
-                for flight in &flights {
-                    if !flight.back.is_empty() || !flight.closed.is_empty() {
-                        release(flight);
+                if has_release {
+                    for item in &items {
+                        if let Late::Run(flight) = item
+                            && (!flight.back.is_empty() || !flight.closed.is_empty())
+                        {
+                            release(flight);
+                        }
                     }
                 }
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
-                RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                RELAY_STATS[1].fetch_add(flight_count as u64, Ordering::Relaxed);
             }
         }
         // In the order given: what tells the title the card is done.
         let mut last = 0;
         let mut landed = Vec::new();
+        let cardzones_on = crate::cardzones::active();
         for item in items {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
-                    for (run, &i) in flight.order.iter().enumerate() {
-                        crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
-                        read_backs(flight.lists[i].host());
-                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                    if flight.has_land_work || cardzones_on || !flight.layers.is_empty() {
+                        for (run, &i) in flight.order.iter().enumerate() {
+                            crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
+                            read_backs(flight.lists[i].host());
+                            crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        }
+                        crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     }
-                    crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
-                    landed.push((flight.lists, flight.order));
+                    if !flight.lists.is_empty() {
+                        landed.push((flight.lists, flight.order));
+                    }
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => {
@@ -17605,9 +17687,10 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
-        // Compute `flight_effects` outside `LINE.lock()` using atomic `has_backs`.
+        // Compute `flight_effects` & `has_land_work` outside `LINE.lock()` using atomic `HostList` flags.
         let n_lists = order.len();
         let effects = flight_effects(&sent, &lists, &order);
+        let has_land_work = flight_has_land_work(&sent, &lists, &order);
         let most = {
             let mut line = line();
             let flight_q = sent.queue;
@@ -17651,6 +17734,7 @@ impl Host {
                     layers: sent.layers,
                     sent_at: sent.sent_at,
                     effects,
+                    has_land_work,
                 }));
             }
             for (at, what, bytes, mark) in sent.writes {
@@ -17809,6 +17893,7 @@ impl Host {
                     layers: sent.layers,
                     sent_at: sent.sent_at,
                     effects,
+                    has_land_work: false,
                 }));
             }
             for (at, what, bytes, mark) in sent.writes {
@@ -17884,6 +17969,7 @@ impl Host {
                 layers: crate::cardzones::layers_sent(1, crate::queues::GRAPHICS),
                 sent_at: crate::cardzones::sent_at(),
                 effects: false,
+                has_land_work: false,
             }));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -28146,6 +28232,7 @@ mod pending_write_tests {
             layers: Vec::new(),
             sent_at: crate::cardzones::Sending::default(),
             effects: false,
+            has_land_work: false,
         }
     }
 

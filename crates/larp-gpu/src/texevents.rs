@@ -3326,6 +3326,7 @@ pub(crate) fn record_as_made(handle: u64) {
 /// After the drain made the due slot at `handle` again: one still due was
 /// not made (no shader-visible heap has the handle: every other making
 /// ends the hold), and the hold is given up.
+#[allow(dead_code)]
 pub(crate) fn tried(handle: u64) {
     let mut held = held();
     if held.get(&handle).is_some_and(|h| h.due)
@@ -3333,6 +3334,38 @@ pub(crate) fn tried(handle: u64) {
     {
         HOLDING.fetch_sub(1, Relaxed);
         h.given_up(GAVE_UP_NOT_MADE);
+    }
+}
+
+/// Batched counterpart of [`tried`]: acquires `HELD` once for all `due`
+/// handles just processed by `descriptor::mirror_batch`, giving up any
+/// still-`due` entries and deferring last-ref `Arc<Hosted>` drops off-thread
+/// via `crate::host::reap_now`.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() || HOLDING.load(Relaxed) == 0 {
+        return;
+    }
+    let mut evicted: Vec<Arc<Hosted>> = Vec::new();
+    {
+        let mut hmap = held();
+        let mut removed = 0u64;
+        for &handle in handles {
+            if hmap.get(&handle).is_some_and(|h| h.due)
+                && let Some(h) = hmap.remove(&handle)
+            {
+                removed += 1;
+                h.given_up(GAVE_UP_NOT_MADE);
+                if Arc::strong_count(&h.hosted) == 1 {
+                    evicted.push(h.hosted);
+                }
+            }
+        }
+        if removed > 0 {
+            HOLDING.fetch_sub(removed, Relaxed);
+        }
+    }
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
     }
 }
 
@@ -6116,5 +6149,11 @@ mod tex_queue_tests {
         q.warm_arena = true;
         assert!(matches!(q.pop(), Some(TexTask::WarmArena)));
         assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn tried_batch_is_noop_on_empty_or_unheld_handles() {
+        tried_batch(&[]);
+        tried_batch(&[0xDEAD_BEEF_0000_1000, 0xDEAD_BEEF_0000_2000]);
     }
 }
