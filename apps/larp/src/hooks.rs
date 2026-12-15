@@ -2412,7 +2412,9 @@ fn hook_own_upscaler_sizes(base: usize, mode: &larp_game::hooks::UpscalerMode) {
 /// title runs.
 pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    hook_own_upscaler_sizes(base, mode);
+    // W8A-2 (#6755): Do not install `hook_own_upscaler_sizes` — crashes 4/4 on startup
+    // when Upscaler=Off at 100% scale.
+    let _ = (hook_own_upscaler_sizes as fn(usize, &larp_game::hooks::UpscalerMode),);
     // The render size first: the path is not taken without it.
     let f = &mode.render_size;
     let entry = fsr_render_size as *const () as usize;

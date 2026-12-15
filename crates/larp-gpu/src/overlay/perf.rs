@@ -631,7 +631,19 @@ mod sampler {
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let [busy, copied, prep] = [&BUSY, &COPIED, &PREP_MS].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            let vram = crate::host::host().and_then(|h| h.video_memory_groups());
+            // W8A-4 (#1060): Throttle `QueryVideoMemoryInfo` (`video_memory_groups`) to 1 Hz
+            // so opening the F9 overlay never triggers DXGI kernel stalls (-13% p95/p99).
+            let vram = {
+                static VRAM_CACHE: Mutex<(Option<Instant>, Option<[[u64; 4]; 2]>)> = Mutex::new((None, None));
+                let mut cache = VRAM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                let t = Instant::now();
+                let due = cache.0.is_none_or(|prev| t.saturating_duration_since(prev) >= Duration::from_secs(1));
+                if due {
+                    cache.1 = crate::host::host().and_then(|h| h.video_memory_groups());
+                    cache.0 = Some(t);
+                }
+                cache.1
+            };
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
 
             // F2 Advisor-only mode when F9 overlay is Off.

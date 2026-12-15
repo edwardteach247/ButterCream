@@ -5359,6 +5359,86 @@ fn fast_present_submit() -> bool {
     })
 }
 
+/// W8A-6 (`01-vodka 7e11294`): Global spare pool for `card_constants` device-local
+/// `Pool::Bind` slabs (256 KiB first + 1 MiB overflow, 32 MiB VRAM cap) so lists reuse
+/// card-constant slabs across resets without burning 1 MiB/list VRAM.
+const CARD_CONST_FIRST: u64 = 256 << 10;
+const CARD_CONST_FULL: u64 = 1 << 20;
+const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+
+struct CardConstPool {
+    first: Vec<ID3D12Resource>,
+    full: Vec<ID3D12Resource>,
+    bytes: u64,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded per D3D12 spec.
+unsafe impl Send for CardConstPool {}
+
+impl CardConstPool {
+    fn new() -> Self {
+        Self {
+            first: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FIRST) as usize),
+            full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
+            bytes: 0,
+        }
+    }
+
+    fn take(&mut self, size: u64) -> Option<ID3D12Resource> {
+        let slab = match size {
+            CARD_CONST_FIRST => self.first.pop()?,
+            CARD_CONST_FULL => self.full.pop()?,
+            _ => return None,
+        };
+        self.bytes = self.bytes.saturating_sub(size);
+        Some(slab)
+    }
+
+    fn give(&mut self, slab: ID3D12Resource) -> Option<ID3D12Resource> {
+        // SAFETY: live D3D12 buffer.
+        let size = unsafe { slab.GetDesc().Width };
+        if self.bytes.saturating_add(size) > CARD_CONST_SPARE_MOST {
+            return Some(slab);
+        }
+        match size {
+            CARD_CONST_FIRST => {
+                self.first.push(slab);
+                self.bytes += size;
+                None
+            }
+            CARD_CONST_FULL => {
+                self.full.push(slab);
+                self.bytes += size;
+                None
+            }
+            _ => Some(slab),
+        }
+    }
+}
+
+static CARD_CONST_SPARE: std::sync::LazyLock<Mutex<CardConstPool>> =
+    std::sync::LazyLock::new(|| Mutex::new(CardConstPool::new()));
+
+fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
+    if let Some(slab) = CARD_CONST_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take(size)
+    {
+        return Some(slab);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, size)?;
+    name(&buffer, || "list constants on the card".into());
+    Some(buffer)
+}
+
+fn return_card_const_slab(slab: ID3D12Resource) -> Option<ID3D12Resource> {
+    CARD_CONST_SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .give(slab)
+}
+
 /// Work of another API's (e.g. Vulkan neural rendering, `crate::nr`) to run on a
 /// host command queue immediately after a cut command list (`crate::list::cut_for_queue`).
 pub(crate) type QueueJob = Box<dyn FnOnce(&ID3D12CommandQueue) + Send>;
@@ -20116,6 +20196,17 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        self.collect_removal_data(runs, true)
+    }
+
+    /// W8A-10 (`18-larpcity-neo 4c6c7248`): Lock-free early GPU removal DRED path for copy,
+    /// upload, or view failures that may already hold shadow or descriptor locks.
+    #[allow(dead_code)]
+    pub(crate) fn early_removal_data(&self) -> String {
+        self.collect_removal_data(&[], false)
+    }
+
+    fn collect_removal_data(&self, runs: &[&HostList], lookup_ranges: bool) -> String {
         if !dred_on() {
             return dred_next_start().to_owned();
         }
@@ -20155,8 +20246,10 @@ impl Host {
                         text.push_str(&format!("; {what} {names:?}"));
                     }
                 }
-                text.push_str(&crate::shadow::near(va));
-                text.push_str(&crate::descriptor::host::near_heaps(va));
+                if lookup_ranges {
+                    text.push_str(&crate::shadow::near(va));
+                    text.push_str(&crate::descriptor::host::near_heaps(va));
+                }
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -20201,6 +20294,21 @@ impl Host {
             while let Some(p) = plain.as_ref() {
                 let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
                 if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                    // W8A-10 (18-larpcity-neo 4c6c7248): DRED keeps only the last 65,536
+                    // operations in a ring buffer even as `BreadcrumbCount` grows past 64K.
+                    // Never build an OOB slice over `pCommandHistory` or misalign marker notes!
+                    const DRED_HISTORY_RING: u32 = 65_536;
+                    if p.BreadcrumbCount > DRED_HISTORY_RING {
+                        text.push_str(&format!("; a list stopped at command {done} of {}", p.BreadcrumbCount));
+                        if done < p.BreadcrumbCount - DRED_HISTORY_RING {
+                            text.push_str(" (history overwritten)");
+                        } else {
+                            let op = *p.pCommandHistory.add((done % DRED_HISTORY_RING) as usize);
+                            text.push_str(&format!(" (op {} in wrapped history)", op.0));
+                        }
+                        plain = p.pNext;
+                        continue;
+                    }
                     let history =
                         std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
                     text.push_str(&format!(
@@ -20658,11 +20766,15 @@ impl HostList {
             self.rt_boundary.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if std::mem::replace(self.has_card_constants.get_mut(), false) {
-            if let Some(c) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                (c.1, c.2) = (0, false);
+            if let Some((buf, _, _)) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(overflow) = return_card_const_slab(buf) {
+                    reap.push_resource(overflow);
+                }
             }
             for old in self.card_constants_old.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
-                reap.push_resource(old);
+                if let Some(overflow) = return_card_const_slab(old) {
+                    reap.push_resource(overflow);
+                }
             }
         }
         if std::mem::replace(self.has_notes.get_mut(), false) {
@@ -20918,12 +21030,12 @@ impl HostList {
         }
         if self.has_card_constants.load(Ordering::Relaxed) {
             self.has_card_constants.store(false, Ordering::Relaxed);
-            if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                // Every submission of the list has run: the buffer is free, and
-                // in the common state again.
-                (c.1, c.2) = (0, false);
+            if let Some((buf, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = return_card_const_slab(buf);
             }
-            self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            for old in self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                let _ = return_card_const_slab(old);
+            }
         }
         if self.has_notes.load(Ordering::Relaxed) {
             self.has_notes.store(false, Ordering::Relaxed);
@@ -22448,7 +22560,8 @@ impl HostList {
     }
 
     /// [`Self::card_constants`] of `len` bytes followed by zeros up to `end`,
-    /// growing the per-list card-constants buffer on demand (`Mangrove` `ROOT-VIEWS-FIX-1`).
+    /// growing the per-list card-constants buffer on demand (`Mangrove` `ROOT-VIEWS-FIX-1`)
+    /// and using globally pooled slabs + tightly scoped Enhanced Buffer Barriers (`W8A-6`, `01-vodka 7e11294`).
     pub(crate) fn card_constants_padded(
         &self,
         shadow: &crate::shadow::Shadow,
@@ -22456,7 +22569,6 @@ impl HostList {
         len: u64,
         end: u64,
     ) -> Option<u64> {
-        const SIZE: u64 = 1 << 20;
         const MAX_SIZE: u64 = 64 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
@@ -22472,8 +22584,14 @@ impl HostList {
         let room = len.max(end).next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE.max(room))?;
-            name(&buffer, || "list constants on the card".into());
+            let init_sz = if room <= CARD_CONST_FIRST {
+                CARD_CONST_FIRST
+            } else if room <= CARD_CONST_FULL {
+                CARD_CONST_FULL
+            } else {
+                room
+            };
+            let buffer = take_card_const_slab(host, init_sz)?;
             *c = Some((buffer, 0, false));
         }
         {
@@ -22481,7 +22599,7 @@ impl HostList {
             // SAFETY: live D3D12 buffer.
             let cap = unsafe { old.GetDesc().Width };
             if *used + room > cap {
-                let mut next = cap.saturating_mul(2).max(room.next_power_of_two());
+                let mut next = cap.saturating_mul(2).max(room.next_power_of_two()).max(CARD_CONST_FULL);
                 if next > MAX_SIZE {
                     if room <= MAX_SIZE {
                         next = MAX_SIZE;
@@ -22489,49 +22607,28 @@ impl HostList {
                         return None;
                     }
                 }
-                let buffer = host.uav_buffer(Pool::Bind, next)?;
-                name(&buffer, || "list constants on the card".into());
+                let buffer = take_card_const_slab(host, next)?;
                 if let Some((prev, ..)) = c.replace((buffer, 0, false)) {
                     self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(prev);
                 }
             }
         }
         let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
+        let buffer: ID3D12Resource = buffer.clone();
+        let was_readable = *readable;
         let at = *used;
         *used += room;
-        let constants = if self.alloc_kind == crate::allocators::COMPUTE {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        };
+        *readable = true;
+        drop(c);
         self.mark_gpu_work();
         // SAFETY: an open list; source, destination, and zero buffers are live and bounds-checked.
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    },
-                ]);
-            } else {
-                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-            }
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
             if let Some(ref zb) = zero_buffer {
-                self.list.CopyBufferRegion(buffer, at + len, zb, 0, zeros);
+                self.list.CopyBufferRegion(&buffer, at + len, zb, 0, zeros);
             }
-            self.list
-                .ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -22552,7 +22649,6 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -22561,48 +22657,36 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
+            let init_sz = if room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_FULL.max(room) };
+            let buffer = take_card_const_slab(host, init_sz)?;
             *c = Some((buffer, 0, false));
         }
-        let (buffer, used, readable) = c.as_mut()?;
-        let buffer: &ID3D12Resource = buffer;
-        if *used + room > SIZE {
-            return None;
+        {
+            let (old, used, _) = c.as_ref()?;
+            // SAFETY: live D3D12 buffer.
+            let cap = unsafe { old.GetDesc().Width };
+            if *used + room > cap {
+                let next = CARD_CONST_FULL.max(room);
+                let buffer = take_card_const_slab(host, next)?;
+                if let Some((prev, ..)) = c.replace((buffer, 0, false)) {
+                    self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(prev);
+                }
+            }
         }
+        let (buffer, used, readable) = c.as_mut()?;
+        let buffer: ID3D12Resource = buffer.clone();
+        let was_readable = *readable;
         let at = *used;
         *used += room;
-        // Read as a constant buffer (a root view) and through a raw view (a
-        // table's constants): omit PIXEL_SHADER_RESOURCE on compute lists.
-        let constants = if self.alloc_kind == crate::allocators::COMPUTE {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        };
+        *readable = true;
+        drop(c);
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         self.mark_gpu_work();
         unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[
-                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
-                    D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    },
-                ]);
-            } else {
-                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
-            }
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
+            crate::barriers::card_copy_before(self, Some(&shadow.buffer), &buffer, was_readable);
+            self.list.CopyBufferRegion(&buffer, at, &shadow.buffer, offset, len);
+            crate::barriers::card_copy_after(self, Some(&shadow.buffer), &buffer);
             self.has_card_constants.store(true, Ordering::Relaxed);
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
                 std::ptr::from_ref(shadow) as usize,
@@ -22610,7 +22694,7 @@ impl HostList {
                 (address + len) as usize,
             ));
             self.has_card_reads.store(true, Ordering::Relaxed);
-            Some((buffer.clone(), at))
+            Some((buffer, at))
         }
     }
 

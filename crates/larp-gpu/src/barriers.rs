@@ -1731,8 +1731,16 @@ fn written_layout(layout: u32) -> bool {
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
+/// W8A-11 (`37-legend d2a1e78`): `LAYOUT_UNDEFINED` uses `SYNC_ALL` + `ACCESS_NO_ACCESS`
+/// so discard + reactivation in another list of the same `ExecuteCommandLists` batch stays
+/// synchronized across lists.
+const UNDEFINED_SYNC: u32 = SYNC_ALL;
+
 #[inline(always)]
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    if layout == LAYOUT_UNDEFINED {
+        return (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, UNDEFINED_SYNC);
+    }
     // D3D12 Enhanced Barriers spec: SYNC_ALL cannot be combined with other bits,
     // and SYNC_NONE is only valid with ACCESS_NO_ACCESS (fixes D3D12 error 1417).
     let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
@@ -1875,8 +1883,11 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let (sync, held) = if layout == LAYOUT_UNDEFINED {
+        (UNDEFINED_SYNC, ACCESS_NO_ACCESS)
+    } else {
+        (SYNC_ALL, ACCESS_COMMON)
+    };
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -2039,11 +2050,17 @@ impl Global {
     #[inline]
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
-            return after == ACCESS_COMMON && (before & ACCESS_NO_ACCESS) == 0;
-        }
         if (before & ACCESS_NO_ACCESS) != 0 || (after & ACCESS_NO_ACCESS) != 0 {
             return false;
+        }
+        // W8A-11 (`27-cnf-kittygasm f365336`, D3D12 Debug Layer id=1331):
+        // Reject non-common texture before-access paired with `ACCESS_COMMON` after-access
+        // so `Read::host_access()` rewrites them to `[ACCESS_COMMON, ACCESS_COMMON]`.
+        if before == ACCESS_COMMON {
+            return after == ACCESS_COMMON;
+        }
+        if after == ACCESS_COMMON {
+            return (before & ALL_TEXTURE_ACCESS) & !LAYOUTS[0] == 0;
         }
         let textures = (before | after) & ALL_TEXTURE_ACCESS;
         if textures == 0 {
@@ -3424,6 +3441,124 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[g], &[], &[]);
 }
 
+/// W8A-6 (`01-vodka 7e11294`): Tightly scoped Enhanced Buffer Barriers around
+/// `HostList::card_constants_at` / `card_constants_padded` copies (fixes missing
+/// falling rain streaks caused by legacy UAV barriers failing to flush UAV->COPY_SOURCE
+/// without stalling graphics RTV/DSV/OM/RT via SYNC_ALL/ACCESS_COMMON).
+fn card_copy_barriers_before(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+    dst_was_readable: bool,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut barriers = [Buffer {
+        sync: [0, 0],
+        access: [0, 0],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 0;
+    if dst_was_readable {
+        barriers[count] = Buffer {
+            sync: [dst_read_sync, SYNC_COPY],
+            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            resource: dst,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [writer_sync, SYNC_COPY],
+            access: [writer_access, ACCESS_COPY_SOURCE],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn card_copy_barriers_after(
+    compute: bool,
+    src: Option<*mut core::ffi::c_void>,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let writer_sync = shader_sync | SYNC_CLEAR_UAV | SYNC_COPY;
+    let writer_access = ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST;
+    let mut barriers = [Buffer {
+        sync: [0, 0],
+        access: [0, 0],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    barriers[0] = Buffer {
+        sync: [SYNC_COPY, dst_read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    };
+    let mut count = 1;
+    if let Some(src) = src {
+        barriers[count] = Buffer {
+            sync: [SYNC_COPY, writer_sync],
+            access: [ACCESS_COPY_SOURCE, writer_access],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+pub(crate) fn card_copy_before(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+    dst_was_readable: bool,
+) {
+    use windows::core::Interface;
+    let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+    let (barriers, count) = card_copy_barriers_before(
+        is_compute,
+        src.map(Interface::as_raw),
+        dst.as_raw(),
+        dst_was_readable,
+    );
+    if count > 0 {
+        list.mark_gpu_barrier_work();
+        record(&list.list7, &[], &barriers[..count], &[]);
+    }
+}
+
+pub(crate) fn card_copy_after(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+) {
+    use windows::core::Interface;
+    let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+    let (barriers, count) = card_copy_barriers_after(
+        is_compute,
+        src.map(Interface::as_raw),
+        dst.as_raw(),
+    );
+    list.mark_gpu_barrier_work();
+    record(&list.list7, &[], &barriers[..count], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals`, buffer barriers
 /// `buffers`, and texture barriers `textures` (not all empty), a group of
 /// each kind there is.
@@ -3445,10 +3580,8 @@ fn record(
             let mut t_buf = [std::mem::MaybeUninit::<Texture>::uninit(); INLINE];
             let mut gn = 0usize;
             for g in globals {
-                let (s0, a0) = compute_global_side(g.sync[0], g.access[0]);
-                let (s1, a1) = compute_global_side(g.sync[1], g.access[1]);
-                if s0 != SYNC_NONE || s1 != SYNC_NONE {
-                    g_buf[gn].write(Global { sync: [s0, s1], access: [a0, a1] });
+                if let Some(ng) = sanitize_compute_global(g) {
+                    g_buf[gn].write(ng);
                     gn += 1;
                 }
             }
@@ -3505,18 +3638,31 @@ fn record(
     record_plain(list7, globals, buffers, textures);
 }
 
+fn sanitize_compute_global(g: &Global) -> Option<Global> {
+    let (sb, ab) = compute_global_side(g.sync[0], g.access[0]);
+    let (sa, aa) = compute_global_side(g.sync[1], g.access[1]);
+    if sb == SYNC_NONE && sa == SYNC_NONE {
+        return None;
+    }
+    // W8A-11 (`37-legend 64bbb11`): A global barrier cannot deactivate an individual
+    // subresource with `ACCESS_NO_ACCESS`; preserve the surviving compute dependency
+    // and conservatively widen only the missing scope with `[ACCESS_COMMON; 2]`.
+    if ab == ACCESS_NO_ACCESS || aa == ACCESS_NO_ACCESS {
+        let sync = [sb, sa].map(|s| if s == SYNC_NONE { SYNC_ALL } else { s });
+        return Some(Global { sync, access: [ACCESS_COMMON; 2] });
+    }
+    Some(Global { sync: [sb, sa], access: [ab, aa] })
+}
+
 /// Sanitizes global/buffer/texture barriers in-place for a `COMPUTE` command list
 /// without allocating temporary `Vec`s (`LARP_COMPUTE_QUEUE=compute`).
 fn sanitize_compute_barriers(globals: &mut Vec<Global>, buffers: &mut Vec<Buffer>, textures: &mut Vec<Texture>) {
     globals.retain_mut(|g| {
-        let (s0, a0) = compute_global_side(g.sync[0], g.access[0]);
-        let (s1, a1) = compute_global_side(g.sync[1], g.access[1]);
-        if s0 == SYNC_NONE && s1 == SYNC_NONE {
-            false
-        } else {
-            g.sync = [s0, s1];
-            g.access = [a0, a1];
+        if let Some(ng) = sanitize_compute_global(g) {
+            *g = ng;
             true
+        } else {
+            false
         }
     });
     buffers.retain_mut(|b| {
@@ -3681,7 +3827,7 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> Option<(u32, u32
     let no_access = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
     let layout = compute_layout(layout)?;
     if layout == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32 {
-        return Some((SYNC_NONE, no_access, layout));
+        return Some((UNDEFINED_SYNC, no_access, layout));
     }
     let (s, a) = compute_global_side(sync, access);
     if s == SYNC_NONE || a == no_access {

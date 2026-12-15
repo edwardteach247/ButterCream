@@ -4875,8 +4875,10 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // W8A-1 (#3700): Initialize list indices to m_ListsCount (sentinel), not 0,
+    // so TLSF refusal walks do not linearly scan empty bucket 0 (~300x faster).
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 

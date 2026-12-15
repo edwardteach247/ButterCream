@@ -10399,6 +10399,10 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
+            // W8A-8 (`03-gimzzy efeb417c`): Leave uploaded class before root-UAV lookup when written.
+            if writes {
+                crate::bufobj::shader_writable(a as usize, 1);
+            }
             let s = crate::shadow::find(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
@@ -12317,10 +12321,40 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
+        // W8A-7 (`Mangrove origin/vir`): Read reflection hit distance at `+0x40` (dword 16,
+        // `sources::filter_image() / 4`), NOT surface depth `+0xE0` (dword 56)!
         if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+            && let Some(resource) = self.resolve_table_resource(true, 1, crate::rr::sources::filter_image() / 4)
         {
             crate::rr::note_hit_distance(resource);
+        }
+        // Fallback camera from screen probes temporal resolve (`34fb51b8`) when title denoisers skip.
+        if crate::rr::sources::camera()
+            && p.stages.iter().any(|s| s.shader.hash == crate::rr::sources::PROBES)
+        {
+            let words = self.probe_view_words(true, 1, crate::rr::sources::PROBES_VIEW / 4, 0, 120);
+            if !words.is_empty() {
+                crate::rr::sources::probes_view(&words);
+            }
+        }
+        // Fallback reflection hit distance + opaque/glass ray buffers from `6d7fe774`.
+        if (crate::rr::sources::hits() || crate::rr::sources::far() || crate::rr::sources::glass())
+            && p.stages.iter().any(|s| s.shader.hash == crate::rr::sources::TRACE)
+            && let Some(hit) = self.resolve_table_resource(true, 1, crate::rr::sources::TRACE_HIT / 4)
+        {
+            let path = p
+                .stages
+                .iter()
+                .flat_map(|s| s.translated().host.user_data.iter())
+                .find(|u| u.root == RootType::Constants && u.dword == crate::rr::sources::TRACE_PATH)
+                .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                    Some(Root::Constants) => self.root_constants[1]
+                        .get(usize::from(u.slot))
+                        .and_then(|c| c.get(u.dword as usize)),
+                    _ => None,
+                });
+            let rays = self.resolve_table_resource(true, 1, crate::rr::sources::TRACE_RAYS / 4);
+            crate::rr::sources::trace_path(path, hit, rays);
         }
     }
 

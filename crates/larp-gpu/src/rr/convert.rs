@@ -124,7 +124,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float hd = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        if ((flags & 4u) != 0u) {
+            hd = (hd < 0.0 || !isfinite(hd)) ? 65504.0 : min(hd, 65504.0);
+        } else {
+            hd = (hd < 0.0 || !isfinite(hd)) ? 0.0 : hd;
+        }
+        hit_out[id.xy] = hd;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -148,7 +154,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+    float roughness = saturate(((flags & 8u) != 0u) ? normal_texel[ROUGH_CHANNEL] : rough_in[id.xy][ROUGH_CHANNEL]);
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -521,9 +527,19 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
+fn constants(
+    render: [u32; 2],
+    view: Option<super::View>,
+    hit: bool,
+    reactive: bool,
+    hit_far: bool,
+    rough_shared: bool,
+) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let flags = u32::from(hit)
+        | (u32::from(reactive) << 1)
+        | (u32::from(hit_far) << 2)
+        | (u32::from(rough_shared) << 3);
     let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -557,7 +573,9 @@ pub(super) fn record(
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     let table = make_views(&host.device, &heap, slot, inputs, hit, color, &present);
-    let words = constants(render, view, hit.is_some(), color.is_some());
+    use windows::core::Interface;
+    let rough_shared = super::lean::pass() && inputs[2].texture.as_raw() == inputs[1].texture.as_raw();
+    let words = constants(render, view, hit.is_some(), color.is_some(), super::sources::far(), rough_shared);
     for tex in present.iter().flatten() {
         list.keep(*tex);
     }

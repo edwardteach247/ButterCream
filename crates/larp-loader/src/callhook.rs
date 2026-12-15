@@ -58,11 +58,13 @@ pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
 }
 
 /// The thunk: saves, calls `before`, restores, runs `replaced`, jumps to
-/// `resume`. Position independent. Preserves full 256-bit `ymm0..ymm5` so
-/// AVX2-compiled hooks never clobber live upper YMM halves in mid-function hooks.
+/// `resume`. Position independent. Dynamically aligns `rsp` to 16 bytes via
+/// `rbx` (`W8A-9`) so mid-function hooks where `rsp % 16 == 0` never fault on
+/// aligned vector instructions, while preserving full 256-bit `ymm0..ymm5`.
 fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
-    c.extend([0x48, 0x81, 0xEC, 0xE8, 0, 0, 0]); // sub rsp, 0xE8
+    c.extend([0x53, 0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0]); // push rbx; mov rbx, rsp; and rsp, -16
+    c.extend([0x48, 0x81, 0xEC, 0xE0, 0, 0, 0]); // sub rsp, 0xE0 (0x20 shadow + 6*0x20 ymm)
     for x in 0..6u8 {
         let off = 0x20u32 + 0x20 * u32::from(x);
         if off < 0x80 {
@@ -72,7 +74,7 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
             c.extend(off.to_le_bytes()); // vmovdqu [rsp+disp32], ymmN
         }
     }
-    c.extend([0x48, 0x8D, 0x8C, 0x24, 0xE8, 0, 0, 0]); // lea rcx, [rsp+0xE8]: the saved registers
+    c.extend([0x48, 0x8D, 0x4B, 0x08]); // lea rcx, [rbx+8]: the saved Regs
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
@@ -85,7 +87,7 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
             c.extend(off.to_le_bytes()); // vmovdqu ymmN, [rsp+disp32]
         }
     }
-    c.extend([0x48, 0x81, 0xC4, 0xE8, 0, 0, 0]); // add rsp, 0xE8
+    c.extend([0x48, 0x89, 0xDC, 0x5B]); // mov rsp, rbx; pop rbx
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
@@ -94,18 +96,17 @@ fn before_thunk(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
 }
 
 /// Thin integer-ABI thunk for verified integer-argument function boundaries
-/// (`rcx/rdx/r8/r9` only, no live `xmm0..xmm5` arguments). On Windows x64 ABI,
-/// `xmm0..xmm5` are caller-saved volatile registers, so skipping the 12x 256-bit
-/// `vmovdqu ymm0..ymm5` spills cuts hot call-hook latency dramatically while
-/// preserving exact 16-byte stack alignment (`8 pushes + sub rsp, 0x28` => 16n).
+/// (`rcx/rdx/r8/r9` only, no live `xmm0..xmm5` arguments). Dynamically aligns
+/// `rsp` to 16 bytes via `rbx` (`W8A-9`) so both entry and mid-function hooks stay safe.
 fn before_thunk_int(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
     let mut c = vec![0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53];
-    c.extend([0x48, 0x83, 0xEC, 0x28]); // sub rsp, 0x28 (0x20 shadow + 8 align)
-    c.extend([0x48, 0x8D, 0x4C, 0x24, 0x28]); // lea rcx, [rsp+0x28]: &Regs
+    c.extend([0x53, 0x48, 0x89, 0xE3, 0x48, 0x83, 0xE4, 0xF0]); // push rbx; mov rbx, rsp; and rsp, -16
+    c.extend([0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20 (shadow space)
+    c.extend([0x48, 0x8D, 0x4B, 0x08]); // lea rcx, [rbx+8]: &Regs
     c.extend([0x48, 0xB8]);
     c.extend((before as u64).to_le_bytes()); // mov rax, before
     c.extend([0xFF, 0xD0]); // call rax
-    c.extend([0x48, 0x83, 0xC4, 0x28]); // add rsp, 0x28
+    c.extend([0x48, 0x89, 0xDC, 0x5B]); // mov rsp, rbx; pop rbx
     c.extend([0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D]);
     c.extend(replaced);
     c.extend([0xFF, 0x25, 0, 0, 0, 0]); // jmp [rip]
@@ -114,28 +115,42 @@ fn before_thunk_int(before: usize, replaced: &[u8], resume: usize) -> Vec<u8> {
 }
 
 /// The stub a function returns to when a [`Before`] routine took its
-/// return ([`after_stub`]).
+/// return ([`after_stub`]). Dynamically aligns `rsp` via `rbx` (`W8A-9`).
 fn after_code(after: usize) -> Vec<u8> {
-    let mut c = vec![0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x40]; // sub rsp,8; push rax; sub rsp,0x40
+    let mut c = vec![
+        0x48, 0x83, 0xEC, 0x08, // sub rsp, 8 (slot for real return address)
+        0x50, // push rax
+        0x53, // push rbx
+        0x48, 0x89, 0xE3, // mov rbx, rsp ([rbx+0x10] = return slot)
+        0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        0x48, 0x83, 0xEC, 0x40, // sub rsp, 0x40 (0x20 shadow + 0x20 ymm0)
+    ];
     c.extend([0xC5, 0xFE, 0x7F, 0x44, 0x24, 0x20]); // vmovdqu [rsp+0x20], ymm0
-    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x54, 0x24, 0x48]); // mov rcx, rax; lea rdx, [rsp+0x48]
+    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x53, 0x10]); // mov rcx, rax; lea rdx, [rbx+0x10]
     c.extend([0x48, 0xB8]);
     c.extend((after as u64).to_le_bytes());
     c.extend([0xFF, 0xD0]); // call rax
     c.extend([0xC5, 0xFE, 0x6F, 0x44, 0x24, 0x20]); // vmovdqu ymm0, [rsp+0x20]
-    c.extend([0x48, 0x83, 0xC4, 0x40, 0x58, 0xC3]); // add rsp,0x40; pop rax; ret
+    c.extend([0x48, 0x89, 0xDC, 0x5B, 0x58, 0xC3]); // mov rsp, rbx; pop rbx; pop rax; ret
     c
 }
 
 /// Thin integer-return [`after_stub_int`] stub (no `ymm0` save/restore; for
-/// functions returning in `rax` or `void`). Maintains exact 16-byte alignment.
+/// functions returning in `rax` or `void`). Dynamically aligns `rsp` via `rbx` (`W8A-9`).
 fn after_code_int(after: usize) -> Vec<u8> {
-    let mut c = vec![0x48, 0x83, 0xEC, 0x08, 0x50, 0x48, 0x83, 0xEC, 0x20]; // sub rsp,8; push rax; sub rsp,0x20
-    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x54, 0x24, 0x28]); // mov rcx, rax; lea rdx, [rsp+0x28]
+    let mut c = vec![
+        0x48, 0x83, 0xEC, 0x08, // sub rsp, 8
+        0x50, // push rax
+        0x53, // push rbx
+        0x48, 0x89, 0xE3, // mov rbx, rsp ([rbx+0x10] = return slot)
+        0x48, 0x83, 0xE4, 0xF0, // and rsp, -16
+        0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20 (shadow)
+    ];
+    c.extend([0x48, 0x89, 0xC1, 0x48, 0x8D, 0x53, 0x10]); // mov rcx, rax; lea rdx, [rbx+0x10]
     c.extend([0x48, 0xB8]);
     c.extend((after as u64).to_le_bytes());
     c.extend([0xFF, 0xD0]); // call rax
-    c.extend([0x48, 0x83, 0xC4, 0x20, 0x58, 0xC3]); // add rsp,0x20; pop rax; ret
+    c.extend([0x48, 0x89, 0xDC, 0x5B, 0x58, 0xC3]); // mov rsp, rbx; pop rbx; pop rax; ret
     c
 }
 

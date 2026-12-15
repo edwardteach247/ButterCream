@@ -1466,7 +1466,20 @@ fn backoff_refusal(kind: RefusalKind) {
     });
     REFUSAL_SPIN_ACTIVE.set(true);
     if should_wait {
-        kind.wait_timeout(epoch, REFUSAL_BACKOFF);
+        // W8A-5 (#6659 + Mangrove VIr): Yield immediately on refusal streak instead of
+        // parking in a 1 ms condvar sleep (cuts 4.0 s streaming refusal stalls to ~0.07 s);
+        // `LARP_REFUSAL_PARK=1` opts back into condvar parking.
+        static REFUSAL_PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let park = *REFUSAL_PARK.get_or_init(|| {
+            std::env::var("LARP_REFUSAL_PARK")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        });
+        if park {
+            kind.wait_timeout(epoch, REFUSAL_BACKOFF);
+        } else {
+            std::thread::yield_now();
+        }
     }
 }
 

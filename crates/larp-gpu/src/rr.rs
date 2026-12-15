@@ -18,6 +18,9 @@
 mod convert;
 pub(crate) mod fsr_rr;
 pub(crate) mod gbuffer;
+pub(crate) mod lean;
+pub(crate) mod projection;
+pub(crate) mod sources;
 pub(crate) mod wronggpu;
 pub mod wronggpu_sr;
 
@@ -444,6 +447,8 @@ pub(crate) struct View {
     pub view_to_world: [[f32; 4]; 4],
     pub position: [f32; 3],
     pub scale: [f32; 2],
+    /// W8A-7 (`LARP_RR_PROJECTION=title`): unjittered title view-to-clip matrix (`block(16)`).
+    pub projection: Option<projection::Matrix>,
 }
 
 impl View {
@@ -454,6 +459,7 @@ impl View {
         let w = |i: usize| f32::from_bits(words[i]);
         let block = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| w(at + r * 4 + c))) };
         let (rotation, inverse) = (block(0), block(32));
+        let projection = projection::unjittered(block(16));
         let dot = |a: &[f32; 4], b: &[f32; 4]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         let rotation_rows = (0..3).all(|i| {
             (0..3).all(|j| (dot(&rotation[i], &rotation[j]) - f32::from(u8::from(i == j))).abs() < 1e-3) && rotation[i][3] == 0.0
@@ -474,7 +480,7 @@ impl View {
             world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        Some(View { world_to_view, view_to_world: inverse, position, scale, projection })
     }
 
     /// Builds a row-major, row-vector (`v' = v * M`) perspective projection matrix matching
@@ -530,11 +536,13 @@ pub(crate) fn note_view(words: &[u32]) {
         if !SAID.swap(true, Relaxed) {
             tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
+        sources::resolve_view(view);
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
     }
 }
 
 pub(crate) fn note_hit_distance(resource: usize) {
+    sources::filter_hit(resource);
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
 
@@ -561,10 +569,13 @@ fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    let mut v = if let Some((v, frame)) = *VIEW.lock().unwrap_or_else(|e| e.into_inner())
+        && fresh.contains(&frame)
+    {
+        v
+    } else {
+        sources::best_view(fresh)?
+    };
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -603,6 +614,7 @@ pub(crate) fn eval_succeeded() {
 
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    sources::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
@@ -709,13 +721,16 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
+    sources::evaluation();
     let mut hit_tex = None;
     if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && fresh.contains(&frame)
+        let hit_res = sources::best_hit(&fresh).or_else(|| {
+            let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+            noted.and_then(|(res, frame)| fresh.contains(&frame).then_some(res))
+        });
+        if let Some(res) = hit_res
             && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
+            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 34 | 41 | 54)
         {
             hit_tex = Some(tex);
         }
