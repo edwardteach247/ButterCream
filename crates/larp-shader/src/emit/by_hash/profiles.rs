@@ -56,19 +56,18 @@
     (0x3711fdad456538a1, OptProfile::RematOnly),                // ps 0.134 -> 0.121 ms (-0.013 ms, -9.7%)
     (0xea2eadde55090b27, OptProfile::RematOnly),                // ms paired with 3711fdad456538a1
 
-    // --- Loop 9 Tour-Explosion Verified WideLoads Winners (RTX 3080 Ti 1440p) ---
-    (0x660814153af43185, OptProfile::WideLoads),                // cs (cmpQ) 4.064 -> 3.433 ms/f (-0.631 ms, -9.6%/disp; #1 shader)
+    // --- Loop 9 + Loop 11 Tour-Explosion Verified WideLoads Winners (RTX 3080 Ti 1440p) ---
     (0x776d835da5ffa646, OptProfile::WideLoads),                // cs 0.341 -> 0.257 ms/f (-0.083 ms, -3.1%/disp)
-    (0x87df99711607dd60, OptProfile::WideLoads),                // cs 0.296 -> 0.271 ms/f (-0.024 ms, -8.2%/disp)
     (0xc7feccae4e01e454, OptProfile::WideLoads),                // cs 341.8 -> 328.9 us/disp (-3.8%)
-    (0x90fe2f65e9e589b5, OptProfile::WideLoads),                // cs (cmpQ) 0.384 -> 0.316 ms/f (-0.068 ms, -22.8%/disp)
     (0x8bbcbda6008eaa37, OptProfile::WideLoads),                // cs 0.660 -> 0.600 ms/f (-0.060 ms, -3.2%/disp)
     (0x0a2ea81ca59d6510, OptProfile::WideLoads),                // ms paired with 19acd330dacc8f32 (-12.1%/draw)
     (0x19acd330dacc8f32, OptProfile::WideLoads),                // ps 24.8 -> 21.8 us/draw (-12.1%)
 
-    // --- Loop 9 Verified Reg-Pressure Heavyweights (BalancedSinkRematWide) ---
-    (0xf8f50ab85e7b10bb, OptProfile::BalancedSinkRematWide),    // cs (cmpQ) 1.424 -> 1.302 ms/f (-0.122 ms, -7.9%/disp)
+    // --- Loop 9 + Loop 11 Verified Reg-Pressure Heavyweights (BalancedSinkRematWide / AggressiveSinkRematWide) ---
+    (0x660814153af43185, OptProfile::BalancedSinkRematWide),    // cs (cmpQ) #1 shader: 522.6 -> 439.6 us/st (-15.9% vs WideLoads, -0.207 ms/f)
+    (0xf8f50ab85e7b10bb, OptProfile::AggressiveSinkRematWide),  // cs (cmpQ) #2 shader: 1196 -> 1042..1091 us/st (-8.8%..-12.9% vs Balanced, -0.154 ms/f)
     (0xc9da71da40af2e28, OptProfile::BalancedSinkRematWide),    // cs (cmpQ) 0.615 -> 0.546 ms/f (-0.068 ms, -9.6%/disp)
+    (0x90fe2f65e9e589b5, OptProfile::AggressiveSinkRematWide),  // cs (cmpQ) 83.2 -> 54.2 us/st (-34.9% vs WideLoads, -0.074 ms/f)
     (0x7842e2ce8ccd9280, OptProfile::BalancedSinkRematWide),    // cs (cmpQ) 1368.1 -> 1173.2 us/disp (-14.2%)
     (0x481d8caa494c661c, OptProfile::BalancedSinkRematWide),    // cs 0.263 -> 0.225 ms/f (-0.038 ms, -14.4%/disp)
     (0x919d6cf07d39b9f8, OptProfile::BalancedSinkRematWide),    // cs 0.216 -> 0.182 ms/f (-0.034 ms, -21.5%/disp)
@@ -79,6 +78,8 @@
     (0xafa8b72f7a6e0236, OptProfile::BalancedSinkRematWide),    // ms paired with 5a85914b4dbf77fa (-3.9%/draw)
     (0x51143b3b48a006c2, OptProfile::BalancedSinkRematWide),    // ms paired with 5a85914b4dbf77fa (0.352 -> 0.322 ms, -4.3%/draw)
     (0xa76402b7158613cf, OptProfile::BalancedSinkRematWide),    // cs 0.224 -> 0.181 ms/f (-0.044 ms, -6.0%/disp)
+    (0x87df99711607dd60, OptProfile::AggressiveSinkRematWide),  // cs fog gather class 19: 974.6 -> 799.2 us/st (-18.0% vs WideLoads, -0.087 ms/f)
+    (0x915ed81ea580a276, OptProfile::BalancedSinkRematWide),    // cs fog gather class 3: 605.4 -> 522.9 us/st (-13.6% vs Auto, -0.028 ms/f)
     (0xb8ca32a6899b87fb, OptProfile::BalancedSinkRematWide),    // ps coastal/city G-buffer (59.8 -> 52.8 us, -11.7%/draw)
 
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
