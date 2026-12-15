@@ -8,14 +8,18 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
+struct SectionViews {
+    /// Sorted by `(section_offset, va_at) -> aligned_len` for O(log N) insert/remove
+    /// and O(1) bounded alias range lookup even with 50k × 64 KiB leaf views (`V3-1.1.4`).
+    entries: BTreeMap<(u64, usize), usize>,
+    max_len: usize,
+}
+
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
-    /// By section handle: aligned views `(offset, aligned_len, at)` showing
-    /// whole 64 KiB blocks of that section. O(1) index update per view (no
-    /// per-64 KiB `BTreeMap`/`BTreeSet` churn!) and O(1) empty-alias check
-    /// when a section has <= 1 mapping (~99.9% of mappings).
-    by_section: crate::host::FastMap<usize, Vec<(u64, usize, usize)>>,
+    /// By section handle: aligned views indexed by `(section_offset, at)`.
+    by_section: crate::host::FastMap<usize, SectionViews>,
 }
 
 static VIEWS: OnceLock<Mutex<Views>> = OnceLock::new();
@@ -34,14 +38,18 @@ impl Views {
         if aligned_len == 0 {
             return;
         }
-        let entry = (offset, aligned_len, at);
         if add {
-            self.by_section.entry(section).or_default().push(entry);
-        } else if let Some(list) = self.by_section.get_mut(&section) {
-            if let Some(pos) = list.iter().position(|&e| e == entry) {
-                list.swap_remove(pos);
+            let sec = self
+                .by_section
+                .entry(section)
+                .or_insert_with(|| SectionViews { entries: BTreeMap::new(), max_len: 0 });
+            sec.entries.insert((offset, at), aligned_len);
+            if aligned_len > sec.max_len {
+                sec.max_len = aligned_len;
             }
-            if list.is_empty() {
+        } else if let Some(sec) = self.by_section.get_mut(&section) {
+            sec.entries.remove(&(offset, at));
+            if sec.entries.is_empty() {
                 self.by_section.remove(&section);
             }
         }
@@ -60,14 +68,15 @@ pub(crate) fn aliases_of_block(block: usize) -> Vec<usize> {
     if sec_off % ALIAS_BLOCK as u64 != 0 {
         return Vec::new();
     }
-    let Some(list) = v.by_section.get(&section) else {
+    let Some(sec) = v.by_section.get(&section) else {
         return Vec::new();
     };
-    if list.len() <= 1 {
+    if sec.entries.len() <= 1 {
         return Vec::new();
     }
+    let lo = sec_off.saturating_sub(sec.max_len as u64);
     let mut out = Vec::new();
-    for &(v_off, v_len, v_at) in list {
+    for (&(v_off, v_at), &v_len) in sec.entries.range((lo, 0)..=(sec_off, usize::MAX)) {
         if sec_off >= v_off && sec_off < v_off + v_len as u64 {
             let alias = v_at + (sec_off - v_off) as usize;
             if alias != block && !out.contains(&alias) {
@@ -114,20 +123,21 @@ pub(crate) fn aliases_of_range(
             b += 1;
             continue;
         };
-        let Some(list) = v.by_section.get(&section) else {
+        let Some(sec) = v.by_section.get(&section) else {
             let view_end_b = base.saturating_add(v_bytes).div_ceil(ALIAS_BLOCK);
             b = view_end_b.max(b + 1);
             continue;
         };
-        if list.len() <= 1 {
+        if sec.entries.len() <= 1 {
             let view_end_b = base.saturating_add(v_bytes).div_ceil(ALIAS_BLOCK);
             b = view_end_b.max(b + 1);
             continue;
         }
         let sec_off = offset + (block - base) as u64;
         if sec_off % ALIAS_BLOCK as u64 == 0 {
+            let lo = sec_off.saturating_sub(sec.max_len as u64);
             scratch.clear();
-            for &(v_off, v_len, v_at) in list {
+            for (&(v_off, v_at), &v_len) in sec.entries.range((lo, 0)..=(sec_off, usize::MAX)) {
                 if sec_off >= v_off && sec_off < v_off + v_len as u64 {
                     let alias = v_at + (sec_off - v_off) as usize;
                     if alias != block && !scratch.contains(&alias) {

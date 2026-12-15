@@ -636,6 +636,40 @@ pub(crate) fn view_slot_returning(handle: u64) {
     }
 }
 
+/// V3-1.1.9: Batched variant of [`view_slot_returning`] for `slotfree::finish_push`
+/// grouping up to 512 returning slots per host heap into a single `CopyDescriptors`
+/// call from the static 512-slot CPU null-SRV block.
+pub(crate) fn view_slots_returning(handles: &[u64]) {
+    if handles.len() <= 1 {
+        for &h in handles {
+            view_slot_returning(h);
+        }
+        return;
+    }
+    let mut groups: Vec<(&'static host::HostHeap, Vec<(u32, u64)>)> = Vec::new();
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if !host.keeps(index) {
+            continue;
+        }
+        if let Some((_, list)) = groups.iter_mut().find(|(h, _)| std::ptr::eq(*h, host)) {
+            list.push((index, handle));
+        } else {
+            groups.push((host, vec![(index, handle)]));
+        }
+    }
+    for (host, entries) in groups {
+        for fallback in host.return_null_slots_batch(&entries) {
+            mirror_now(fallback);
+        }
+    }
+}
+
 /// Makes the host slot for the record at `handle` again, whatever it was
 /// made from (`crate::rt`: a structure view whose top level was built
 /// since; a submission's drain: a slot that shows a loaded handle whose

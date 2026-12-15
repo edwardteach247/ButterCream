@@ -339,7 +339,7 @@ fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
     }
 }
 

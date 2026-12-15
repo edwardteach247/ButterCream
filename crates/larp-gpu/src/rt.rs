@@ -5012,13 +5012,14 @@ fn describe_words(w: [u32; 14], stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// `LARP_RT_FAST_TRACE` (default `static+tlas`): rewrite `PREFER_FAST_BUILD` (`0x8`) ->
+/// `LARP_RT_FAST_TRACE` (default `static+tlas` on `> 12 GiB` VRAM GPUs, `static-blas` on
+/// `<= 12 GiB` GPUs per V3-1.1.7 Bucket 3 triage): rewrite `PREFER_FAST_BUILD` (`0x8`) ->
 /// `PREFER_FAST_TRACE` (`0x4`) for ray-tracing acceleration structures:
 /// - `0` / `off`: leave the title's flags unchanged;
 /// - `blas` / `static` / `static-blas`: static (non-`ALLOW_UPDATE`) BLASes only,
 ///   keeping per-frame TLAS rebuilds on `PREFER_FAST_BUILD`;
-/// - `1` / `tlas` / `static+tlas` (default): static BLASes + TLAS (hides high-SAH TLAS
-///   rebuild on the async compute queue while cutting Downtown/water RT ray traversal);
+/// - `1` / `tlas` / `static+tlas`: static BLASes + TLAS (hides high-SAH TLAS rebuild on
+///   async compute queue while cutting Downtown/water RT traversal on 16-32 GB GPUs);
 /// - `2` / `all`: every acceleration structure build.
 /// Applied in [`host_inputs`] so prebuild and build sizes always match.
 fn rt_fast_trace_mode() -> u8 {
@@ -5027,8 +5028,15 @@ fn rt_fast_trace_mode() -> u8 {
         let mode = match std::env::var("LARP_RT_FAST_TRACE").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("0" | "off" | "false" | "no") => 0,
             Some("blas" | "static" | "static-blas") => 1,
+            Some("1" | "tlas" | "static+tlas") => 2,
             Some("2" | "all") => 3,
-            _ => 2,
+            _ => {
+                if crate::cardmem::mid_or_low_vram() {
+                    1
+                } else {
+                    2
+                }
+            }
         };
         if mode != 0 {
             let label = match mode {
@@ -5038,6 +5046,7 @@ fn rt_fast_trace_mode() -> u8 {
             };
             tracing::info!(
                 mode = label,
+                mid_or_low_vram = crate::cardmem::mid_or_low_vram(),
                 "host ray tracing: PREFER_FAST_TRACE enabled (LARP_RT_FAST_TRACE)"
             );
         }
@@ -6245,6 +6254,17 @@ fn record_jobs(
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
                 Some((_, range)) if need > range => {
+                    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", job.dest),
+                            top = job.top,
+                            need,
+                            range,
+                            updating,
+                            "host ray tracing: build scratch exceeds title buffer, refused (C_SCRATCH_SHORT)"
+                        );
+                    }
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;

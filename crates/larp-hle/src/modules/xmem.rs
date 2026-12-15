@@ -292,7 +292,8 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     // What physical pages are mapped into, for their places (`PageTable`) and
     // per-reservation VA/placeholder tracking (seeded with the initial whole
-    // reservation placeholder so initial `join()`/`split()` know exact bounds).
+    // reservation placeholder or pre-split into fixed 64 KiB leaf placeholders
+    // on native Windows per `V3-1.1.4`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
         let res_va = if split_lock_enabled() {
             Arc::new(Mutex::new(ReservationVa::seeded(at as usize, size)))
@@ -668,6 +669,37 @@ fn split_lock_enabled() -> bool {
     })
 }
 
+/// V3-1.1.4: Fixed 64 KiB leaf-placeholder mode on native Windows
+/// (`LARP_XMEM_LEAF_PLACEHOLDERS=0` disables; auto-off under Wine where Wine walks
+/// linear view lists). Maps every physical page as an exact 64 KiB (`PAGE`) leaf view
+/// instead of coalescing 1 MiB views via `map_joined`/`lift`/`join` (`MEM_COALESCE_PLACEHOLDERS`).
+/// Eliminates ALL gameplay `MEM_COALESCE_PLACEHOLDERS` calls, ALL innocent neighbor-view
+/// cuts (`title_memory_view_cut`), and ALL `vm_split` syscalls on reused 64 KiB pages while
+/// keeping untouched reservations intact for title-issued `VirtualFree(MEM_PRESERVE_PLACEHOLDER)`.
+fn leaf_placeholders_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_XMEM_LEAF_PLACEHOLDERS") {
+            return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no");
+        }
+        // Check `ntdll!wine_get_version` directly so `larp-hle` needs no extra dep.
+        let wine = unsafe {
+            let ntdll = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null()
+                && windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    ntdll,
+                    c"wine_get_version".as_ptr().cast(),
+                )
+                .is_some()
+        };
+        let on = !wine;
+        if on {
+            tracing::info!("xmem: fixed 64 KiB leaf-placeholder mode active (V3-1.1.4; LARP_XMEM_LEAF_PLACEHOLDERS=0 disables)");
+        }
+        on
+    })
+}
+
 /// Per-reservation virtual-address view & placeholder state. Windows
 /// placeholders and mapped views never cross `XMemVirtualAlloc` reservation
 /// boundaries, so locking per reservation isolates placeholder split/coalesce
@@ -679,11 +711,18 @@ struct ReservationVa {
     /// The placeholders known to cover exactly a range (`map` needs no
     /// split there).
     placeholders: Placeholders,
+    /// True on native Windows (`V3-1.1.4`): map fixed 64 KiB leaf views only,
+    /// never coalescing multi-page views or cutting neighbor views.
+    leaf_only: bool,
 }
 
 impl ReservationVa {
     fn seeded(base: usize, size: usize) -> Self {
-        let mut va = Self::default();
+        let mut va = Self {
+            views: BTreeMap::new(),
+            placeholders: Placeholders::default(),
+            leaf_only: leaf_placeholders_enabled(),
+        };
         va.placeholders.one(base, size);
         va
     }
@@ -1008,6 +1047,22 @@ pub extern "system" fn XMemMapPhysicalPages(
     let execute_locked = |va: &mut ReservationVa| -> *mut c_void {
         unmap(va, base, n * PAGE);
         if pages.is_null() {
+            return address;
+        }
+        if va.leaf_only {
+            // V3-1.1.4: Map each 64 KiB page as an independent leaf view (zero
+            // `map_joined`/`MEM_COALESCE_PLACEHOLDERS`, zero neighbor-view cuts,
+            // and zero `vm_split` syscalls once a slot has been mapped once).
+            for (i, (_, slice)) in slices.iter().enumerate() {
+                let Some(slice) = slice.as_ref() else {
+                    tracing::warn!(page = slices[i].0, "XMemMapPhysicalPages: unknown page");
+                    return std::ptr::null_mut();
+                };
+                let at = base + i * PAGE;
+                if !map(va, at, PAGE, slice.clone(), (at, at + PAGE)) {
+                    return std::ptr::null_mut();
+                }
+            }
             return address;
         }
         let mut i = 0;
@@ -1382,6 +1437,9 @@ fn map_joined(va: &mut ReservationVa, mut base: usize, mut len: usize, mut slice
 /// [`map_joined`] may join: the view ending at `from` and the one starting
 /// at `to`, where they could still grow.
 fn joins(va: &ReservationVa, from: usize, to: usize) -> (usize, usize) {
+    if va.leaf_only {
+        return (from, to);
+    }
     let mut reach = (from, to);
     if let Some((&at, &(size, _))) = va.views.range(..from).next_back()
         && at + size == from

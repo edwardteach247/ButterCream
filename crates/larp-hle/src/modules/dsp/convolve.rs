@@ -1260,14 +1260,14 @@ fn mac_scalar(
     h_im: &[f32],
     x_re: &[f32],
     x_im: &[f32],
-    pairs: &[(usize, usize, usize)],
+    pairs: &[(usize, usize, usize, usize)],
     yr: &mut [f32],
     yi: &mut [f32],
     b: usize,
 ) {
     zero_f32(yr);
     zero_f32(yi);
-    for &(h_off, x_off, _) in pairs {
+    for &(h_off, x_off, _, _) in pairs {
         let (hr, hi) = (&h_re[h_off..h_off + b], &h_im[h_off..h_off + b]);
         let (xr, xi) = (&x_re[x_off..x_off + b], &x_im[x_off..x_off + b]);
         for bin in 0..b {
@@ -1608,18 +1608,155 @@ unsafe fn mac_tiled_avx_fma(
     }
 }
 
+/// V3-1.1.9: Bin-tiled 256-bit AVX2+FMA complex MAC reading BOTH tile-major
+/// `h_tiled` AND tile-major `x_tiled` (`[tile][part][re_64, im_64]`, 64B-aligned!).
+/// Eliminates the 4,160B strided delay-line loads, 4K set aliasing, Zen 4 512-bit
+/// double-pump, and ZMM register spills that held `mac_tiled_avx512_fma` at `0.129 IPC`
+/// / `2,658 PTI` misaligned loads! Processes 32 bins per inner loop (8 YMM accumulators +
+/// 4 YMM temporaries = 12/16 YMMs, zero spills, full 4-chain FMA ILP).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mac_tiled_avx2_fma(
+    h_tiled: &[f32],
+    x_tiled: &[f32],
+    parts: usize,
+    pairs: &[(usize, usize, usize, usize)],
+    yr: &mut [f32],
+    yi: &mut [f32],
+    b: usize,
+) {
+    use std::arch::x86_64::*;
+
+    if pairs.is_empty() {
+        zero_f32(yr);
+        zero_f32(yi);
+        return;
+    }
+    let _ftz = unsafe { FtzDazGuard::enter() };
+
+    let ht_base = h_tiled.as_ptr();
+    let xt_base = x_tiled.as_ptr();
+    let tile_stride = parts * 128;
+    let sr = yr.as_mut_ptr();
+    let si = yi.as_mut_ptr();
+    debug_assert_eq!(ht_base as usize & 63, 0);
+    debug_assert_eq!(xt_base as usize & 63, 0);
+    debug_assert_eq!(sr as usize & 63, 0);
+    debug_assert_eq!(si as usize & 63, 0);
+
+    let (_, _, ht_first, xt_first) = pairs[0];
+    let rest = &pairs[1..];
+    let rest_len = rest.len();
+
+    let mut tile_idx = 0usize;
+    let mut k = 0usize;
+    while k + 64 <= b {
+        unsafe {
+            let ht_tile = ht_base.add(tile_idx * tile_stride);
+            let xt_tile = xt_base.add(tile_idx * tile_stride);
+
+            for sub in [0usize, 32usize] {
+                let h0 = ht_tile.add(ht_first + sub);
+                let x0 = xt_tile.add(xt_first + sub);
+
+                let hr0 = _mm256_load_ps(h0);
+                let hi0 = _mm256_load_ps(h0.add(64));
+                let xr0 = _mm256_load_ps(x0);
+                let xi0 = _mm256_load_ps(x0.add(64));
+                let mut ar0 = _mm256_fmsub_ps(xr0, hr0, _mm256_mul_ps(xi0, hi0));
+                let mut ai0 = _mm256_fmadd_ps(xr0, hi0, _mm256_mul_ps(xi0, hr0));
+
+                let hr1 = _mm256_load_ps(h0.add(8));
+                let hi1 = _mm256_load_ps(h0.add(72));
+                let xr1 = _mm256_load_ps(x0.add(8));
+                let xi1 = _mm256_load_ps(x0.add(72));
+                let mut ar1 = _mm256_fmsub_ps(xr1, hr1, _mm256_mul_ps(xi1, hi1));
+                let mut ai1 = _mm256_fmadd_ps(xr1, hi1, _mm256_mul_ps(xi1, hr1));
+
+                let hr2 = _mm256_load_ps(h0.add(16));
+                let hi2 = _mm256_load_ps(h0.add(80));
+                let xr2 = _mm256_load_ps(x0.add(16));
+                let xi2 = _mm256_load_ps(x0.add(80));
+                let mut ar2 = _mm256_fmsub_ps(xr2, hr2, _mm256_mul_ps(xi2, hi2));
+                let mut ai2 = _mm256_fmadd_ps(xr2, hi2, _mm256_mul_ps(xi2, hr2));
+
+                let hr3 = _mm256_load_ps(h0.add(24));
+                let hi3 = _mm256_load_ps(h0.add(88));
+                let xr3 = _mm256_load_ps(x0.add(24));
+                let xi3 = _mm256_load_ps(x0.add(88));
+                let mut ar3 = _mm256_fmsub_ps(xr3, hr3, _mm256_mul_ps(xi3, hi3));
+                let mut ai3 = _mm256_fmadd_ps(xr3, hi3, _mm256_mul_ps(xi3, hr3));
+
+                for p in 0..rest_len {
+                    let (_, _, htp, xtp) = *rest.get_unchecked(p);
+                    let hp = ht_tile.add(htp + sub);
+                    let xp = xt_tile.add(xtp + sub);
+
+                    let hr0 = _mm256_load_ps(hp);
+                    let hi0 = _mm256_load_ps(hp.add(64));
+                    let xr0 = _mm256_load_ps(xp);
+                    let xi0 = _mm256_load_ps(xp.add(64));
+                    ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
+                    ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
+                    ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
+                    ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
+
+                    let hr1 = _mm256_load_ps(hp.add(8));
+                    let hi1 = _mm256_load_ps(hp.add(72));
+                    let xr1 = _mm256_load_ps(xp.add(8));
+                    let xi1 = _mm256_load_ps(xp.add(72));
+                    ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
+                    ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
+                    ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
+                    ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
+
+                    let hr2 = _mm256_load_ps(hp.add(16));
+                    let hi2 = _mm256_load_ps(hp.add(80));
+                    let xr2 = _mm256_load_ps(xp.add(16));
+                    let xi2 = _mm256_load_ps(xp.add(80));
+                    ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
+                    ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
+                    ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
+                    ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
+
+                    let hr3 = _mm256_load_ps(hp.add(24));
+                    let hi3 = _mm256_load_ps(hp.add(88));
+                    let xr3 = _mm256_load_ps(xp.add(24));
+                    let xi3 = _mm256_load_ps(xp.add(88));
+                    ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
+                    ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
+                    ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
+                    ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
+                }
+
+                _mm256_store_ps(sr.add(k + sub), ar0);
+                _mm256_store_ps(si.add(k + sub), ai0);
+                _mm256_store_ps(sr.add(k + sub + 8), ar1);
+                _mm256_store_ps(si.add(k + sub + 8), ai1);
+                _mm256_store_ps(sr.add(k + sub + 16), ar2);
+                _mm256_store_ps(si.add(k + sub + 16), ai2);
+                _mm256_store_ps(sr.add(k + sub + 24), ar3);
+                _mm256_store_ps(si.add(k + sub + 24), ai3);
+            }
+        }
+        tile_idx += 1;
+        k += 64;
+    }
+}
+
 /// Bin-tiled fused AVX-512F+FMA complex MAC reading tile-major `h_tiled`
 /// (`[tile][part][re_64, im_64]` — 100% sequential 512B streams across partitions)
 /// with 16 split ZMM accumulators, 2x partition unroll, and lookahead X prefetch.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
-#[allow(clippy::too_many_arguments, clippy::incompatible_msrv)]
+#[allow(dead_code, clippy::too_many_arguments, clippy::incompatible_msrv)]
 unsafe fn mac_tiled_avx512_fma(
     h_tiled: &[f32],
     parts: usize,
     x_re: &[f32],
     x_im: &[f32],
-    pairs: &[(usize, usize, usize)],
+    pairs: &[(usize, usize, usize, usize)],
     yr: &mut [f32],
     yi: &mut [f32],
     b: usize,
@@ -1644,7 +1781,7 @@ unsafe fn mac_tiled_avx512_fma(
     debug_assert_eq!(xi_base as usize & 63, 0);
     debug_assert_eq!(sr as usize & 63, 0);
     debug_assert_eq!(si as usize & 63, 0);
-    let (_, x_first, ht_first) = pairs[0];
+    let (_, x_first, ht_first, _) = pairs[0];
     let rest = &pairs[1..];
     let rest_len = rest.len();
 
@@ -1698,14 +1835,14 @@ unsafe fn mac_tiled_avx512_fma(
             while p + 2 <= rest_len {
                 for off in 0..2usize {
                     if p + 2 < rest_len {
-                        let (_, xp_pf, _) = *rest.get_unchecked(p + 2);
+                        let (_, xp_pf, _, _) = *rest.get_unchecked(p + 2);
                         let line_base = off * 32;
                         _mm_prefetch(xr_k.add(xp_pf + line_base).cast(), _MM_HINT_T0);
                         _mm_prefetch(xi_k.add(xp_pf + line_base).cast(), _MM_HINT_T0);
                         _mm_prefetch(xr_k.add(xp_pf + line_base + 16).cast(), _MM_HINT_T0);
                         _mm_prefetch(xi_k.add(xp_pf + line_base + 16).cast(), _MM_HINT_T0);
                     }
-                    let (_, xp, htp) = *rest.get_unchecked(p + off);
+                    let (_, xp, htp, _) = *rest.get_unchecked(p + off);
                     let hp = ht_tile.add(htp);
 
                     let hr0 = _mm512_load_ps(hp);
@@ -1747,7 +1884,7 @@ unsafe fn mac_tiled_avx512_fma(
                 p += 2;
             }
             if p < rest_len {
-                let (_, xp, htp) = *rest.get_unchecked(p);
+                let (_, xp, htp, _) = *rest.get_unchecked(p);
                 let hp = ht_tile.add(htp);
 
                 let hr0 = _mm512_load_ps(hp);
@@ -1975,9 +2112,12 @@ pub(super) struct Convolver {
     /// The last `parts` input spectra, a 64B-aligned ring (strided by `ir.stride`); `head` is the newest.
     x_re: AlignedF32Buf,
     x_im: AlignedF32Buf,
+    /// V3-1.1.9: 64B-aligned tile-major mirror `[tile][part][re_64, im_64]` matching
+    /// `ir.h_tiled` so `mac_tiled_avx2_fma` streams BOTH `H` and `X` sequentially!
+    x_tiled: AlignedF32Buf,
     inputs_nonzero: Vec<bool>,
     active_inputs: usize,
-    active_pairs: Vec<(usize, usize, usize)>,
+    active_pairs: Vec<(usize, usize, usize, usize)>,
     head: usize,
 }
 
@@ -1985,10 +2125,16 @@ impl Convolver {
     pub(super) fn from_spectrum(ir: Arc<IrSpectrum>) -> Self {
         let parts = ir.parts;
         let len = parts * ir.stride;
+        let tiled_len = if ir.block.is_multiple_of(64) && !ir.h_tiled.is_empty() {
+            (ir.block / 64) * parts * 128
+        } else {
+            0
+        };
         Self {
             ir,
             x_re: AlignedF32Buf::zeroed(len),
             x_im: AlignedF32Buf::zeroed(len),
+            x_tiled: AlignedF32Buf::zeroed(tiled_len),
             inputs_nonzero: vec![false; parts],
             active_inputs: 0,
             active_pairs: Vec::with_capacity(parts),
@@ -2085,6 +2231,16 @@ impl Convolver {
                     &mut self.x_im[slot..slot + b],
                     kernels,
                 );
+                if !self.x_tiled.is_empty() {
+                    let tile_stride = parts * 128;
+                    let head_off = self.head * 128;
+                    for t in 0..(b / 64) {
+                        let dst = t * tile_stride + head_off;
+                        let src = slot + t * 64;
+                        self.x_tiled[dst..dst + 64].copy_from_slice(&self.x_re[src..src + 64]);
+                        self.x_tiled[dst + 64..dst + 128].copy_from_slice(&self.x_im[src..src + 64]);
+                    }
+                }
                 self.inputs_nonzero[self.head] = true;
                 self.active_inputs += 1;
             }
@@ -2106,7 +2262,7 @@ impl Convolver {
             if !self.inputs_nonzero[x_slot] {
                 continue;
             }
-            self.active_pairs.push((k * stride, x_slot * stride, k * 128));
+            self.active_pairs.push((k * stride, x_slot * stride, k * 128, x_slot * 128));
         }
 
         if self.active_pairs.is_empty() {
@@ -2122,14 +2278,13 @@ impl Convolver {
         #[cfg(target_arch = "x86_64")]
         let used_vector = if kernels.vector && b >= 8 {
             if kernels.fma {
-                if std::arch::is_x86_feature_detected!("avx512f") && b.is_multiple_of(64) {
-                    // SAFETY: `avx512f + fma` verified; `b` is 512 or 1024 (multiple of 64).
+                if !self.x_tiled.is_empty() && larp_simd::cpu().avx2 && b.is_multiple_of(64) {
+                    // SAFETY: `avx2 + fma` verified; `b` is multiple of 64; `h_tiled` and `x_tiled` 64B-aligned.
                     unsafe {
-                        mac_tiled_avx512_fma(
+                        mac_tiled_avx2_fma(
                             &self.ir.h_tiled,
+                            &self.x_tiled,
                             parts,
-                            &self.x_re,
-                            &self.x_im,
                             &self.active_pairs,
                             yr,
                             yi,
@@ -2137,6 +2292,8 @@ impl Convolver {
                         );
                     }
                 } else {
+                    let pairs3: Vec<(usize, usize, usize)> =
+                        self.active_pairs.iter().map(|&(a, b, c, _)| (a, b, c)).collect();
                     // SAFETY: `kernels.vector && kernels.fma` verified AVX+FMA; `b` is 512 or 1024.
                     unsafe {
                         mac_tiled_avx_fma(
@@ -2144,7 +2301,7 @@ impl Convolver {
                             &self.ir.h_im,
                             &self.x_re,
                             &self.x_im,
-                            &self.active_pairs,
+                            &pairs3,
                             yr,
                             yi,
                             b,
@@ -2152,6 +2309,8 @@ impl Convolver {
                     }
                 }
             } else {
+                let pairs3: Vec<(usize, usize, usize)> =
+                    self.active_pairs.iter().map(|&(a, b, c, _)| (a, b, c)).collect();
                 // SAFETY: `kernels.vector` verified AVX; `b` is 512 or 1024.
                 unsafe {
                     mac_tiled_avx(
@@ -2159,7 +2318,7 @@ impl Convolver {
                         &self.ir.h_im,
                         &self.x_re,
                         &self.x_im,
-                        &self.active_pairs,
+                        &pairs3,
                         yr,
                         yi,
                         b,

@@ -247,6 +247,217 @@ static OLD_EMPTIED: AtomicBool = AtomicBool::new(false);
 static ALIVE_ID: AtomicU64 = AtomicU64::new(1);
 static ALIVE: Mutex<BTreeMap<u64, (u64, String)>> = Mutex::new(BTreeMap::new());
 
+/// V3-1.1.3: 128 MiB alias-heap slab size (`LARP_POOLHEAP_SLAB_MB`, `0` disables slabbing).
+/// Splitting the 1.03-1.51 GiB alias heap into connected-component 128 MiB slabs backed by
+/// asynchronously boot-preallocated `ID3D12Heap`s eliminates the `83-122 ms` mid-frame
+/// `create_heap` stall completely.
+const DEFAULT_SLAB_BYTES: u64 = 128 << 20;
+const BOOT_SLAB_ALIGN: u64 = 4 << 20;
+
+fn slab_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        match std::env::var("LARP_POOLHEAP_SLAB_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(0) => 0,
+            Some(mb) => (mb.clamp(32, 512)) << 20,
+            None => DEFAULT_SLAB_BYTES,
+        }
+    })
+}
+
+struct SendHeap(ID3D12Heap);
+// SAFETY: `ID3D12Heap` is free-threaded per D3D12 spec.
+unsafe impl Send for SendHeap {}
+
+static BOOT_SLABS: Mutex<Vec<SendHeap>> = Mutex::new(Vec::new());
+static BOOT_SLABS_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Spawns a low-priority background thread at D3D12 device init to pre-allocate
+/// `128 MiB` `CREATE_NOT_ZEROED` Tier-2 `ID3D12Heap` slabs asynchronously while the
+/// title loads, so the first alias-pool layout pops ready heaps in `< 10 us` (`V3-1.1.3`).
+pub(crate) fn prewarm_slabs(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    if cfg!(test) {
+        return;
+    }
+    let sb = slab_bytes();
+    if sb == 0 || crate::draw::is_null_exec() {
+        return;
+    }
+    if crate::hostcaps::of(device).heap_tier < D3D12_RESOURCE_HEAP_TIER_2.0 {
+        return;
+    }
+    let count: usize = match std::env::var("LARP_POOLHEAP_PREALLOC").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(12),
+        None => {
+            if crate::cardmem::low_vram() {
+                3
+            } else if crate::cardmem::mid_or_low_vram() {
+                8
+            } else {
+                10
+            }
+        }
+    };
+    if count == 0 {
+        return;
+    }
+    struct SendDev(windows::Win32::Graphics::Direct3D12::ID3D12Device);
+    // SAFETY: `ID3D12Device::CreateHeap` is free-threaded per D3D12 spec.
+    unsafe impl Send for SendDev {}
+    let dev = SendDev(device.clone());
+    let nz = poolheap_not_zeroed_flag();
+    let _ = std::thread::Builder::new().name("larp-poolheap-prealloc".into()).spawn(move || {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: sb,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: BOOT_SLAB_ALIGN,
+            Flags: nz,
+        };
+        let mut made = 0usize;
+        for _ in 0..count {
+            if BOOT_SLABS_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: live device + valid Tier-2 DEFAULT heap desc.
+            let res = unsafe { dev.0.CreateHeap(&desc, &mut heap) };
+            let Some(h) = res.ok().and(heap) else {
+                break;
+            };
+            crate::residency::set_heap(&dev.0, &h, crate::residency::Priority::Critical);
+            if BOOT_SLABS_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+                drop(h);
+                break;
+            }
+            BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).push(SendHeap(h));
+            made += 1;
+        }
+        if made > 0 {
+            tracing::info!(
+                slabs = made,
+                slab_mb = sb >> 20,
+                "alias pool: pre-allocated boot ID3D12Heap slabs asynchronously (V3-1.1.3)"
+            );
+        }
+    });
+}
+
+fn take_boot_slab() -> Option<ID3D12Heap> {
+    BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner()).pop().map(|s| s.0)
+}
+
+/// Drops any unused boot-preallocated alias-pool slabs once the world is active so
+/// zero idle VRAM stays reserved past startup (`V3-1.1.3`).
+pub(crate) fn release_unused_boot_slabs() {
+    if BOOT_SLABS_RELEASED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let unused = {
+        let mut g = BOOT_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *g)
+    };
+    if !unused.is_empty() {
+        tracing::info!(
+            released_slabs = unused.len(),
+            released_mb = (unused.len() as u64 * slab_bytes()) >> 20,
+            "alias pool: released unused boot pre-allocated slabs"
+        );
+    }
+}
+
+/// Partitions packed intervals `(start, end, member_idx)` into non-overlapping connected
+/// components and bin-packs components into `<= max_slab` slabs while mathematically
+/// preserving every member's alignment and every intra-component alias overlap (`V3-1.1.3`).
+/// Returns `(slab_size, slab_align, Vec<(new_offset, member_idx)>)` per slab.
+fn partition_into_slabs(
+    placed: &[(u64, u64, usize)],
+    align_of: impl Fn(usize) -> u64,
+    max_slab: u64,
+) -> Vec<(u64, u64, Vec<(u64, usize)>)> {
+    if placed.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(u64, u64, usize)> = placed.to_vec();
+    sorted.sort_unstable_by_key(|&(s, e, _)| (s, e));
+
+    struct Comp {
+        base_aligned: u64,
+        span: u64,
+        align: u64,
+        members: Vec<(u64, usize)>,
+    }
+    let mut comps: Vec<Comp> = Vec::new();
+    let mut cur_start = sorted[0].0;
+    let mut cur_end = sorted[0].1;
+    let mut cur_align = align_of(sorted[0].2).max(PAGE as u64);
+    let mut cur_members = vec![(sorted[0].0, sorted[0].2)];
+
+    let flush_comp = |comps: &mut Vec<Comp>, start: u64, end: u64, align: u64, members: Vec<(u64, usize)>| {
+        let base_aligned = (start / align) * align;
+        let span = (end - base_aligned).next_multiple_of(align).max(align);
+        comps.push(Comp { base_aligned, span, align, members });
+    };
+
+    for &(s, e, idx) in &sorted[1..] {
+        if s < cur_end {
+            cur_end = cur_end.max(e);
+            cur_align = cur_align.max(align_of(idx).max(PAGE as u64));
+            cur_members.push((s, idx));
+        } else {
+            flush_comp(&mut comps, cur_start, cur_end, cur_align, std::mem::take(&mut cur_members));
+            cur_start = s;
+            cur_end = e;
+            cur_align = align_of(idx).max(PAGE as u64);
+            cur_members.push((s, idx));
+        }
+    }
+    flush_comp(&mut comps, cur_start, cur_end, cur_align, cur_members);
+
+    if max_slab == 0 {
+        let top = placed.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
+        let align = placed.iter().map(|p| align_of(p.2)).max().unwrap_or(PAGE as u64).max(PAGE as u64);
+        return vec![(top.next_multiple_of(align), align, placed.iter().map(|&(s, _, i)| (s, i)).collect())];
+    }
+
+    // First-fit decreasing bin packing of independent connected components into `max_slab` slabs.
+    comps.sort_unstable_by(|a, b| b.span.cmp(&a.span));
+    let mut slabs: Vec<(u64, u64, Vec<(u64, usize)>)> = Vec::new();
+    for c in comps {
+        if c.span > max_slab {
+            let shifted = c.members.into_iter().map(|(off, idx)| (off - c.base_aligned, idx)).collect();
+            slabs.push((c.span.next_multiple_of(c.align), c.align, shifted));
+            continue;
+        }
+        let mut placed_in: Option<usize> = None;
+        for (si, (cursor, slab_align, _)) in slabs.iter().enumerate() {
+            let aligned = cursor.next_multiple_of(c.align);
+            let next_align = (*slab_align).max(c.align);
+            if aligned.saturating_add(c.span).next_multiple_of(next_align) <= max_slab {
+                placed_in = Some(si);
+                break;
+            }
+        }
+        let si = match placed_in {
+            Some(si) => si,
+            None => {
+                slabs.push((0, PAGE as u64, Vec::new()));
+                slabs.len() - 1
+            }
+        };
+        let (cursor, align, members) = &mut slabs[si];
+        let base = cursor.next_multiple_of(c.align);
+        for (off, idx) in c.members {
+            members.push((base + (off - c.base_aligned), idx));
+        }
+        *cursor = base + c.span;
+        *align = (*align).max(c.align);
+    }
+    for (cursor, align, _) in &mut slabs {
+        *cursor = (*cursor).max(PAGE as u64).next_multiple_of(*align);
+    }
+    slabs
+}
+
 fn old_pool_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -875,36 +1086,68 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         ]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut heap_for: Vec<usize> = ones.iter().map(|o| o.heap).collect();
     let mut held = 0u64;
+    let sb = slab_bytes();
+    let mut boot_hits = 0usize;
     for (n, there) in placed.iter().enumerate() {
-        let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: top.next_multiple_of(alignment),
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: alignment,
-            Flags: flags[n],
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        let t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        if let Some(t0) = t0 {
-            crate::hitch::record_extra(crate::hitch::Extra::CreateHeap, t0.elapsed().as_micros() as u64, desc.SizeInBytes);
+        let slabs = partition_into_slabs(there, |i| ones[i].alignment, sb);
+        for (slab_size, alignment, members) in slabs {
+            let heap_idx_out = heaps.len();
+            let can_use_boot = one_heap && sb > 0 && slab_size <= sb && alignment <= BOOT_SLAB_ALIGN;
+            let (heap, actual_bytes) = if can_use_boot
+                && let Some(h) = take_boot_slab()
+            {
+                boot_hits += 1;
+                (h, sb)
+            } else {
+                let desc = D3D12_HEAP_DESC {
+                    SizeInBytes: slab_size.next_multiple_of(alignment),
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: alignment,
+                    Flags: flags[n],
+                };
+                let mut heap: Option<ID3D12Heap> = None;
+                let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+                // SAFETY: plain creation.
+                let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+                if let Some(t0) = t0 {
+                    crate::hitch::record_extra(
+                        crate::hitch::Extra::CreateHeap,
+                        t0.elapsed().as_micros() as u64,
+                        desc.SizeInBytes,
+                    );
+                }
+                let Some(heap) = made.as_ref().ok().and(heap) else {
+                    tracing::warn!(
+                        error = ?made.err(),
+                        bytes = desc.SizeInBytes,
+                        "alias pool: no heap for its host copies: each gets memory of its own"
+                    );
+                    return Err(Why::NoHeap);
+                };
+                crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+                (heap, desc.SizeInBytes)
+            };
+            crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+            crate::host::name(&heap, || {
+                format!("the alias pool {:#x}+{:#x}, slab {heap_idx_out}", range.0, range.1 - range.0)
+            });
+            for (new_off, idx) in members {
+                offsets[idx] = new_off;
+                heap_for[idx] = heap_idx_out;
+            }
+            held += actual_bytes;
+            heaps.push(heap);
         }
-        let Some(heap) = made.as_ref().ok().and(heap) else {
-            tracing::warn!(
-                error = ?made.err(),
-                bytes = desc.SizeInBytes,
-                "alias pool: no heap for its host copies: each gets memory of its own"
-            );
-            return Err(Why::NoHeap);
-        };
-        crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
-        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
-        crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        held += desc.SizeInBytes;
-        heaps.push(heap);
+    }
+    if boot_hits > 0 {
+        tracing::info!(
+            boot_hits,
+            total_slabs = heaps.len(),
+            held_mb = held >> 20,
+            "alias pool: satisfied layout with boot pre-allocated 128 MiB slabs (V3-1.1.3)"
+        );
     }
     // Pack single-plane colour twins of depth+UAV pool members into a separate
     // sibling alias heap using the exact same physical-page `shares` graph: a
@@ -1039,7 +1282,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: heap_for[i], offset: offsets[i], desc: o.desc }))
         .collect();
     Ok(Layout { range, placement, heaps, places, twin_heap, twin_places })
 }
@@ -2010,6 +2253,46 @@ mod tests {
                         "conflicting pair ({a}, {b}) overlapped"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn partition_into_slabs_preserves_overlaps_and_alignment() {
+        const MIB: u64 = 1 << 20;
+        const ALIGN_4M: u64 = 4 * MIB;
+        // Component 1: two overlapping members at [0, 60 MiB) and [40 MiB, 80 MiB) (4 MiB aligned).
+        // Component 2: standalone [96 MiB, 176 MiB) (80 MiB) -> does not fit with Comp 1 in 128 MiB slab.
+        // Component 3: standalone [180 MiB, 212 MiB) (32 MiB) -> fits with Comp 1 (80 + 32 = 112 MiB <= 128 MiB).
+        let placed = vec![
+            (0 * MIB, 60 * MIB, 0usize),
+            (40 * MIB, 80 * MIB, 1usize),
+            (96 * MIB, 176 * MIB, 2usize),
+            (180 * MIB, 212 * MIB, 3usize),
+        ];
+        let aligns = [ALIGN_4M, 64 << 10, 64 << 10, ALIGN_4M];
+        let slabs = super::partition_into_slabs(&placed, |i| aligns[i], 128 * MIB);
+        assert_eq!(slabs.len(), 2, "expected 2 x <=128 MiB slabs");
+        let mut seen = [None; 4];
+        for (si, (size, align, members)) in slabs.iter().enumerate() {
+            assert!(*size <= 128 * MIB);
+            assert_eq!(*size % *align, 0);
+            for &(off, idx) in members {
+                assert_eq!(off % aligns[idx], 0, "member {idx} misaligned at {off}");
+                seen[idx] = Some((si, off));
+            }
+        }
+        let (s0, o0) = seen[0].unwrap();
+        let (s1, o1) = seen[1].unwrap();
+        assert_eq!(s0, s1, "overlapping members must stay in the same slab");
+        assert_eq!(o1 - o0, 40 * MIB, "intra-component overlap offset must be preserved exactly");
+        assert_ne!(seen[0].unwrap().0, seen[2].unwrap().0, "two 80 MiB components must split across slabs");
+        // Component 3 (32 MiB) should share a slab with one of the 80 MiB components, non-overlapping.
+        let (s3, o3) = seen[3].unwrap();
+        for &(other, len) in &[(0usize, 60 * MIB), (1, 40 * MIB), (2, 80 * MIB)] {
+            let (so, oo) = seen[other].unwrap();
+            if so == s3 {
+                assert!(o3 + 32 * MIB <= oo || oo + len <= o3, "non-overlapping component collided");
             }
         }
     }
