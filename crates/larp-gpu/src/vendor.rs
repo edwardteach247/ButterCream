@@ -168,7 +168,12 @@ pub(crate) fn at_device(device: &ID3D12Device) {
     larp_shader::emit::set_host_shader_model(caps.shader_model);
     larp_shader::emit::set_host_rt_tier(caps.rt_tier);
     larp_shader::emit::set_host_work_graphs_tier(caps.work_graphs_tier);
-    crate::shader_replace::set_dxr12_ser(caps.shader_model >= 0x69 && caps.rt_tier >= 12);
+    // Wave E.3 (V2-Bug #005): DXR 1.2 Shader Execution Reordering requires
+    // SM 6.9 + RT Tier 1.2 AND hardware `OPTIONS22.SERActuallyReorders` (false
+    // on Ampere RTX 3080 Ti; true on Ada/Blackwell/RDNA4+).
+    crate::shader_replace::set_dxr12_ser(
+        caps.shader_model >= 0x69 && caps.rt_tier >= 12 && caps.ser_actually_reorders,
+    );
     let ps_keep_waterfall_default = crate::host::ps_keep_waterfall_default_for(
         desc.VendorId == AMD,
         larp_shader::emit::on_wine(),

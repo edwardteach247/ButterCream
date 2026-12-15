@@ -746,6 +746,20 @@ struct TransientUavPool {
 const TRANSIENT_UAV_MAX_ITEMS: usize = 16;
 const TRANSIENT_UAV_MAX_BYTES_LOW: u64 = 32 << 20;
 const TRANSIENT_UAV_MAX_BYTES: u64 = 64 << 20;
+const TRANSIENT_UAV_MAX_BYTES_HIGH: u64 = 128 << 20;
+const TRANSIENT_UAV_MAX_BYTES_ULTRA: u64 = 256 << 20;
+
+fn transient_uav_max_bytes_for(low_vram: bool, adapter_vram: u64) -> u64 {
+    if low_vram {
+        TRANSIENT_UAV_MAX_BYTES_LOW
+    } else if adapter_vram > (20 << 30) {
+        TRANSIENT_UAV_MAX_BYTES_ULTRA
+    } else if adapter_vram > (13 << 30) {
+        TRANSIENT_UAV_MAX_BYTES_HIGH
+    } else {
+        TRANSIENT_UAV_MAX_BYTES
+    }
+}
 
 static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool {
     items: Vec::new(),
@@ -755,11 +769,8 @@ static TRANSIENT_UAV_POOL: Mutex<TransientUavPool> = Mutex::new(TransientUavPool
 impl Drop for RecycledUav {
     fn drop(&mut self) {
         let Some(res) = self.resource.take() else { return };
-        let limit = if crate::cardmem::low_vram() {
-            TRANSIENT_UAV_MAX_BYTES_LOW
-        } else {
-            TRANSIENT_UAV_MAX_BYTES
-        };
+        let vram = host().map_or(0, |h| h.adapter_memory());
+        let limit = transient_uav_max_bytes_for(crate::cardmem::low_vram(), vram);
         let mut pool = TRANSIENT_UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.items.len() < TRANSIENT_UAV_MAX_ITEMS
             && pool.total_bytes.saturating_add(self.cap) <= limit
@@ -856,11 +867,18 @@ fn take_transient_rt_io(
         }
     }
     let cap = need.next_power_of_two().max(64 << 10);
-    let res = buffer(cap, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
+    // Under Enhanced Barriers, create transient RT IO buffers in `COMMON` and
+    // transition exclusively via `D3D12_BARRIER_TYPE_BUFFER` (zero legacy transitions).
+    let init_state = if enhanced_barriers() {
+        D3D12_RESOURCE_STATE_COMMON
+    } else {
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    };
+    let res = buffer(cap, init_state, what)?;
     Some((
         res.clone(),
-        RecycledRtIo { resource: Some(res), cap, state: D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        RecycledRtIo { resource: Some(res), cap, state: init_state },
+        init_state,
     ))
 }
 
@@ -1678,7 +1696,7 @@ static DIRTY_BUCKETS: Mutex<DirtyBuckets> = Mutex::new(DirtyBuckets {
 });
 
 #[inline]
-fn mark_bottom_dirty(at: u64) {
+pub(super) fn mark_bottom_dirty(at: u64) {
     if !crate::perf_flags::rt_live_chunked() {
         return;
     }
@@ -1810,13 +1828,77 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
 }
 
 /// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots:
-/// 2 MiB on <=13 GiB cards, scaling to 8 MiB on >=16 GiB / RTX 5090 cards to cut slab churn 4x.
+/// 4 MiB on <=13 GiB cards (fits multiple O(1) hash-table snapshots without rolling),
+/// scaling to 8 MiB on >=16 GiB / RTX 5090 cards.
 fn live_slab_min(adapter_vram: u64) -> u64 {
     if adapter_vram > (13 << 30) {
         8 << 20
     } else {
-        2 << 20
+        4 << 20
     }
+}
+
+/// 32-bit bijective hash mixer for 64-bit title BLAS addresses (`lo`, `hi`).
+/// Kept bit-identical to `rt_hash()` in the `INSTANCES` HLSL compute shader
+/// (all arithmetic is exact 32-bit unsigned wrapping).
+#[inline]
+fn rt_hash_mix(lo: u32, hi: u32) -> u32 {
+    let mut h = (lo >> 8).wrapping_add(hi.wrapping_shl(24)) ^ hi.wrapping_mul(0x9E37_79B1);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    h
+}
+
+/// Populates `htable` and `hoffsets` in place with a power-of-2 open-addressed GPU
+/// hash table (`<= 50%` load factor, `~1.3` probes avg) from sorted `(title_addr, gpu_addr)`
+/// pairs and `offsets`, replacing the 15-step dependent binary search in `INSTANCES`.
+/// Empty slots store `title_addr == 0` (title BLAS addresses are always non-zero).
+fn fill_live_hash_table(table: &[u64], offsets: &[u32], htable: &mut Vec<u64>, hoffsets: &mut Vec<u32>) -> u32 {
+    let n = offsets.len().min(table.len() / 2);
+    if n == 0 {
+        htable.clear();
+        htable.extend_from_slice(&[0u64, 0u64]);
+        hoffsets.clear();
+        hoffsets.push(NONE);
+        return 0;
+    }
+    let cap = n.saturating_mul(2).next_power_of_two().max(64);
+    let mask = (cap - 1) as u32;
+    let mask_usize = cap - 1;
+    htable.clear();
+    htable.resize(cap * 2, 0u64);
+    hoffsets.clear();
+    hoffsets.resize(cap, NONE);
+    for i in 0..n {
+        let title = table[2 * i];
+        if title == 0 {
+            continue;
+        }
+        let host_gpu = table[2 * i + 1];
+        let copy_off = offsets[i];
+        let mut slot = (rt_hash_mix(title as u32, (title >> 32) as u32) & mask) as usize;
+        loop {
+            let cur = htable[2 * slot];
+            if cur == 0 || cur == title {
+                htable[2 * slot] = title;
+                htable[2 * slot + 1] = host_gpu;
+                hoffsets[slot] = copy_off;
+                break;
+            }
+            slot = (slot + 1) & mask_usize;
+        }
+    }
+    mask
+}
+
+fn build_live_hash_table(table: &[u64], offsets: &[u32]) -> (Vec<u64>, Vec<u32>, u32) {
+    let mut htable = Vec::new();
+    let mut hoffsets = Vec::new();
+    let mask = fill_live_hash_table(table, offsets, &mut htable, &mut hoffsets);
+    (htable, hoffsets, mask)
 }
 
 /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (`#1444`).
@@ -1848,11 +1930,12 @@ struct LiveSlabCursor {
 
 static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
 
-/// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
+/// GPU-side slice of a [`Live`] snapshot's open-addressed hash table and offsets inside a [`LiveSlab`].
 struct LiveGpu {
     slab: Arc<LiveSlab>,
     table_gpu: u64,
     offsets_gpu: u64,
+    mask: u32,
 }
 
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
@@ -2041,61 +2124,60 @@ impl Live {
     }
 }
 
-/// Sub-allocates `table` and `offsets` inside a persistent 2 MiB CPU-visible
-/// VRAM [`LiveSlab`] (`card_mapped_buffer` with `upload_buffer` fallback) so
-/// every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
+/// Sub-allocates the O(1) open-addressed hash table for `table`/`offsets` inside a
+/// persistent CPU-visible VRAM [`LiveSlab`] (`card_mapped_buffer` with `upload_buffer`
+/// fallback) so every TLAS build sharing this [`Live`] snapshot binds it directly via `l.keep`.
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
-    let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
-    let existing = {
-        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-        cur.as_mut().and_then(|c| {
-            let end = c.used.checked_add(total)?;
-            if end <= c.slab.cap {
-                let at = c.used;
-                c.used = end;
-                Some((c.slab.clone(), at))
-            } else {
-                None
-            }
-        })
-    };
-    let (slab, slice_at) = match existing {
-        Some(pair) => pair,
-        None => {
-            let host = host()?;
-            let cap = total.max(live_slab_min(host.adapter_memory()));
-            let (resource, data) = host
-                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
-                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
-            crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { resource.GetGPUVirtualAddress() };
-            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
-            let old = {
-                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
-            };
-            drop(old);
-            (slab, 0)
-        }
-    };
-    // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
-    unsafe {
-        let base_ptr = slab.data.add(slice_at as usize);
-        if table.is_empty() {
-            std::ptr::write_bytes(base_ptr, 0, 16);
-        } else {
-            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), base_ptr, table.len() * 8);
-        }
-        let offsets_ptr = base_ptr.add(offsets_at as usize);
-        if offsets.is_empty() {
-            std::ptr::write_bytes(offsets_ptr, 0, 16);
-        } else {
-            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_ptr, offsets.len() * 4);
-        }
+    thread_local! {
+        static HASH_SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u32>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    let base_gpu = slab.gpu + slice_at;
-    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
+    HASH_SCRATCH.with_borrow_mut(|(htable, hoffsets)| {
+        let mask = fill_live_hash_table(table, offsets, htable, hoffsets);
+        let (offsets_at, total) = live_table_layout(htable.len(), hoffsets.len());
+        let existing = {
+            let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+            cur.as_mut().and_then(|c| {
+                let end = c.used.checked_add(total)?;
+                if end <= c.slab.cap {
+                    let at = c.used;
+                    c.used = end;
+                    Some((c.slab.clone(), at))
+                } else {
+                    None
+                }
+            })
+        };
+        let (slab, slice_at) = match existing {
+            Some(pair) => pair,
+            None => {
+                let host = host()?;
+                let cap = total.max(live_slab_min(host.adapter_memory()));
+                let (resource, data) = host
+                    .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                    .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+                crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
+                // SAFETY: a live buffer.
+                let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
+                let old = {
+                    let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+                    cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
+                };
+                drop(old);
+                (slab, 0)
+            }
+        };
+        // SAFETY: `[slice_at, slice_at + total)` is exclusively carved inside `slab.data`.
+        unsafe {
+            let base_ptr = slab.data.add(slice_at as usize);
+            std::ptr::copy_nonoverlapping(htable.as_ptr().cast::<u8>(), base_ptr, htable.len() * 8);
+            let offsets_ptr = base_ptr.add(offsets_at as usize);
+            std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), offsets_ptr, hoffsets.len() * 4);
+        }
+        let base_gpu = slab.gpu + slice_at;
+        Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at, mask })
+    })
 }
 
 /// [`Live`]s made, for the report.
@@ -5364,10 +5446,11 @@ fn record_jobs(
     let (decoded, decode_offsets) = decode_plan(idx_keys.chain(pos_keys));
     let mut offsets = decode_offsets.into_iter();
     let mut written: Vec<(ID3D12Resource, RecycledRtIo)> = Vec::new();
+    let enhanced_io = enhanced_barriers();
     if decoded > 0
         && let Some((out, mut recycle, init_state)) = take_transient_rt_io(decoded, "ray tracing decoded inputs")
     {
-        if init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        if !enhanced_io && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             // SAFETY: open list; recycled buffer was left in `init_state` on previous use.
             unsafe {
                 l.list.ResourceBarrier(&[transition(
@@ -5474,23 +5557,24 @@ fn record_jobs(
         let live = live();
         let (table, offsets) = (&live.table, &live.offsets);
         let (holds, ranges) = live.holds_for(job.referenced_blas.as_deref());
-        let (table_gpu, offsets_gpu) = if let Some(gpu) = &live.gpu
+        let (table_gpu, offsets_gpu, table_mask) = if let Some(gpu) = &live.gpu
             && let Some(buf) = &gpu.slab.resource
         {
             l.keep(buf);
-            (gpu.table_gpu, gpu.offsets_gpu)
+            (gpu.table_gpu, gpu.offsets_gpu, gpu.mask)
         } else {
-            let bytes = (table.len() as u64 * 8).max(16);
+            let (htable, hoffsets, mask) = build_live_hash_table(table, offsets);
+            let bytes = (htable.len() as u64 * 8).max(16);
             let Some((tg, data)) = l.scratch(bytes) else { continue };
-            // SAFETY: `bytes` of upload memory the list holds; the table fits.
-            unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-            let bytes = (offsets.len() as u64 * 4).max(16);
+            // SAFETY: `bytes` of upload memory the list holds; the hash table fits.
+            unsafe { std::ptr::copy_nonoverlapping(htable.as_ptr().cast::<u8>(), data, htable.len() * 8) };
+            let bytes = (hoffsets.len() as u64 * 4).max(16);
             let Some((og, data)) = l.scratch(bytes) else { continue };
             // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-            unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-            (tg, og)
+            unsafe { std::ptr::copy_nonoverlapping(hoffsets.as_ptr().cast::<u8>(), data, hoffsets.len() * 4) };
+            (tg, og, mask)
         };
-        if init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+        if !enhanced_io && init_state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             // SAFETY: open list; recycled buffer was left in `init_state` on previous use.
             unsafe {
                 l.list.ResourceBarrier(&[transition(
@@ -5517,7 +5601,7 @@ fn record_jobs(
         };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, u32::from(write_array)];
+            let constants = [job.count, table_mask, bias, u32::from(write_array)];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -5564,19 +5648,60 @@ fn record_jobs(
         written.push((out, recycle));
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
-        if write_array {
-            barriers.push(uav_barrier_for(&ready.copies._pool));
+        if enhanced_io {
+            let pool_after_sync = if l.alloc_kind() == crate::allocators::COMPUTE {
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            } else {
+                D3D12_BARRIER_SYNC_ALL_SHADING
+            };
+            let mut buf_barriers = Vec::with_capacity(written.len() + 2);
+            buf_barriers.push(RawBufferBarrier::new(
+                &ready.counts,
+                [D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING],
+                [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS],
+            ));
+            if write_array {
+                buf_barriers.push(RawBufferBarrier::new(
+                    &ready.copies._pool,
+                    [D3D12_BARRIER_SYNC_COMPUTE_SHADING, pool_after_sync],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ],
+                ));
+            }
+            for (w, _) in &written {
+                buf_barriers.push(RawBufferBarrier::new(
+                    w,
+                    [
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    ],
+                    [
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    ],
+                ));
+            }
+            // SAFETY: an open list; all transient IO buffers stay alive via `l.keep`/`l.hold`.
+            unsafe { rt_buffer_barriers(l, &buf_barriers) };
+        } else {
+            let mut barriers = Vec::with_capacity(written.len() + 2);
+            barriers.push(uav_barrier_for(&ready.counts));
+            if write_array {
+                barriers.push(uav_barrier_for(&ready.copies._pool));
+            }
+            barriers.extend(written.iter().map(|(w, _)| {
+                transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+            }));
+            // SAFETY: an open list, live buffers in unordered access.
+            unsafe { l.list.ResourceBarrier(&barriers) };
         }
-        barriers.extend(written.iter().map(|(w, _)| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
         let mut recycles = Vec::with_capacity(written.len());
         for (w, mut r) in written {
-            r.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if !enhanced_io {
+                r.state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            }
             l.keep(&w);
             recycles.push(r);
         }
@@ -5845,7 +5970,7 @@ fn record_jobs(
                         &mut scratch_wave_idx,
                         &mut scratch_len,
                         need,
-                        MAX_WAVE_SCRATCH,
+                        max_wave_scratch(),
                     );
                     Err(offset)
                 }
@@ -6179,34 +6304,75 @@ fn record_jobs(
             );
             let need_dest = hazard.dest || hazard.top || hazard.bottom || (force_all && built_any);
             let need_scratch = hazard.scratch || (force_all && built_any);
-            if need_dest {
+            if need_dest || need_scratch {
                 static SCOPED_UAV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let scoped = *SCOPED_UAV.get_or_init(|| {
                     !std::env::var("LARP_RT_SCOPED_UAV").is_ok_and(|v| {
                         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
                     })
                 });
-                if scoped && !built_resources.is_empty() {
-                    let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
-                        Vec::with_capacity(built_resources.len() + 1);
-                    for res in &built_resources {
-                        barriers.push(uav_barrier_for(res));
-                    }
-                    if need_scratch {
-                        if let Some((scratch_res, _)) = &scratch
-                            && at.is_err()
+                if enhanced {
+                    const RT_BUILD: D3D12_BARRIER_SYNC =
+                        D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                    const RT_W: D3D12_BARRIER_ACCESS =
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+                    const RT_RW: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+                    );
+                    const UAV: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+                    if need_dest {
+                        if scoped
+                            && !built_resources.is_empty()
+                            && (!need_scratch || (scratch.is_some() && at.is_err()))
                         {
-                            barriers.push(uav_barrier_for(scratch_res));
+                            let mut buf_barriers: Vec<RawBufferBarrier> =
+                                Vec::with_capacity(built_resources.len() + usize::from(need_scratch));
+                            for res in &built_resources {
+                                buf_barriers.push(RawBufferBarrier::new(res, [RT_BUILD, RT_BUILD], [RT_W, RT_RW]));
+                            }
+                            if need_scratch
+                                && let Some((scratch_res, _)) = &scratch
+                            {
+                                buf_barriers.push(RawBufferBarrier::new(scratch_res, [RT_BUILD, RT_BUILD], [UAV, UAV]));
+                            }
+                            rt_buffer_barriers(l, &buf_barriers);
                         } else {
-                            barriers.push(uav_barrier());
+                            let acc_before = if need_scratch { RT_W | UAV } else { RT_W };
+                            let acc_after = if need_scratch { RT_RW | UAV } else { RT_RW };
+                            rt_global_barrier(l, [RT_BUILD, RT_BUILD], [acc_before, acc_after]);
                         }
+                    } else if let Some((scratch_res, _)) = &scratch
+                        && at.is_err()
+                    {
+                        rt_buffer_barriers(
+                            l,
+                            &[RawBufferBarrier::new(scratch_res, [RT_BUILD, RT_BUILD], [UAV, UAV])],
+                        );
+                    } else {
+                        rt_global_barrier(l, [RT_BUILD, RT_BUILD], [UAV, UAV]);
                     }
-                    l4.ResourceBarrier(&barriers);
-                } else {
-                    l4.ResourceBarrier(&[uav_barrier()]);
-                }
-            } else if need_scratch {
-                if let Some((scratch_res, _)) = &scratch
+                } else if need_dest {
+                    if scoped && !built_resources.is_empty() {
+                        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                            Vec::with_capacity(built_resources.len() + 1);
+                        for res in &built_resources {
+                            barriers.push(uav_barrier_for(res));
+                        }
+                        if need_scratch {
+                            if let Some((scratch_res, _)) = &scratch
+                                && at.is_err()
+                            {
+                                barriers.push(uav_barrier_for(scratch_res));
+                            } else {
+                                barriers.push(uav_barrier());
+                            }
+                        }
+                        l4.ResourceBarrier(&barriers);
+                    } else {
+                        l4.ResourceBarrier(&[uav_barrier()]);
+                    }
+                } else if let Some((scratch_res, _)) = &scratch
                     && at.is_err()
                 {
                     l4.ResourceBarrier(&[uav_barrier_for(scratch_res)]);
@@ -6847,10 +7013,28 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
     }
 }
 
-/// Cap on layer-owned RT build scratch per wave (`P6B`): stays well inside
-/// `TRANSIENT_UAV_MAX_BYTES` (64 MiB) so burst rehydrates reuse a single pooled
-/// scratch buffer across waves with targeted scratch UAV barriers.
+/// Cap on layer-owned RT build scratch per wave (`P6B`, Wave E.3 VRAM-scaled):
+/// 32 MiB on <=13 GiB cards, 64 MiB on <=20 GiB, 128 MiB on >20 GiB (RTX 4090/5090),
+/// avoiding wave splits during heavy city rehydrates while staying inside pooled UAV limits.
 const MAX_WAVE_SCRATCH: u64 = 32 << 20;
+
+fn max_wave_scratch_for(adapter_vram: u64) -> u64 {
+    if adapter_vram > (20 << 30) {
+        128 << 20
+    } else if adapter_vram > (13 << 30) {
+        64 << 20
+    } else {
+        MAX_WAVE_SCRATCH
+    }
+}
+
+fn max_wave_scratch() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let vram = host().map_or(0, |h| h.adapter_memory());
+        max_wave_scratch_for(vram)
+    })
+}
 
 /// Packs layer-owned scratch allocations (`need` bytes, 256-byte aligned) into
 /// sequential waves capped at `cap` bytes. A single build larger than `cap`
@@ -7252,14 +7436,22 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// offset of the entry's copy or [`NONE`]; instance i's goes to dword i of the instance array
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
-cbuffer C : register(b0) { uint count; uint entries; uint bias; uint write_array; };
+cbuffer C : register(b0) { uint count; uint table_mask; uint bias; uint write_array; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
-bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+uint rt_hash(uint2 k) {
+    uint h = ((k.x >> 8u) + (k.y << 24u)) ^ (k.y * 0x9E3779B1u);
+    h ^= h >> 16u;
+    h *= 0x85EBCA6Bu;
+    h ^= h >> 13u;
+    h *= 0xC2B2AE35u;
+    h ^= h >> 16u;
+    return h;
+}
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
@@ -7274,22 +7466,24 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint2 blas = d3.zw;
     uint copy = 4294967295u;
     if (blas.x != 0u || blas.y != 0u) {
-        uint lo = 0u;
-        uint hi = entries;
-        while (lo < hi) {
-            uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
-        }
+        uint slot = rt_hash(blas) & table_mask;
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
-        if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
-            found = entry.x == blas.x && entry.y == blas.y;
-            found_gpu = entry.zw;
+        for (uint probe = 0u; probe <= table_mask; ++probe) {
+            uint4 entry = table.Load4(16u * slot);
+            if (entry.x == blas.x && entry.y == blas.y) {
+                found = true;
+                found_gpu = entry.zw;
+                break;
+            }
+            if (entry.x == 0u && entry.y == 0u) {
+                break;
+            }
+            slot = (slot + 1u) & table_mask;
         }
         if (found) {
             d3.zw = found_gpu;
-            if (write_array != 0u) copy = copies.Load(4u * lo);
+            if (write_array != 0u) copy = copies.Load(4u * slot);
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -8724,5 +8918,69 @@ mod live_parts_tests {
         assert!(super::structure_refit_ready(&abandoned));
         abandoned.store(true, Ordering::Release);
         assert!(!super::structure_refit_ready(&abandoned));
+    }
+
+    #[test]
+    fn live_hash_table_matches_hlsl_probe_across_4096_entries_and_misses() {
+        use super::{NONE, build_live_hash_table, rt_hash_mix};
+        let probe = |htable: &[u64], hoffsets: &[u32], mask: u32, key: u64| -> Option<(u64, u32)> {
+            let mut slot = (rt_hash_mix(key as u32, (key >> 32) as u32) & mask) as usize;
+            for _ in 0..=mask {
+                let k = htable[2 * slot];
+                if k == key {
+                    return Some((htable[2 * slot + 1], hoffsets[slot]));
+                }
+                if k == 0 {
+                    return None;
+                }
+                slot = (slot + 1) & (mask as usize);
+            }
+            None
+        };
+
+        // Empty table: single zero sentinel slot, mask 0, all queries miss.
+        let (ht0, ho0, m0) = build_live_hash_table(&[], &[]);
+        assert_eq!(m0, 0);
+        assert_eq!(ht0, [0, 0]);
+        assert_eq!(ho0, [NONE]);
+        assert_eq!(probe(&ht0, &ho0, m0, 0x1000), None);
+
+        // 4,096 realistic 256-byte-aligned 64-bit BLAS addresses across high & low VA bands.
+        let n = 4096usize;
+        let mut table = Vec::with_capacity(n * 2);
+        let mut offsets = Vec::with_capacity(n);
+        for i in 0..n {
+            let title = 0x0000_0040_0000_0100u64 + (i as u64) * 0x100 + ((i as u64 & 7) << 34);
+            let gpu = 0x0000_0180_0000_0000u64 + (i as u64) * 0x400;
+            table.push(title);
+            table.push(gpu);
+            offsets.push(if i % 5 == 0 { NONE } else { (i as u32) * 16 });
+        }
+        let (ht, ho, mask) = build_live_hash_table(&table, &offsets);
+        assert_eq!(mask, 8191, "4096 entries -> cap 8192 (<= 50% load factor)");
+        for i in 0..n {
+            let title = table[2 * i];
+            let gpu = table[2 * i + 1];
+            assert_eq!(probe(&ht, &ho, mask, title), Some((gpu, offsets[i])), "entry {i}");
+        }
+        // Adjacent non-present addresses must miss cleanly.
+        for i in 0..256u64 {
+            let miss = 0x0000_0050_0000_0080u64 + i * 0x100;
+            assert_eq!(probe(&ht, &ho, mask, miss), None);
+        }
+    }
+
+    #[test]
+    fn wave_scratch_and_transient_uav_scale_by_vram_tier() {
+        use super::{max_wave_scratch_for, transient_uav_max_bytes_for};
+        assert_eq!(max_wave_scratch_for(0), 32 << 20);
+        assert_eq!(max_wave_scratch_for(12 << 30), 32 << 20);
+        assert_eq!(max_wave_scratch_for(16 << 30), 64 << 20);
+        assert_eq!(max_wave_scratch_for(24 << 30), 128 << 20);
+        assert_eq!(max_wave_scratch_for(32 << 30), 128 << 20);
+        assert_eq!(transient_uav_max_bytes_for(true, 8 << 30), 32 << 20);
+        assert_eq!(transient_uav_max_bytes_for(false, 12 << 30), 64 << 20);
+        assert_eq!(transient_uav_max_bytes_for(false, 16 << 30), 128 << 20);
+        assert_eq!(transient_uav_max_bytes_for(false, 32 << 30), 256 << 20);
     }
 }

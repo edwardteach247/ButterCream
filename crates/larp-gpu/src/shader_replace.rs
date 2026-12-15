@@ -231,7 +231,10 @@ struct Interface {
 }
 
 /// Selects the active variant of `file`: wide-heap (`heap-2097152/`) on 2M-slot
-/// heaps, then SM 6.10 (`6_10/`), then SM 6.9 (`6_9/` DXR 1.2 SER), else base (SM 6.6).
+/// heaps, then SM 6.10 (`6_10/` Triangle Position Fetch — compatible with inline
+/// `RayQuery` compute shaders), then SM 6.9 (`6_9/` — gated on SM 6.9 + RT Tier
+/// 1.2 + `OPTIONS22.SERActuallyReorders`; note that DXR 1.2 `dx::HitObject` SER
+/// itself is RayGen-only `lib_6_9` `ID3D12StateObject`, not `cs_6_9`), else base (SM 6.6).
 fn select_variant(file: &File) -> Option<&File> {
     let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         file.wide.as_deref()?
