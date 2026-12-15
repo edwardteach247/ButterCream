@@ -528,11 +528,16 @@ pub(crate) struct Hosted {
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
     /// The state each drain leaves it in, where every slot showing it reads
-    /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
-    /// for a loaded handle's texture ([`Hosted::for_loaded`]).
+    /// it: `COMMON` (implicit promote/decay for `COPY` DMA-eligible textures),
+    /// or [`SHADER_READ`] (with `COPY_SOURCE` for non-eligible loaded handles).
     rest: D3D12_RESOURCE_STATES,
-    /// Initial D3D12 resource state before first drain (`COPY_DEST` for a fresh
-    /// texture, or the parked state for a texture recycled via `LARP_TEX_MAKE=recycle`).
+    /// True if created via [`Hosted::for_loaded`] (`KIND_LOADED`).
+    loaded: bool,
+    /// True if eligible for hardware `COPY` DMA queue uploads (`COMMON` state).
+    copy_eligible: bool,
+    /// Initial D3D12 resource state before first drain (`COMMON` for a fresh
+    /// copy-eligible texture, `COPY_DEST` otherwise, or the parked state for a
+    /// recycled texture via `LARP_TEX_MAKE=recycle`).
     first_state: std::sync::atomic::AtomicU32,
     /// True if the title created a resource object directly referencing this
     /// loaded handle (`crate::mips::object_at`), requiring its upload to drain
@@ -608,6 +613,12 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
+        let copy_eligible = crate::resource::copy_queue_eligible(&desc);
+        let (rest, first_state) = if copy_eligible {
+            (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON)
+        } else {
+            (SHADER_READ, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
         Some(Hosted {
             desc,
             title: shape.desc,
@@ -619,8 +630,10 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
-            rest: SHADER_READ,
-            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            rest,
+            loaded: false,
+            copy_eligible,
+            first_state: std::sync::atomic::AtomicU32::new(first_state.0 as u32),
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
@@ -642,8 +655,10 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
-            rest: SHADER_READ,
-            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            rest: D3D12_RESOURCE_STATE_COMMON,
+            loaded: false,
+            copy_eligible: true,
+            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COMMON.0 as u32),
             urgent: AtomicBool::new(false),
             heap: AtomicU64::new(0),
             early_counted: AtomicU64::new(0),
@@ -659,12 +674,14 @@ impl Hosted {
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
-    /// [`Hosted::for_handle`], resting in the shader-read and copy-source
-    /// states together, which a view and a copy out of it both read with
-    /// no move (`crate::mips::level_image`).
+    /// [`Hosted::for_handle`], resting in `COMMON` (implicit promote/decay for
+    /// copy-eligible SRV textures) or `SHADER_READ | COPY_SOURCE` otherwise.
     pub(crate) fn for_loaded(shape: &Shape) -> Option<Arc<Hosted>> {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
-        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        hosted.loaded = true;
+        if !hosted.copy_eligible {
+            hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        }
         Some(Arc::new(hosted))
     }
 
@@ -673,11 +690,17 @@ impl Hosted {
         self.rest
     }
 
+    /// True if eligible for hardware `COPY` DMA queue uploads (`COMMON` state).
+    #[inline]
+    pub(crate) fn copy_queue_eligible(&self) -> bool {
+        self.copy_eligible
+    }
+
     /// True if this is a loaded-handle texture (`Hosted::for_loaded`), which is
     /// the only kind whose `sent` state `crate::mips::sent_many` updates.
     #[inline]
     pub(crate) fn is_loaded(&self) -> bool {
-        self.kind == MIP_HANDLE && self.rest != SHADER_READ
+        self.loaded
     }
 
     /// Pool heap identifier recorded when created (`0` if unmade or own-heap).
@@ -719,7 +742,15 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: self.rest,
-            first_state: std::sync::atomic::AtomicU32::new(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32),
+            loaded: self.loaded,
+            copy_eligible: self.copy_eligible,
+            first_state: std::sync::atomic::AtomicU32::new(
+                if self.copy_eligible {
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32
+                } else {
+                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32
+                },
+            ),
             urgent: AtomicBool::new(self.urgent.load(Relaxed)),
             heap: AtomicU64::new(heap),
             early_counted: AtomicU64::new(0),
@@ -750,7 +781,7 @@ impl Hosted {
     fn make_kind(&self) -> u8 {
         if self.kind != MIP_HANDLE {
             crate::texheap::make::KIND_PLACED
-        } else if self.rest != SHADER_READ {
+        } else if self.loaded {
             crate::texheap::make::KIND_LOADED
         } else {
             crate::texheap::make::KIND_MIP
@@ -4900,7 +4931,8 @@ pub(crate) fn take() -> Option<Drained> {
     Some(Drained { unbind, uploads, mirrors })
 }
 
-/// The host state of the registry's textures after a drain.
+/// The fallback host shader-read state for non-copy-eligible registry textures.
+#[allow(dead_code)]
 pub(crate) fn shader_read() -> D3D12_RESOURCE_STATES {
     SHADER_READ
 }

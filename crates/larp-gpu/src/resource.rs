@@ -3797,9 +3797,45 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graph
     Some(unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() })
 }
 
+/// Returns `true` when a host texture description is eligible for direct
+/// hardware `COPY` DMA queue uploads (`CopyTextureRegion` with implicit
+/// `COMMON -> COPY_DEST -> COMMON` promotion/decay, zero `DIRECT` barriers).
+///
+/// D3D12 forbids `COPY` queue texture copies on MSAA (`SampleDesc.Count > 1`),
+/// depth/stencil resources/formats, and render-target/UAV textures whose
+/// compression metadata or write states cannot silently decay to `COMMON`.
+#[inline]
+pub(crate) fn copy_queue_eligible(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if desc.SampleDesc.Count > 1 {
+        return false;
+    }
+    let disallow = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    if (desc.Flags.0 & disallow) != 0 {
+        return false;
+    }
+    !matches!(
+        desc.Format,
+        DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_R24G8_TYPELESS
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_R32G8X24_TYPELESS
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+    )
+}
+
 /// A host texture for a texture the title placed in memory, with the
-/// resource description `desc` (words), made in the copy destination state,
-/// together with its cached D3D12 allocation size in bytes.
+/// resource description `desc` (words), made in `COMMON` (when eligible for
+/// `COPY` DMA uploads) or `COPY_DEST`, together with its cached D3D12
+/// allocation size in bytes.
 pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
     const COPY_DEST: u32 = 0x400;
     const DEPTH: u32 = 2;
@@ -3812,9 +3848,15 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
         DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let _zone = larp_tracy::zone!("host texture: placed in a heap");
-    let state = windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
-        crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32,
-    );
+    // SAFETY: `HostDesc` matches `D3D12_RESOURCE_DESC` layout (checked at compile time).
+    let d3d_desc = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
+    let state = if copy_queue_eligible(&d3d_desc) {
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON
+    } else {
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(
+            crate::host::legal_for(d.flags, crate::host::texture_state(COPY_DEST)) as i32,
+        )
+    };
     let (texture, bytes) = crate::texheap::texture(host, (&raw const d).cast(), state)?;
     crate::host::name(&texture, || format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags));
     crate::host::note_texture("placed texture", &texture);
@@ -4278,5 +4320,39 @@ mod desc1_tests {
         );
         assert_eq!(out3.size, 0);
         assert_eq!(out3.alignment, KIB_64);
+    }
+
+    #[test]
+    fn copy_queue_eligibility_filters_rt_ds_uav_and_msaa() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        assert!(copy_queue_eligible(&d));
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!copy_queue_eligible(&d));
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert!(!copy_queue_eligible(&d));
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(!copy_queue_eligible(&d));
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        d.SampleDesc.Count = 4;
+        assert!(!copy_queue_eligible(&d));
+        d.SampleDesc.Count = 1;
+        d.Format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!copy_queue_eligible(&d));
+        d.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        assert!(!copy_queue_eligible(&d));
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        assert!(copy_queue_eligible(&d));
     }
 }

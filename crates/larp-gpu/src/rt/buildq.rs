@@ -240,6 +240,11 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
     if value == 0 || value <= q.waited[slot].load(Ordering::Acquire) {
         return;
     }
+    // Same D3D12 command queue: FIFO execution order already guarantees completion.
+    if q.shared_host_compute && slot == crate::queues::COMPUTE {
+        q.waited[slot].fetch_max(value, Ordering::AcqRel);
+        return;
+    }
     // SAFETY: our queue and compute build queue's fence at an already-signalled value.
     // Wave B.3 (Wall V2-11): in Release (`!d3d12_debug()`), elide redundant WDDM
     // `queue.Wait` packets when the GPU has already retired `value`; keep explicit
@@ -271,6 +276,9 @@ pub(crate) fn current_fence_for_wait() -> Option<(&'static ID3D12Fence, u64)> {
 
 struct Queue {
     queue: ID3D12CommandQueue,
+    /// True when `queue` shares `Host.queues[COMPUTE]` (Wave D.1 3-queue consolidation):
+    /// eliminates a 2nd `COMPUTE` WDDM hardware queue & redundant same-queue `Wait` packets.
+    shared_host_compute: bool,
     fence: ID3D12Fence,
     value: Mutex<u64>,
     signaled: AtomicU64,
@@ -304,21 +312,33 @@ fn queue() -> Option<&'static Queue> {
     QUEUE
         .get_or_init(|| {
             let host = crate::host::host()?;
-            // SAFETY: plain D3D12 compute queue and fence creation.
+            let shared_host_compute = crate::queues::compute_queue();
+            // SAFETY: plain D3D12 compute queue (or cloned host compute queue) and fence creation.
             let made = unsafe {
-                host.device
-                    .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
-                        ..Default::default()
-                    })
-                    .and_then(|q| host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).map(|f| (q, f)))
+                let q_res = if shared_host_compute {
+                    Ok(host.compute_queue_clone())
+                } else {
+                    host.device
+                        .CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+                            Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                            ..Default::default()
+                        })
+                };
+                q_res.and_then(|q| host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).map(|f| (q, f)))
             };
             match made {
                 Ok((queue, fence)) => {
-                    crate::host::name(&queue, || "host ray tracing: structure builds (compute)".into());
-                    tracing::info!("LARP_RT_BUILD_QUEUE=compute: dedicated compute queue created");
+                    if shared_host_compute {
+                        tracing::info!(
+                            "LARP_RT_BUILD_QUEUE=compute: unified onto Host.queues[COMPUTE] (3-queue topology)"
+                        );
+                    } else {
+                        crate::host::name(&queue, || "host ray tracing: structure builds (compute)".into());
+                        tracing::info!("LARP_RT_BUILD_QUEUE=compute: dedicated compute queue created");
+                    }
                     Some(Queue {
                         queue,
+                        shared_host_compute,
                         fence,
                         value: Mutex::new(0),
                         signaled: AtomicU64::new(0),
@@ -690,7 +710,9 @@ pub(crate) fn boundary(
             super::tlas_ready_fence,
         );
         if target > 0 && target > q.waited[slot].load(Ordering::Acquire) {
-            if !crate::host::d3d12_debug() && crate::host::fence_completed_value(&q.fence) >= target {
+            if (q.shared_host_compute && slot == crate::queues::COMPUTE)
+                || (!crate::host::d3d12_debug() && crate::host::fence_completed_value(&q.fence) >= target)
+            {
                 q.waited[slot].fetch_max(target, Ordering::AcqRel);
             } else {
                 // SAFETY: our queue and compute build queue's fence at an already-signalled value.
@@ -732,6 +754,10 @@ fn launch(
             for src in 0..2 {
                 let target = wait_vals[src];
                 if target > 0 && target > q.waited_src[src].load(Ordering::Acquire) {
+                    if q.shared_host_compute && src == crate::queues::COMPUTE {
+                        q.waited_src[src].fetch_max(target, Ordering::AcqRel);
+                        continue;
+                    }
                     crate::host::queue_wait(&q.queue, &fences[src], target)?;
                     q.waited_src[src].fetch_max(target, Ordering::AcqRel);
                 }

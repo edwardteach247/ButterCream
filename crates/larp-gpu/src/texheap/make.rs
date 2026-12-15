@@ -22,9 +22,9 @@ use std::sync::atomic::{
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATES, ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -471,9 +471,13 @@ fn valid_park_state(state: D3D12_RESOURCE_STATES) -> bool {
     let rest = D3D12_RESOURCE_STATES(
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
     );
-    // `Hosted::for_loaded` (`KIND_LOADED`) rests in `SHADER_READ | COPY_SOURCE` (`0x8C0`).
+    // `Hosted::for_loaded` (`KIND_LOADED`) rests in `COMMON` (Wave D.1 copy-eligible)
+    // or `SHADER_READ | COPY_SOURCE` (`0x8C0`).
     let rest_loaded = D3D12_RESOURCE_STATES(rest.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
-    state == D3D12_RESOURCE_STATE_COPY_DEST || state == rest || state == rest_loaded
+    state == D3D12_RESOURCE_STATE_COMMON
+        || state == D3D12_RESOURCE_STATE_COPY_DEST
+        || state == rest
+        || state == rest_loaded
 }
 
 /// Carries a retired texture through `crate::host::retire_release` until its GPU fence

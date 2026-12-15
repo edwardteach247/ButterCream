@@ -401,6 +401,23 @@ fn unpack_copy_gen(packed: u64) -> (u8, u64, u64) {
     (mask, packed & GEN_MASK, (packed >> GEN_OTHER_SHIFT) & GEN_MASK)
 }
 
+/// Returns `true` when a `take_for_send` fed-heap copy batch (`copy_gen`) may
+/// overwrite non-disjoint ring regions (`TransientPool`, `Material`, `RecordPool`,
+/// `<3`-buffered heaps, or non-ReBAR fallback `copy_gen == 0`) and therefore
+/// requires `ahead::copy_barrier` while frame-ahead is outstanding.
+///
+/// Batches touching ONLY verified 3-buffered Frame Heaps 1–3 (`COPY_MASK_FH`
+/// with `COPY_MASK_OTHER == 0`) are strictly disjoint from in-flight Frames
+/// N-1/N-2 and return `false` (Wave D.1 per-ring-buffer generation fences).
+#[inline]
+pub(crate) fn copy_gen_needs_ahead_barrier(copy_gen: u64) -> bool {
+    if copy_gen == 0 {
+        return true;
+    }
+    let (mask, _, _) = unpack_copy_gen(copy_gen);
+    mask == 0 || (mask & COPY_MASK_OTHER) != 0
+}
+
 /// Fast `AtomicU8`-cached gate for `LARP_AHEAD_SELECTIVE_REBAR`
 /// (`0=uninit, 1=off, 2=on`; default ON, `0`/`false`/`off`/`no` disables).
 /// When enabled (`17E-1`), verified `count >= 3` Frame Heaps 1–3 (`WriteBack` /
@@ -3653,5 +3670,19 @@ mod tests {
         fence.store(99, Ordering::Release);
         assert_eq!(arm_fallback_fence(&fence, &epoch, true), 1);
         assert_eq!(fence.load(Ordering::Acquire), FENCE_BLOCKED_UNFLUSHED);
+    }
+
+    #[test]
+    fn copy_gen_ahead_barrier_distinguishes_disjoint_frame_heaps() {
+        // Non-ReBAR fallback (`0`) conservatively requires ahead barrier.
+        assert!(copy_gen_needs_ahead_barrier(0));
+        // Strictly verified 3-buffered Frame Heap 1-3 (`COPY_MASK_FH` only) skips whole-frame stall.
+        let fh_only = pack_copy_gen(COPY_MASK_FH, 12, 7);
+        assert!(!copy_gen_needs_ahead_barrier(fh_only));
+        // Any `COPY_MASK_OTHER` (TransientPool/Material/RecordPool) requires ahead barrier.
+        let other_only = pack_copy_gen(COPY_MASK_OTHER, 12, 8);
+        assert!(copy_gen_needs_ahead_barrier(other_only));
+        let both = pack_copy_gen(COPY_MASK_FH | COPY_MASK_OTHER, 13, 8);
+        assert!(copy_gen_needs_ahead_barrier(both));
     }
 }

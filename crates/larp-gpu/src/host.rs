@@ -305,12 +305,15 @@ pub(crate) struct Host {
     /// Set when `tiles_send` executes RT `UpdateTileMappings` (unmaps or legacy maps) on
     /// `GRAPHICS`, so `sends_signal` advances `last_rt_touch_fence[GRAPHICS]` too.
     rt_graphics_tiles_made: std::sync::atomic::AtomicBool,
-    /// Dedicated async-upload `DIRECT` queue (`LARP_ASYNC_UPLOAD_QUEUE=1`, default ON;
-    /// reuses `presentq::own_queue` when already active) decoupling first-fill texture
-    /// uploads (`texture_drain`, pure first-fill `mips_send`) from `GRAPHICS` `sends_at`.
-    upload_queue: OnceLock<Option<ID3D12CommandQueue>>,
+    /// Async first-fill texture & mip upload fence (`LARP_ASYNC_UPLOAD_QUEUE=1`,
+    /// default ON): Wave D.1 routes `copy_queue_eligible` first-fill texture & mip
+    /// uploads onto hardware `COPY` DMA (via `larp-copy-submit`, ZERO 2nd `DIRECT`
+    /// queue!), decoupling `GRAPHICS`/`COMPUTE` from `sends_at` lockstep and
+    /// eliminating `DIRECT` engine context switches.
     upload_fence: ID3D12Fence,
     upload_sent: std::sync::atomic::AtomicU64,
+    upload_queued: std::sync::atomic::AtomicU64,
+    upload_submitted: std::sync::atomic::AtomicU64,
     upload_waited: [std::sync::atomic::AtomicU64; 2],
     /// Per host queue (`GRAPHICS`, `COMPUTE`), highest fence value of a submission that
     /// touched ray tracing (`rt_read || rt_write || has_rt_boundary`), passed to `rt::buildq::boundary`.
@@ -755,8 +758,9 @@ pub(crate) fn rt_tiles_copy_queue_on() -> bool {
 }
 
 /// `LARP_ASYNC_UPLOAD_QUEUE` (default ON; `=0` keeps first-fill uploads in `pre_lists` on `GRAPHICS`):
-/// routes first-fill `texture_drain` and pure first-fill `mips_send` uploads onto a dedicated
-/// `DIRECT` upload queue (`upload_queue` / `upload_fence`), decoupling `COMPUTE` from `GRAPHICS` `sends_at`.
+/// routes first-fill `texture_drain` and pure first-fill `mips_send` uploads onto the hardware
+/// `COPY` DMA engine (`upload_fence`, Wave D.1), eliminating the 2nd `DIRECT` queue and
+/// decoupling `COMPUTE` from `GRAPHICS` `sends_at`.
 #[inline]
 fn async_upload_queue_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -853,6 +857,16 @@ enum CopyJob {
         wait_host_rt: [u64; 2],
         signal_val: u64,
     },
+    /// Wave D.1: pre-recorded `COPY` command list carrying pure first-fill
+    /// `CopyTextureRegion` uploads (`COMMON` implicit promote/decay, 0 barriers),
+    /// executed on hardware `COPY` DMA and signalled via `upload_fence`.
+    TextureCopyList {
+        list: ID3D12GraphicsCommandList,
+        lease: crate::allocators::Lease,
+        signal_upload_val: u64,
+        bytes: usize,
+        payload: Box<dyn std::any::Any + Send>,
+    },
 }
 
 // SAFETY: D3D12 resources, heaps, `OwnedSend`, `heapfeed::Queued`, `CopyUp`,
@@ -881,6 +895,10 @@ static RT_TILES_RETIREMENTS: Mutex<std::collections::VecDeque<CopyRetire>> =
     Mutex::new(std::collections::VecDeque::new());
 static RT_TILES_RETIREMENTS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static UPLOAD_RETIREMENTS: Mutex<std::collections::VecDeque<CopyRetire>> =
+    Mutex::new(std::collections::VecDeque::new());
+static UPLOAD_RETIREMENTS_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 static COPY_JOBS: Mutex<std::collections::VecDeque<CopyJob>> =
     Mutex::new(std::collections::VecDeque::new());
@@ -895,7 +913,8 @@ fn reap_completed_copy_retirements() {
     let check_copy = COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
     let check_stream = STREAM_COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
     let check_rt_tiles = RT_TILES_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
-    if !check_copy && !check_stream && !check_rt_tiles {
+    let check_upload = UPLOAD_RETIREMENTS_COUNT.load(Ordering::Acquire) > 0;
+    if !check_copy && !check_stream && !check_rt_tiles && !check_upload {
         return;
     }
     let Some(host) = host() else {
@@ -939,6 +958,18 @@ fn reap_completed_copy_retirements() {
             }
         }
         RT_TILES_RETIREMENTS_COUNT.store(q.len(), Ordering::Release);
+    }
+    if check_upload {
+        let done = fence_completed_value(&host.upload_fence);
+        let mut q = UPLOAD_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|e| e.fence_val <= done) {
+            if let Some(e) = q.pop_front() {
+                leases.extend(e.leases);
+                total_bytes = total_bytes.saturating_add(e.bytes);
+                payloads.push(e.payload);
+            }
+        }
+        UPLOAD_RETIREMENTS_COUNT.store(q.len(), Ordering::Release);
     }
     if !leases.is_empty() {
         crate::allocators::drop_leases_batch(leases);
@@ -1605,10 +1636,51 @@ fn copy_submit_worker() {
                     COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
                 }
             }
+            CopyJob::TextureCopyList {
+                list,
+                lease,
+                signal_upload_val,
+                bytes,
+                payload,
+            } => {
+                // Execute on hardware `COPY` DMA (`stream_copy_queue` when 2 COPY queues
+                // are enabled, else the single unified `copy_queue` clone).
+                let target_queue = &host.stream_copy_queue;
+                let cmd_list: ID3D12CommandList = list.clone().into();
+                // SAFETY: closed COPY command list; source upload buffers and destination
+                // `Hosted` textures stay alive in `UPLOAD_RETIREMENTS` until `upload_fence`.
+                let ran = unsafe {
+                    crate::heapfeed::flush_wc();
+                    queue_execute(target_queue, &[Some(cmd_list)]);
+                    queue_signal(target_queue, &host.upload_fence, signal_upload_val)
+                };
+                if let Err(e) = ran {
+                    fail(format_args!("async COPY DMA texture upload submit failed ({e})"));
+                }
+                // Closed command list can be immediately recycled after `ExecuteCommandLists`.
+                READY_COPY_LISTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(list);
+                host.upload_sent.store(signal_upload_val, Ordering::Release);
+                COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+                COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+                host.upload_submitted.store(signal_upload_val, Ordering::SeqCst);
+                notify_copy_submitted();
+                let mut retire = UPLOAD_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+                retire.push_back(CopyRetire {
+                    fence_val: signal_upload_val,
+                    leases: vec![lease],
+                    bytes,
+                    payload,
+                });
+                UPLOAD_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
+            }
         }
         if COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
             || STREAM_COPY_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
             || RT_TILES_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
+            || UPLOAD_RETIREMENTS_COUNT.load(Ordering::Acquire) >= 16
         {
             reap_completed_copy_retirements();
         }
@@ -1621,8 +1693,13 @@ fn copy_submit_worker() {
 /// before Batch 2 can begin).
 const MAX_PREPARED_MIPS: usize = 1;
 
+enum MipsCmd {
+    Direct(Small),
+    Copy(CopySmall),
+}
+
 struct PreparedMipsBatch {
-    cmd: Small,
+    cmd: MipsCmd,
     needs_compute_wait: bool,
     seen_hosted: Vec<std::sync::Arc<crate::texevents::Hosted>>,
     shows: Vec<(u64, std::sync::Arc<crate::texevents::Hosted>)>,
@@ -1736,18 +1813,22 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// `stream_copy_fence` is not yet signalled behind.
 static STREAM_COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `LARP_STREAM_COPY_QUEUE` (default ON): routes streamed geometry `pieces`
-/// uploads and geometry `UpdateTileMappings` onto a dedicated `COPY` queue so
-/// frame-critical uploads and `GRAPHICS` never ping-pong behind `tiles_fence`.
+/// `LARP_STREAM_COPY_QUEUE` (default OFF in Wave D.1 strict 3-queue topology;
+/// `=1` opts into a 2nd `COPY` queue for geometry pieces + `UpdateTileMappings`):
+/// A/B proven on `Tour-Explosion` `NullExec v2` that consolidating onto 1× `COPY`
+/// DMA (`1× DIRECT + 1× COMPUTE + 1× COPY`) cuts hitches `-80%` (`10 → 2`) and
+/// lifts Burst 1%/0.1% Lows `+5.0/+6.2 FPS` (`26.3/22.7 → 31.3/28.9`).
 #[inline]
 pub(crate) fn stream_copy_queue_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !std::env::var("LARP_STREAM_COPY_QUEUE")
+        let on = std::env::var("LARP_STREAM_COPY_QUEUE")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
         if on {
-            tracing::info!("copy queue: dedicated stream_copy_queue enabled for geometry pieces + UpdateTileMappings (LARP_STREAM_COPY_QUEUE=0 disables)");
+            tracing::info!("copy queue: dedicated 2nd stream_copy_queue opted in (LARP_STREAM_COPY_QUEUE=1)");
+        } else {
+            tracing::info!("copy queue: unified 1x COPY DMA queue active (Wave D.1 3-queue topology; LARP_STREAM_COPY_QUEUE=1 splits)");
         }
         on
     })
@@ -4321,15 +4402,20 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let stream_copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
+        let stream_copy_queue: ID3D12CommandQueue = if stream_copy_queue_on() {
+            let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_COPY,
+                ..Default::default()
+            })?;
+            name(&q, || "host stream copy queue".into());
+            q
+        } else {
+            copy_queue.clone()
+        };
         let stream_copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         name(&queue, || "host graphics queue (direct)".into());
         name(&compute, || "host compute queue".into());
         name(&copy_queue, || "host copy queue".into());
-        name(&stream_copy_queue, || "host stream copy queue".into());
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let rt_tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let upload_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
@@ -4429,9 +4515,10 @@ fn create() -> windows::core::Result<Host> {
             rt_tiles_host_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             rt_tiles_buildq_waited: std::sync::atomic::AtomicU64::new(0),
             rt_graphics_tiles_made: std::sync::atomic::AtomicBool::new(false),
-            upload_queue: OnceLock::new(),
             upload_fence,
             upload_sent: std::sync::atomic::AtomicU64::new(0),
+            upload_queued: std::sync::atomic::AtomicU64::new(0),
+            upload_submitted: std::sync::atomic::AtomicU64::new(0),
             upload_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             last_rt_touch_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
@@ -12183,7 +12270,8 @@ impl Host {
                     let copy_q_count = non_pieces + n_over;
                     if copy_q_count > 0 {
                         let tc = hitch.then(std::time::Instant::now);
-                        let ahead_waits = self.compute_copy_ahead_barrier(false, true);
+                        let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
+                        let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
                         let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                         for send in &up {
                             send.copy.note_copy_fence(copy_fence_val);
@@ -12261,7 +12349,8 @@ impl Host {
                     } else {
                         0
                     };
-                    let ahead_waits = self.compute_copy_ahead_barrier(false, true);
+                    let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
+                    let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
                     let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                     for send in &up {
                         send.copy.note_copy_fence(copy_fence_val);
@@ -12345,7 +12434,8 @@ impl Host {
                                 len: c.len,
                             });
                         }
-                        self.copy_send_refs_on(number, &copies, false, true);
+                        let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
+                        self.copy_send_refs_on(number, &copies, false, needs_ahead);
                         drop(copies);
                         let copy_fence_val = self.signal_copies();
                         for send in &up {
@@ -12644,7 +12734,8 @@ impl Host {
                 if stream_copy_queue_on() {
                     if non_pieces > 0 {
                         let t_c = hitch_on.then(std::time::Instant::now);
-                        let ahead_waits = self.compute_copy_ahead_barrier(false, true);
+                        let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), false);
+                        let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
                         let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                         if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
                             for send in &up {
@@ -12712,7 +12803,8 @@ impl Host {
                         0
                     };
                     let t_c = hitch_on.then(std::time::Instant::now);
-                    let ahead_waits = self.compute_copy_ahead_barrier(false, true);
+                    let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), pieces_overwrite);
+                    let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
                     let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
                     if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
                         for send in &up {
@@ -12781,7 +12873,8 @@ impl Host {
                             copies.extend(queued.iter().map(|q| q.copy_to(buffer, arenas)));
                         }
                         let t_c = hitch_on.then(std::time::Instant::now);
-                        self.copy_send_refs_on(number, &copies, false, true);
+                        let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), false);
+                        self.copy_send_refs_on(number, &copies, false, needs_ahead);
                         if let Some(t) = t_c {
                             _small_log.copy_us += t.elapsed().as_micros() as u64;
                         }
@@ -13305,6 +13398,44 @@ impl Host {
         self.copy_send_refs_on(number, copies, false, true);
     }
 
+    /// Clones `Host.queues[COMPUTE]` so `rt::buildq` can unify onto the single
+    /// hardware `COMPUTE` queue (Wave D.1 3-queue consolidation).
+    #[inline]
+    pub(crate) fn compute_queue_clone(&self) -> ID3D12CommandQueue {
+        self.queues[crate::queues::COMPUTE].clone()
+    }
+
+    /// Per-ring-buffer / per-buffer generation check for `ahead::copy_barrier`
+    /// (Wave D.1): returns `false` when every target in this copy batch is
+    /// proven disjoint from unlanded Frame N-1/N-2 GPU reads (e.g. strictly
+    /// 3-buffered Frame Heap 1–3 copies and settled direct buffer objects).
+    #[inline]
+    fn copy_batch_needs_ahead_barrier(
+        &self,
+        up: &[crate::shadow::OwnedSend],
+        heap: Option<&HeapCopyPayload>,
+        has_piece_overwrites: bool,
+    ) -> bool {
+        if !crate::queue::ahead::is_outstanding() {
+            return false;
+        }
+        if has_piece_overwrites {
+            return true;
+        }
+        if let Some((_, _, _, copy_gen)) = heap
+            && crate::heapfeed::copy_gen_needs_ahead_barrier(*copy_gen)
+        {
+            return true;
+        }
+        if !up.is_empty() {
+            let done = finished();
+            if up.iter().any(|s| s.copy.may_be_read_by_inflight(done)) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn compute_copy_ahead_barrier(&self, use_stream: bool, needs_ahead_barrier: bool) -> [u64; 2] {
         if !needs_ahead_barrier || !crate::queue::ahead::on() {
             return [0; 2];
@@ -13322,10 +13453,11 @@ impl Host {
         }
     }
 
-    fn wait_copy_submitted(&self, copy_target: u64, stream_target: u64, rt_tiles_target: u64) {
+    fn wait_copy_submitted(&self, copy_target: u64, stream_target: u64, rt_tiles_target: u64, upload_target: u64) {
         if self.copy_submitted.load(Ordering::Acquire) >= copy_target
             && self.stream_copy_submitted.load(Ordering::Acquire) >= stream_target
             && self.rt_tiles_submitted.load(Ordering::Acquire) >= rt_tiles_target
+            && self.upload_submitted.load(Ordering::Acquire) >= upload_target
         {
             return;
         }
@@ -13342,6 +13474,7 @@ impl Host {
         while self.copy_submitted.load(Ordering::SeqCst) < copy_target
             || self.stream_copy_submitted.load(Ordering::SeqCst) < stream_target
             || self.rt_tiles_submitted.load(Ordering::SeqCst) < rt_tiles_target
+            || self.upload_submitted.load(Ordering::SeqCst) < upload_target
         {
             let (next_g, timeout) = COPY_SUBMITTED_CV
                 .wait_timeout(g, std::time::Duration::from_secs(5))
@@ -13351,13 +13484,15 @@ impl Host {
                 // SAFETY: plain device status query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     fail(format_args!(
-                        "host GPU device removed while waiting on larp-copy-submit (copy {}/{}, stream {}/{}, rt_tiles {}/{})",
+                        "host GPU device removed while waiting on larp-copy-submit (copy {}/{}, stream {}/{}, rt_tiles {}/{}, upload {}/{})",
                         self.copy_submitted.load(Ordering::Acquire),
                         copy_target,
                         self.stream_copy_submitted.load(Ordering::Acquire),
                         stream_target,
                         self.rt_tiles_submitted.load(Ordering::Acquire),
                         rt_tiles_target,
+                        self.upload_submitted.load(Ordering::Acquire),
+                        upload_target,
                     ));
                 }
                 tracing::warn!(
@@ -13367,6 +13502,8 @@ impl Host {
                     stream_target,
                     rt_tiles_submitted = self.rt_tiles_submitted.load(Ordering::Acquire),
                     rt_tiles_target,
+                    upload_submitted = self.upload_submitted.load(Ordering::Acquire),
+                    upload_target,
                     "larp-copy-submit: waited >5s for copy queue signal"
                 );
             }
@@ -13384,13 +13521,15 @@ impl Host {
             0
         };
         let rt_tiles_target = self.rt_tiles_queued.load(Ordering::Acquire);
-        if copy_target > 0 || stream_target > 0 || rt_tiles_target > 0 {
-            self.wait_copy_submitted(copy_target, stream_target, rt_tiles_target);
+        let upload_target = self.upload_queued.load(Ordering::Acquire);
+        if copy_target > 0 || stream_target > 0 || rt_tiles_target > 0 || upload_target > 0 {
+            self.wait_copy_submitted(copy_target, stream_target, rt_tiles_target, upload_target);
         }
     }
 
     /// Synchronously drains all queued copy-queue work (`copy_submitted >= copy_queued`)
-    /// and waits for `copy_fence`, `stream_copy_fence`, and `rt_tiles_fence` to complete on the GPU.
+    /// and waits for `copy_fence`, `stream_copy_fence`, `rt_tiles_fence`, and `upload_fence`
+    /// to complete on the GPU.
     #[allow(dead_code)]
     pub(crate) fn wait_copy_idle(&self) {
         self.drain_copy_submitted();
@@ -13409,6 +13548,11 @@ impl Host {
             0
         };
         let rt_tiles_target = self.rt_tiles_queued.load(Ordering::Acquire);
+        let upload_target = if async_copy_submit_on() {
+            self.upload_queued.load(Ordering::Acquire)
+        } else {
+            self.upload_sent.load(Ordering::Acquire)
+        };
         let wait_fence = |fence: &ID3D12Fence, target: u64, what: &'static str| {
             if target == 0 {
                 return;
@@ -13431,6 +13575,7 @@ impl Host {
         wait_fence(&self.copy_fence, copy_target, "copy queue idle drain");
         wait_fence(&self.stream_copy_fence, stream_target, "stream copy queue idle drain");
         wait_fence(&self.rt_tiles_fence, rt_tiles_target, "RT tiles copy queue idle drain");
+        wait_fence(&self.upload_fence, upload_target, "texture upload copy queue idle drain");
         reap_completed_copy_retirements();
     }
 
@@ -13808,6 +13953,7 @@ impl Host {
                         if need_copy { value } else { 0 },
                         if need_stream { s_val } else { 0 },
                         0,
+                        0,
                     );
                 }
                 if need_copy {
@@ -13872,80 +14018,68 @@ impl Host {
         }
     }
 
-    /// Dedicated async-upload `DIRECT` queue (`LARP_ASYNC_UPLOAD_QUEUE=1`): reuses
-    /// `presentq::own_queue` if already active, else lazily creates a dedicated
-    /// `D3D12_COMMAND_LIST_TYPE_DIRECT` queue.
-    fn upload_queue(&self) -> Option<&ID3D12CommandQueue> {
-        if !async_upload_queue_on() {
-            return None;
+    /// Submits a closed `COPY` command list carrying pure first-fill `CopyTextureRegion`
+    /// uploads (`COMMON` implicit promote/decay, 0 barriers) onto hardware `COPY` DMA
+    /// (via `larp-copy-submit` when `LARP_ASYNC_COPY_SUBMIT=1`), signalling `upload_fence`
+    /// and retiring the allocator lease + upload buffers/textures strictly on `upload_fence`.
+    /// Eliminates the 2nd `DIRECT` `upload_queue` and decouples `COMPUTE`/`GRAPHICS` from
+    /// `sends_at` lockstep (Wave D.1).
+    fn submit_copy_upload_list(
+        &self,
+        number: u64,
+        (lease, list): CopySmall,
+        bytes: usize,
+        payload: Box<dyn std::any::Any + Send>,
+    ) {
+        lease.closed();
+        if async_copy_submit_on() {
+            let next_val = self.upload_queued.fetch_add(1, Ordering::AcqRel) + 1;
+            enqueue_copy_job(CopyJob::TextureCopyList {
+                list,
+                lease,
+                signal_upload_val: next_val,
+                bytes,
+                payload,
+            });
+            return;
         }
-        self.upload_queue
-            .get_or_init(|| {
-                if let Some(q) = presentq::own_queue(self) {
-                    tracing::info!(
-                        "upload queue: reusing presentq own_queue (DIRECT) for LARP_ASYNC_UPLOAD_QUEUE=1"
-                    );
-                    return Some(q);
-                }
-                // SAFETY: plain D3D12 direct command queue creation.
-                match unsafe {
-                    self.device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        ..Default::default()
-                    })
-                } {
-                    Ok(q) => {
-                        name(&q, || "host async texture uploads (direct)".into());
-                        tracing::info!(
-                            "upload queue: created dedicated DIRECT upload queue (LARP_ASYNC_UPLOAD_QUEUE=1)"
-                        );
-                        Some(q)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "upload queue: creation failed; falling back to GRAPHICS pre_lists"
-                        );
-                        None
-                    }
-                }
-            })
-            .as_ref()
-    }
-
-    /// Executes a closed `DIRECT` first-fill texture upload list on `upload_queue`
-    /// and signals `upload_fence`, decoupling `COMPUTE` from `GRAPHICS` `sends_at`.
-    fn submit_upload_list(&self, number: u64, cmd: Small) {
-        let Some(uq) = self.upload_queue() else {
-            fail(format_args!("async upload queue missing in submit_upload_list"));
-        };
+        let target_queue = &self.stream_copy_queue;
         let next_val = self.upload_sent.load(Ordering::Relaxed) + 1;
-        let list: ID3D12CommandList = cmd.1.list.clone().into();
-        // SAFETY: closed DIRECT command list; `upload_queue` and `upload_fence` are owned by
-        // `Host` and serialized under the submission lock.
+        let cmd_list: ID3D12CommandList = list.clone().into();
+        // SAFETY: closed COPY command list; source buffers and textures stay alive via
+        // `retire_release` until graphics submission `number` (which waits on `upload_fence`).
         let ran = crate::submitzones::host(|| unsafe {
-            queue_execute(uq, &[Some(list)]);
-            queue_signal(uq, &self.upload_fence, next_val)
+            crate::heapfeed::flush_wc();
+            queue_execute(target_queue, &[Some(cmd_list)]);
+            queue_signal(target_queue, &self.upload_fence, next_val)
         });
         if let Err(e) = ran {
-            fail(format_args!("async upload queue submit failed ({e})"));
+            fail(format_args!("sync COPY DMA texture upload submit failed ({e})"));
         }
         self.upload_sent.store(next_val, Ordering::Release);
-        keep_small(number, cmd, Vec::new());
+        keep_copy(number, (lease, list));
+        retire_release(bytes, payload);
     }
 
-    /// Orders host queue `queue` (`GRAPHICS` or `COMPUTE`) behind all async-upload
-    /// work signalled on `upload_fence` so far (no-op if already waited or completed).
+    /// Orders host queue `queue` (`GRAPHICS` or `COMPUTE`) behind all async COPY DMA
+    /// texture uploads signalled on `upload_fence` so far (no-op if already waited or completed).
     fn behind_upload(&self, queue: usize) {
-        let target = self.upload_sent.load(Ordering::Acquire);
+        let target = if async_copy_submit_on() {
+            self.upload_queued.load(Ordering::Acquire)
+        } else {
+            self.upload_sent.load(Ordering::Acquire)
+        };
         if target <= self.upload_waited[queue].load(Ordering::Relaxed) {
             return;
+        }
+        if async_copy_submit_on() && !copy_wait_before_signal_on() {
+            self.wait_copy_submitted(0, 0, 0, target);
         }
         self.upload_waited[queue].store(target, Ordering::Relaxed);
         if fence_reached(&self.upload_fence, target) {
             return;
         }
-        // SAFETY: our queue and upload fence at an already-signalled value.
+        // SAFETY: our queue and upload fence at an already-queued/signalled value.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.upload_fence, target) } {
             fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
         }
@@ -13954,7 +14088,15 @@ impl Host {
     /// Synchronously drains `upload_fence` if any async upload work is still in flight
     /// (called from `Host::settle`).
     fn wait_upload_idle(&self) {
-        let target = self.upload_sent.load(Ordering::Acquire);
+        let target = if async_copy_submit_on() {
+            let t = self.upload_queued.load(Ordering::Acquire);
+            if t > 0 {
+                self.wait_copy_submitted(0, 0, 0, t);
+            }
+            t
+        } else {
+            self.upload_sent.load(Ordering::Acquire)
+        };
         if target == 0 {
             return;
         }
@@ -14192,29 +14334,23 @@ impl Host {
         // the lists that may still read them (`crate::texevents::linger_many`).
         crate::texevents::linger_many(drained.unbind, number);
         let t_unbind = t0.map(|t| t.elapsed());
+        let mut copy_upload_cmd: Option<(CopySmall, Vec<std::sync::Arc<crate::texevents::Hosted>>)> = None;
         if !drained.uploads.is_empty() {
             // Fresh textures (`!hosted.ready()`) have never been bound on any
             // in-flight compute list, so only existing textures need to wait
             // behind in-flight compute work.
             let any_ready = drained.uploads.iter().any(|u| u.hosted.ready());
-            let use_upload_q = !any_ready && self.upload_queue().is_some();
-            if any_ready {
-                self.graphics_send_all(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
-            } else if !use_upload_q && pre.is_none() {
-                self.sends_made.store(true, Ordering::Relaxed);
-            }
-            let read = crate::texevents::shader_read();
             // Each texture moves once to the copy state and once out of it,
             // however many uploads of it the drain has.
             let mut seen = FastSet::with_capacity_and_hasher(drained.uploads.len(), Default::default());
             // (Each with its texture, made here if neither the texture
             // thread nor a slot needed it yet; one the host had no memory
             // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
+            let textures: Vec<(&std::sync::Arc<crate::texevents::Hosted>, &ID3D12Resource)> = drained
                 .uploads
                 .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+                .map(|u| &u.hosted)
+                .filter(|h| seen.insert(std::sync::Arc::as_ptr(h) as usize))
                 .filter_map(|h| {
                     let was_made = h.made().is_some();
                     let tex = h.texture(crate::texevents::Maker::Drain)?;
@@ -14224,102 +14360,126 @@ impl Host {
                     Some((h, tex))
                 })
                 .collect();
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
-                .iter()
-                .filter_map(|(h, texture)| {
-                    // Recycled textures may start in `SHADER_READ` (`0xC0`) or
-                    // `SHADER_READ | COPY_SOURCE` (`0x8C0`) even before `!h.ready()`.
-                    let state = if h.ready() { read } else { h.first_state() };
-                    (state != D3D12_RESOURCE_STATE_COPY_DEST)
-                        .then(|| transition(texture, state, D3D12_RESOURCE_STATE_COPY_DEST))
-                })
-                .collect();
-            // `LARP_PRESENT_QUEUE=1` (part `own`) when `LARP_ASYNC_UPLOAD_QUEUE=0`:
-            // first-fill texture event uploads go to `presentq::own_send` in COMMON state.
-            let first_fill = to_copy.is_empty();
-            let moved = !use_upload_q && first_fill && !textures.is_empty() && presentq::own_moves(self);
-            let rest = if moved { D3D12_RESOURCE_STATE_COMMON } else { read };
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
-                textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, rest)).collect();
-            let record_tex = |list: &ID3D12GraphicsCommandList| unsafe {
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (i, upload) in drained.uploads.iter().enumerate() {
-                    if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
-                        continue;
-                    }
-                    let Some((buffer, copies)) = upload.copies() else { continue };
-                    let Some(texture) = upload.hosted.made() else { continue };
-                    for (subresource, footprint) in copies {
-                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(texture),
-                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                        };
-                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(buffer),
-                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                        };
-                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                    }
-                }
-                if !to_read.is_empty() {
-                    list.ResourceBarrier(&to_read);
-                }
-            };
-            if use_upload_q {
-                if !textures.is_empty() {
-                    let Some((lease, cmd)) = self.small_list() else {
-                        fail(format_args!("no host list for the async texture events' uploads"));
-                    };
-                    record_tex(&cmd.list);
-                    // SAFETY: open DIRECT upload list owned exclusively by this submission.
-                    if let Err(e) = unsafe { cmd.list.Close() } {
-                        fail(format_args!("the async texture events' upload list did not close ({e})"));
-                    }
-                    self.submit_upload_list(number, (lease, cmd));
-                }
-            } else if !moved
-                && let Some(batch) = pre
-            {
-                record_tex(batch.list());
-            } else {
-                let Some((lease, cmd)) = self.small_list() else {
-                    fail(format_args!("no host list for the texture events' uploads"));
+            // Wave D.1: pure first-fill uploads on `copy_queue_eligible` textures
+            // starting & resting in `COMMON` go straight to hardware `COPY` DMA
+            // with ZERO barriers (implicit `COMMON -> COPY_DEST -> COMMON` decay)
+            // and ZERO `DIRECT` `upload_queue` context switches!
+            let use_copy_q = !any_ready
+                && !textures.is_empty()
+                && async_upload_queue_on()
+                && textures.iter().all(|(h, _)| {
+                    h.copy_queue_eligible()
+                        && h.first_state() == D3D12_RESOURCE_STATE_COMMON
+                        && h.rest() == D3D12_RESOURCE_STATE_COMMON
+                });
+            if use_copy_q {
+                let Some((lease, list)) = self.copy_list() else {
+                    fail(format_args!("no COPY list for async texture events' uploads"));
                 };
-                if !moved {
-                    crate::cardzones::layer(&cmd.list, true, "layer: texture uploads");
-                }
-                record_tex(&cmd.list);
-                if !moved {
-                    crate::cardzones::layer_close(&cmd.list);
-                }
-                let sent = unsafe {
-                    (|| -> windows::core::Result<bool> {
-                        if moved {
-                            cmd.list.Close()?;
-                            let refilled = textures.iter().any(|(h, _)| h.ready());
-                            let moving: Vec<&ID3D12Resource> = textures.iter().map(|(_, t)| *t).collect();
-                            crate::submitzones::host(|| presentq::own_send(self, &cmd.list, &moving, read, refilled));
-                            return Ok(true);
+                // SAFETY: open COPY list; all destination textures start in `COMMON`
+                // and implicitly promote to `COPY_DEST` and decay back to `COMMON`.
+                unsafe {
+                    for (i, upload) in drained.uploads.iter().enumerate() {
+                        if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
+                            continue;
                         }
-                        self.behind_upload(crate::queues::GRAPHICS);
+                        let Some((buffer, copies)) = upload.copies() else { continue };
+                        let Some(texture) = upload.hosted.made() else { continue };
+                        for (subresource, footprint) in copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                    }
+                }
+                if let Err(e) = unsafe { list.Close() } {
+                    fail(format_args!("the async COPY texture events' upload list did not close ({e})"));
+                }
+                let hosted_keep: Vec<std::sync::Arc<crate::texevents::Hosted>> = textures
+                    .iter()
+                    .map(|(h, _)| (*h).clone())
+                    .collect();
+                copy_upload_cmd = Some(((lease, list), hosted_keep));
+            } else {
+                if any_ready {
+                    self.graphics_send_all(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
+                } else if pre.is_none() {
+                    self.sends_made.store(true, Ordering::Relaxed);
+                }
+                let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
+                    .iter()
+                    .filter_map(|(h, texture)| {
+                        // Recycled or `COMMON`-resting textures start in `rest()` or `first_state()`.
+                        let state = if h.ready() { h.rest() } else { h.first_state() };
+                        (state != D3D12_RESOURCE_STATE_COPY_DEST)
+                            .then(|| transition(texture, state, D3D12_RESOURCE_STATE_COPY_DEST))
+                    })
+                    .collect();
+                let to_read: Vec<D3D12_RESOURCE_BARRIER> = textures
+                    .iter()
+                    .filter_map(|(h, texture)| {
+                        let rest = h.rest();
+                        (rest != D3D12_RESOURCE_STATE_COPY_DEST)
+                            .then(|| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, rest))
+                    })
+                    .collect();
+                let record_tex = |list: &ID3D12GraphicsCommandList| unsafe {
+                    if !to_copy.is_empty() {
+                        list.ResourceBarrier(&to_copy);
+                    }
+                    for (i, upload) in drained.uploads.iter().enumerate() {
+                        if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
+                            continue;
+                        }
+                        let Some((buffer, copies)) = upload.copies() else { continue };
+                        let Some(texture) = upload.hosted.made() else { continue };
+                        for (subresource, footprint) in copies {
+                            let to = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(texture),
+                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                            };
+                            let from = D3D12_TEXTURE_COPY_LOCATION {
+                                pResource: std::mem::transmute_copy(buffer),
+                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                            };
+                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        }
+                    }
+                    if !to_read.is_empty() {
+                        list.ResourceBarrier(&to_read);
+                    }
+                };
+                if let Some(batch) = pre {
+                    record_tex(batch.list());
+                } else {
+                    let Some((lease, cmd)) = self.small_list() else {
+                        fail(format_args!("no host list for the texture events' uploads"));
+                    };
+                    crate::cardzones::layer(&cmd.list, true, "layer: texture uploads");
+                    record_tex(&cmd.list);
+                    crate::cardzones::layer_close(&cmd.list);
+                    self.behind_upload(crate::queues::GRAPHICS);
+                    let sent = unsafe {
                         crate::submitzones::host(|| -> windows::core::Result<()> {
                             cmd.list.Close()?;
                             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd.list.clone().into())]);
                             Ok(())
-                        })?;
-                        Ok(false)
-                    })()
-                };
-                let batched = match sent {
-                    Ok(b) => b,
-                    Err(e) => fail(format_args!("the texture events' uploads could not be sent ({e})")),
-                };
-                keep_small(number, (lease, cmd), Vec::new());
-                if !batched {
+                        })
+                    };
+                    if let Err(e) = sent {
+                        fail(format_args!("the texture events' uploads could not be sent ({e})"));
+                    }
+                    keep_small(number, (lease, cmd), Vec::new());
                     self.card_sent(crate::queues::GRAPHICS);
                 }
             }
@@ -14327,8 +14487,17 @@ impl Host {
                 h.set_sent(number);
             }
         }
-        // Until this submission has finished (it is counted started).
-        retire_unique_pooled_uploads(drained.uploads.into_iter().filter_map(|u| u.buffer()));
+        if let Some((copy_cmd, hosted_keep)) = copy_upload_cmd {
+            let (unique_bufs, bytes) = dedup_buffers_by_key(
+                drained.uploads.into_iter().filter_map(|u| u.buffer()),
+                |b| std::sync::Arc::as_ptr(b) as usize,
+                |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
+            );
+            self.submit_copy_upload_list(number, copy_cmd, bytes, Box::new((unique_bufs, hosted_keep)));
+        } else {
+            // Until this submission has finished (it is counted started).
+            retire_unique_pooled_uploads(drained.uploads.into_iter().filter_map(|u| u.buffer()));
+        }
         let t_uploads = t0.map(|t| t.elapsed());
         let mut mirrors = drained.mirrors;
         if mirrors.len() >= 16 {
@@ -14431,24 +14600,6 @@ impl Host {
             Op::Upload { into, .. } | Op::GpuDetile { into, .. } => into.ready(),
             Op::Shows { .. } => false,
         });
-        let cmd = READY_SMALL_LISTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-            .unwrap_or_else(|| {
-                let Some(list) = self.closed_list(crate::allocators::DIRECT) else {
-                    fail(format_args!("no host list for async mip handles' copies"));
-                };
-                let list7 = list
-                    .cast::<ID3D12GraphicsCommandList7>()
-                    .unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})")));
-                SmallCmd { list, list7 }
-            });
-        let lease = match crate::allocators::open(crate::allocators::DIRECT, &cmd.list) {
-            Ok(lease) => lease,
-            Err(e) => fail(format_args!("async mip handles' list did not open ({e})")),
-        };
-        let list = &cmd.list;
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut role: Vec<u8> = Vec::new();
@@ -14468,6 +14619,127 @@ impl Host {
                 gpu_batches.push((idx, batch));
             }
         }
+        // Wave D.1 fast path: pure first-fill `Op::Upload` + `Op::Shows` batches
+        // targeting `copy_queue_eligible` textures starting & resting in `COMMON`
+        // encode onto a `COPY` command list with ZERO barriers (`COMMON` implicit
+        // promote/decay) and execute on hardware `COPY` DMA!
+        let maybe_copy_q = !needs_compute_wait && gpu_batches.is_empty() && async_upload_queue_on();
+        if maybe_copy_q {
+            let mut all_copy_ok = true;
+            let mut copy_ops: Vec<(usize, usize)> = Vec::new();
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Op::Upload { into, buffer, .. } => {
+                        if seen_buffers.insert(std::sync::Arc::as_ptr(buffer) as usize) {
+                            buffers.push(buffer.clone());
+                        }
+                        let Some(dst) = find(&mut seen, &mut seen_idx, into, &mut created) else {
+                            continue;
+                        };
+                        if !seen[dst].hosted.copy_queue_eligible()
+                            || seen[dst].state != D3D12_RESOURCE_STATE_COMMON
+                            || seen[dst].hosted.rest() != D3D12_RESOURCE_STATE_COMMON
+                        {
+                            all_copy_ok = false;
+                            break;
+                        }
+                        copy_ops.push((idx, dst));
+                    }
+                    Op::Shows { handle, hosted } => {
+                        let _ = find(&mut seen, &mut seen_idx, hosted, &mut created);
+                        shows.push((*handle, hosted.clone()));
+                    }
+                    Op::Copy { .. } | Op::GpuDetile { .. } => {
+                        all_copy_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_copy_ok {
+                let copy_list = READY_COPY_LISTS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pop()
+                    .unwrap_or_else(|| {
+                        let Some(list) = self.closed_list(crate::allocators::COPY) else {
+                            fail(format_args!("no COPY list for async mip handles' copies"));
+                        };
+                        list
+                    });
+                let lease = match crate::allocators::open(crate::allocators::COPY, &copy_list) {
+                    Ok(lease) => lease,
+                    Err(e) => fail(format_args!("async mip handles' COPY list did not open ({e})")),
+                };
+                // SAFETY: open COPY list owned by `larp-mips-encode`; all destinations
+                // start in `COMMON`, implicitly promote to `COPY_DEST`, and decay to `COMMON`.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        for &(op_idx, dst) in &copy_ops {
+                            if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
+                                for &(subresource, footprint) in copies {
+                                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(&seen[dst].texture),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                    };
+                                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                                        pResource: std::mem::transmute_copy(buffer.resource()),
+                                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                    };
+                                    copy_list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                }
+                            }
+                        }
+                        copy_list.Close()?;
+                        Ok(())
+                    })()
+                };
+                if let Err(e) = recorded {
+                    fail(format_args!("async mip handles' COPY list could not be recorded ({e})"));
+                }
+                lease.closed();
+                let seen_hosted: Vec<_> = seen.into_iter().map(|s| s.hosted).collect();
+                return PreparedMipsBatch {
+                    cmd: MipsCmd::Copy((lease, copy_list)),
+                    needs_compute_wait: false,
+                    seen_hosted,
+                    shows,
+                    ops,
+                    upload_buffers: buffers,
+                    gpu_scratch: None,
+                    ops_count: ops_len,
+                    waves_count: u32::from(!copy_ops.is_empty()),
+                    barriers_count: 0,
+                    created_count: created,
+                    encode_us: t_enc0.elapsed().as_micros() as u64,
+                };
+            }
+            // Fallback to DIRECT path: reset partially populated accumulators cleanly.
+            seen.clear();
+            seen_idx.clear();
+            shows.clear();
+            buffers.clear();
+            seen_buffers.clear();
+        }
+        let cmd = READY_SMALL_LISTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| {
+                let Some(list) = self.closed_list(crate::allocators::DIRECT) else {
+                    fail(format_args!("no host list for async mip handles' copies"));
+                };
+                let list7 = list
+                    .cast::<ID3D12GraphicsCommandList7>()
+                    .unwrap_or_else(|e| fail(format_args!("no host barrier interface ({e})")));
+                SmallCmd { list, list7 }
+            });
+        let lease = match crate::allocators::open(crate::allocators::DIRECT, &cmd.list) {
+            Ok(lease) => lease,
+            Err(e) => fail(format_args!("async mip handles' list did not open ({e})")),
+        };
+        let list = &cmd.list;
         let mut gpu_scratch: Option<(ID3D12Resource, u64)> = None;
         let mut gpu_op_offsets: FastMap<usize, u64> = FastMap::default();
         if !gpu_batches.is_empty()
@@ -14663,7 +14935,7 @@ impl Host {
         lease.closed();
         let seen_hosted: Vec<_> = seen.into_iter().map(|s| s.hosted).collect();
         PreparedMipsBatch {
-            cmd: (lease, cmd),
+            cmd: MipsCmd::Direct((lease, cmd)),
             needs_compute_wait,
             seen_hosted,
             shows,
@@ -14691,26 +14963,34 @@ impl Host {
         let hitch_on = crate::hitch::enabled();
         let t0 = hitch_on.then(std::time::Instant::now);
         let _zone = larp_tracy::zone!("mips: splice pre-recorded copies");
-        let use_upload_q = !batch.needs_compute_wait && self.upload_queue().is_some();
-        if use_upload_q {
-            self.submit_upload_list(number, batch.cmd);
-        } else {
-            if batch.needs_compute_wait {
-                self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
-            } else if pre.is_none() {
-                self.sends_made.store(true, Ordering::Relaxed);
+        let mut deferred_copy_cmd: Option<CopySmall> = None;
+        match batch.cmd {
+            MipsCmd::Copy(copy_cmd) => {
+                if batch.waves_count > 0 {
+                    deferred_copy_cmd = Some(copy_cmd);
+                } else {
+                    // Pure `Op::Shows` batch with 0 copy ops: recycle COPY list immediately.
+                    keep_copy(number, copy_cmd);
+                }
             }
-            if let Some(pre_batch) = pre {
-                pre_batch.push_closed(batch.cmd);
-            } else {
-                self.behind_upload(crate::queues::GRAPHICS);
-                let cmd_list: ID3D12CommandList = batch.cmd.1.list.clone().into();
-                // SAFETY: pre-recorded closed command list; buffers/textures retained below.
-                crate::submitzones::host(|| unsafe {
-                    queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd_list)]);
-                });
-                keep_small(number, batch.cmd, Vec::new());
-                self.card_sent(crate::queues::GRAPHICS);
+            MipsCmd::Direct(direct_cmd) => {
+                if batch.needs_compute_wait {
+                    self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
+                } else if pre.is_none() {
+                    self.sends_made.store(true, Ordering::Relaxed);
+                }
+                if let Some(pre_batch) = pre {
+                    pre_batch.push_closed(direct_cmd);
+                } else {
+                    self.behind_upload(crate::queues::GRAPHICS);
+                    let cmd_list: ID3D12CommandList = direct_cmd.1.list.clone().into();
+                    // SAFETY: pre-recorded closed command list; buffers/textures retained below.
+                    crate::submitzones::host(|| unsafe {
+                        queue_execute(&self.queues[crate::queues::GRAPHICS], &[Some(cmd_list)]);
+                    });
+                    keep_small(number, direct_cmd, Vec::new());
+                    self.card_sent(crate::queues::GRAPHICS);
+                }
             }
         }
         let t_exec = hitch_on.then(std::time::Instant::now);
@@ -14754,9 +15034,23 @@ impl Host {
             retire_release(0, scratch.clone());
             crate::gpu_detile::return_scratch(scratch, scratch_size, D3D12_RESOURCE_STATE_COPY_SOURCE, number);
         }
-        retire_unique_pooled_uploads(batch.upload_buffers);
-        if !batch.seen_hosted.is_empty() || !batch.shows.is_empty() || !batch.ops.is_empty() {
-            reap_now(0, (batch.seen_hosted, batch.shows, batch.ops));
+        if let Some(copy_cmd) = deferred_copy_cmd {
+            let (unique_bufs, bytes) = dedup_buffers_by_key(
+                batch.upload_buffers,
+                |b| std::sync::Arc::as_ptr(b) as usize,
+                |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
+            );
+            self.submit_copy_upload_list(
+                number,
+                copy_cmd,
+                bytes,
+                Box::new((unique_bufs, batch.seen_hosted, batch.shows, batch.ops)),
+            );
+        } else {
+            retire_unique_pooled_uploads(batch.upload_buffers);
+            if !batch.seen_hosted.is_empty() || !batch.shows.is_empty() || !batch.ops.is_empty() {
+                reap_now(0, (batch.seen_hosted, batch.shows, batch.ops));
+            }
         }
         Self::finish_mips_slots(all_slots);
         if let (Some(t0), Some(t_ex), Some(t4)) = (t0, t_exec, t_sent) {
@@ -14924,45 +15218,14 @@ impl Host {
             Op::Upload { into, .. } | Op::GpuDetile { into, .. } => into.ready(),
             Op::Shows { .. } => false,
         });
-        let use_upload_q = !needs_compute_wait && self.upload_queue().is_some();
-        if needs_compute_wait {
-            self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
-        } else if !use_upload_q && pre.is_none() {
-            self.sends_made.store(true, Ordering::Relaxed);
-        }
-        let batched = !use_upload_q && pre.is_some();
-        let mut standalone = if !batched {
-            let Some(small) = self.small_list() else {
-                fail(format_args!("no host list for the mip handles' copies"));
-            };
-            if !use_upload_q {
-                crate::cardzones::layer(&small.1.list, true, "layer: mip handles' copies");
-            }
-            Some(small)
-        } else {
-            None
-        };
-        let list: &ID3D12GraphicsCommandList = if batched {
-            pre.as_deref_mut().unwrap().list()
-        } else {
-            &standalone.as_ref().unwrap().1.list
-        };
-        let t_open = hitch_on.then(std::time::Instant::now);
-        let mut seen: Vec<Seen> = Vec::new();
-        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
-        let mut role: Vec<u8> = Vec::new();
-        let mut shows = Vec::new();
-        let mut buffers = Vec::new();
-        let mut seen_buffers = FastSet::default();
-        let mut created: u32 = 0;
+        let has_gpu_detile = ops.iter().any(|op| matches!(op, Op::GpuDetile { .. }));
         // World-entry bursts can arrive with hundreds/thousands of unmade `Hosted`
         // textures in a single `mips_send`: pre-create them in parallel across up to
         // 4 threads so serial `CreatePlacedResource` doesn't spike `TextureSend`.
+        let mut created: u32 = 0;
         if ops.len() > 32 {
             let mut unmade: Vec<&std::sync::Arc<Hosted>> = Vec::new();
             let mut unmade_keys: FastSet<usize> = FastSet::default();
-            let mut collect = |h: &'static ()| { let _ = h; };
-            let _ = &mut collect;
             for op in &ops {
                 match op {
                     Op::Upload { into, .. } | Op::GpuDetile { into, .. } => {
@@ -14994,8 +15257,6 @@ impl Host {
                 }
             }
             if unmade.len() >= 16 {
-                // Dispatch onto the persistent warm `run_parallel_handles` worker pool
-                // instead of spawning OS threads per burst on `larp-submit`.
                 fn make_hosted_drain(ptr: u64) {
                     // SAFETY: `unmade` borrows live `Arc<Hosted>`s inside `ops` for the call's duration.
                     let h = unsafe { &*(ptr as *const Hosted) };
@@ -15010,6 +15271,161 @@ impl Host {
                 }
             }
         }
+        let mut seen: Vec<Seen> = Vec::new();
+        let mut seen_idx: FastMap<usize, usize> = FastMap::default();
+        let mut role: Vec<u8> = Vec::new();
+        let mut shows = Vec::new();
+        let mut buffers = Vec::new();
+        let mut seen_buffers = FastSet::default();
+        // Wave D.1 inline COPY DMA fast path: pure first-fill `Op::Upload` + `Op::Shows`
+        // batches targeting `COMMON`-state `copy_queue_eligible` textures go straight onto
+        // hardware `COPY` DMA with ZERO barriers and ZERO 2nd `DIRECT` queue!
+        if !needs_compute_wait && !has_gpu_detile && async_upload_queue_on() {
+            let mut all_copy_ok = true;
+            let mut copy_ops: Vec<(usize, usize)> = Vec::new();
+            for (idx, op) in ops.iter().enumerate() {
+                match op {
+                    Op::Upload { into, buffer, .. } => {
+                        if seen_buffers.insert(std::sync::Arc::as_ptr(buffer) as usize) {
+                            buffers.push(buffer.clone());
+                        }
+                        let Some(dst) = find(&mut seen, &mut seen_idx, into, &mut created) else {
+                            continue;
+                        };
+                        if !seen[dst].hosted.copy_queue_eligible()
+                            || seen[dst].state != D3D12_RESOURCE_STATE_COMMON
+                            || seen[dst].hosted.rest() != D3D12_RESOURCE_STATE_COMMON
+                        {
+                            all_copy_ok = false;
+                            break;
+                        }
+                        copy_ops.push((idx, dst));
+                    }
+                    Op::Shows { handle, hosted } => {
+                        let _ = find(&mut seen, &mut seen_idx, hosted, &mut created);
+                        shows.push((*handle, hosted.clone()));
+                    }
+                    Op::Copy { .. } | Op::GpuDetile { .. } => {
+                        all_copy_ok = false;
+                        break;
+                    }
+                }
+            }
+            if all_copy_ok {
+                let copy_cmd = if !copy_ops.is_empty() {
+                    let Some((lease, copy_list)) = self.copy_list() else {
+                        fail(format_args!("no COPY list for inline mip handles' copies"));
+                    };
+                    // SAFETY: open COPY list; destinations start & rest in `COMMON`.
+                    let recorded = unsafe {
+                        (|| -> windows::core::Result<()> {
+                            for &(op_idx, dst) in &copy_ops {
+                                if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
+                                    for &(subresource, footprint) in copies {
+                                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(&seen[dst].texture),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
+                                        };
+                                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                                            pResource: std::mem::transmute_copy(buffer.resource()),
+                                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                                        };
+                                        copy_list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                    }
+                                }
+                            }
+                            copy_list.Close()?;
+                            Ok(())
+                        })()
+                    };
+                    if let Err(e) = recorded {
+                        fail(format_args!("inline mip handles' COPY list could not be recorded ({e})"));
+                    }
+                    Some((lease, copy_list))
+                } else {
+                    None
+                };
+                for s in &seen {
+                    s.hosted.drained();
+                }
+                let mut loaded_show_handles: Vec<u64> = Vec::new();
+                for (handle, hosted) in &shows {
+                    hosted.set_sent(number);
+                    if hosted.is_loaded() {
+                        loaded_show_handles.push(*handle);
+                    }
+                }
+                struct DeferredSent(Vec<u64>);
+                impl Drop for DeferredSent {
+                    fn drop(&mut self) {
+                        if !self.0.is_empty() {
+                            crate::mips::sent_many(&self.0);
+                        }
+                    }
+                }
+                let (all_slots, remade_count) = if !shows.is_empty() {
+                    let res = crate::texevents::handle_sent_and_slots(&shows);
+                    if !loaded_show_handles.is_empty() {
+                        reap_now(0, DeferredSent(loaded_show_handles));
+                    }
+                    res
+                } else {
+                    (Vec::new(), 0)
+                };
+                if remade_count > 0 {
+                    crate::mips::remade(remade_count);
+                }
+                let seen_hosted: Vec<_> = seen.into_iter().map(|s| s.hosted).collect();
+                if let Some(copy_cmd) = copy_cmd {
+                    let (unique_bufs, bytes) = dedup_buffers_by_key(
+                        buffers,
+                        |b| std::sync::Arc::as_ptr(b) as usize,
+                        |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
+                    );
+                    self.submit_copy_upload_list(
+                        number,
+                        copy_cmd,
+                        bytes,
+                        Box::new((unique_bufs, seen_hosted, shows, ops)),
+                    );
+                } else {
+                    retire_unique_pooled_uploads(buffers);
+                    if !seen_hosted.is_empty() || !shows.is_empty() || !ops.is_empty() {
+                        reap_now(0, (seen_hosted, shows, ops));
+                    }
+                }
+                Self::finish_mips_slots(all_slots);
+                return;
+            }
+            seen.clear();
+            seen_idx.clear();
+            shows.clear();
+            buffers.clear();
+            seen_buffers.clear();
+        }
+        if needs_compute_wait {
+            self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
+        } else if pre.is_none() {
+            self.sends_made.store(true, Ordering::Relaxed);
+        }
+        let batched = pre.is_some();
+        let mut standalone = if !batched {
+            let Some(small) = self.small_list() else {
+                fail(format_args!("no host list for the mip handles' copies"));
+            };
+            crate::cardzones::layer(&small.1.list, true, "layer: mip handles' copies");
+            Some(small)
+        } else {
+            None
+        };
+        let list: &ID3D12GraphicsCommandList = if batched {
+            pre.as_deref_mut().unwrap().list()
+        } else {
+            &standalone.as_ref().unwrap().1.list
+        };
+        let t_open = hitch_on.then(std::time::Instant::now);
         let mut waves: u32 = 0;
         let mut barrier_calls: u32 = 0;
         let ops_len = ops.len();
@@ -15218,9 +15634,7 @@ impl Host {
                     barrier_calls += 1;
                 }
                 t_encode = hitch_on.then(std::time::Instant::now);
-                if use_upload_q {
-                    list.Close()?;
-                } else if !batched {
+                if !batched {
                     crate::cardzones::layer_close(list);
                     self.behind_upload(crate::queues::GRAPHICS);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -15236,13 +15650,6 @@ impl Host {
             Ok(b) => b,
             Err(e) => fail(format_args!("the mip handles' copies could not be sent ({e})")),
         };
-        if use_upload_q && let Some(small) = standalone.take() {
-            if waves > 0 || barrier_calls > 0 {
-                self.submit_upload_list(number, small);
-            } else {
-                keep_small(number, small, Vec::new());
-            }
-        }
         let t_record = hitch_on.then(std::time::Instant::now);
         for s in &seen {
             s.hosted.drained();
@@ -15284,7 +15691,7 @@ impl Host {
         if let Some(small) = standalone.take() {
             keep_small(number, small, Vec::new());
         }
-        if !batched && !use_upload_q {
+        if !batched {
             self.card_sent(crate::queues::GRAPHICS);
         }
         if let Some((scratch, scratch_size)) = gpu_scratch {
@@ -17702,7 +18109,7 @@ impl Host {
         // Wave B.3 (Wall V2-11): apply `COPY_WAIT_BEFORE_SIGNAL` to `rt_tiles_fence`
         // and elide completed GPU fence waits in Release (`!d3d12_debug()`).
         if !copy_wait_before_signal_on() {
-            self.wait_copy_submitted(0, 0, target);
+            self.wait_copy_submitted(0, 0, target, 0);
         }
         if target > self.rt_tiles_waited[queue].load(Ordering::Relaxed) {
             self.rt_tiles_waited[queue].store(target, Ordering::Relaxed);
