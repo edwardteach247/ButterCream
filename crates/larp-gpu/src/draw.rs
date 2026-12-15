@@ -13383,17 +13383,57 @@ impl State {
         let mut owing_hi = 0usize;
         let all_in_heap = count <= req.in_heap;
         let hv_range = ctx.host.heap_view_range();
-        for i in 0..built.entries.len() {
-            let e = built.entries[i];
+        let unbuilt = unbuilt_on();
+        let is_transient = req.is_transient;
+        let n_entries = built.entries.len();
+        for i in 0..n_entries {
+            #[cfg(target_arch = "x86_64")]
+            if is_transient && i + 2 < n_entries {
+                // SAFETY: `i + 2 < n_entries == built.entries.len()`.
+                let next_k = unsafe { (*built.entries.get_unchecked(i + 2)) & tablefill::INDEX };
+                if all_in_heap || next_k < req.in_heap {
+                    // SAFETY: prefetching thread-private transient descriptor heap entry.
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                            (req.table + u64::from(next_k) * 32) as *const i8,
+                        );
+                    }
+                }
+            }
+            // SAFETY: `i < n_entries == built.entries.len()`.
+            let e = unsafe { *built.entries.get_unchecked(i) };
             let k = e & tablefill::INDEX;
             let slot = k as TableSlot;
             let in_range = all_in_heap || k < req.in_heap;
+            let is_read = req.reads.has(k);
             let handle_k = req.table + u64::from(k) * 32;
             let (record, parsed) = if !in_range {
+                if !is_read && unbuilt {
+                    let w = (k as usize) >> 6;
+                    built.owing[w] |= 1u64 << (k & 63);
+                    built.owed += 1;
+                    owing_lo = owing_lo.min(w);
+                    owing_hi = owing_hi.max(w + 1);
+                    built.at[k as usize] = i as u16 + 1;
+                    built.records.push(NO_RECORD);
+                    built.entries[i] = mark_unbuilt(e);
+                    continue;
+                }
                 (NO_RECORD, crate::descriptor::ParsedRecord::Empty)
-            } else if req.is_transient {
+            } else if is_transient {
                 // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
                 let raw = unsafe { (handle_k as *const [u64; 4]).read_unaligned() };
+                if !is_read && unbuilt && !crate::descriptor::stage::is_carried_bytes_raw(raw) {
+                    let w = (k as usize) >> 6;
+                    built.owing[w] |= 1u64 << (k & 63);
+                    built.owed += 1;
+                    owing_lo = owing_lo.min(w);
+                    owing_hi = owing_hi.max(w + 1);
+                    built.at[k as usize] = i as u16 + 1;
+                    built.records.push(raw);
+                    built.entries[i] = mark_unbuilt(e);
+                    continue;
+                }
                 (raw, crate::descriptor::parse_raw_record(raw))
             } else {
                 crate::descriptor::read_parsed_record(handle_k)
@@ -13415,9 +13455,9 @@ impl State {
                 None
             };
             let is_bytes = bytes_word.is_some();
-            if !is_bytes && !req.reads.has(k) && unbuilt_on() {
-                let w = k as usize / 64;
-                built.owing[w] |= 1 << (k % 64);
+            if !is_bytes && !is_read && unbuilt {
+                let w = (k as usize) >> 6;
+                built.owing[w] |= 1u64 << (k & 63);
                 built.owed += 1;
                 owing_lo = owing_lo.min(w);
                 owing_hi = owing_hi.max(w + 1);
@@ -13480,7 +13520,7 @@ impl State {
                             in_range,
                             handle_k,
                             entry_kind(e),
-                            req.reads.has(k),
+                            is_read,
                             None,
                             Some(parsed),
                             stage_ctx,
@@ -13886,7 +13926,9 @@ impl State {
                         // SAFETY: `i < n_entries <= entries.len() == records.len()`.
                         let old = unsafe { *carry.built.entries.get_unchecked(i) };
                         let k = old & tablefill::INDEX;
-                        if (old & (ENTRY_CARRIABLE | OWED)) == ENTRY_CARRIABLE
+                        let carriable = (old & ENTRY_CARRIABLE) != 0;
+                        let fast_unbuilt = !carriable && (old & UNBUILT) != 0 && !carry.reads.has(k);
+                        if (carriable || fast_unbuilt)
                             && unsafe {
                                 record_eq_32_ptr(
                                     carry.built.records.as_ptr().add(i),
@@ -13894,8 +13936,18 @@ impl State {
                                 )
                             }
                         {
-                            carried_or |= old;
-                            fast_lasts_mask |= Lasts::mask_bit_of(old);
+                            if carriable {
+                                carried_or |= old;
+                                if (old & OWED) == 0 {
+                                    fast_lasts_mask |= Lasts::mask_bit_of(old);
+                                    continue;
+                                }
+                            }
+                            let w = (k as usize) >> 6;
+                            carry.built.owing[w] |= 1u64 << (k & 63);
+                            carry.built.owed += 1;
+                            carry.owing_lo = carry.owing_lo.min(w);
+                            carry.owing_hi = carry.owing_hi.max(w + 1);
                             continue;
                         }
                         non_fast += 1;

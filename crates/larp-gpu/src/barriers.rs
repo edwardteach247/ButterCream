@@ -1731,31 +1731,32 @@ fn written_layout(layout: u32) -> bool {
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
+#[inline(always)]
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     // D3D12 Enhanced Barriers spec: SYNC_ALL cannot be combined with other bits,
     // and SYNC_NONE is only valid with ACCESS_NO_ACCESS (fixes D3D12 error 1417).
-    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) {
-        SYNC_ALL
-    } else {
-        sync
-    };
-    let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    let force_all = ((sync & SYNC_ALL) != 0) | ((sync == SYNC_NONE) & (access != ACCESS_NO_ACCESS));
+    let sync = if force_all { SYNC_ALL } else { sync };
+    let no_copy = ((sync & SYNC_ALL) != 0) | (sync == SYNC_NONE);
+    let sync_with_copy = if no_copy { sync } else { sync | SYNC_COPY };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
-            if access == ACCESS_NO_ACCESS {
-                (LAYOUT_COMMON, access, sync)
-            } else {
-                (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
-            }
+            let no_acc = access == ACCESS_NO_ACCESS;
+            (
+                LAYOUT_COMMON,
+                if no_acc { access } else { ACCESS_COMMON },
+                if no_acc { sync } else { sync_with_copy },
+            )
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
-            if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
-                (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
-            } else {
-                (layout, access, sync)
-            }
+            let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+            let add_copy = (access != ACCESS_NO_ACCESS) & ((access & ACCESS_SHADER_RESOURCE) != 0);
+            (
+                out_layout,
+                if add_copy { access | ACCESS_COPY_SOURCE } else { access },
+                if add_copy { sync_with_copy } else { sync },
+            )
         }
         _ => (layout, access, sync),
     }
