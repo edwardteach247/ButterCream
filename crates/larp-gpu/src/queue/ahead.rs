@@ -20,8 +20,8 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::object::This;
@@ -308,14 +308,21 @@ fn outstanding() -> Option<(u64, [u64; 2])> {
     (count > 0).then_some((newest, targets))
 }
 
-static WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+/// Lock-free wake epoch + waiter counter backed by Windows `WaitOnAddress` /
+/// `WakeByAddressAll` (Wave B.2 / Wall V2-13): zero mutex lock/unlock in `pushed()`,
+/// `fence_set()`, `relay_landed()`, and `frame_end()`.
+static WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static WAKE_WAITERS: AtomicU32 = AtomicU32::new(0);
 
+#[inline]
 fn wake() {
     if !matches!(mode(), ONE | TWO) {
         return;
     }
-    *WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    WAKE.1.notify_all();
+    WAKE_EPOCH.fetch_add(1, AcqRel);
+    if WAKE_WAITERS.load(SeqCst) != 0 {
+        crate::fence::wake_address((&WAKE_EPOCH as *const AtomicU64).cast());
+    }
 }
 
 thread_local! {
@@ -369,8 +376,17 @@ pub fn frame_end(value: u64) -> bool {
         return false;
     }
     let began = Instant::now();
+    struct WaiterGuard;
+    impl Drop for WaiterGuard {
+        #[inline]
+        fn drop(&mut self) {
+            WAKE_WAITERS.fetch_sub(1, SeqCst);
+        }
+    }
+    WAKE_WAITERS.fetch_add(1, SeqCst);
+    let _waiter = WaiterGuard;
     loop {
-        let generation = *WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = WAKE_EPOCH.load(Acquire);
         match present_value() {
             Some(now) if reached(now, value) => return false,
             None => return false,
@@ -382,9 +398,18 @@ pub fn frame_end(value: u64) -> bool {
         if began.elapsed() >= Duration::from_secs(2) {
             return false;
         }
-        let lock = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *lock == generation {
-            let _ = WAKE.1.wait_timeout(lock, Duration::from_micros(250));
+        // SAFETY: `WAKE_EPOCH` and `generation` are aligned live 8-byte words;
+        // 1 ms timeout keeps fallback safety if an external fence advances silently.
+        let waited = unsafe {
+            crate::fence::wait_on_address(
+                (&WAKE_EPOCH as *const AtomicU64).cast(),
+                (&generation as *const u64).cast(),
+                8,
+                1,
+            )
+        };
+        if !waited {
+            std::thread::yield_now();
         }
     }
 }

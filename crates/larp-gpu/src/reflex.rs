@@ -478,11 +478,21 @@ fn sleep_enabled() -> bool {
     })
 }
 
-/// The title's update thread is about to run a game tick: the driver's
-/// sleep, then the simulation of a new frame begins.
+/// The title's update thread is about to run a game tick: Unified Start-of-Frame
+/// 144 Hz Pacing Coordinator (Wave B.2 / Wall V2-12).
+/// - When Reflex is active with sleep enabled, Reflex Sleep owns start-of-frame pacing.
+/// - Otherwise, wait on the swapchain waitable frame-latency object (when active)
+///   and apply `framecap::pace()` here at Frame Start BEFORE the title reads input,
+///   never stalling `larp-submit` / `larp-present` at frame end.
 pub fn tick_begin() {
     TICKED.store(true, Relaxed);
-    let Some(api) = api() else { return };
+    let Some(api) = api() else {
+        crate::host::wait_waitable_frame_start();
+        if !crate::slfg::live() && !crate::xefg::presents() {
+            crate::framecap::pace(false, true);
+        }
+        return;
+    };
     let frame = number();
     if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
@@ -501,6 +511,11 @@ pub fn tick_begin() {
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
+    } else {
+        crate::host::wait_waitable_frame_start();
+        if !crate::slfg::live() && !crate::xefg::presents() {
+            crate::framecap::pace(false, true);
+        }
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);

@@ -1755,35 +1755,110 @@ fn queue_kind_bit(kind: u32) -> u8 {
     if crate::queues::for_kind(kind) == crate::queues::COMPUTE { 2 } else { 1 }
 }
 
-static WAITED: std::sync::Mutex<Option<crate::host::FastMap<u64, u8>>> = std::sync::Mutex::new(None);
+/// Lock-free open-addressed table of 8-byte aligned memory words named by title
+/// `ValueWait`s (`WAITED`, Wave B.3 / Wall V2-9), backed by an overflow `RwLock`
+/// map if more than 512 unique words are ever registered. Eliminates the global
+/// `WAITED` mutex on every bottom-of-pipe `WriteValue` call!
+const WAITED_SLOTS: usize = 512;
+const WAITED_MASK: usize = WAITED_SLOTS - 1;
+static WAITED_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITED_KEYS: [std::sync::atomic::AtomicU64; WAITED_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; WAITED_SLOTS];
+static WAITED_BITS: [std::sync::atomic::AtomicU8; WAITED_SLOTS] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; WAITED_SLOTS];
+static WAITED_OVERFLOW_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WAITED_OVERFLOW: std::sync::RwLock<Option<crate::host::FastMap<u64, u8>>> = std::sync::RwLock::new(None);
 
-/// Notes the memory `wait` reads ([`WAITED`]) along with the waiting list's queue class.
+#[inline(always)]
+fn waited_hash(word: u64) -> usize {
+    (word.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize & WAITED_MASK
+}
+
+#[inline]
+fn waited_insert_word(word: u64, bit: u8) {
+    // 8-byte aligned words always have bit 0 == 0; store `word | 1` so 0 stays empty sentinel.
+    let key = word | 1;
+    let start = waited_hash(word);
+    for probe in 0..WAITED_SLOTS {
+        let idx = (start + probe) & WAITED_MASK;
+        let cur = WAITED_KEYS[idx].load(std::sync::atomic::Ordering::Acquire);
+        if cur == key {
+            WAITED_BITS[idx].fetch_or(bit, std::sync::atomic::Ordering::Release);
+            WAITED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if cur == 0 {
+            match WAITED_KEYS[idx].compare_exchange(
+                0,
+                key,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    WAITED_BITS[idx].fetch_or(bit, std::sync::atomic::Ordering::Release);
+                    WAITED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                Err(existing) if existing == key => {
+                    WAITED_BITS[idx].fetch_or(bit, std::sync::atomic::Ordering::Release);
+                    WAITED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let mut ov = WAITED_OVERFLOW.write().unwrap_or_else(|e| e.into_inner());
+    *ov.get_or_insert_with(Default::default).entry(word).or_insert(0) |= bit;
+    WAITED_OVERFLOW_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    WAITED_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn waited_lookup_word(word: u64) -> u8 {
+    let key = word | 1;
+    let start = waited_hash(word);
+    for probe in 0..WAITED_SLOTS {
+        let idx = (start + probe) & WAITED_MASK;
+        let cur = WAITED_KEYS[idx].load(std::sync::atomic::Ordering::Acquire);
+        if cur == key {
+            return WAITED_BITS[idx].load(std::sync::atomic::Ordering::Acquire);
+        }
+        if cur == 0 {
+            return 0;
+        }
+    }
+    if WAITED_OVERFLOW_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let ov = WAITED_OVERFLOW.read().unwrap_or_else(|e| e.into_inner());
+        ov.as_ref().and_then(|m| m.get(&word).copied()).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Notes the memory `wait` reads ([`WAITED_KEYS`]) along with the waiting list's queue class.
 fn waited_at(wait: &ValueWait, waiter_kind: u32) {
     let (address, bytes) = wait.place();
     if address == 0 {
         return;
     }
     let bit = queue_kind_bit(waiter_kind);
-    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let words = waited.get_or_insert_with(Default::default);
     for word in (address as u64 & !7..address as u64 + bytes as u64).step_by(8) {
-        *words.entry(word).or_insert(0) |= bit;
+        waited_insert_word(word, bit);
     }
 }
 
 /// Whether a value wait has named any of the `bytes` at `address`
-/// ([`WAITED`]), requiring a mid-list cut for a writer of `writer_kind`.
+/// ([`WAITED_KEYS`]), requiring a mid-list cut for a writer of `writer_kind`.
 fn waited(address: u64, bytes: usize, writer_kind: u32) -> bool {
-    let waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(words) = waited.as_ref() else {
+    if !WAITED_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
         return false;
-    };
+    }
     let scoped = scoped_write_cut_enabled();
     let other_mask = !queue_kind_bit(writer_kind);
     (address & !7..address + bytes as u64).step_by(8).any(|word| {
-        words
-            .get(&word)
-            .is_some_and(|&mask| if scoped { (mask & other_mask) != 0 } else { mask != 0 })
+        let mask = waited_lookup_word(word);
+        if scoped { (mask & other_mask) != 0 } else { mask != 0 }
     })
 }
 

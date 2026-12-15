@@ -33,9 +33,13 @@ use crate::host::HostList;
 use crate::list::{Barrier, CopyLocation, DirectTableEntry};
 use crate::object::This;
 
+// Wave B.3 (Wall V2-9): profile-verified sweet spot via B-MID Auto F11:
+// `128/256` inflated D3D12 command lists +44% (225 -> 324 lists/f) and burned
+// +1.17 extra cores in `D3D12Core.dll`; `256/512` halves unstealable chunk tail
+// vs 1024 without bloating command list count.
 const DEFAULT_THRESHOLD: u32 = 256;
-const DEFAULT_CHUNK_DRAWS: u32 = 1024;
-const MAX_RECYCLED_CHUNKS: usize = 16;
+const DEFAULT_CHUNK_DRAWS: u32 = 512;
+const MAX_RECYCLED_CHUNKS: usize = 32;
 
 struct Config {
     enabled: bool,

@@ -324,8 +324,10 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
-        crate::poolheap::old_pool_tick();
-        crate::cardmem::pressure_tick();
+        // Wave B.2 (Wall V2-12): offload periodic `old_pool_tick`/`pressure_tick`
+        // maintenance onto `larp-housekeeping` (throttled to <=10 Hz) so frame-origin
+        // wakeups never acquire pool/VRAM locks on the title's submit thread.
+        crate::host::wake_frame_housekeeping();
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();

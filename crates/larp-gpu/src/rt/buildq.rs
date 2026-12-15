@@ -241,8 +241,13 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
         return;
     }
     // SAFETY: our queue and compute build queue's fence at an already-signalled value.
-    // Always issue explicit GPU Wait once per new fence value (no GetCompletedValue skip)
-    // so both GPU hardware and D3D12 debug layer see the cross-queue happens-before edge.
+    // Wave B.3 (Wall V2-11): in Release (`!d3d12_debug()`), elide redundant WDDM
+    // `queue.Wait` packets when the GPU has already retired `value`; keep explicit
+    // Wait under D3D12 debug layer so its cross-queue tracker observes every edge.
+    if !crate::host::d3d12_debug() && crate::host::fence_completed_value(&q.fence) >= value {
+        q.waited[slot].fetch_max(value, Ordering::AcqRel);
+        return;
+    }
     if let Err(e) = unsafe { queue.Wait(&q.fence, value) } {
         guard(TRACE_EARLY);
         tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
@@ -685,14 +690,16 @@ pub(crate) fn boundary(
             super::tlas_ready_fence,
         );
         if target > 0 && target > q.waited[slot].load(Ordering::Acquire) {
-            // SAFETY: our queue and compute build queue's fence at an already-signalled value.
-            // Always emit explicit Wait once per new `target` (never skipping via GetCompletedValue)
-            // so D3D12 debug layer's cross-queue tracker always observes the happens-before edge.
-            if let Err(e) = unsafe { queue.Wait(&q.fence, target) } {
-                guard(TRACE_EARLY);
-                tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
-            } else {
+            if !crate::host::d3d12_debug() && crate::host::fence_completed_value(&q.fence) >= target {
                 q.waited[slot].fetch_max(target, Ordering::AcqRel);
+            } else {
+                // SAFETY: our queue and compute build queue's fence at an already-signalled value.
+                if let Err(e) = unsafe { queue.Wait(&q.fence, target) } {
+                    guard(TRACE_EARLY);
+                    tracing::warn!(error = %e, "LARP_RT_BUILD_QUEUE=compute: wait failed");
+                } else {
+                    q.waited[slot].fetch_max(target, Ordering::AcqRel);
+                }
             }
         }
     }

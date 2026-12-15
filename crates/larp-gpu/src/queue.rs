@@ -227,9 +227,32 @@ enum Held {
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-/// Lock-free mirror of `!WAITING.is_empty()` for zero-contention fast-path return
-/// in `release_held` and `release_held_at_present`.
-static WAITING_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// Lock-free per-host-queue bitmask mirror of `!WAITING.is_empty()`
+/// (bit `1 << GRAPHICS`, bit `1 << COMPUTE`) for zero-contention fast paths
+/// in `release_held`, `release_held_at_present`, and `can_async_present`
+/// (Wave B.2 / Wall V2-12: compute holds never defeat graphics async present).
+static WAITING_NONEMPTY_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline(always)]
+fn waiting_any() -> bool {
+    WAITING_NONEMPTY_MASK.load(Ordering::Acquire) != 0
+}
+
+#[inline(always)]
+fn waiting_graphics() -> bool {
+    (WAITING_NONEMPTY_MASK.load(Ordering::Acquire) & (1u8 << crate::queues::GRAPHICS)) != 0
+}
+
+#[inline]
+fn sync_waiting_mask(waiting: &[usize]) {
+    let mut mask = 0u8;
+    for &q in waiting {
+        // SAFETY: queues in `WAITING` stay live until removed under lock.
+        let kind = unsafe { (*(q as *const Queue)).kind };
+        mask |= 1u8 << crate::queues::for_kind(kind);
+    }
+    WAITING_NONEMPTY_MASK.store(mask, Ordering::Release);
+}
 /// Signalled whenever a value wait or held queue may have become ready so
 /// `release_held_at_present` wakes immediately without Windows `sleep()` overshoot.
 static VALUE_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -474,8 +497,33 @@ struct SubmitLane {
     drained: Condvar,
 }
 
-const SUBMIT_LANE_MAX_RUNS: usize = 12;
+const SUBMIT_LANE_MAX_RUNS: usize = 64;
 const SUBMIT_LANE_MAX_PRESENTS: usize = 2;
+/// Number of threads currently blocked inside `SubmitLane::drained.wait(...)`
+/// so `submit_worker` skips `notify_all()` on the uncontended 99.9% fast path.
+static SUBMIT_DRAIN_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline(always)]
+fn notify_submit_drained(lane: &SubmitLane) {
+    if SUBMIT_DRAIN_WAITERS.load(Ordering::Acquire) != 0 {
+        lane.drained.notify_all();
+    }
+}
+
+struct SubmitDrainWaitGuard;
+impl SubmitDrainWaitGuard {
+    #[inline(always)]
+    fn enter() -> Self {
+        SUBMIT_DRAIN_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for SubmitDrainWaitGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        SUBMIT_DRAIN_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Number of `SubmitJob::Run`s enqueued or currently executing before `Host::submit`
 /// has incremented `STARTED`. Added to `host::submissions().0` so `retire_release`
@@ -642,7 +690,7 @@ fn submit_worker(lane: &'static SubmitLane) {
                     break (job, deferred_signals, merged);
                 }
                 s.busy = false;
-                lane.drained.notify_all();
+                notify_submit_drained(lane);
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 s = lane.has_work.wait(s).unwrap_or_else(|e| e.into_inner());
             }
@@ -668,14 +716,14 @@ fn submit_worker(lane: &'static SubmitLane) {
                         s.busy = false;
                     }
                     SUBMIT_LANE_INFLIGHT.fetch_sub(total_runs + deferred_count, Ordering::Release);
-                    lane.drained.notify_all();
+                    notify_submit_drained(lane);
                 }
                 // Deadlock-freedom: `submit_worker` MUST NOT call `release_held`
                 // directly because `release_held` -> `late_met` -> `settle_now` ->
                 // `drain_submit_lane` (or `release_held_at_present` holding
                 // `RELEASING` across `drain_submit_lane`) would AB-BA deadlock.
                 // Skip `VALUE_WAKE` lock when `WAITING` only holds fence waits.
-                if WAITING_NONEMPTY.load(Ordering::Acquire) {
+                if waiting_any() {
                     if has_value_waiters() {
                         notify_value_wake();
                     }
@@ -695,9 +743,9 @@ fn submit_worker(lane: &'static SubmitLane) {
                         s.busy = false;
                     }
                     SUBMIT_LANE_INFLIGHT.fetch_sub(1, Ordering::Release);
-                    lane.drained.notify_all();
+                    notify_submit_drained(lane);
                 }
-                if WAITING_NONEMPTY.load(Ordering::Acquire) {
+                if waiting_any() {
                     if has_value_waiters() {
                         notify_value_wake();
                     }
@@ -721,7 +769,7 @@ fn submit_worker(lane: &'static SubmitLane) {
                         s.busy = false;
                     }
                     SUBMIT_LANE_INFLIGHT.fetch_sub(1, Ordering::Release);
-                    lane.drained.notify_all();
+                    notify_submit_drained(lane);
                 }
             }
         }
@@ -744,8 +792,11 @@ pub(crate) fn enqueue_execute_late(
     {
         ensure_submit_worker(lane);
         let mut s = lock(&lane.state);
-        while s.queued_runs >= SUBMIT_LANE_MAX_RUNS {
-            s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+        if s.queued_runs >= SUBMIT_LANE_MAX_RUNS {
+            let _wg = SubmitDrainWaitGuard::enter();
+            while s.queued_runs >= SUBMIT_LANE_MAX_RUNS {
+                s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
         }
         PENDING_SUBMIT_RUNS.fetch_add(1, Ordering::AcqRel);
         SUBMIT_LANE_INFLIGHT.fetch_add(1, Ordering::AcqRel);
@@ -771,8 +822,11 @@ fn enqueue_present(
     };
     ensure_submit_worker(lane);
     let mut s = lock(&lane.state);
-    while s.queued_presents >= SUBMIT_LANE_MAX_PRESENTS {
-        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    if s.queued_presents >= SUBMIT_LANE_MAX_PRESENTS {
+        let _wg = SubmitDrainWaitGuard::enter();
+        while s.queued_presents >= SUBMIT_LANE_MAX_PRESENTS {
+            s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
     }
     SUBMIT_LANE_INFLIGHT.fetch_add(1, Ordering::AcqRel);
     s.queued_presents += 1;
@@ -812,8 +866,11 @@ pub(crate) fn drain_submit_lane() {
         return;
     };
     let mut s = lock(&lane.state);
-    while s.busy || !s.jobs.is_empty() {
-        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    if s.busy || !s.jobs.is_empty() {
+        let _wg = SubmitDrainWaitGuard::enter();
+        while s.busy || !s.jobs.is_empty() {
+            s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
@@ -1035,11 +1092,11 @@ fn watch_values() {
             }
             let budget_us = select_value_watch_spin_us(poll.is_cpu_gate, cpu_spin_us);
             let rem_us = budget_us.saturating_sub(spun_us);
-            if rem_us > 0 && WAITING_NONEMPTY.load(Ordering::Acquire) {
+            if rem_us > 0 && waiting_any() {
                 let started = std::time::Instant::now();
                 let deadline = started + std::time::Duration::from_micros(rem_us);
                 let mut spins = 16u32;
-                while WAITING_NONEMPTY.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                while waiting_any() && std::time::Instant::now() < deadline {
                     for _ in 0..spins {
                         std::hint::spin_loop();
                     }
@@ -1247,7 +1304,7 @@ fn submit_cut(this: This, lists: &[This]) {
         let mut waiting = lock(&WAITING);
         if !waiting.contains(&(this as usize)) {
             waiting.push(this as usize);
-            WAITING_NONEMPTY.store(true, Ordering::Release);
+            sync_waiting_mask(&waiting);
         }
     }
     // What ran may be what another queue waits for, and what was just
@@ -1428,9 +1485,7 @@ fn drain_held(forcing: DrainForce) {
             if held.is_empty() {
                 let mut waiting = lock(&WAITING);
                 waiting.retain(|&w| w != q);
-                if waiting.is_empty() {
-                    WAITING_NONEMPTY.store(false, Ordering::Release);
-                }
+                sync_waiting_mask(&waiting);
             }
         }
         if !moved {
@@ -1447,7 +1502,7 @@ fn drain_held(forcing: DrainForce) {
 /// one. `by` says who calls, for the count of waits to take
 /// [`RELEASING`].
 pub(crate) fn release_held(all: bool, by: Releaser) {
-    if !WAITING_NONEMPTY.load(Ordering::Acquire) {
+    if !waiting_any() {
         return;
     }
     let opt = crate::perf_flags::opt_release_held();
@@ -1517,7 +1572,7 @@ fn has_held_value_waits() -> bool {
 /// and only forces remaining waits after the grace window expires.
 fn release_held_at_present(presenting: This, late: bool) {
     drain_submit_lane();
-    if !WAITING_NONEMPTY.load(Ordering::Acquire) {
+    if !waiting_any() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
@@ -1529,7 +1584,7 @@ fn release_held_at_present(presenting: This, late: bool) {
             drain_held(DrainForce::None);
         }
         drain_submit_lane();
-        if WAITING_NONEMPTY.load(Ordering::Acquire) && has_held_value_waits() {
+        if waiting_any() && has_held_value_waits() {
             let started = std::time::Instant::now();
             while started.elapsed() < grace {
                 let elapsed = started.elapsed();
@@ -1556,12 +1611,12 @@ fn release_held_at_present(presenting: This, late: bool) {
                     drain_held(DrainForce::None);
                 }
                 drain_submit_lane();
-                if !WAITING_NONEMPTY.load(Ordering::Acquire) || !has_held_value_waits() {
+                if !waiting_any() || !has_held_value_waits() {
                     break;
                 }
             }
         }
-        if !WAITING_NONEMPTY.load(Ordering::Acquire) {
+        if !waiting_any() {
             return;
         }
     }
@@ -1739,9 +1794,7 @@ extern "system" fn release(this: This) -> u32 {
         held_releasing = true;
         let mut waiting = lock(&WAITING);
         waiting.retain(|&q| q != this as usize);
-        if waiting.is_empty() {
-            WAITING_NONEMPTY.store(false, Ordering::Release);
-        }
+        sync_waiting_mask(&waiting);
         (one, waiting)
     });
     // Hand off any speculative rescan that saw `RELEASING` busy while this
@@ -1945,7 +1998,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 let mut waiting = lock(&WAITING);
                 if !waiting.contains(&(this as usize)) {
                     waiting.push(this as usize);
-                    WAITING_NONEMPTY.store(true, Ordering::Release);
+                    sync_waiting_mask(&waiting);
                 }
             }
             // The fence may have got there meanwhile.
@@ -2126,7 +2179,9 @@ extern "system" fn present(
     // order behind Frame N's last `SubmitJob::Run` and ahead of Frame N's
     // `Signal(present_fence)` — ZERO `drain_submit_lane()` stall on the title's
     // submit thread!
-    let has_held = WAITING_NONEMPTY.load(Ordering::Acquire);
+    // Wave B.2 (Wall V2-12): check ONLY graphics-queue holds so compute-queue
+    // `Held::Wait` never defeats `can_async_present` on the presenting graphics queue.
+    let has_held = waiting_graphics();
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     let can_async_present = !has_held
         && !cfg!(feature = "diagnostics")
