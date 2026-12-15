@@ -2329,12 +2329,13 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     if !read.copies.is_empty() {
         read.copies.clear();
     }
-    if !read.buffer_copies.is_empty()
-        || !read.twins.is_empty()
-        || !read.aliased_clears.is_empty()
-        || !read.aliased_copies.is_empty()
-        || !read.twin_aliases.is_empty()
-        || !read.twin_uavs.is_empty()
+    if (read.buffer_copies.len()
+        | read.twins.len()
+        | read.aliased_clears.len()
+        | read.aliased_copies.len()
+        | read.twin_aliases.len()
+        | read.twin_uavs.len())
+        != 0
     {
         read.clear_cold();
     }
@@ -3889,6 +3890,14 @@ fn apply_side_effects_after(
     for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
         list.twin_in(&read.copies[*at], twin, *sub);
     }
+    if !read.post_clear_barriers.is_empty() {
+        read.post_clear_barriers.clear();
+    }
+    if !read.copy_zero_there.is_empty() {
+        read.copy_zero_there.clear();
+        read.copy_zero_back.clear();
+        read.copy_zero_copies.clear();
+    }
 }
 
 /// [`Read::widen`]) and its texture entries as texture barriers (nothing
@@ -3903,6 +3912,82 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         let bflags = barrier_flags();
         read_into(Some(list), count, groups, read, bflags);
+        // Fast path for pure-global barrier calls: collapses ~14 empty-vec branches
+        // into one bitwise-OR check, slashing branch mispredicts (`BR_M = 16.3 PTI`
+        // in Zen 4 uProf) and avoiding cold `Read` cache lines.
+        let non_global_len = read.buffers.len()
+            | read.textures.len()
+            | read.twins.len()
+            | read.aliased_clears.len()
+            | read.aliased_copies.len()
+            | read.twin_aliases.len()
+            | read.twin_uavs.len()
+            | read.buffer_copies.len()
+            | read.copies.len();
+        if non_global_len == 0 && !read.invalidates_twin {
+            if !read.kept.is_empty() {
+                if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 {
+                    read.widen();
+                }
+                read.host_access();
+                if read.kept.len() > 1 {
+                    read.coalesce_globals();
+                }
+                if (bflags & BF_NARROW) != 0 {
+                    let prev_st = list.stage_state();
+                    let mut st = prev_st;
+                    if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 || (st & STAGE_CLEAR_UAV) == 0 {
+                        for g in &mut read.kept {
+                            let (ng, _) = narrow_sync_before(*g, st);
+                            *g = ng;
+                        }
+                    }
+                    for g in &read.kept {
+                        st = advance_stage_state_on_global(st, *g);
+                    }
+                    if st != prev_st {
+                        list.set_stage_state(st);
+                    }
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                let recorded = if read.kept.is_empty() {
+                    "nothing recorded".to_owned()
+                } else {
+                    format!(
+                        "one Barrier call of {} global, 0 buffer and 0 texture barriers (0 twins given their depth textures, 0 depth textures their twins)",
+                        read.kept.len(),
+                    )
+                };
+                describe(count, groups, read, &recorded)
+            });
+            #[cfg(feature = "diagnostics")]
+            stated(list, read);
+            if (bflags & BF_DEDUP_GLOBAL) != 0 && !read.kept.is_empty() {
+                if let Some(prev) = list.last_global_barrier() {
+                    read.kept.retain(|&g| !global_subsumed_by(g, prev));
+                }
+            }
+            if !read.kept.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                crate::passes::by(stats::SITE_TITLE);
+                list.note_barriers(&read.kept, &read.buffers, &read.textures);
+                let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+                if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, false) {
+                    {
+                        let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
+                        record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
+                    }
+                    if read.kept.len() == 1 {
+                        list.set_last_global_barrier(read.kept[0]);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                recorded(list, stats::SITE_TITLE);
+            }
+            return read.orders_indirect;
+        }
         if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 && (!read.kept.is_empty() || !read.buffers.is_empty()) {
             read.widen();
         }

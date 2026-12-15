@@ -1776,14 +1776,13 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             }
             clear_vertex_stream_state(ctx);
 
-            let vbuf = *(geom.add(0x08) as *const *const u8);
             // `pieces.rs` patches both `+0x0033EF9` and `+0x003433E` (`vbuf+0x18` -> `vbuf+0x38`)
             // so streamed buffers supply their piece GPU address rather than CPU system memory.
             let vbuf_off = if ROOTSIZE_LEARNED.load(Relaxed) != 0 { 0x38 } else { 0x18 };
-            let vptr = *(vbuf.add(vbuf_off) as *const u64);
+            let vptr = *(vbuf0.add(vbuf_off) as *const u64);
             if *(ctx.add(0xda40) as *const u64) != vptr {
-                let stride = ((*(vbuf.add(0x0c) as *const u16)) & 0xfff) as u32;
-                let size = stride.wrapping_mul(*(vbuf.add(0x08) as *const u32));
+                let stride = ((*(vbuf0.add(0x0c) as *const u16)) & 0xfff) as u32;
+                let size = stride.wrapping_mul(*(vbuf0.add(0x08) as *const u32));
                 bind_root_cbv0_inline(ctx, vptr, size, base);
             }
             return 1;
@@ -1794,6 +1793,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
         let decl = *(geom.add(0x20) as *const *const u8);
         let elem_arr = *(decl.add(0x118) as *const *const u32);
         let mut decl_mask = *(decl.add(0x08) as *const u64);
+        let decl_mapped = (*decl.add(0x55) as i8) < 0;
 
         if *(ctx.add(0x12320) as *const *const u8) != decl {
             (ctx.add(0x12320) as *mut *const u8).write(decl);
@@ -1801,20 +1801,26 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
         }
 
         if pipe_mask == 0 || decl_mask == 0 {
-            if (*decl.add(0x55) as i8) < 0 {
+            if decl_mapped {
                 (ctx.add(0x12530) as *mut u32).write(0);
             }
             return 1;
         }
 
+        // Hoist loop-invariant pointers/masks and accumulate `dirty_vb` & `last_count`
+        // in registers (eliminates per-stream RMW on `ctx+0x12523` and dead stores to
+        // `ctx+0x12530`, cutting L1D traffic on Zen 4 where this fn ran at 77.8 L1DM PTI).
+        let override_mask = *mask_ptr;
+        let vb_ptr = vbuf0 as usize;
         let mut max_slot: i32 = -1;
         let mut bound_mask: u64 = 0;
         let mut elem_idx: usize = 0;
+        let mut dirty_vb = false;
+        let mut last_count: u32 = u32::MAX;
 
         loop {
             let stream_id = (*elem_arr.add(elem_idx)) >> 26;
-            let cur_decl = *(geom.add(0x20) as *const *const u8);
-            let slot = if (*cur_decl.add(0x55) as i8) < 0 {
+            let slot = if decl_mapped {
                 map_vertex_slot_inline(stream_id, base)
             } else {
                 elem_idx as i32
@@ -1822,38 +1828,33 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
 
             if slot >= 0 {
                 let s = slot as usize;
-                let override_mask = *mask_ptr;
+                let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
                 if (override_mask & (1u32 << (stream_id & 31))) != 0 {
                     let dummy_vb = get_dummy_vb_inline(base);
-                    let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
-                    let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
                     if p_vb.read() != dummy_vb || p_meta.read() != 4 {
                         p_vb.write(dummy_vb);
                         p_meta.write(4);
-                        *ctx.add(0x12523) |= 0x20;
+                        dirty_vb = true;
                     }
-                    (ctx.add(0x12530) as *mut u32).write((slot + 1) as u32);
+                    last_count = (slot + 1) as u32;
                 } else if *v40.add(0x104 + stream_id as usize) != 0 {
                     let stride_b = *v40.add(0xd0 + stream_id as usize) as u64;
                     let off_u32 = *(v40.add((stream_id as usize) * 4) as *const u32) as u64;
                     let packed = (off_u32 << 32) | stride_b;
-                    let vb_ptr = *(geom.add(0x08) as *const usize);
-                    let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
-                    let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
                     if p_vb.read() != vb_ptr || p_meta.read() != packed {
                         p_vb.write(vb_ptr);
                         p_meta.write(packed);
-                        *ctx.add(0x12523) |= 0x20;
+                        dirty_vb = true;
                     }
-                    (ctx.add(0x12530) as *mut u32).write((slot + 1) as u32);
+                    last_count = (slot + 1) as u32;
                 } else {
-                    let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
                     if p_vb.read() != 0 {
                         p_vb.write(0);
-                        (ctx.add(0x12538 + s * 8) as *mut u64).write(0);
-                        *ctx.add(0x12523) |= 0x20;
+                        p_meta.write(0);
+                        dirty_vb = true;
                     }
-                    (ctx.add(0x12530) as *mut u32).write(slot as u32);
+                    last_count = slot as u32;
                 }
                 bound_mask |= 1u64 << (s & 63);
             }
@@ -1873,21 +1874,38 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             }
         }
 
-        let end_decl = *(geom.add(0x20) as *const *const u8);
-        if (*end_decl.add(0x55) as i8) < 0 {
+        if decl_mapped {
             let final_count = if max_slot >= 0 {
                 let limit = (max_slot + 1) as usize;
-                for s in 0..limit {
-                    if (bound_mask & (1u64 << (s & 63))) == 0 {
+                if limit <= 64 {
+                    let full_mask = if limit == 64 { u64::MAX } else { (1u64 << limit) - 1 };
+                    let mut missing = full_mask & !bound_mask;
+                    if missing != 0 {
                         let dummy_vb = get_dummy_vb_inline(base);
-                        let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
-                        let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
-                        if p_vb.read() != dummy_vb || p_meta.read() != 4 {
-                            p_vb.write(dummy_vb);
-                            p_meta.write(4);
-                            *ctx.add(0x12523) |= 0x20;
+                        while missing != 0 {
+                            let s = missing.trailing_zeros() as usize;
+                            missing &= missing - 1;
+                            let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                            let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
+                            if p_vb.read() != dummy_vb || p_meta.read() != 4 {
+                                p_vb.write(dummy_vb);
+                                p_meta.write(4);
+                                dirty_vb = true;
+                            }
                         }
-                        (ctx.add(0x12530) as *mut u32).write((s + 1) as u32);
+                    }
+                } else {
+                    for s in 0..limit {
+                        if (bound_mask & (1u64 << (s & 63))) == 0 {
+                            let dummy_vb = get_dummy_vb_inline(base);
+                            let p_vb = ctx.add(0x12420 + s * 8) as *mut usize;
+                            let p_meta = ctx.add(0x12538 + s * 8) as *mut u64;
+                            if p_vb.read() != dummy_vb || p_meta.read() != 4 {
+                                p_vb.write(dummy_vb);
+                                p_meta.write(4);
+                                dirty_vb = true;
+                            }
+                        }
                     }
                 }
                 limit as u32
@@ -1895,6 +1913,12 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
                 0
             };
             (ctx.add(0x12530) as *mut u32).write(final_count);
+        } else if last_count != u32::MAX {
+            (ctx.add(0x12530) as *mut u32).write(last_count);
+        }
+
+        if dirty_vb {
+            *ctx.add(0x12523) |= 0x20;
         }
 
         1
