@@ -309,7 +309,7 @@ fn bucket_target_for(spec: SpareSpec, effective_base: usize, has_rtds: bool, reg
     }
     let rtds_share = if effective_base >= 10 {
         3
-    } else if effective_base >= 6 {
+    } else if effective_base >= 4 {
         2
     } else if effective_base >= 2 {
         1
@@ -826,10 +826,11 @@ fn preseed_boot_spares(block: u64) {
     if !spare_pool_enabled() {
         return;
     }
-    // Pre-seed only the two regular block buckets (non-RT/DS + RT/DS) at boot;
-    // large/MSAA buckets (`large_block_size()`) register dynamically on first use
-    // in `larp_texheap_take_spare` so unused 64-128 MiB heaps never sit idle in VRAM.
-    let specs = [
+    // Wave B.5 (Wall V2-20): Pre-seed both regular block buckets AND
+    // `large_block_size()` buckets (when `effective_spare_target() >= 6`) so
+    // early MSAA / large render-target allocations hit pre-warmed resident heaps
+    // instead of stalling synchronously on frame 5.
+    let mut specs = vec![
         SpareSpec {
             size: block,
             alignment: 64 << 10,
@@ -841,6 +842,19 @@ fn preseed_boot_spares(block: u64) {
             flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0) as u32,
         },
     ];
+    let large = large_block_size();
+    if large > block && effective_spare_target() >= 6 {
+        specs.push(SpareSpec {
+            size: large,
+            alignment: 64 << 10,
+            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0) as u32,
+        });
+        specs.push(SpareSpec {
+            size: large,
+            alignment: 4 << 20,
+            flags: (D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0 | D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0) as u32,
+        });
+    }
     let pool = spare_pool();
     {
         let mut st = pool.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1238,10 +1252,10 @@ mod tests {
         assert!(!super::is_rtds(non_rtds));
         assert_eq!(super::bucket_target_for(rtds, 10, true, BLOCK_LOW_VRAM), 3);
         assert_eq!(super::bucket_target_for(non_rtds, 10, true, BLOCK_LOW_VRAM), 7);
-        assert_eq!(super::bucket_target_for(rtds, 5, true, BLOCK_LOW_VRAM), 1);
-        assert_eq!(super::bucket_target_for(non_rtds, 5, true, BLOCK_LOW_VRAM), 4);
-        assert_eq!(super::bucket_target_for(rtds, 4, true, BLOCK_LOW_VRAM), 1);
-        assert_eq!(super::bucket_target_for(non_rtds, 4, true, BLOCK_LOW_VRAM), 3);
+        assert_eq!(super::bucket_target_for(rtds, 5, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(non_rtds, 5, true, BLOCK_LOW_VRAM), 3);
+        assert_eq!(super::bucket_target_for(rtds, 4, true, BLOCK_LOW_VRAM), 2);
+        assert_eq!(super::bucket_target_for(non_rtds, 4, true, BLOCK_LOW_VRAM), 2);
         assert_eq!(super::bucket_target_for(rtds, 3, true, BLOCK_LOW_VRAM), 1);
         assert_eq!(super::bucket_target_for(non_rtds, 3, true, BLOCK_LOW_VRAM), 2);
         assert_eq!(super::bucket_target_for(rtds, 8, true, BLOCK_LOW_VRAM), 2);

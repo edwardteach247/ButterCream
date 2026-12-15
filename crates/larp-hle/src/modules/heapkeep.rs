@@ -161,8 +161,11 @@ fn count_listed_and_empty() -> (usize, usize) {
 }
 
 /// Replaces `call Mem_HeapLReleaseEmptyPages` at `KICK_CALL` (once per frame on main thread).
+/// Wave B.5 (Wall V2-20): throttle the 512-region scan under the title's heap
+/// lock to 1-in-16 frames when `free > 0` instead of scanning every single frame!
 unsafe extern "system" fn site() {
     type ReleaseFn = unsafe extern "system" fn();
+    static TICK: AtomicUsize = AtomicUsize::new(0);
     if BASE.load(Relaxed) == 0 {
         return;
     }
@@ -170,6 +173,8 @@ unsafe extern "system" fn site() {
     let free = unsafe { (at(FREE_PAGES) as *const usize).read_volatile() };
     let run = if free == 0 {
         true
+    } else if (TICK.fetch_add(1, Relaxed) & 15) != 0 {
+        false
     } else {
         let (listed, empty) = count_listed_and_empty();
         listed >= regions_limit() || empty >= budget_pages()

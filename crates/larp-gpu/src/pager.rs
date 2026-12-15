@@ -414,7 +414,9 @@ pub fn open(base: usize, len: usize) {
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Ordering::Release);
-    *state() = Some(State::new(base, pages));
+    let mut st = State::new(base, pages);
+    st.async_decommit = true;
+    *state() = Some(st);
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -783,9 +785,90 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// Wave B.5 (Wall V2-20): When true (live global `STATE`), decommits run
+    /// on `larp-vm-reaper` OUTSIDE `STATE.lock()`, returning `(page, order)`
+    /// to `buddy` only after `VirtualFree(MEM_DECOMMIT)` finishes.
+    async_decommit: bool,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Background VM reaper (`larp-vm-reaper`, Wave B.5 / Wall V2-20):
+/// Executes `VirtualFree(MEM_DECOMMIT)` completely outside `STATE.lock()` so
+/// cross-core TLB shootdowns never cause 100 ms stalls on streaming workers!
+struct VmReaper {
+    queue: Mutex<Vec<(usize, u32, usize, u32)>>,
+    wake: std::sync::Condvar,
+}
+
+fn vm_reaper() -> &'static VmReaper {
+    static REAPER: OnceLock<VmReaper> = OnceLock::new();
+    let r = REAPER.get_or_init(|| VmReaper {
+        queue: Mutex::new(Vec::new()),
+        wake: std::sync::Condvar::new(),
+    });
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("larp-vm-reaper".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                let mut batch = Vec::new();
+                loop {
+                    {
+                        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.is_empty() {
+                            q = r.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        std::mem::swap(&mut *q, &mut batch);
+                    }
+                    // Execute ALL `VirtualFree(MEM_DECOMMIT)` syscalls OUTSIDE `STATE.lock()`!
+                    for &(address, _, _, committed) in &batch {
+                        State::decommit(address, committed);
+                    }
+                    // Return freed buddy pages back to `STATE` in one brief lock.
+                    let mut st = state();
+                    if let Some(s) = st.as_mut() {
+                        for &(_, page, order, _) in &batch {
+                            s.buddy.give(page, order);
+                        }
+                    }
+                    drop(st);
+                    batch.clear();
+                }
+            });
+    });
+    r
+}
+
+fn enqueue_decommit(address: usize, page: u32, order: usize, committed: u32) {
+    let r = vm_reaper();
+    let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let was_empty = q.is_empty();
+    q.push((address, page, order, committed));
+    drop(q);
+    if was_empty {
+        r.wake.notify_one();
+    }
+}
+
+fn drain_vm_reaper_into(st: &mut State) {
+    let r = vm_reaper();
+    let batch = {
+        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for (address, page, order, committed) in batch {
+        State::decommit(address, committed);
+        st.buddy.give(page, order);
+    }
+}
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -805,6 +888,7 @@ impl State {
             recycled_bytes: 0,
             recycle_cap: recycle_cap_bytes(),
             counted: 0,
+            async_decommit: false,
         }
     }
 
@@ -892,21 +976,30 @@ impl State {
             self.recycled_bytes += block_bytes;
             return;
         }
-        Self::decommit(address, committed);
-        self.buddy.give(page, order);
+        if self.async_decommit {
+            enqueue_decommit(address, page, order, committed);
+        } else {
+            Self::decommit(address, committed);
+            self.buddy.give(page, order);
+        }
     }
 
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
+        let async_decommit = self.async_decommit;
         let buddy = &mut self.buddy;
         self.resting.retain(|&(page, order, committed)| {
             let address = base + page as usize * PAGE;
             if Self::written(address, order) {
                 return true;
             }
-            Self::decommit(address, committed);
-            buddy.give(page, order);
+            if async_decommit {
+                enqueue_decommit(address, page, order, committed);
+            } else {
+                Self::decommit(address, committed);
+                buddy.give(page, order);
+            }
             false
         });
         if self.resting.is_empty() {
@@ -982,6 +1075,9 @@ impl State {
         let page = match self.buddy.take(order) {
             Some(page) => page,
             None => {
+                if self.async_decommit {
+                    drain_vm_reaper_into(self);
+                }
                 self.drain_recycled();
                 match self.buddy.take(order) {
                     Some(page) => page,

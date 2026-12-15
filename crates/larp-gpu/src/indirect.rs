@@ -627,10 +627,17 @@ pub(crate) fn smart_split() -> bool {
     })
 }
 
-/// Number of [`PART`]-group parts needed for `kind` at output `width x height`
-/// (`1` means guaranteed `<= 65,535` groups: no clamp and no split needed).
+/// Number of `max_1d_groups`-group parts needed for `kind` at output `width x height`
+/// (`1` means guaranteed `<= max_1d_groups` groups: no clamp and no split needed).
+/// Wave B.5 (Wall V2-25): when Agility SDK `D3D12_OPTIONS22.Max1DDispatchSize`
+/// covers the full dispatch upper bound (`>= SPLIT * PART` = 524,280 groups),
+/// even `ByContent` runs in 1 native `ExecuteIndirect` with zero `bound_split`!
 #[inline]
-pub(crate) fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+pub(crate) fn split_parts_for_limit(kind: OverKind, width: u32, height: u32, max_1d_groups: u32) -> u32 {
+    let limit = u64::from(max_1d_groups.max(PART));
+    if limit >= u64::from(SPLIT) * u64::from(PART) {
+        return 1;
+    }
     if width == 0 || height == 0 {
         return SPLIT;
     }
@@ -641,7 +648,19 @@ pub(crate) fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
             u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16)) * 8
         }
     };
-    max_groups.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+    if max_groups <= limit {
+        1
+    } else {
+        max_groups.div_ceil(u64::from(PART)).clamp(1, u64::from(SPLIT)) as u32
+    }
+}
+
+/// Number of [`PART`]-group parts needed for `kind` at output `width x height`
+/// (`1` means guaranteed `<= 65,535` groups: no clamp and no split needed).
+#[cfg(test)]
+#[inline]
+pub(crate) fn split_parts_for(kind: OverKind, width: u32, height: u32) -> u32 {
+    split_parts_for_limit(kind, width, height, PART)
 }
 
 #[inline]
@@ -906,8 +925,14 @@ impl BoundClass {
     /// guaranteed `<= PART` groups and runs directly with zero clamp/split.
     #[inline(always)]
     pub(crate) fn resolve_with_parts(self) -> (Option<Bound>, u32) {
+        let hw_limit = crate::hostcaps::max_1d_dispatch_size().max(PART);
+        let hw_covers_all = u64::from(hw_limit) >= u64::from(SPLIT) * u64::from(PART);
         match self {
             Self::Over(kind) => {
+                if hw_covers_all {
+                    SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return (Some(Bound::Screen), 1);
+                }
                 if !smart_split() {
                     return (None, split_parts());
                 }
@@ -922,7 +947,7 @@ impl BoundClass {
                 } else {
                     (w, h)
                 };
-                let n = split_parts_for(kind, ew, eh);
+                let n = split_parts_for_limit(kind, ew, eh, hw_limit);
                 if n <= 1 {
                     SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     (Some(Bound::Screen), 1)
@@ -935,6 +960,10 @@ impl BoundClass {
                 }
             }
             Self::OverIfQ3(fallback) => {
+                if hw_covers_all {
+                    SMART_SPLIT_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return (Some(Bound::Screen), 1);
+                }
                 if q3_split() {
                     (None, split_parts())
                 } else {
@@ -946,10 +975,10 @@ impl BoundClass {
             }
             Self::Bounded(b) => (Some(b), 1),
             Self::Unread => {
-                if big_render() {
-                    (None, split_parts())
-                } else {
+                if hw_covers_all || !big_render() {
                     (Some(Bound::Unread), 1)
+                } else {
+                    (None, split_parts())
                 }
             }
         }
@@ -2076,6 +2105,11 @@ mod tests {
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 3840, 2160), 4);
         assert_eq!(split_parts_for(OverKind::Tile8x8, 5120, 1440), 2);
         assert_eq!(split_parts_for(OverKind::FinalGather16x16x8, 5120, 1440), 4);
+        // Wave B.5 (Wall V2-25): OPTIONS22.Max1DDispatchSize eliminates split & clamp!
+        assert_eq!(split_parts_for_limit(OverKind::FinalGather16x16x8, 3840, 2160, 16_777_215), 1);
+        assert_eq!(split_parts_for_limit(OverKind::ByContent, 3840, 2160, 16_777_215), 1);
+        assert_eq!(split_parts_for_limit(OverKind::FinalGather16x16x8, 2560, 1440, 131_072), 1);
+        assert_eq!(split_parts_for_limit(OverKind::FinalGather16x16x8, 3840, 2160, 131_072), 4);
     }
 
     #[test]

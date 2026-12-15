@@ -245,7 +245,7 @@ fn discard_tex_pages_now() -> bool {
             _ => 2, // auto: skip when available physical RAM > 8 GiB
         };
         tracing::info!(
-            mode = match m { 0 => "off", 1 => "on", _ => "auto(>8GiB skip)" },
+            mode = match m { 0 => "off", 1 => "on", _ => "auto(>24GiB skip)" },
             "streamed: DiscardVirtualMemory policy (LARP_DISCARD_TEX_PAGES)"
         );
         m
@@ -253,8 +253,11 @@ fn discard_tex_pages_now() -> bool {
         0 => false,
         1 => true,
         _ => {
-            const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
-            crate::host::available_physical_ram().is_none_or(|avail| avail <= EIGHT_GIB)
+            // Wave B.5 (Wall V2-22): Actively reclaim 2–3.5 GB of uploaded
+            // texture working set on 16–32 GB hosts (only auto-skip on 64 GB+
+            // rigs with > 24 GiB completely free RAM).
+            const TWENTY_FOUR_GIB: u64 = 24 * 1024 * 1024 * 1024;
+            crate::host::available_physical_ram().is_none_or(|avail| avail <= TWENTY_FOUR_GIB)
         }
     }
 }
@@ -266,7 +269,17 @@ fn give_up(pages: &[(usize, usize)]) {
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
-    for &(a, b) in pages {
+    // Coalesce contiguous `(a, b)` ranges into minimal `DiscardVirtualMemory`
+    // syscalls to cut kernel PFN/VAD lock acquisitions & TLB shootdowns!
+    let mut i = 0usize;
+    while i < pages.len() {
+        let a = pages[i].0;
+        let mut b = pages[i].1;
+        i += 1;
+        while i < pages.len() && pages[i].0 == b {
+            b = pages[i].1;
+            i += 1;
+        }
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and

@@ -365,7 +365,17 @@ pub fn create_ended(ok: bool) {
             }
             let _ = len;
         } else if ok {
-            if crate::host::uma_opt() && !c.ring && !c.initial_data {
+            // Wave B.5 (Wall V2-22): Reclaim GPU-owned WC backing pages on ALL
+            // GPUs (not just UMA APUs!), freeing 1.5–3.2 GB of duplicate system
+            // RAM on discrete cards (`LARP_WC_DECOMMIT_OWNED=0` opts out;
+            // `wcdemand::ensure_committed` + VEH fault-in keep CPU accesses safe).
+            static DECOMMIT_OWNED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let decommit_owned = *DECOMMIT_OWNED.get_or_init(|| {
+                !std::env::var("LARP_WC_DECOMMIT_OWNED")
+                    .ok()
+                    .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            });
+            if decommit_owned && !c.ring && !c.initial_data {
                 crate::wcdemand::decommit_owned(start);
             }
             #[cfg(feature = "diagnostics")]

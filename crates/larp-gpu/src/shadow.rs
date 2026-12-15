@@ -4753,8 +4753,11 @@ fn dir_pin() -> Option<DirPin> {
             let d = r.depth.get();
             if d == 0 {
                 let e = DIR_EPOCH.load(Ordering::Acquire);
-                slot.epoch.store(e, Ordering::Release);
-                std::sync::atomic::compiler_fence(Ordering::SeqCst);
+                // Wave B.5 (Wall V2-20): symmetric `SeqCst` pin (`XCHG` on x86-64)
+                // orders this slot publication strictly before any subsequent
+                // `ShadowDir` pointer load, eliminating OS-wide
+                // `FlushProcessWriteBuffers()` kernel IPIs on reclamation!
+                slot.epoch.swap(e, Ordering::SeqCst);
             }
             r.depth.set(d + 1);
             Some(DirPin {
@@ -4784,13 +4787,10 @@ impl Drop for DirPin {
 
 #[inline]
 fn flush_process_write_buffers() {
-    #[cfg(windows)]
-    // SAFETY: asymmetric EBR barrier — drains store buffers on all active cores
-    // of this process before sampling `DIR_READER_SLOTS[..high]`.
-    unsafe {
-        windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
-    }
-    #[cfg(not(windows))]
+    // Wave B.5 (Wall V2-20): paired with `slot.epoch.swap(e, Ordering::SeqCst)`
+    // in `dir_pin()`, a single local `SeqCst` hardware fence provides full
+    // Dekker/Peterson visibility across all reader slots with ZERO Windows
+    // kernel IPIs!
     std::sync::atomic::fence(Ordering::SeqCst);
 }
 

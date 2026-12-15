@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
 /// The bytes of a heap (discrete default: 16 MiB; AMD APU UMA: 4 MiB).
@@ -132,11 +132,13 @@ struct Slabs<H> {
 
 /// What a placement gave: the heap, offset, and live/kept guard, plus the
 /// previous heap if replaced — dropped AFTER releasing `SLABS`'s lock (#6276).
+#[cfg(test)]
 struct Placing<H> {
     placed: Option<(H, u64, Placed)>,
     gone: Option<H>,
 }
 
+#[cfg(test)]
 impl<H: Clone> Slabs<H> {
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
@@ -191,17 +193,78 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
+/// Wave B.5 (Wall V2-20): Drops `SLABS.lock()` across `device.CreateHeap` so
+/// concurrent buffer creations never stall behind a 16 MiB WDDM heap creation!
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() || size == 0 || size > LARGEST {
         return None;
     }
-    let p = SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make);
-    // Drop the previous heap outside the lock so driver release waits never block peers (#6276).
-    drop(p.gone);
-    p.placed
+    let heap_sz = heap_bytes();
+    let slack_sz = slack_bytes();
+    let bytes = size.next_multiple_of(ALIGN);
+    // Fast path: bump-allocate inside the active slab under lock.
+    {
+        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let counts = slabs.counts;
+        if let Some(n) = slabs.now.as_mut()
+            && let Some((at, end)) = fit_in(n.next, bytes, n.book.heap_bytes)
+        {
+            n.next = end;
+            counts.live.fetch_add(bytes, Relaxed);
+            let placed = Placed {
+                book: n.book.clone(),
+                bytes,
+            };
+            return Some((n.heap.clone(), at, placed));
+        }
+        if !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz) {
+            let gone = slabs.now.take().map(|n| n.heap);
+            drop(slabs);
+            drop(gone);
+            return None;
+        }
+    }
+    // Slow path: call `CreateHeap(16 MiB)` OUTSIDE `SLABS.lock()`!
+    let new_heap = make()?;
+    let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = slabs.counts;
+    // Re-check in case a peer already installed a fresh slab while we were in CreateHeap.
+    if let Some(n) = slabs.now.as_mut()
+        && let Some((at, end)) = fit_in(n.next, bytes, n.book.heap_bytes)
+    {
+        n.next = end;
+        counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed {
+            book: n.book.clone(),
+            bytes,
+        };
+        let res = (n.heap.clone(), at, placed);
+        drop(slabs);
+        drop(new_heap);
+        return Some(res);
+    }
+    let gone = slabs.now.take().map(|n| n.heap);
+    let Some((at, end)) = fit_in(0, bytes, heap_sz) else {
+        drop(slabs);
+        drop(gone);
+        drop(new_heap);
+        return None;
+    };
+    counts.kept.fetch_add(heap_sz, Relaxed);
+    let book = Arc::new(Book { counts, heap_bytes: heap_sz });
+    counts.live.fetch_add(bytes, Relaxed);
+    let placed = Placed {
+        book: book.clone(),
+        bytes,
+    };
+    slabs.now = Some(Now {
+        heap: new_heap.clone(),
+        next: end,
+        book,
+    });
+    drop(slabs);
+    drop(gone);
+    Some((new_heap, at, placed))
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -214,7 +277,7 @@ fn make() -> Option<ID3D12Heap> {
             ..Default::default()
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
