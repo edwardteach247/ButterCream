@@ -116,6 +116,7 @@ const EXTRA_NAMES: [&str; EXTRA_COUNT] = [
 struct Config {
     hitch_us: u64,
     slow_call_us: u64,
+    slow_submit_us: u64,
     mid_hitch_ms: u64,
 }
 
@@ -132,22 +133,27 @@ fn config() -> &'static Config {
         let slow_ms = env_u64("LARP_SLOW_CALL_MS").unwrap_or_else(|| {
             if hitch_ms > 0 { (hitch_ms / 2).max(15) } else { 0 }
         });
+        let slow_submit_ms = env_u64("LARP_SLOW_SUBMIT_MS").unwrap_or_else(|| {
+            if hitch_ms > 0 { 15 } else { 0 }
+        });
         let mid_ms = env_u64("LARP_MID_HITCH_MS").unwrap_or_else(|| {
             if hitch_ms > 0 { 250 } else { 0 }
         });
-        let on = u64::from(hitch_ms > 0 || slow_ms > 0 || mid_ms > 0);
+        let on = u64::from(hitch_ms > 0 || slow_ms > 0 || slow_submit_ms > 0 || mid_ms > 0);
         ENABLED_CACHE.store(on, Relaxed);
         if on != 0 {
             tracing::info!(
                 hitch_ms,
                 slow_call_ms = slow_ms,
+                slow_submit_ms,
                 mid_hitch_ms = mid_ms,
-                "hitch diagnostics active (LARP_HITCH_MS)"
+                "hitch diagnostics active (LARP_HITCH_MS / LARP_SLOW_SUBMIT_MS)"
             );
         }
         Config {
             hitch_us: hitch_ms.saturating_mul(1000),
             slow_call_us: slow_ms.saturating_mul(1000),
+            slow_submit_us: slow_submit_ms.saturating_mul(1000),
             mid_hitch_ms: mid_ms,
         }
     })
@@ -161,7 +167,7 @@ pub fn enabled() -> bool {
         return cached != 0;
     }
     let c = config();
-    c.hitch_us > 0 || c.slow_call_us > 0 || c.mid_hitch_ms > 0
+    c.hitch_us > 0 || c.slow_call_us > 0 || c.slow_submit_us > 0 || c.mid_hitch_ms > 0
 }
 
 static START: OnceLock<(Instant, u64)> = OnceLock::new();
@@ -274,16 +280,46 @@ pub(crate) fn record_place(place: Place, us: u64) {
     }
 }
 
-/// Records one `Host::submit` call duration.
+/// Records one `Host::submit` call duration and logs a per-stage breakdown
+/// when `us >= LARP_SLOW_SUBMIT_MS` (Wave A.3 / OBS #3).
 #[inline]
-pub(crate) fn record_submit(us: u64) {
+pub(crate) fn record_submit(us: u64, stages: Option<&[u64; PLACE_COUNT]>) {
     if !enabled() {
         return;
     }
     SUBMIT_COUNT.fetch_add(1, Relaxed);
     EXTRA_US[Extra::SubmitTotal as usize].fetch_add(us, Relaxed);
-    if config().slow_call_us > 0 && us >= config().slow_call_us {
+    let cfg = config();
+    if cfg.slow_call_us > 0 && us >= cfg.slow_call_us {
         slow_event("Host::submit", us, 0);
+    }
+    if cfg.slow_submit_us > 0
+        && us >= cfg.slow_submit_us
+        && LAST_DRAWN.load(Relaxed) >= 100
+        && allow_slow_log()
+        && let Some(stages) = stages
+    {
+        let mut ranked: Vec<(usize, u64)> = stages
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, v)| v >= 100)
+            .collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        let summary = ranked
+            .iter()
+            .take(8)
+            .map(|&(idx, v)| format!("{}={:.1}ms", PLACE_NAMES[idx], v as f64 / 1000.0))
+            .collect::<Vec<_>>()
+            .join(",");
+        tracing::warn!(
+            target: "larp_gpu::hitch",
+            "slow_submit ms={:.1} frame={} tid={} stages=[{}]",
+            us as f64 / 1000.0,
+            crate::frame::current(),
+            current_tid(),
+            summary,
+        );
     }
 }
 

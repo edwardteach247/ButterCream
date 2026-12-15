@@ -243,6 +243,77 @@ impl std::fmt::Write for Text {
     }
 }
 
+/// Acquires `mutex`, emitting a Tracy zone ONLY when the lock is actually
+/// contended (`try_lock()` fails while a profiler is connected). Compiles
+/// straight to `mutex.lock()` when the `tracy` feature is disabled.
+#[inline(always)]
+pub fn lock_mutex<'a, T>(
+    mutex: &'a std::sync::Mutex<T>,
+    location: &'static Location,
+) -> std::sync::MutexGuard<'a, T> {
+    #[cfg(feature = "tracy")]
+    {
+        if connected() {
+            match mutex.try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _wait = Zone::at(location);
+                    return mutex.lock().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+    let _ = location;
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires a shared `RwLock::read`, emitting a Tracy wait zone only on contention.
+#[inline(always)]
+pub fn lock_rw_read<'a, T>(
+    rw: &'a std::sync::RwLock<T>,
+    location: &'static Location,
+) -> std::sync::RwLockReadGuard<'a, T> {
+    #[cfg(feature = "tracy")]
+    {
+        if connected() {
+            match rw.try_read() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _wait = Zone::at(location);
+                    return rw.read().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+    let _ = location;
+    rw.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires an exclusive `RwLock::write`, emitting a Tracy wait zone only on contention.
+#[inline(always)]
+pub fn lock_rw_write<'a, T>(
+    rw: &'a std::sync::RwLock<T>,
+    location: &'static Location,
+) -> std::sync::RwLockWriteGuard<'a, T> {
+    #[cfg(feature = "tracy")]
+    {
+        if connected() {
+            match rw.try_write() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _wait = Zone::at(location);
+                    return rw.write().unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+    let _ = location;
+    rw.write().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Type-checks format arguments the build does not use.
 #[doc(hidden)]
 #[inline(always)]

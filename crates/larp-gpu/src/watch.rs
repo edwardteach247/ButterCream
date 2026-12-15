@@ -1642,6 +1642,7 @@ fn guards_read() -> std::sync::RwLockReadGuard<'static, Guards> {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
+            let _wait_zone = larp_tracy::zone!("lock wait: GUARDS read");
             let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
             let g = GUARDS.read().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;
@@ -1719,6 +1720,7 @@ fn guards_mut() -> GuardsMut {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
+            let _wait_zone = larp_tracy::zone!("lock wait: GUARDS write");
             let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
             let g = GUARDS.write().unwrap_or_else(|e| e.into_inner());
             let us = started.elapsed().as_micros() as u64;

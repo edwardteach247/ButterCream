@@ -863,7 +863,7 @@ static RELEASE_WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// [`RELEASING`], taken for `by`, its wait counted.
 fn releasing(by: Releaser) -> std::sync::MutexGuard<'static, ()> {
     let waiting = std::time::Instant::now();
-    let one = lock(&RELEASING);
+    let one = larp_tracy::lock_mutex(&RELEASING, larp_tracy::location!("lock wait: RELEASING"));
     RELEASE_WAITED[by as usize].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
     one
 }

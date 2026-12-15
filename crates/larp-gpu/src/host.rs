@@ -9332,7 +9332,7 @@ static LAND_CV: std::sync::Condvar = std::sync::Condvar::new();
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
 fn line() -> std::sync::MutexGuard<'static, Line> {
-    LINE.lock().unwrap_or_else(|e| e.into_inner())
+    larp_tracy::lock_mutex(&LINE, larp_tracy::location!("lock wait: LINE"))
 }
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
@@ -18162,10 +18162,15 @@ impl Host {
     /// flight(s) that actually wrote or bracketed the presented texture(s),
     /// bypassing full `Host::submit` preparation (write-watch, descriptor/slot
     /// drains, `PreBatch`, `Touch::of`, and buffer-copy scans).
+    #[inline]
+    fn lock_submitted(&self) -> std::sync::MutexGuard<'_, [u64; 2]> {
+        larp_tracy::lock_mutex(&self.submitted, larp_tracy::location!("lock wait: Host::submitted"))
+    }
+
     fn execute_present_copy(&self, list: &HostList, present_keys: &[usize]) -> u64 {
         crate::queue::drain_submit_lane();
         late_threads();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = self.lock_submitted();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let compute_wait = self
             .flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
@@ -18250,7 +18255,7 @@ impl Host {
     fn settle_guard<'a>(&'a self, submitted: &mut Option<std::sync::MutexGuard<'a, [u64; 2]>>, why: usize) {
         drop(submitted.take());
         self.settle_unlocked(why);
-        *submitted = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        *submitted = Some(self.lock_submitted());
     }
 
     /// Legacy signature used by `settle_now` (caller drops/holds `self.submitted`).
@@ -18329,7 +18334,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         // Held in an `Option` so every blocking `relay_wait`/`settle` drops
         // `self.submitted` cleanly (Wall V2-7).
-        let mut submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut submitted_guard = Some(self.lock_submitted());
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -18358,7 +18363,7 @@ impl Host {
                     relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                     #[cfg(feature = "diagnostics")]
                     read_settle.end();
-                    submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+                    submitted_guard = Some(self.lock_submitted());
                     continue;
                 } else {
                     self.settle_guard(&mut submitted_guard, why);
@@ -18575,7 +18580,7 @@ impl Host {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
                         drop(submitted_guard.take());
                         relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
-                        submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+                        submitted_guard = Some(self.lock_submitted());
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -18639,7 +18644,7 @@ impl Host {
                                 let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
                                 drop(submitted_guard.take());
                                 relay_wait(WHY_READ, |line| !met(line));
-                                submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+                                submitted_guard = Some(self.lock_submitted());
                             }
                             let waited = waiting.elapsed();
                             FILL_LATE[1].fetch_add(1, Ordering::Relaxed);

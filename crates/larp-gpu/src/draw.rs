@@ -4437,7 +4437,7 @@ fn run_heap_pass_core(
     let started = std::time::Instant::now();
     // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
-    let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
     let picks = kept
         .get_or_insert_with(Default::default)
         .entry(std::ptr::from_ref(host) as usize)
@@ -9949,7 +9949,7 @@ impl State {
         // `HEAP_PICKS.lock()` so `larp-heap-pass` never stalls behind serial mirroring.
         let slots = {
             let kept = if wait {
-                HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner())
+                larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"))
             } else {
                 match HEAP_PICKS.try_lock() {
                     Ok(kept) => kept,
@@ -9982,7 +9982,7 @@ impl State {
         let mut asks = Vec::new();
         let mut seen_only_held = crate::host::FastSet::default();
         {
-            let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
             if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&(std::ptr::from_ref(host) as usize))) {
                 for (&index, now) in slots.iter().zip(results.into_iter()) {
                     if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {

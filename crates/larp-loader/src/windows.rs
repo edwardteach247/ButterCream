@@ -90,8 +90,80 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         path = %loaded.path.display(),
         "image mapped"
     );
+    ensure_guest_pdata_registered(loaded.base(), &loaded.path);
     crate::threads::mapped(&loaded);
     Ok(loaded)
+}
+
+/// Ensures the guest image's x86-64 `.pdata` (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`)
+/// is registered with Windows unwind tables via `RtlAddFunctionTable` when not
+/// already indexed by `LoadLibraryExW`, enabling accurate ETW/PerfView/uProf
+/// stack unwinding inside `larp-image` (Wave A.3 / OBS #1).
+fn ensure_guest_pdata_registered(base: usize, path: &Path) {
+    #[repr(C)]
+    struct RuntimeFunction {
+        begin_address: u32,
+        end_address: u32,
+        unwind_info: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlLookupFunctionEntry(
+            control_pc: u64,
+            image_base: *mut u64,
+            history_table: *mut c_void,
+        ) -> *const RuntimeFunction;
+        fn RtlAddFunctionTable(
+            function_table: *mut RuntimeFunction,
+            entry_count: u32,
+            base_address: u64,
+        ) -> u8;
+    }
+    unsafe {
+        let img = base as *const u8;
+        if *img != b'M' || *img.add(1) != b'Z' {
+            return;
+        }
+        let e_lfanew = (img.add(0x3C) as *const u32).read_unaligned() as usize;
+        let nt = img.add(e_lfanew);
+        if *(nt as *const u32) != 0x0000_4550 {
+            return;
+        }
+        let opt = nt.add(24);
+        let magic = (opt as *const u16).read_unaligned();
+        if magic != 0x20B {
+            return;
+        }
+        let num_dirs = (opt.add(108) as *const u32).read_unaligned();
+        if num_dirs <= 3 {
+            return;
+        }
+        let exc_rva = (opt.add(112 + 3 * 8) as *const u32).read_unaligned() as usize;
+        let exc_size = (opt.add(112 + 3 * 8 + 4) as *const u32).read_unaligned() as usize;
+        let entry_count = (exc_size / std::mem::size_of::<RuntimeFunction>()) as u32;
+        if exc_rva == 0 || entry_count == 0 {
+            return;
+        }
+        let table = img.add(exc_rva) as *mut RuntimeFunction;
+        let first_pc = base as u64 + u64::from((*table).begin_address);
+        let mut found_base = 0u64;
+        let already = !RtlLookupFunctionEntry(first_pc, &mut found_base, std::ptr::null_mut()).is_null();
+        if !already {
+            let ok = RtlAddFunctionTable(table, entry_count, base as u64) != 0;
+            tracing::info!(
+                path = %path.display(),
+                entries = entry_count,
+                registered = ok,
+                "guest .pdata registered via RtlAddFunctionTable"
+            );
+        } else {
+            tracing::debug!(
+                path = %path.display(),
+                entries = entry_count,
+                "guest .pdata already indexed by Windows loader"
+            );
+        }
+    }
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,

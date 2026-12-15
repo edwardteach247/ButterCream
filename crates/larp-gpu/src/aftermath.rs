@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList};
 use windows::core::Interface;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -53,6 +53,8 @@ const WATCH_DX: u32 = 0x1;
 /// only that of the shaders in it (else one call for every shader the
 /// driver compiles).
 const DEFER_DEBUG_INFO: u32 = 0x1;
+/// `GFSDK_Aftermath_FeatureFlags_EnableMarkers`.
+const ENABLE_MARKERS: u32 = 0x1;
 /// `GFSDK_Aftermath_FeatureFlags_EnableResourceTracking` and
 /// `_GenerateShaderDebugInfo`.
 const FEATURES: u32 = 0x2 | 0x8;
@@ -106,6 +108,12 @@ struct Lib {
     ) -> u32,
     /// `GFSDK_Aftermath_GpuCrashDump_GetJSON(decoder, buffer size, buffer)`.
     get_json: unsafe extern "C" fn(*mut c_void, u32, *mut c_char) -> u32,
+    /// `GFSDK_Aftermath_DX12_CreateContextHandle(command_list, out handle)`.
+    create_context: Option<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> u32>,
+    /// `GFSDK_Aftermath_ReleaseContextHandle(handle)`.
+    release_context: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+    /// `GFSDK_Aftermath_SetEventMarker(handle, data, size)`.
+    set_event_marker: Option<unsafe extern "C" fn(*mut c_void, *const c_void, u32) -> u32>,
 }
 
 static LIB: OnceLock<Lib> = OnceLock::new();
@@ -194,6 +202,15 @@ pub(crate) fn enable() {
             }
         }};
     }
+    // Optional export of the library (returns None if absent).
+    macro_rules! try_export {
+        ($name:literal) => {{
+            // SAFETY: a null-terminated name, a module that stays loaded.
+            unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }
+                // SAFETY: the export has the signature the header declares.
+                .map(|export| unsafe { std::mem::transmute(export) })
+        }};
+    }
     // `GFSDK_Aftermath_EnableGpuCrashDumps(version, watched APIs, flags,
     // dump callback, debug information callback, description callback,
     // marker callback, user pointer)`.
@@ -216,6 +233,9 @@ pub(crate) fn enable() {
         destroy_decoder: export!("GFSDK_Aftermath_GpuCrashDump_DestroyDecoder"),
         generate_json: export!("GFSDK_Aftermath_GpuCrashDump_GenerateJSON"),
         get_json: export!("GFSDK_Aftermath_GpuCrashDump_GetJSON"),
+        create_context: try_export!("GFSDK_Aftermath_DX12_CreateContextHandle"),
+        release_context: try_export!("GFSDK_Aftermath_ReleaseContextHandle"),
+        set_event_marker: try_export!("GFSDK_Aftermath_SetEventMarker"),
     };
     // SAFETY: the call as the header declares it; the callbacks are
     // functions of ours that live as long as the process. None comes
@@ -243,18 +263,51 @@ pub(crate) fn enable() {
 /// driver tracks the resources made after this).
 pub(crate) fn initialize(device: &ID3D12Device) {
     let Some(lib) = LIB.get() else { return };
+    let markers_ready = lib.create_context.is_some()
+        && lib.release_context.is_some()
+        && lib.set_event_marker.is_some();
+    let flags = if markers_ready { FEATURES | ENABLE_MARKERS } else { FEATURES };
     // SAFETY: the call as the header declares it, on a live device.
-    let result = unsafe { (lib.initialize)(API, FEATURES, device.as_raw()) };
+    let result = unsafe { (lib.initialize)(API, flags, device.as_raw()) };
     if ok(result) {
         tracing::debug!(
             folder = %lib.folder.display(),
-            "Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a fault's dump goes to the folder"
+            markers = markers_ready,
+            "Aftermath: on; the driver tracks resources, event markers, and shader debug info, and a fault's dump goes to the folder"
         );
     } else {
         tracing::warn!(
             "Aftermath: the device did not take it: {}; a dump, if one comes, has the fault alone",
             said(result)
         );
+    }
+}
+
+/// Injects an Aftermath GPU breadcrumb event marker onto an open DX12 command
+/// list (mirrors `LARP_PIX_MARKERS=1` when `LARP_AFTERMATH` is active).
+/// No-op when Aftermath is not enabled or the marker exports are absent.
+pub(crate) fn set_event_marker(list: &ID3D12GraphicsCommandList, name: &str) {
+    let Some(lib) = LIB.get() else { return };
+    let (Some(create_ctx), Some(release_ctx), Some(set_marker)) =
+        (lib.create_context, lib.release_context, lib.set_event_marker)
+    else {
+        return;
+    };
+    let mut ctx: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `list` is a live open DX12 command list; handle is released immediately below.
+    let r = unsafe { create_ctx(list.as_raw(), &mut ctx) };
+    if !ok(r) || ctx.is_null() {
+        return;
+    }
+    let mut buf = [0u8; 128];
+    let n = name.len().min(buf.len() - 1);
+    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+    buf[n] = 0;
+    // SAFETY: `ctx` is a valid Aftermath context handle and `buf` holds a NUL-terminated UTF-8 string
+    // copied inline by Aftermath (`size > 0`).
+    unsafe {
+        let _ = set_marker(ctx, buf.as_ptr().cast(), (n + 1) as u32);
+        let _ = release_ctx(ctx);
     }
 }
 

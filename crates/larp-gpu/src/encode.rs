@@ -488,7 +488,7 @@ impl ChunkHandle {
             return false;
         }
         let job = {
-            let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
             let found = q
                 .iter()
                 .position(|j| Arc::ptr_eq(&j.slot, &self.slot))
@@ -566,7 +566,7 @@ fn pool() -> &'static Arc<EncodePool> {
 fn worker_loop(pool: &EncodePool) {
     loop {
         let job = {
-            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = larp_tracy::lock_mutex(&pool.queue, larp_tracy::location!("lock wait: encode::queue"));
             loop {
                 if let Some(job) = q.pop_front() {
                     pool.queued.store(q.len(), Ordering::Release);
@@ -586,7 +586,7 @@ fn dispatch_chunk(chunk: Box<EncodeChunk>) -> ChunkHandle {
     let handle = ChunkHandle { slot: Arc::clone(&slot) };
     let p = pool();
     {
-        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
         q.push_back(Job { chunk, slot });
         p.queued.store(q.len(), Ordering::Release);
     }

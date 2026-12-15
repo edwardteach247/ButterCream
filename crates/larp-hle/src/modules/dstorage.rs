@@ -881,7 +881,7 @@ fn scheduler() -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+        larp_tracy::lock_mutex(&self.lanes, larp_tracy::location!("lock wait: dstorage::lanes"))
     }
 }
 

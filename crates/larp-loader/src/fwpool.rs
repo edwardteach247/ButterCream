@@ -81,6 +81,7 @@ unsafe extern "C" fn guarded_fw_pool_worker(slot_idx: u32) {
     // SAFETY: initialized once before detour; Win32 `CRITICAL_SECTION` is re-entrant.
     unsafe {
         if TryEnterCriticalSection(lock) == 0 {
+            let _wait = larp_tracy::zone!("lock wait: FWPOOL_CS");
             FWPOOL_WAITS.fetch_add(1, Ordering::Relaxed);
             EnterCriticalSection(lock);
         }
