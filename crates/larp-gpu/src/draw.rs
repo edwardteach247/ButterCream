@@ -983,7 +983,7 @@ pub(crate) struct State {
 }
 
 /// Maximum draws buffered into a single MDEI `ExecuteIndirect(N)` batch.
-const MDEI_MAX_BATCH: usize = 256;
+const MDEI_MAX_BATCH: usize = 512;
 
 /// One root-constant parameter snapshot captured during MDEI batching.
 #[derive(Clone, Copy)]
@@ -1011,23 +1011,23 @@ impl Default for MdeiConstSnap {
 /// mutating `Sent` or emitting D3D12 `Set*Root*` calls onto `list.list`.
 #[derive(Default)]
 struct MdeiRootCapture {
-    srvs: [(u8, u64); 2],
+    srvs: [(u8, u64); crate::indirect::MDEI_MAX_SRVS],
     srv_len: u8,
     srv_mask: u64,
-    consts: [MdeiConstSnap; 2],
+    consts: [MdeiConstSnap; crate::indirect::MDEI_MAX_CONSTS],
     const_len: u8,
     const_mask: u64,
     table_changed: bool,
     incompatible: bool,
 }
 
-/// Extracts up to 2 root parameter indices in strictly ascending order from a
+/// Extracts up to `N` root parameter indices in strictly ascending order from a
 /// 64-bit parameter bitmask (`SENT_INLINE == 64`).
 #[inline(always)]
-fn unpack_mdei_mask(mut mask: u64) -> ([u8; 2], u8) {
-    let mut out = [0u8; 2];
+fn unpack_mdei_mask<const N: usize>(mut mask: u64) -> ([u8; N], u8) {
+    let mut out = [0u8; N];
     let mut n = 0u8;
-    while mask != 0 && n < 2 {
+    while mask != 0 && usize::from(n) < N {
         out[n as usize] = mask.trailing_zeros() as u8;
         n += 1;
         mask &= mask - 1;
@@ -1047,18 +1047,16 @@ struct MdeiConstRef {
 }
 
 /// One draw entry stored inside `MdeiRun` (`draws[0]` has empty deltas because
-/// `Sent` holds Draw #0's exact baseline root state until flush!). Fits in 48 B
-/// (single L1 cache line) with captured constant dwords packed flat in
-/// `MdeiRun::const_words`.
+/// `Sent` holds Draw #0's exact baseline root state until flush!).
 struct MdeiDrawEntry {
     src_at: u64,
-    srv_addrs: [u64; 2],
-    consts: [MdeiConstRef; 2],
+    srv_addrs: [u64; crate::indirect::MDEI_MAX_SRVS],
+    consts: [MdeiConstRef; crate::indirect::MDEI_MAX_CONSTS],
     /// Inline draw arguments for Direct MDEI (`DrawInstanced`: 4 dwords,
     /// `DrawIndexedInstanced`: 5 dwords); unused when `MdeiRun::direct == false`.
     direct_args: [u32; 5],
     src_buf_idx: u16,
-    srv_params: [u8; 2],
+    srv_params: [u8; crate::indirect::MDEI_MAX_SRVS],
     srv_len: u8,
     const_len: u8,
 }
@@ -1142,11 +1140,11 @@ impl MdeiRun {
     }
 
     /// Returns true if adding `cap`'s varying SRV and constant parameter indices
-    /// stays within `MdeiSigKey`'s 2-SRV + 2-constant limit (4-instruction `popcnt`).
+    /// stays within `MdeiSigKey`'s 4-SRV + 3-constant limit (4-instruction `popcnt`).
     #[inline(always)]
     fn can_accept_capture(&self, cap: &MdeiRootCapture) -> bool {
-        (self.union_srv_mask | cap.srv_mask).count_ones() <= 2
-            && (self.union_const_mask | cap.const_mask).count_ones() <= 2
+        (self.union_srv_mask | cap.srv_mask).count_ones() <= crate::indirect::MDEI_MAX_SRVS as u32
+            && (self.union_const_mask | cap.const_mask).count_ones() <= crate::indirect::MDEI_MAX_CONSTS as u32
     }
 
     #[inline(always)]
@@ -1164,7 +1162,7 @@ impl MdeiRun {
         cap: &MdeiRootCapture,
     ) {
         self.record_capture_union(cap);
-        let mut consts = [MdeiConstRef::default(); 2];
+        let mut consts = [MdeiConstRef::default(); crate::indirect::MDEI_MAX_CONSTS];
         for i in 0..usize::from(cap.const_len) {
             let cs = &cap.consts[i];
             let off = self.const_words.len() as u32;
@@ -1179,11 +1177,11 @@ impl MdeiRun {
         }
         self.draws.push(MdeiDrawEntry {
             src_at,
-            srv_addrs: [cap.srvs[0].1, cap.srvs[1].1],
+            srv_addrs: [cap.srvs[0].1, cap.srvs[1].1, cap.srvs[2].1, cap.srvs[3].1],
             consts,
             direct_args,
             src_buf_idx,
-            srv_params: [cap.srvs[0].0, cap.srvs[1].0],
+            srv_params: [cap.srvs[0].0, cap.srvs[1].0, cap.srvs[2].0, cap.srvs[3].0],
             srv_len: cap.srv_len,
             const_len: cap.const_len,
         });
@@ -2713,6 +2711,28 @@ fn record_eq_32(a: &[u64; 4], b: &[u64; 4]) -> bool {
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     {
         ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3])) == 0
+    }
+}
+
+/// Direct pointer-to-pointer 32-byte record equality without copying `b` to the stack
+/// (hot carry path in `State::stand`).
+/// # Safety
+/// Both `a` and `b` must point to 32 readable bytes.
+#[inline(always)]
+unsafe fn record_eq_32_ptr(a: *const [u64; 4], b: *const [u64; 4]) -> bool {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        unsafe {
+            let va = _mm256_loadu_si256(a.cast());
+            let vb = _mm256_loadu_si256(b.cast());
+            let x = _mm256_xor_si256(va, vb);
+            _mm256_testz_si256(x, x) != 0
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        unsafe { record_eq_32(&*a, &b.read_unaligned()) }
     }
 }
 
@@ -12447,9 +12467,41 @@ impl State {
                 let n_entries = built.entries.len().min(built.records.len());
                 debug_assert_eq!(built.records.len(), built.entries.len());
                 let hv_range = host.heap_view_range();
+                let entries_ptr = built.entries.as_ptr();
+                let records_ptr = built.records.as_ptr();
+                let fast_carry_ok = all_in_heap && counts_clean && !cfg!(feature = "diagnostics");
                 for i in 0..n_entries {
+                    // Wave D.3: prefetch 2 entries ahead across both RAGE's transient
+                    // descriptor ring and `built.records` to hide L2/L3 miss latency.
+                    #[cfg(target_arch = "x86_64")]
+                    if i + 2 < n_entries {
+                        // SAFETY: `i + 2 < n_entries <= entries.len() == records.len()`.
+                        unsafe {
+                            let next_k = (*entries_ptr.add(i + 2)) & tablefill::INDEX;
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                handle(next_k) as *const i8,
+                            );
+                            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                                records_ptr.add(i + 2).cast(),
+                            );
+                        }
+                    }
                     let old = built.entries[i];
                     let k = old & tablefill::INDEX;
+                    // Wave D.3: zero-copy AVX2 direct pointer compare on the ~85-95%
+                    // carried-clean entries (avoids 32B stack copy + `Option` + branch chain).
+                    if fast_carry_ok && (old & (ENTRY_CARRIABLE | OWED)) == ENTRY_CARRIABLE {
+                        // SAFETY: `all_in_heap` guarantees `handle(k)` is 32 readable bytes
+                        // inside the thread-private transient table; `i < n_entries`.
+                        if unsafe { record_eq_32_ptr(records_ptr.add(i), handle(k) as *const [u64; 4]) } {
+                            if pack_t252 && (old & ENTRY_PACKED_SHIFT) != 0 {
+                                has_packed_shift = true;
+                            }
+                            lasts_mask |= Lasts::mask_bit_of(old);
+                            carried += 1;
+                            continue;
+                        }
+                    }
                     let (in_range, record) = if all_in_heap {
                         // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
                         (Some(first + k), unsafe { (handle(k) as *const [u64; 4]).read_unaligned() })
@@ -15559,11 +15611,11 @@ impl State {
                 self.snapshot_mdei_fast_append(list, p, is_compute);
                 self.mdei_run.draws.push(MdeiDrawEntry {
                     src_at: at,
-                    srv_addrs: [0; 2],
-                    consts: [MdeiConstRef::default(); 2],
+                    srv_addrs: [0; crate::indirect::MDEI_MAX_SRVS],
+                    consts: [MdeiConstRef::default(); crate::indirect::MDEI_MAX_CONSTS],
                     direct_args: [0; 5],
                     src_buf_idx,
-                    srv_params: [0; 2],
+                    srv_params: [0; crate::indirect::MDEI_MAX_SRVS],
                     srv_len: 0,
                     const_len: 0,
                 });
@@ -16148,11 +16200,11 @@ impl State {
         self.snapshot_mdei_fast_append(list, p, false);
         self.mdei_run.draws.push(MdeiDrawEntry {
             src_at: 0,
-            srv_addrs: [0; 2],
-            consts: [MdeiConstRef::default(); 2],
+            srv_addrs: [0; crate::indirect::MDEI_MAX_SRVS],
+            consts: [MdeiConstRef::default(); crate::indirect::MDEI_MAX_CONSTS],
             direct_args,
             src_buf_idx: 0,
-            srv_params: [0; 2],
+            srv_params: [0; crate::indirect::MDEI_MAX_SRVS],
             srv_len: 0,
             const_len: 0,
         });
@@ -16249,7 +16301,11 @@ impl State {
             return;
         }
 
-        let min_run = crate::indirect::mdei_min_run();
+        let min_run = if direct {
+            crate::indirect::mdei_direct_min_run()
+        } else {
+            crate::indirect::mdei_min_run()
+        };
         if n >= min_run && self.try_emit_mdei_batch(list, kind, compute, direct) {
             self.finish_mdei_flush(list, kind, compute, writes_uav);
             return;
@@ -16261,9 +16317,12 @@ impl State {
         if n >= min_run {
             mdei_stats::add(mdei_stats::FALLBACK_SIG, 1);
         }
-        let (union_srv_params, union_srv_len) = unpack_mdei_mask(self.mdei_run.union_srv_mask);
-        let (union_const_params, union_const_len) = unpack_mdei_mask(self.mdei_run.union_const_mask);
-        let mut touched_srvs: [(u8, u64); 2] = [(0, 0); 2];
+        let (union_srv_params, union_srv_len) =
+            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_SRVS }>(self.mdei_run.union_srv_mask);
+        let (union_const_params, union_const_len) =
+            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_CONSTS }>(self.mdei_run.union_const_mask);
+        let mut touched_srvs: [(u8, u64); crate::indirect::MDEI_MAX_SRVS] =
+            [(0, 0); crate::indirect::MDEI_MAX_SRVS];
         let mut touched_srv_n = 0usize;
         for &param in &union_srv_params[..usize::from(union_srv_len)] {
             if let Some(base) = self.sent.baseline_srv(compute, param) {
@@ -16271,8 +16330,8 @@ impl State {
                 touched_srv_n += 1;
             }
         }
-        let mut touched_consts: [(u8, usize, [u32; SENT_WORDS_INLINE]); 2] =
-            [(0, 0, [0; SENT_WORDS_INLINE]); 2];
+        let mut touched_consts: [(u8, usize, [u32; SENT_WORDS_INLINE]); crate::indirect::MDEI_MAX_CONSTS] =
+            [(0, 0, [0; SENT_WORDS_INLINE]); crate::indirect::MDEI_MAX_CONSTS];
         let mut touched_const_n = 0usize;
         for &param in &union_const_params[..usize::from(union_const_len)] {
             if let Some(base) = self.sent.baseline_const_words(compute, param) {
@@ -16382,11 +16441,14 @@ impl State {
         };
 
         // 1. Canonical sorted SRV parameters & baseline GPU VAs from `self.sent`.
-        if self.mdei_run.union_srv_mask.count_ones() > 2 || self.mdei_run.union_const_mask.count_ones() > 2 {
+        if self.mdei_run.union_srv_mask.count_ones() > crate::indirect::MDEI_MAX_SRVS as u32
+            || self.mdei_run.union_const_mask.count_ones() > crate::indirect::MDEI_MAX_CONSTS as u32
+        {
             return false;
         }
-        let (srv_params, srv_count) = unpack_mdei_mask(self.mdei_run.union_srv_mask);
-        let mut base_srvs = [0u64; 2];
+        let (srv_params, srv_count) =
+            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_SRVS }>(self.mdei_run.union_srv_mask);
+        let mut base_srvs = [0u64; crate::indirect::MDEI_MAX_SRVS];
         for si in 0..usize::from(srv_count) {
             let Some(v) = self.sent.baseline_srv(compute, srv_params[si]) else {
                 return false;
@@ -16395,9 +16457,10 @@ impl State {
         }
 
         // 2. Canonical sorted root-constant parameters & minimal bounding diff spans.
-        let (const_params, const_count) = unpack_mdei_mask(self.mdei_run.union_const_mask);
-        let mut const_min_s = [u8::MAX; 2];
-        let mut const_max_e = [0u8; 2];
+        let (const_params, const_count) =
+            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_CONSTS }>(self.mdei_run.union_const_mask);
+        let mut const_min_s = [u8::MAX; crate::indirect::MDEI_MAX_CONSTS];
+        let mut const_max_e = [0u8; crate::indirect::MDEI_MAX_CONSTS];
         for d in &self.mdei_run.draws[1..n] {
             for cs in &d.consts[..usize::from(d.const_len)] {
                 if let Some(ci) = (0..usize::from(const_count)).find(|&i| const_params[i] == cs.param) {
@@ -16406,10 +16469,10 @@ impl State {
                 }
             }
         }
-        let mut const_offsets = [0u8; 2];
-        let mut const_lens = [0u8; 2];
-        let mut const_base_lens = [0u8; 2];
-        let mut base_consts = [[0u32; SENT_WORDS_INLINE]; 2];
+        let mut const_offsets = [0u8; crate::indirect::MDEI_MAX_CONSTS];
+        let mut const_lens = [0u8; crate::indirect::MDEI_MAX_CONSTS];
+        let mut const_base_lens = [0u8; crate::indirect::MDEI_MAX_CONSTS];
+        let mut base_consts = [[0u32; SENT_WORDS_INLINE]; crate::indirect::MDEI_MAX_CONSTS];
         for ci in 0..usize::from(const_count) {
             if const_min_s[ci] >= const_max_e[ci] {
                 return false;
@@ -17866,7 +17929,7 @@ mod retained_capacity_tests {
     }
 
     #[test]
-    fn mdei_run_union_accepts_up_to_two_srvs_and_two_consts() {
+    fn mdei_run_union_accepts_up_to_four_srvs_and_three_consts() {
         let mut run = MdeiRun::default();
         let mut c1 = MdeiRootCapture::default();
         c1.srvs[0] = (6, 0x1000);
@@ -17877,24 +17940,27 @@ mod retained_capacity_tests {
         c1.const_mask = 1u64 << 7;
         assert!(run.can_accept_capture(&c1));
         run.record_capture_union(&c1);
-        assert_eq!(unpack_mdei_mask(run.union_srv_mask), ([6, 0], 1));
-        assert_eq!(unpack_mdei_mask(run.union_const_mask), ([7, 0], 1));
+        assert_eq!(unpack_mdei_mask::<4>(run.union_srv_mask), ([6, 0, 0, 0], 1));
+        assert_eq!(unpack_mdei_mask::<3>(run.union_const_mask), ([7, 0, 0], 1));
 
-        // Adding 2nd distinct SRV (p5) and 2nd distinct const (p8) succeeds and unpacks sorted ascending.
+        // Adding 3 more distinct SRVs (p2, p3, p5) and 2 more consts (p8, p14) succeeds and unpacks sorted.
         let mut c2 = MdeiRootCapture::default();
-        c2.srvs[0] = (5, 0x2000);
-        c2.srvs[1] = (6, 0x3000);
-        c2.srv_len = 2;
-        c2.srv_mask = (1u64 << 5) | (1u64 << 6);
+        c2.srvs[0] = (2, 0x2000);
+        c2.srvs[1] = (3, 0x2100);
+        c2.srvs[2] = (5, 0x2200);
+        c2.srvs[3] = (6, 0x3000);
+        c2.srv_len = 4;
+        c2.srv_mask = (1u64 << 2) | (1u64 << 3) | (1u64 << 5) | (1u64 << 6);
         c2.consts[0] = MdeiConstSnap { param: 8, len: 4, diff_start: 0, diff_end: 2, words: [0; SENT_WORDS_INLINE] };
-        c2.const_len = 1;
-        c2.const_mask = 1u64 << 8;
+        c2.consts[1] = MdeiConstSnap { param: 14, len: 4, diff_start: 0, diff_end: 1, words: [0; SENT_WORDS_INLINE] };
+        c2.const_len = 2;
+        c2.const_mask = (1u64 << 8) | (1u64 << 14);
         assert!(run.can_accept_capture(&c2));
         run.record_capture_union(&c2);
-        assert_eq!(unpack_mdei_mask(run.union_srv_mask), ([5, 6], 2));
-        assert_eq!(unpack_mdei_mask(run.union_const_mask), ([7, 8], 2));
+        assert_eq!(unpack_mdei_mask::<4>(run.union_srv_mask), ([2, 3, 5, 6], 4));
+        assert_eq!(unpack_mdei_mask::<3>(run.union_const_mask), ([7, 8, 14], 3));
 
-        // A 3rd distinct SRV (p4) or 3rd distinct const (p14) is cleanly rejected before appending.
+        // A 5th distinct SRV (p4) or 4th distinct const (p15) is cleanly rejected before appending.
         let mut c3 = MdeiRootCapture::default();
         c3.srvs[0] = (4, 0x4000);
         c3.srv_len = 1;
@@ -17902,9 +17968,9 @@ mod retained_capacity_tests {
         assert!(!run.can_accept_capture(&c3));
 
         let mut c4 = MdeiRootCapture::default();
-        c4.consts[0] = MdeiConstSnap { param: 14, len: 4, diff_start: 0, diff_end: 1, words: [0; SENT_WORDS_INLINE] };
+        c4.consts[0] = MdeiConstSnap { param: 15, len: 4, diff_start: 0, diff_end: 1, words: [0; SENT_WORDS_INLINE] };
         c4.const_len = 1;
-        c4.const_mask = 1u64 << 14;
+        c4.const_mask = 1u64 << 15;
         assert!(!run.can_accept_capture(&c4));
     }
 

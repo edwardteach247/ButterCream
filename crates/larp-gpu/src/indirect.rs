@@ -1225,6 +1225,21 @@ pub(crate) fn mdei_min_run() -> usize {
     })
 }
 
+/// Minimum consecutive eligible direct draws (`DrawInstanced`/`DrawIndexedInstanced`)
+/// before emitting a zero-prelude ReBAR Direct MDEI `ExecuteIndirect(N)` batch
+/// (`LARP_MDEI_DIRECT_MIN_RUN`, default `2`, clamped `2..=64`).
+#[inline]
+pub(crate) fn mdei_direct_min_run() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("LARP_MDEI_DIRECT_MIN_RUN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(2)
+            .clamp(2, 64)
+    })
+}
+
 /// Whether `DISPATCH` indirect runs are also compacted by MDEI (`LARP_MDEI_COMPUTE`,
 /// Stage 3.2 default ON; `0`/`off`/`false`/`no` disables).
 #[inline]
@@ -1350,25 +1365,37 @@ fn mdei_rings() -> Option<&'static MdeiRings> {
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             )?;
             crate::host::name(&dst_buf, || format!("mdei dst ring {MDEI_RING_BYTES:#x}"));
-            let upload_buf = crate::heaps::buffer(
-                device,
-                crate::heaps::Kind::Upload,
-                crate::hostmem::Pool::Bind,
-                MDEI_RING_BYTES,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-                D3D12_RESOURCE_FLAG_NONE,
-            )?;
-            crate::host::name(&upload_buf, || format!("mdei upload ring {MDEI_RING_BYTES:#x}"));
-            let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
-            // SAFETY: upload heap buffer supports persistent write-only CPU mapping.
-            unsafe {
-                upload_buf
-                    .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))
-                    .ok()?;
-            }
-            if mapped.is_null() {
-                return None;
-            }
+            // Wave D.3: promote `MdeiRings::upload_buf` to ReBAR `GPU_UPLOAD` VRAM
+            // (`host.card_mapped_buffer`, `COMMON` state with implicit promote/decay
+            // to `INDIRECT_ARGUMENT`/`NON_PIXEL_SHADER_RESOURCE`) so Direct MDEI
+            // `ExecuteIndirect(N)` and prelude gathers read local VRAM instead of PCIe.
+            let (upload_buf, mapped_ptr) = if let Some((buf, ptr)) =
+                host()?.card_mapped_buffer(crate::hostmem::Pool::Bind, MDEI_RING_BYTES)
+            {
+                crate::host::name(&buf, || format!("mdei gpu-upload ring {MDEI_RING_BYTES:#x}"));
+                (buf, ptr.cast::<u32>())
+            } else {
+                let upload_buf = crate::heaps::buffer(
+                    device,
+                    crate::heaps::Kind::Upload,
+                    crate::hostmem::Pool::Bind,
+                    MDEI_RING_BYTES,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                    D3D12_RESOURCE_FLAG_NONE,
+                )?;
+                crate::host::name(&upload_buf, || format!("mdei upload ring {MDEI_RING_BYTES:#x}"));
+                let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
+                // SAFETY: upload heap buffer supports persistent write-only CPU mapping.
+                unsafe {
+                    upload_buf
+                        .Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped))
+                        .ok()?;
+                }
+                if mapped.is_null() {
+                    return None;
+                }
+                (upload_buf, mapped.cast::<u32>())
+            };
             // SAFETY: live D3D12 buffer.
             let upload_gpu = unsafe { upload_buf.GetGPUVirtualAddress() };
             Some(MdeiRings {
@@ -1376,7 +1403,7 @@ fn mdei_rings() -> Option<&'static MdeiRings> {
                 dst_cap: MDEI_RING_BYTES,
                 dst_ring: GuardedRing::new(),
                 upload_buf,
-                upload_ptr: mapped.cast::<u32>(),
+                upload_ptr: mapped_ptr,
                 upload_gpu,
                 upload_cap: MDEI_RING_BYTES,
                 upload_ring: GuardedRing::new(),
@@ -1566,16 +1593,19 @@ fn mdei_gather() -> Option<&'static MdeiGather> {
 ///      (sorted ascending) merged in strictly ascending `RootParameterIndex` order.
 ///   2. Terminal indirect op (`DRAW`=16B, `DRAW_INDEXED`=20B, `DISPATCH`=12B, `DISPATCH_MESH`=12B).
 ///   3. Optional 4-byte trailing pad when `srv_count > 0` so `ByteStride % 8 == 0`.
+pub(crate) const MDEI_MAX_SRVS: usize = 4;
+pub(crate) const MDEI_MAX_CONSTS: usize = 3;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct MdeiSigKey {
     pub root_raw: usize,
     pub kind: u32,
     pub srv_count: u8,
-    pub srv_params: [u8; 2],
+    pub srv_params: [u8; MDEI_MAX_SRVS],
     pub const_count: u8,
-    pub const_params: [u8; 2],
-    pub const_offsets: [u8; 2],
-    pub const_lens: [u8; 2],
+    pub const_params: [u8; MDEI_MAX_CONSTS],
+    pub const_offsets: [u8; MDEI_MAX_CONSTS],
+    pub const_lens: [u8; MDEI_MAX_CONSTS],
 }
 
 /// One root argument in canonical ascending `RootParameterIndex` order.
@@ -1589,8 +1619,8 @@ impl MdeiSigKey {
     /// Returns the merged root arguments in strictly ascending `RootParameterIndex`
     /// order (matching D3D12 `CreateCommandSignature` ordering rules) and count.
     #[inline]
-    pub(crate) fn merged_args(&self) -> ([MdeiMergedArg; 4], usize) {
-        let mut out = [MdeiMergedArg::Srv(0); 4];
+    pub(crate) fn merged_args(&self) -> ([MdeiMergedArg; MDEI_MAX_SRVS + MDEI_MAX_CONSTS], usize) {
+        let mut out = [MdeiMergedArg::Srv(0); MDEI_MAX_SRVS + MDEI_MAX_CONSTS];
         let mut n = 0usize;
         let mut si = 0usize;
         let mut ci = 0usize;
@@ -1635,6 +1665,9 @@ impl MdeiSigKey {
         if self.const_count >= 2 {
             dw += self.const_lens[1] as u32;
         }
+        if self.const_count >= 3 {
+            dw += self.const_lens[2] as u32;
+        }
         dw
     }
 
@@ -1663,10 +1696,10 @@ unsafe impl Sync for SendCommandSignature {}
 
 fn create_mdei_signature(key: MdeiSigKey, root_sig: &ID3D12RootSignature) -> Option<ID3D12CommandSignature> {
     let args_dw = key.args_dwords();
-    if args_dw == 0 || key.srv_count > 2 || key.const_count > 2 {
+    if args_dw == 0 || usize::from(key.srv_count) > MDEI_MAX_SRVS || usize::from(key.const_count) > MDEI_MAX_CONSTS {
         return None;
     }
-    let mut descs = [D3D12_INDIRECT_ARGUMENT_DESC::default(); 5];
+    let mut descs = [D3D12_INDIRECT_ARGUMENT_DESC::default(); MDEI_MAX_SRVS + MDEI_MAX_CONSTS + 1];
     let (merged, merged_n) = key.merged_args();
     let mut n = 0usize;
     for &arg in &merged[..merged_n] {
@@ -1949,11 +1982,11 @@ mod tests {
             root_raw: 1,
             kind: 10,
             srv_count: 1,
-            srv_params: [6, 0],
+            srv_params: [6, 0, 0, 0],
             const_count: 1,
-            const_params: [7, 0],
-            const_offsets: [0, 0],
-            const_lens: [4, 0],
+            const_params: [7, 0, 0],
+            const_offsets: [0, 0, 0],
+            const_lens: [4, 0, 0],
         };
         assert_eq!(k1.prefix_dwords(), 6);
         assert_eq!(k1.args_dwords(), 3);
@@ -1965,11 +1998,11 @@ mod tests {
             root_raw: 1,
             kind: 1,
             srv_count: 0,
-            srv_params: [0, 0],
+            srv_params: [0; 4],
             const_count: 1,
-            const_params: [7, 0],
-            const_offsets: [2, 0],
-            const_lens: [3, 0],
+            const_params: [7, 0, 0],
+            const_offsets: [2, 0, 0],
+            const_lens: [3, 0, 0],
         };
         assert_eq!(k2.prefix_dwords(), 3);
         assert_eq!(k2.args_dwords(), 5);
@@ -1981,11 +2014,11 @@ mod tests {
             root_raw: 2,
             kind: 10,
             srv_count: 2,
-            srv_params: [5, 6],
+            srv_params: [5, 6, 0, 0],
             const_count: 2,
-            const_params: [7, 8],
-            const_offsets: [0, 4],
-            const_lens: [5, 2],
+            const_params: [7, 8, 0],
+            const_offsets: [0, 4, 0],
+            const_lens: [5, 2, 0],
         };
         assert_eq!(k3.prefix_dwords(), 11);
         assert_eq!(k3.args_dwords(), 3);
@@ -1997,11 +2030,11 @@ mod tests {
             root_raw: 3,
             kind: 10,
             srv_count: 2,
-            srv_params: [5, 11],
+            srv_params: [5, 11, 0, 0],
             const_count: 2,
-            const_params: [7, 14],
-            const_offsets: [0, 0],
-            const_lens: [4, 2],
+            const_params: [7, 14, 0],
+            const_offsets: [0, 0, 0],
+            const_lens: [4, 2, 0],
         };
         let (merged, n) = k4.merged_args();
         assert_eq!(n, 4);

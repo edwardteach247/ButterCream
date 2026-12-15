@@ -221,6 +221,84 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+
+    // Wave D.3: VEH-safe AVX-512 256B/iter in-place copy (`dst=rcx, src=rdx, len=r8`).
+    // Leaf Win64 function using only volatile registers (`rax,rcx,rdx,r8,r9,zmm0..zmm3`);
+    // emits four aligned 64-byte Write-Combining lines per loop iteration on Zen 4/AVX-512
+    // CPUs for `len >= 256`, tail-jumping to `larp_read_in_place_avx2` for `< 256`.
+    ".p2align 4",
+    ".globl larp_read_in_place_avx512",
+    ".def larp_read_in_place_avx512; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx512",
+    "larp_read_in_place_avx512:",
+    ".seh_endprologue",
+    "cmp r8, 256",
+    "jb larp_read_in_place_avx2",
+    ".globl larp_read_in_place_avx512_start",
+    "larp_read_in_place_avx512_start:",
+    // Align `dst` (`rcx`) to 64 bytes so every 256B loop iteration emits 4 aligned 64B WC bursts.
+    "mov rax, rcx",
+    "and rax, 63",
+    "jz 11f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmmword ptr [rcx], zmm0",
+    "mov r9, 64",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    ".p2align 4",
+    "11:",
+    "cmp r8, 256",
+    "jb 12f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqa64 zmmword ptr [rcx], zmm0",
+    "vmovdqa64 zmmword ptr [rcx + 64], zmm1",
+    "vmovdqa64 zmmword ptr [rcx + 128], zmm2",
+    "vmovdqa64 zmmword ptr [rcx + 192], zmm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "jmp 11b",
+    "12:",
+    "cmp r8, 128",
+    "jb 13f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqa64 zmmword ptr [rcx], zmm0",
+    "vmovdqa64 zmmword ptr [rcx + 64], zmm1",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "13:",
+    "cmp r8, 64",
+    "jb 14f",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqa64 zmmword ptr [rcx], zmm0",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "14:",
+    "test r8, r8",
+    "jz 15f",
+    // Original `len >= 256`, so `[rdx + r8 - 64 .. rdx + r8)` is strictly in-bounds.
+    "vmovdqu64 zmm0, zmmword ptr [rdx + r8 - 64]",
+    "vmovdqu64 zmmword ptr [rcx + r8 - 64], zmm0",
+    ".globl larp_read_in_place_avx512_end",
+    "larp_read_in_place_avx512_end:",
+    "15:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_avx512_fault",
+    "larp_read_in_place_avx512_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -230,17 +308,22 @@ unsafe extern "C" {
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// AVX2 + branchless-small variant of [`larp_read_in_place`].
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// AVX-512 256B/iter variant of [`larp_read_in_place`].
+    fn larp_read_in_place_avx512(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction(s), and where a fault in them goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
     static larp_read_in_place_avx2_start: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    static larp_read_in_place_avx512_start: u8;
+    static larp_read_in_place_avx512_end: u8;
+    static larp_read_in_place_avx512_fault: u8;
 }
 
 /// Combined VEH-installed + copy ISA mode: `0` = uninitialized, `1` = `rep movsb`,
-/// `2` = AVX2 (`larp_read_in_place_avx2`). Eliminates separate `Once::call_once` +
-/// `OnceLock::get_or_init` checks on `136M` `copy_known` calls.
+/// `2` = AVX2 (`larp_read_in_place_avx2`), `3` = AVX-512 (`larp_read_in_place_avx512`).
+/// Eliminates separate `Once::call_once` + `OnceLock::get_or_init` checks on `136M` calls.
 #[cfg(target_arch = "x86_64")]
 static COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -249,9 +332,12 @@ static COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 #[inline(never)]
 fn init_copy_mode() -> u8 {
     install();
+    let avx512 = std::is_x86_feature_detected!("avx512f")
+        && !matches!(std::env::var("LARP_SAFECOPY_AVX512").ok().as_deref(), Some("0" | "false" | "off"))
+        && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
     let avx2 = std::is_x86_feature_detected!("avx2")
         && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
-    let mode = if avx2 { 2 } else { 1 };
+    let mode = if avx512 { 3 } else if avx2 { 2 } else { 1 };
     COPY_MODE.store(mode, std::sync::atomic::Ordering::Release);
     mode
 }
@@ -263,7 +349,12 @@ unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     if mode == 0 {
         mode = init_copy_mode();
     }
-    if mode == 2 {
+    if mode == 3 {
+        // SAFETY: VEH installed & CPU supports AVX-512F (checked in `init_copy_mode`),
+        // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx512_start, avx512_end)`
+        // and `[avx2_start, avx2_end)` (for `< 256` tail-jump).
+        unsafe { larp_read_in_place_avx512(dst, src, len) }
+    } else if mode == 2 {
         // SAFETY: VEH installed & CPU supports AVX2 (checked in `init_copy_mode`),
         // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx2_start, avx2_end)`.
         unsafe { larp_read_in_place_avx2(dst, src, len) }
@@ -300,6 +391,12 @@ fn install() {
             let avx_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
             if rip >= avx_start && rip < avx_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let avx512_start = std::ptr::addr_of!(larp_read_in_place_avx512_start) as usize;
+            let avx512_end = std::ptr::addr_of!(larp_read_in_place_avx512_end) as usize;
+            if rip >= avx512_start && rip < avx512_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -579,10 +676,10 @@ mod tests {
 
         // Test every small/medium size 0..=300 and key large/page-boundary sizes across unaligned offsets.
         let mut sizes: Vec<usize> = (0..=300).collect();
-        sizes.extend([511, 512, 513, 1023, 1024, 4095, 4096, 4097, 16384, 65536]);
+        sizes.extend([319, 320, 321, 383, 384, 511, 512, 513, 1023, 1024, 4095, 4096, 4097, 16384, 65536]);
         for &len in &sizes {
-            for &dst_off in &[0usize, 1, 7, 15, 16, 31] {
-                let src_off = (dst_off * 3 + 5) & 31;
+            for &dst_off in &[0usize, 1, 7, 15, 16, 31, 32, 63] {
+                let src_off = (dst_off * 3 + 5) & 63;
                 dst[dst_off..dst_off + len + 2].fill(0x55);
                 let rc = unsafe { read_in_place_raw(dst.as_mut_ptr().add(dst_off), src.as_ptr().add(src_off), len) };
                 assert_eq!(rc, 0, "len={len} dst_off={dst_off}");
