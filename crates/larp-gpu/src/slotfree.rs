@@ -219,6 +219,14 @@ fn finish_push(push: usize, ready: Vec<u64>, early: u64) {
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
+/// Whether frees are held back from the title's pool: the detour is placed.
+pub(crate) fn active() -> bool {
+    PUSH.load(Relaxed) != 0
+}
+
+/// The title freed the view slot at `slot` (its record's address), and the
+/// layer has been told: the record reads as no view from here on, and the
+/// slot goes back to the title's pool when no list in flight can name it
 /// (module comment). The slots that can go back now do.
 pub fn defer(slot: u64) {
     // A write of the record, counted as the layer's writes are

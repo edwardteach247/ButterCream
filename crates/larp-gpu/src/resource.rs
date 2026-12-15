@@ -3275,6 +3275,12 @@ impl Drop for Resource {
                 }
             }
         }
+        // Retire staged views before taking the host copy: kept views hold a
+        // host resource clone that must drop first.
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // A submission that already took the first copy owns its source.
+        // A later submission must not start another copy as the host retires.
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let ptr = *self.host.made.get_mut();
         // SAFETY: `Drop` has exclusive access to `self`, so owning and freeing `Box<Made>` is sound.
         let made = (!ptr.is_null()).then(|| unsafe { *Box::from_raw(ptr) });
@@ -3312,8 +3318,6 @@ impl Drop for Resource {
             crate::poolheap::shared_depth::gone(obj, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,

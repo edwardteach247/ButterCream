@@ -465,6 +465,11 @@ pub(crate) struct HostHeap {
     /// views (replaces `Mutex<BTreeSet<u32>>`, eliminating ~53.7M B-tree searches
     /// and cross-thread lock contention on transient descriptor rings).
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
+    /// View heaps: 1 bit per title slot, set while a buffer view slot the
+    /// title freed is held back from its pool (`crate::slotfree`): lists in
+    /// flight may still pick it by an index from before the free, so no
+    /// making lets go of its host slot or its stride until the hold ends.
+    buffer_held: Box<[std::sync::atomic::AtomicU64]>,
     /// Lock-free count of set bits in `is_buffer` for O(1) `has_buffers()` /
     /// `buffer_slot_count()` and `buffer_slots()` capacity pre-sizing.
     buffer_count: std::sync::atomic::AtomicUsize,
@@ -997,6 +1002,9 @@ impl HostHeap {
             strides,
             shifts,
             is_buffer: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             buffer_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1856,7 +1864,10 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if self.raw_at(self.dynamic_base, &buffer, 0, len).is_none() {
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -2145,26 +2156,81 @@ impl HostHeap {
         self.changed.contains(index)
     }
 
+    /// Lock-free read of `index`'s bit in `is_buffer` (updated under `made_locks`).
+    fn is_buffer_bit(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        self.is_buffer
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     /// The title gave title slot `index` back to its view pool
     /// (`super::view_slot_freed`): if the slot is among those holding
     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
     /// does a slot written, and whatever looks at it then finds no view
-    /// there. Counted.
+    /// there; a slot held back from the pool ([`HostHeap::buffer_slot_freeing`])
+    /// is given when its hold ends instead. Counted.
     pub(crate) fn buffer_slot_freed(&self, index: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         let debug_counts = cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG);
         if debug_counts {
             FREED_SLOTS[0].fetch_add(1, Relaxed);
         }
-        let word = (index as usize) >> 6;
-        let bit = 1u64 << (index & 63);
-        if self.is_buffer.get(word).is_none_or(|w| w.load(Relaxed) & bit == 0) {
+        if !self.is_buffer_bit(index) {
             return;
         }
         if debug_counts {
             FREED_SLOTS[1].fetch_add(1, Relaxed);
         }
-        self.changed.mark(index);
+        if !self.buffer_slot_held(index) {
+            self.changed.mark(index);
+        }
+    }
+
+    /// Whether title slot `index` is a buffer view slot the title freed that
+    /// is held back from its pool ([`HostHeap::buffer_slot_freeing`]).
+    #[inline]
+    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        self.buffer_held
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    /// Sets or clears the hold of title slot `index`; returns whether it was set.
+    fn set_buffer_held(&self, index: u32, held: bool) -> bool {
+        use std::sync::atomic::Ordering::AcqRel;
+        let bit = 1u64 << (index & 63);
+        let Some(w) = self.buffer_held.get((index as usize) >> 6) else {
+            return false;
+        };
+        let was = if held { w.fetch_or(bit, AcqRel) } else { w.fetch_and(!bit, AcqRel) };
+        was & bit != 0
+    }
+
+    /// The title is about to free title slot `index`, and the free is held
+    /// back from its pool until no list in flight can pick the slot (`crate::slotfree`).
+    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
+        if self.sampler || index >= self.count {
+            return;
+        }
+        let (_stripe, _) = self.lock_made_slot(index);
+        if self.is_buffer_bit(index) {
+            self.set_buffer_held(index, true);
+        }
+    }
+
+    /// `crate::slotfree` is about to give title slot `index` back to the
+    /// title's pool: ends any hold from [`HostHeap::buffer_slot_freeing`] and
+    /// queues a buffer slot for the next [`HostHeap::buffer_changes`] pass.
+    pub(crate) fn buffer_slot_returning(&self, index: u32) {
+        if self.sampler {
+            return;
+        }
+        let was_held = self.set_buffer_held(index, false);
+        if was_held || self.is_buffer_bit(index) {
+            self.changed.mark(index);
+        }
     }
 
     /// Records what title slot `index` now holds for shaders that pick
@@ -2340,13 +2406,13 @@ impl HostHeap {
             return;
         };
         if is_buf {
-            if (w.load(Relaxed) & bit) == 0 && (w.fetch_or(bit, Relaxed) & bit) == 0 {
+            if (w.load(Relaxed) & bit) == 0 && (w.fetch_or(bit, std::sync::atomic::Ordering::Release) & bit) == 0 {
                 self.buffer_count.fetch_add(1, Relaxed);
             }
             if mark_changed {
                 self.changed.mark(index);
             }
-        } else if (w.load(Relaxed) & bit) != 0 && (w.fetch_and(!bit, Relaxed) & bit) != 0 {
+        } else if (w.load(Relaxed) & bit) != 0 && (w.fetch_and(!bit, std::sync::atomic::Ordering::Release) & bit) != 0 {
             self.buffer_count.fetch_sub(1, Relaxed);
             if mark_changed {
                 self.changed.mark(index);
@@ -2589,17 +2655,23 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        self.raw_at_held(index, buffer, offset, len);
+    /// the host placed after the buffer. Only a successful view may be named
+    /// by a list or by the heap's range.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
+        if self.raw_at_held(index, buffer, offset, len).is_none() {
+            self.keep(index, None);
+            return None;
+        }
         self.keep_shown(index, buffer);
+        Some(())
     }
 
     /// As [`Self::raw_at`], for a list's dynamic slot whose backing `buffer`
     /// is already kept alive by the `HostList` until GPU completion: skips
     /// `KEPT_STRIPES` Mutex + COM AddRef/Release + reaper retirement.
-    pub(crate) fn raw_at_held(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    pub(crate) fn raw_at_held(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> Option<()> {
+        self.set_shift(index, 0);
+        let host = host()?;
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2614,8 +2686,11 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
+        if crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)).is_none() {
+            REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
+        Some(())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2628,7 +2703,9 @@ impl HostHeap {
 
     /// As [`Self::null_raw_at`], for a list's dynamic slot that never enters `self.kept`.
     pub(crate) fn null_raw_at_held(&self, index: u32) {
-        null_buffer_view(self.cpu(index));
+        if let Some(host) = host() {
+            null_buffer_view(&host.device, self.cpu(index));
+        }
         self.set_shift(index, 0);
     }
 
@@ -3341,12 +3418,18 @@ impl HostHeap {
             return None;
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let placed_pass = matches!(again_mode, Again::Placed(_));
         if let Again::Placed(heaps) = again_mode {
             self.lets_go(index, prev_made == key, view.as_ref(), heaps)?;
             view = view.filter(|view| !names_title_texture(view));
         }
         #[cfg(feature = "diagnostics")]
-        let pass = matches!(again_mode, Again::Placed(_));
+        let pass = placed_pass;
+        // A buffer view slot the title freed keeps its host descriptor, stride,
+        // and buffer membership until `crate::slotfree` returns it to the pool.
+        if view.is_none() && !placed_pass && self.buffer_slot_held(index) {
+            return None;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from
@@ -4926,7 +5009,13 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at).is_none() {
+        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
+        left_null(why, false, address, len, element, first);
+        null_buffer(why);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -6086,7 +6175,12 @@ pub(super) fn null_for_shape(shape: NullShape, at: D3D12_CPU_DESCRIPTOR_HANDLE) 
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
             return crate::shows::wrote(at, None, "null");
         }
-        NullShape::BufSrv => return null_buffer_view(at),
+        NullShape::BufSrv => {
+            if let Some(host) = host() {
+                null_buffer_view(&host.device, at);
+            }
+            return;
+        }
         NullShape::TexSrv1D => return null_like(&[0, 2, 0, 0, 0, 0, 0, 0, 0, 0], at),
         NullShape::TexSrv1DArray => return null_like(&[0, 3, 0, 0, 0, 0, 0, 0, 0, 0], at),
         NullShape::TexSrv2D => return null_like(&[0, 4, 0, 0, 0, 0, 0, 0, 0, 0], at),
@@ -6171,9 +6265,9 @@ fn write_null(
         // the hardware does not survive in general (GPU-based validation
         // reports it).
         View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => {
-            return null_buffer_view(at);
+            return null_buffer_view(&host.device, at);
         }
-        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(at),
+        View::Placed(false, resource, _) if resource[0] == 1 => return null_buffer_view(&host.device, at),
         // Textures: a null view of the title's dimension (1D, arrays, 3D,
         // cubes), not always 2D.
         View::Shader(_, Some(desc)) => return null_like(desc, at),
@@ -6251,8 +6345,7 @@ fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
-fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
+pub(crate) fn null_buffer_view(device: &ID3D12Device, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R32_TYPELESS,
         ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -6266,10 +6359,7 @@ fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         },
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
     crate::shows::wrote(at, None, "null");
 }
 

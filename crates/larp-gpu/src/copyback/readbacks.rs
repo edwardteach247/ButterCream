@@ -109,9 +109,15 @@ pub(crate) struct Readback {
     /// Odd while the layer writes its title memory (a landing); moved by
     /// every landing and every upload.
     seq: AtomicU64,
+    /// Protected by `self.hash`: an unreadable/partial landing is not evidence
+    /// of CPU writes even when the previous hash was different.
+    unjudged: AtomicBool,
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// An upload went up with no settled snapshot: the next close sends the
+    /// object again whatever it finds ([`closing`]).
+    resend: AtomicBool,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -198,6 +204,7 @@ impl Readback {
     /// against a post-landing hash.
     fn finish_land(&self, hash: Option<[u8; 32]>) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        self.unjudged.store(hash.is_none(), Relaxed);
         *slot = hash;
         self.seq.fetch_add(1, Ordering::Release);
     }
@@ -205,9 +212,63 @@ impl Readback {
     /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
     fn finish_upload(&self, hash: [u8; 32]) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        self.unjudged.store(false, Relaxed);
         *slot = Some(hash);
         self.seq.fetch_add(2, Ordering::Release);
     }
+
+    /// One try at the upload's snapshot: with `seq` even, `out` filled through
+    /// `read` and its hash published under `self.hash` if `seq` has not moved
+    /// since. False if a landing was writing or ran meanwhile.
+    fn try_snapshot(&self, out: &mut [u8], read: &mut impl FnMut(&mut [u8])) -> bool {
+        let seq = self.seq.load(Ordering::Acquire);
+        if !seq.is_multiple_of(2) {
+            return false;
+        }
+        read(out);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let hash = fast_hash256(out);
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        if self.seq.load(Ordering::Acquire) != seq {
+            return false;
+        }
+        self.unjudged.store(false, Relaxed);
+        *slot = Some(hash);
+        self.seq.fetch_add(2, Ordering::Release);
+        true
+    }
+
+    /// Fills `out` with title memory through `read` and publishes its hash as
+    /// one snapshot under the `seq` seqlock ([`Self::try_snapshot`]), so a
+    /// concurrent landing neither uploads stale bytes nor leaves their hash
+    /// for the next close to mistake for a CPU write.
+    fn snapshot_upload(&self, out: &mut [u8], mut read: impl FnMut(&mut [u8])) {
+        for _ in 0..Self::TRIES {
+            if self.try_snapshot(out, &mut read) {
+                return;
+            }
+            add(UPLOAD_RETRIED, 1);
+            std::thread::yield_now();
+        }
+        add(UPLOAD_EXHAUSTED, 1);
+        once!("a readback object's upload met a landing at every try (counted in the frame-rate lines)");
+        for _ in 0..Self::YIELDS {
+            if self.seq.load(Ordering::Acquire).is_multiple_of(2) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        if self.try_snapshot(out, &mut read) {
+            return;
+        }
+        add(UPLOAD_UNSETTLED, 1);
+        self.resend.store(true, Ordering::Release);
+        read(out);
+        self.finish_upload(fast_hash256(out));
+    }
+
+    const TRIES: usize = 8;
+    const YIELDS: usize = 1000;
 
     /// Evaluates `sample()` under the `seq` seqlock and compares it against
     /// `self.hash` only if `seq` remained unchanged and even across both the
@@ -222,7 +283,7 @@ impl Readback {
         };
         std::sync::atomic::fence(Ordering::Acquire);
         let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        if self.seq.load(Ordering::Acquire) != seq {
+        if self.seq.load(Ordering::Acquire) != seq || self.unjudged.load(Relaxed) {
             return Compared::NotJudged;
         }
         match *slot {
@@ -320,7 +381,12 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+const WRITE_FAILED: usize = 41;
+const UPLOAD_RETRIED: usize = 42;
+const UPLOAD_EXHAUSTED: usize = 43;
+const UPLOAD_UNSETTLED: usize = 44;
+const UPLOAD_RESENT: usize = 45;
+const N: usize = 46;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -351,7 +417,9 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         landed_sent: AtomicU64::new(0),
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
+        unjudged: AtomicBool::new(false),
         hash: Mutex::new(None),
+        resend: AtomicBool::new(false),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -779,6 +847,69 @@ impl Drop for PopInAir<'_> {
     }
 }
 
+struct Landing<'a> {
+    rb: &'a Readback,
+    baseline: Option<[u8; 32]>,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        // On unwind or failed map, leave comparisons suspended until a good baseline exists.
+        self.rb.finish_land(self.baseline);
+    }
+}
+
+struct Mapped<'a>(&'a ID3D12Resource);
+
+impl Drop for Mapped<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard exists only for a successful, read-only map.
+        unsafe { self.0.Unmap(0, Some(&D3D12_RANGE::default())) };
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Unmapped,
+    Failed,
+    Complete,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver<T>(
+    rb: &Readback,
+    sent: u64,
+    mapped: Option<T>,
+    ranges: &[(usize, usize)],
+    mut write: impl FnMut(&T, usize, usize) -> bool,
+    whole_hash: impl FnOnce(&T) -> Option<[u8; 32]>,
+    sample: impl FnOnce() -> Option<[u8; 32]>,
+) -> Delivery {
+    rb.begin_land();
+    let mut guard = Landing { rb, baseline: None };
+    let Some(mapped) = mapped else {
+        // Even a failed map must not turn a subsequent read unlock into an upload
+        // of stale guest bytes (no prior baseline).
+        guard.baseline = sample();
+        return Delivery::Unmapped;
+    };
+    let mut complete = true;
+    for &(from, to) in ranges {
+        complete &= write(&mapped, from, to);
+    }
+    let fast_baseline = if complete { whole_hash(&mapped) } else { None };
+    drop(mapped);
+    // Compare future closes with the bytes actually present, even when
+    // writing some pieces failed. Never call a partial write a successful landing.
+    guard.baseline = fast_baseline.or_else(sample);
+    drop(guard);
+    if !complete {
+        return Delivery::Failed;
+    }
+    rb.landed_sent.store(sent + 1, Ordering::Release);
+    Delivery::Complete
+}
+
 /// The copies of a submission that has run: each range written at the
 /// title's address as the layer's own write.
 pub(crate) fn land(backs: Vec<Back>) {
@@ -806,41 +937,50 @@ pub(crate) fn land(backs: Vec<Back>) {
         }
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
-        // SAFETY: our read-back buffer, written by the submission that has
-        // run; the range lies inside it.
-        if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
-            add(NOT_MAPPED, 1);
-            once!("a readback object's read-back buffer could not be mapped: not written");
-            continue;
+        // SAFETY: this submission has completed and the alive guard pins the destination.
+        let mapped = unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }
+            .ok()
+            .map(|()| Mapped(&c.buffer))
+            .filter(|_| !data.is_null());
+        match deliver(
+            rb,
+            back.frame,
+            mapped,
+            &c.ranges,
+            |_, from, to| {
+                let at = rb.start + from;
+                let len = to - from;
+                crate::watch::our_write(at, len, || {
+                    // SAFETY: the guard keeps the read-back buffer mapped across all ranges.
+                    crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len)
+                })
+            },
+            |_| {
+                // When a single range covered the whole readback and `write_mapped` succeeded,
+                // hash the already-mapped GPU buffer directly before `Unmap`.
+                if c.ranges.len() == 1 && c.ranges[0] == (0, rb.len) {
+                    // SAFETY: `[0, rb.len)` is mapped and was written to title memory unchanged.
+                    Some(fast_hash256(unsafe {
+                        std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len)
+                    }))
+                } else {
+                    None
+                }
+            },
+            || title_hash(rb),
+        ) {
+            Delivery::Unmapped => {
+                add(NOT_MAPPED, 1);
+                once!("a readback object's read-back buffer could not be mapped: not written");
+                continue;
+            }
+            Delivery::Failed => {
+                add(WRITE_FAILED, 1);
+                once!("a readback write was incomplete, using the observed memory as the comparison baseline");
+                continue;
+            }
+            Delivery::Complete => {}
         }
-        rb.begin_land();
-        let mut all_ok = true;
-        for &(from, to) in &c.ranges {
-            let at = rb.start + from;
-            let len = to - from;
-            let ok = crate::watch::our_write(at, len, || {
-                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len)
-            });
-            all_ok &= ok;
-        }
-        // When a single range covered the whole readback and `write_mapped` succeeded,
-        // hash the already-mapped GPU buffer directly before `Unmap` instead of copying
-        // title memory back through `read_title`.
-        let landed_hash = if all_ok && c.ranges.len() == 1 && c.ranges[0] == (0, rb.len) {
-            // SAFETY: `[0, rb.len)` was mapped above and written to title memory unchanged.
-            Some(fast_hash256(unsafe {
-                std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len)
-            }))
-        } else {
-            None
-        };
-        // SAFETY: mapped above; nothing written.
-        unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(landed_hash.or_else(|| title_hash(rb)));
-        rb.landed_sent.store(back.frame + 1, Ordering::Release);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
@@ -848,10 +988,16 @@ pub(crate) fn land(backs: Vec<Back>) {
     }
 }
 
-/// `bytes`, the object's title memory, went up to its card copy
-/// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(fast_hash256(bytes));
+/// The object's title memory goes up to its card copy (`crate::shadow`'s
+/// uploads): `out` (the object's length) is given the bytes to send, which
+/// are what the layer left on the card.
+pub(crate) fn upload_snapshot(rb: &Readback, out: &mut [u8]) {
+    rb.snapshot_upload(out, |out| {
+        // A page not readable reads as zeros.
+        if !crate::host::read_title(rb.start as *const u8, out) {
+            out.fill(0);
+        }
+    });
 }
 
 // ----- The title's locks -----
@@ -919,27 +1065,31 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
+    // An upload that went up unsettled: sent again whatever is found.
+    let resend = rb.resend.swap(false, Ordering::AcqRel);
     match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
+        Compared::NotJudged if !resend => {
             add(CLOSE_NOT_JUDGED, 1);
             return;
         }
-        Compared::Equal(_, _) => {
+        Compared::Equal(_, _) if !resend => {
             add(CLOSE_UNCHANGED, 1);
             return;
         }
-        Compared::Different { .. } => {}
-    }
-    add(CPU_WRITES, 1);
-    add(CPU_WRITE_BYTES, rb.len as u64);
-    #[cfg(feature = "diagnostics")]
-    rb.cpu_writes.fetch_add(1, Relaxed);
-    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        add(CPU_WRITES_IN_AIR, 1);
+        Compared::Different { .. } => {
+            add(CPU_WRITES, 1);
+            add(CPU_WRITE_BYTES, rb.len as u64);
+            #[cfg(feature = "diagnostics")]
+            rb.cpu_writes.fetch_add(1, Relaxed);
+            if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                add(CPU_WRITES_IN_AIR, 1);
+            }
+        }
+        _ => add(UPLOAD_RESENT, 1),
     }
     if let Some(shadow) = rb.cached_copy() {
         crate::shadow::readback_written_shadow(&shadow);
-    } else if !crate::shadow::readback_written(rb.start as u64) {
+    } else if !crate::shadow::readback_written(rb.start as u64) && !resend {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }
@@ -1071,14 +1221,14 @@ pub(super) fn report(frames: f64) {
         h.0 += 1;
         h.1 += rb.len as u64;
     }
-    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED] + d[WRITE_FAILED];
     tracing::debug!(
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \
          heap ({:.3} MB); since the start made {} / {} ({:.2} / {:.2} MB), released {}, let go under a creation over them \
          {} (expected 0). Per frame: submissions writing one {:.1}; copies {:.1} ({:.3} MB); not made: no read-back \
          buffer {:.2}, no list {:.2}; read-back buffers made {:.2} ({:.3} MB); landed {:.1} ({:.3} MB), frames from send \
-         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}",
+         to landing mean {:.2} (most since the start {}); not written: released {:.2}, not mapped {:.2}, partial writes {:.2}",
         now[1].0,
         now[1].1 as f64 / 1e6,
         now[0].0,
@@ -1102,6 +1252,7 @@ pub(super) fn report(frames: f64) {
         ever[LATENCY_MOST],
         per(GONE),
         per(NOT_MAPPED),
+        per(WRITE_FAILED),
     );
     tracing::debug!(
         "  readback objects' locks per frame: read locks {:.2}: every copy sent had landed (the newest GPU write \
@@ -1110,7 +1261,8 @@ pub(super) fn report(frames: f64) {
          wrote it) {:.2}; locks that may write {:.2} (since the start {}); at a lock's close {:.2}: title memory as the \
          layer left it {:.2}, a CPU write found and the object sent up whole {:.2} ({:.3} MB; of them with a copy in the \
          air {:.2}, before its card copy was made {:.2}), not judged {:.2}; the read waits for no copy (0 ms); since the \
-         start {} read locks, {} with a copy in the air, {} CPU writes found",
+         start {} read locks, {} with a copy in the air, {} CPU writes found; upload snapshot retried {} (a landing \
+         meanwhile), exhausted {}, unsettled {}, sent again at a close {}",
         per(READ_CURRENT)
             + per(READ_IN_AIR)
             + per(READ_IN_AIR + 1)
@@ -1135,6 +1287,10 @@ pub(super) fn report(frames: f64) {
         (READ_CURRENT..=READ_NEVER).map(|i| ever[i]).sum::<u64>(),
         (READ_IN_AIR..=READ_NOTHING).map(|i| ever[i]).sum::<u64>(),
         ever[CPU_WRITES],
+        ever[UPLOAD_RETRIED],
+        ever[UPLOAD_EXHAUSTED],
+        ever[UPLOAD_UNSETTLED],
+        ever[UPLOAD_RESENT],
     );
     for ((coherent, len), g) in &groups {
         tracing::debug!(

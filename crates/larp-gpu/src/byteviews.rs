@@ -142,7 +142,7 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
 
 /// Creates a buffer SRV by explicit byte offset and byte size via
 /// `ID3D12Device15::TryCreateShaderResourceView`. Returns `true` if created;
-/// `false` if unavailable or refused by the runtime.
+/// `false` if unavailable or refused by the runtime (making the slot null on refusal).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn srv_bytes(
     device: &ID3D12Device,
@@ -169,46 +169,72 @@ pub(crate) fn srv_bytes(
     };
     // SAFETY: the device's own method, a live buffer, a slot of a heap of ours.
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
-    if made.is_ok() {
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return true;
+    if made.is_err() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                error = %windows::core::Error::from(made),
+                format = format.0,
+                offset = format_args!("{:#x}", by_bytes.offset),
+                size = format_args!("{:#x}", by_bytes.size),
+                stride = by_bytes.stride,
+                flags = by_bytes.flags.0,
+                "buffer view by byte offset: refused, made null (said once)"
+            );
+        });
     }
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        tracing::warn!(
-            error = %windows::core::Error::from(made),
-            format = format.0,
-            offset = format_args!("{:#x}", by_bytes.offset),
-            size = format_args!("{:#x}", by_bytes.size),
-            stride = by_bytes.stride,
-            flags = by_bytes.flags.0,
-            "buffer view by byte offset: refused, its slot is left as it was"
-        );
-    });
-    false
+    finish_srv(made, buffer, |shown| match shown {
+        Some(_) => crate::shows::wrote(at, shown, "as a buffer view"),
+        None => crate::descriptor::host::null_buffer_view(device, at),
+    })
+    .is_some()
+}
+
+/// Byte offset of the end of an element-indexed buffer view, saturated on overflow.
+fn view_end(first: u64, count: u32, element: u64) -> u64 {
+    first
+        .checked_add(u64::from(count))
+        .and_then(|end| end.checked_mul(element))
+        .unwrap_or(u64::MAX)
 }
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
 /// by byte offset where the device has it, else by element. `element` is the
 /// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
-pub(crate) fn srv(
+/// structured one, the format's size of a typed one). Returns the buffer
+/// shown, or writes a null buffer view and returns `None` on refusal.
+pub(crate) fn srv<'a>(
     device: &ID3D12Device,
-    buffer: &ID3D12Resource,
+    buffer: &'a ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> Option<&'a ID3D12Resource> {
     if element == 0 || !supported(device) {
+        // SAFETY: the caller's view is a buffer's.
+        let view = unsafe { desc.Anonymous.Buffer };
+        if element > 0 && view_end(view.FirstElement, view.NumElements, element) > (1u64 << 32) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    format = desc.Format.0,
+                    first = view.FirstElement,
+                    count = view.NumElements,
+                    element,
+                    "buffer view by element ending past 4 GiB (no byte offset views on this device): made null (said once)"
+                );
+            });
+            crate::descriptor::host::null_buffer_view(device, at);
+            return None;
+        }
         // SAFETY: a live buffer and a slot of a heap of ours.
         unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return Some(buffer);
     }
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
-    let _ = srv_bytes(
+    let ok = srv_bytes(
         device,
         buffer,
         desc.Format,
@@ -219,4 +245,29 @@ pub(crate) fn srv(
         view.Flags,
         at,
     );
+    ok.then_some(buffer)
+}
+
+// A failed TryCreate need not overwrite a reused slot. Clear it before
+// the caller can retire the old reference or give the slot back.
+fn finish_srv<'a, T>(made: HRESULT, buffer: &'a T, write: impl FnOnce(Option<&'a T>)) -> Option<&'a T> {
+    let shown = made.is_ok().then_some(buffer);
+    write(shown);
+    shown
+}
+
+#[cfg(test)]
+mod refused_srv_tests {
+    #[test]
+    fn refused_srv_clears_the_previous_buffer() {
+        use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
+
+        let mut slot = Some(7);
+        let kept = super::finish_srv(S_OK, &11, |shown| slot = shown.copied());
+        assert_eq!(slot, Some(11));
+        assert_eq!(kept, Some(&11));
+        let kept = super::finish_srv(E_INVALIDARG, &23, |shown| slot = shown.copied());
+        assert_eq!(slot, None, "the slot must be null after a refused replacement");
+        assert_eq!(kept, None, "the refused buffer must not be published");
+    }
 }

@@ -58,9 +58,15 @@ struct Placement {
     size: u64,
 }
 
+/// Monotonic identity for every [`Heap`] instance (0 is reserved for unbound
+/// draw state). Prevents ABA dynamic-slot retirement when a new heap is
+/// allocated at the address of a previously dropped heap (`W8A-14`).
+static NEXT_HEAP_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
+    key: usize,
     desc: HeapDesc,
     /// The first descriptor: in `memory`, or in the title's own memory.
     pub(crate) start: u64,
@@ -78,6 +84,12 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 }
 
 impl Heap {
+    /// Stable monotonic heap identity (never reused across reallocations).
+    #[inline(always)]
+    pub(crate) fn key(&self) -> usize {
+        self.key
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -150,15 +162,21 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
-    Box::new(Heap { object: Object::new(&FUNCTIONS),
+    Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        key: NEXT_HEAP_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        start: 0,
+        memory: None,
+        host: Default::default(),
+        pending: Default::default(),
+    })
 }
 
-/// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+/// Shader-visible heaps by address range and monotonic identity:
+/// `(start, end, heap_ptr, heap_key)`. Changed when a heap is made or dropped,
+/// and held by [`release_dynamic`] over its use of one.
+static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize, usize)>> = std::sync::RwLock::new(Vec::new());
 
 const SHADER_HEAPS_INLINE: usize = 8;
 
@@ -193,13 +211,13 @@ static SHADER_HEAPS_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static SHADER_HEAPS_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize, usize)>)) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     f(&mut heaps);
     let (mut lo, mut hi) = (u64::MAX, 0u64);
     let mut entries = [(0u64, 0u64, 0usize); SHADER_HEAPS_INLINE];
     let mut overflow = Vec::new();
-    for (i, &(s, e, h)) in heaps.iter().enumerate() {
+    for (i, &(s, e, h, _)) in heaps.iter().enumerate() {
         lo = lo.min(s);
         hi = hi.max(e);
         let item = (s, e.saturating_sub(s), h);
@@ -318,7 +336,7 @@ pub(crate) fn initialized_view_heaps() -> Vec<This> {
     // calling `release_heap`.
     let heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
-    for &(_, _, at) in heaps.iter() {
+    for &(_, _, at, _) in heaps.iter() {
         // SAFETY: `Heap::drop` cannot drop struct fields while we hold `SHADER_HEAPS.write()`.
         let heap = unsafe { &*(at as *const Heap) };
         if !heap.samplers() && heap.host.get().is_some_and(Option::is_some) {
@@ -596,6 +614,12 @@ fn mirror_batch_inner(handles: &[u64], again: bool) {
 /// the next view made on any thread.
 pub fn view_slot_freeing(handle: u64) {
     crate::texevents::slot_freed(handle);
+    if crate::slotfree::active()
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freeing(index);
+    }
 }
 
 /// The title gave the view slot at `handle` back to its pool of single
@@ -630,9 +654,11 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        host.buffer_slot_returning(index);
+        if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
@@ -654,6 +680,7 @@ pub(crate) fn view_slots_returning(handles: &[u64]) {
         let Some(Some(host)) = heap.host.get() else {
             continue;
         };
+        host.buffer_slot_returning(index);
         if !host.keeps(index) {
             continue;
         }
@@ -689,7 +716,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
     let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut slots = Vec::new();
-    for &(start, _, at) in live.iter() {
+    for &(start, _, at, _) in live.iter() {
         // SAFETY: registered heaps are live (removed when dropped under the lock).
         let heap = unsafe { &*(at as *const Heap) };
         if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
@@ -751,11 +778,11 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// Gives back dynamic slots of the host heap behind the title heap with
+/// monotonic identity `key`, if that heap still exists.
+pub(crate) fn release_dynamic(key: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
+    if let Some(&(_, _, heap, _)) = heaps.iter().find(|&&(_, _, _, k)| k == key)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
@@ -764,26 +791,26 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 }
 
 /// Gives back a list's batch of dynamic slot allocations under a single
-/// `SHADER_HEAPS` read lock.
+/// `SHADER_HEAPS` read lock (keyed by monotonic [`Heap::key`]).
 pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
     if items.is_empty() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut cached_heap = 0usize;
+    let mut cached_key = 0usize;
     let mut cached_host: Option<&host::HostHeap> = None;
     let mut batch = [(0u32, 0u32); 32];
     let mut batch_len = 0usize;
-    for &(heap, first, n) in items {
-        if heap != cached_heap {
+    for &(key, first, n) in items {
+        if key != cached_key {
             if batch_len > 0 {
                 if let Some(host) = cached_host {
                     host.release_runs(&batch[..batch_len]);
                 }
                 batch_len = 0;
             }
-            cached_heap = heap;
-            cached_host = if heaps.iter().any(|&(_, _, h)| h == heap) {
+            cached_key = key;
+            cached_host = if let Some(&(_, _, heap, _)) = heaps.iter().find(|&&(_, _, _, k)| k == key) {
                 // SAFETY: registered heaps are live (removed when dropped) while `heaps` is held.
                 unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
             } else {
@@ -811,7 +838,7 @@ pub(crate) fn release_dynamic_batch(items: &[(usize, u32, u32)]) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h, _)| h != at));
     }
 }
 
@@ -3079,6 +3106,7 @@ pub(crate) fn forget(resource: usize) {
     // Under the views' lock, after the generation is changed: a record read
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut staged = Vec::new();
     for i in entries {
         let (hash, generation, other_resources) = {
             let Some((view, generation)) = views.list.get(i as usize) else {
@@ -3126,8 +3154,15 @@ pub(crate) fn forget(resource: usize) {
         ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
-        stage::forgot(i, generation);
+        if stage::forgot(i, generation) {
+            staged.push((i, generation));
+        }
     }
+    // `take_kept` may hold `e.kept` while locking `VIEWS` in `view_at`, so
+    // entry retirement must happen after dropping `VIEWS`.
+    drop(ended);
+    drop(views);
+    stage::retire_released(&staged);
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -3910,8 +3945,10 @@ pub(crate) extern "system" fn create_heap(
         }
     };
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let key = NEXT_HEAP_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
+        key,
         desc,
         start,
         memory,
@@ -3920,7 +3957,7 @@ pub(crate) extern "system" fn create_heap(
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+        shader_heaps_change(|heaps| heaps.push((start, start + size, at, key)));
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }

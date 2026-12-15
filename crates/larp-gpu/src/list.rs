@@ -857,6 +857,15 @@ enum DetachedHost {
     Pending(crate::encode::ChunkHandle),
 }
 
+/// Waits can put one recording into separate submissions. A queue can drop
+/// a waiting tail while the GPU still reads an earlier part. Each submission
+/// that names the recording therefore shares ownership of its dynamic slots
+/// and upload memory (`W8A-14`).
+struct SplitRecording {
+    state: Option<Box<crate::draw::State>>,
+    uploads: Vec<Vec<u8>>,
+}
+
 /// The host side of a submitted list, taken from it: a queue that waits
 /// for a fence runs it later, and the title may reset the list meanwhile.
 /// With it go the upload memory and the dynamic descriptor slots its
@@ -868,8 +877,9 @@ pub(crate) struct Detached {
     inner: DetachedHost,
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
-    /// at waits (the state goes with the list's last part).
+    /// at waits unless shared via `split`.
     _state: Option<Box<crate::draw::State>>,
+    split: Option<std::sync::Arc<SplitRecording>>,
 }
 
 impl Detached {
@@ -883,6 +893,7 @@ impl Detached {
             inner: DetachedHost::Ready(host),
             _uploads: uploads,
             _state: state,
+            split: None,
         }
     }
 
@@ -892,6 +903,25 @@ impl Detached {
             inner: DetachedHost::Pending(handle),
             _uploads: Vec::new(),
             _state: None,
+            split: None,
+        }
+    }
+
+    /// Reclaims `state` and `uploads` back into this `Detached` for pooling
+    /// when it is the final remaining owner of a split recording.
+    #[inline]
+    fn reclaim_split(&mut self) {
+        if let Some(split) = self.split.take()
+            && let Ok(mut owned) = std::sync::Arc::try_unwrap(split)
+        {
+            if self._state.is_none() {
+                self._state = owned.state.take();
+            }
+            if self._uploads.is_empty() {
+                self._uploads = std::mem::take(&mut owned.uploads);
+            } else {
+                self._uploads.append(&mut owned.uploads);
+            }
         }
     }
 
@@ -940,10 +970,13 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
         let start = lists.len();
         match item.inner {
             DetachedHost::Ready(h) => {
-                lists.push(Detached::ready(h, item._uploads, item._state));
+                let mut d = Detached::ready(h, item._uploads, item._state);
+                d.split = item.split;
+                lists.push(d);
             }
             DetachedHost::Pending(handle) => {
                 let mut ups = item._uploads;
+                let split = item.split;
                 if let Some(encoded) = handle.wait() {
                     let count = encoded.hosts.len();
                     if count == 0 {
@@ -956,7 +989,11 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
                             let is_last = idx + 1 == count;
                             let part_state = if is_last { st.take() } else { None };
                             let part_ups = if is_last { std::mem::take(&mut ups) } else { Vec::new() };
-                            lists.push(Detached::ready(h, part_ups, part_state));
+                            let mut d = Detached::ready(h, part_ups, part_state);
+                            if is_last {
+                                d.split = split.clone();
+                            }
+                            lists.push(d);
                         }
                     }
                 }
@@ -965,6 +1002,7 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
                     keep_spare_state(st);
                 }
                 drop(ups);
+                drop(split);
             }
         }
         map.push(start..lists.len());
@@ -1446,7 +1484,9 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     }
                 }
             }
-            for (i, Detached { inner, _uploads, _state }) in lists.into_iter().enumerate() {
+            for (i, mut detached) in lists.into_iter().enumerate() {
+                detached.reclaim_split();
+                let Detached { inner, _uploads, _state, split: _ } = detached;
                 let DetachedHost::Ready(host) = inner else { continue };
                 if let Some(mut state) = _state {
                     state.clear();
@@ -1522,7 +1562,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             }
         }
         let mut iter = lists.into_iter().enumerate().peekable();
-        while let Some((i, Detached { inner, _uploads, _state })) = iter.next() {
+        while let Some((i, mut detached)) = iter.next() {
             // Wave D.2: software-prefetch the next `HostList` and `draw::State`
             // cache lines to hide cross-core L3 RFO miss latency on `larp-land-*`.
             #[cfg(target_arch = "x86_64")]
@@ -1543,6 +1583,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     }
                 }
             }
+            detached.reclaim_split();
+            let Detached { inner, _uploads, _state, split: _ } = detached;
             let DetachedHost::Ready(mut host) = inner else { continue };
             if let Some(mut state) = _state {
                 let _z = larp_tracy::zone!("recycle: state.clear_into");
@@ -2181,6 +2223,40 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let mut st = state;
             st.clear();
             keep_spare_state(st);
+        }
+        // A leading wait does not divide the recording, and cuts at writes
+        // without intervening waits travel in one submission. When an internal
+        // wait separates pieces into distinct submissions, share ownership of
+        // the recording's draw state and upload buffers across every group so
+        // abandoning a waiting tail cannot free slots or uploads still read by
+        // an earlier part (`W8A-14`).
+        if pieces.len() > 1 && pieces[1..].iter().any(|(w, _)| !w.is_empty()) {
+            let mut shared_state = None;
+            let mut shared_uploads = Vec::new();
+            for (_, detached) in &mut pieces {
+                if shared_state.is_none() && detached._state.is_some() {
+                    shared_state = detached._state.take();
+                }
+                if !detached._uploads.is_empty() {
+                    if shared_uploads.is_empty() {
+                        shared_uploads = std::mem::take(&mut detached._uploads);
+                    } else {
+                        shared_uploads.append(&mut detached._uploads);
+                    }
+                }
+            }
+            if shared_state.is_some() || !shared_uploads.is_empty() {
+                let split = std::sync::Arc::new(SplitRecording {
+                    state: shared_state,
+                    uploads: shared_uploads,
+                });
+                pieces[0].1.split = Some(split.clone());
+                for (waits, detached) in &mut pieces[1..] {
+                    if !waits.is_empty() {
+                        detached.split = Some(split.clone());
+                    }
+                }
+            }
         }
         let mut places = Vec::new();
         for (waits, detached) in pieces {

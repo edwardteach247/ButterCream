@@ -4032,6 +4032,15 @@ struct Picked {
     entry: Option<u32>,
 }
 
+/// Outcome of mirroring one buffer slot in the heap buffer pass (`W8A-14`).
+enum SlotMirror {
+    /// Slot is a freed buffer slot held back by `slotfree`: keep its existing
+    /// `Picked` entry until `buffer_slot_returning` clears the hold.
+    KeepHeld,
+    /// Slot was mirrored (either valid `Some(Picked)` or empty `None`).
+    Replace(Option<Picked>),
+}
+
 /// Persistent work-stealing worker pool for parallelizing large
 /// `State::heap_buffers` mirror bursts (2,000-7,500 changed buffer slots in a
 /// single streaming frame) across up to 8 cores.
@@ -4040,7 +4049,7 @@ struct HeapMirrorJob {
     host: *const crate::descriptor::host::HostHeap,
     slots_ptr: *const u32,
     slots_len: usize,
-    out_ptr: *mut Option<Picked>,
+    out_ptr: *mut SlotMirror,
     next: std::sync::atomic::AtomicUsize,
 }
 
@@ -4079,10 +4088,22 @@ fn mirror_heap_slot(
     heap: &crate::descriptor::Heap,
     host: &crate::descriptor::host::HostHeap,
     index: u32,
-) -> Option<Picked> {
-    let handle = heap.handle(index)?;
-    let (entry, watched) = host.mirror_for_pass_entry(index, handle)?;
-    let (found, watch) = watched?;
+) -> SlotMirror {
+    if host.buffer_slot_held(index) {
+        return SlotMirror::KeepHeld;
+    }
+    let Some(handle) = heap.handle(index) else {
+        return SlotMirror::Replace(None);
+    };
+    let Some((entry, watched)) = host.mirror_for_pass_entry(index, handle) else {
+        if host.buffer_slot_held(index) {
+            return SlotMirror::KeepHeld;
+        }
+        return SlotMirror::Replace(None);
+    };
+    let Some((found, watch)) = watched else {
+        return SlotMirror::Replace(None);
+    };
     let copy = found.map(|((shadow, address, len), _)| {
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
@@ -4090,7 +4111,7 @@ fn mirror_heap_slot(
         }
         (shadow.shared(), address, address + len)
     });
-    Some(Picked { copy, watch, entry })
+    SlotMirror::Replace(Some(Picked { copy, watch, entry }))
 }
 
 fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
@@ -4187,7 +4208,7 @@ impl HeapMirrorPool {
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         slots: &[u32],
-        out: &mut [Option<Picked>],
+        out: &mut [SlotMirror],
     ) {
         debug_assert_eq!(slots.len(), out.len());
         if self.helpers == 0 {
@@ -4701,7 +4722,7 @@ fn run_heap_pass_core(
     let serial_start = if par_len >= 512 && heap_pass_parallel_enabled() {
         let mut results = std::mem::take(&mut picks.results_scratch);
         results.clear();
-        results.resize_with(par_len, || None);
+        results.resize_with(par_len, || SlotMirror::Replace(None));
         HeapMirrorPool::get().run(heap, host, &slots[..par_len], &mut results);
         t_pool = started.elapsed();
         if alive && let Some(why) = crate::descriptor::host::device_removed() {
@@ -4710,8 +4731,10 @@ fn run_heap_pass_core(
             tracing::error!(why, slots = par_len, "host device: removed during parallel heap buffer pass");
             crate::host::log_removal_context();
         }
-        for (&index, now) in slots[..par_len].iter().zip(results.drain(..)) {
-            if now.is_some() || picks.slot_get(index).is_some() {
+        for (&index, outcome) in slots[..par_len].iter().zip(results.drain(..)) {
+            if let SlotMirror::Replace(now) = outcome
+                && (now.is_some() || picks.slot_get(index).is_some())
+            {
                 picks.replace(index, now);
             }
         }
@@ -4723,6 +4746,9 @@ fn run_heap_pass_core(
     if serial_start < slots.len() {
         let _retire_batch = crate::descriptor::host::batch_retire_guard();
         for (n, &index) in slots.iter().enumerate().skip(serial_start) {
+            if host.buffer_slot_held(index) {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             let swept = (n >= named).then(|| {
                 (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count())
@@ -4735,6 +4761,9 @@ fn run_heap_pass_core(
             };
             #[cfg(not(feature = "diagnostics"))]
             let entry_watched = handle.and_then(|h| host.mirror_for_pass_entry(index, h));
+            if entry_watched.is_none() && host.buffer_slot_held(index) {
+                continue;
+            }
             let now = match (entry_watched, handle) {
                 (Some((entry, watched)), Some(_handle)) => {
                     if alive
@@ -4961,7 +4990,7 @@ struct Picks {
     /// to `larp-reaper` at the end of `heap_pass`.
     retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Reusable scratch buffer for parallel `HeapMirrorPool` outputs.
-    results_scratch: Vec<Option<Picked>>,
+    results_scratch: Vec<SlotMirror>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -9850,7 +9879,7 @@ impl State {
                     BoundLists {
                         heap,
                         host,
-                        heap_key: std::ptr::from_ref(heap) as usize,
+                        heap_key: heap.key(),
                         staged_here: self.host_heaps_staged,
                     }
                 })
@@ -10428,7 +10457,7 @@ impl State {
             once!("draw: dropped, a root UAV without a bound view heap");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
+        let key = (heap.key(), address.unwrap_or(0), 0);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -10788,9 +10817,9 @@ impl State {
             return Some(0);
         }
         // Mirror slots completely unlocked (using `HeapMirrorPool` if >= 512 slots!).
-        let mut results: Vec<Option<Picked>> = Vec::with_capacity(slots.len());
+        let mut results: Vec<SlotMirror> = Vec::with_capacity(slots.len());
         if slots.len() >= 512 && heap_pass_parallel_enabled() {
-            results.resize_with(slots.len(), || None);
+            results.resize_with(slots.len(), || SlotMirror::Replace(None));
             HeapMirrorPool::get().run(heap, host, &slots, &mut results);
         } else {
             let _retire_batch = crate::descriptor::host::batch_retire_guard();
@@ -10803,7 +10832,10 @@ impl State {
         {
             let mut kept = larp_tracy::lock_mutex(&HEAP_PICKS, larp_tracy::location!("lock wait: HEAP_PICKS"));
             if let Some(picks) = kept.as_mut().and_then(|m| m.get_mut(&(std::ptr::from_ref(host) as usize))) {
-                for (&index, now) in slots.iter().zip(results.into_iter()) {
+                for (&index, outcome) in slots.iter().zip(results.into_iter()) {
+                    let SlotMirror::Replace(now) = outcome else {
+                        continue;
+                    };
                     if let Some((shadow, from, to)) = now.as_ref().and_then(|p| p.copy.as_ref()) {
                         if shadow.only_held() {
                             if seen_only_held.insert(std::sync::Arc::as_ptr(shadow) as usize) {
@@ -11186,7 +11218,7 @@ impl State {
                 }
                 let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
                 let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
-                let heap_key = std::ptr::from_ref(heap) as usize;
+                let heap_key = heap.key();
                 let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
@@ -11218,7 +11250,7 @@ impl State {
             native::CheckKind::Texel { dword, .. } => {
                 let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
                 let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
-                let heap_key = std::ptr::from_ref(heap) as usize;
+                let heap_key = heap.key();
                 let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
                 host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
                 let number = native::check_number(i);
@@ -11294,7 +11326,7 @@ impl State {
         };
         let Some(scratch) = native::scratch() else { return refuse(Refusal::Scratch) };
         let Some(host) = heap.host() else { return refuse(Refusal::Scratch) };
-        let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_key = heap.key();
         let Some(slot) = self.single(heap_key, host) else { return refuse(Refusal::Scratch) };
         host.raw_uav_at(slot, &scratch, 0, native::SCRATCH_BYTES);
         let number = native::check_number(i);
@@ -11325,7 +11357,7 @@ impl State {
         };
         let Some(host) = heap.host() else { return Err(Refusal::Konst) };
         let Some((buffer, offset)) = native::konst_region() else { return Err(Refusal::Konst) };
-        let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_key = heap.key();
         let Some(uav) = self.single(heap_key, host) else { return Err(Refusal::Konst) };
         let Some(cbv) = self.single(heap_key, host) else { return Err(Refusal::Konst) };
         host.raw_uav_at(uav, &buffer, offset, native::KONST_BYTES);
@@ -14583,7 +14615,10 @@ impl State {
                     let slot = self.single(heap_key, host)?;
                     // SAFETY: a live buffer.
                     let width = unsafe { buffer.GetDesc() }.Width;
-                    host.raw_at_held(slot, &buffer, 0, width);
+                    if host.raw_at_held(slot, &buffer, 0, width).is_none() {
+                        self.singles.1.push(slot);
+                        return None;
+                    }
                     let view = ListView { slot, base: gpu.checked_sub(offset).unwrap_or(0), width };
                     self.list_views.push((heap_key, chunk, view));
                     self.last_list_view = (heap_key, chunk, view);
@@ -14599,7 +14634,10 @@ impl State {
                 let slot = self.single(heap_key, host)?;
                 // SAFETY: a live buffer.
                 let width = unsafe { buffer.GetDesc() }.Width;
-                host.raw_at_held(slot, &buffer, 0, width);
+                if host.raw_at_held(slot, &buffer, 0, width).is_none() {
+                    self.singles.1.push(slot);
+                    return None;
+                }
                 let view = ListView { slot, base: gpu.checked_sub(offset).unwrap_or(0), width };
                 self.list_views.push((heap_key, chunk, view));
                 self.last_list_view = (heap_key, chunk, view);
@@ -14680,10 +14718,10 @@ impl State {
             drawstat::add(_what, 1);
         };
         #[cfg(feature = "diagnostics")]
-        let (constant_kind, single_kind, null_kind, constant_made_kind) =
-            (drawstat::LIST_CONSTANT, drawstat::LIST_SINGLE, drawstat::LIST_NULL, drawstat::CONSTANTS_MADE);
+        let (constant_kind, single_kind, null_kind) =
+            (drawstat::LIST_CONSTANT, drawstat::LIST_SINGLE, drawstat::LIST_NULL);
         #[cfg(not(feature = "diagnostics"))]
-        let (constant_kind, single_kind, null_kind, constant_made_kind) = (0, 0, 0, 0);
+        let (constant_kind, single_kind, null_kind) = (0, 0, 0);
         let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
         let as_constants = || {
             #[cfg(feature = "diagnostics")]
@@ -14760,8 +14798,6 @@ impl State {
             Some(View::Constant(address, size)) if address == 0 || size == 0 => {
                 let index = self.null_constants(heap_key, host)?;
                 count(constant_kind);
-                #[cfg(feature = "diagnostics")]
-                drawstat::add(drawstat::CONSTANTS_NULL, 1);
                 // The null constant slot is list-immutable: mark `Own::None` so `from_before`
                 // carries identical null constant records without rebuilding.
                 Some(Entry {
@@ -14797,13 +14833,13 @@ impl State {
                         let Some(buffer) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
                             return None;
                         };
-                        let index = self.single(heap_key, host)?;
-                        host.raw_at_held(index, buffer, offset, aligned);
-                        self.const_views.insert(key, index);
+                        let (index, live) = self.constant_slot_held(heap_key, host, buffer, offset, aligned)?;
+                        if live {
+                            self.const_views.insert(key, index);
+                        }
                         index
                     };
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 Some(Constants::Scratch(raw, offset)) => {
@@ -14814,22 +14850,30 @@ impl State {
                     let Some(buffer) = (unsafe { ID3D12Resource::from_raw_borrowed(&raw) }) else {
                         return None;
                     };
-                    let index = self.single(heap_key, host)?;
-                    host.raw_at_held(index, buffer, offset, u64::from(size).next_multiple_of(256));
+                    let (index, _) = self.constant_slot_held(
+                        heap_key,
+                        host,
+                        buffer,
+                        offset,
+                        u64::from(size).next_multiple_of(256),
+                    )?;
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 Some(Constants::Owned(buffer, offset)) => {
                     if let Some(t) = cold.touched_counts.as_deref_mut() {
                         *t = true;
                     }
-                    let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at_held(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    let (index, _) = self.constant_slot_held(
+                        heap_key,
+                        host,
+                        &buffer,
+                        offset,
+                        u64::from(size).next_multiple_of(256),
+                    )?;
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
                 }
                 None => {
@@ -15273,11 +15317,34 @@ impl State {
         }
     }
 
+    /// A refused constant view reads zeros for this entry without dropping
+    /// the draw (`W8A-13` `#6858`). Returns `(slot, is_live_buffer)`.
+    fn constant_slot_held(
+        &mut self,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        aligned_len: u64,
+    ) -> Option<(u32, bool)> {
+        let index = self.single(heap_key, host)?;
+        if host.raw_at_held(index, buffer, offset, aligned_len).is_none() {
+            // Return the unpublished slot first, even if it was the last one.
+            self.singles.1.push(index);
+            return self.null_constants(heap_key, host).map(|null| (null, false));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::CONSTANTS_MADE, 1);
+        Some((index, true))
+    }
+
     /// The slot of the list's own, in the view heap `heap_key`, that reads
     /// zeros as a raw view: what a table's null constant view is read
     /// through. Made at the list's first such entry, held with its other
     /// dynamic slots; kept in `list_views` under no chunk.
     fn null_constants(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::CONSTANTS_NULL, 1);
         if self.null_const_slot.0 == heap_key {
             return Some(self.null_const_slot.1);
         }
@@ -19784,7 +19851,7 @@ impl State {
         let Some(host_heap) = title_heap.host() else {
             return false;
         };
-        let heap_key = std::ptr::from_ref(title_heap) as usize;
+        let heap_key = title_heap.key();
         let staged_here = crate::descriptor::stage::region_in(&host_heap.heap);
         let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
             return false;
@@ -19923,7 +19990,7 @@ impl State {
         let Some(host_heap) = title_heap.host() else {
             return false;
         };
-        let heap_key = std::ptr::from_ref(title_heap) as usize;
+        let heap_key = title_heap.key();
         let staged_here = crate::descriptor::stage::region_in(&host_heap.heap);
         let inspect_entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
             t.used.iter().find(|u| {
