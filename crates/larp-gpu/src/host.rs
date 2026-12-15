@@ -15168,7 +15168,22 @@ impl Host {
         let _zone = larp_tracy::zone!("object_send");
         let hitch = crate::hitch::enabled();
         let t0 = hitch.then(std::time::Instant::now);
-        let uploads = crate::texevents::take_objects();
+        let uploads = if pre.is_some() || !crate::host::late() {
+            crate::texevents::take_objects()
+        } else {
+            let any_named = runs.iter().any(|r| r.has_named.load(Ordering::Relaxed));
+            crate::texevents::take_objects_if(|pending| {
+                pending.iter().any(|u| {
+                    u.host.ever_in_bindless_heap()
+                        || (any_named && {
+                            let ptr = std::sync::Arc::as_ptr(&u.host) as usize;
+                            runs.iter().any(|r| {
+                                r.has_named.load(Ordering::Relaxed) && r.named.lock().contains_key(&ptr)
+                            })
+                        })
+                })
+            })
+        };
         if uploads.is_empty() {
             return Vec::new();
         }
@@ -23603,7 +23618,7 @@ fn run_parallel_handles(handles: &[u64], func: fn(u64)) {
         handles.len(),
         func as *const (),
         range_u64,
-        256,
+        64,
     );
 }
 

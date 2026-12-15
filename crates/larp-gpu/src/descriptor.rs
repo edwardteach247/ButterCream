@@ -450,12 +450,27 @@ pub(crate) fn mirror_batch(handles: &[u64]) {
     let mut reverted: Vec<u64> = Vec::new();
     let mut fallback: Vec<u64> = Vec::new();
 
-    // Step 0: filter to shader-visible slots and claim `BATCH_PENDING`.
+    // Step 0: filter to shader-visible slots and claim `BATCH_PENDING`,
+    // caching the last resolved heap across sorted handles.
+    let mut cached_heap: Option<(u64, u64, &Heap, Option<&Option<host::HostHeap>>)> = None;
     for &handle in handles {
-        let Some((heap, index)) = shader_slot(handle) else {
+        let (index, host_opt) = if let Some((hs, hspan, heap, hopt)) = cached_heap
+            && handle.wrapping_sub(hs) < hspan
+        {
+            let Some(idx) = heap.index(handle) else {
+                continue;
+            };
+            (idx, hopt)
+        } else if let Some((heap, idx)) = shader_slot(handle) {
+            let hs = heap.start;
+            let hspan = heap.end().saturating_sub(hs);
+            let hopt = heap.host.get();
+            cached_heap = Some((hs, hspan, heap, hopt));
+            (idx, hopt)
+        } else {
             continue;
         };
-        let Some(host_opt) = heap.host.get() else {
+        let Some(host_opt) = host_opt else {
             fallback.push(handle);
             continue;
         };
@@ -524,11 +539,15 @@ pub(crate) fn mirror_batch(handles: &[u64]) {
     // Scrub any residual `BATCH_PENDING` in case a worker panicked inside `catch_unwind`.
     drop(cleanup);
 
-    // Step 3: rare non-registry / null / uninitialized fallback slots.
+    // Step 3: rare non-registry / buffer / null / uninitialized fallback slots.
     if !fallback.is_empty() {
-        let _retire_batch = (fallback.len() >= 8).then(host::batch_retire_guard);
-        for handle in fallback {
-            mirror_now(handle);
+        if fallback.len() >= 64 {
+            crate::host::run_parallel_slice(&fallback, mirror_now_ref);
+        } else {
+            let _retire_batch = (fallback.len() >= 8).then(host::batch_retire_guard);
+            for handle in fallback {
+                mirror_now(handle);
+            }
         }
     }
 }
