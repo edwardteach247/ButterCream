@@ -1677,7 +1677,23 @@ fn wake_decoder() {
                         }
                     } else {
                         let audio_priority = tuning().priority;
-                        let priority = raise_for_audio(xma_decoder_priority(audio_priority));
+                        let target = xma_decoder_priority(audio_priority);
+                        let priority = if matches!(target, AudioPriority::Critical) {
+                            raise_for_audio(target)
+                        } else {
+                            // Wave B.1 (Wall V2-6): keep CPU-bound XMA decoding at Tier 3
+                            // `BELOW_NORMAL` + E-core/bulk placement so it never preempts
+                            // Tier 1 render/recording threads (WASAPI feed stays unaffected).
+                            super::placement::bulk_thread("xma");
+                            #[cfg(windows)]
+                            unsafe {
+                                use windows_sys::Win32::System::Threading::{
+                                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                                };
+                                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                            }
+                            "below normal"
+                        };
                         tracing::info!(
                             priority,
                             audio_priority = ?audio_priority,

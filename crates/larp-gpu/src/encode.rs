@@ -556,6 +556,13 @@ fn pool() -> &'static Arc<EncodePool> {
             let name = format!("larp-encode-{i}");
             let _ = std::thread::Builder::new().name(name).spawn(move || {
                 crate::profile::role(crate::profile::RECORDS);
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
                 worker_loop(&p);
             });
         }

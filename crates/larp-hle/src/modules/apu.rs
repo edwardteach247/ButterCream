@@ -266,19 +266,21 @@ struct ApuPool {
     wake: Condvar,
 }
 
-/// Sets priority for the calling APU decode thread: defaults to
-/// `THREAD_PRIORITY_ABOVE_NORMAL` so APU workers stay responsive without MMCSS
-/// `"Pro Audio"` (priority 22) preempting render/recording threads on P-cores!
-/// Opt in to MMCSS `"Pro Audio"` explicitly with `LARP_APU_MMCSS=1`.
+/// Sets priority for the calling APU decode thread (Wave B.1 / Wall V2-6):
+/// defaults to Tier 3 `THREAD_PRIORITY_BELOW_NORMAL` + E-core/bulk placement
+/// so APU decode (15–31% CPU in downtown chaos) NEVER preempts Tier 1
+/// `ABOVE_NORMAL` render/recording/submit threads. Opt in to MMCSS `"Pro Audio"`
+/// explicitly with `LARP_APU_MMCSS=1`.
 fn register_pro_audio_mmcss() {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
+        super::placement::bulk_thread("apu");
         // SAFETY: calling thread's own pseudo handle.
         unsafe {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         }
         static ON: OnceLock<bool> = OnceLock::new();
         let on = *ON.get_or_init(|| {

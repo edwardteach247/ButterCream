@@ -534,8 +534,14 @@ fn reshape_title_priority(asked: i32) -> i32 {
         return asked;
     }
     static ALLOW_ABOVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let allow_above = *ALLOW_ABOVE
-        .get_or_init(|| std::env::var_os("LARP_TITLE_PRIO_ABOVE").is_some_and(|v| v == "1"));
+    // Wave B.1 (Wall V2-6 / D-OFF #1): 3-tier OS priority hierarchy defaults ON so
+    // Tier 1 title Render/Submit/Recording threads run at ABOVE_NORMAL (+1) above
+    // Tier 2 NORMAL workers and Tier 3 BELOW_NORMAL background audio/IO/reaper threads.
+    // Opt out with `LARP_TITLE_PRIO_ABOVE=0`.
+    let allow_above = *ALLOW_ABOVE.get_or_init(|| {
+        !std::env::var("LARP_TITLE_PRIO_ABOVE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    });
     match asked {
         IDLE..=LOWEST => BELOW_NORMAL,
         TIME_CRITICAL => HIGHEST,

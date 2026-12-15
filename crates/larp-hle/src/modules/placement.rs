@@ -860,35 +860,51 @@ fn said(mask: u64, host: Option<u64>, done: bool) {
 /// console's processors to the host's, by the mode (the module's text).
 /// Console processors assigned to the title's command-list recording threads (8..=12).
 const RECORDING_PROCESSORS: u64 = 0x1F00;
+const PRIORITY_ABOVE_NORMAL: i32 = 1;
 const PRIORITY_HIGHEST: i32 = 2;
 static RECORD_PRIORITY_RAISED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-fn recording_priority_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_RECORD_PRIORITY")
+/// Wave B.1 (Wall V2-6 / D-OFF #1): target priority for console recording threads (8..=12).
+/// Defaults to `THREAD_PRIORITY_ABOVE_NORMAL (+1)` (Tier 1 parity with Render/Submit/`larp-submit`/
+/// `larp-encode-*`/`larp-relay`), `LARP_RECORD_PRIORITY=highest` uses `+2`, `=0` disables.
+fn recording_priority_target() -> Option<i32> {
+    static TARGET: OnceLock<Option<i32>> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let target = match std::env::var("LARP_RECORD_PRIORITY")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-        if on {
-            tracing::info!("recording threads: LARP_RECORD_PRIORITY=1; raising to THREAD_PRIORITY_HIGHEST");
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("0" | "off" | "false" | "no") => None,
+            Some("highest" | "2") => Some(PRIORITY_HIGHEST),
+            _ => Some(PRIORITY_ABOVE_NORMAL),
+        };
+        if let Some(p) = target {
+            tracing::info!(
+                priority = p,
+                "recording threads: Tier 1 priority enabled (LARP_RECORD_PRIORITY=0 disables, =highest for +2)"
+            );
         }
-        on
+        target
     })
 }
 
 fn maybe_raise_recording_priority(thread: *mut c_void, mask: u64) {
-    if !recording_priority_on() || mask == 0 || mask & !RECORDING_PROCESSORS != 0 {
+    let Some(target) = recording_priority_target() else {
+        return;
+    };
+    if mask == 0 || mask & !RECORDING_PROCESSORS != 0 {
         return;
     }
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
-    if set(thread, PRIORITY_HIGHEST) == 0 {
+    if set(thread, target) == 0 {
         if RECORD_PRIORITY_RAISED[1].fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(error = %std::io::Error::last_os_error(), "recording threads: SetThreadPriority(HIGHEST) refused");
+            tracing::warn!(priority = target, error = %std::io::Error::last_os_error(), "recording threads: SetThreadPriority refused");
         }
         return;
     }
     if RECORD_PRIORITY_RAISED[0].fetch_add(1, Relaxed) == 0 {
-        tracing::info!(console = listed(mask), "recording threads: raised to THREAD_PRIORITY_HIGHEST (LARP_RECORD_PRIORITY=1)");
+        tracing::info!(console = listed(mask), priority = target, "recording threads: raised to Tier 1 priority");
     }
 }
 
