@@ -351,7 +351,7 @@ struct PendingMeta {
 
 /// Pending compute command list recorded for moved RT builds/copies at a title-list boundary.
 pub(crate) struct Pending {
-    list: Mutex<Option<HostList>>,
+    list: Mutex<Option<Box<HostList>>>,
     launched: AtomicBool,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
@@ -529,7 +529,7 @@ impl Boundary {
     }
 }
 
-struct IdleList(HostList);
+struct IdleList(Box<HostList>);
 // SAFETY: idle list is unshared until checked out.
 unsafe impl Send for IdleList {}
 
@@ -538,14 +538,14 @@ const IDLE_MOST: usize = 32;
 static RUNNING: Mutex<VecDeque<(u64, IdleList)>> = Mutex::new(VecDeque::new());
 static RUNNING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn take_list() -> Option<HostList> {
+fn take_list() -> Option<Box<HostList>> {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let list = match idle {
         Some(IdleList(list)) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok(),
+        None => crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok().map(Box::new),
     }?;
     crate::cardzones::own(&list, "layer: ray tracing BLAS build (async compute)");
     Some(list)
@@ -575,7 +575,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
 
 pub(super) fn with_list<R>(p: &Pending, f: impl FnOnce(&HostList) -> R) -> Option<R> {
     let list = p.list.lock().unwrap_or_else(|e| e.into_inner());
-    list.as_ref().map(f)
+    list.as_deref().map(f)
 }
 
 /// Computes targeted `[GRAPHICS, COMPUTE]` source fence wait values for

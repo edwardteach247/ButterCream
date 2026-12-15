@@ -101,7 +101,7 @@ struct Allocator {
 /// per frame across root setters, pipelines, and draws. Debug builds keep an
 /// atomic borrow flag to catch any accidental aliasing.
 struct StateCell {
-    inner: std::cell::UnsafeCell<crate::draw::State>,
+    inner: std::cell::UnsafeCell<Box<crate::draw::State>>,
     #[cfg(debug_assertions)]
     borrowed: std::sync::atomic::AtomicBool,
 }
@@ -109,7 +109,7 @@ struct StateCell {
 impl Default for StateCell {
     fn default() -> Self {
         Self {
-            inner: std::cell::UnsafeCell::new(crate::draw::State::default()),
+            inner: std::cell::UnsafeCell::new(Box::default()),
             #[cfg(debug_assertions)]
             borrowed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -123,7 +123,7 @@ impl std::ops::Deref for StateGuard<'_> {
     #[inline(always)]
     fn deref(&self) -> &Self::Target {
         // SAFETY: exclusive per-list recording ownership guaranteed by D3D12 contract.
-        unsafe { &*self.0.inner.get() }
+        unsafe { &**self.0.inner.get() }
     }
 }
 
@@ -131,7 +131,7 @@ impl std::ops::DerefMut for StateGuard<'_> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         // SAFETY: exclusive per-list recording ownership guaranteed by D3D12 contract.
-        unsafe { &mut *self.0.inner.get() }
+        unsafe { &mut **self.0.inner.get() }
     }
 }
 
@@ -145,7 +145,7 @@ impl Drop for StateGuard<'_> {
 
 impl StateCell {
     #[inline(always)]
-    fn new(state: crate::draw::State) -> Self {
+    fn new(state: Box<crate::draw::State>) -> Self {
         Self {
             inner: std::cell::UnsafeCell::new(state),
             #[cfg(debug_assertions)]
@@ -161,6 +161,18 @@ impl StateCell {
             "List::state borrowed concurrently"
         );
         StateGuard(self)
+    }
+
+    /// O(1) 8-byte pointer swap of the boxed `State` (zero multi-KiB `memcpy`).
+    #[inline(always)]
+    fn replace(&self, next: Box<crate::draw::State>) -> Box<crate::draw::State> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.borrowed.load(std::sync::atomic::Ordering::Acquire),
+            "List::state replaced while borrowed"
+        );
+        // SAFETY: caller holds exclusive `&mut List` on submit/reset.
+        unsafe { std::mem::replace(&mut *self.inner.get(), next) }
     }
 }
 
@@ -187,7 +199,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     has_uploads: std::sync::atomic::AtomicBool,
-    host: Option<crate::host::HostList>,
+    host: Option<Box<crate::host::HostList>>,
     state: StateCell,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
@@ -232,7 +244,7 @@ impl Drop for List {
 /// per-chunk `State` when produced by a parallel encode worker) or a pending
 /// async worker handle resolved on submit/reset/drop.
 enum PartHost {
-    Ready(crate::host::HostList, Option<crate::draw::State>),
+    Ready(Box<crate::host::HostList>, Option<Box<crate::draw::State>>),
     Pending(crate::encode::ChunkHandle),
 }
 
@@ -247,7 +259,7 @@ impl Part {
     #[inline]
     fn ready_host(&self) -> Option<&crate::host::HostList> {
         match &self.host {
-            PartHost::Ready(h, _) => Some(h),
+            PartHost::Ready(h, _) => Some(h.as_ref()),
             PartHost::Pending(_) => None,
         }
     }
@@ -401,7 +413,7 @@ pub(crate) fn rt_boundary<R>(
     if !split_here(list) {
         return None;
     }
-    let after = list.host.as_ref()?;
+    let after = list.host.as_deref()?;
     let before = list.earlier.last().and_then(Part::ready_host).unwrap_or(after);
     Some(f(before, after))
 }
@@ -422,10 +434,10 @@ pub(crate) fn rt_trace_cut(this: This) -> bool {
         .earlier
         .iter()
         .filter_map(Part::ready_host)
-        .chain(list.host.as_ref())
+        .chain(list.host.as_deref())
         .flat_map(crate::host::HostList::rt_launches)
         .collect();
-    let Some(after) = list.host.as_ref() else { return false };
+    let Some(after) = list.host.as_deref() else { return false };
     after.rt_wait_before(own);
     true
 }
@@ -510,7 +522,7 @@ fn enter_split_mode(list: &mut List, this: This) {
         .earlier
         .iter()
         .filter_map(Part::ready_host)
-        .chain(list.host.as_ref())
+        .chain(list.host.as_deref())
         .flat_map(crate::host::HostList::rt_launches)
         .collect();
     let Some(done) = list.host.take() else {
@@ -699,7 +711,7 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
     // into it.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     resolve_pending_parts(list);
-    (list.earlier.iter().filter_map(Part::ready_host).chain(list.host.as_ref()))
+    (list.earlier.iter().filter_map(Part::ready_host).chain(list.host.as_deref()))
         .map(|h| h.list.as_raw() as usize)
         .collect()
 }
@@ -711,7 +723,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    unsafe { (*this.cast::<List>()).host.as_deref() }
 }
 
 /// Lazily defer native `ID3D12GraphicsCommandList::Reset()` until the first real
@@ -747,7 +759,7 @@ fn ensure_host_mut(list: &mut List) -> Option<&crate::host::HostList> {
     if list.host.is_none() {
         materialize_host_mut(list);
     }
-    list.host.as_ref()
+    list.host.as_deref()
 }
 
 #[inline]
@@ -760,7 +772,7 @@ fn ensure_host_for_state<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if list.host.is_none() {
         materialize_host_mut(list);
     }
-    list.host.as_ref()
+    list.host.as_deref()
 }
 
 /// Returns the host list behind `this`, lazily materializing an open `HostList`
@@ -786,7 +798,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // into it.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     resolve_pending_parts(list);
-    list.earlier.iter().filter_map(Part::ready_host).chain(list.host.as_ref()).collect()
+    list.earlier.iter().filter_map(Part::ready_host).chain(list.host.as_deref()).collect()
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -811,7 +823,7 @@ pub(crate) fn with_recording<R>(
     if list.host.is_none() {
         materialize_host_mut(list);
     }
-    let host = list.host.as_ref()?;
+    let host = list.host.as_deref()?;
     let mut state = list.state.borrow_mut();
     state.flush_mdei(host);
     crate::barriers::loom_layer(host);
@@ -841,7 +853,7 @@ pub(crate) fn any_has_pending_chunks(lists: &[This]) -> bool {
 }
 
 enum DetachedHost {
-    Ready(crate::host::HostList),
+    Ready(Box<crate::host::HostList>),
     Pending(crate::encode::ChunkHandle),
 }
 
@@ -857,12 +869,16 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
     #[inline]
-    fn ready(host: crate::host::HostList, uploads: Vec<Vec<u8>>, state: Option<crate::draw::State>) -> Self {
+    fn ready(
+        host: Box<crate::host::HostList>,
+        uploads: Vec<Vec<u8>>,
+        state: Option<Box<crate::draw::State>>,
+    ) -> Self {
         Self {
             inner: DetachedHost::Ready(host),
             _uploads: uploads,
@@ -887,7 +903,7 @@ impl Detached {
     #[inline(always)]
     pub(crate) fn host(&self) -> &crate::host::HostList {
         match &self.inner {
-            DetachedHost::Ready(h) => h,
+            DetachedHost::Ready(h) => h.as_ref(),
             DetachedHost::Pending(_) => unreachable!("resolve_detached must run before reading Detached::host"),
         }
     }
@@ -964,7 +980,7 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+struct Idle(Box<crate::host::HostList>, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -1029,31 +1045,31 @@ const SPARE_STATES_BYTES_MOST: usize = 256 << 20;
 
 #[derive(Default)]
 struct SpareStates {
-    states: Vec<(crate::draw::State, usize)>,
+    states: Vec<(Box<crate::draw::State>, usize)>,
     bytes: usize,
 }
 
 impl SpareStates {
     #[cfg_attr(not(test), allow(dead_code))]
-    fn take(&mut self) -> Option<crate::draw::State> {
+    fn take(&mut self) -> Option<Box<crate::draw::State>> {
         let (state, bytes) = self.states.pop()?;
         self.bytes -= bytes;
         Some(state)
     }
 
-    fn take_with_bytes(&mut self) -> Option<(crate::draw::State, usize)> {
+    fn take_with_bytes(&mut self) -> Option<(Box<crate::draw::State>, usize)> {
         let (state, bytes) = self.states.pop()?;
         self.bytes -= bytes;
         Some((state, bytes))
     }
 
-    fn push_reserved(&mut self, state: crate::draw::State, bytes: usize) {
+    fn push_reserved(&mut self, state: Box<crate::draw::State>, bytes: usize) {
         self.bytes += bytes;
         self.states.push((state, bytes));
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
-    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
+    fn keep(&mut self, state: Box<crate::draw::State>, bytes: usize) -> Result<(), Box<crate::draw::State>> {
         if bytes > SPARE_STATE_BYTES_MOST
             || self.states.len() >= IDLE_MOST.0
             || self.bytes.saturating_add(bytes) > SPARE_STATES_BYTES_MOST
@@ -1166,7 +1182,7 @@ fn pop_spare_state_shard(
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicUsize,
     shard: usize,
-) -> Option<crate::draw::State> {
+) -> Option<Box<crate::draw::State>> {
     let mut spare = shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
     let (state, bytes) = spare.take_with_bytes()?;
     if bytes > 0 {
@@ -1181,7 +1197,7 @@ fn take_spare_state_from(
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicUsize,
     shard: usize,
-) -> Option<crate::draw::State> {
+) -> Option<Box<crate::draw::State>> {
     if let Some(state) = pop_spare_state_shard(shards, count, total_bytes, shard) {
         return Some(state);
     }
@@ -1203,11 +1219,11 @@ fn keep_spare_states_into(
     count: &std::sync::atomic::AtomicUsize,
     total_bytes: &std::sync::atomic::AtomicUsize,
     shard: usize,
-    sized: Vec<(crate::draw::State, usize)>,
+    sized: Vec<(Box<crate::draw::State>, usize)>,
     max_single_bytes: usize,
     max_count: usize,
     max_bytes: usize,
-) -> Vec<crate::draw::State> {
+) -> Vec<Box<crate::draw::State>> {
     let mut rejected = Vec::new();
     if sized.is_empty() {
         return rejected;
@@ -1310,7 +1326,7 @@ fn push_idle_one_into<T: IdleBytes>(
 /// Takes a cleared draw state from [`SPARE_STATES`], trying this thread's shard
 /// first and round-robin stealing from sibling shards only when the global count
 /// is non-zero.
-fn take_spare_state() -> Option<crate::draw::State> {
+fn take_spare_state() -> Option<Box<crate::draw::State>> {
     take_spare_state_from(
         &SPARE_STATES,
         &SPARE_STATES_COUNT,
@@ -1319,22 +1335,14 @@ fn take_spare_state() -> Option<crate::draw::State> {
     )
 }
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-pub(crate) fn spare_state() -> crate::draw::State {
+/// A cleared boxed draw state ([`SPARE_STATES`]), or a new one.
+pub(crate) fn spare_state() -> Box<crate::draw::State> {
     take_spare_state().unwrap_or_default()
 }
 
-/// Keep only reasonably sized states under a single shard mutex acquisition,
-/// computing `retained_bytes()` outside the lock and enforcing global budgets
-/// atomically. Offload rejected states to `larp-reaper` outside all pool locks.
-fn keep_spare_states(states: Vec<crate::draw::State>) {
-    let sized: Vec<(crate::draw::State, usize)> = states
-        .into_iter()
-        .map(|state| {
-            let bytes = state.retained_bytes();
-            (state, bytes)
-        })
-        .collect();
+/// Keep only reasonably sized boxed states under a single shard mutex acquisition,
+/// enforcing global budgets atomically. Offloads rejected drops to `larp-reaper`.
+fn keep_spare_states(sized: Vec<(Box<crate::draw::State>, usize)>) {
     let rejected = keep_spare_states_into(
         &SPARE_STATES,
         &SPARE_STATES_COUNT,
@@ -1350,8 +1358,8 @@ fn keep_spare_states(states: Vec<crate::draw::State>) {
     }
 }
 
-/// Keep only a reasonably sized state. Offload rejected state drops to `larp-reaper`.
-fn keep_spare_state(state: crate::draw::State) {
+/// Keep only a reasonably sized boxed state. Offload rejected drops to `larp-reaper`.
+fn keep_spare_state(state: Box<crate::draw::State>) {
     let bytes = state.retained_bytes();
     if bytes > SPARE_STATE_BYTES_MOST {
         crate::host::reap_now(0, state);
@@ -1382,20 +1390,20 @@ fn keep_spare_state(state: crate::draw::State) {
 }
 
 /// A host list of `kind` that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list(kind: usize) -> Option<crate::host::HostList> {
+fn idle_list(kind: usize) -> Option<Box<crate::host::HostList>> {
     take_idle_from(&IDLE[kind], &IDLE_COUNT[kind], &IDLE_BYTES[kind], thread_shard())
         .map(|Idle(list, _)| list)
 }
 
 /// A host list of `kind` open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-pub(crate) fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
+pub(crate) fn fresh_list(kind: usize) -> Option<Box<crate::host::HostList>> {
     match idle_list(kind) {
         Some(list) => {
             list.open();
             Some(list)
         }
-        None => crate::host::host().and_then(|h| h.new_list_of(kind).ok()),
+        None => crate::host::host().and_then(|h| h.new_list_of(kind).ok().map(Box::new)),
     }
 }
 
@@ -1403,8 +1411,8 @@ pub(crate) fn fresh_list(kind: usize) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list(kind: usize) -> Option<crate::host::HostList> {
-    idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(kind).ok()))
+fn spare_list(kind: usize) -> Option<Box<crate::host::HostList>> {
+    idle_list(kind).or_else(|| crate::host::host().and_then(|h| h.new_closed_list_of(kind).ok().map(Box::new)))
 }
 
 /// Recycles many landed flights' detached host lists in place (ZERO `Detached`
@@ -1482,7 +1490,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         return;
     }
     let total_lists: usize = batch.iter().map(|(l, _)| l.len()).sum();
-    let mut states = Vec::with_capacity(total_lists);
+    let mut states: Vec<(Box<crate::draw::State>, usize)> = Vec::with_capacity(total_lists);
     let mut to_idle: [Vec<Idle>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut dropped_hosts: Vec<Idle> = Vec::new();
     let mut dropped_uploads: Vec<Vec<u8>> = Vec::new();
@@ -1517,7 +1525,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             if let Some(mut state) = _state {
                 let _z = larp_tracy::zone!("recycle: state.clear_into");
                 state.clear_into(&mut reap);
-                states.push(state);
+                let bytes = state.retained_bytes();
+                states.push((state, bytes));
             }
             if !_uploads.is_empty() {
                 dropped_uploads.extend(_uploads);
@@ -1936,7 +1945,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         list.needs_replay = false;
         let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
-        let host: Option<crate::host::HostList> = if list.host.is_some() {
+        let host: Option<Box<crate::host::HostList>> = if list.host.is_some() {
             if need_spare {
                 let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
                     continue;
@@ -1959,7 +1968,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 None
             }
         };
-        let Some(first_host) = list.earlier.first().and_then(Part::ready_host).or(host.as_ref()) else {
+        let Some(first_host) = list.earlier.first().and_then(Part::ready_host).or(host.as_deref()) else {
             continue;
         };
         taking(list, first_host);
@@ -1971,7 +1980,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             Vec::new()
         };
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.borrow_mut(), spare);
+        let state = list.state.replace(spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut last_ready_no_state: Option<usize> = None;
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = Vec::with_capacity(earlier.len() + 1);
@@ -2075,7 +2084,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         }
         list.needs_replay = false;
         let need_spare = !defer_list_open() || list.syncs.load(std::sync::atomic::Ordering::Relaxed) > 0;
-        let host: Option<crate::host::HostList> = if list.host.is_some() {
+        let host: Option<Box<crate::host::HostList>> = if list.host.is_some() {
             if need_spare {
                 let Some(fresh) = spare_list(crate::queues::title_allocator_kind(list.kind)) else {
                     continue;
@@ -2092,7 +2101,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             }
             None
         };
-        let Some(first_host) = list.earlier.first().and_then(Part::ready_host).or(host.as_ref()) else {
+        let Some(first_host) = list.earlier.first().and_then(Part::ready_host).or(host.as_deref()) else {
             continue;
         };
         taking(list, first_host);
@@ -2104,7 +2113,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             Vec::new()
         };
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.borrow_mut(), spare);
+        let state = list.state.replace(spare);
         let start = taken.len();
         let mut last_ready_no_state: Option<usize> = None;
         for part in earlier {
@@ -2248,7 +2257,7 @@ fn new_list(
         // D3D12 command lists (~150-200 MB driver private RAM saved).
         host: None,
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::new(crate::draw::State::default());
             state.reset(pipeline);
             StateCell::new(state)
         },
@@ -5138,18 +5147,18 @@ mod spare_state_pool_tests {
     fn spare_state_pool_enforces_per_state_and_total_byte_budgets() {
         let mut pool = SpareStates::default();
         assert!(
-            pool.keep(crate::draw::State::default(), SPARE_STATE_BYTES_MOST + 1)
+            pool.keep(Box::default(), SPARE_STATE_BYTES_MOST + 1)
                 .is_err()
         );
 
         for _ in 0..(SPARE_STATES_BYTES_MOST / SPARE_STATE_BYTES_MOST) {
             assert!(
-                pool.keep(crate::draw::State::default(), SPARE_STATE_BYTES_MOST)
+                pool.keep(Box::default(), SPARE_STATE_BYTES_MOST)
                     .is_ok()
             );
         }
         assert_eq!(pool.bytes, SPARE_STATES_BYTES_MOST);
-        assert!(pool.keep(crate::draw::State::default(), 1).is_err());
+        assert!(pool.keep(Box::default(), 1).is_err());
 
         let state = pool.take().expect("a pooled state");
         assert_eq!(pool.bytes, SPARE_STATES_BYTES_MOST - SPARE_STATE_BYTES_MOST);
@@ -5161,10 +5170,10 @@ mod spare_state_pool_tests {
     fn spare_state_pool_still_enforces_the_state_count_limit() {
         let mut pool = SpareStates::default();
         for _ in 0..IDLE_MOST.0 {
-            assert!(pool.keep(crate::draw::State::default(), 0).is_ok());
+            assert!(pool.keep(Box::default(), 0).is_ok());
         }
         assert_eq!(pool.states.len(), IDLE_MOST.0);
-        assert!(pool.keep(crate::draw::State::default(), 0).is_err());
+        assert!(pool.keep(Box::default(), 0).is_err());
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -5202,7 +5211,7 @@ mod spare_state_pool_tests {
             &count,
             &bytes,
             0,
-            vec![(crate::draw::State::default(), 65)],
+            vec![(Box::default(), 65)],
             64,
             10,
             256,
@@ -5218,7 +5227,7 @@ mod spare_state_pool_tests {
                 &count,
                 &bytes,
                 shard,
-                vec![(crate::draw::State::default(), 64)],
+                vec![(Box::default(), 64)],
                 64,
                 10,
                 256,
@@ -5234,7 +5243,7 @@ mod spare_state_pool_tests {
             &count,
             &bytes,
             2,
-            vec![(crate::draw::State::default(), 1)],
+            vec![(Box::default(), 1)],
             64,
             10,
             256,
@@ -5258,7 +5267,7 @@ mod spare_state_pool_tests {
                 &count,
                 &bytes,
                 i % IDLE_SHARDS,
-                vec![(crate::draw::State::default(), 0)],
+                vec![(Box::default(), 0)],
                 64,
                 10,
                 256,
@@ -5270,7 +5279,7 @@ mod spare_state_pool_tests {
             &count,
             &bytes,
             1,
-            vec![(crate::draw::State::default(), 0)],
+            vec![(Box::default(), 0)],
             64,
             10,
             256,
@@ -5371,8 +5380,8 @@ mod spare_state_pool_tests {
                             spare_bytes,
                             shard,
                             vec![
-                                (crate::draw::State::default(), sz),
-                                (crate::draw::State::default(), 16),
+                                (Box::default(), sz),
+                                (Box::default(), 16),
                             ],
                             256,
                             MAX_COUNT,
@@ -5443,5 +5452,31 @@ mod spare_state_pool_tests {
         assert_eq!(spare_bytes.load(Acquire), 0);
         assert_eq!(idle_count.load(Acquire), 0);
         assert_eq!(idle_bytes.load(Acquire), 0);
+    }
+
+    #[test]
+    fn boxed_list_and_state_handles_stay_compact() {
+        // HostList and draw::State are multi-KiB structs; boxing them keeps
+        // cross-thread handoffs, recycle pools, and Flight Vecs pointer-sized.
+        assert!(
+            std::mem::size_of::<StateCell>() <= 16,
+            "StateCell grew unexpectedly: {} bytes",
+            std::mem::size_of::<StateCell>()
+        );
+        assert!(
+            std::mem::size_of::<Idle>() <= 24,
+            "Idle grew unexpectedly: {} bytes",
+            std::mem::size_of::<Idle>()
+        );
+        assert!(
+            std::mem::size_of::<PartHost>() <= 32,
+            "PartHost grew unexpectedly: {} bytes",
+            std::mem::size_of::<PartHost>()
+        );
+        assert!(
+            std::mem::size_of::<Detached>() <= 64,
+            "Detached grew unexpectedly: {} bytes",
+            std::mem::size_of::<Detached>()
+        );
     }
 }
