@@ -6277,6 +6277,59 @@ fn constant_diff_span_long(old: &[u32], new: &[u32]) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Inline overlapping SIMD copy for small `u32` spans (`n <= SENT_WORDS_INLINE = 24`,
+/// i.e. 4..=96 bytes), eliminating IAT calls into `vcruntime140.dll!MoveSmall4`
+/// (`1.19%` of whole-process ETW CPU) on every root-constant update.
+///
+/// # Safety
+/// `src` and `dst` must be valid for `n` `u32` elements and must not overlap.
+#[inline(always)]
+unsafe fn copy_u32_inline(src: *const u32, dst: *mut u32, n: usize) {
+    // SAFETY: caller guarantees valid non-overlapping `n`-element ranges.
+    unsafe {
+        if n == 0 {
+            return;
+        }
+        if n == 1 {
+            *dst = *src;
+            return;
+        }
+        if n <= 3 {
+            dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+            *dst.add(n - 1) = *src.add(n - 1);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            if n <= 7 {
+                let a = _mm_loadu_si128(src.cast());
+                let b = _mm_loadu_si128(src.add(n - 4).cast());
+                _mm_storeu_si128(dst.cast(), a);
+                _mm_storeu_si128(dst.add(n - 4).cast(), b);
+                return;
+            }
+            if n <= 16 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(n - 8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(n - 8).cast(), b);
+                return;
+            }
+            if n <= SENT_WORDS_INLINE {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                let c = _mm256_loadu_si256(src.add(n - 8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                _mm256_storeu_si256(dst.add(n - 8).cast(), c);
+                return;
+            }
+        }
+        std::ptr::copy_nonoverlapping(src, dst, n);
+    }
+}
+
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
@@ -6531,7 +6584,8 @@ impl Sent {
         dst.len = values.len() as u8;
         dst.diff_start = s as u8;
         dst.diff_end = e as u8;
-        dst.words[..values.len()].copy_from_slice(values);
+        // SAFETY: `values.len() <= SENT_WORDS_INLINE`; `values` and `dst.words` do not overlap.
+        unsafe { copy_u32_inline(values.as_ptr(), dst.words.as_mut_ptr(), values.len()) };
         cap.const_mask |= 1u64 << p8;
     }
 
@@ -6737,9 +6791,9 @@ impl Sent {
                         add(N::RootConstantsSame, 1);
                         return;
                     };
-                    // SAFETY: `start < end <= len <= SENT_WORDS_INLINE`.
+                    // SAFETY: `start < end <= len <= SENT_WORDS_INLINE`, non-overlapping.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(
+                        copy_u32_inline(
                             values.as_ptr().add(start),
                             ic.words.as_mut_ptr().add(start),
                             end - start,
@@ -6763,7 +6817,9 @@ impl Sent {
         unsafe { self.constants_slow(list, compute, param, values) };
     }
 
-    #[cold]
+    // Intentionally NOT `#[cold]`: runs on every first root-constant bind after
+    // `Sent::begin()` (`SetRootSignature`) and on length transitions, so keeping
+    // it in hot `.text` avoids `.text.unlikely` iTLB / L1I misses (`0.16%` ETW).
     #[inline(never)]
     unsafe fn constants_slow(&mut self, list: &HostList, compute: bool, param: u32, values: &[u32]) {
         if self.mdei_capture_active {
@@ -6813,13 +6869,9 @@ impl Sent {
                             add(N::RootConstantsSame, 1);
                             return;
                         };
-                        // SAFETY: `s < e <= values.len() <= SENT_WORDS_INLINE`.
+                        // SAFETY: `s < e <= values.len() <= SENT_WORDS_INLINE`, non-overlapping.
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                values.as_ptr().add(s),
-                                buf.as_mut_ptr().add(s),
-                                e - s,
-                            );
+                            copy_u32_inline(values.as_ptr().add(s), buf.as_mut_ptr().add(s), e - s);
                         }
                         (s, e)
                     } else {
@@ -6828,7 +6880,7 @@ impl Sent {
                             return;
                         }
                         unsafe {
-                            std::ptr::copy_nonoverlapping(values.as_ptr(), buf.as_mut_ptr(), values.len());
+                            copy_u32_inline(values.as_ptr(), buf.as_mut_ptr(), values.len());
                         }
                         (0, values.len())
                     }
@@ -6840,18 +6892,14 @@ impl Sent {
                             return;
                         };
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                values.as_ptr().add(s),
-                                buf.as_mut_ptr().add(s),
-                                e - s,
-                            );
+                            copy_u32_inline(values.as_ptr().add(s), buf.as_mut_ptr().add(s), e - s);
                         }
                         (s, e)
                     } else {
                         let s = constant_diff_span(&buf[..common], &values[..common])
                             .map_or(common, |(s, _)| s);
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
+                            copy_u32_inline(
                                 values.as_ptr().add(s),
                                 buf.as_mut_ptr().add(s),
                                 values.len() - s,
@@ -6862,7 +6910,7 @@ impl Sent {
                     }
                 } else {
                     unsafe {
-                        std::ptr::copy_nonoverlapping(values.as_ptr(), buf.as_mut_ptr(), values.len());
+                        copy_u32_inline(values.as_ptr(), buf.as_mut_ptr(), values.len());
                     }
                     ic.len = values.len() as u8;
                     (0, values.len())
@@ -6871,7 +6919,7 @@ impl Sent {
                 ic.param = param as u8;
                 ic.len = values.len() as u8;
                 unsafe {
-                    std::ptr::copy_nonoverlapping(values.as_ptr(), buf.as_mut_ptr(), values.len());
+                    copy_u32_inline(values.as_ptr(), buf.as_mut_ptr(), values.len());
                 }
                 (0, values.len())
             }
@@ -7441,16 +7489,19 @@ impl State {
     }
 }
 
-/// Per-thread 32-entry direct-mapped L1D cache of `(title_pipeline, &'static HostPipeline)`
-/// self-invalidated on `pipeline::invalidation_epoch()` or `frame::current()` change.
-/// Eliminates repeated `Pipeline` -> `Arc<Pending>` -> `OnceLock` L3 cache misses and
-/// cross-core `last_used` checks when a recording thread alternates between hot PSOs.
-const PIPELINE_TLS_SLOTS: usize = 32;
+/// Per-thread 512-set x 2-way associative (1024-entry, 32 B/set) TLS cache of
+/// `(title_pipeline, &'static HostPipeline)` self-invalidated on
+/// `pipeline::invalidation_epoch()` or 32-frame bucket rollover.
+/// Both ways of a set live in the same 32-byte half-cache-line, hits do zero
+/// writes, and 1024 entries hold Vice City's full 350–600 PSO frame working set
+/// without conflict thrashing into `lookup_pipeline_miss` (`0.18%` ETW on the
+/// previous 32-entry direct-mapped table).
+const PIPELINE_TLS_SETS: usize = 512;
 
 struct PipelineTlsCache {
     epoch: u64,
     frame: u64,
-    entries: [(usize, Option<&'static HostPipeline>); PIPELINE_TLS_SLOTS],
+    entries: [[(usize, Option<&'static HostPipeline>); 2]; PIPELINE_TLS_SETS],
 }
 
 impl PipelineTlsCache {
@@ -7458,13 +7509,14 @@ impl PipelineTlsCache {
         Self {
             epoch: 0,
             frame: u64::MAX,
-            entries: [(0, None); PIPELINE_TLS_SLOTS],
+            entries: [[(0, None); 2]; PIPELINE_TLS_SETS],
         }
     }
 
     #[inline(always)]
-    fn slot(ptr: usize) -> usize {
-        ((ptr >> 6) ^ (ptr >> 11)) & (PIPELINE_TLS_SLOTS - 1)
+    fn set_idx(ptr: usize) -> usize {
+        // Fibonacci multiplicative hash on 64B-aligned PSO address -> top 9 bits (0..511).
+        ((ptr >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 55
     }
 }
 
@@ -7474,9 +7526,9 @@ thread_local! {
 }
 
 /// Bucket `frame` every 32 frames (~0.5 s) so `PipelineTlsCache` avoids wiping
-/// its entire 256-slot table (4 KiB) and bouncing cross-core `p.last_used`
-/// cache lines on every frame, while staying far finer than the multi-hundred-
-/// frame LRU memory-pressure cutoff in `pipeline::make`.
+/// its table and bouncing cross-core `p.last_used` cache lines on every frame,
+/// while staying far finer than the multi-hundred-frame LRU memory-pressure
+/// cutoff in `pipeline::make`.
 const PIPELINE_TLS_FRAME_SHIFT: u32 = 5;
 
 #[cold]
@@ -7494,12 +7546,13 @@ fn lookup_pipeline_miss(
             unsafe {
                 let cache = &mut *cell.get();
                 if cache.epoch != cur_epoch || cache.frame != frame_bucket {
-                    cache.entries = [(0, None); PIPELINE_TLS_SLOTS];
+                    cache.entries.fill([(0, None); 2]);
                     cache.epoch = cur_epoch;
                     cache.frame = frame_bucket;
                 }
-                let idx = PipelineTlsCache::slot(ptr);
-                cache.entries[idx] = (ptr, Some(h));
+                let set = &mut cache.entries[PipelineTlsCache::set_idx(ptr)];
+                set[1] = set[0];
+                set[0] = (ptr, Some(h));
             }
         });
     }
@@ -7518,10 +7571,12 @@ fn lookup_pipeline_cached(pipeline: This, cur_epoch: u64) -> Option<&'static Hos
         unsafe {
             let cache = &*cell.get();
             if cache.epoch == cur_epoch && cache.frame == frame_bucket {
-                let idx = PipelineTlsCache::slot(ptr);
-                let entry = cache.entries[idx];
-                if entry.0 == ptr {
-                    return Some(entry.1);
+                let set = &cache.entries[PipelineTlsCache::set_idx(ptr)];
+                if set[0].0 == ptr {
+                    return Some(set[0].1);
+                }
+                if set[1].0 == ptr {
+                    return Some(set[1].1);
                 }
             }
         }
@@ -17071,7 +17126,8 @@ impl State {
                         return false;
                     }
                     let mut stack_buf = [0u32; SENT_WORDS_INLINE];
-                    stack_buf[..dwords_usize].copy_from_slice(base);
+                    // SAFETY: `dwords_usize <= SENT_WORDS_INLINE`; `base` and `stack_buf` do not overlap.
+                    unsafe { copy_u32_inline(base.as_ptr(), stack_buf.as_mut_ptr(), dwords_usize) };
                     let t = stage.translated();
                     let roots = if compute { &self.compute } else { &self.graphics };
                     let rc = &self.root_constants[bind_idx];
@@ -17094,8 +17150,9 @@ impl State {
                             _ => {}
                         }
                     }
-                    // SAFETY: capture mode only diffs into `self.sent.mdei_capture`, zero D3D12 calls.
-                    unsafe { self.sent.constants(list, compute, param, &stack_buf[..dwords_usize]) };
+                    // Capture mode is active: diff directly into `mdei_capture` without
+                    // bouncing through `Sent::constants` -> `Sent::constants_slow`.
+                    self.sent.capture_constants(compute, param, &stack_buf[..dwords_usize]);
                 }
                 if (views_changed || !self.mdei_run.all_srvs_cached) && !stage.root_srvs.is_empty() {
                     let plan = &stage.plan;
@@ -17118,8 +17175,7 @@ impl State {
                             self.sent.end_mdei_capture();
                             return false;
                         };
-                        // SAFETY: capture mode only records delta into `self.sent.mdei_capture`.
-                        unsafe { self.sent.set_srv(list, compute, param, gpu) };
+                        self.sent.capture_srv(compute, param, gpu);
                     }
                 }
             }
