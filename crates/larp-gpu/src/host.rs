@@ -2464,9 +2464,17 @@ pub(crate) fn moment() -> u64 {
 /// path's takes each time it is emptied (a host list's [`HostList::id`] at
 /// its reset), so that a note of the number says "this container, with
 /// nothing emptied since", whichever list or state is pooled and used again.
+static NEXT_FRESH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) fn fresh_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT_FRESH_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Reserves `count` contiguous fresh IDs with a single atomic RMW (used by
+/// `list::recycle_batch` to avoid ~11k/sec individual `fetch_add(1)` RMWs on `NEXT_FRESH_ID`).
+#[inline]
+pub(crate) fn fresh_id_batch(count: u64) -> u64 {
+    NEXT_FRESH_ID.fetch_add(count, Ordering::Relaxed)
 }
 
 /// Notes in `used` that it was used at this [`moment`]: stored only where
@@ -5375,26 +5383,8 @@ pub(crate) struct HostList {
     /// `uses_read_lately` entries: bumped in O(1) on list reset (only zeroing
     /// the arrays on `u16` wrap every 65,535 resets).
     lately_gen: std::sync::atomic::AtomicU16,
-    /// Copies the list holds (`Deferred::copies_held`), each at the place
-    /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
-    /// them returns with no lock. Written with `deferred` locked, and
-    /// invalidated with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    /// COM interface pointers already kept in `Deferred::kept_ids`: a hit in
-    /// `HostList::keep` returns without locking `deferred`.
-    kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    /// Texture keys already recorded in `Deferred::textures` (`HostList::first_use`):
-    /// a hit returns `false` lock-free without locking `deferred` or hashing into `FastSet`.
-    textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    /// Lock-free ring of interned pipeline name IDs bound by this list (for cold
-    /// slow-submission / DRED reports; zero `Mutex`, zero `Vec`, zero `Arc` traffic).
-    pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
     pipe_count: std::sync::atomic::AtomicU32,
     last_pipe: std::sync::atomic::AtomicU32,
-    /// Texture copy pointers whose last use in `named` is read-only (`TEXTURE_READ`,
-    /// no own resting state, no copyback write): a repeat read-only `uses()` hit
-    /// returns `false` without locking `named`.
-    uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -5593,6 +5583,14 @@ pub(crate) struct HostList {
     /// (compute dispatch, RT build, foreign pass, or a barrier/sync following a
     /// prior GPU UAV write) that could overwrite any indirect argument buffer.
     has_prior_indirect_hazard: std::sync::atomic::AtomicBool,
+    /// Large lock-free caches packed at the tail of `HostList` (~12.5 KiB) so
+    /// all scalar flags, atomics, and mutexes touched on `Host::submit` and
+    /// `HostList::release_owned` sit contiguously in the leading cache lines.
+    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
+    pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
     /// Specific `ID3D12Resource` raw pointers written on this list by scoped
     /// operations (`copy_owned`, indirect clamp/rect expand) so unrelated indirect
     /// argument buffers stay MDEI-eligible instead of latching a list-wide kill!
@@ -20546,8 +20544,12 @@ impl HostList {
     /// mutex acquisitions/frame) and batches scratch chunks + allocator leases
     /// into `reap` so they return in one lock per landed flight.
     pub(crate) fn release_owned(&mut self, reap: &mut DeferredReap) {
+        self.release_owned_with_id(fresh_id(), reap);
+    }
+
+    pub(crate) fn release_owned_with_id(&mut self, new_id: u64, reap: &mut DeferredReap) {
         self._alive.used();
-        *self.id.get_mut() = fresh_id();
+        *self.id.get_mut() = new_id;
         {
             // O(1) generation bump invalidates all 3 `*_lately` caches without
             // zeroing 12 KiB of slots; only zero on u16 wrap (every 65,535 resets).

@@ -1490,6 +1490,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         return;
     }
     let total_lists: usize = batch.iter().map(|(l, _)| l.len()).sum();
+    let mut next_list_id = crate::host::fresh_id_batch(total_lists as u64);
     let mut states: Vec<(Box<crate::draw::State>, usize)> = Vec::with_capacity(total_lists);
     let mut to_idle: [Vec<Idle>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut dropped_hosts: Vec<Idle> = Vec::new();
@@ -1530,17 +1531,15 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
                     if let DetachedHost::Ready(ref nh) = next.inner {
                         let p = (&**nh as *const crate::host::HostList).cast::<i8>();
-                        _mm_prefetch::<_MM_HINT_T0>(p);
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(64));
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(128));
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(192));
+                        for off in (0..512).step_by(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(p.add(off));
+                        }
                     }
                     if let Some(ref ns) = next._state {
                         let p = (&**ns as *const crate::draw::State).cast::<i8>();
-                        _mm_prefetch::<_MM_HINT_T0>(p);
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(64));
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(128));
-                        _mm_prefetch::<_MM_HINT_T0>(p.add(192));
+                        for off in (0..512).step_by(64) {
+                            _mm_prefetch::<_MM_HINT_T0>(p.add(off));
+                        }
                     }
                 }
             }
@@ -1574,7 +1573,9 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             }
             {
                 let _z = larp_tracy::zone!("recycle: release_owned");
-                host.release_owned(&mut reap);
+                let id = next_list_id;
+                next_list_id += 1;
+                host.release_owned_with_id(id, &mut reap);
             }
             let bytes = host.scratch_kept();
             to_idle[kind].push(Idle(host, bytes));
