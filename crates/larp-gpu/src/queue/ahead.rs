@@ -226,7 +226,14 @@ static RELEASED_TARGETS: [[AtomicU64; 2]; 2] = [
 /// Per-copy-queue frame-ahead barrier stamps (`[0]` = `copy_queue`, `[1]` = `stream_copy_queue`)
 /// so `stream_copy_queue` never consumes `copy_queue`'s frame-ahead barrier (and vice versa).
 static COPY_BARRIER_FOR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Per-copy-queue highest host fence targets `[GRAPHICS, COMPUTE]` already waited on
+/// (Wave D.1 per-domain generation tracking: avoids duplicate GPU Waits across depth-2 frames).
+static COPY_BARRIER_TARGETS: [[AtomicU64; 2]; 2] = [
+    [const { AtomicU64::new(0) }; 2],
+    [const { AtomicU64::new(0) }; 2],
+];
 static QUEUE_BARRIER_FOR: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static QUEUE_BARRIER_TARGET: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static PRESENTS_SINCE: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_NUMBER: AtomicU64 = AtomicU64::new(0);
 static LANDED: AtomicU64 = AtomicU64::new(0);
@@ -557,19 +564,47 @@ pub(crate) fn is_outstanding() -> bool {
     outstanding().is_some()
 }
 
+#[inline]
+fn filter_copy_targets(targets: [u64; 2], completed: [u64; 2], waited: [u64; 2]) -> Option<[u64; 2]> {
+    let mut out = [0u64; 2];
+    let mut any = false;
+    for q in 0..2 {
+        if targets[q] > completed[q] && targets[q] > waited[q] {
+            out[q] = targets[q];
+            any = true;
+        }
+    }
+    any.then_some(out)
+}
+
 pub(crate) fn copy_barrier(queue_idx: usize, completed: [u64; 2]) -> (Option<u64>, Option<[u64; 2]>) {
     let Some((value, targets)) = outstanding() else {
         return (None, None);
     };
-    let slot = &COPY_BARRIER_FOR[queue_idx.min(1)];
-    if slot.load(Acquire) == value {
+    let qi = queue_idx.min(1);
+    let slot = &COPY_BARRIER_FOR[qi];
+    let waited = [
+        COPY_BARRIER_TARGETS[qi][0].load(Relaxed),
+        COPY_BARRIER_TARGETS[qi][1].load(Relaxed),
+    ];
+    let filtered = filter_copy_targets(targets, completed, waited);
+    if slot.load(Acquire) == value && filtered.is_none() {
         return (Some(value), None);
     }
     slot.store(value, Release);
-    if !completed.iter().zip(targets).any(|(&c, t)| c < t) {
+    let Some(needed) = filtered else {
         return (Some(value), None);
+    };
+    if matches!(mode(), ONE | TWO) {
+        for q in 0..2 {
+            if needed[q] > 0 {
+                COPY_BARRIER_TARGETS[qi][q].fetch_max(needed[q], Relaxed);
+            }
+        }
+        (Some(value), Some(needed))
+    } else {
+        (Some(value), None)
     }
-    (Some(value), matches!(mode(), ONE | TWO).then_some(targets))
 }
 
 pub(crate) fn copy_sent(queue_idx: usize, completed: [u64; 2], seen: Option<u64>) {
@@ -586,15 +621,22 @@ pub(crate) fn copy_sent(queue_idx: usize, completed: [u64; 2], seen: Option<u64>
 pub(crate) fn queue_barrier(queue: usize, completed: [u64; 2]) -> Option<u64> {
     let (value, targets) = outstanding()?;
     let slot = QUEUE_BARRIER_FOR.get(queue)?;
-    if slot.load(Relaxed) == value {
+    let other = crate::queues::other(queue);
+    let target = targets[other];
+    if target <= completed[other] || target <= QUEUE_BARRIER_TARGET[queue].load(Relaxed) {
+        slot.store(value, Relaxed);
+        return None;
+    }
+    if slot.load(Relaxed) == value && target <= QUEUE_BARRIER_TARGET[queue].load(Relaxed) {
         return None;
     }
     slot.store(value, Relaxed);
-    let other = crate::queues::other(queue);
-    if completed[other] >= targets[other] {
-        return None;
+    if matches!(mode(), ONE | TWO) {
+        QUEUE_BARRIER_TARGET[queue].fetch_max(target, Relaxed);
+        Some(target)
+    } else {
+        None
     }
-    matches!(mode(), ONE | TWO).then_some(targets[other])
 }
 
 /// Verifies under `LINE.lock()` that no flight with `flight.effects == true`
@@ -626,7 +668,7 @@ pub(crate) fn present_number(number: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{reached, ring_waits};
+    use super::{filter_copy_targets, reached, ring_waits};
 
     #[test]
     fn frame_end_ring_waits_for_previous_value() {
@@ -643,5 +685,17 @@ mod tests {
         let wrap_hi = (1u64 << 56) - 1;
         assert!(reached(0, wrap_hi));
         assert!(!reached(wrap_hi, 0));
+    }
+
+    #[test]
+    fn copy_barrier_target_filtering_skips_completed_and_waited() {
+        // Both already completed -> None.
+        assert_eq!(filter_copy_targets([10, 5], [10, 5], [0, 0]), None);
+        // Only graphics uncompleted and unwaited -> wait only graphics.
+        assert_eq!(filter_copy_targets([12, 5], [10, 5], [9, 0]), Some([12, 0]));
+        // Already waited on target 12 -> None.
+        assert_eq!(filter_copy_targets([12, 5], [10, 5], [12, 0]), None);
+        // Depth-2 target advances from 12 to 15 -> emit 15 only.
+        assert_eq!(filter_copy_targets([15, 5], [10, 5], [12, 0]), Some([15, 0]));
     }
 }

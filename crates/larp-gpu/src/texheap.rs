@@ -1179,20 +1179,28 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
     Some((heaps, free))
 }
 
-/// Places a copy-destination clone of `old` in an existing denser heap of the
-/// same pool (`NEVER_ALLOCATE`; `LarpCity #5691`).
+/// Places a clone of `old` in an existing denser heap of the same pool
+/// (`NEVER_ALLOCATE`; `LarpCity #5691`), starting in `COMMON` when eligible
+/// for hardware `COPY` DMA uploads or `COPY_DEST` otherwise.
 pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let mut texture = std::ptr::null_mut();
     let mut bytes = 0u64;
+    // SAFETY: plain desc query on a live resource.
+    let desc = unsafe { old.GetDesc() };
+    let initial = if crate::resource::copy_queue_eligible(&desc) {
+        D3D12_RESOURCE_STATE_COMMON
+    } else {
+        D3D12_RESOURCE_STATE_COPY_DEST
+    };
     // SAFETY: live allocator, device, and `old` resource; our own out pointers.
     let hr = unsafe {
         larp_d3d12ma_relocate(
             allocator.0,
             host.device.as_raw(),
             old.as_raw(),
-            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            initial.0,
             &mut texture,
             &mut bytes,
         )

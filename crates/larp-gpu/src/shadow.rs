@@ -2384,6 +2384,21 @@ impl Shadow {
         self.in_heap_spans.load(Ordering::Acquire)
     }
 
+    /// True if an in-flight frame-ahead submission (`> finished`) could still be
+    /// reading this shadow buffer on the GPU, requiring `ahead::copy_barrier`
+    /// before a copy-queue write into it (Wave D.1 per-buffer generation fence).
+    #[inline]
+    pub(crate) fn may_be_read_by_inflight(&self, finished: u64) -> bool {
+        // Only `direct` shadows track `last_sub` / `held_lists` / `in_heap_spans`;
+        // non-direct shadows conservatively require the barrier when frame-ahead is active.
+        if self.direct.is_null() {
+            return true;
+        }
+        self.is_in_heap_spans()
+            || self.held_lists.load(Ordering::Acquire) != 0
+            || self.last_sub.load(Ordering::Acquire) > finished
+    }
+
     /// Records the copy-queue fence value signaled behind a standalone copy-queue
     /// upload of this `direct` shadow so direct writes resume once DMA finishes.
     #[inline]

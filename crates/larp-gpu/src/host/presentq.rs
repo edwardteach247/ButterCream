@@ -64,13 +64,15 @@ pub(crate) fn mode() -> Mode {
     })
 }
 
-/// `LARP_PRESENT_QUEUE_PARTS`: `(present, own)`; unset defaults to `(true, true)`.
+/// `LARP_PRESENT_QUEUE_PARTS`: `(present, own)`; unset defaults to `(true, false)`
+/// (Wave D.1 routes first-fill texture uploads onto hardware `COPY` DMA instead of
+/// a 3rd `DIRECT` queue).
 pub(crate) fn parts() -> (bool, bool) {
     static PARTS: OnceLock<(bool, bool)> = OnceLock::new();
     *PARTS.get_or_init(|| {
         let v = std::env::var("LARP_PRESENT_QUEUE_PARTS").unwrap_or_default();
         if v.trim().is_empty() {
-            return (true, true);
+            return (true, false);
         }
         let mut p = (false, false);
         for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -99,7 +101,6 @@ fn present_on() -> bool {
 const Z_PRESENT_EARLY: usize = 0;
 const Z_NOT_COMMON: usize = 1;
 const Z_TITLE_BEFORE_LAYER: usize = 2;
-const Z_LAYER_BEFORE_INPUT: usize = 3;
 const Z_CYCLE: usize = 4;
 const Z_WRITE_UNWAITED: usize = 5;
 static MBZ: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -112,20 +113,12 @@ fn broke(at: usize, what: std::fmt::Arguments) {
     }
 }
 
-struct Tiny {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    value: u64,
-}
-
 struct Side {
     /// Dedicated present queue (native queue for `Wait`/`Signal`), when live + `present`.
     present_queue: Option<ID3D12CommandQueue>,
     /// Queue handed to `CreateSwapChainForHwnd` (Streamline proxy if Streamline is active,
     /// otherwise a clone of `present_queue`).
     swap_chain_queue: Option<ID3D12CommandQueue>,
-    /// Dedicated queue for first-fill texture event uploads, when live + `own`.
-    own_queue: Option<ID3D12CommandQueue>,
     /// Signalled on main graphics queue behind the frame's copy; present queue waits before `Present`.
     hand: ID3D12Fence,
     hand_sent: Mutex<u64>,
@@ -139,15 +132,9 @@ struct Side {
     done: ID3D12Fence,
     done_sent: AtomicU64,
     main_waited: AtomicU64,
-    /// Signalled on `own_queue` behind each upload list.
-    own: ID3D12Fence,
+    /// Legacy `own` queue counters retained for `title_send` guard check.
     own_sent: Mutex<u64>,
     own_waited: AtomicU64,
-    /// Fence + small pooled direct command lists on main graphics queue for post-upload
-    /// `COMMON -> SHADER_READ` transitions.
-    main_tick: ID3D12Fence,
-    main_tick_sent: Mutex<u64>,
-    tiny: Mutex<Vec<Tiny>>,
     /// Guard flag: swap-chain buffer acquired and list not yet sent.
     writing: AtomicBool,
 }
@@ -174,7 +161,7 @@ fn side(host: &Host) -> Option<&'static Side> {
 fn make(host: &Host) -> windows::core::Result<Side> {
     let device = &host.device;
     let live = mode() == Mode::Live;
-    let (want_present, want_own) = parts();
+    let (want_present, _want_own) = parts();
     // SAFETY: plain D3D12 queue & fence creation.
     unsafe {
         let (present_queue, swap_chain_queue) = if live && want_present {
@@ -191,25 +178,14 @@ fn make(host: &Host) -> windows::core::Result<Side> {
         } else {
             (None, None)
         };
-        let own_queue = if live && want_own {
-            let q: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?;
-            Some(q)
-        } else {
-            None
-        };
         let fence = || device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE);
         tracing::info!(
             present_queue = present_queue.is_some(),
-            own_queue = own_queue.is_some(),
             "present queue (LARP_PRESENT_QUEUE): queues and fences created"
         );
         Ok(Side {
             present_queue,
             swap_chain_queue,
-            own_queue,
             hand: fence()?,
             hand_sent: Mutex::new(0),
             copy_done: fence()?,
@@ -217,73 +193,10 @@ fn make(host: &Host) -> windows::core::Result<Side> {
             done: fence()?,
             done_sent: AtomicU64::new(0),
             main_waited: AtomicU64::new(0),
-            own: fence()?,
             own_sent: Mutex::new(0),
             own_waited: AtomicU64::new(0),
-            main_tick: fence()?,
-            main_tick_sent: Mutex::new(0),
-            tiny: Mutex::new(Vec::new()),
             writing: AtomicBool::new(false),
         })
-    }
-}
-
-impl Side {
-    fn tiny_on_main(&self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        let queue = &host.queues[crate::queues::GRAPHICS];
-        let mut tiny = self.tiny.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: plain fence query.
-        let done = unsafe { self.main_tick.GetCompletedValue() };
-        let i = match tiny.iter().position(|t| t.value <= done && done != u64::MAX) {
-            Some(i) => i,
-            None => {
-                // SAFETY: plain D3D12 allocator & command list creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<Tiny> {
-                        let allocator: ID3D12CommandAllocator =
-                            host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok(Tiny { allocator, list, value: 0 })
-                    })()
-                };
-                match made {
-                    Ok(t) => {
-                        tiny.push(t);
-                        tiny.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "present queue: failed to allocate helper transition list");
-                        return false;
-                    }
-                }
-            }
-        };
-        let t = &tiny[i];
-        // SAFETY: allocator & list are idle; closed before execute.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                t.allocator.Reset()?;
-                t.list.Reset(&t.allocator, None)?;
-                record(&t.list);
-                t.list.Close()?;
-                super::queue_execute(queue, &[Some(t.list.cast()?)]);
-                Ok(())
-            })()
-        };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "present queue: helper transition list failed");
-            return false;
-        }
-        let mut sent = self.main_tick_sent.lock().unwrap_or_else(|e| e.into_inner());
-        *sent += 1;
-        // SAFETY: our queue and tick fence.
-        if let Err(e) = unsafe { super::queue_signal(queue, &self.main_tick, *sent) } {
-            tracing::warn!(error = %e, "present queue: helper tick fence signal failed");
-        }
-        tiny[i].value = *sent;
-        true
     }
 }
 
@@ -497,83 +410,6 @@ pub(crate) fn idle(host: &Host) {
     {
         std::thread::sleep(std::time::Duration::from_micros(200));
     }
-}
-
-/// True when first-fill texture event uploads should be routed to the `own` direct queue.
-#[inline]
-pub(crate) fn own_moves(host: &Host) -> bool {
-    mode() == Mode::Live && parts().1 && side(host).is_some_and(|s| s.own_queue.is_some())
-}
-
-/// Returns a clone of the `own` direct queue when `LARP_PRESENT_QUEUE=1` (part `own`) is live,
-/// allowing `Host`'s async upload queue (`LARP_ASYNC_UPLOAD_QUEUE=1`) to reuse it instead of
-/// creating an extra `DIRECT` command queue.
-pub(crate) fn own_queue(host: &Host) -> Option<ID3D12CommandQueue> {
-    if !own_moves(host) {
-        return None;
-    }
-    side(host).and_then(|s| s.own_queue.clone())
-}
-
-/// Executes a closed first-fill texture upload list (leaving textures in `COMMON`) on `own_queue`,
-/// orders both graphics & compute queues behind `own` fence, and records a tiny graphics-queue
-/// transition from `COMMON` to `read`.
-pub(crate) fn own_send(
-    host: &Host,
-    list: &ID3D12GraphicsCommandList,
-    textures: &[&ID3D12Resource],
-    read: D3D12_RESOURCE_STATES,
-    refilled: bool,
-) {
-    let main = &host.queues[crate::queues::GRAPHICS];
-    let barriers: Vec<D3D12_RESOURCE_BARRIER> =
-        textures.iter().map(|t| super::transition(t, D3D12_RESOURCE_STATE_COMMON, read)).collect();
-    let settle = |s: &Side| {
-        if !barriers.is_empty()
-            && !s.tiny_on_main(host, |l| {
-                // SAFETY: open helper list; textures are in COMMON once own_queue fence completes.
-                unsafe { l.ResourceBarrier(&barriers) }
-            })
-        {
-            super::fail(format_args!("present queue: failed to transition uploaded textures on graphics queue"));
-        }
-    };
-    let (Some(s), false) = (side(host), refilled) else {
-        if refilled {
-            broke(Z_LAYER_BEFORE_INPUT, format_args!("refilled texture routed to own queue; falling back to graphics queue"));
-        }
-        // SAFETY: closed list and graphics queue.
-        if let Err(e) = unsafe { list.cast::<ID3D12CommandList>().map(|l| super::queue_execute(main, &[Some(l)])) } {
-            super::fail(format_args!("present queue: fallback texture upload submit failed ({e})"));
-        }
-        if let Some(s) = side(host) {
-            settle(s);
-        }
-        return;
-    };
-    let Some(oq) = &s.own_queue else {
-        super::fail(format_args!("present queue: own_queue missing in own_send"));
-    };
-    let value = {
-        let mut sent = s.own_sent.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: closed list, our own queue and fence.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                super::queue_execute(oq, &[Some(list.cast()?)]);
-                super::queue_signal(oq, &s.own, *sent + 1)
-            })()
-        };
-        if let Err(e) = ran {
-            super::fail(format_args!("present queue: own queue submit failed ({e})"));
-        }
-        *sent += 1;
-        *sent
-    };
-    wait(main, &s.own, value, value, "graphics queue behind own queue");
-    s.own_waited.fetch_max(value, Relaxed);
-    wait(&host.queues[crate::queues::COMPUTE], &s.own, value, value, "compute queue behind own queue");
-    handed(D3D12_RESOURCE_STATE_COMMON);
-    settle(s);
 }
 
 /// Guard check before title lists execute on the graphics queue: all `own_queue` work waited.
