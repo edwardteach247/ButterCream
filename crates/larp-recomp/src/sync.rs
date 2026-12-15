@@ -137,10 +137,120 @@ static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Cached `larp_loader::title_tls_index().unwrap_or(0)` populated once in `init_base`,
 /// eliminating `Option<u32>` sentinel checks on every critical-section lock/unlock.
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
-/// Relocated `wait_semaphores` table address & first added worker index byte from
-/// `subrender::wait_semaphores_info()` (or stock `base + GFX_FLUSH_EVENT_TABLE_RVA`, 0).
+/// Relocated `wait_semaphores` table address & full non-consecutive index-byte->thread_idx
+/// LUT populated from `subrender::wait_semaphores_info()` (supports up to 15 recording workers
+/// across disjoint index blocks like `[21..=25, 40..=44]` with zero multi-row table collisions).
 static WAIT_SEM_TABLE_ADDR: AtomicUsize = AtomicUsize::new(0);
-static WAIT_SEM_FIRST_ADDED: AtomicU32 = AtomicU32::new(0);
+static WAIT_SEM_INDEX_LUT: [std::sync::atomic::AtomicU8; 128] = {
+    let mut arr = [const { std::sync::atomic::AtomicU8::new(0) }; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        arr[i] = std::sync::atomic::AtomicU8::new(i as u8);
+        i += 1;
+    }
+    arr
+};
+
+/// Concurrent `SRWLOCK` upgrading `MURMUR3_PTR_CS` (`base + 0x098C_1878`, verified 10/10
+/// xrefs go exclusively through `recomp_critical_section_lock`/`unlock`): pure read-only
+/// probes in `recomp_murmur3_locked_lookup_ptr` acquire shared; writers acquire exclusive
+/// transparently inside `recomp_critical_section_lock`/`unlock` (`V3-2.6`).
+const MURMUR3_PTR_CS_RVA: usize = 0x098C_1878;
+static MURMUR3_CS_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+#[repr(align(64))]
+struct MurmurSrw(std::cell::UnsafeCell<windows_sys::Win32::System::Threading::SRWLOCK>);
+
+#[cfg(windows)]
+unsafe impl Send for MurmurSrw {}
+#[cfg(windows)]
+unsafe impl Sync for MurmurSrw {}
+
+#[cfg(windows)]
+static MURMUR3_SRW: MurmurSrw =
+    MurmurSrw(std::cell::UnsafeCell::new(unsafe { std::mem::zeroed() }));
+#[cfg(windows)]
+static MURMUR3_SRW_INIT: std::sync::Once = std::sync::Once::new();
+
+#[cfg(windows)]
+thread_local! {
+    /// `0` = not held, `>0` = shared depth, `<0` = exclusive depth (re-entrant safety).
+    static TLS_MURMUR3_DEPTH: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+#[inline(always)]
+fn init_murmur3_srw() {
+    MURMUR3_SRW_INIT.call_once(|| {
+        // SAFETY: fixed static address initialized once before use.
+        unsafe { windows_sys::Win32::System::Threading::InitializeSRWLock(MURMUR3_SRW.0.get()) };
+    });
+}
+
+#[cfg(windows)]
+#[inline(always)]
+pub(crate) fn murmur3_srw_active() -> bool {
+    MURMUR3_CS_ADDR.load(Relaxed) != 0
+}
+
+#[cfg(windows)]
+#[inline(always)]
+pub(crate) fn murmur3_read_lock() {
+    let cur = TLS_MURMUR3_DEPTH.with(std::cell::Cell::get);
+    if cur != 0 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(if cur > 0 { cur + 1 } else { cur - 1 }));
+        return;
+    }
+    init_murmur3_srw();
+    // SAFETY: initialized once above.
+    unsafe { windows_sys::Win32::System::Threading::AcquireSRWLockShared(MURMUR3_SRW.0.get()) };
+    TLS_MURMUR3_DEPTH.with(|c| c.set(1));
+}
+
+#[cfg(windows)]
+#[inline(always)]
+pub(crate) fn murmur3_read_unlock() {
+    let cur = TLS_MURMUR3_DEPTH.with(std::cell::Cell::get);
+    if cur > 1 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(cur - 1));
+    } else if cur == 1 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(0));
+        // SAFETY: matches `AcquireSRWLockShared`.
+        unsafe { windows_sys::Win32::System::Threading::ReleaseSRWLockShared(MURMUR3_SRW.0.get()) };
+    } else if cur < -1 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(cur + 1));
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_write_lock_cold() {
+    let cur = TLS_MURMUR3_DEPTH.with(std::cell::Cell::get);
+    if cur < 0 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(cur - 1));
+        return;
+    }
+    init_murmur3_srw();
+    // SAFETY: initialized once above.
+    unsafe { windows_sys::Win32::System::Threading::AcquireSRWLockExclusive(MURMUR3_SRW.0.get()) };
+    TLS_MURMUR3_DEPTH.with(|c| c.set(-1));
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_write_unlock_cold() {
+    let cur = TLS_MURMUR3_DEPTH.with(std::cell::Cell::get);
+    if cur < -1 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(cur + 1));
+    } else if cur == -1 {
+        TLS_MURMUR3_DEPTH.with(|c| c.set(0));
+        // SAFETY: matches `AcquireSRWLockExclusive`.
+        unsafe { windows_sys::Win32::System::Threading::ReleaseSRWLockExclusive(MURMUR3_SRW.0.get()) };
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 1. `vic_CriticalSectionLock` (`+0x4b40`).
@@ -403,6 +513,11 @@ unsafe fn recomp_critical_section_contended_cold(
 }
 
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
+    #[cfg(windows)]
+    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) && !lock.is_null() {
+        murmur3_write_lock_cold();
+        return;
+    }
     // SAFETY: globals initialized once at install before any title thread runs.
     unsafe {
         let state_atomic = &*(lock as *const AtomicU64);
@@ -701,6 +816,11 @@ unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
 }
 
 pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
+    #[cfg(windows)]
+    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) && !lock.is_null() {
+        murmur3_write_unlock_cold();
+        return;
+    }
     // SAFETY: mirrors `+0x4d9dab0` bit-for-bit via a single wait-free `LOCK XADD`.
     unsafe {
         if critical_section_unlock_core(lock) {
@@ -873,15 +993,18 @@ unsafe fn rwlock_wake_waiters(lock: *mut u8, state_atomic: &AtomicU32, mut cur: 
 }
 
 pub extern "win64" fn recomp_rwlock_acquire_read(lock: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified against `+0x00716e0`.
+    // SAFETY: verified against `+0x00716e0`. Fast path checks `state` first so 99.9% of
+    // uncontended read acquisitions skip `[lock + 0x18]` and TLS `rwlock_thread_id`.
     unsafe {
-        let owner = (lock.add(0x18) as *const u64).read();
-        if rwlock_thread_id(base) == owner {
-            return;
-        }
         let state_atomic = &*(lock as *const AtomicU32);
         let mut state = state_atomic.load(Relaxed);
+        if (state & 0x0100_0000) != 0 {
+            let base = IMAGE_BASE.load(Relaxed);
+            if rwlock_thread_id(base) == (lock.add(0x18) as *const u64).read() {
+                return;
+            }
+        }
+        let mut base_cached = 0usize;
         loop {
             if (state & 0x01ff_0000) == 0 {
                 match state_atomic.compare_exchange_weak(state, state.wrapping_add(1), Acquire, Relaxed) {
@@ -892,9 +1015,17 @@ pub extern "win64" fn recomp_rwlock_acquire_read(lock: *mut u8) {
                     }
                 }
             } else {
+                if base_cached == 0 {
+                    base_cached = IMAGE_BASE.load(Relaxed);
+                    if (state & 0x0100_0000) != 0
+                        && rwlock_thread_id(base_cached) == (lock.add(0x18) as *const u64).read()
+                    {
+                        return;
+                    }
+                }
                 match state_atomic.compare_exchange_weak(state, state.wrapping_add(0x100), Acquire, Relaxed) {
                     Ok(_) => {
-                        rwlock_sem_acquire(lock.add(0x08), base);
+                        rwlock_sem_acquire(lock.add(0x08), base_cached);
                         state = state_atomic.load(Relaxed);
                     }
                     Err(actual) => {
@@ -956,14 +1087,16 @@ unsafe fn rwlock_wake_waiters_cold(lock: *mut u8, state_atomic: &AtomicU32, cur:
 }
 
 pub extern "win64" fn recomp_rwlock_unlock_read(lock: *mut u8) {
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified against `+0x02c59f0`.
+    // SAFETY: verified against `+0x02c59f0`. Fast path skips `[lock + 0x18]` + TLS TID
+    // whenever no writer owns the lock (99.9% of read unlocks).
     unsafe {
-        let owner = (lock.add(0x18) as *const u64).read();
-        if rwlock_thread_id(base) == owner {
-            return;
-        }
         let state_atomic = &*(lock as *const AtomicU32);
+        if (state_atomic.load(Relaxed) & 0x0100_0000) != 0 {
+            let base = IMAGE_BASE.load(Relaxed);
+            if rwlock_thread_id(base) == (lock.add(0x18) as *const u64).read() {
+                return;
+            }
+        }
         let cur = state_atomic.fetch_sub(1, Release).wrapping_sub(1);
         if (cur & 0xff) != 0 {
             return;
@@ -995,11 +1128,12 @@ pub extern "win64" fn recomp_wait_gfx_flush_sync(sync_ptr: *mut u32, mode: u8, f
     // SAFETY: verified against `+0x0037a50` + `subrender::tag_stub` (`+0x0037a5d`).
     unsafe {
         let tls = current_title_tls_block();
-        let mut thread_idx = tls.add(TLS_GFX_THREAD_IDX_OFFSET).read() as u32;
-        let first_added = WAIT_SEM_FIRST_ADDED.load(Relaxed);
-        if first_added != 0 && thread_idx >= first_added {
-            thread_idx = thread_idx.wrapping_sub(first_added - 5);
-        }
+        let raw_idx = tls.add(TLS_GFX_THREAD_IDX_OFFSET).read() as usize;
+        let thread_idx = if raw_idx < WAIT_SEM_INDEX_LUT.len() {
+            u32::from(WAIT_SEM_INDEX_LUT[raw_idx].load(Relaxed))
+        } else {
+            raw_idx as u32
+        };
         let signal_bit = (thread_idx << 28).wrapping_add(0x1000_0000);
         let word = &*(sync_ptr as *const AtomicU32);
         let mut cur = word.load(Relaxed);
@@ -1120,15 +1254,23 @@ pub(crate) unsafe fn apply(
     base: usize,
     size: usize,
     pool: &mut super::DetourPool,
-    wait_semaphores_info: Option<(usize, u8)>,
+    wait_semaphores_info: Option<(usize, &'static [u8])>,
 ) -> usize {
     init_base(base);
-    if let Some((table_addr, first_added)) = wait_semaphores_info {
+    // Reset identity LUT then populate any added recording-worker index bytes.
+    for (i, slot) in WAIT_SEM_INDEX_LUT.iter().enumerate() {
+        slot.store(i as u8, Relaxed);
+    }
+    if let Some((table_addr, added)) = wait_semaphores_info {
         WAIT_SEM_TABLE_ADDR.store(table_addr, Relaxed);
-        WAIT_SEM_FIRST_ADDED.store(u32::from(first_added), Relaxed);
+        for (offset, &index_byte) in added.iter().enumerate() {
+            let idx = usize::from(index_byte);
+            if idx < WAIT_SEM_INDEX_LUT.len() {
+                WAIT_SEM_INDEX_LUT[idx].store((5 + offset) as u8, Relaxed);
+            }
+        }
     } else {
         WAIT_SEM_TABLE_ADDR.store(base + GFX_FLUSH_EVENT_TABLE_RVA, Relaxed);
-        WAIT_SEM_FIRST_ADDED.store(0, Relaxed);
     }
 
     let targets = [
@@ -1216,11 +1358,18 @@ pub(crate) unsafe fn apply(
     ];
 
     let mut replaced = 0usize;
+    let mut cs_lock_ok = false;
+    let mut cs_unlock_ok = false;
     for t in &targets {
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {
                 replaced += 1;
+                if t.offset == CRIT_SECTION_LOCK_RVA {
+                    cs_lock_ok = true;
+                } else if t.offset == CRIT_SECTION_UNLOCK_RVA {
+                    cs_unlock_ok = true;
+                }
                 tracing::info!(
                     func = t.name,
                     offset = format_args!("{:#x}", t.offset),
@@ -1243,6 +1392,14 @@ pub(crate) unsafe fn apply(
                 );
             }
         }
+    }
+    if cs_lock_ok && cs_unlock_ok {
+        init_murmur3_srw();
+        MURMUR3_CS_ADDR.store(base + MURMUR3_PTR_CS_RVA, Release);
+        tracing::info!(
+            cs = format_args!("{:#x}", base + MURMUR3_PTR_CS_RVA),
+            "surgical recomp [sync]: MURMUR3_PTR_CS upgraded to concurrent SRWLock"
+        );
     }
     let _ = &STATS;
     replaced

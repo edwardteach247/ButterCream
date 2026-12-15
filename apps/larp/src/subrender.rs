@@ -88,11 +88,14 @@ extern "system" fn free_context_slot(slot: i32) {
 /// Returns `(relocated_wait_semaphores_table_addr, added_first_index_byte)` when
 /// `subrender::recording_threads` has relocated `wait_semaphores`, allowing
 /// `larp-recomp`'s `D3D12_WaitGfxFlushSyncSignal` (`+0x37a50`) to coexist cleanly.
-pub fn wait_semaphores_info() -> Option<(usize, u8)> {
+/// Returns `(relocated_wait_semaphores_table_addr, added_index_bytes)` once
+/// `subrender::recording_threads` has relocated `wait_semaphores`, allowing
+/// `larp-recomp`'s `D3D12_WaitGfxFlushSyncSignal` (`+0x37a50`) to coexist cleanly
+/// across non-consecutive multi-block index tables (`V3-2.7`).
+pub fn wait_semaphores_info() -> Option<(usize, &'static [u8])> {
     let live = LIVE.get()?;
     let table_addr = live.homes[live.table.wait_semaphores];
-    let first_added = *live.table.added.first()?;
-    Some((table_addr, first_added))
+    Some((table_addr, live.table.added))
 }
 
 /// Opt-in toggle (`LARP_GUEST_ASYNC_COMPUTE=1`) allowing RAGE's guest async compute
@@ -946,25 +949,55 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
     }
 }
 
-/// `mov byte [rax + flag], 1` as the title has it, then the index byte:
-/// the thread's number (sil) for the build's five, an added one's from
-/// `added`, which are consecutive.
+/// `mov byte [rax + flag], 1` as the title has it, then maps logical thread
+/// number `sil` (`0..15`) to its collision-free TLS index byte:
+/// - `0..5`   -> `sil` (`0..5`, built-in)
+/// - `5..10`  -> `sil + (added[0] - 5)` (block 1: `21..=25`)
+/// - `10..15` -> `sil + (added[5] - 10)` (block 2: `40..=44`, `V3-2.7`)
 fn index_store_stub(s: &Subrender) -> Vec<u8> {
     let mut stub = s.index_store.old.to_vec();
-    stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x04]); // cmp sil, 5; jb +4
-    stub.extend([0x40, 0x80, 0xC6, s.added[0] - BUILT as u8]); // add sil, first - 5
+    let d1 = s.added[0] - BUILT as u8;
+    if s.added.len() > 5 {
+        let d2 = s.added[5] - (BUILT as u8 + 5);
+        // cmp sil, 5; jb +16 (to store)
+        stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 16]);
+        // cmp sil, 10; jb +6 (to block1)
+        stub.extend([0x40, 0x80, 0xFE, (BUILT + 5) as u8, 0x72, 6]);
+        // add sil, d2; jmp +4 (to store)
+        stub.extend([0x40, 0x80, 0xC6, d2, 0xEB, 4]);
+        // block1: add sil, d1
+        stub.extend([0x40, 0x80, 0xC6, d1]);
+    } else {
+        stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x04]); // cmp sil, 5; jb +4
+        stub.extend([0x40, 0x80, 0xC6, d1]); // add sil, first - 5
+    }
     stub.extend([0x40, 0x88, 0xB0]); // mov [rax + index], sil
     stub.extend((s.index_at as u32).to_le_bytes());
     stub.push(0xC3);
     stub
 }
 
-/// `movzx r10d, byte [rax + index]` as the title has it, then the
-/// thread's number from an added thread's index byte.
+/// `movzx r10d, byte [rax + index]` as the title has it, then maps the
+/// collision-free TLS index byte back to logical thread number `0..15`
+/// (fits natively in the 4-bit waiter tag `1..=15` with zero overflow).
 fn tag_stub(s: &Subrender) -> Vec<u8> {
     let mut stub = s.tag_index.old.to_vec();
-    stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x04]); // cmp r10b, first; jb +4
-    stub.extend([0x41, 0x83, 0xEA, s.added[0] - BUILT as u8]); // sub r10d, first - 5
+    let d1 = s.added[0] - BUILT as u8;
+    if s.added.len() > 5 {
+        let b2 = s.added[5];
+        let d2 = b2 - (BUILT as u8 + 5);
+        // cmp r10b, added[0]; jb +16 (to ret)
+        stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 16]);
+        // cmp r10b, added[5]; jb +6 (to block1)
+        stub.extend([0x41, 0x80, 0xFA, b2, 0x72, 6]);
+        // sub r10d, d2; jmp +4 (to ret)
+        stub.extend([0x41, 0x83, 0xEA, d2, 0xEB, 4]);
+        // block1: sub r10d, d1
+        stub.extend([0x41, 0x83, 0xEA, d1]);
+    } else {
+        stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x04]); // cmp r10b, first; jb +4
+        stub.extend([0x41, 0x83, 0xEA, d1]); // sub r10d, first - 5
+    }
     stub.push(0xC3);
     stub
 }
@@ -1033,10 +1066,11 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> usize {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return BUILT;
     };
-    // Up to 15 recording threads (`tag_index` 4-bit tag limit; retail table `s.added`
-    // currently provides 5 added slots `[21..=25]` -> up to 10 recording threads) with
-    // 32-bit `CONTEXT_SLOT_MASK` + 16-slot inline `track_slots`.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(MAX_TRACK_SLOTS - 1)) else {
+    // Up to 15 recording threads (`tag_index` 4-bit waiter tag 1..=15; retail table
+    // `s.added` provides 10 collision-free added slots `[21..=25, 40..=44]` -> up to
+    // 15 recording threads cleanly with zero multi-row table overlap and zero 4-bit
+    // tag overflow, `V3-2.7`).
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(15).min(MAX_TRACK_SLOTS - 1)) else {
         return BUILT;
     };
     let added = &s.added[..threads - BUILT];

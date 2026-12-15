@@ -892,20 +892,110 @@ extern "system" fn render_draw_bucket_hook(
     }
 }
 
-#[cfg(feature = "tracy")]
-extern "system" fn p78_tracy_build_a(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> u64 {
-    let _zone = larp_tracy::zone!("p78: build_a (BLAS/dyn)");
-    let f: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0326_0DB0) };
-    f(a1, a2, a3, a4, a5)
+static P78_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUCKETS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUCKETS_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_ITEMS_634C: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_3261FD0_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUILD_A_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUILD_B_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUILD_A_CALLS: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUILD_B_CALLS: AtomicU64 = AtomicU64::new(0);
+
+fn p78_profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_P78_PROFILE").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES")
+        )
+    })
 }
 
-#[cfg(feature = "tracy")]
-extern "system" fn p78_tracy_build_b(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> u64 {
-    let _zone = larp_tracy::zone!("p78: build_b (TLAS)");
+extern "system" fn p78_prof_3261fd0(bucket: usize) -> u64 {
+    let t0 = crate::subrender_order::rdtsc_now();
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(base + 0x0326_1FD0) };
+    let r = f(bucket);
+    let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
+    P78_PROF_BUCKETS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    P78_PROF_3261FD0_US.fetch_add(u64::from(dt), Ordering::Relaxed);
+    r
+}
+
+extern "system" fn p78_hook_build_a(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> u64 {
+    #[cfg(feature = "tracy")]
+    let _zone = larp_tracy::zone!("p78: build_a (BLAS/dyn)");
+    let prof = p78_profile_enabled();
+    let t0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
+    let base = LPT_BASE.load(Ordering::Relaxed);
     let f: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
-        unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0326_0DB0) };
-    f(a1, a2, a3, a4, a5)
+        unsafe { std::mem::transmute(base + 0x0326_0DB0) };
+    let r = f(a1, a2, a3, a4, a5);
+    if prof {
+        let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
+        P78_PROF_BUILD_A_US.fetch_add(u64::from(dt), Ordering::Relaxed);
+        P78_PROF_BUILD_A_CALLS.fetch_add(1, Ordering::Relaxed);
+        let nb = unsafe { ((base + 0x0840_A4F4) as *const u32).read() };
+        let ni = unsafe { ((base + 0x0840_634C) as *const u32).read() };
+        P78_PROF_BUCKETS_TOTAL.fetch_add(u64::from(nb), Ordering::Relaxed);
+        P78_PROF_ITEMS_634C.fetch_add(u64::from(ni), Ordering::Relaxed);
+        let frames = P78_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if frames % 240 == 0 {
+            let n = frames as f64;
+            tracing::info!(
+                frames,
+                buckets_total = format_args!("{:.1}", P78_PROF_BUCKETS_TOTAL.load(Ordering::Relaxed) as f64 / n),
+                buckets_active = format_args!("{:.1}", P78_PROF_BUCKETS_ACTIVE.load(Ordering::Relaxed) as f64 / n),
+                items_634c = format_args!("{:.1}", P78_PROF_ITEMS_634C.load(Ordering::Relaxed) as f64 / n),
+                fn_3261fd0_ms = format_args!("{:.2}", P78_PROF_3261FD0_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                build_a_ms = format_args!("{:.2}", P78_PROF_BUILD_A_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                build_b_ms = format_args!("{:.2}", P78_PROF_BUILD_B_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                build_a_calls = P78_PROF_BUILD_A_CALLS.load(Ordering::Relaxed),
+                build_b_calls = P78_PROF_BUILD_B_CALLS.load(Ordering::Relaxed),
+                "p78 breakdown (LARP_P78_PROFILE=1)"
+            );
+        }
+    }
+    r
+}
+
+extern "system" fn p78_hook_build_b(a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> u64 {
+    #[cfg(feature = "tracy")]
+    let _zone = larp_tracy::zone!("p78: build_b (TLAS)");
+    let prof = p78_profile_enabled();
+    let t0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let f: extern "system" fn(usize, usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(base + 0x0326_0DB0) };
+    let r = f(a1, a2, a3, a4, a5);
+    if prof {
+        let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
+        P78_PROF_BUILD_B_US.fetch_add(u64::from(dt), Ordering::Relaxed);
+        P78_PROF_BUILD_B_CALLS.fetch_add(1, Ordering::Relaxed);
+        let nb = unsafe { ((base + 0x0840_A4F4) as *const u32).read() };
+        let ni = unsafe { ((base + 0x0840_634C) as *const u32).read() };
+        P78_PROF_BUCKETS_TOTAL.fetch_add(u64::from(nb), Ordering::Relaxed);
+        P78_PROF_ITEMS_634C.fetch_add(u64::from(ni), Ordering::Relaxed);
+        let frames = P78_PROF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        if frames % 240 == 0 {
+            let n = frames as f64;
+            tracing::info!(
+                frames,
+                buckets_total = format_args!("{:.1}", P78_PROF_BUCKETS_TOTAL.load(Ordering::Relaxed) as f64 / n),
+                buckets_active = format_args!("{:.1}", P78_PROF_BUCKETS_ACTIVE.load(Ordering::Relaxed) as f64 / n),
+                items_634c = format_args!("{:.1}", P78_PROF_ITEMS_634C.load(Ordering::Relaxed) as f64 / n),
+                fn_3261fd0_ms = format_args!("{:.2}", P78_PROF_3261FD0_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                build_a_ms = format_args!("{:.2}", P78_PROF_BUILD_A_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                build_b_ms = format_args!("{:.2}", P78_PROF_BUILD_B_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                build_a_calls = P78_PROF_BUILD_A_CALLS.load(Ordering::Relaxed),
+                build_b_calls = P78_PROF_BUILD_B_CALLS.load(Ordering::Relaxed),
+                "p78 breakdown (LARP_P78_PROFILE=1)"
+            );
+        }
+    }
+    r
 }
 
 #[inline(never)]
@@ -2190,19 +2280,26 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             }
         }
 
-        #[cfg(feature = "tracy")]
-        {
+        if cfg!(feature = "tracy") || p78_profile_enabled() {
+            const P78_3261FD0_OLD: [u8; 5] = [0xE8, 0x15, 0x25, 0xB7, 0x01];
             const P78_BUILD_A_OLD: [u8; 5] = [0xE8, 0xD1, 0xEC, 0xB6, 0x01];
             const P78_BUILD_B_OLD: [u8; 5] = [0xE8, 0x90, 0xEB, 0xB6, 0x01];
+            if p78_profile_enabled() {
+                let _ = larp_loader::call_site(
+                    base + 0x016E_FAB6,
+                    &P78_3261FD0_OLD,
+                    p78_prof_3261fd0 as *const () as usize,
+                );
+            }
             let _ = larp_loader::call_site(
                 base + 0x016F_20DA,
                 &P78_BUILD_A_OLD,
-                p78_tracy_build_a as *const () as usize,
+                p78_hook_build_a as *const () as usize,
             );
             let _ = larp_loader::call_site(
                 base + 0x016F_221B,
                 &P78_BUILD_B_OLD,
-                p78_tracy_build_b as *const () as usize,
+                p78_hook_build_b as *const () as usize,
             );
         }
     }

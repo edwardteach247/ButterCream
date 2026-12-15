@@ -1070,14 +1070,26 @@ fn is_bulk_request(r: &Request) -> bool {
 }
 
 /// Whether bulk DirectStorage workers temporarily boost to `THREAD_PRIORITY_NORMAL`
-/// while `>= BURST_BOOST_PENDING` reads back up during area loads (`17-revive 9eb20e8`;
-/// `LARP_DSTORAGE_BOOST=0` disables).
-fn burst_boost_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_DSTORAGE_BOOST")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// while `>= BURST_BOOST_PENDING` reads back up during area loads.
+/// V3-2.7: disabled during active gameplay (`frame >= 180 && !holding_input()`) so
+/// bulk `libdeflate` workers never preempt recording threads (`LARP_DSTORAGE_BOOST=1`
+/// forces always-on, `=0` disables even during boot).
+fn burst_boost_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_DSTORAGE_BOOST").ok().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => 0,
+        Some("1" | "on" | "true" | "yes" | "always") => 2,
+        _ => 1, // boot/load-screen only (default)
     })
+}
+
+#[inline(always)]
+fn burst_boost_enabled() -> bool {
+    match burst_boost_mode() {
+        0 => false,
+        2 => true,
+        _ => larp_gpu::pipeline::holding_input() || larp_gpu::frame::current() < 180,
+    }
 }
 
 /// Best-effort `PrefetchVirtualMemory` read-ahead of the next queued file read.
@@ -1171,7 +1183,6 @@ fn batch_needs_archive_read(request: &Request, into: Option<&Destination>) -> bo
 fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
     let mut is_below_normal = false;
     let mut burst_boosted = false;
-    let boost_on = burst_boost_enabled();
     let do_prefetch = prefetch_enabled();
     let use_ioring = ioring::enabled();
     let max_batch = if fast_only { WORK_BATCH_FAST } else { WORK_BATCH_BULK };
@@ -1250,11 +1261,15 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
             } else {
                 None
             };
-            if drop_in_play && boost_on {
-                let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
-                if pending >= BURST_BOOST_PENDING {
-                    burst_boosted = true;
-                } else if pending == 0 {
+            if drop_in_play {
+                if burst_boost_enabled() {
+                    let pending: usize = lanes.lanes.values().map(|l| l.reads.len()).sum();
+                    if pending >= BURST_BOOST_PENDING {
+                        burst_boosted = true;
+                    } else if pending == 0 {
+                        burst_boosted = false;
+                    }
+                } else {
                     burst_boosted = false;
                 }
             }

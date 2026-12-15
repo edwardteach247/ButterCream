@@ -12,8 +12,9 @@
 //!   redundant 32-bit `DIV`s per deferred handle in the batch flush and adds
 //!   `spin_loop()` backoff.
 
+use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -30,7 +31,6 @@ const STREAM_SLOT_ALLOC_RVA: usize = 0x4f9_7130;
 const STREAM_SLOT_INIT_A_RVA: usize = 0x129_d500;
 const STREAM_SLOT_INIT_B_RVA: usize = 0x3e0_a650;
 const STREAM_SLOTS_GROW_RVA: usize = 0x5db_eec0;
-const ENGINE_ALLOC_RVA: usize = 0x4d9_c140;
 const ENGINE_FREE_RVA: usize = 0x4d9_c130;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
@@ -95,7 +95,6 @@ type StreamSlotInitAFn =
     unsafe extern "win64" fn(*mut u8, u32, usize, u32, u32, u32, u64, u32);
 type StreamSlotInitBFn = unsafe extern "win64" fn(*mut u8, u32, u32, u32);
 type StreamSlotsGrowFn = unsafe extern "win64" fn(u32);
-type EngineAllocFn = unsafe extern "win64" fn(u32, usize) -> *mut u32;
 type EngineFreeFn = unsafe extern "win64" fn(*mut u32);
 
 /// Replacement for `STREAM_FindOrCreateResourceSlot` (`+0x165d4b0`, 2,130 xrefs):
@@ -252,7 +251,33 @@ unsafe fn release_gc_handle_immediate(mgr: *mut u8, handle: u32) {
     }
 }
 
+#[repr(align(64))]
+struct ShardedGcQueue {
+    inner: Mutex<Vec<(usize, u32)>>,
+}
+
+impl ShardedGcQueue {
+    const fn new() -> Self {
+        Self { inner: Mutex::new(Vec::new()) }
+    }
+}
+
+const GC_SHARDS: usize = 16;
+static DEFERRED_GC_SHARDS: [ShardedGcQueue; GC_SHARDS] =
+    [const { ShardedGcQueue::new() }; GC_SHARDS];
+static DEFERRED_GC_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static NEXT_GC_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static TLS_GC_SHARD: usize = NEXT_GC_SHARD.fetch_add(1, Relaxed) & (GC_SHARDS - 1);
+}
+
 /// Replacement for `SCR_ReleaseGcHandle` (`+0x0c18c80`, 91 xrefs).
+///
+/// For `defer != 0`, enqueues into a 16-way sharded host buffer instead of
+/// taking the single global `mgr + 0x140` critical section and doing two TLS
+/// allocator scope swaps per handle (`V3-2.6`); drained by
+/// [`recomp_scr_flush_deferred_gc_handles`].
 pub extern "win64" fn recomp_scr_release_gc_handle(mgr: *mut u8, handle: u32, defer: u8) {
     if (handle as i32) >= 0 {
         return;
@@ -262,55 +287,10 @@ pub extern "win64" fn recomp_scr_release_gc_handle(mgr: *mut u8, handle: u32, de
         unsafe { release_gc_handle_immediate(mgr, handle) };
         return;
     }
-
-    let base = IMAGE_BASE.load(Relaxed);
-    // SAFETY: verified instruction-by-instruction against `+0x0c18c9a..0x0c18e82`.
-    unsafe {
-        let mut saved_alloc = 0usize;
-        super::alloc::recomp_push_scoped_mem_type_heap(&mut saved_alloc, 0);
-        let cs = mgr.add(0x140);
-        super::sync::recomp_critical_section_lock(cs);
-
-        let cap_ptr = mgr.add(0x160) as *mut u32;
-        let len_ptr = mgr.add(0x164) as *mut u32;
-        let buf_ptr = mgr.add(0x168) as *mut *mut u32;
-        let inline_buf = mgr.add(0x170) as *mut u32;
-
-        let mut len = len_ptr.read();
-        let cap = cap_ptr.read();
-        let buf = if len == cap {
-            let delta = if len >= 2 { len >> 1 } else { 1 };
-            let new_cap = len.wrapping_add(delta);
-            let new_buf = if new_cap <= 0x10 {
-                inline_buf
-            } else {
-                let alloc_fn: EngineAllocFn = std::mem::transmute(base + ENGINE_ALLOC_RVA);
-                let p = alloc_fn(4, (new_cap as usize) << 2);
-                len = len_ptr.read();
-                p
-            };
-            let old_buf = buf_ptr.read();
-            if len != 0 {
-                std::ptr::copy_nonoverlapping(old_buf, new_buf, len as usize);
-            }
-            if !old_buf.is_null() && old_buf != inline_buf {
-                let free_fn: EngineFreeFn = std::mem::transmute(base + ENGINE_FREE_RVA);
-                free_fn(old_buf);
-            }
-            buf_ptr.write(new_buf);
-            cap_ptr.write(new_cap);
-            len = len_ptr.read();
-            new_buf
-        } else {
-            buf_ptr.read()
-        };
-
-        len_ptr.write(len.wrapping_add(1));
-        buf.add(len as usize).write(handle);
-
-        super::sync::recomp_critical_section_unlock(cs);
-        super::alloc::recomp_set_tls_allocator(saved_alloc);
-    }
+    let shard = TLS_GC_SHARD.with(|&s| s);
+    let mut q = DEFERRED_GC_SHARDS[shard].inner.lock().unwrap_or_else(|e| e.into_inner());
+    q.push((mgr as usize, handle));
+    DEFERRED_GC_NONEMPTY.store(true, Release);
 }
 
 /// Replacement for `SCR_FlushDeferredGcHandles` (`+0x095df10`, 3 xrefs).
@@ -360,7 +340,8 @@ pub extern "win64" fn recomp_scr_flush_deferred_gc_handles(mgr: *mut u8) {
             }
         }
 
-        // 2. Release deferred handles `[mgr + 0x168]` (count at `[mgr + 0x164]`).
+        // 2. Release deferred handles `[mgr + 0x168]` (count at `[mgr + 0x164]`)
+        //    plus any handles queued in our 16-way sharded lock-free-of-CS buffer.
         let rel_len_ptr = mgr.add(0x164) as *mut u32;
         let rel_buf_ptr = mgr.add(0x168) as *mut *mut u32;
         if rel_len_ptr.read() != 0 {
@@ -371,6 +352,37 @@ pub extern "win64" fn recomp_scr_flush_deferred_gc_handles(mgr: *mut u8) {
                     release_gc_handle_immediate(mgr, h);
                 }
                 i = i.wrapping_add(1);
+            }
+        }
+        if DEFERRED_GC_NONEMPTY.load(Acquire) {
+            let target_mgr = mgr as usize;
+            let mut any_left = false;
+            for shard in &DEFERRED_GC_SHARDS {
+                let mut drained: Vec<u32> = Vec::new();
+                {
+                    let mut q = shard.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if !q.is_empty() {
+                        q.retain(|&(m, h)| {
+                            if m == target_mgr {
+                                drained.push(h);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !q.is_empty() {
+                            any_left = true;
+                        }
+                    }
+                }
+                for h in drained {
+                    if (h as i32) < 0 {
+                        release_gc_handle_immediate(mgr, h);
+                    }
+                }
+            }
+            if !any_left {
+                DEFERRED_GC_NONEMPTY.store(false, Release);
             }
         }
 

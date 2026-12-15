@@ -156,16 +156,16 @@ impl Budget {
             Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
-            // Wave B.1 + C.2 (Wall V2-2): empirical A/B on 8C/16T (7700X) proved 8 recording
-            // workers wins ALL 3 regimes cleanly vs 5 (`NullExec v2` 64.3 -> 69.5 +8.1%,
-            // `maxfps` Pan360 50.1 -> 53.2 +6.2%, `1440p` Pan360 34.3 -> 35.7 +4.1%);
-            // Wave C.2 widened `context_slots` & inline `track_slots` to 16 slots so
-            // >= 24T CPUs (12C/16C X3D & Core Ultra) scale cleanly to 10 recording workers.
+            // Wave B.1 + C.2 + V3-2.7: 8C/16T (7700X) keeps optimal 8 recording workers;
+            // >= 24T scales to 12 and >= 32T (16C/32T X3D) scales to 14 recording workers
+            // (with workers 8..14 spilled onto CCD1 via `recordside.rs` and collision-free
+            // `[21..=25, 40..=44]` index bytes).
             Pool::Recording => match logical {
                 0..=11 => 5,
                 12..=15 => 6,
                 16..=23 => 8,
-                _ => 10,
+                24..=31 => 12,
+                _ => 14,
             },
         }
     }

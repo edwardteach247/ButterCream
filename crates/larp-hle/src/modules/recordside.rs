@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
@@ -83,15 +84,20 @@ fn dual_ccd_split_enabled() -> bool {
     })
 }
 
-/// Pure role-to-CCD mask mapper for dual-CCD X3D / Ryzen 9 CPUs (Wave C.2 Wall V2-2):
-/// - CCD0 (3D V-Cache / Render CCD): `Main`, `Render`, `Recorder`, `Submit`, `Relay`
-/// - CCD1 (Secondary / Frequency CCD): `Pool0`, `Pool1`, `Pool3`, `PoolLow`, `Lander`, `Helper`
+/// Pure role-to-CCD mask mapper for dual-CCD X3D / Ryzen 9 CPUs (Wave C.2 + V3-2.7):
+/// - CCD0 (3D V-Cache / Render CCD): `Main`, `Render`, `Recorder` (workers 0..7), `Submit`, `Relay`
+/// - CCD1 (Secondary / Frequency CCD): `RecorderCcd1` (workers 8..15 — avoids CCD0 cramming on 16C/32T!),
+///   `Pool0`, `Pool1`, `Pool3`, `PoolLow`, `Lander`, `Helper`
 fn dual_ccd_role_mask(class: Class, ccd0: u64, ccd1: u64) -> Option<usize> {
     match class {
         Class::Main | Class::Render | Class::Recorder | Class::Submit | Class::Relay => Some(ccd0 as usize),
-        Class::Pool0 | Class::Pool1 | Class::Pool3 | Class::PoolLow | Class::Lander | Class::Helper => {
-            Some(ccd1 as usize)
-        }
+        Class::RecorderCcd1
+        | Class::Pool0
+        | Class::Pool1
+        | Class::Pool3
+        | Class::PoolLow
+        | Class::Lander
+        | Class::Helper => Some(ccd1 as usize),
         Class::Other => None,
     }
 }
@@ -149,6 +155,8 @@ pub(super) enum Class {
     Main,
     Render,
     Recorder,
+    /// Recording workers `8..15` spilled onto CCD1 on dual-CCD X3D CPUs (`V3-2.7`).
+    RecorderCcd1,
     Submit,
     Pool0,
     Pool1,
@@ -172,7 +180,9 @@ impl Class {
             .ok()
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("wide"));
         match self {
-            Class::Render | Class::Recorder | Class::Submit | Class::Relay | Class::Lander => Some(sets.record as usize),
+            Class::Render | Class::Recorder | Class::RecorderCcd1 | Class::Submit | Class::Relay | Class::Lander => {
+                Some(sets.record as usize)
+            }
             Class::Pool0 | Class::Pool1 if wide => Some(sets.rest_slow as usize),
             Class::Pool0 | Class::Pool1 | Class::Helper => Some(sets.rest as usize),
             Class::Pool3 | Class::PoolLow => Some(sets.rest_slow as usize),
@@ -183,7 +193,7 @@ impl Class {
     fn priority_boost(self) -> Option<i32> {
         // Explicit `LARP_RECORD_SIDE=1` raises Render/Recorder above NORMAL job pools
         // (HIGHEST=2 when raw title priorities are enabled, ABOVE_NORMAL=1 under BC's reshaping).
-        if !matches!(self, Class::Render | Class::Recorder) || mode() != Mode::Full {
+        if !matches!(self, Class::Render | Class::Recorder | Class::RecorderCcd1) || mode() != Mode::Full {
             return None;
         }
         let raw = std::env::var_os("LARP_TITLE_PRIORITIES").is_some_and(|v| v == "0");
@@ -229,9 +239,13 @@ pub(super) fn title_class(start: usize, parameter: usize) -> Class {
     let Some(entry) = read_usize(parameter) else {
         return Class::Other;
     };
+    static RECORDER_ORDINAL: AtomicUsize = AtomicUsize::new(0);
     match entry.wrapping_sub(base) {
         RENDER => Class::Render,
-        RECORDER => Class::Recorder,
+        RECORDER => {
+            let ord = RECORDER_ORDINAL.fetch_add(1, Ordering::Relaxed);
+            if ord >= 8 { Class::RecorderCcd1 } else { Class::Recorder }
+        }
         SUBMIT => Class::Submit,
         JOB_WORKER => {
             let pool = read_usize(parameter + 8)
@@ -318,8 +332,8 @@ mod tests {
         for c in [Class::Main, Class::Render, Class::Recorder, Class::Submit, Class::Relay] {
             assert_eq!(dual_ccd_role_mask(c, ccd0, ccd1), Some(ccd0 as usize), "{c:?}");
         }
-        // Background / job pools / landers offload to frequency CCD1.
-        for c in [Class::Pool0, Class::Pool1, Class::Pool3, Class::PoolLow, Class::Lander, Class::Helper] {
+        // Background / job pools / landers / overflow recording workers 8..15 offload to frequency CCD1.
+        for c in [Class::RecorderCcd1, Class::Pool0, Class::Pool1, Class::Pool3, Class::PoolLow, Class::Lander, Class::Helper] {
             assert_eq!(dual_ccd_role_mask(c, ccd0, ccd1), Some(ccd1 as usize), "{c:?}");
         }
         // Single-CCD 7700X (1 L3 domain) must NOT trigger dual-CCD splitting.
