@@ -725,18 +725,18 @@ fn launch(
             for src in 0..2 {
                 let target = wait_vals[src];
                 if target > 0 && target > q.waited_src[src].load(Ordering::Acquire) {
-                    q.queue.Wait(&fences[src], target)?;
+                    crate::host::queue_wait(&q.queue, &fences[src], target)?;
                     q.waited_src[src].fetch_max(target, Ordering::AcqRel);
                 }
             }
             if let Some((tf, tv)) = rt_tiles
                 && let Some(target) = rt_tiles_wait_target(Some(tv), q.waited_rt_tiles.load(Ordering::Acquire))
             {
-                q.queue.Wait(tf, target)?;
+                crate::host::queue_wait(&q.queue, tf, target)?;
                 q.waited_rt_tiles.fetch_max(target, Ordering::AcqRel);
             }
-            q.queue.ExecuteCommandLists(&[Some(list.list.clone().into())]);
-            q.queue.Signal(&q.fence, *value + 1)
+            crate::host::queue_execute(&q.queue, &[Some(list.list.clone().into())]);
+            crate::host::queue_signal(&q.queue, &q.fence, *value + 1)
         }
     })();
     if let Err(e) = sent {
