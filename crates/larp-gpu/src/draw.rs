@@ -7725,12 +7725,67 @@ impl State {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn grow_table_slots(slots: &mut Vec<SlotTable>, min_len: usize) {
+        slots.resize_with(min_len, SlotTable::default);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn swap_table_alt_layout(
+        at: &mut SlotTable,
+        built_pool: &mut Vec<Box<Built>>,
+        built_pool_bytes: &mut usize,
+        layout: u64,
+    ) {
+        let prev_layout = at.built.layout;
+        if let Some(hit_idx) = Self::find_alt_layout(&at.alt_layouts, layout) {
+            if let Some(hit) = at.alts[hit_idx].as_mut() {
+                std::mem::swap(&mut at.built, hit);
+                at.alt_layouts[hit_idx] = prev_layout;
+                at.alt_dirty_mask |= 1u8 << hit_idx;
+            }
+        } else if (at.alt_len as usize) < SLOT_TABLE_ALTS {
+            let empty_idx = at.alt_len as usize;
+            at.alt_len += 1;
+            let fresh = built_pool
+                .pop()
+                .map(|b| {
+                    let sz = std::mem::size_of::<Built>() + b.retained_bytes();
+                    *built_pool_bytes = built_pool_bytes.saturating_sub(sz);
+                    b
+                })
+                .unwrap_or_default();
+            let prev = std::mem::replace(&mut at.built, fresh);
+            at.alts[empty_idx] = Some(prev);
+            at.alt_layouts[empty_idx] = prev_layout;
+            at.alt_dirty_mask |= 1u8 << empty_idx;
+        } else {
+            let victim_idx = (at.alt_cursor as usize) & (SLOT_TABLE_ALTS - 1);
+            at.alt_cursor = at.alt_cursor.wrapping_add(1);
+            if let Some(victim) = at.alts[victim_idx].as_mut() {
+                victim.made = false;
+                victim.prior = false;
+                std::mem::swap(&mut at.built, victim);
+                at.alt_layouts[victim_idx] = prev_layout;
+                at.alt_dirty_mask |= 1u8 << victim_idx;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_root_table_grow(roots: &mut Vec<Root>, slot: u32, handle: u64) {
+        set(roots, slot, Root::Table(handle));
+    }
+
+    #[inline(always)]
     fn apply_table_binding(&mut self, c: usize, compute: bool, slot: u32, handle: u64, layout: Option<u64>) -> bool {
         let slots = &mut self.table_slots[c];
         let s = slot as usize;
         if slots.len() <= s {
-            slots.resize_with(s + 1, SlotTable::default);
+            Self::grow_table_slots(slots, s + 1);
         }
         let at = &mut slots[s];
         let mut mutated = false;
@@ -7740,40 +7795,7 @@ impl State {
             at.cached_bytes = usize::MAX;
             let live_built = at.built.made || at.built.prior;
             if live_built && at.built.layout != 0 && layout != 0 && at.built.layout != layout {
-                let prev_layout = at.built.layout;
-                if let Some(hit_idx) = Self::find_alt_layout(&at.alt_layouts, layout) {
-                    if let Some(hit) = at.alts[hit_idx].as_mut() {
-                        std::mem::swap(&mut at.built, hit);
-                        at.alt_layouts[hit_idx] = prev_layout;
-                        at.alt_dirty_mask |= 1u8 << hit_idx;
-                    }
-                } else if (at.alt_len as usize) < SLOT_TABLE_ALTS {
-                    let empty_idx = at.alt_len as usize;
-                    at.alt_len += 1;
-                    let fresh = self
-                        .built_pool
-                        .pop()
-                        .map(|b| {
-                            let sz = std::mem::size_of::<Built>() + b.retained_bytes();
-                            self.built_pool_bytes = self.built_pool_bytes.saturating_sub(sz);
-                            b
-                        })
-                        .unwrap_or_default();
-                    let prev = std::mem::replace(&mut at.built, fresh);
-                    at.alts[empty_idx] = Some(prev);
-                    at.alt_layouts[empty_idx] = prev_layout;
-                    at.alt_dirty_mask |= 1u8 << empty_idx;
-                } else {
-                    let victim_idx = (at.alt_cursor as usize) & (SLOT_TABLE_ALTS - 1);
-                    at.alt_cursor = at.alt_cursor.wrapping_add(1);
-                    if let Some(victim) = at.alts[victim_idx].as_mut() {
-                        victim.made = false;
-                        victim.prior = false;
-                        std::mem::swap(&mut at.built, victim);
-                        at.alt_layouts[victim_idx] = prev_layout;
-                        at.alt_dirty_mask |= 1u8 << victim_idx;
-                    }
-                }
+                Self::swap_table_alt_layout(at, &mut self.built_pool, &mut self.built_pool_bytes, layout);
             }
             // Preserve `prior` across consecutive fills of the same slot before a draw
             // so double-fills still hit incremental carry builds instead of cold rebuilds.
@@ -7787,13 +7809,15 @@ impl State {
             // persistent table binds; `at.built` is only ever read for `Described::Transient`.
             (at.table, at.described) = (handle, crate::tablefill::unfilled(handle));
         }
-        let roots = self.roots(compute);
-        if !matches!(roots.get(s), Some(Root::Table(prev)) if *prev == handle) {
+        let roots = if compute { &mut self.compute } else { &mut self.graphics };
+        if let Some(existing) = roots.get_mut(s) {
+            if !matches!(*existing, Root::Table(prev) if prev == handle) {
+                mutated = true;
+                *existing = Root::Table(handle);
+            }
+        } else {
             mutated = true;
-            set(roots, slot, Root::Table(handle));
-        }
-        if mutated {
-            self.mdei_table_dirty_mask[c] |= if slot < 64 { 1u64 << slot } else { u64::MAX };
+            Self::set_root_table_grow(roots, slot, handle);
         }
         mutated
     }
@@ -7801,6 +7825,7 @@ impl State {
     pub(crate) fn set_table_with_layout(&mut self, compute: bool, slot: u32, handle: u64, layout: Option<u64>) {
         let c = usize::from(compute);
         if self.apply_table_binding(c, compute, slot, handle, layout) {
+            self.mdei_table_dirty_mask[c] |= if slot < 64 { 1u64 << slot } else { u64::MAX };
             self.table_gen[c] = self.table_gen[c].wrapping_add(1);
             if !compute {
                 self.bump_draw_state();
@@ -7813,7 +7838,7 @@ impl State {
     /// denotes a freshly filled transient table with that layout.
     pub(crate) fn set_tables_batch(&mut self, compute: bool, entries: &[crate::list::DirectTableEntry]) {
         let c = usize::from(compute);
-        let mut any_mutated = false;
+        let mut dirty_mask = 0u64;
         let mut filled = 0u64;
         for entry in entries {
             let layout = if entry.layout != 0 {
@@ -7822,12 +7847,15 @@ impl State {
             } else {
                 None
             };
-            any_mutated |= self.apply_table_binding(c, compute, entry.slot, entry.handle, layout);
+            if self.apply_table_binding(c, compute, entry.slot, entry.handle, layout) {
+                dirty_mask |= if entry.slot < 64 { 1u64 << entry.slot } else { u64::MAX };
+            }
         }
         if filled != 0 {
             crate::tablefill::add(crate::tablefill::N::Fills, filled);
         }
-        if any_mutated {
+        if dirty_mask != 0 {
+            self.mdei_table_dirty_mask[c] |= dirty_mask;
             self.table_gen[c] = self.table_gen[c].wrapping_add(1);
             if !compute {
                 self.bump_draw_state();

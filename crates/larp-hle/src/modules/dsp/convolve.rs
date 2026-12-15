@@ -1423,6 +1423,88 @@ unsafe fn mac_tiled_avx(
     }
 }
 
+/// Scoped RAII guard enabling x86-64 MXCSR Flush-To-Zero (FTZ, bit 15) and
+/// Denormals-Are-Zero (DAZ, bit 6) strictly inside FMA audio convolution MAC
+/// kernels so decaying reverb tails (`< 1e-38`, >600 dB below 24-bit PCM)
+/// never trigger ~100-cycle Zen 4 subnormal microcode assist traps (`CPI = 8.93`).
+#[cfg(target_arch = "x86_64")]
+struct FtzDazGuard(u32);
+
+#[cfg(target_arch = "x86_64")]
+impl FtzDazGuard {
+    const FTZ_DAZ: u32 = 0x8040;
+
+    #[inline(always)]
+    unsafe fn enter() -> Self {
+        let mut prev = 0u32;
+        // SAFETY: `stmxcsr`/`ldmxcsr` are standard SSE/x86-64 instructions; omitting
+        // `pure`/`nomem` ensures LLVM never hoists FP ops across the MXCSR boundary.
+        unsafe {
+            core::arch::asm!("stmxcsr [{}]", in(reg) &mut prev, options(nostack, preserves_flags));
+            if (prev & Self::FTZ_DAZ) != Self::FTZ_DAZ {
+                let next = prev | Self::FTZ_DAZ;
+                core::arch::asm!("ldmxcsr [{}]", in(reg) &next, options(nostack, preserves_flags));
+            }
+        }
+        Self(prev)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Drop for FtzDazGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if (self.0 & Self::FTZ_DAZ) != Self::FTZ_DAZ {
+            let prev = self.0;
+            // SAFETY: restores exact caller MXCSR state.
+            unsafe {
+                core::arch::asm!("ldmxcsr [{}]", in(reg) &prev, options(nostack, preserves_flags));
+            }
+        }
+    }
+}
+
+/// 64-byte-aligned 16-float cache line backing `h_tiled`, `x_re`, `x_im` so
+/// AVX-512F `_mm512_load_ps` never splits a 64-byte cache line.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct AlignedLine([f32; 16]);
+
+struct AlignedF32Buf {
+    lines: Vec<AlignedLine>,
+    len: usize,
+}
+
+impl AlignedF32Buf {
+    fn zeroed(len: usize) -> Self {
+        let n_lines = len.div_ceil(16);
+        Self {
+            lines: vec![AlignedLine([0.0; 16]); n_lines],
+            len,
+        }
+    }
+}
+
+impl std::ops::Deref for AlignedF32Buf {
+    type Target = [f32];
+    #[inline(always)]
+    fn deref(&self) -> &[f32] {
+        // SAFETY: `lines` has `>= len` contiguous initialized `f32` elements.
+        unsafe { std::slice::from_raw_parts(self.lines.as_ptr().cast::<f32>(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedF32Buf {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        // SAFETY: `lines` has `>= len` contiguous initialized `f32` elements.
+        unsafe { std::slice::from_raw_parts_mut(self.lines.as_mut_ptr().cast::<f32>(), self.len) }
+    }
+}
+
+#[repr(C, align(64))]
+struct AlignedHalfFft([std::mem::MaybeUninit<f32>; MAX_HALF_FFT]);
+
 /// Bin-tiled fused AVX+FMA complex MAC: keeps 16 bins (`ar0/ai0/ar1/ai1`) in YMM
 /// registers across all active partitions, eliminating intermediate `yr/yi` loads/stores.
 #[cfg(target_arch = "x86_64")]
@@ -1445,6 +1527,7 @@ unsafe fn mac_tiled_avx_fma(
         zero_f32(yi);
         return;
     }
+    let _ftz = unsafe { FtzDazGuard::enter() };
 
     let hr_base = h_re.as_ptr();
     let hi_base = h_im.as_ptr();
@@ -1548,6 +1631,7 @@ unsafe fn mac_tiled_avx512_fma(
         zero_f32(yi);
         return;
     }
+    let _ftz = unsafe { FtzDazGuard::enter() };
 
     let ht_base = h_tiled.as_ptr();
     let tile_stride = parts * 128;
@@ -1555,6 +1639,11 @@ unsafe fn mac_tiled_avx512_fma(
     let xi_base = x_im.as_ptr();
     let sr = yr.as_mut_ptr();
     let si = yi.as_mut_ptr();
+    debug_assert_eq!(ht_base as usize & 63, 0);
+    debug_assert_eq!(xr_base as usize & 63, 0);
+    debug_assert_eq!(xi_base as usize & 63, 0);
+    debug_assert_eq!(sr as usize & 63, 0);
+    debug_assert_eq!(si as usize & 63, 0);
     let (_, x_first, ht_first) = pairs[0];
     let rest = &pairs[1..];
     let rest_len = rest.len();
@@ -1568,87 +1657,88 @@ unsafe fn mac_tiled_avx512_fma(
             let xi_k = xi_base.add(k);
 
             let h0 = ht_tile.add(ht_first);
-            let hr0 = _mm512_loadu_ps(h0);
-            let hi0 = _mm512_loadu_ps(h0.add(64));
-            let xr0 = _mm512_loadu_ps(xr_k.add(x_first));
-            let xi0 = _mm512_loadu_ps(xi_k.add(x_first));
+            let hr0 = _mm512_load_ps(h0);
+            let hi0 = _mm512_load_ps(h0.add(64));
+            let xr0 = _mm512_load_ps(xr_k.add(x_first));
+            let xi0 = _mm512_load_ps(xi_k.add(x_first));
             let mut ar0_p = _mm512_mul_ps(xr0, hr0);
             let mut ar0_n = _mm512_mul_ps(xi0, hi0);
             let mut ai0_p = _mm512_mul_ps(xr0, hi0);
             let mut ai0_n = _mm512_mul_ps(xi0, hr0);
 
-            let hr1 = _mm512_loadu_ps(h0.add(16));
-            let hi1 = _mm512_loadu_ps(h0.add(80));
-            let xr1 = _mm512_loadu_ps(xr_k.add(x_first + 16));
-            let xi1 = _mm512_loadu_ps(xi_k.add(x_first + 16));
+            let hr1 = _mm512_load_ps(h0.add(16));
+            let hi1 = _mm512_load_ps(h0.add(80));
+            let xr1 = _mm512_load_ps(xr_k.add(x_first + 16));
+            let xi1 = _mm512_load_ps(xi_k.add(x_first + 16));
             let mut ar1_p = _mm512_mul_ps(xr1, hr1);
             let mut ar1_n = _mm512_mul_ps(xi1, hi1);
             let mut ai1_p = _mm512_mul_ps(xr1, hi1);
             let mut ai1_n = _mm512_mul_ps(xi1, hr1);
 
-            let hr2 = _mm512_loadu_ps(h0.add(32));
-            let hi2 = _mm512_loadu_ps(h0.add(96));
-            let xr2 = _mm512_loadu_ps(xr_k.add(x_first + 32));
-            let xi2 = _mm512_loadu_ps(xi_k.add(x_first + 32));
+            let hr2 = _mm512_load_ps(h0.add(32));
+            let hi2 = _mm512_load_ps(h0.add(96));
+            let xr2 = _mm512_load_ps(xr_k.add(x_first + 32));
+            let xi2 = _mm512_load_ps(xi_k.add(x_first + 32));
             let mut ar2_p = _mm512_mul_ps(xr2, hr2);
             let mut ar2_n = _mm512_mul_ps(xi2, hi2);
             let mut ai2_p = _mm512_mul_ps(xr2, hi2);
             let mut ai2_n = _mm512_mul_ps(xi2, hr2);
 
-            let hr3 = _mm512_loadu_ps(h0.add(48));
-            let hi3 = _mm512_loadu_ps(h0.add(112));
-            let xr3 = _mm512_loadu_ps(xr_k.add(x_first + 48));
-            let xi3 = _mm512_loadu_ps(xi_k.add(x_first + 48));
+            let hr3 = _mm512_load_ps(h0.add(48));
+            let hi3 = _mm512_load_ps(h0.add(112));
+            let xr3 = _mm512_load_ps(xr_k.add(x_first + 48));
+            let xi3 = _mm512_load_ps(xi_k.add(x_first + 48));
             let mut ar3_p = _mm512_mul_ps(xr3, hr3);
             let mut ar3_n = _mm512_mul_ps(xi3, hi3);
             let mut ai3_p = _mm512_mul_ps(xr3, hi3);
             let mut ai3_n = _mm512_mul_ps(xi3, hr3);
 
-            // 2x unrolled partition accumulation with 2-partition X lookahead prefetch.
+            // 2x unrolled partition accumulation with complete staggered 4-line X prefetch.
             let mut p = 0usize;
             while p + 2 <= rest_len {
-                if p + 2 < rest_len {
-                    let (_, xp_pf, _) = *rest.get_unchecked(p + 2);
-                    _mm_prefetch(xr_k.add(xp_pf).cast(), _MM_HINT_T0);
-                    _mm_prefetch(xi_k.add(xp_pf).cast(), _MM_HINT_T0);
-                    _mm_prefetch(xr_k.add(xp_pf + 32).cast(), _MM_HINT_T0);
-                    _mm_prefetch(xi_k.add(xp_pf + 32).cast(), _MM_HINT_T0);
-                }
                 for off in 0..2usize {
+                    if p + 2 < rest_len {
+                        let (_, xp_pf, _) = *rest.get_unchecked(p + 2);
+                        let line_base = off * 32;
+                        _mm_prefetch(xr_k.add(xp_pf + line_base).cast(), _MM_HINT_T0);
+                        _mm_prefetch(xi_k.add(xp_pf + line_base).cast(), _MM_HINT_T0);
+                        _mm_prefetch(xr_k.add(xp_pf + line_base + 16).cast(), _MM_HINT_T0);
+                        _mm_prefetch(xi_k.add(xp_pf + line_base + 16).cast(), _MM_HINT_T0);
+                    }
                     let (_, xp, htp) = *rest.get_unchecked(p + off);
                     let hp = ht_tile.add(htp);
 
-                    let hr0 = _mm512_loadu_ps(hp);
-                    let hi0 = _mm512_loadu_ps(hp.add(64));
-                    let xr0 = _mm512_loadu_ps(xr_k.add(xp));
-                    let xi0 = _mm512_loadu_ps(xi_k.add(xp));
+                    let hr0 = _mm512_load_ps(hp);
+                    let hi0 = _mm512_load_ps(hp.add(64));
+                    let xr0 = _mm512_load_ps(xr_k.add(xp));
+                    let xi0 = _mm512_load_ps(xi_k.add(xp));
                     ar0_p = _mm512_fmadd_ps(xr0, hr0, ar0_p);
                     ar0_n = _mm512_fmadd_ps(xi0, hi0, ar0_n);
                     ai0_p = _mm512_fmadd_ps(xr0, hi0, ai0_p);
                     ai0_n = _mm512_fmadd_ps(xi0, hr0, ai0_n);
 
-                    let hr1 = _mm512_loadu_ps(hp.add(16));
-                    let hi1 = _mm512_loadu_ps(hp.add(80));
-                    let xr1 = _mm512_loadu_ps(xr_k.add(xp + 16));
-                    let xi1 = _mm512_loadu_ps(xi_k.add(xp + 16));
+                    let hr1 = _mm512_load_ps(hp.add(16));
+                    let hi1 = _mm512_load_ps(hp.add(80));
+                    let xr1 = _mm512_load_ps(xr_k.add(xp + 16));
+                    let xi1 = _mm512_load_ps(xi_k.add(xp + 16));
                     ar1_p = _mm512_fmadd_ps(xr1, hr1, ar1_p);
                     ar1_n = _mm512_fmadd_ps(xi1, hi1, ar1_n);
                     ai1_p = _mm512_fmadd_ps(xr1, hi1, ai1_p);
                     ai1_n = _mm512_fmadd_ps(xi1, hr1, ai1_n);
 
-                    let hr2 = _mm512_loadu_ps(hp.add(32));
-                    let hi2 = _mm512_loadu_ps(hp.add(96));
-                    let xr2 = _mm512_loadu_ps(xr_k.add(xp + 32));
-                    let xi2 = _mm512_loadu_ps(xi_k.add(xp + 32));
+                    let hr2 = _mm512_load_ps(hp.add(32));
+                    let hi2 = _mm512_load_ps(hp.add(96));
+                    let xr2 = _mm512_load_ps(xr_k.add(xp + 32));
+                    let xi2 = _mm512_load_ps(xi_k.add(xp + 32));
                     ar2_p = _mm512_fmadd_ps(xr2, hr2, ar2_p);
                     ar2_n = _mm512_fmadd_ps(xi2, hi2, ar2_n);
                     ai2_p = _mm512_fmadd_ps(xr2, hi2, ai2_p);
                     ai2_n = _mm512_fmadd_ps(xi2, hr2, ai2_n);
 
-                    let hr3 = _mm512_loadu_ps(hp.add(48));
-                    let hi3 = _mm512_loadu_ps(hp.add(112));
-                    let xr3 = _mm512_loadu_ps(xr_k.add(xp + 48));
-                    let xi3 = _mm512_loadu_ps(xi_k.add(xp + 48));
+                    let hr3 = _mm512_load_ps(hp.add(48));
+                    let hi3 = _mm512_load_ps(hp.add(112));
+                    let xr3 = _mm512_load_ps(xr_k.add(xp + 48));
+                    let xi3 = _mm512_load_ps(xi_k.add(xp + 48));
                     ar3_p = _mm512_fmadd_ps(xr3, hr3, ar3_p);
                     ar3_n = _mm512_fmadd_ps(xi3, hi3, ar3_n);
                     ai3_p = _mm512_fmadd_ps(xr3, hi3, ai3_p);
@@ -1660,51 +1750,51 @@ unsafe fn mac_tiled_avx512_fma(
                 let (_, xp, htp) = *rest.get_unchecked(p);
                 let hp = ht_tile.add(htp);
 
-                let hr0 = _mm512_loadu_ps(hp);
-                let hi0 = _mm512_loadu_ps(hp.add(64));
-                let xr0 = _mm512_loadu_ps(xr_k.add(xp));
-                let xi0 = _mm512_loadu_ps(xi_k.add(xp));
+                let hr0 = _mm512_load_ps(hp);
+                let hi0 = _mm512_load_ps(hp.add(64));
+                let xr0 = _mm512_load_ps(xr_k.add(xp));
+                let xi0 = _mm512_load_ps(xi_k.add(xp));
                 ar0_p = _mm512_fmadd_ps(xr0, hr0, ar0_p);
                 ar0_n = _mm512_fmadd_ps(xi0, hi0, ar0_n);
                 ai0_p = _mm512_fmadd_ps(xr0, hi0, ai0_p);
                 ai0_n = _mm512_fmadd_ps(xi0, hr0, ai0_n);
 
-                let hr1 = _mm512_loadu_ps(hp.add(16));
-                let hi1 = _mm512_loadu_ps(hp.add(80));
-                let xr1 = _mm512_loadu_ps(xr_k.add(xp + 16));
-                let xi1 = _mm512_loadu_ps(xi_k.add(xp + 16));
+                let hr1 = _mm512_load_ps(hp.add(16));
+                let hi1 = _mm512_load_ps(hp.add(80));
+                let xr1 = _mm512_load_ps(xr_k.add(xp + 16));
+                let xi1 = _mm512_load_ps(xi_k.add(xp + 16));
                 ar1_p = _mm512_fmadd_ps(xr1, hr1, ar1_p);
                 ar1_n = _mm512_fmadd_ps(xi1, hi1, ar1_n);
                 ai1_p = _mm512_fmadd_ps(xr1, hi1, ai1_p);
                 ai1_n = _mm512_fmadd_ps(xi1, hr1, ai1_n);
 
-                let hr2 = _mm512_loadu_ps(hp.add(32));
-                let hi2 = _mm512_loadu_ps(hp.add(96));
-                let xr2 = _mm512_loadu_ps(xr_k.add(xp + 32));
-                let xi2 = _mm512_loadu_ps(xi_k.add(xp + 32));
+                let hr2 = _mm512_load_ps(hp.add(32));
+                let hi2 = _mm512_load_ps(hp.add(96));
+                let xr2 = _mm512_load_ps(xr_k.add(xp + 32));
+                let xi2 = _mm512_load_ps(xi_k.add(xp + 32));
                 ar2_p = _mm512_fmadd_ps(xr2, hr2, ar2_p);
                 ar2_n = _mm512_fmadd_ps(xi2, hi2, ar2_n);
                 ai2_p = _mm512_fmadd_ps(xr2, hi2, ai2_p);
                 ai2_n = _mm512_fmadd_ps(xi2, hr2, ai2_n);
 
-                let hr3 = _mm512_loadu_ps(hp.add(48));
-                let hi3 = _mm512_loadu_ps(hp.add(112));
-                let xr3 = _mm512_loadu_ps(xr_k.add(xp + 48));
-                let xi3 = _mm512_loadu_ps(xi_k.add(xp + 48));
+                let hr3 = _mm512_load_ps(hp.add(48));
+                let hi3 = _mm512_load_ps(hp.add(112));
+                let xr3 = _mm512_load_ps(xr_k.add(xp + 48));
+                let xi3 = _mm512_load_ps(xi_k.add(xp + 48));
                 ar3_p = _mm512_fmadd_ps(xr3, hr3, ar3_p);
                 ar3_n = _mm512_fmadd_ps(xi3, hi3, ar3_n);
                 ai3_p = _mm512_fmadd_ps(xr3, hi3, ai3_p);
                 ai3_n = _mm512_fmadd_ps(xi3, hr3, ai3_n);
             }
 
-            _mm512_storeu_ps(sr.add(k), _mm512_sub_ps(ar0_p, ar0_n));
-            _mm512_storeu_ps(si.add(k), _mm512_add_ps(ai0_p, ai0_n));
-            _mm512_storeu_ps(sr.add(k + 16), _mm512_sub_ps(ar1_p, ar1_n));
-            _mm512_storeu_ps(si.add(k + 16), _mm512_add_ps(ai1_p, ai1_n));
-            _mm512_storeu_ps(sr.add(k + 32), _mm512_sub_ps(ar2_p, ar2_n));
-            _mm512_storeu_ps(si.add(k + 32), _mm512_add_ps(ai2_p, ai2_n));
-            _mm512_storeu_ps(sr.add(k + 48), _mm512_sub_ps(ar3_p, ar3_n));
-            _mm512_storeu_ps(si.add(k + 48), _mm512_add_ps(ai3_p, ai3_n));
+            _mm512_store_ps(sr.add(k), _mm512_sub_ps(ar0_p, ar0_n));
+            _mm512_store_ps(si.add(k), _mm512_add_ps(ai0_p, ai0_n));
+            _mm512_store_ps(sr.add(k + 16), _mm512_sub_ps(ar1_p, ar1_n));
+            _mm512_store_ps(si.add(k + 16), _mm512_add_ps(ai1_p, ai1_n));
+            _mm512_store_ps(sr.add(k + 32), _mm512_sub_ps(ar2_p, ar2_n));
+            _mm512_store_ps(si.add(k + 32), _mm512_add_ps(ai2_p, ai2_n));
+            _mm512_store_ps(sr.add(k + 48), _mm512_sub_ps(ar3_p, ar3_n));
+            _mm512_store_ps(si.add(k + 48), _mm512_add_ps(ai3_p, ai3_n));
         }
         tile_idx += 1;
         k += 64;
@@ -1807,8 +1897,8 @@ pub(super) struct IrSpectrum {
     pub(super) valid_blocks: usize,
     h_re: Vec<f32>,
     h_im: Vec<f32>,
-    /// Tile-major `[tile][part][re_64, im_64]` layout for sequential AVX-512F MAC streaming.
-    h_tiled: Vec<f32>,
+    /// Tile-major `[tile][part][re_64, im_64]` 64B-aligned layout for sequential AVX-512F MAC streaming.
+    h_tiled: AlignedF32Buf,
     nonzero: Vec<bool>,
 }
 
@@ -1844,7 +1934,7 @@ impl IrSpectrum {
         let mut h_im = vec![0f32; parts * stride];
         let tiles = block / 64;
         let tile_stride = parts * 128;
-        let mut h_tiled = vec![0f32; tiles * tile_stride];
+        let mut h_tiled = AlignedF32Buf::zeroed(tiles * tile_stride);
         let mut nonzero = vec![false; parts];
         for k in 0..blocks {
             let win = &ir[k * fft_size..(k + 1) * fft_size];
@@ -1882,9 +1972,9 @@ impl IrSpectrum {
 /// One channel's partitioned frequency-domain convolution state.
 pub(super) struct Convolver {
     ir: Arc<IrSpectrum>,
-    /// The last `parts` input spectra, a ring (strided by `ir.stride`); `head` is the newest.
-    x_re: Vec<f32>,
-    x_im: Vec<f32>,
+    /// The last `parts` input spectra, a 64B-aligned ring (strided by `ir.stride`); `head` is the newest.
+    x_re: AlignedF32Buf,
+    x_im: AlignedF32Buf,
     inputs_nonzero: Vec<bool>,
     active_inputs: usize,
     active_pairs: Vec<(usize, usize, usize)>,
@@ -1897,8 +1987,8 @@ impl Convolver {
         let len = parts * ir.stride;
         Self {
             ir,
-            x_re: vec![0f32; len],
-            x_im: vec![0f32; len],
+            x_re: AlignedF32Buf::zeroed(len),
+            x_im: AlignedF32Buf::zeroed(len),
             inputs_nonzero: vec![false; parts],
             active_inputs: 0,
             active_pairs: Vec::with_capacity(parts),
@@ -2024,11 +2114,11 @@ impl Convolver {
             return;
         }
 
-        let mut yr_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
-        let mut yi_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
+        let mut yr_u = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
+        let mut yi_u = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
         // SAFETY: `mac_*` unconditionally initializes all `0..b` elements of `yr` and `yi`.
-        let yr = unsafe { std::slice::from_raw_parts_mut(yr_u.as_mut_ptr().cast::<f32>(), b) };
-        let yi = unsafe { std::slice::from_raw_parts_mut(yi_u.as_mut_ptr().cast::<f32>(), b) };
+        let yr = unsafe { std::slice::from_raw_parts_mut(yr_u.0.as_mut_ptr().cast::<f32>(), b) };
+        let yi = unsafe { std::slice::from_raw_parts_mut(yi_u.0.as_mut_ptr().cast::<f32>(), b) };
         #[cfg(target_arch = "x86_64")]
         let used_vector = if kernels.vector && b >= 8 {
             if kernels.fma {

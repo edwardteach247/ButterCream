@@ -812,14 +812,48 @@ unsafe fn emit_root_view(cmd_list: *mut u8, root_idx: u32, gpu_va: u64, vtable_o
 
 type GfxDirtySlotHelperFn = unsafe extern "win64" fn(*mut u8, usize, *const u8, usize) -> *const u8;
 
-/// Native Rust inlined replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
+#[cold]
+#[inline(never)]
+unsafe fn resolve_dirty_gfx_srv_cold(
+    base: usize,
+    ctx: *mut u8,
+    slot: usize,
+    view_ptr: *mut *const u8,
+    flag_val: u16,
+) -> *const u8 {
+    unsafe {
+        let helper: GfxDirtySlotHelperFn = std::mem::transmute(base + GFX_SRV_DIRTY_HELPER_RVA);
+        let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
+        *view_ptr = updated;
+        updated
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn resolve_dirty_gfx_cbv_cold(
+    base: usize,
+    ctx: *mut u8,
+    slot: usize,
+    view_ptr: *mut *const u8,
+    flag_val: u16,
+) -> *const u8 {
+    unsafe {
+        let helper: GfxDirtySlotHelperFn = std::mem::transmute(base + GFX_CBV_DIRTY_HELPER_RVA);
+        let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
+        *view_ptr = updated;
+        updated
+    }
+}
+
+/// Native Rust replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
 /// **Rank #5 exclusive guest hotspot** in Admin ETW C-MID!).
 ///
-/// Verified instruction-for-instruction against `0x144D9EFD0..0x144D9F1F0`: copies
-/// 32-byte SRV (`[layout+0x0B]`), UAV (`[layout+0x0D]`), and CBV (`[layout+0x0F]`)
-/// descriptors straight into the bump-allocated descriptor table with zero guest
-/// call/ret/`vzeroupper` round-trips on the fast path.
-#[inline(always)]
+/// Kept `#[inline(never)]` so `for i in 0..4` unrolling in
+/// `recomp_bind_gfx_descriptor_tables_alt` does not duplicate 4 copies across
+/// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined so the
+/// 3 descriptor-copy loops remain leaf-free with zero register spills.
+#[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
     ring_ctx: *mut u8,
@@ -846,11 +880,7 @@ unsafe fn fill_gfx_table_native(
                 let flag_val = *flag_ptr;
                 let view = if flag_val != 0 {
                     *flag_ptr = 0;
-                    let helper: GfxDirtySlotHelperFn =
-                        std::mem::transmute(base + GFX_SRV_DIRTY_HELPER_RVA);
-                    let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
-                    *view_ptr = updated;
-                    updated
+                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
                 } else {
                     *view_ptr
                 };
@@ -900,11 +930,7 @@ unsafe fn fill_gfx_table_native(
                 let flag_val = *flag_ptr;
                 let view = if flag_val != 0 {
                     *flag_ptr = 0;
-                    let helper: GfxDirtySlotHelperFn =
-                        std::mem::transmute(base + GFX_CBV_DIRTY_HELPER_RVA);
-                    let updated = helper(ctx, slot, *view_ptr, usize::from(flag_val));
-                    *view_ptr = updated;
-                    updated
+                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
                 } else {
                     *view_ptr
                 };
@@ -1025,7 +1051,7 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
 
             if use_bridge {
                 let fill: FillTableFn = std::mem::transmute(orig_fill);
-                let mut batch = [DirectTableEntry::default(); 4];
+                let mut batch = [std::mem::MaybeUninit::<DirectTableEntry>::uninit(); 4];
                 let mut batch_len = 0usize;
 
                 for i in 0..4usize {
@@ -1062,26 +1088,26 @@ unsafe fn bind_descriptor_tables_impl<const IS_COMPUTE: bool>(ctx: *mut u8, base
                         };
                         (ctx.add(cached_gpu_off + i * 8) as *mut u64).write(gpu_handle);
                         let ridx = *pipe.add(0x108 + i) as u32;
-                        batch[batch_len] = DirectTableEntry {
+                        batch[batch_len].write(DirectTableEntry {
                             slot: ridx,
                             _pad: 0,
                             handle: gpu_handle,
                             layout: layout_raw,
-                        };
+                        });
                         batch_len += 1;
                     } else if (dirty & (1u64 << 17)) != 0 {
-                        batch[batch_len] = DirectTableEntry {
+                        batch[batch_len].write(DirectTableEntry {
                             slot: root_idx as u32,
                             _pad: 0,
                             handle: cached,
                             layout: 0,
-                        };
+                        });
                         batch_len += 1;
                     }
                 }
                 if batch_len != 0 {
                     let f: SetRootTablesBatchFn = std::mem::transmute(batch_fn);
-                    f(cmd_list, batch.as_ptr(), batch_len);
+                    f(cmd_list, batch.as_ptr().cast::<DirectTableEntry>(), batch_len);
                 }
             } else {
                 for i in 0..4usize {
@@ -1323,6 +1349,97 @@ unsafe fn alloc_gfx_ring_slow_cold(ring_ctx: *mut u8, bytes: u32, stride: u32, b
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn bind_gfx_tables_fallback_cold(
+    ctx: *mut u8,
+    pipe: *const u8,
+    ring_ctx: *mut u8,
+    cmd_list: *mut u8,
+    dirty: u64,
+    base: usize,
+    stride: u32,
+    ring_base: u64,
+    gpu_offset: u64,
+    direct: bool,
+    force_rebind: bool,
+) {
+    unsafe {
+        let direct_table_addr = DIRECT_GFX_TABLE.load(Relaxed);
+        let fill: FillTableFn = std::mem::transmute(base + GFX_TABLE_FILL_RVA);
+
+        for i in 0..4usize {
+            let root_idx = *pipe.add(0x50 + i);
+            if root_idx == 0xff {
+                continue;
+            }
+            let table_dirty = ((dirty >> i) & 0x1011) != 0;
+            let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
+
+            if table_dirty || cached == 0 {
+                let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
+                let gpu_handle = if persistent != 0 {
+                    persistent
+                } else {
+                    let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
+                    let count = *(layout.add(8) as *const u16) as u32;
+                    if count == 0 {
+                        continue;
+                    }
+                    let bytes = count.wrapping_mul(stride);
+                    let mut cpu_ptr =
+                        super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
+                    if cpu_ptr.is_null() {
+                        cpu_ptr = alloc_gfx_ring_slow_cold(ring_ctx, bytes, stride, base);
+                    }
+                    fill(ring_ctx, layout, cpu_ptr);
+                    (cpu_ptr as u64).wrapping_add(gpu_offset)
+                };
+                (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
+                if direct {
+                    let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
+                    f(cmd_list, root_idx as u32, gpu_handle);
+                } else {
+                    emit_gfx_root_table_legacy(cmd_list, root_idx as u32, gpu_handle);
+                }
+            } else if force_rebind {
+                if direct {
+                    let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
+                    f(cmd_list, root_idx as u32, cached);
+                } else {
+                    emit_gfx_root_table_legacy(cmd_list, root_idx as u32, cached);
+                }
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn emit_gfx_root_views_legacy_loop(
+    ctx: *mut u8,
+    pipe: *const u8,
+    cmd_list: *mut u8,
+    mut count: u8,
+    rbase_off: usize,
+    count_off: usize,
+    va_base_off: usize,
+    vtable_off: usize,
+) {
+    unsafe {
+        let mut k = 0usize;
+        while k < count as usize {
+            let ridx = (*pipe.add(rbase_off) as usize + k) as u32;
+            let gpu_va = *(ctx.add(va_base_off + k * 8) as *const u64);
+            if emit_gfx_root_view_legacy(cmd_list, ridx, gpu_va, vtable_off) {
+                count = *pipe.add(count_off);
+            }
+            k += 1;
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: usize) {
     // SAFETY: verified instruction-for-instruction against `+0x0032130..+0x0032518`.
@@ -1338,9 +1455,9 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
         let direct = is_direct_larp_list(cmd_list);
 
         // 1. Bind up to 4 graphics root descriptor tables.
-        //    Direct tablefill bridge (Phase 16C): call pre-detour `+0x4d9efd0`
-        //    directly (bypassing `tablefill::NOTE` TLS) and flush all updated
-        //    tables into `larp-gpu` in one batched call.
+        //    Direct tablefill bridge (Phase 16C): call `fill_gfx_table_native`
+        //    (bypassing `tablefill::NOTE` TLS) and flush all updated tables
+        //    into `larp-gpu` in one batched call.
         let stride = *((base + DESC_STRIDE_RVA) as *const u32);
         let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
         let gpu_offset = *((base + DESC_GPU_OFFSET_RVA) as *const u64);
@@ -1350,7 +1467,7 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
         let force_rebind = (dirty & (1u64 << 16)) != 0;
 
         if use_bridge {
-            let mut batch = [DirectTableEntry::default(); 4];
+            let mut batch = [std::mem::MaybeUninit::<DirectTableEntry>::uninit(); 4];
             let mut batch_len = 0usize;
 
             for i in 0..4usize {
@@ -1382,80 +1499,46 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                         (cpu_ptr as u64, layout as u64)
                     };
                     (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
-                    batch[batch_len] = DirectTableEntry {
+                    batch[batch_len].write(DirectTableEntry {
                         slot: root_idx as u32,
                         _pad: 0,
                         handle: gpu_handle,
                         layout: layout_raw,
-                    };
+                    });
                     batch_len += 1;
                 } else if force_rebind {
-                    batch[batch_len] = DirectTableEntry {
+                    batch[batch_len].write(DirectTableEntry {
                         slot: root_idx as u32,
                         _pad: 0,
                         handle: cached,
                         layout: 0,
-                    };
+                    });
                     batch_len += 1;
                 }
             }
             if batch_len != 0 {
                 let f: SetRootTablesBatchFn = std::mem::transmute(batch_fn);
-                f(cmd_list, batch.as_ptr(), batch_len);
+                f(cmd_list, batch.as_ptr().cast::<DirectTableEntry>(), batch_len);
             }
         } else {
-            let direct_table_addr = DIRECT_GFX_TABLE.load(Relaxed);
-            let fill: FillTableFn = std::mem::transmute(base + GFX_TABLE_FILL_RVA);
-
-            for i in 0..4usize {
-                let root_idx = *pipe.add(0x50 + i);
-                if root_idx == 0xff {
-                    continue;
-                }
-                let table_dirty = ((dirty >> i) & 0x1011) != 0;
-                let cached = *(ctx.add(0x32180 + i * 8) as *const u64);
-
-                if table_dirty || cached == 0 {
-                    // Defer `persistent` & `layout` loads to dirty/uncached tables only.
-                    let persistent = *(ctx.add(0x32160 + i * 8) as *const u64);
-                    let gpu_handle = if persistent != 0 {
-                        persistent
-                    } else {
-                        let layout = *(pipe.add(0x30 + i * 8) as *const *const u8);
-                        let count = *(layout.add(8) as *const u16) as u32;
-                        if count == 0 {
-                            continue;
-                        }
-                        let bytes = count.wrapping_mul(stride);
-                        let mut cpu_ptr =
-                            super::ring::bump_alloc_fast_inner(ring_ctx, bytes, stride, ring_base);
-                        if cpu_ptr.is_null() {
-                            cpu_ptr = alloc_gfx_ring_slow_cold(ring_ctx, bytes, stride, base);
-                        }
-                        fill(ring_ctx, layout, cpu_ptr);
-                        (cpu_ptr as u64).wrapping_add(gpu_offset)
-                    };
-                    (ctx.add(0x32180 + i * 8) as *mut u64).write(gpu_handle);
-                    if direct {
-                        let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
-                        f(cmd_list, root_idx as u32, gpu_handle);
-                    } else {
-                        emit_gfx_root_table_legacy(cmd_list, root_idx as u32, gpu_handle);
-                    }
-                } else if force_rebind {
-                    if direct {
-                        let f: SetRootTableVtableFn = std::mem::transmute(direct_table_addr);
-                        f(cmd_list, root_idx as u32, cached);
-                    } else {
-                        emit_gfx_root_table_legacy(cmd_list, root_idx as u32, cached);
-                    }
-                }
-            }
+            bind_gfx_tables_fallback_cold(
+                ctx,
+                pipe,
+                ring_ctx,
+                cmd_list,
+                dirty,
+                base,
+                stride,
+                ring_base,
+                gpu_offset,
+                direct,
+                force_rebind,
+            );
         }
 
         // 2. Graphics root CBVs (bit 36 = 0x24).
         if (dirty & (1u64 << 36)) != 0 {
-            let mut count = *pipe.add(0x59);
+            let count = *pipe.add(0x59);
             if count != 0 {
                 if direct {
                     let f: SetRootViewVtableFn = std::mem::transmute(DIRECT_GFX_SRV.load(Relaxed));
@@ -1465,22 +1548,14 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                         f(cmd_list, rbase + k as u32, gpu_va);
                     }
                 } else {
-                    let mut k = 0usize;
-                    while k < count as usize {
-                        let ridx = (*pipe.add(0x58) as usize + k) as u32;
-                        let gpu_va = *(ctx.add(0xda40 + k * 8) as *const u64);
-                        if emit_gfx_root_view_legacy(cmd_list, ridx, gpu_va, 0x160) {
-                            count = *pipe.add(0x59);
-                        }
-                        k += 1;
-                    }
+                    emit_gfx_root_views_legacy_loop(ctx, pipe, cmd_list, count, 0x58, 0x59, 0xda40, 0x160);
                 }
             }
         }
 
         // 3. Graphics root SRVs (bit 37 = 0x25).
         if (dirty & (1u64 << 37)) != 0 {
-            let mut count = *pipe.add(0x5b);
+            let count = *pipe.add(0x5b);
             if count != 0 {
                 if direct {
                     let f: SetRootViewVtableFn = std::mem::transmute(DIRECT_GFX_UAV.load(Relaxed));
@@ -1490,15 +1565,7 @@ unsafe fn bind_gfx_descriptor_tables_alt_inner(ctx: *mut u8, dirty: u64, base: u
                         f(cmd_list, rbase + k as u32, gpu_va);
                     }
                 } else {
-                    let mut k = 0usize;
-                    while k < count as usize {
-                        let ridx = (*pipe.add(0x5a) as usize + k) as u32;
-                        let gpu_va = *(ctx.add(0xda80 + k * 8) as *const u64);
-                        if emit_gfx_root_view_legacy(cmd_list, ridx, gpu_va, 0x170) {
-                            count = *pipe.add(0x5b);
-                        }
-                        k += 1;
-                    }
+                    emit_gfx_root_views_legacy_loop(ctx, pipe, cmd_list, count, 0x5a, 0x5b, 0xda80, 0x170);
                 }
             }
         }

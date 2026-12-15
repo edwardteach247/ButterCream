@@ -1425,6 +1425,33 @@ impl AlignedShapeWords {
     }
 }
 
+/// Reconstructs `View::Placed(false, resource, desc)` from normalized 24 shape words
+/// (`resource[0..14]` + `desc[0..10]`) and 64-bit `address` on cold fallback paths.
+#[inline]
+pub(super) fn placed_srv_view_from_words(words24: &[u32; 24], address: u64) -> View {
+    let mut resource = [0u32; 14];
+    resource.copy_from_slice(&words24[..14]);
+    let desc = [
+        words24[14],
+        words24[15],
+        words24[16],
+        words24[17],
+        words24[18],
+        words24[19],
+        words24[20],
+        words24[21],
+        words24[22],
+        words24[23],
+        address as u32,
+        (address >> 32) as u32,
+        0,
+        0,
+        0,
+        0,
+    ];
+    View::Placed(false, resource, desc)
+}
+
 /// Exact same hash as [`shape_hash`], operating on a 32-byte-aligned
 /// [`AlignedShapeWords`] with zero unaligned loads.
 #[inline(always)]
@@ -2343,8 +2370,6 @@ impl Views {
 /// and zero misaligned loads on the ~95%+ hot hit path.
 #[inline(always)]
 fn words_for_placed_buffer_srv_aligned(
-    resource: &[u32; 14],
-    desc: &[u32; 16],
     words24: &AlignedShapeWords,
     address: u64,
 ) -> [u32; 2] {
@@ -2359,14 +2384,12 @@ fn words_for_placed_buffer_srv_aligned(
         }
         return placed_words(n, address);
     }
-    words_for_placed_buffer_srv_miss(resource, desc, words24, h, address)
+    words_for_placed_buffer_srv_miss(words24, h, address)
 }
 
 #[cold]
 #[inline(never)]
 fn words_for_placed_buffer_srv_miss(
-    resource: &[u32; 14],
-    desc: &[u32; 16],
     words24: &AlignedShapeWords,
     h: u64,
     address: u64,
@@ -2382,7 +2405,8 @@ fn words_for_placed_buffer_srv_miss(
                 }
                 Some(None) => {}
                 None => {
-                    if let Some(words) = named_words_cold(&shape, h, address, View::Placed(false, *resource, *desc)) {
+                    let view = placed_srv_view_from_words(&words24.0, address);
+                    if let Some(words) = named_words_cold(&shape, h, address, view) {
                         #[cfg(feature = "diagnostics")]
                         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return words;
@@ -2398,7 +2422,7 @@ fn words_for_placed_buffer_srv_miss(
     VIEWS
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(View::Placed(false, *resource, *desc))
+        .entry(placed_srv_view_from_words(&words24.0, address))
 }
 
 /// Record words for an already-normalized placed view (skipping duplicate
@@ -3333,6 +3357,85 @@ fn create_placed_srv_texture(resource: [u32; 14], raw_desc: [u32; 16], handle: u
     placed_record(handle, &view);
 }
 
+#[cold]
+#[inline(never)]
+fn create_placed_srv_buffer_non_dim1(
+    resource: *const [u32; 14],
+    desc: *const [u32; 16],
+    handle: u64,
+) {
+    let (mut resource, raw_desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
+    resource[1] = 0;
+    resource[13] = 0;
+    let desc = normalize_placed_desc(false, &raw_desc);
+    let mut w = [0u32; 24];
+    w[..14].copy_from_slice(&resource);
+    w[14..].copy_from_slice(&desc[..10]);
+    let words24 = AlignedShapeWords(w);
+    let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+    let [i, generation] = words_for_placed_buffer_srv_aligned(&words24, address);
+    let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&words24.0, address, i, generation);
+    if let Some((heap, index)) = shader_slot(handle) {
+        write_words(handle, i, generation, Some(carried));
+        if let Some(Some(host)) = heap.host.get() {
+            host.mirror_written_buffer_srv_fast(
+                index,
+                handle,
+                i,
+                generation,
+                &words24.0,
+                address,
+                precomputed_stride,
+                stage::is_carried_bytes(&carried),
+            );
+        } else {
+            mirror_slot(heap, index, handle, host::By::Write);
+        }
+    } else {
+        write_words_unstriped(handle, i, generation, Some(carried));
+    }
+}
+
+/// Loads normalized placed buffer SRV words (`resource[0] == 1, desc[1] == 1`)
+/// directly into a 32-byte-aligned [`AlignedShapeWords`] + `address` using
+/// scalar loads (eliminating 32B `vmovdqu` cache-line splits on 8B-aligned
+/// guest stack structs and avoiding two redundant 64B stack copies).
+#[inline(always)]
+unsafe fn load_placed_buffer_srv_words(rp: *const u32, dp: *const u32) -> (AlignedShapeWords, u64) {
+    // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
+    // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
+    unsafe {
+        let words = AlignedShapeWords([
+            1,
+            0,
+            rp.add(2).read_unaligned(),
+            rp.add(3).read_unaligned(),
+            rp.add(4).read_unaligned(),
+            rp.add(5).read_unaligned(),
+            rp.add(6).read_unaligned(),
+            rp.add(7).read_unaligned(),
+            rp.add(8).read_unaligned(),
+            rp.add(9).read_unaligned(),
+            rp.add(10).read_unaligned(),
+            rp.add(11).read_unaligned(),
+            rp.add(12).read_unaligned(),
+            0,
+            dp.read_unaligned(),
+            1,
+            dp.add(2).read_unaligned(),
+            0,
+            dp.add(4).read_unaligned(),
+            dp.add(5).read_unaligned(),
+            dp.add(6).read_unaligned(),
+            dp.add(7).read_unaligned(),
+            dp.add(8).read_unaligned(),
+            0,
+        ]);
+        let address = u64::from(dp.add(10).read_unaligned()) | (u64::from(dp.add(11).read_unaligned()) << 32);
+        (words, address)
+    }
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -3343,87 +3446,50 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    if let (Some(mut resource), Some(raw_desc)) = (words(resource), words(desc)) {
-        if resource[0] == 1 {
-            if handle == 0 {
-                return;
-            }
-            resource[1] = 0;
-            resource[13] = 0;
-            let desc = if raw_desc[1] == 1 {
-                [
-                    raw_desc[0],
-                    1,
-                    raw_desc[2],
-                    0,
-                    raw_desc[4],
-                    raw_desc[5],
-                    raw_desc[6],
-                    raw_desc[7],
-                    raw_desc[8],
-                    0,
-                    raw_desc[10],
-                    raw_desc[11],
-                    0,
-                    0,
-                    0,
-                    0,
-                ]
-            } else {
-                normalize_placed_desc(false, &raw_desc)
-            };
-            let words24 = AlignedShapeWords([
-                resource[0],
-                resource[1],
-                resource[2],
-                resource[3],
-                resource[4],
-                resource[5],
-                resource[6],
-                resource[7],
-                resource[8],
-                resource[9],
-                resource[10],
-                resource[11],
-                resource[12],
-                resource[13],
-                desc[0],
-                desc[1],
-                desc[2],
-                desc[3],
-                desc[4],
-                desc[5],
-                desc[6],
-                desc[7],
-                desc[8],
-                desc[9],
-            ]);
-            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-            let [i, generation] = words_for_placed_buffer_srv_aligned(&resource, &desc, &words24, address);
-            let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&resource, &desc, i, generation);
-            if let Some((heap, index)) = shader_slot(handle) {
-                write_words(handle, i, generation, Some(carried));
-                if let Some(Some(host)) = heap.host.get() {
-                    host.mirror_written_buffer_srv_fast(
-                        index,
-                        handle,
-                        i,
-                        generation,
-                        &resource,
-                        &desc,
-                        precomputed_stride,
-                        stage::is_carried_bytes(&carried),
-                    );
-                } else {
-                    mirror_slot(heap, index, handle, host::By::Write);
-                }
-            } else {
-                write_words_unstriped(handle, i, generation, Some(carried));
-            }
+    if resource.is_null() || desc.is_null() {
+        return;
+    }
+    let rp = resource.cast::<u32>();
+    let dp = desc.cast::<u32>();
+    // SAFETY: both pointers are non-null title resource/view descriptions.
+    let r0 = unsafe { rp.read_unaligned() };
+    if r0 == 1 {
+        if handle == 0 {
             return;
         }
-        create_placed_srv_texture(resource, raw_desc, handle);
+        // SAFETY: `dp` points to a 16-word view description.
+        if unsafe { dp.add(1).read_unaligned() } != 1 {
+            create_placed_srv_buffer_non_dim1(resource, desc, handle);
+            return;
+        }
+        // SAFETY: `r0 == 1` and `dp[1] == 1`.
+        let (words24, address) = unsafe { load_placed_buffer_srv_words(rp, dp) };
+        let [i, generation] = words_for_placed_buffer_srv_aligned(&words24, address);
+        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&words24.0, address, i, generation);
+        if let Some((heap, index)) = shader_slot(handle) {
+            write_words(handle, i, generation, Some(carried));
+            if let Some(Some(host)) = heap.host.get() {
+                host.mirror_written_buffer_srv_fast(
+                    index,
+                    handle,
+                    i,
+                    generation,
+                    &words24.0,
+                    address,
+                    precomputed_stride,
+                    stage::is_carried_bytes(&carried),
+                );
+            } else {
+                mirror_slot(heap, index, handle, host::By::Write);
+            }
+        } else {
+            write_words_unstriped(handle, i, generation, Some(carried));
+        }
+        return;
     }
+    // SAFETY: non-null pointers to title descriptions.
+    let (res, raw_desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
+    create_placed_srv_texture(res, raw_desc, handle);
 }
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
