@@ -1563,32 +1563,36 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
         reap.flush_recycled();
     }
     if !states.is_empty() {
+        let _z = larp_tracy::zone!("recycle: keep_spare_states");
         keep_spare_states(states);
     }
-    for (kind, hosts) in to_idle.into_iter().enumerate() {
-        if hosts.is_empty() {
-            continue;
-        }
-        let before = dropped_hosts.len();
-        push_idle_batch_into(
-            &IDLE[kind],
-            &IDLE_COUNT[kind],
-            &IDLE_BYTES[kind],
-            shard,
-            hosts,
-            IDLE_MOST.0,
-            IDLE_MOST.1,
-            &mut dropped_hosts,
-        );
-        #[cfg(feature = "diagnostics")]
-        {
-            let over = dropped_hosts.len() - before;
-            if over > 0 {
-                crate::copystat::add(crate::copystat::C::HostListsOver, over as u64);
+    {
+        let _z = larp_tracy::zone!("recycle: push_idle_batch");
+        for (kind, hosts) in to_idle.into_iter().enumerate() {
+            if hosts.is_empty() {
+                continue;
             }
+            let before = dropped_hosts.len();
+            push_idle_batch_into(
+                &IDLE[kind],
+                &IDLE_COUNT[kind],
+                &IDLE_BYTES[kind],
+                shard,
+                hosts,
+                IDLE_MOST.0,
+                IDLE_MOST.1,
+                &mut dropped_hosts,
+            );
+            #[cfg(feature = "diagnostics")]
+            {
+                let over = dropped_hosts.len() - before;
+                if over > 0 {
+                    crate::copystat::add(crate::copystat::C::HostListsOver, over as u64);
+                }
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = before;
         }
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = before;
     }
     if !reap.is_empty() || !dropped_hosts.is_empty() || !dropped_uploads.is_empty() {
         let _z = larp_tracy::zone!("recycle: reap_now");
@@ -1939,7 +1943,15 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        resolve_pending_parts(list);
+        // Wall V2-8: defer `PartHost::Pending(ChunkHandle)` resolution onto
+        // `larp-submit` (`resolve_detached`) identically to `detach()`, only
+        // blocking here if there is no ready host anywhere to anchor `taking()`.
+        if list.has_pending_chunks
+            && list.earlier.first().and_then(Part::ready_host).is_none()
+            && list.host.is_none()
+        {
+            resolve_pending_parts(list);
+        }
         if list.host.is_none() && list.earlier.is_empty() {
             continue;
         }
@@ -1968,11 +1980,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 None
             }
         };
-        let Some(first_host) = list.earlier.first().and_then(Part::ready_host).or(host.as_deref()) else {
+        let Some(first_host) = list
+            .earlier
+            .iter()
+            .find_map(Part::ready_host)
+            .or(host.as_deref())
+        else {
             continue;
         };
         taking(list, first_host);
         let earlier = std::mem::take(&mut list.earlier);
+        list.has_pending_chunks = false;
         let gate = std::mem::take(&mut list.gate);
         let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
             std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
@@ -1984,21 +2002,74 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut last_ready_no_state: Option<usize> = None;
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = Vec::with_capacity(earlier.len() + 1);
+        let mut carried_waits: Vec<ValueWait> = Vec::new();
         for part in earlier {
-            let PartHost::Ready(h, chunk_state) = part.host else { continue };
-            if chunk_state.is_none() {
-                last_ready_no_state = Some(pieces.len());
+            let mut waits = if carried_waits.is_empty() {
+                part.waits
+            } else {
+                let mut merged = std::mem::take(&mut carried_waits);
+                merged.extend(part.waits);
+                merged
+            };
+            match part.host {
+                PartHost::Ready(h, chunk_state) => {
+                    if chunk_state.is_none() {
+                        last_ready_no_state = Some(pieces.len());
+                    }
+                    pieces.push((
+                        waits,
+                        Detached::ready(h, Vec::new(), chunk_state),
+                    ));
+                }
+                PartHost::Pending(handle) => match handle.try_take() {
+                    Ok(Some(encoded)) => {
+                        let count = encoded.hosts.len();
+                        if count == 0 {
+                            let mut st = encoded.state;
+                            st.clear();
+                            keep_spare_state(st);
+                            carried_waits.extend(waits);
+                        } else {
+                            let mut st = Some(encoded.state);
+                            for (idx, h) in encoded.hosts.into_iter().enumerate() {
+                                let part_state = if idx + 1 == count { st.take() } else { None };
+                                if part_state.is_none() {
+                                    last_ready_no_state = Some(pieces.len());
+                                }
+                                let part_waits = if idx == 0 { std::mem::take(&mut waits) } else { Vec::new() };
+                                pieces.push((part_waits, Detached::ready(h, Vec::new(), part_state)));
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        carried_waits.extend(waits);
+                    }
+                    Err(still_pending) => {
+                        pieces.push((waits, Detached::pending(still_pending)));
+                    }
+                },
             }
-            pieces.push((
-                part.waits,
-                Detached::ready(h, Vec::new(), chunk_state),
-            ));
         }
+        let gate = if carried_waits.is_empty() {
+            gate
+        } else {
+            carried_waits.extend(gate);
+            carried_waits
+        };
         if let Some(host) = host {
             pieces.push((
                 gate,
                 Detached::ready(host, uploads, Some(state)),
             ));
+        } else if !gate.is_empty() {
+            // Preserve any carried wait if there was no trailing host list.
+            if let Some(placeholder) = spare_list(crate::queues::title_allocator_kind(list.kind)) {
+                pieces.push((gate, Detached::ready(placeholder, uploads, Some(state))));
+            } else {
+                let mut st = state;
+                st.clear();
+                keep_spare_state(st);
+            }
         } else if let Some(idx) = last_ready_no_state {
             pieces[idx].1._uploads = uploads;
             pieces[idx].1._state = Some(state);

@@ -18165,13 +18165,9 @@ impl Host {
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
-    /// landed everything in the air ([`late`]) and nothing is being landed.
-    /// Every point that settled the flights comes here, so each still sees
-    /// title memory, fences and bottom-of-pipe values as after a settle.
-    /// `submitted` is the submission lock's value (held by the caller; the
-    /// landing thread never takes it); `why` one of the `WHY_` places.
-    /// Nothing happens if nothing flies.
-    fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+    /// landed everything in the air ([`late`]) and nothing is being landed,
+    /// without holding `self.submitted` across the blocking waits (`Wall V2-7`).
+    fn settle_unlocked(&self, why: usize) {
         self.drain_copy_submitted();
         if late() {
             let _zone = larp_tracy::zone!("settle: every flight landed", "why {why}");
@@ -18181,17 +18177,34 @@ impl Host {
         self.wait_upload_idle();
     }
 
+    /// Drops `self.submitted` across a blocking [`Self::settle_unlocked`] wait
+    /// and re-acquires it before returning (`Wall V2-7`).
+    fn settle_guard<'a>(&'a self, submitted: &mut Option<std::sync::MutexGuard<'a, [u64; 2]>>, why: usize) {
+        drop(submitted.take());
+        self.settle_unlocked(why);
+        *submitted = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Legacy signature used by `settle_now` (caller drops/holds `self.submitted`).
+    fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+        self.settle_unlocked(why);
+    }
+
     /// Has the heaps of the alias pool's layouts the title replaced let go
     /// (`crate::poolheap::replaced_due`, `02-larpcity #6070`): view slots that
     /// still show a resource placed there are remade from their records after
     /// settling flights (only if such a slot exists).
-    pub(crate) fn let_replaced_pools_go(&self, submitted: &mut [u64; 2], now: u64) {
+    pub(crate) fn let_replaced_pools_go<'a>(
+        &'a self,
+        submitted: &mut Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        now: u64,
+    ) {
         let Some(heaps) = crate::poolheap::replaced_due(now) else { return };
         let slots = crate::descriptor::slots_placed_in(&heaps);
         let let_go = if slots.is_empty() {
             vec![0; heaps.len()]
         } else {
-            self.settle(submitted, WHY_POOL);
+            self.settle_guard(submitted, WHY_POOL);
             crate::descriptor::remake_placed_in(&slots, &heaps)
         };
         crate::poolheap::replaced_looked(now, &heaps, &let_go);
@@ -18246,7 +18259,9 @@ impl Host {
         }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // Held in an `Option` so every blocking `relay_wait`/`settle` drops
+        // `self.submitted` cleanly (Wall V2-7).
+        let mut submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -18254,7 +18269,7 @@ impl Host {
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
-        // what they write. Never hold `self.submitted` across `relay_wait(WHY_READ)`!
+        // what they write. Never hold `self.submitted` across `relay_wait`/`settle`!
         loop {
             if late {
                 plan_card_order(runs);
@@ -18263,7 +18278,7 @@ impl Host {
             }
             crate::submitzones::to(crate::submitzones::Place::Blocked);
             if !late {
-                self.settle(&mut submitted, WHY_SYNC);
+                self.settle_guard(&mut submitted_guard, WHY_SYNC);
                 break;
             } else if let Some(why) = late_blocked(runs) {
                 if why == WHY_READ {
@@ -18271,14 +18286,14 @@ impl Host {
                     let read_settle = ReadSettle::begin(runs);
                     // Drop `self.submitted` across `relay_wait` so `execute_present_copy`
                     // and other queues can proceed while we wait for the writing flight!
-                    drop(submitted);
+                    drop(submitted_guard.take());
                     relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                     #[cfg(feature = "diagnostics")]
                     read_settle.end();
-                    submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+                    submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
                     continue;
                 } else {
-                    self.settle(&mut submitted, why);
+                    self.settle_guard(&mut submitted_guard, why);
                     break;
                 }
             } else {
@@ -18304,7 +18319,7 @@ impl Host {
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
-        self.let_replaced_pools_go(&mut submitted, COARSE_MS.load(Ordering::Relaxed));
+        self.let_replaced_pools_go(&mut submitted_guard, COARSE_MS.load(Ordering::Relaxed));
         let begin_hitch = crate::hitch::enabled();
         let t_begin0 = begin_hitch.then(std::time::Instant::now);
         let behind = late && flying();
@@ -18341,7 +18356,8 @@ impl Host {
             }
         }
         if setup && queue == crate::queues::GRAPHICS {
-            self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
+            let compute_sub = submitted_guard.as_ref().expect("submitted lock held")[crate::queues::COMPUTE];
+            self.order(crate::queues::GRAPHICS, compute_sub, crate::queues::WHY_SETUP);
         }
         // Kick off already-queued geometry `pieces` (with any required tile
         // mappings), buffer-object / taken-buffer, and fed-heap DMA on the copy
@@ -18489,7 +18505,9 @@ impl Host {
                     let settling = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        drop(submitted_guard.take());
                         relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                        submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -18502,7 +18520,7 @@ impl Host {
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
+                    self.settle_guard(&mut submitted_guard, WHY_STALE);
                     settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
@@ -18551,7 +18569,9 @@ impl Host {
                             let waiting = std::time::Instant::now();
                             {
                                 let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                                drop(submitted_guard.take());
                                 relay_wait(WHY_READ, |line| !met(line));
+                                submitted_guard = Some(self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
                             }
                             let waited = waiting.elapsed();
                             FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
@@ -18818,9 +18838,10 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle_guard(&mut submitted_guard, WHY_MOST);
             settled += settling.elapsed();
         }
+        let mut submitted = submitted_guard.expect("submitted lock held");
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
