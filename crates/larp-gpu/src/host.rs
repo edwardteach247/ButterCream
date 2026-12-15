@@ -5014,7 +5014,7 @@ impl<T> FastMutex<T> {
                 }
                 continue;
             }
-            if spins < 8 {
+            if spins < 64 {
                 spins += 1;
                 std::hint::spin_loop();
                 continue;
@@ -17699,12 +17699,18 @@ impl Host {
         if target == 0 {
             return None;
         }
-        self.wait_copy_submitted(0, 0, target);
+        // Wave B.3 (Wall V2-11): apply `COPY_WAIT_BEFORE_SIGNAL` to `rt_tiles_fence`
+        // and elide completed GPU fence waits in Release (`!d3d12_debug()`).
+        if !copy_wait_before_signal_on() {
+            self.wait_copy_submitted(0, 0, target);
+        }
         if target > self.rt_tiles_waited[queue].load(Ordering::Relaxed) {
             self.rt_tiles_waited[queue].store(target, Ordering::Relaxed);
-            // SAFETY: our host queue and RT tiles fence already signalled on `larp-copy-submit`.
-            if let Err(e) = unsafe { self.queues[queue].Wait(&self.rt_tiles_fence, target) } {
-                fail(format_args!("a host queue could not wait for RT tile mappings ({e})"));
+            if d3d12_debug() || fence_completed_value(&self.rt_tiles_fence) < target {
+                // SAFETY: our host queue and RT tiles fence already queued/signalled on `larp-copy-submit`.
+                if let Err(e) = unsafe { self.queues[queue].Wait(&self.rt_tiles_fence, target) } {
+                    fail(format_args!("a host queue could not wait for RT tile mappings ({e})"));
+                }
             }
         }
         Some((&self.rt_tiles_fence, target))
@@ -24466,21 +24472,55 @@ struct PresentFlipJob {
 // ensures Frame N's `Present()` completes before Frame N+1's `GetCurrentBackBufferIndex()` or `ResizeBuffers()`.
 unsafe impl Send for PresentFlipJob {}
 
-struct PresentFlipLane {
-    state: Mutex<(Option<PresentFlipJob>, bool)>,
-    has_work: std::sync::Condvar,
-    drained: std::sync::Condvar,
+/// Published waitable swapchain handle (`0` when disabled or under uncapped tearing)
+/// for Wave B.2 Unified Start-of-Frame Pacing (`reflex::tick_begin`).
+static WAITABLE_HANDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Waits on the swapchain's frame-latency waitable object at Frame Start (before
+/// simulation reads input), never on `larp-submit` at frame end (Wave B.2 / Wall V2-12).
+pub(crate) fn wait_waitable_frame_start() {
+    let raw = WAITABLE_HANDLE.load(Ordering::Acquire);
+    if raw == 0 || crate::draw::is_null_exec() {
+        return;
+    }
+    let _zone = larp_tracy::zone!("swap chain waitable latency (frame start)");
+    // SAFETY: live waitable handle published by `Presenter` and cleared before close.
+    unsafe {
+        WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), 1000);
+    }
 }
 
+struct PresentFlipLaneState {
+    jobs: std::collections::VecDeque<PresentFlipJob>,
+    /// True ONLY while `swap_chain.Present()` has not yet returned for the active job
+    /// (cleared BEFORE `meter_frame`, `pacing::sample`, `reflex::present_end`, `on_present`,
+    /// so `drain_present_flip()` never stalls `larp-submit` on post-present bookkeeping!).
+    present_pending: bool,
+    worker_busy: bool,
+}
+
+struct PresentFlipLane {
+    state: Mutex<PresentFlipLaneState>,
+    has_work: std::sync::Condvar,
+    present_done: std::sync::Condvar,
+    all_drained: std::sync::Condvar,
+}
+
+const PRESENT_FLIP_MAX_QUEUE: usize = 2;
 static PRESENT_FLIP_INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn present_flip_lane() -> &'static PresentFlipLane {
     static LANE: OnceLock<PresentFlipLane> = OnceLock::new();
     LANE.get_or_init(|| {
         PresentFlipLane {
-            state: Mutex::new((None, false)),
+            state: Mutex::new(PresentFlipLaneState {
+                jobs: std::collections::VecDeque::with_capacity(4),
+                present_pending: false,
+                worker_busy: false,
+            }),
             has_work: std::sync::Condvar::new(),
-            drained: std::sync::Condvar::new(),
+            present_done: std::sync::Condvar::new(),
+            all_drained: std::sync::Condvar::new(),
         }
     })
 }
@@ -24497,21 +24537,25 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                     let job = {
                         let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = s.0.take() {
-                                s.1 = true;
+                            if let Some(job) = s.jobs.pop_front() {
+                                s.present_pending = true;
+                                s.worker_busy = true;
                                 break job;
                             }
-                            s.1 = false;
+                            s.present_pending = false;
+                            s.worker_busy = false;
                             PRESENT_FLIP_INFLIGHT.store(false, Ordering::Release);
-                            lane.drained.notify_all();
+                            lane.present_done.notify_all();
+                            lane.all_drained.notify_all();
                             s = lane.has_work.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    {
+                    let (result, call_elapsed) = {
                         let _zone = larp_tracy::zone!("swap chain Present (larp-present)");
                         crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::PRESENT_EXEC);
                         let called = std::time::Instant::now();
-                        crate::framecap::pace(false, true);
+                        // Wave B.2 (Wall V2-12): zero-sleep `larp-present` (`framecap::pace` moved to
+                        // Frame Start `tick_begin` so `PresentFlipLane` never stalls `larp-submit`!).
                         let result = if crate::draw::is_null_exec() && (job.frame % 60 != 0) {
                             windows::core::HRESULT(0)
                         } else {
@@ -24520,18 +24564,29 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                             // SAFETY: live swap chain, `execute_present_copy` already submitted on `GRAPHICS`.
                             unsafe { job.swap_chain.Present(interval, flags) }
                         };
-                        presented(result);
-                        crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
-                        crate::watchdog::presented(job.frame);
-                        let call_elapsed = called.elapsed();
-                        crate::hitch::record_extra(
-                            crate::hitch::Extra::PresentCall,
-                            call_elapsed.as_micros() as u64,
-                            job.frame,
-                        );
-                        if job.flown != 0 {
-                            present_ahead(job.flown, job.air, call_elapsed);
+                        (result, called.elapsed())
+                    };
+                    // Unblock `drain_present_flip()` IMMEDIATELY after `Present()` returns,
+                    // before running `meter_frame`, `pacing::sample`, `reflex`, or `on_present`!
+                    {
+                        let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.present_pending = false;
+                        if s.jobs.is_empty() {
+                            PRESENT_FLIP_INFLIGHT.store(false, Ordering::Release);
+                            lane.present_done.notify_all();
                         }
+                    }
+                    presented(result);
+                    crate::pacing::sample(&job.swap_chain);
+                    crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
+                    crate::watchdog::presented(job.frame);
+                    crate::hitch::record_extra(
+                        crate::hitch::Extra::PresentCall,
+                        call_elapsed.as_micros() as u64,
+                        job.frame,
+                    );
+                    if job.flown != 0 {
+                        present_ahead(job.flown, job.air, call_elapsed);
                     }
                     if let Some(t0) = job.present_t0 {
                         crate::hitch::record_extra(
@@ -24552,10 +24607,9 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                     }
                     {
                         let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-                        if s.0.is_none() {
-                            s.1 = false;
-                            PRESENT_FLIP_INFLIGHT.store(false, Ordering::Release);
-                            lane.drained.notify_all();
+                        if s.jobs.is_empty() {
+                            s.worker_busy = false;
+                            lane.all_drained.notify_all();
                         }
                     }
                 }
@@ -24567,28 +24621,40 @@ fn enqueue_present_flip(job: PresentFlipJob) {
     let lane = present_flip_lane();
     ensure_present_flip_worker(lane);
     let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-    while s.0.is_some() || s.1 {
-        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    while s.jobs.len() >= PRESENT_FLIP_MAX_QUEUE {
+        s = lane.present_done.wait(s).unwrap_or_else(|e| e.into_inner());
     }
     PRESENT_FLIP_INFLIGHT.store(true, Ordering::Release);
-    s.0 = Some(job);
+    s.jobs.push_back(job);
     drop(s);
     lane.has_work.notify_one();
 }
 
+/// Waits only until every previously enqueued `swap_chain.Present()` has returned
+/// (does NOT block on `meter_frame` / `pacing::sample` / post-present hooks).
 pub(crate) fn drain_present_flip() {
     if !PRESENT_FLIP_INFLIGHT.load(Ordering::Acquire) {
         return;
     }
     let lane = present_flip_lane();
     let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
-    while s.0.is_some() || s.1 {
-        s = lane.drained.wait(s).unwrap_or_else(|e| e.into_inner());
+    while !s.jobs.is_empty() || s.present_pending {
+        s = lane.present_done.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Full drain before `ResizeBuffers` so `larp-present` holds zero references to the swap chain.
+fn drain_present_flip_all() {
+    let lane = present_flip_lane();
+    let mut s = lane.state.lock().unwrap_or_else(|e| e.into_inner());
+    while !s.jobs.is_empty() || s.worker_busy {
+        s = lane.all_drained.wait(s).unwrap_or_else(|e| e.into_inner());
     }
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        WAITABLE_HANDLE.store(0, Ordering::Release);
         if let Some(h) = self.waitable_handle.take()
             && !h.is_invalid()
         {
@@ -24600,27 +24666,31 @@ impl Drop for Presenter {
 
 /// Background `THREAD_PRIORITY_BELOW_NORMAL` housekeeping worker for 1-second
 /// periodic maintenance (`drivercache`, `pipeline::pressure_pass`, `rt::second`,
-/// `placedrt::second`) and window caption updates (`SetWindowTextW`) so
-/// `Meter::frame` NEVER stalls the presenting thread inside `self.presenter`
-/// and there is zero 100 ms polling loop.
+/// `placedrt::second`), 10 Hz frame-origin maintenance (`old_pool_tick`,
+/// `pressure_tick`), and window caption updates (`SetWindowTextW`) so
+/// `Meter::frame` and `frame::wait` NEVER stall frame threads!
 struct HousekeepingState {
     run_second: bool,
+    run_frame_ticks: bool,
     caption: Option<(usize, Vec<u16>)>,
 }
 
-fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
-    static STATE: (Mutex<HousekeepingState>, std::sync::Condvar) = (
-        Mutex::new(HousekeepingState {
-            run_second: false,
-            caption: None,
-        }),
-        std::sync::Condvar::new(),
-    );
+static HOUSEKEEPING_STATE: (Mutex<HousekeepingState>, std::sync::Condvar) = (
+    Mutex::new(HousekeepingState {
+        run_second: false,
+        run_frame_ticks: false,
+        caption: None,
+    }),
+    std::sync::Condvar::new(),
+);
+
+fn ensure_housekeeping_worker() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("larp-housekeeping".into())
             .spawn(|| {
+                bulk_thread("housekeeping");
                 // SAFETY: keep periodic housekeeping strictly below gameplay/render/submit threads.
                 unsafe {
                     use windows_sys::Win32::System::Threading::{
@@ -24629,15 +24699,20 @@ fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
                 loop {
-                    let (do_second, next_caption) = {
-                        let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
-                        while !s.run_second && s.caption.is_none() {
-                            s = STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
+                    let (do_second, do_frame_ticks, next_caption) = {
+                        let mut s = HOUSEKEEPING_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !s.run_second && !s.run_frame_ticks && s.caption.is_none() {
+                            s = HOUSEKEEPING_STATE.1.wait(s).unwrap_or_else(|e| e.into_inner());
                         }
                         let sec = std::mem::take(&mut s.run_second);
+                        let ft = std::mem::take(&mut s.run_frame_ticks);
                         let cap = s.caption.take();
-                        (sec, cap)
+                        (sec, ft, cap)
                     };
+                    if do_frame_ticks {
+                        crate::poolheap::old_pool_tick();
+                        crate::cardmem::pressure_tick();
+                    }
                     if do_second {
                         crate::drivercache::second();
                         crate::pipeline::pressure_pass();
@@ -24653,7 +24728,11 @@ fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
                 }
             });
     });
-    let mut s = STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
+    ensure_housekeeping_worker();
+    let mut s = HOUSEKEEPING_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
     if run_second {
         s.run_second = true;
     }
@@ -24661,7 +24740,29 @@ fn wake_housekeeping(run_second: bool, caption: Option<(usize, Vec<u16>)>) {
         s.caption = Some(cap);
     }
     drop(s);
-    STATE.1.notify_one();
+    HOUSEKEEPING_STATE.1.notify_one();
+}
+
+/// Offloads periodic `poolheap::old_pool_tick()` and `cardmem::pressure_tick()`
+/// from `frame::wait` onto `larp-housekeeping`, throttled to <=10 Hz (Wave B.2).
+pub(crate) fn wake_frame_housekeeping() {
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 100 {
+        return;
+    }
+    if LAST_MS
+        .compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    ensure_housekeeping_worker();
+    let mut s = HOUSEKEEPING_STATE.0.lock().unwrap_or_else(|e| e.into_inner());
+    s.run_frame_ticks = true;
+    drop(s);
+    HOUSEKEEPING_STATE.1.notify_one();
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -25309,6 +25410,7 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
+            drain_present_flip_all();
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
@@ -25377,20 +25479,10 @@ impl Host {
         // touching the next swap-chain back buffer or FG inputs.
         presentq::behind(self);
         // SAFETY: our swap chain, list and a live source texture.
+        // Wave B.2 (Wall V2-12): waitable frame-latency pacing moved OFF `present_inner`
+        // to Frame Start (`reflex::tick_begin`), so `larp-submit` never blocks before
+        // `Signal(present_fence)`.
         unsafe {
-            // Only block on the waitable frame-latency object when NOT running
-            // uncapped tearing (`ALLOW_TEARING` + no cap), so 200+ FPS uncapped
-            // scenes never throttle on DWM flip completion while VSync/capped/VRR
-            // modes still get low-latency waitable pacing.
-            let cap = crate::framecap::cap_fps();
-            let uncapped_tearing = TEARING.load(Ordering::Relaxed) && (cap <= 0.0 || cap >= 500.0);
-            if let Some(waitable) = p.waitable_handle
-                && !waitable.is_invalid()
-                && !uncapped_tearing
-            {
-                let _zone = larp_tracy::zone!("swap chain waitable latency");
-                WaitForSingleObject(waitable, 1000);
-            }
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
                 return None;
@@ -25804,7 +25896,9 @@ impl Host {
                     false
                 };
                 presentq::before_present(self);
-                crate::framecap::pace(streamline || xefg_live, true);
+                if streamline || xefg_live {
+                    crate::framecap::pace(true, true);
+                }
                 if xefg_live {
                     crate::xefg::before_present();
                 }
@@ -25816,6 +25910,7 @@ impl Host {
                     p.swap_chain.Present(interval, flags)
                 };
                 presented(result);
+                crate::pacing::sample(&p.swap_chain);
                 if xefg_live {
                     crate::xefg::after_present();
                 }
@@ -25933,6 +26028,11 @@ impl Host {
                         xefg_chain
                     } else {
                         let mut native_desc = desc;
+                        // Keep `FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(buffers())`
+                        // created on native Windows even under uncapped tearing so DXGI's flip queue
+                        // stays bounded during 1,000 FPS 0-draw transitions (eliminates DWM 2000 ms
+                        // `Present()` timeout caught in Wave B.2 Bucket 1 triage); only publish
+                        // `WAITABLE_HANDLE` for frame-start `WaitForSingleObject` when capped/VSync!
                         if waitable_swapchain_enabled() {
                             native_desc.Flags = swap_chain_flags(true).0 as u32;
                             is_waitable = true;
@@ -25954,13 +26054,22 @@ impl Host {
                 }
             };
             let waitable_handle = if is_waitable {
-                // Match `buffers()` (3) so uncapped ALLOW_TEARING (200+ FPS) never
-                // throttles on a 2-frame DWM latency semaphore while still bounding
-                // flip-queue depth cleanly.
                 let _ = swap_chain.SetMaximumFrameLatency(buffers());
                 let h = swap_chain.GetFrameLatencyWaitableObject();
-                if h.is_invalid() { None } else { Some(h) }
+                if h.is_invalid() {
+                    WAITABLE_HANDLE.store(0, Ordering::Release);
+                    None
+                } else {
+                    let cap = crate::framecap::cap_fps();
+                    let uncapped_tearing = TEARING.load(Ordering::Relaxed) && (cap <= 0.0 || cap >= 500.0);
+                    WAITABLE_HANDLE.store(
+                        if uncapped_tearing { 0 } else { h.0 as usize },
+                        Ordering::Release,
+                    );
+                    Some(h)
+                }
             } else {
+                WAITABLE_HANDLE.store(0, Ordering::Release);
                 None
             };
             crate::indirect::set_output_size(width, height);

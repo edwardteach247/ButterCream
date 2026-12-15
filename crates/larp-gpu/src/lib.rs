@@ -34,6 +34,7 @@ pub mod xess;
 mod xefg;
 pub mod hitch;
 pub mod framewaits;
+mod pacing;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
