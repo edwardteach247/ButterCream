@@ -11051,8 +11051,13 @@ impl State {
         };
         let native = crate::native::any_on() && self.native_dispatch(list, p, dx, dy, dz);
         if !native {
+            let max_x = if dy == 1 && dz == 1 {
+                crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART)
+            } else {
+                crate::indirect::PART
+            };
             match group_base(p) {
-                Some((param, dword)) if dx > crate::indirect::PART => {
+                Some((param, dword)) if dx > max_x => {
                     // More than the host runs in one dimension: in parts.
                     // SAFETY: an open list with everything set; the parameter
                     // and dword are the pipeline's.
@@ -12177,12 +12182,19 @@ impl State {
         if self.masked_out() {
             return;
         }
-        // More than 65,535 groups in a dimension is undefined on the host
-        // (D3D12's limit); cut to that, said once.
-        let x = if x > 65_535 {
+        // Honor Agility SDK `D3D12_OPTIONS22.Max1DDispatchMeshSize` (e.g., 4,194,303 on
+        // RTX 30/40/50) instead of truncating at legacy 65,535 (`V3-1.1.5`).
+        let max_mesh = crate::hostcaps::max_1d_dispatch_mesh_size().max(65_535);
+        let x = if x > max_mesh {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| tracing::warn!(groups = x, "a mesh dispatch over 65,535 groups is cut to 65,535"));
-            65_535
+            SAID.call_once(|| {
+                tracing::warn!(
+                    groups = x,
+                    limit = max_mesh,
+                    "a mesh dispatch over Max1DDispatchMeshSize is cut to limit"
+                )
+            });
+            max_mesh
         } else {
             x
         };

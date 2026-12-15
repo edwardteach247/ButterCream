@@ -2432,7 +2432,7 @@ fn start_post_warm_prebind() {
         while !LISTED_QUEUED.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let candidates: Vec<Arc<Pending>> = {
+        let mut candidates: Vec<Arc<Pending>> = {
             let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
             let Some(map) = shared.as_ref() else {
                 return;
@@ -2448,10 +2448,18 @@ fn start_post_warm_prebind() {
                             .as_deref()
                             .is_some_and(super::blobs::has_blob_on_disk)
                 })
-                .take(extra_cap)
                 .cloned()
                 .collect()
         };
+        // V3-1.1.6: Sort deterministically instead of random `HashMap` order, prioritizing
+        // non-async / transparent VFX & lighting PSOs before async opaque geometry.
+        candidates.sort_unstable_by(|a, b| {
+            a.is_async_geometry()
+                .cmp(&b.is_async_geometry())
+                .then_with(|| a.computes().cmp(&b.computes()))
+                .then_with(|| a.key().cmp(b.key()))
+        });
+        candidates.truncate(extra_cap);
         if candidates.is_empty() {
             return;
         }

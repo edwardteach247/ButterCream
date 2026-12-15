@@ -2444,6 +2444,67 @@ impl HostHeap {
         }
     }
 
+    /// V3-1.1.9: Batched null-slot clearing for `slotfree::finish_push` — clears up to
+    /// 512 returning title view slots with a single `CopyDescriptors` from the static
+    /// CPU null-SRV block instead of 512 individual `CreateShaderResourceView(NULL)` calls.
+    /// Returns any `(index, handle)` that could not take the fast path (e.g. rewritten
+    /// record or sampler heap) so the caller can fall back to `mirror_now`.
+    pub(crate) fn return_null_slots_batch(&self, entries: &[(u32, u64)]) -> Vec<u64> {
+        if self.sampler || entries.is_empty() {
+            return entries.iter().map(|&(_, h)| h).collect();
+        }
+        let Some(host) = host() else {
+            return Vec::new();
+        };
+        let mut fallback = Vec::new();
+        let mut dst_handles: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = Vec::with_capacity(entries.len());
+        for &(index, handle) in entries {
+            if index >= self.count || !self.keeps(index) {
+                continue;
+            }
+            let (_stripe, prev_made) = self.lock_made_slot(index);
+            let [tag, _, _] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                fallback.push(handle);
+                continue;
+            }
+            if prev_made == 0
+                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == NULL_KIND_DEFAULT_SRV
+                && !self.keeps(index)
+            {
+                continue;
+            }
+            let reg_word = (index as usize) >> 6;
+            let reg_bit = 1u64 << (index & 63);
+            let was_reg_tex = self
+                .is_registry_tex
+                .get(reg_word)
+                .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+            self.set_shift(index, 0);
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(index, 0);
+            if !self.held_by_lists(index) {
+                self.keep(index, None);
+            }
+            self.note_buffer(index, None, true);
+            if was_reg_tex {
+                if let Some(w) = self.is_registry_tex.get(reg_word) {
+                    w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::texevents::not_shown(handle);
+            }
+            let cpu = self.cpu(index);
+            dst_handles.push(cpu);
+            crate::shows::wrote(cpu, None, "null");
+        }
+        if !dst_handles.is_empty() {
+            copy_null_srv_batch(&host.device, &dst_handles);
+        }
+        fallback
+    }
+
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
@@ -6235,6 +6296,83 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+/// V3-1.1.9: Static 512-slot CPU non-shader-visible null-SRV descriptor block
+/// enabling `CopyDescriptors` / `CopyDescriptorsSimple` batching for `slotfree`
+/// returns (replaces up to 512 individual `CreateShaderResourceView(NULL)` COM calls).
+const NULL_SRV_BATCH: usize = 512;
+
+struct NullSrvBlock {
+    _heap: ID3D12DescriptorHeap,
+    cpu_start: usize,
+}
+// SAFETY: Read-only CPU descriptor heap written once during initialization.
+unsafe impl Send for NullSrvBlock {}
+unsafe impl Sync for NullSrvBlock {}
+
+fn null_srv_block(device: &ID3D12Device) -> Option<&'static NullSrvBlock> {
+    static BLOCK: std::sync::OnceLock<Option<NullSrvBlock>> = std::sync::OnceLock::new();
+    BLOCK
+        .get_or_init(|| {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: NULL_SRV_BATCH as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: plain CPU-only descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: valid heap & device.
+            let step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+            let cpu_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MipLevels: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            for i in 0..NULL_SRV_BATCH {
+                let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_start + i * step };
+                // SAFETY: slot `i` within `[0, NULL_SRV_BATCH)` of our CPU heap.
+                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv), at) };
+            }
+            Some(NullSrvBlock { _heap: heap, cpu_start })
+        })
+        .as_ref()
+}
+
+fn copy_null_srv_batch(device: &ID3D12Device, dst_handles: &[D3D12_CPU_DESCRIPTOR_HANDLE]) {
+    let Some(block) = null_srv_block(device) else {
+        for &at in dst_handles {
+            null_view(at);
+        }
+        return;
+    };
+    let src_start = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: block.cpu_start }];
+    let ones = [1u32; NULL_SRV_BATCH];
+    for chunk in dst_handles.chunks(NULL_SRV_BATCH) {
+        let n = chunk.len() as u32;
+        let src_sizes = [n];
+        // SAFETY: `chunk` holds `n <= NULL_SRV_BATCH` valid destination handles,
+        // `ones[..n]` sums to `n`, and `block` holds `NULL_SRV_BATCH` CPU null SRVs.
+        unsafe {
+            device.CopyDescriptors(
+                n,
+                chunk.as_ptr(),
+                Some(ones.as_ptr()),
+                1,
+                src_start.as_ptr(),
+                Some(src_sizes.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
 }
 
 /// A view that reads zeros, for slots whose view the host cannot make.

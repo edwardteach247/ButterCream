@@ -4224,6 +4224,9 @@ fn host_init() -> Option<&'static Host> {
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
             crate::heaps::prewarm_boot();
             crate::texheap::prewarm_boot();
+            // V3-1.1.3: Pre-allocate 128 MiB alias-pool slabs asynchronously at boot AFTER
+            // HOST OnceLock finishes initializing so cardmem/VRAM queries never re-enter HOST.
+            crate::poolheap::prewarm_slabs(&host.device);
             // Prewarm 4 closed COPY + 4 closed DIRECT small command lists so burst
             // copy/readback submissions never stall mid-frame creating fresh lists.
             let mut pre = Vec::with_capacity(4);
@@ -26122,10 +26125,10 @@ impl Host {
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let present_t0 = crate::hitch::enabled().then(std::time::Instant::now);
-        // Ensure any previous frame's off-thread `swap_chain.Present()` has
-        // finished before touching `ResizeBuffers` or `GetCurrentBackBufferIndex()`.
-        drain_present_flip();
         trim_upload_pool_idle();
+        if crate::hitch::world_frames_drawn() == 600 {
+            crate::poolheap::release_unused_boot_slabs();
+        }
         // Phase 17F-2: during loading screens before world frames begin, tick
         // the background heap-pass prewarm at most once every 250 ms.
         if crate::hitch::world_frames_drawn() == 0 {
@@ -26250,7 +26253,12 @@ impl Host {
         let xefg_live = !streamline && crate::xefg::presents();
         if !streamline
             && !xefg_live
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && {
+                if crate::dlssfg::generated_each() != 0 {
+                    drain_present_flip();
+                }
+                crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            }
         {
             if let Some(t0) = present_t0 {
                 crate::hitch::record_extra(crate::hitch::Extra::PresentTotal, t0.elapsed().as_micros() as u64, frame);
@@ -26274,9 +26282,10 @@ impl Host {
         // touching the next swap-chain back buffer or FG inputs.
         presentq::behind(self);
         // SAFETY: our swap chain, list and a live source texture.
-        // Wave B.2 (Wall V2-12): waitable frame-latency pacing moved OFF `present_inner`
-        // to Frame Start (`reflex::tick_begin`), so `larp-submit` never blocks before
-        // `Signal(present_fence)`.
+        // Wait for any previous frame's off-thread `Present()` only right before
+        // `GetCurrentBackBufferIndex()` (required by D3D12 FLIP_DISCARD spec),
+        // letting CPU plane/overlay prep overlap with `larp-present`.
+        drain_present_flip();
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
@@ -26823,12 +26832,13 @@ impl Host {
                         xefg_chain
                     } else {
                         let mut native_desc = desc;
-                        // Keep `FRAME_LATENCY_WAITABLE_OBJECT` + `SetMaximumFrameLatency(buffers())`
-                        // created on native Windows even under uncapped tearing so DXGI's flip queue
-                        // stays bounded during 1,000 FPS 0-draw transitions (eliminates DWM 2000 ms
-                        // `Present()` timeout caught in Wave B.2 Bucket 1 triage); only publish
-                        // `WAITABLE_HANDLE` for frame-start `WaitForSingleObject` when capped/VSync!
-                        if waitable_swapchain_enabled() {
+                        let cap = crate::framecap::cap_fps();
+                        let uncapped_tearing = TEARING.load(Ordering::Relaxed) && (cap <= 0.0 || cap >= 500.0);
+                        // V3-1.1.8: Honor DXGI's waitable swapchain contract strictly: NEVER
+                        // create `FRAME_LATENCY_WAITABLE_OBJECT` when uncapped tearing will not
+                        // wait on it; when enabled (144 Hz VRR / capped), use `SetMaximumFrameLatency(1)`
+                        // (or `2` when `LARP_FRAME_AHEAD=2`), never `3`.
+                        if waitable_swapchain_enabled() && !uncapped_tearing {
                             native_desc.Flags = swap_chain_flags(true).0 as u32;
                             is_waitable = true;
                         }
@@ -26849,18 +26859,23 @@ impl Host {
                 }
             };
             let waitable_handle = if is_waitable {
-                let _ = swap_chain.SetMaximumFrameLatency(buffers());
+                let latency: u32 = std::env::var("LARP_WAITABLE_LATENCY")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .map(|v| v.clamp(1, buffers()))
+                    .unwrap_or_else(|| {
+                        let ahead_2 = std::env::var("LARP_FRAME_AHEAD")
+                            .ok()
+                            .is_some_and(|v| matches!(v.trim(), "2" | "on" | "true"));
+                        if ahead_2 { 2 } else { 1 }
+                    });
+                let _ = swap_chain.SetMaximumFrameLatency(latency);
                 let h = swap_chain.GetFrameLatencyWaitableObject();
                 if h.is_invalid() {
                     WAITABLE_HANDLE.store(0, Ordering::Release);
                     None
                 } else {
-                    let cap = crate::framecap::cap_fps();
-                    let uncapped_tearing = TEARING.load(Ordering::Relaxed) && (cap <= 0.0 || cap >= 500.0);
-                    WAITABLE_HANDLE.store(
-                        if uncapped_tearing { 0 } else { h.0 as usize },
-                        Ordering::Release,
-                    );
+                    WAITABLE_HANDLE.store(h.0 as usize, Ordering::Release);
                     Some(h)
                 }
             } else {
@@ -26891,12 +26906,20 @@ impl Host {
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
+            // V3-1.1.8: Default to `borderless` fullscreen on native Windows so WDDM engages
+            // `Hardware: Independent Flip` (`AllowsTearing=1`, 0% DWM drops, <20 ms latency);
+            // explicit `LARP_DISPLAY_MODE=windowed` (incl. Safe Mode) keeps windowed mode.
             let display_mode = std::env::var("LARP_DISPLAY_MODE")
                 .or_else(|_| std::env::var("DARNER_DISPLAY_MODE"))
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
-            match display_mode.as_str() {
+            let effective_mode = if display_mode.is_empty() && !on_wine() {
+                "borderless"
+            } else {
+                display_mode.as_str()
+            };
+            match effective_mode {
                 "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" => {
                     let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         Some(hwnd),
@@ -26905,7 +26928,7 @@ impl Host {
                         windows::Win32::Foundation::LPARAM(0),
                     );
                     tracing::info!(
-                        mode = %display_mode,
+                        mode = effective_mode,
                         "display mode: borderless fullscreen queued on window thread"
                     );
                 }
@@ -27878,6 +27901,26 @@ impl Host {
             Flags: if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
             ..Default::default()
         };
+        // V3-1.1.2: Sub-allocate `GPU_UPLOAD` ReBAR buffers <= 32 MiB from pooled
+        // `CREATE_NOT_ZEROED` `heaps::Kind::CardUpload` slabs before falling back to
+        // `CreateCommittedResource(..., CREATE_NOT_ZEROED)` (eliminates 17-20 ms stalls).
+        if matches!(kind, Kind::GpuUpload)
+            && let Some(pooled) = crate::heaps::buffer(
+                &self.device,
+                crate::heaps::Kind::CardUpload,
+                pool,
+                size,
+                D3D12_RESOURCE_STATE_COMMON,
+                desc.Flags,
+            )
+        {
+            let mut data = std::ptr::null_mut();
+            // SAFETY: freshly placed `GPU_UPLOAD` buffer.
+            if unsafe { pooled.Map(0, None, Some(&mut data)) }.is_ok() {
+                note_buffer("mapped in the card's memory (pooled)", &pooled, size);
+                return Some((pooled, data.cast()));
+            }
+        }
         // Keep `placed_heap` declared before `buffer` so on any error path `buffer` drops first.
         let mut placed_heap: Option<ID3D12Heap> = None;
         let mut buffer: Option<ID3D12Resource> = None;
@@ -27887,7 +27930,7 @@ impl Host {
             let created = match kind {
                 Kind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
@@ -28645,16 +28688,17 @@ fn switch_borderless(hwnd: HWND) {
             m.top,
             m.right - m.left,
             (m.bottom - m.top).saturating_sub(short_px),
-            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
-        tracing::debug!(
+        tracing::info!(
             left = m.left,
             top = m.top,
             width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
+            height = (m.bottom - m.top).saturating_sub(short_px),
+            "display mode: borderless fullscreen active over monitor"
         );
     }
 }

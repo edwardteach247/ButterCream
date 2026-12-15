@@ -202,9 +202,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         // A record over the most a dispatch runs is a slot the title has
         // not filled (all ones): empty, and not counted as asked either.
-        // As 65,535 groups, its meshlets would read through the garbage
-        // beside it, past every buffer.
-        if (g.x > 65535u) {
+        // Honor Agility SDK `D3D12_OPTIONS22.Max1DDispatchMeshSize` (`V3-1.1.5`).
+        if (g.x > MAX_MESH_1D) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
@@ -424,6 +423,11 @@ fn clamp_fits_enabled() -> bool {
 }
 
 fn compile_source(source: &str, fits: bool, diag_stats: bool) -> Result<ID3DBlob, (windows::core::Error, Option<String>)> {
+    let max_mesh_str = std::ffi::CString::new(format!(
+        "{}u",
+        crate::hostcaps::max_1d_dispatch_mesh_size().max(PART)
+    ))
+    .unwrap_or_else(|_| std::ffi::CString::new("65535u").unwrap());
     let defines = [
         D3D_SHADER_MACRO {
             Name: s!("FITS"),
@@ -432,6 +436,10 @@ fn compile_source(source: &str, fits: bool, diag_stats: bool) -> Result<ID3DBlob
         D3D_SHADER_MACRO {
             Name: s!("DIAG_STATS"),
             Definition: if diag_stats { s!("1") } else { s!("0") },
+        },
+        D3D_SHADER_MACRO {
+            Name: s!("MAX_MESH_1D"),
+            Definition: PCSTR(max_mesh_str.as_ptr().cast()),
         },
         D3D_SHADER_MACRO {
             Name: PCSTR::null(),

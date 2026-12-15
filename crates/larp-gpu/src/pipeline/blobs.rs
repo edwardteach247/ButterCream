@@ -337,6 +337,21 @@ const LIB_IDX_HDR: usize = 8 + 8; // magic + count
 const LIB_IDX_TRAILER: usize = 16; // blake3_16
 const LIB_SHARD_SEAL_COUNT: usize = 512;
 const LIB_SHARD_MAX_BYTES: usize = 96 << 20;
+/// V3-1.1.6: 8 shader-stage-hash-partitioned active `ID3D12PipelineLibrary1` buckets so
+/// state permutations of the same shader hash into the SAME library shard (real NVIDIA SASS
+/// deduplication) AND concurrent PSO build threads see 8x lower lock contention.
+const LIB_ACTIVE_BUCKETS: usize = 8;
+
+thread_local! {
+    /// Shader-stage bucket `0..LIB_ACTIVE_BUCKETS` computed in [`name()`] from the shader
+    /// stage bytecodes alone (independent of blend/depth/RT state).
+    static LAST_STAGE_BUCKET: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn current_stage_bucket() -> usize {
+    (LAST_STAGE_BUCKET.get() as usize) & (LIB_ACTIVE_BUCKETS - 1)
+}
 
 /// Encodes an ASCII hex pipeline key (`<= 47` chars) as a stack-allocated
 /// null-terminated UTF-16 buffer for `ID3D12PipelineLibrary1` (zero heap alloc).
@@ -386,8 +401,9 @@ struct LibShardVault {
     index: [RwLock<crate::host::FastMap<[u8; 16], u32>>; PACK_INDEX_SHARDS],
     /// Next sequential on-disk shard number (`shard-NNNN.lib`).
     next_id: AtomicU64,
-    /// Currently accumulating mutable shard, sealed async every `LIB_SHARD_SEAL_COUNT` PSOs.
-    active: Mutex<Option<ActiveLibShard>>,
+    /// Stage-hash-partitioned active mutable shards (`LIB_ACTIVE_BUCKETS`), sealed async
+    /// every `LIB_SHARD_SEAL_COUNT` PSOs (`V3-1.1.6`).
+    active: [Mutex<Option<ActiveLibShard>>; LIB_ACTIVE_BUCKETS],
     /// Set of keys already stored in the active or in-flight sealing shards (avoids duplicate stores).
     claimed: [RwLock<crate::host::FastSet<[u8; 16]>>; PACK_INDEX_SHARDS],
     lib_hits: AtomicU64,
@@ -477,7 +493,7 @@ impl LibShardVault {
             sealed: RwLock::new(sealed),
             index: idx_maps.map(RwLock::new),
             next_id: AtomicU64::new(max_id),
-            active: Mutex::new(None),
+            active: std::array::from_fn(|_| Mutex::new(None)),
             claimed: std::array::from_fn(|_| RwLock::new(crate::host::FastSet::default())),
             lib_hits: AtomicU64::new(0),
             lib_misses: AtomicU64::new(0),
@@ -560,39 +576,42 @@ impl LibShardVault {
         }
     }
 
-    fn store_pso(self: &Arc<Self>, key: [u8; 16], name: &str, pso: &ID3D12PipelineState) {
+    fn store_pso(self: &Arc<Self>, key: [u8; 16], name: &str, pso: &ID3D12PipelineState, bucket: usize) -> bool {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
         if self.index[s].read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) {
-            return;
+            return true;
         }
         {
             let mut claimed = self.claimed[s].write().unwrap_or_else(|e| e.into_inner());
             if !claimed.insert(key) {
-                return;
+                return true;
             }
         }
-        let Some(wname) = encode_wide_key(name) else { return };
+        let Some(wname) = encode_wide_key(name) else { return false };
+        let b = bucket & (LIB_ACTIVE_BUCKETS - 1);
+        let mut ok = false;
         let to_seal: Option<ActiveLibShard> = {
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active[b].lock().unwrap_or_else(|e| e.into_inner());
             if active.is_none() {
-                let Some(host) = crate::host::host() else { return };
+                let Some(host) = crate::host::host() else { return false };
                 use windows::core::Interface;
-                let Ok(device1) = host.device.cast::<ID3D12Device1>() else { return };
+                let Ok(device1) = host.device.cast::<ID3D12Device1>() else { return false };
                 // SAFETY: empty initial blob creates a new mutable pipeline library.
                 let Ok(lib) = (unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(&[]) }) else {
-                    return;
+                    return false;
                 };
                 *active = Some(ActiveLibShard {
                     lib,
                     keys: crate::host::FastSet::default(),
                 });
             }
-            let Some(cur) = active.as_mut() else { return };
+            let Some(cur) = active.as_mut() else { return false };
             // SAFETY: valid null-terminated UTF-16 key and live PSO from the same device.
             let stored = unsafe { cur.lib.StorePipeline(windows::core::PCWSTR(wname.as_ptr()), pso) };
             if stored.is_ok() {
                 cur.keys.insert(key);
                 self.lib_stored.fetch_add(1, Relaxed);
+                ok = true;
             }
             let over_count = cur.keys.len() >= LIB_SHARD_SEAL_COUNT;
             let over_bytes = !over_count
@@ -608,19 +627,22 @@ impl LibShardVault {
         if let Some(shard) = to_seal {
             self.enqueue_seal(shard);
         }
+        ok
     }
 
     fn flush_active(self: &Arc<Self>, min_keys: usize) {
-        let to_seal = {
-            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if active.as_ref().is_some_and(|a| a.keys.len() >= min_keys) {
-                active.take()
-            } else {
-                None
+        for slot in &self.active {
+            let to_seal = {
+                let mut active = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if active.as_ref().is_some_and(|a| a.keys.len() >= min_keys) {
+                    active.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(shard) = to_seal {
+                self.enqueue_seal(shard);
             }
-        };
-        if let Some(shard) = to_seal {
-            self.enqueue_seal(shard);
         }
     }
 
@@ -632,10 +654,16 @@ impl LibShardVault {
             self.seal_on_writer(shard);
             return;
         }
-        let _ = send(Job::SealLibShard {
+        // V3-1.1.6: Track pending seal jobs in `COUNTS.queue` so `end()` /
+        // `finish_offline_writes()` wait for the final unsealed shard instead of
+        // racing exit and losing up to 511 PSOs.
+        COUNTS.queue.fetch_add(1, Relaxed);
+        if !send(Job::SealLibShard {
             vault: Arc::clone(self),
             shard,
-        });
+        }) {
+            COUNTS.queue.fetch_sub(1, Relaxed);
+        }
     }
 
     fn seal_on_writer(&self, shard: ActiveLibShard) {
@@ -1526,6 +1554,26 @@ pub(crate) fn removal_note() -> String {
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    // V3-1.1.6: Hash shader stage bytecodes alone so state permutations of the same
+    // shader(s) partition into the same `LibShardVault` bucket for SASS deduplication.
+    let mut stage_h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in code {
+        stage_h ^= c.len() as u64;
+        stage_h = stage_h.wrapping_mul(0x100_0000_01b3);
+        let head = &c[..c.len().min(64)];
+        for &b in head {
+            stage_h ^= u64::from(b);
+            stage_h = stage_h.wrapping_mul(0x100_0000_01b3);
+        }
+        if c.len() > 64 {
+            for &b in &c[c.len() - 64..] {
+                stage_h ^= u64::from(b);
+                stage_h = stage_h.wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    LAST_STAGE_BUCKET.set(((stage_h ^ (stage_h >> 32)) as u8) & ((LIB_ACTIVE_BUCKETS as u8) - 1));
+
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
@@ -1982,19 +2030,37 @@ pub(crate) fn pipeline_with_lib(
 ) -> windows::core::Result<ID3D12PipelineState> {
     let store = cache.then(store).flatten();
     if let Some(s) = store
-        && !WARMING.get().0
         && let Some(key) = parse_blob_key(name)
         && let Some(vault) = s.lib_vault()
     {
+        // V3-1.1.6: Warmup / offline `precompile` now participate in `LibShardVault`
+        // (no `!WARMING.get().0` bypass), always call `note_last_name(name)` + Tracy
+        // `call("load", name)` on hits, and avoid double-writing `blobs.pack` when
+        // stored cleanly in a stage-partitioned shard!
+        note_last_name(name);
+        if WARMING.get().0 && (vault.contains(&key) || s.on_disk(name)) {
+            WARMING.set((true, true));
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        }
         let kind_idx = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
         let created = Instant::now();
-        if let Some(pso) = vault.try_load(&key, name, &load_lib) {
+        let loaded_pso = {
+            let _call = call("load", name);
+            vault.try_load(&key, name, &load_lib)
+        };
+        if let Some(pso) = loaded_pso {
             COUNTS.with_blob[kind_idx].add(created.elapsed());
             LOADED.fetch_add(1, Relaxed);
             return Ok(pso);
         }
-        let pso = pipeline_in(Some(s), name, kind, create, cached_blob)?;
-        vault.store_pso(key, name, &pso);
+        let bucket = current_stage_bucket();
+        let pso = pipeline_in_mode(Some(s), name, kind, create, cached_blob, false)?;
+        if !vault.store_pso(key, name, &pso, bucket)
+            && let Ok(blob) = cached_blob(&pso)
+            && !blob.is_empty()
+        {
+            keep(s, name, blob, false);
+        }
         return Ok(pso);
     }
     pipeline_in(store, name, kind, create, cached_blob)
@@ -2037,6 +2103,17 @@ fn pipeline_in<T>(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+) -> windows::core::Result<T> {
+    pipeline_in_mode(store, name, kind, create, cached_blob, true)
+}
+
+fn pipeline_in_mode<T>(
+    store: Option<&Store>,
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+    write_pack: bool,
 ) -> windows::core::Result<T> {
     note_last_name(name);
     if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
@@ -2112,7 +2189,7 @@ fn pipeline_in<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let Some(store) = store else { return Ok(pso) };
+    let Some(store) = store.filter(|_| write_pack) else { return Ok(pso) };
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);
@@ -2383,6 +2460,7 @@ fn send(job: Job) -> bool {
                     }
                     Job::SealLibShard { vault, shard } => {
                         vault.seal_on_writer(shard);
+                        COUNTS.queue.fetch_sub(1, Relaxed);
                     }
                     Job::Created => {
                         save_created();

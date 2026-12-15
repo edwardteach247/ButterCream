@@ -188,9 +188,7 @@ pub(crate) fn kept() -> [u64; 4] {
 /// reclaiming ~950 MB of resident Rust heap with zero disk writes while keeping
 /// on-demand `seek_read` reload for any rare unseen pipeline compiled later.
 pub(crate) fn evict_disk_backed() {
-    if crate::memman::tracks()
-        || matches!(std::env::var("LARP_KEEP_SHADER_RAM").ok().as_deref(), Some("1" | "true" | "on"))
-    {
+    if matches!(std::env::var("LARP_KEEP_SHADER_RAM").ok().as_deref(), Some("1" | "true" | "on")) {
         return;
     }
     let Some(shaders) = mem_shaders() else { return };

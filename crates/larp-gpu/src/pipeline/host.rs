@@ -144,10 +144,15 @@ impl Default for GraphicsState {
 
 impl GraphicsState {
     /// Whether this pipeline renders depth-tested world geometry or depth-only
-    /// shadow maps (safe to compile asynchronously during warm gameplay, unlike
-    /// fullscreen no-depth lighting/post-process passes).
+    /// Opaque depth-writing world geometry or depth-only shadow PSO (safe to
+    /// compile asynchronously during warm gameplay, unlike fullscreen no-depth
+    /// lighting/post-process passes AND depth-tested transparent VFX/explosion/
+    /// smoke/fire/decal PSOs with `DepthWriteMask == ZERO` which must be prebound
+    /// and never silently dropped per `V3-1.1.6`).
     pub(crate) fn is_depth_tested_geometry(&self) -> bool {
-        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+        self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
     }
 
     /// Deduplicates immutable `GraphicsState` instances across the title's

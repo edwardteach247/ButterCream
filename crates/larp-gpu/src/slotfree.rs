@@ -199,15 +199,19 @@ fn finish_push(push: usize, ready: Vec<u64>, early: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
-    for slot in ready {
+    // Before the push: once the pool has the slot, a view written there
+    // on another thread is made at once and must find no hold.
+    for &slot in &ready {
         #[cfg(feature = "diagnostics")]
         if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             w.remove(&slot);
         }
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
         crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
+    }
+    // V3-1.1.9: Clear all returning non-registry null slots via 1x `CopyDescriptors`
+    // from the static 512-slot CPU null-SRV block instead of 512x `CreateSRV(NULL)`.
+    crate::descriptor::view_slots_returning(&ready);
+    for slot in ready {
         push(slot);
     }
 }
