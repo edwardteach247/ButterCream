@@ -209,8 +209,8 @@ static KNOWN_GPU_WAIT_ADDRS: KnownGpuWaitAddrs<64> = KnownGpuWaitAddrs::new();
 
 /// One thing a waiting queue holds back.
 enum Held {
-    /// The queue waits for the fence to reach the value.
-    Wait(crate::fence::FenceRef, u64, #[allow(dead_code)] WaitingFenceGuard),
+    /// The queue waits for the fence to reach the value (`#6859`).
+    Wait(crate::fence::FenceWait, #[allow(dead_code)] WaitingFenceGuard),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait, #[allow(dead_code)] ValueWaitGuard),
     /// A submission: the lists' host sides, taken from the title's lists
@@ -1255,6 +1255,24 @@ fn submit_cut(this: This, lists: &[This]) {
             first < lists.len()
         )
     });
+    let split_held = if first < lists.len() && crate::copyback::buffers::whole_enabled() {
+        let head_has_lists =
+            first > 0 && lists[..first].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+        let tail_has_lists = lists[first..].iter().any(|&l| !crate::list::host_lists_of(l).is_empty());
+        if head_has_lists && tail_has_lists {
+            let held = std::sync::Arc::new(crate::copyback::buffers::Held::default());
+            for &l in &lists[..first] {
+                for h in crate::list::host_lists_of(l) {
+                    h.hold_readbacks(std::sync::Arc::clone(&held), false);
+                }
+            }
+            Some(held)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if first > 0 && crate::host::late() {
         let host_queue = crate::queues::for_kind(queue(this).kind);
         if !crate::host::sendprep::execute(host, &lists[..first], host_queue, this as usize) {
@@ -1283,6 +1301,20 @@ fn submit_cut(this: This, lists: &[This]) {
     crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
+        if crate::copyback::buffers::whole_enabled() {
+            let last_nonempty = parts.iter().rposition(|(_, taken, _)| !taken.is_empty());
+            let nonempty_parts = parts.iter().filter(|(_, taken, _)| !taken.is_empty()).count();
+            let held = split_held.or_else(|| {
+                (nonempty_parts >= 2).then(|| std::sync::Arc::new(crate::copyback::buffers::Held::default()))
+            });
+            if let (Some(held), Some(last_idx)) = (held, last_nonempty) {
+                for (idx, (_, taken, _)) in parts.iter().enumerate() {
+                    for d in taken {
+                        d.host().hold_readbacks(std::sync::Arc::clone(&held), idx == last_idx);
+                    }
+                }
+            }
+        }
         static SEEN: AtomicU64 = AtomicU64::new(0);
         if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::debug!(
@@ -1366,9 +1398,7 @@ fn drain_held(forcing: DrainForce) {
             loop {
                 let met = match held.front() {
                     None => break,
-                    Some(Held::Wait(fence, value, _))
-                        if !force && crate::fence::value(fence.as_this()) < *value =>
-                    {
+                    Some(Held::Wait(wait, _)) if !force && !wait.met() => {
                         break;
                     }
                     Some(Held::Value(wait, _)) => match value_met(wait) {
@@ -1656,8 +1686,13 @@ pub(crate) fn held_report() -> Vec<String> {
         };
         let stands = match held.front() {
             None => "nothing".to_string(),
-            Some(Held::Wait(fence, value, _)) => {
-                format!("a wait for the fence {:#x} to reach {value} (now {})", fence.addr(), crate::fence::value(fence.as_this()))
+            Some(Held::Wait(wait, _)) => {
+                format!(
+                    "a wait for the fence {:#x} to reach {} (now {})",
+                    wait.fence.addr(),
+                    wait.target,
+                    crate::fence::value(wait.fence.as_this())
+                )
             }
             Some(Held::Value(wait, _)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
             Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
@@ -1961,7 +1996,20 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Wait);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Wait);
     if !this.is_null() {
-        let now = crate::fence::value(fence);
+        let (now, behind) = {
+            // Lock order: queue held, then fence waiters (`#6859`).
+            let q = queue(this);
+            let mut held = lock(&q.held);
+            let now = crate::fence::value(fence);
+            let behind = !held.is_empty() || q.running.load(Ordering::Acquire);
+            if (behind || now < value)
+                && let Some(wait) = crate::fence::FenceWait::register(fence, value, behind)
+            {
+                let guard = WaitingFenceGuard::register(wait.fence.addr());
+                held.push_back(Held::Wait(wait, guard));
+            }
+            (now, !held.is_empty())
+        };
         // Whether the title uses this at all (the first calls).
         {
             static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1971,17 +2019,6 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         }
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || format!("WAIT queue kind {} for fence {fence:?} value {value} (now {now})", queue(this).kind));
-        let behind = {
-            let q = queue(this);
-            let mut held = lock(&q.held);
-            let behind = !held.is_empty() || q.running.load(Ordering::Acquire) || now < value;
-            if behind {
-                let fence_ref = crate::fence::FenceRef::retain(fence);
-                let guard = WaitingFenceGuard::register(fence_ref.addr());
-                held.push_back(Held::Wait(fence_ref, value, guard));
-            }
-            behind
-        };
         if behind {
             static SEEN: AtomicU64 = AtomicU64::new(0);
             if SEEN.fetch_add(1, Ordering::Relaxed) < 8 {

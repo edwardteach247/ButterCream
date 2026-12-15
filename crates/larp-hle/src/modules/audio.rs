@@ -1009,6 +1009,18 @@ impl<'a> DecoderContext<'a> {
         let _ring = lock(self.ring);
         self.live.set_field(word, shift, bits, value);
     }
+
+    /// The title can refill an input as soon as its valid bit clears. The last
+    /// frame can keep the ring full until then, so select the other queued input
+    /// before clearing the exhausted valid bit (`18-larpcity-neo 7efded34`).
+    fn finish_input(&mut self, current: u32) {
+        let other = 1 - current;
+        if self.field(0, 20 + other, 1) != 0 {
+            self.set_field(4, 31, 1, other);
+        }
+        self.set_field(2, 0, 26, 0);
+        self.set_field(0, 20 + current, 1, 0);
+    }
 }
 
 impl Xma {
@@ -1166,8 +1178,17 @@ impl Xma {
 
     /// Fills every enabled context owned by `shard` round-robin (one block per
     /// voice per round) while keeping `LARP_AUDIO_BUFFER_MS` of PCM decoded ahead.
-    fn pump_shard(&self, busy: &mut Vec<u32>, shard: usize, total_shards: usize) {
+    fn pump_shard(
+        &self,
+        busy: &mut Vec<u32>,
+        shard: usize,
+        total_shards: usize,
+        dirty: Option<&std::sync::atomic::AtomicBool>,
+    ) {
         let start = Instant::now();
+        if let Some(dirty) = dirty {
+            dirty.store(false, std::sync::atomic::Ordering::Release);
+        }
         busy.clear();
         for (word_idx, word) in self.active_mask.iter().enumerate() {
             let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
@@ -1202,6 +1223,11 @@ impl Xma {
                 active += u32::from(first);
                 step(context, voice, &slot.ring, lead_ms)
             });
+            // Revisit newly enabled or refilled voices after each full round so
+            // continuously drained rings cannot starve a new voice (`18-larpcity-neo e3d46501`).
+            if dirty.is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
+                break;
+            }
             first = false;
         }
         let took = start.elapsed();
@@ -1213,7 +1239,7 @@ impl Xma {
     #[cfg(test)]
     fn pump(&self) {
         let mut busy = Vec::new();
-        self.pump_shard(&mut busy, 0, 1);
+        self.pump_shard(&mut busy, 0, 1, None);
     }
 }
 
@@ -1437,7 +1463,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     }
     let Some(cached_input) = voice.input_cache[slot_idx].take() else {
         voice.frame_cursor = xma::PacketCursor::default();
-        context.set_field(0, 20 + current, 1, 0);
+        context.finish_input(current);
         return true;
     };
     let data = cached_input.3.as_bytes();
@@ -1469,7 +1495,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
             });
         }
         voice.input_cache[slot_idx] = Some(cached_input);
-        context.set_field(0, 20 + current, 1, 0);
+        context.finish_input(current);
         return true;
     };
     voice.input_cache[slot_idx] = Some(cached_input);
@@ -1523,9 +1549,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        context.finish_input(current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     voice.frame = pcm;
     true
 }
@@ -1559,9 +1586,10 @@ fn decode_across(context: &mut DecoderContext<'_>, voice: &mut Voice, current: u
     voice.pcm.extend(&pcm[skip..]);
     let next = frame.next.and_then(|at| at.checked_sub(seam * xma::PACKET_BYTES * 8)).unwrap_or(0);
     if next == 0 {
-        context.set_field(0, 20 + current, 1, 0);
+        context.finish_input(current);
+    } else {
+        context.set_field(2, 0, 26, next as u32);
     }
-    context.set_field(2, 0, 26, next as u32);
     true
 }
 
@@ -1670,6 +1698,8 @@ fn xma_decoder_priority(audio_priority: AudioPriority) -> AudioPriority {
 const XMA_SHARDS: usize = 2;
 static XMA_PARKED: [std::sync::atomic::AtomicBool; XMA_SHARDS] =
     [const { std::sync::atomic::AtomicBool::new(false) }; XMA_SHARDS];
+static XMA_DIRTY: [std::sync::atomic::AtomicBool; XMA_SHARDS] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; XMA_SHARDS];
 static XMA_LAST_WAKE_US: [std::sync::atomic::AtomicU64; XMA_SHARDS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; XMA_SHARDS];
 
@@ -1739,10 +1769,15 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                         if shard == 0 {
                             self::lock::tick();
                         }
-                        xma().pump_shard(&mut busy, shard, XMA_SHARDS);
+                        xma().pump_shard(&mut busy, shard, XMA_SHARDS, Some(&XMA_DIRTY[shard]));
+                        if XMA_DIRTY[shard].load(std::sync::atomic::Ordering::Acquire) {
+                            continue;
+                        }
                         let wait_ms = if busy.is_empty() { 25 } else { 4 };
                         XMA_PARKED[shard].store(true, std::sync::atomic::Ordering::Release);
-                        std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
+                        if !XMA_DIRTY[shard].load(std::sync::atomic::Ordering::Acquire) {
+                            std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
+                        }
                         XMA_PARKED[shard].store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                 })
@@ -1750,6 +1785,7 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
         })
     });
     let shard = (voice_index as usize) % XMA_SHARDS;
+    XMA_DIRTY[shard].store(true, std::sync::atomic::Ordering::Release);
     // Fast skip: if the shard thread is already awake and actively pumping, no syscall needed!
     if !XMA_PARKED[shard].load(std::sync::atomic::Ordering::Acquire) {
         return;

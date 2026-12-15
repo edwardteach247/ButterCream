@@ -1147,7 +1147,7 @@ fn compute_pipeline(
     let load_lib = |lib: &ID3D12PipelineLibrary1, wname: windows::core::PCWSTR| unsafe {
         lib.LoadComputePipeline(wname, desc)
     };
-    super::blobs::pipeline_with_lib(name, "compute", cache && !bypass, load_lib, create)
+    super::blobs::pipeline_with_lib(device, name, "compute", cache && !bypass, load_lib, create)
 }
 
 /// Precomputed full-res stochastic reflection indirect-dispatch shift classification
@@ -1827,12 +1827,12 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if fixed_list.is_some() => {
+                Err(e) if fixed_list.is_some() && !super::blobs::device_lost(e.code()) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused with fixed-list root SRV, retrying tabled");
                     host.log_messages();
                     return Self::build(shaders, g, quad, dynamic, fallback, lean, false);
                 }
-                Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
+                Err(e) if can_fallback && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1973,7 +1973,7 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
-                Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
+                Err(e) if can_fallback && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -2121,6 +2121,7 @@ impl HostPipeline {
                     return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, cache);
                 }
                 super::blobs::pipeline_with_lib(
+                    &host.device,
                     name,
                     "graphics",
                     cache,
@@ -2158,7 +2159,10 @@ impl HostPipeline {
             tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
             return None;
         }
-        if made.is_err() && rect_gs.is_some() {
+        if let Err(ref e) = made
+            && rect_gs.is_some()
+            && !super::blobs::device_lost(e.code())
+        {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
@@ -2168,7 +2172,7 @@ impl HostPipeline {
         }
         let (pso, shared) = match made {
             Ok(pso) => pso,
-            Err(e) if can_fallback && !super::make::out_of_memory(&e) => {
+            Err(e) if can_fallback && !super::make::out_of_memory(&e) && !super::blobs::device_lost(e.code()) => {
                 tracing::warn!(
                     error = %e,
                     ?shaders,
@@ -2323,15 +2327,16 @@ fn stream_pipeline<S>(
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
+    let device2 = device.cast::<ID3D12Device2>()?;
     super::blobs::pipeline_with_lib(
+        device,
         name,
         kind,
         cache,
         |lib, wname| unsafe { lib.LoadPipeline(wname, &desc) },
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { super::blobs::create_stream_pso(&device, &desc, "make") },
+            None => unsafe { super::blobs::create_stream_pso(&device2, &desc, "make") },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -2344,7 +2349,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { super::blobs::create_stream_pso(&device, &desc, "load") }
+                unsafe { super::blobs::create_stream_pso(&device2, &desc, "load") }
             }
         },
     )

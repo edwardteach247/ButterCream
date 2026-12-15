@@ -1888,6 +1888,23 @@ fn advance(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &m
 /// holds every piece of its levels; the texture shown before is let go
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
+/// `LARP_WHOLE_LEVELS_STAY=0` (or `off`/`false`/`no`) lets a streaming mip
+/// change with missing pieces replace a complete texture, as before; on by
+/// default (`ravana 9606f6d8`, GPL-3.0-or-later).
+fn whole_levels_stay() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_whole_levels_stay(std::env::var("LARP_WHOLE_LEVELS_STAY").ok().as_deref()))
+}
+
+fn parse_whole_levels_stay(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[inline]
+fn stays_back(whole: bool, shown_whole: bool, stay_enabled: bool) -> bool {
+    !whole && shown_whole && stay_enabled
+}
+
 fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if c.found {
@@ -1930,6 +1947,10 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
+    let mut card_copies = 0u64;
+    #[cfg(feature = "diagnostics")]
+    let mut card_bytes = 0u64;
+    let mut prewarm_hosted: Option<Arc<Hosted>> = None;
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
@@ -1960,12 +1981,14 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
-                add(CARD_COPIES, subresources.len() as u64);
+                card_copies = subresources.len() as u64;
                 #[cfg(feature = "diagnostics")]
-                add(CARD_BYTES, bytes);
+                {
+                    card_bytes = bytes;
+                }
                 if !subresources.is_empty() {
                     if hosted.made().is_none() {
-                        prewarm.push(hosted.clone());
+                        prewarm_hosted = Some(hosted.clone());
                     }
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
@@ -1977,6 +2000,18 @@ fn complete(store: &mut Store, prewarm: &mut Vec<Arc<Hosted>>, handle: u64, r: &
                 });
             }
         }
+    }
+    if stays_back(whole, r.shown_whole, whole_levels_stay()) {
+        add(KEPT_BACK, 1);
+        return;
+    }
+    if let Some(h) = prewarm_hosted {
+        prewarm.push(h);
+    }
+    if card_copies > 0 {
+        add(CARD_COPIES, card_copies);
+        #[cfg(feature = "diagnostics")]
+        add(CARD_BYTES, card_bytes);
     }
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
@@ -3955,7 +3990,8 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const KEPT_BACK: usize = 44;
+const COUNTS: usize = 45;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3987,7 +4023,7 @@ pub(crate) fn line(frames: f64) {
                 "mip handles per frame: handed out {:.2} whole, {:.2} in place; level sets grown {:.2}, shrunk {:.2}; \
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
-                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
+                 {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, kept back (incomplete) {:.2}, slots made again {:.1}; resource \
                  objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
@@ -4004,6 +4040,7 @@ pub(crate) fn line(frames: f64) {
                 c[VIEWS],
                 c[VIEWS_DEVICE],
                 c[EXCHANGED],
+                c[KEPT_BACK],
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
             );

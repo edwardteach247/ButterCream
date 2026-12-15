@@ -4697,6 +4697,22 @@ fn distant_rt_shadows_left_out(shaders: &[Arc<Shader>]) -> bool {
         .any(|s| DISTANT_RT_SHADOWS.iter().any(|h| s.hash.eq_ignore_ascii_case(h)))
 }
 
+/// `34992f2b65a789a5` (`TemporalResolve1_Alpha`): left out while ray tracing is off
+/// to prevent glowing indoor glass (`09-darner 0bf23efe`; `LARP_GLASS_RESOLVE=1` keeps it).
+fn glass_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
+    const GLASS_RESOLVE: &str = "34992f2b65a789a5";
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT.get_or_init(|| {
+        !crate::rt::active()
+            && std::env::var("LARP_GLASS_RESOLVE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("1")
+    });
+    out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(GLASS_RESOLVE))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in LARP_LEAVE_OUT");
@@ -4712,6 +4728,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if distant_rt_shadows_left_out(shaders) {
         return Some("distant RT shadows turned off (LARP_DISTANT_RT_SHADOWS=0)");
+    }
+    if glass_resolve_left_out(shaders) {
+        return Some("see-through temporal resolve left out while RT is off: prevents glowing indoor glass (LARP_GLASS_RESOLVE=1 keeps it)");
     }
     None
 }

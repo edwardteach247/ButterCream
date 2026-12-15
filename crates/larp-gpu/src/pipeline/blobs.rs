@@ -47,6 +47,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+};
+use windows::core::{Error, HRESULT};
 
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
@@ -1995,12 +2000,43 @@ pub(crate) unsafe fn create_stream_pso(
     unsafe { finish_guarded(hr, out, &fault, mode) }
 }
 
+/// Errors that make further creation attempts on the same device futile (`#4682`).
+pub(super) fn device_lost(code: HRESULT) -> bool {
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// D3D12 can return a generic error from creation after removing its device.
+fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
+    if device_lost(error.code()) {
+        return error;
+    }
+    match removed_reason() {
+        Ok(()) => error,
+        Err(reason) if device_lost(reason.code()) => reason,
+        Err(reason) => {
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: unrecognized GetDeviceRemovedReason result, keeping creation error"
+            );
+            error
+        }
+    }
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
-/// if there is one, else (or if the host refuses it) by `create(None)`,
+/// if there is one, else (or if the host refuses the blob) by `create(None)`,
 /// its blob then queued for the writer. `cache` must be false when the
 /// pipeline's static sampler slots are not stable across runs.
 #[allow(dead_code)]
 pub(crate) fn pipeline(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     cache: bool,
@@ -2010,7 +2046,10 @@ pub(crate) fn pipeline(
         cache.then(store).flatten(),
         name,
         kind,
-        create,
+        |blob| {
+            // SAFETY: reads the status of the device that just rejected creation.
+            create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+        },
         cached_blob,
     )
 }
@@ -2022,12 +2061,17 @@ pub(crate) fn pipeline(
 /// / cold compile and transparently store into the active mutable shard for
 /// asynchronous sealing.
 pub(crate) fn pipeline_with_lib(
+    device: &ID3D12Device,
     name: &str,
     kind: &str,
     cache: bool,
     load_lib: impl Fn(&ID3D12PipelineLibrary1, windows::core::PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let wrapped_create = |blob: Option<&[u8]>| {
+        // SAFETY: reads the status of the device that just rejected creation.
+        create(blob).map_err(|error| creation_failure(error, || unsafe { device.GetDeviceRemovedReason() }))
+    };
     let store = cache.then(store).flatten();
     if let Some(s) = store
         && let Some(key) = parse_blob_key(name)
@@ -2054,7 +2098,7 @@ pub(crate) fn pipeline_with_lib(
             return Ok(pso);
         }
         let bucket = current_stage_bucket();
-        let pso = pipeline_in_mode(Some(s), name, kind, create, cached_blob, false)?;
+        let pso = pipeline_in_mode(Some(s), name, kind, &wrapped_create, cached_blob, false)?;
         if !vault.store_pso(key, name, &pso, bucket)
             && let Ok(blob) = cached_blob(&pso)
             && !blob.is_empty()
@@ -2063,7 +2107,7 @@ pub(crate) fn pipeline_with_lib(
         }
         return Ok(pso);
     }
-    pipeline_in(store, name, kind, create, cached_blob)
+    pipeline_in(store, name, kind, wrapped_create, cached_blob)
 }
 
 /// Once, on the first cached graphics/mesh pipeline loaded from its blob during
@@ -2147,6 +2191,7 @@ fn pipeline_in_mode<T>(
                     });
                     return Ok(pso);
                 }
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());

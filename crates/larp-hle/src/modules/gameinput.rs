@@ -254,11 +254,93 @@ pub fn xinput_pad_present() -> bool {
 }
 
 /// Installs the DualSense adaptive-trigger hook (with the PS5 R2 vehicle notch and rumble
-/// curve) unless `LARP_DS_TRIGGERS=0`, and the DualSense haptics unless `LARP_DS_HAPTICS=0`;
-/// both default to on when a PlayStation controller is connected.
+/// curve) unless `LARP_DS_TRIGGERS=0`, the DualSense haptics unless `LARP_DS_HAPTICS=0`,
+/// and a console control handler so Ctrl+C / Ctrl+Break / console close run orderly shutdown
+/// hooks before releasing active triggers and rumble (`#6810`).
 pub fn install_dualsense_triggers() {
+    #[cfg(windows)]
+    install_console_ctrl_handler();
     playstation::install_hook();
     haptics::install();
+}
+
+/// Runs `orderly` then `release` on `CTRL_C_EVENT` (0), `CTRL_BREAK_EVENT` (1),
+/// and `CTRL_CLOSE_EVENT` (2), isolating both behind `catch_unwind` (`#6810`).
+#[cfg(any(windows, test))]
+fn on_console_ctrl(ctrl_type: u32, orderly: impl FnOnce(), release: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if ctrl_type > 2 {
+        return;
+    }
+    if catch_unwind(AssertUnwindSafe(orderly)).is_err() {
+        tracing::warn!(
+            "console control: an orderly-shutdown step panicked; the pads are still released"
+        );
+    }
+    if catch_unwind(AssertUnwindSafe(release)).is_err() {
+        tracing::warn!("console control: releasing the pads panicked");
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        on_console_ctrl(
+            ctrl_type,
+            super::lifecycle::run_orderly_shutdown_hooks,
+            shutdown,
+        );
+        0 // FALSE: Windows' default handler then ends the process.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
+}
+
+#[cfg(test)]
+mod console_ctrl_tests {
+    use super::on_console_ctrl;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ctrl_c_break_and_close_run_orderly_shutdown_then_release_pads() {
+        for ctrl_type in [0, 1, 2] {
+            let order = RefCell::new(Vec::new());
+            on_console_ctrl(
+                ctrl_type,
+                || order.borrow_mut().push("orderly"),
+                || order.borrow_mut().push("release"),
+            );
+            assert_eq!(*order.borrow(), ["orderly", "release"], "event {ctrl_type}");
+        }
+        for ctrl_type in [5, 6] {
+            let (orderly, release) = (Cell::new(0), Cell::new(0));
+            on_console_ctrl(
+                ctrl_type,
+                || orderly.set(orderly.get() + 1),
+                || release.set(release.get() + 1),
+            );
+            assert_eq!((orderly.get(), release.get()), (0, 0), "event {ctrl_type}");
+        }
+    }
+
+    #[test]
+    fn panicking_shutdown_hook_still_releases_pads() {
+        let released = Cell::new(false);
+        on_console_ctrl(0, || panic!("shutdown hook failed"), || released.set(true));
+        assert!(released.get());
+    }
 }
 
 /// The documented errors.

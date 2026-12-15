@@ -105,13 +105,29 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        // The manifest may spell the id with a `0x` prefix or with spaces
+        // inside it (`0x0000 1234`); both used to fail the parse and the
+        // title silently became id 0.
+        let id = get("Game/TitleId").and_then(|v| {
+            let digits: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            let digits = digits
+                .strip_prefix("0x")
+                .or_else(|| digits.strip_prefix("0X"))
+                .unwrap_or(&digits);
+            u32::from_str_radix(digits, 16).ok()
+        });
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Saturating: `SizeMB * 1 MiB` wraps in u64 once SizeMB >= 2^44
+            // (for example 2^44 wraps to 0). Clamp overflowing manifests to
+            // the largest MiB-aligned value below u64::MAX.
+            storage_bytes: storage_mb
+                .unwrap_or(0_u64)
+                .checked_mul(1_u64 << 20)
+                .unwrap_or(u64::MAX & !((1_u64 << 20) - 1)),
         }
     }
 
@@ -294,5 +310,35 @@ mod saves_path_tests {
             saves_path(storage, Some(r"D:\shared-saves")),
             PathBuf::from(r"D:\shared-saves")
         );
+    }
+}
+
+#[cfg(test)]
+mod title_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn a_prefixed_or_spaced_title_id_is_the_id_it_names() {
+        let prefixed = Title::from_manifest("<Game><TitleId>0x00001234</TitleId></Game>");
+        assert_eq!(prefixed.id, 0x1234);
+        assert_eq!(format!("{:08X}", prefixed.id), "00001234");
+        assert_eq!(Title::from_manifest("<Game><TitleId>0x0000 1234</TitleId></Game>").id, 0x1234);
+        assert_eq!(Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>").id, 0x1234);
+        assert_eq!(Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>").id, 0x1234);
+        assert_eq!(Title::from_manifest("<Game><TitleId>not hex</TitleId></Game>").id, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_overflow_saturates() {
+        const MAX_ALIGNED: u64 = 18_446_744_073_708_503_040;
+        assert_eq!(
+            Title::from_manifest("<Game><PersistentLocalStorage><SizeMB>2048</SizeMB></PersistentLocalStorage></Game>").storage_bytes,
+            2048 * (1_u64 << 20)
+        );
+        assert_eq!(Title::from_manifest("<Game></Game>").storage_bytes, 0);
+        for mb in [17_592_186_044_415_u64, 17_592_186_044_416, 17_592_186_044_417, u64::MAX] {
+            let xml = format!("<Game><PersistentLocalStorage><SizeMB>{mb}</SizeMB></PersistentLocalStorage></Game>");
+            assert_eq!(Title::from_manifest(&xml).storage_bytes, MAX_ALIGNED);
+        }
     }
 }

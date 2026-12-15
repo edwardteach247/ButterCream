@@ -239,16 +239,25 @@ fn hook(hwnd: HWND) {
     }
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
-    unsafe {
+    let hooked = unsafe {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
-        wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
-        wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
-        let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
-        tracing::debug!(
-            brush = format_args!("{brush:#x}"),
-            "title window: its class's background brush (erased black instead)"
-        );
+        if title == 0 {
+            false
+        } else {
+            wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
+            wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+            let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
+            tracing::debug!(
+                brush = format_args!("{brush:#x}"),
+                "title window: its class's background brush (erased black instead)"
+            );
+            true
+        }
+    };
+    if !hooked {
+        return;
     }
+    larp_gpu::note_title_window(hwnd);
     super::theme::apply(hwnd);
     detach_ime(hwnd);
 }
@@ -322,6 +331,7 @@ extern "system" fn window_proc(
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             larp_gpu::window_destroyed(hwnd);
+            larp_gpu::forget_title_window(hwnd);
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
@@ -400,7 +410,7 @@ pub(crate) fn relaunch_without_env(
     args: Vec<std::ffi::OsString>,
     remove_env: Vec<&'static str>,
 ) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -428,6 +438,11 @@ pub(crate) fn relaunch_without_env(
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+    if duplicated && !me.is_null() {
+        // Our duplicate: the child has its own inherited copy by now (or never started) (#4970).
+        // SAFETY: a handle `DuplicateHandle` made for us above.
+        unsafe { CloseHandle(me) };
     }
 }
 

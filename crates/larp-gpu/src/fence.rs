@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,10 +28,68 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
-    /// Number of queued `SetEventOnCompletion` waiters in `waiters`.
+    /// Registration and publication of each signal share this lock (`#6859`).
+    waiters: Mutex<Vec<(u64, Completion)>>,
+    /// Signalled whenever [`set`] publishes a new fence value so null-event
+    /// blocking callers wake without lost signals.
+    changed: Condvar,
+    /// Number of queued waiters in `waiters`.
     waiter_count: AtomicUsize,
+}
+
+enum Completion {
+    Event(usize),
+    /// Remembers a reached threshold across deferred signal batches / rewinds (`#6859`).
+    Threshold(Arc<OnceLock<()>>),
+}
+
+/// One pending queue or null-event wait, retaining its fence until consumed.
+pub(crate) struct FenceWait {
+    pub(crate) fence: FenceRef,
+    pub(crate) target: u64,
+    reached: Arc<OnceLock<()>>,
+}
+
+impl FenceWait {
+    /// Register before settling or draining. A wait behind queued work must
+    /// still take its place in line even if the current value is high enough.
+    pub(crate) fn register(this: This, target: u64, behind_work: bool) -> Option<Self> {
+        let fence = fence(this);
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if !behind_work && fence.value.load(Ordering::Acquire) >= target {
+            return None;
+        }
+        let reached = Arc::new(OnceLock::new());
+        waiters.push((target, Completion::Threshold(Arc::clone(&reached))));
+        fence.waiter_count.fetch_add(1, Ordering::Release);
+        Some(Self {
+            fence: FenceRef::retain(this),
+            target,
+            reached,
+        })
+    }
+
+    /// A signal reached the target, or a bottom-of-pipe write meets it now.
+    pub(crate) fn met(&self) -> bool {
+        value(self.fence.as_this()) >= self.target || self.reached.get().is_some()
+    }
+}
+
+impl Drop for FenceWait {
+    fn drop(&mut self) {
+        if self.reached.get().is_none() {
+            let fence = fence(self.fence.as_this());
+            let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let before = waiters.len();
+            waiters.retain(|(_, w)| {
+                !matches!(w, Completion::Threshold(r) if Arc::ptr_eq(r, &self.reached))
+            });
+            let removed = before - waiters.len();
+            if removed > 0 {
+                fence.waiter_count.fetch_sub(removed, Ordering::Release);
+            }
+        }
+    }
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -52,6 +110,7 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
         waiter_count: AtomicUsize::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
@@ -295,63 +354,85 @@ pub(crate) fn has_waiters(addr: usize) -> bool {
     }
     ADDR_WAITERS.contains((&raw const f.value) as usize)
 }
-extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
-    let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
-    let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    if fence.value.load(Ordering::Acquire) >= value {
-        if !event.is_null() {
-            set_event(event as usize);
-        }
+/// Register before settling: the settle itself can reach and rewind the fence (`#6859`).
+fn wait_null_event_with(this: This, target: u64, settle: impl FnOnce()) -> HRESULT {
+    if value(this) >= target {
         return S_OK;
     }
+    let Some(wait) = FenceWait::register(this, target, false) else {
+        return S_OK;
+    };
+    settle();
+    let fence = fence(this);
+    let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let waiters = fence
+        .changed
+        .wait_while(waiters, |_| !wait.met())
+        .unwrap_or_else(|e| e.into_inner());
+    drop(waiters);
+    S_OK
+}
+
+extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+    let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
         if crate::host::late() {
-            drop(waiters);
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-            return E_NOTIMPL;
+            return wait_null_event_with(this, value, crate::host::settle_for_fence);
         }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
+        if crate::fence::value(this) >= value {
+            return S_OK;
+        }
         tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    let fence = fence(this);
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    if fence.value.load(Ordering::Acquire) >= value {
+        set_event(event as usize);
+        return S_OK;
+    }
+    waiters.push((value, Completion::Event(event as usize)));
     fence.waiter_count.fetch_add(1, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
 }
-/// Moves the fence to `value` and sets the events that waited for it.
+/// Moves the fence to `value` and sets the events / thresholds that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     {
         let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        fence.value.store(value, Ordering::Release);
-        crate::framewaits::reached(this as usize, value);
-        let mut removed = 0usize;
-        waiters.retain(|&(wanted, event)| {
-            let reached = wanted <= value;
-            if reached {
-                set_event(event);
-                removed += 1;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::fence_set(event);
-            }
-            !reached
-        });
-        if removed > 0 {
-            fence.waiter_count.fetch_sub(removed, Ordering::Release);
-        }
+        publish_locked(this, value, &mut waiters);
     }
+    fence.changed.notify_all();
     wake_address((&raw const fence.value).cast());
+}
+
+fn publish_locked(this: This, value: u64, waiters: &mut Vec<(u64, Completion)>) {
+    let fence = fence(this);
+    fence.value.store(value, Ordering::Release);
+    crate::framewaits::reached(this as usize, value);
+    let mut removed = 0usize;
+    waiters.retain(|(wanted, completion)| {
+        if *wanted > value {
+            return true;
+        }
+        removed += 1;
+        match completion {
+            Completion::Event(event) => {
+                set_event(*event);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::fence_set(*event);
+            }
+            Completion::Threshold(reached) => {
+                let _ = reached.set(());
+            }
+        }
+        false
+    });
+    if removed > 0 {
+        fence.waiter_count.fetch_sub(removed, Ordering::Release);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
@@ -473,5 +554,30 @@ mod tests {
         drop(g2);
         assert!(!small.contains(0x1000));
         assert_eq!(small.count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn null_event_and_fence_wait_remember_threshold_across_rewind() {
+        let f = new_test_fence(0);
+        assert_eq!(
+            wait_null_event_with(f, 10, || {
+                set(f, 10);
+                set(f, 5);
+            }),
+            S_OK
+        );
+        assert_eq!(completed(f), 5);
+        let w1 = FenceWait::register(f, 10, false).expect("below target");
+        let w2 = FenceWait::register(f, 11, false).expect("below target");
+        set(f, 10);
+        set(f, 5);
+        assert!(w1.met());
+        assert!(!w2.met());
+        fence(f).value.store(11, Ordering::Release);
+        assert!(w2.met());
+        drop(w1);
+        drop(w2);
+        assert_eq!(fence(f).waiter_count.load(Ordering::Acquire), 0);
+        release(f);
     }
 }
