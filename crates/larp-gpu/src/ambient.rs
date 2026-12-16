@@ -532,15 +532,15 @@ fn scrub_word(chroma: bool, red: bool, red_bounce: bool) -> u32 {
     u32::from(chroma) | (u32::from(red) << 1) | (u32::from(red && red_bounce) << 2)
 }
 
-const WORDS: usize = 20;
+const WORDS: usize = 21;
 
 const SOURCE: &str = r#"
 // The depth range is volatile: keep and mean do not read depth and pass the
 // image UAV handle in that table slot instead.
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 // Stencil-aware place/gather root signature (`t1`: scene stencil SRV).
 // Adapted from `ReTerryDavis/ReVIctory` (`cac3d3c`, GPL-3.0).
-#define RS_STENCIL "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_STENCIL "RootConstants(num32BitConstants=21, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(SRV(t1, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -552,6 +552,7 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     float jump; float fresh; float dt; float fill;
     float filter; uint chroma_scrub; float least; float cell_rise;
+    uint estimate_only;
 };
 #ifndef BOUND
 Texture2D<float> depth : register(t0);
@@ -574,6 +575,8 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+// The keep's share of the new frame in a cell's light (the rest is the frame before; `09-darner 2dc32d6a`).
+static const float KEEP_NEW = 0.5;
 // cos/sin(2.399963) for golden-angle spiral stepping without per-tap trig.
 static const float CA = -0.7373688780783201;
 static const float SA = 0.6754902942615237;
@@ -691,22 +694,33 @@ void keep(uint3 at : SV_DispatchThreadID) {
     radiance.GetDimensions(w, h);
     float3 sum = 0;
     for (uint y = 0; y < 5; y++) for (uint x = 0; x < 5; x++) {
-        uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
-        float3 c = max(radiance[p], 0.0);
-        c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Scrub raw untraced probe spikes and sanity-clamp residual blue/violet
-        // excess before capping by `energy(c)` so saturated blue cannot poison cells.
-        c = scrub_probe_chroma(c);
-        if (c.b > 2.5 * max(c.r, c.g) && c.b > 0.25) {
-            c.b = max(max(c.r, c.g) * 2.5, 0.25);
-        }
-        // Lamps and glints count, but not for everything.
-        c /= max(1.0, energy(c) / 20.0);
-        // Not the stand-in's own light, reflected (`once`).
+        // Average every texel of the place (`09-darner e2c9ee82`) so a 1-2 px street lamp
+        // shifted by TAA jitter never jumps a cell's brightness 10x frame to frame.
+        uint2 a = (uint2(at.x * 5 + x, at.y * 5 + y) * uint2(w, h)) / uint2(CX * 5, CY * 5);
+        uint2 b = max((uint2(at.x * 5 + x + 1, at.y * 5 + y + 1) * uint2(w, h)) / uint2(CX * 5, CY * 5), a + 1);
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        float3 place = 0;
+        for (uint ty = a.y; ty < b.y; ty++) for (uint tx = a.x; tx < b.x; tx++) {
+            float3 t = max(radiance[uint2(tx, ty)], 0.0);
+            t = any(isnan(t)) || any(isinf(t)) ? 0.0 : t;
+            // Scrub raw untraced probe spikes and sanity-clamp residual blue/violet
+            // excess before capping by `energy(t)` so saturated blue cannot poison cells.
+            t = scrub_probe_chroma(t);
+            if (t.b > 2.5 * max(t.r, t.g) && t.b > 0.25) {
+                t.b = max(max(t.r, t.g) * 2.5, 0.25);
+            }
+            // Lamps and glints count, but not for everything.
+            place += t / max(1.0, energy(t) / 20.0);
+        }
+        float3 c = place / float((b.x - a.x) * (b.y - a.y));
+        // Not the stand-in's own light, reflected (`once`).
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
-    float3 sent = sum / 25.0;
+    // Keep half of the previous frame's cell light (`09-darner 2dc32d6a`) so sub-texel
+    // lamps blinking in/out of jittered radiance stop pumping nearby streets.
+    float4 prev_cell = cells[at.y * CX + at.x];
+    float3 now_cell = sum / 25.0;
+    float3 sent = prev_cell.a > 0.0 && ok3(prev_cell.rgb) ? lerp(prev_cell.rgb, now_cell, KEEP_NEW) : now_cell;
     // (`cell_rise` > 0: a cell's light goes up no faster than e-fold in
     // that many seconds; down at once. The frame's light the cells are
     // taken from has the stand-in's own light in it, a frame late: after
@@ -1299,7 +1313,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef BOUND
-#define RS_BOUND "RootConstants(num32BitConstants=20, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS_BOUND "RootConstants(num32BitConstants=21, b0), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 RWTexture2D<float3> reflected : register(u0);
 // Fallback when the miss program has no scene depth among its tables:
 // use the gathered screen points around the surface texel regardless of direction,
@@ -1466,7 +1480,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 retained = (was * capScale) * (1.0 - reject);
     was = lerp(was, min(was, found / capScale), reject);
 #endif
-    was *= min(1.0, top / max(has, 1e-6));
+    // A luminance limit followed by a per-channel floor would still keep old probe chroma
+    // when estimate-only (`most == 1.0`, RT off): zero old contribution (`09-darner f678316d`).
+    was *= estimate_only != 0u ? 0.0 : min(1.0, top / max(has, 1e-6));
     float3 now = max(was, found * least);
     light[p] = pack(now);
     if (once > 0.0) {
@@ -2204,6 +2220,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[17] = scrub_bits(role == Role::Alpha);
     words[18] = 1.0f32.to_bits();
     words[19] = cell_rise().to_bits();
+    words[20] = u32::from(!rt_active && most() == 1.0);
     let l = &list.list;
     crate::barriers::compute_uav_sync(list);
     // SAFETY: an open list with the heap of the views set; the title's

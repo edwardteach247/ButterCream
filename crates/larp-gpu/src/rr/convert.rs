@@ -115,6 +115,15 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
+// Bitwise IEEE-754 finite checks (SM 5 under Wine/vkd3d-shader lacks `isfinite`; `09-darner ea9304d8`).
+bool finite1(float x) {
+    return (asuint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+bool3 finite3(float3 v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -126,15 +135,15 @@ void main(uint3 id : SV_DispatchThreadID) {
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         float hd = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
         if ((flags & 4u) != 0u) {
-            hd = (hd < 0.0 || !isfinite(hd)) ? 65504.0 : min(hd, 65504.0);
+            hd = (hd < 0.0 || !finite1(hd)) ? 65504.0 : min(hd, 65504.0);
         } else {
-            hd = (hd < 0.0 || !isfinite(hd)) ? 0.0 : hd;
+            hd = (hd < 0.0 || !finite1(hd)) ? 0.0 : hd;
         }
         hit_out[id.xy] = hd;
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
-        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float3 safe = all(finite3(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
         float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
@@ -819,5 +828,11 @@ mod tests {
         let third = fill_counted(&mut held, [2560, 1440], [true, false], &mut made);
         assert_eq!(made.last(), Some(&Guide::Hit), "the hit target of the old size went with it");
         assert_ne!(third.hit, first.hit);
+    }
+
+    #[test]
+    fn shader_avoids_sm5_isfinite_for_wine() {
+        let code: String = super::SOURCE.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        assert!(!code.contains("isfinite("));
     }
 }

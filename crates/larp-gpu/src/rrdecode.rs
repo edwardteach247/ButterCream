@@ -13,12 +13,12 @@
 //! it against the title's encoding as its pixel shaders do it. Keep the two
 //! alike.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 /// A side of the square of pixels a thread group decodes.
 const GROUP: u32 = 8;
@@ -179,11 +179,74 @@ unsafe impl Send for Outputs {}
 unsafe impl Sync for Outputs {}
 
 static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
-struct Heaps(Vec<ID3D12DescriptorHeap>);
-// SAFETY: as above.
-unsafe impl Send for Heaps {}
-static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
-static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
+
+/// Pooled 6-view descriptor heap keyed by its exact bound resources (`50-larp-nerr d0d2777`):
+/// reuses views without per-frame `GetDesc()` or `Create*View()` while holding `ID3D12Resource`
+/// refs so COM pointers cannot ABA-alias freed textures.
+#[derive(Clone)]
+struct HeapKey {
+    inputs: [ID3D12Resource; 3],
+    outputs: [ID3D12Resource; 3],
+    albedo_srgb: bool,
+}
+
+impl HeapKey {
+    fn same(&self, other: &HeapKey) -> bool {
+        self.albedo_srgb == other.albedo_srgb
+            && self.inputs.iter().zip(&other.inputs).all(|(a, b)| a.as_raw() == b.as_raw())
+            && self.outputs.iter().zip(&other.outputs).all(|(a, b)| a.as_raw() == b.as_raw())
+    }
+}
+
+struct GuideHeap {
+    heap: ID3D12DescriptorHeap,
+    key: Option<HeapKey>,
+}
+
+// SAFETY: D3D12 descriptor heaps and resources are free-threaded.
+unsafe impl Send for GuideHeap {}
+
+static FREE_HEAPS: Mutex<Vec<GuideHeap>> = Mutex::new(Vec::new());
+
+impl GuideHeap {
+    fn take(device: &ID3D12Device, key: &HeapKey) -> Result<(Self, bool), &'static str> {
+        let mut free = FREE_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = free.iter().position(|g| g.key.as_ref().is_some_and(|k| k.same(key))) {
+            return Ok((free.swap_remove(at), true));
+        }
+        if let Some(g) = free.pop() {
+            return Ok((g, false));
+        }
+        // SAFETY: plain shader-visible descriptor heap creation.
+        let heap = unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .map_err(|_| "no descriptor heap for the guide decode")?;
+        Ok((GuideHeap { heap, key: None }, false))
+    }
+}
+
+impl Drop for GuideHeap {
+    fn drop(&mut self) {
+        let mut free = FREE_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < HEAPS {
+            free.push(GuideHeap { heap: self.heap.clone(), key: self.key.clone() });
+        }
+    }
+}
+
+/// Drops cached outputs and pooled descriptor heaps on upscaler context replacement (`50-larp-nerr 0e8c2d3`).
+pub(crate) fn reset() {
+    let old_out = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let old_heaps = std::mem::take(&mut *FREE_HEAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(old_out);
+    drop(old_heaps);
+}
 
 pub(crate) fn output(
     device: &ID3D12Device,
@@ -275,24 +338,12 @@ pub(crate) fn record(
             }
         }
     };
-    let heap = {
-        let mut heaps = HEAP_LIST.lock().unwrap_or_else(|e| e.into_inner());
-        while heaps.0.len() < HEAPS {
-            // SAFETY: plain creation.
-            let made = unsafe {
-                device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-            };
-            heaps
-                .0
-                .push(made.map_err(|_| "no descriptor heap for the guide decode")?);
-        }
-        heaps.0[NEXT_HEAP.fetch_add(1, Ordering::Relaxed) % HEAPS].clone()
+    let key = HeapKey {
+        inputs: [inputs[0].clone(), inputs[1].clone(), inputs[2].clone()],
+        outputs: [outputs.albedo.clone(), outputs.normal_roughness.clone(), outputs.specular.clone()],
+        albedo_srgb,
     };
+    let (mut heap, views_fit) = GuideHeap::take(device, &key)?;
     let words = size;
     let outs = [
         &outputs.albedo,
@@ -300,58 +351,62 @@ pub(crate) fn record(
         &outputs.specular,
     ];
     let l = &list.list;
-    // SAFETY: an open list; views of live textures in a heap no frame in
-    // flight reads (taken in turn); the outputs go from READ to unordered
-    // access and back around the dispatch.
+    // SAFETY: an open list; views of live textures in a pooled heap returned
+    // only after command-list retirement (`list.hold(Box::new(heap))`); the
+    // outputs go from READ to unordered access and back around the dispatch.
     unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-            as usize;
-        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + i * step,
-        };
-        for (i, input) in inputs.iter().enumerate() {
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: view_format(input.GetDesc().Format, i == 0 && albedo_srgb),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
-                },
+        if !views_fit {
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            let cpu = heap.heap.GetCPUDescriptorHandleForHeapStart();
+            let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: cpu.ptr + i * step,
             };
-            device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
-        }
-        for (i, out) in outs.iter().enumerate() {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_UAV {
-                        MipSlice: 0,
-                        PlaneSlice: 0,
+            for (i, input) in inputs.iter().enumerate() {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: view_format(input.GetDesc().Format, i == 0 && albedo_srgb),
+                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV {
+                            MipLevels: 1,
+                            ..Default::default()
+                        },
                     },
-                },
-            };
-            device.CreateUnorderedAccessView(
-                Some(*out),
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                at(3 + i),
-            );
+                };
+                device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
+            }
+            for (i, out) in outs.iter().enumerate() {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_UAV {
+                            MipSlice: 0,
+                            PlaneSlice: 0,
+                        },
+                    },
+                };
+                device.CreateUnorderedAccessView(
+                    Some(*out),
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at(3 + i),
+                );
+            }
+            heap.key = Some(key);
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, READ, uav)));
-        l.SetDescriptorHeaps(&[Some(heap.clone())]);
+        l.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
         l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        l.SetComputeRootDescriptorTable(1, heap.heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, uav, READ)));
     }
+    list.hold(Box::new(heap));
     list.hold(Box::new(outputs.clone()));
     Ok(outputs)
 }

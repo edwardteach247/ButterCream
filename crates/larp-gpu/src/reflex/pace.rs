@@ -1,0 +1,556 @@
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+
+//! `LARP_REFLEX_SLEEP=margin:<ms>` and `adapt[:<max ms>]`: the driver's
+//! Reflex sleep, cut short on a dedicated helper thread so the GPU graphics
+//! queue never runs dry (`55-larp-lite bf51c70f`).
+//!
+//! - `margin:<ms>`: fixed trim (`margin:0`: helper thread with no trim).
+//! - `adapt[:<max ms>]` (default max 6 ms): adapts the trim per frame from the
+//!   GPU graphics queue idle time before the frame's work is queued
+//!   ([`title_send`]), growing by `idle + SLACK_US` (capped at `STEP_US`) and
+//!   decaying by `DECAY_US` per non-idle frame.
+//! - `LARP_REFLEX_SUBMIT_MARK=first` (unset: `origin`): places `SubmitStart`
+//!   at the frame's first title send rather than at the origin event.
+
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+/// How the update thread waits for the driver's Reflex sleep.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Pace {
+    /// On the update thread itself, to completion.
+    Driver,
+    /// On the dedicated sleeper thread, cut short by a fixed trim (µs).
+    Margin { us: u64 },
+    /// On the dedicated sleeper thread, cut short by an adaptive trim (µs).
+    Adapt { max_us: u64 },
+}
+
+/// Default ceiling for `adapt` without an explicit `<max ms>`.
+const ADAPT_MAX_US: u64 = 6_000;
+/// Hard cap for any trim or adaptive max.
+const TRIM_CAP_US: u64 = 20_000;
+/// Queued headroom aimed for beyond measured GPU idle (`adapt`).
+pub(super) const SLACK_US: u64 = 750;
+/// Maximum trim growth per frame (`adapt`).
+pub(super) const STEP_US: u64 = 2_000;
+/// Trim decay per busy frame (`adapt`).
+pub(super) const DECAY_US: u64 = 20;
+/// Idle intervals shorter than this are ignored as fence-observation jitter.
+const IDLE_FLOOR_US: u64 = 50;
+
+/// Parses `margin:<ms>`, `adapt`, or `adapt:<ms>`; returns `None` for other tokens.
+pub(super) fn parse(word: &str) -> Option<Result<Pace, String>> {
+    let ms = |text: &str| -> Result<u64, String> {
+        match text.trim().parse::<f64>() {
+            Ok(ms) if ms.is_finite() && ms >= 0.0 => Ok(((ms * 1000.0).round() as u64).min(TRIM_CAP_US)),
+            _ => Err(format!("{word:?}: {text:?} is not a number of ms")),
+        }
+    };
+    if let Some(rest) = word.strip_prefix("margin:") {
+        return Some(ms(rest).map(|us| Pace::Margin { us }));
+    }
+    if word == "adapt" {
+        return Some(Ok(Pace::Adapt { max_us: ADAPT_MAX_US }));
+    }
+    if let Some(rest) = word.strip_prefix("adapt:") {
+        return Some(ms(rest).map(|max_us| Pace::Adapt { max_us }));
+    }
+    None
+}
+
+/// Current adaptive trim (µs).
+static TRIM_US: AtomicU64 = AtomicU64::new(0);
+
+fn trim_us(pace: Pace) -> u64 {
+    match pace {
+        Pace::Driver => 0,
+        Pace::Margin { us } => us,
+        Pace::Adapt { .. } => TRIM_US.load(Relaxed),
+    }
+}
+
+/// Pure adaptive-trim update step (exported for tests).
+pub(super) fn adapt_step(trim: u64, idle_us: u64, max_us: u64) -> u64 {
+    let next = if idle_us >= IDLE_FLOOR_US {
+        trim + (idle_us + SLACK_US).min(STEP_US)
+    } else {
+        trim.saturating_sub(DECAY_US)
+    };
+    next.min(max_us)
+}
+
+/// Pure cut-time calculation: returns when the update thread should wake early,
+/// or `None` to wait for the driver's full sleep.
+pub(super) fn cut_at(
+    start: Instant,
+    last_full_us: Option<u64>,
+    trim_us: u64,
+    earliest: Option<Instant>,
+) -> Option<Instant> {
+    if trim_us == 0 {
+        return None;
+    }
+    let full = last_full_us?;
+    let at = start + Duration::from_micros(full.saturating_sub(trim_us));
+    Some(earliest.map_or(at, |e| at.max(e)))
+}
+
+#[derive(Default)]
+struct State {
+    asked: Option<(u64, Instant)>,
+    busy: bool,
+    done: u64,
+    last_full_us: Option<u64>,
+    cut: Option<Instant>,
+}
+
+static HELPER: AtomicBool = AtomicBool::new(false);
+
+struct Sleeper {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+fn sleeper() -> &'static Sleeper {
+    static SLEEPER: OnceLock<Sleeper> = OnceLock::new();
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let s = SLEEPER.get_or_init(|| Sleeper { state: Mutex::default(), changed: Condvar::new() });
+    STARTED.call_once(|| {
+        match std::thread::Builder::new().name("larp-reflex-sleep".into()).spawn(|| run(sleeper())) {
+            Ok(_) => HELPER.store(true, Relaxed),
+            Err(e) => tracing::warn!(
+                %e,
+                "LARP_REFLEX_SLEEP: no helper thread for the driver's sleep; sleeping on update thread"
+            ),
+        }
+    });
+    s
+}
+
+fn lock(s: &Sleeper) -> MutexGuard<'_, State> {
+    s.state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run(s: &'static Sleeper) {
+    loop {
+        let (frame, asked) = {
+            let mut st = lock(s);
+            loop {
+                if let Some(a) = st.asked.take() {
+                    break a;
+                }
+                st = s.changed.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let ok = super::driver_sleep(frame);
+        let end = Instant::now();
+        let full = end.saturating_duration_since(asked).as_micros() as u64;
+        let mut st = lock(s);
+        st.busy = false;
+        st.done += 1;
+        st.last_full_us = Some(full);
+        if let Some(cut) = st.cut.take() {
+            TRIMMED_US.fetch_add(end.saturating_duration_since(cut).as_micros() as u64, Relaxed);
+        }
+        drop(st);
+        s.changed.notify_all();
+        FULL_US.fetch_add(full, Relaxed);
+        FULL_N.fetch_add(1, Relaxed);
+        if !ok {
+            super::REFUSED.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+static FULL_N: AtomicU64 = AtomicU64::new(0);
+static FULL_US: AtomicU64 = AtomicU64::new(0);
+static CUTS: AtomicU64 = AtomicU64::new(0);
+static TRIMMED_US: AtomicU64 = AtomicU64::new(0);
+static OVERLAPPED: AtomicU64 = AtomicU64::new(0);
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAITED_US: AtomicU64 = AtomicU64::new(0);
+static TRIM_SUM_US: AtomicU64 = AtomicU64::new(0);
+static LAST_GO: AtomicU64 = AtomicU64::new(0);
+
+fn base() -> Instant {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+fn ns(t: Instant) -> u64 {
+    t.saturating_duration_since(base()).as_nanos().min(u64::MAX as u128 - 1) as u64 + 1
+}
+
+fn min_tick_us() -> u64 {
+    let limit = u64::from(super::LIMIT_GIVEN.load(Relaxed));
+    if limit == 0 {
+        return 0;
+    }
+    let shown = crate::slfg::shown_per_frame().max(1);
+    limit.saturating_mul(u64::from(shown))
+}
+
+/// Runs `NvAPI_D3D_Sleep()` on the dedicated helper thread and waits on the
+/// update thread until completion or the trimmed deadline.
+pub(super) fn sleep(frame: u64, pace: Pace) {
+    let s = sleeper();
+    if !HELPER.load(Relaxed) {
+        if !super::driver_sleep(frame) {
+            super::REFUSED.fetch_add(1, Relaxed);
+        }
+        return;
+    }
+    let start = Instant::now();
+    let mut st = lock(s);
+    if st.busy {
+        OVERLAPPED.fetch_add(1, Relaxed);
+        LAST_GO.store(ns(start), Relaxed);
+        return;
+    }
+    st.asked = Some((frame, start));
+    st.busy = true;
+    st.cut = None;
+    let asked_as = st.done;
+    s.changed.notify_all();
+    let min_tick = min_tick_us();
+    let last_go = LAST_GO.load(Relaxed);
+    let earliest = (min_tick > 0 && last_go != 0)
+        .then(|| base() + Duration::from_nanos(last_go - 1) + Duration::from_micros(min_tick));
+    let trim = loop {
+        if st.done != asked_as {
+            break 0;
+        }
+        let trim = trim_us(pace);
+        let now = Instant::now();
+        match cut_at(start, st.last_full_us, trim, earliest) {
+            Some(at) if now >= at => {
+                st.cut = Some(now);
+                CUTS.fetch_add(1, Relaxed);
+                break trim;
+            }
+            Some(at) => {
+                st = s
+                    .changed
+                    .wait_timeout(st, at - now)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+            None => st = s.changed.wait(st).unwrap_or_else(PoisonError::into_inner),
+        }
+    };
+    drop(st);
+    let now = Instant::now();
+    WAITS.fetch_add(1, Relaxed);
+    WAITED_US.fetch_add(now.saturating_duration_since(start).as_micros() as u64, Relaxed);
+    TRIM_SUM_US.fetch_add(trim, Relaxed);
+    LAST_GO.store(ns(now), Relaxed);
+}
+
+fn measuring() -> bool {
+    super::sleep_pace() != Pace::Driver
+}
+
+/// `LARP_REFLEX_SUBMIT_MARK=first`: move `SubmitStart` from origin event to first graphics send.
+pub(super) fn submit_mark_at_first_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let text = std::env::var("LARP_REFLEX_SUBMIT_MARK")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        match text.as_str() {
+            "" | "origin" => false,
+            "first" => {
+                tracing::info!(
+                    "LARP_REFLEX_SUBMIT_MARK=first: Reflex SubmitStart marker moved to first title send"
+                );
+                true
+            }
+            other => {
+                tracing::warn!("LARP_REFLEX_SUBMIT_MARK: {other:?} is not origin or first; using origin");
+                false
+            }
+        }
+    })
+}
+
+static SUBMIT_OWED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn submit_owed(frame: u64) -> bool {
+    if !submit_mark_at_first_send() {
+        return false;
+    }
+    SUBMIT_OWED.store(frame, Relaxed);
+    true
+}
+
+pub(super) fn pay_submit(frame: Option<u64>) {
+    let owed = SUBMIT_OWED.load(Relaxed);
+    if owed != 0
+        && frame.is_none_or(|f| f == owed)
+        && SUBMIT_OWED.compare_exchange(owed, 0, Relaxed, Relaxed).is_ok()
+    {
+        super::mark(owed, super::Kind::SubmitStart);
+    }
+}
+
+struct WatchFence {
+    fence: ID3D12Fence,
+    signalled: AtomicU64,
+}
+
+// SAFETY: D3D12 fence COM object is free-threaded.
+unsafe impl Send for WatchFence {}
+// SAFETY: as above.
+unsafe impl Sync for WatchFence {}
+
+static WATCH_FENCE: OnceLock<Option<WatchFence>> = OnceLock::new();
+static DONE_VALUE: AtomicU64 = AtomicU64::new(0);
+static DONE_AT: AtomicU64 = AtomicU64::new(0);
+
+fn watch_fence() -> Option<&'static WatchFence> {
+    WATCH_FENCE
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            // SAFETY: plain fence creation on the live host device.
+            let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            Some(WatchFence { fence, signalled: AtomicU64::new(0) })
+        })
+        .as_ref()
+}
+
+fn watch() {
+    let Some(wf) = watch_fence() else { return };
+    // SAFETY: plain win32 event.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        tracing::warn!("LARP_REFLEX_SLEEP: no event for GPU idle watcher");
+        return;
+    };
+    loop {
+        let signalled = wf.signalled.load(Acquire);
+        // SAFETY: live fence and event handle.
+        unsafe {
+            let done = wf.fence.GetCompletedValue();
+            let at = if done < signalled { signalled } else { done.saturating_add(1) };
+            if wf.fence.SetEventOnCompletion(at, event).is_ok() {
+                WaitForSingleObject(event, 100);
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let done = wf.fence.GetCompletedValue();
+            if done > DONE_VALUE.load(Relaxed) {
+                DONE_AT.store(ns(Instant::now()), Relaxed);
+                DONE_VALUE.store(done, Release);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Lead {
+    on: bool,
+    idle_us: u64,
+}
+
+#[derive(Default)]
+struct Card {
+    lead: Lead,
+    frames: Vec<u64>,
+    sends: u64,
+    sends_idle: u64,
+    idle_all_us: u64,
+}
+
+fn card() -> MutexGuard<'static, Card> {
+    static CARD: Mutex<Card> = Mutex::new(Card {
+        lead: Lead { on: false, idle_us: 0 },
+        frames: Vec::new(),
+        sends: 0,
+        sends_idle: 0,
+        idle_all_us: 0,
+    });
+    CARD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn frame_done(card: &mut Card) {
+    let idle = card.lead.idle_us;
+    card.lead = Lead::default();
+    if card.frames.len() < 4096 {
+        card.frames.push(idle);
+    }
+    if let Pace::Adapt { max_us } = super::sleep_pace() {
+        let trim = TRIM_US.load(Relaxed);
+        let next = adapt_step(trim, idle, max_us);
+        if next != trim {
+            TRIM_US.store(next, Relaxed);
+            if next > trim {
+                sleeper().changed.notify_all();
+            }
+        }
+    }
+}
+
+/// Submit thread begins a new frame (origin event).
+pub(super) fn frame_begins() {
+    if !measuring() {
+        return;
+    }
+    static WATCHING: std::sync::Once = std::sync::Once::new();
+    WATCHING.call_once(|| {
+        if let Err(e) = std::thread::Builder::new().name("larp-reflex-card-idle".into()).spawn(watch) {
+            tracing::warn!(%e, "LARP_REFLEX_SLEEP: no GPU idle watcher thread");
+        }
+    });
+    let mut card = card();
+    if card.lead.on {
+        frame_done(&mut card);
+    }
+    card.lead = Lead { on: true, idle_us: 0 };
+}
+
+/// Called right before a title graphics queue submission (`queue == 0` graphics)
+/// to measure graphics-queue idle time and pay any owed `SubmitStart` marker.
+#[allow(dead_code)]
+pub(crate) fn title_send(host: &crate::host::Host, is_graphics: bool) {
+    if SUBMIT_OWED.load(Relaxed) != 0 {
+        pay_submit(None);
+    }
+    if !is_graphics || !measuring() {
+        return;
+    }
+    let Some(wf) = watch_fence() else { return };
+    let signalled = wf.signalled.load(Acquire);
+    // SAFETY: plain fence query.
+    let done = unsafe { wf.fence.GetCompletedValue() };
+    let idle_us = if signalled > 0 && done >= signalled {
+        let seen = DONE_VALUE.load(Acquire);
+        let at = DONE_AT.load(Relaxed);
+        if seen >= done && at != 0 {
+            ns(Instant::now()).saturating_sub(at) / 1000
+        } else {
+            0
+        }
+    } else {
+        u64::MAX
+    };
+    let next_sig = signalled.saturating_add(1);
+    if host.signal_graphics(&wf.fence, next_sig).is_ok() {
+        wf.signalled.store(next_sig, Release);
+    }
+    let mut card = card();
+    card.sends += 1;
+    if idle_us == u64::MAX {
+        if card.lead.on {
+            frame_done(&mut card);
+        }
+        return;
+    }
+    card.sends_idle += 1;
+    card.idle_all_us += idle_us;
+    if card.lead.on {
+        card.lead.idle_us += idle_us;
+    }
+}
+
+/// Periodic diagnostic summary line (called from `reflex::line`).
+pub(super) fn line() {
+    let pace = super::sleep_pace();
+    if !measuring() && !submit_mark_at_first_send() {
+        return;
+    }
+    let (mut frames, sends, sends_idle, idle_all) = {
+        let mut card = card();
+        let out = (std::mem::take(&mut card.frames), card.sends, card.sends_idle, card.idle_all_us);
+        (card.sends, card.sends_idle, card.idle_all_us) = (0, 0, 0);
+        out
+    };
+    let n = frames.len().max(1) as f64;
+    let with_idle = frames.iter().filter(|&&i| i >= IDLE_FLOOR_US).count();
+    let mean = frames.iter().sum::<u64>() as f64 / n / 1e3;
+    frames.sort_unstable();
+    let pct = |p: f64| {
+        frames
+            .get(((frames.len().max(1) - 1) as f64 * p).round() as usize)
+            .map_or(0.0, |&v| v as f64 / 1e3)
+    };
+    let (p50, p90, max) = (pct(0.5), pct(0.9), frames.last().map_or(0.0, |&v| v as f64 / 1e3));
+    let waits = WAITS.swap(0, Relaxed);
+    let full_n = FULL_N.swap(0, Relaxed);
+    let per = |sum: u64, count: u64| sum as f64 / 1e3 / count.max(1) as f64;
+    let mode = match pace {
+        Pace::Driver => "driver".to_owned(),
+        Pace::Margin { us } => format!("margin {:.2} ms", us as f64 / 1e3),
+        Pace::Adapt { max_us } => {
+            format!("adapt (max {:.2} ms, slack {:.2} ms)", max_us as f64 / 1e3, SLACK_US as f64 / 1e3)
+        }
+    };
+    let cuts = CUTS.swap(0, Relaxed);
+    tracing::debug!(
+        "Reflex pace ({mode}; submit mark {}): helper sleeps {} (full {:.2} ms), waits {} ({:.2} ms), cuts {} (trimmed {:.2} ms/cut, trim now {:.2} ms), overlapped {}, card idle {}/{} frames (avg {:.2}, p50 {:.2}, p90 {:.2}, max {:.2} ms), sends {}/{} idle ({:.2} ms/f)",
+        if submit_mark_at_first_send() { "first" } else { "origin" },
+        full_n,
+        per(FULL_US.swap(0, Relaxed), full_n),
+        waits,
+        per(WAITED_US.swap(0, Relaxed), waits),
+        cuts,
+        per(TRIMMED_US.swap(0, Relaxed), cuts),
+        trim_us(pace) as f64 / 1e3,
+        OVERLAPPED.swap(0, Relaxed),
+        with_idle,
+        frames.len(),
+        mean,
+        p50,
+        p90,
+        max,
+        sends_idle,
+        sends,
+        idle_all as f64 / 1e3 / n,
+    );
+    let _ = TRIM_SUM_US.swap(0, Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_parse() {
+        assert_eq!(parse("margin:1.5"), Some(Ok(Pace::Margin { us: 1500 })));
+        assert_eq!(parse("margin:0"), Some(Ok(Pace::Margin { us: 0 })));
+        assert_eq!(parse("adapt"), Some(Ok(Pace::Adapt { max_us: ADAPT_MAX_US })));
+        assert_eq!(parse("adapt:4"), Some(Ok(Pace::Adapt { max_us: 4000 })));
+        assert_eq!(parse("margin:99"), Some(Ok(Pace::Margin { us: TRIM_CAP_US })));
+        assert!(matches!(parse("margin:x"), Some(Err(_))));
+        assert!(matches!(parse("margin:-1"), Some(Err(_))));
+        assert_eq!(parse("report"), None);
+    }
+
+    #[test]
+    fn adapt_grows_by_the_idle_and_gives_back_slowly() {
+        assert_eq!(adapt_step(0, 3_200, 6_000), STEP_US);
+        assert_eq!(adapt_step(0, 500, 6_000), 500 + SLACK_US);
+        assert_eq!(adapt_step(1_000, 0, 6_000), 1_000 - DECAY_US);
+        assert_eq!(adapt_step(10, 0, 6_000), 0);
+        assert_eq!(adapt_step(5_500, 3_000, 6_000), 6_000);
+        assert_eq!(adapt_step(1_000, IDLE_FLOOR_US - 1, 6_000), 1_000 - DECAY_US);
+    }
+
+    #[test]
+    fn the_cut_never_waits_longer_than_the_driver_and_keeps_the_limit() {
+        let t = Instant::now();
+        assert_eq!(cut_at(t, None, 1_000, None), None);
+        assert_eq!(cut_at(t, Some(24_000), 0, None), None);
+        assert_eq!(cut_at(t, Some(24_000), 3_000, None), Some(t + Duration::from_micros(21_000)));
+        assert_eq!(cut_at(t, Some(2_000), 3_000, None), Some(t));
+        let later = t + Duration::from_micros(22_000);
+        assert_eq!(cut_at(t, Some(24_000), 3_000, Some(later)), Some(later));
+    }
+}

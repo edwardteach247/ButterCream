@@ -595,7 +595,9 @@ const BUSY: usize = 5;
 const NO_HEAP: usize = 6;
 const REFUSED: usize = 7;
 const PLACED_TWINS: usize = 8;
-const COUNTS: usize = 9;
+/// Replaced alias-pool layouts whose heaps were evicted once in-flight lists landed (`03-gimzzy 63dc7d6`).
+const EVICTED: usize = 9;
+const COUNTS: usize = 10;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes, twin own bytes, twin heap bytes.
@@ -764,18 +766,56 @@ fn left(layout: &Replaced) -> usize {
     layout.heaps.iter().map(|heap| crate::host::references(heap).saturating_sub(1) as usize).sum()
 }
 
+/// Heaps of a replaced alias-pool layout evicted from VRAM once in-flight command
+/// lists have completed (`03-gimzzy 63dc7d6` / `sh4rron/vcrr 5717eb6`). Prevents
+/// zombie command lists that never reset from keeping ~500 MB resident on the card
+/// across upscaler / mode switches.
+struct Evicted(Vec<ID3D12Heap>);
+
+impl Drop for Evicted {
+    fn drop(&mut self) {
+        use windows::core::Interface;
+        if self.0.is_empty() {
+            return;
+        }
+        let Some(host) = crate::host::host() else { return };
+        let pageables: Vec<Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>> =
+            self.0.iter().map(|h| h.cast().ok()).collect();
+        // SAFETY: heaps are kept alive by `self.0` and retired past all in-flight submissions.
+        match unsafe { host.device.Evict(&pageables) } {
+            Ok(()) => {
+                // SAFETY: plain queries on live heaps.
+                let bytes: u64 = self.0.iter().map(|h| unsafe { h.GetDesc() }.SizeInBytes).sum();
+                COUNT[EVICTED].fetch_add(1, Relaxed);
+                tracing::info!(
+                    mb = bytes >> 20,
+                    "alias pool: evicted freed reservation heaps from VRAM (-{} MB)",
+                    bytes >> 20
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "alias pool: could not evict freed reservation heaps"),
+        }
+    }
+}
+
 impl Ended {
     fn say(self) {
         let Replaced { placement, heaps, slots, looks, .. } = self.layout;
         // SAFETY: plain queries of live heaps.
         let bytes: u64 = heaps.iter().map(|heap| unsafe { heap.GetDesc() }.SizeInBytes).sum();
-        drop(heaps);
+        if self.left > 0 {
+            // Live zombie references still hold these heaps; schedule GPU-retired `Evict()`
+            // once in-flight lists finish so they stop pinning ~500 MB of VRAM.
+            crate::host::retire(Evicted(heaps));
+        } else {
+            drop(heaps);
+        }
         tracing::info!(
             "alias pool: the title replaced its placement {placement}, {} MB shared: {slots} view slots let go of what they \
              showed there in {looks} look(s), {} resources are still placed in it: {}",
             bytes >> 20,
             self.left,
-            if self.left == 0 { "freed" } else { "not freed, they hold it; not looked at again" },
+            if self.left == 0 { "freed" } else { "not freed, evicted once in-flight lists land" },
         );
     }
 }

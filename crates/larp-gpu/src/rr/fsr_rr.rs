@@ -172,8 +172,20 @@ float2 oct_encode(float3 n) {
     return e * 0.5 + 0.5;
 }
 
+bool finite1(float x) {
+    return (asuint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+bool2 finite2(float2 v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
+bool3 finite3(float3 v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 float3 safe_fp16(float3 v) {
-    return all(isfinite(v)) ? clamp(v, 0.0, 65000.0) : float3(0.0, 0.0, 0.0);
+    return all(finite3(v)) ? clamp(v, 0.0, 65000.0) : float3(0.0, 0.0, 0.0);
 }
 
 float linearize_depth(float hw_d) {
@@ -200,7 +212,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     out_linear_depth[px] = lin_z;
 
     float2 mv = in_motion[px].xy;
-    if (!all(isfinite(mv))) mv = float2(0.0, 0.0);
+    if (!all(finite2(mv))) mv = float2(0.0, 0.0);
 
     // Sky, unwritten G-buffer pixels, or pure emissives bypass denoising cleanly via residual.
     float alb_sum = dot(diff_alb + spec_alb, float3(1.0, 1.0, 1.0));
@@ -227,7 +239,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 world_pos = mul(float4(view_pos, 1.0), inv_view).xyz;
         float3 prev_view_pos = mul(float4(world_pos, 1.0), prev_view).xyz;
         depth_delta = prev_view_pos.z - lin_z;
-        if (!isfinite(depth_delta)) depth_delta = 0.0;
+        if (!finite1(depth_delta)) depth_delta = 0.0;
         else depth_delta = clamp(depth_delta, -far_plane, far_plane);
     }
     out_motion[px] = float4(mv, depth_delta, 0.0);
@@ -248,7 +260,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float hit_dist = 0.0;
     if ((flags & 4u) != 0u && roughness < 0.35) {
         float h = in_hit[px];
-        if (isfinite(h) && h > 0.0) hit_dist = clamp(h, 0.0, 65000.0);
+        if (finite1(h) && h > 0.0) hit_dist = clamp(h, 0.0, 65000.0);
     }
 
     out_spec_sig[px] = float4(demod_spec, hit_dist);
@@ -274,8 +286,12 @@ Texture2D<float4> in_raw      : register(t5);
 
 RWTexture2D<float4> out_color : register(u0);
 
+bool3 finite3(float3 v) {
+    return (asuint(v) & 0x7f800000u) != 0x7f800000u;
+}
+
 float3 safe_fp16(float3 v) {
-    return all(isfinite(v)) ? clamp(v, 0.0, 65000.0) : float3(0.0, 0.0, 0.0);
+    return all(finite3(v)) ? clamp(v, 0.0, 65000.0) : float3(0.0, 0.0, 0.0);
 }
 
 [RootSignature(RS)]
@@ -1065,6 +1081,10 @@ mod tests {
             .expect("FSR-RR compose HLSL must compile under cs_5_1");
         assert!(!pack.is_empty());
         assert!(!comp.is_empty());
+        for src in [PACK_HLSL, COMPOSE_HLSL] {
+            let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+            assert!(!code.contains("isfinite("));
+        }
     }
 
     #[test]

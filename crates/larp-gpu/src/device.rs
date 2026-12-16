@@ -268,12 +268,14 @@ extern "system" fn check_feature_support(
     const FEATURE_LEVELS: u32 = 2;
     const FORMAT_SUPPORT: u32 = 3;
     const MULTISAMPLE: u32 = 4;
+    const OPTIONS6: u32 = 30;
     let expected = match feature {
         OPTIONS_QUERY => size_of_val(&OPTIONS),
         ARCHITECTURE => 16,
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
+        OPTIONS6 => size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS6>(),
         _ => {
             tracing::warn!(feature, size, "device: a feature query not implemented; refused");
             return E_NOTIMPL;
@@ -283,6 +285,22 @@ extern "system" fn check_feature_support(
         return E_INVALIDARG;
     }
     match feature {
+        OPTIONS6 => {
+            let Some(host) = crate::host::host() else {
+                return E_NOTIMPL;
+            };
+            // SAFETY: checked non-null and exact `D3D12_FEATURE_DATA_D3D12_OPTIONS6` byte size.
+            match unsafe {
+                host.device.CheckFeatureSupport(
+                    windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_D3D12_OPTIONS6,
+                    data,
+                    size,
+                )
+            } {
+                Ok(()) => S_OK,
+                Err(e) => e.code().0,
+            }
+        }
         OPTIONS_QUERY => {
             // SAFETY: checked size and non-null.
             unsafe { data.cast::<[u32; 16]>().write_unaligned(OPTIONS) };
@@ -418,3 +436,42 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+
+/// `LARP_ANISOTROPY_ALL=1` (`04-jaxe a3f6f5c`): opt-in override promoting
+/// eligible trilinear/linear samplers to 16x anisotropic filtering (off by default).
+#[allow(dead_code)]
+pub(crate) fn anisotropy_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_anisotropy_all(
+            std::env::var("LARP_ANISOTROPY_ALL")
+                .or_else(|_| std::env::var("JAXE_ANISOTROPY_ALL"))
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn parse_anisotropy_all(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+#[cfg(test)]
+mod w9_device_tests {
+    use super::*;
+
+    #[test]
+    fn anisotropy_all_is_opt_in_and_options6_size_is_valid() {
+        assert!(!parse_anisotropy_all(None));
+        assert!(!parse_anisotropy_all(Some("0")));
+        assert!(parse_anisotropy_all(Some("1")));
+        assert!(parse_anisotropy_all(Some("on")));
+        assert!(
+            size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_D3D12_OPTIONS6>()
+                >= 16
+        );
+    }
+}
