@@ -134,12 +134,15 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as dxc_opt_stats};
+pub use dxc_opt::{
+    active as dxc_opt_active, dll_fingerprint as dxc_opt_fingerprint, enabled as dxc_opt_enabled,
+    stats as dxc_opt_stats,
+};
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
-    heap_nonuniform_programs, host_amd, host_float_bits, host_max_wave, host_native_16bit,
+    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave, host_native_16bit,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled,
@@ -244,6 +247,27 @@ const AMD: u32 = 0x1002;
 /// The host GPU's PCI vendor id (`0x1002` AMD, `0x10DE` NVIDIA, `0x8086` Intel; `0` unknown),
 /// set by `larp-gpu` when the host device is created, before the first translation.
 static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `LARP_SHADER_NONUNIFORM_HELPER` (`09-darner` `f5456b63`, `#1118`): whether a pixel
+/// program's heap handle whose descriptor address comes from a first-lane/lane read that
+/// helper lanes take their own value of (`lower::Lower::helper_reads_own`) is emitted with
+/// `NonUniformResourceIndex`. Defaults to ON on AMD GPUs (fixing RX 9070 XT `35dff737` TDR)
+/// and OFF on NVIDIA/Intel (0 NVIDIA DXIL change); `1`/`0` overrides explicitly.
+pub fn nonuniform_helper_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_NONUNIFORM_HELPER.get() {
+        return on;
+    }
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_SHADER_NONUNIFORM_HELPER")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| v != "0")
+    });
+    explicit.unwrap_or_else(host_amd)
+}
 
 /// Tells the translator the host GPU's PCI vendor id, for vendor-default switches.
 pub fn set_host_vendor(id: u32) {

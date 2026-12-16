@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+};
 
 type Hresult = i32;
 type Object = *mut *const usize;
@@ -510,10 +512,23 @@ fn encoded_passes(mode: DxcOptMode) -> &'static EncodedPasses {
     }
 }
 
-/// Locates `dxcompiler.dll`: `LARP_DXC_DLL` -> exe folder -> Windows Kits 10 SDK -> system PATH.
+/// Locates `dxcompiler.dll` strictly from `LARP_DXC_DLL` -> `LARP_DXC_DIR\dxcompiler.dll` ->
+/// beside `larp.exe`. Never falls back to Windows 10 SDK or system PATH at runtime (`12-funk-larp`
+/// `b6ce990`: older Windows SDK `dxcompiler.dll` / `dxil.dll` builds crash with `0xC0000005` on
+/// SM 6.6 validation). Under `#[cfg(test)]`, Windows Kits 10 SDK is still scanned for offline
+/// developer unit tests.
 pub fn default_dll_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LARP_DXC_DLL").filter(|v| !v.is_empty()) {
-        return Some(p.into());
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(dir) = std::env::var_os("LARP_DXC_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(dir).join("dxcompiler.dll");
+        if p.is_file() {
+            return Some(p);
+        }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -523,35 +538,85 @@ pub fn default_dll_path() -> Option<PathBuf> {
             return Some(beside);
         }
     }
-    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    if let Ok(entries) = std::fs::read_dir(kits) {
-        let mut versions: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path().join(r"x64\dxcompiler.dll"))
-            .filter(|p| p.is_file())
-            .collect();
-        versions.sort();
-        if let Some(newest) = versions.pop() {
-            return Some(newest);
+    #[cfg(test)]
+    {
+        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        if let Ok(entries) = std::fs::read_dir(kits) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path().join(r"x64\dxcompiler.dll"))
+                .filter(|p| p.is_file())
+                .collect();
+            versions.sort();
+            if let Some(newest) = versions.pop() {
+                return Some(newest);
+            }
         }
     }
     None
 }
 
+/// Fingerprints the active `dxcompiler.dll` (and companion `dxil.dll` beside it) by file
+/// size and modification time using BLAKE3, without loading either DLL (`12-funk-larp`
+/// `e0e770e3`). Keying the shader cache on this ensures replacing a DLL in place invalidates
+/// stale optimized outputs instead of reusing them.
+pub fn dll_fingerprint() -> Option<[u8; 32]> {
+    static FP: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+    *FP.get_or_init(|| {
+        let dll = default_dll_path()?;
+        Some(fingerprint_dll_pair(&dll))
+    })
+}
+
+fn fingerprint_dll_pair(dxcompiler_path: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let companion_dxil = dxcompiler_path.parent().map(|d| d.join("dxil.dll"));
+    let pairs: [(&str, Option<&Path>); 2] = [
+        ("dxcompiler.dll", Some(dxcompiler_path)),
+        ("dxil.dll", companion_dxil.as_deref()),
+    ];
+    for (name, path) in pairs {
+        h.update(name.as_bytes());
+        h.update(&[0]);
+        match path.and_then(|p| std::fs::metadata(p).ok()) {
+            Some(m) => {
+                let modified = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                h.update(&[1]);
+                h.update(&m.len().to_le_bytes());
+                h.update(&modified.to_le_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
 fn load_create_instance() -> Option<CreateInstance> {
     static CREATE: OnceLock<Option<CreateInstance>> = OnceLock::new();
     *CREATE.get_or_init(|| {
-        let path = default_dll_path();
+        // Never fall back to bare `"dxcompiler.dll"` on the system DLL search path.
+        let path = default_dll_path()?;
         let name: Vec<u16> = path
-            .as_deref()
-            .map_or_else(|| "dxcompiler.dll".into(), |p| p.as_os_str().to_owned())
+            .as_os_str()
             .to_string_lossy()
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: NUL-terminated path passed to LoadLibraryW; leaked for process lifetime.
+        // SAFETY: NUL-terminated absolute path passed to LoadLibraryExW with
+        // LOAD_WITH_ALTERED_SEARCH_PATH so companion DLLs resolve beside it;
+        // module handle is intentionally leaked for process lifetime.
         unsafe {
-            let module = LoadLibraryW(name.as_ptr());
+            let module = LoadLibraryExW(
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            );
             if module.is_null() {
                 return None;
             }

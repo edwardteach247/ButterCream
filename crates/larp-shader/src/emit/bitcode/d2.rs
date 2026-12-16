@@ -19,6 +19,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::opt::{Effect, OptContext, Tree, map_operands, mask, resolve};
+use super::uniform_analysis::{Level, Scope};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V, for_each_operand, pred, successors};
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
@@ -37,7 +38,7 @@ const DXOP_GROUP_ID: u64 = 94;
 const DXOP_THREAD_ID_IN_GROUP: u64 = 95;
 const DXOP_FLATTENED_TID: u64 = 96;
 const DXOP_WAVE_LANE_INDEX: u64 = 111;
-const DXOP_WAVE_ANY_TRUE: u64 = 114;
+const DXOP_WAVE_ANY_TRUE: u64 = 113;
 const DXOP_WAVE_ACTIVE_BALLOT: u64 = 116;
 const DXOP_WAVE_READ_LANE_AT: u64 = 117;
 const DXOP_WAVE_READ_LANE_FIRST: u64 = 118;
@@ -59,7 +60,10 @@ const MAX_HOIST_PER_LOOP: usize = 16;
 
 impl Module {
     fn dx_name(&self, f: u32) -> &str {
-        let name = self.funcs[f as usize].name.as_str();
+        let name = self
+            .funcs
+            .get(f as usize)
+            .map_or("", |func| func.name.as_str());
         name.strip_prefix("dx.op.").unwrap_or(name)
     }
 
@@ -68,30 +72,34 @@ impl Module {
     }
 
     /// Returns `(kind, components)` from `dx.op.annotateHandle`, if `h` is one.
-    fn handle_annotation(&self, h: V) -> Option<(i64, i64)> {
+    pub(super) fn handle_annotation(&self, h: V) -> Option<(i64, i64)> {
         let V::Inst(a) = h else { return None };
         let Op::Call(f, args) = &self.insts[a as usize].op else {
             return None;
         };
-        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+        if self
+            .funcs
+            .get(*f as usize)
+            .is_none_or(|func| func.name != "dx.op.annotateHandle")
+        {
             return None;
         }
         let V::Const(props) = *args.get(2)? else {
             return None;
         };
-        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+        let Const::Aggregate(fields) = &self.consts.get(props as usize)?.1 else {
             return None;
         };
         match (
-            &self.consts[*fields.first()? as usize].1,
-            &self.consts[*fields.get(1)? as usize].1,
+            &self.consts.get(*fields.first()? as usize)?.1,
+            &self.consts.get(*fields.get(1)? as usize)?.1,
         ) {
             (Const::Int(kind), Const::Int(components)) => Some((*kind, *components)),
             _ => None,
         }
     }
 
-    fn is_uav_handle(&self, h: V) -> bool {
+    pub(super) fn is_uav_handle(&self, h: V) -> bool {
         // Conservative: if annotation is missing, assume it could be a UAV.
         self.handle_annotation(h)
             .is_none_or(|(kind, _)| kind & 0x1000 != 0)
@@ -123,7 +131,7 @@ impl Module {
         })
     }
 
-    fn is_const_global_ptr(&self, ptr: V) -> bool {
+    pub(super) fn is_const_global_ptr(&self, ptr: V) -> bool {
         self.base_global(ptr)
             .is_some_and(|g| self.globals[g as usize].init.is_some())
     }
@@ -432,10 +440,14 @@ impl Module {
             V::Inst(i) => val_wave[i as usize],
         };
 
+        let unified = self.uniform_analysis(Scope::of_context(ctx));
+        let proven = |i: u32, level: Level| unified.level(V::Inst(i)) <= level;
+
         // Fixed-point: start optimistic for blocks (`div = false`), refine values,
         // then mark blocks affected by non-uniform branches. Monotone: once a
         // block becomes divergent it stays divergent, and values are recomputed
         // conservatively from scratch each round.
+        let mut settled = false;
         for _ in 0..8 {
             let mut next_g = vec![false; n_insts];
             let mut next_w = vec![false; n_insts];
@@ -459,7 +471,8 @@ impl Module {
                                 && inc
                                     .iter()
                                     .all(|&(v, from)| !block_div_wave[from] && is_w(&next_w, v)));
-                        let g = g || (single_wave_group && w);
+                        let g = (g || (single_wave_group && w)) && proven(p, Level::Group);
+                        let w = w && proven(p, Level::Wave);
                         if next_g[p as usize] != g {
                             next_g[p as usize] = g;
                             val_changed = true;
@@ -471,6 +484,7 @@ impl Module {
                     }
                     for &i in &self.blocks[b].body {
                         let (g, w) = self.inst_uniformity(i, &next_g, &next_w, single_wave_group);
+                        let (g, w) = (g && proven(i, Level::Group), w && proven(i, Level::Wave));
                         if next_g[i as usize] != g {
                             next_g[i as usize] = g;
                             val_changed = true;
@@ -584,7 +598,20 @@ impl Module {
             block_ever_div_group = next_ever_g;
             block_ever_div_wave = next_ever_w;
             if same {
+                settled = true;
                 break;
+            }
+        }
+        if !settled {
+            val_group.fill(false);
+            val_wave.fill(false);
+            for div in [
+                &mut block_div_group,
+                &mut block_div_wave,
+                &mut block_ever_div_group,
+                &mut block_ever_div_wave,
+            ] {
+                div.fill(true);
             }
         }
 
@@ -598,12 +625,16 @@ impl Module {
         }
     }
 
-    fn is_host_table_handle(&self, h: V) -> bool {
+    pub(super) fn is_host_table_handle(&self, h: V) -> bool {
         let V::Inst(a) = h else { return false };
         let Op::Call(fa, a_args) = &self.insts[a as usize].op else {
             return false;
         };
-        if self.funcs[*fa as usize].name != "dx.op.annotateHandle" {
+        if self
+            .funcs
+            .get(*fa as usize)
+            .is_none_or(|func| func.name != "dx.op.annotateHandle")
+        {
             return false;
         }
         let Some(&V::Inst(b)) = a_args.get(1) else {
@@ -612,7 +643,11 @@ impl Module {
         let Op::Call(fb, b_args) = &self.insts[b as usize].op else {
             return false;
         };
-        if self.funcs[*fb as usize].name != "dx.op.createHandleFromBinding" {
+        if self
+            .funcs
+            .get(*fb as usize)
+            .is_none_or(|func| func.name != "dx.op.createHandleFromBinding")
+        {
             return false;
         }
         let Some(&V::Const(bind)) = b_args.get(1) else {
@@ -689,7 +724,10 @@ impl Module {
                         || name == "makeDouble.f64"
                         || name == "splitDouble.f64"
                         || name.starts_with("isSpecialFloat"))
-                        && self.funcs[*f as usize].attr == Some(super::Attr::ReadNone))
+                        && self
+                            .funcs
+                            .get(*f as usize)
+                            .is_some_and(|func| func.attr == Some(super::Attr::ReadNone)))
                 {
                     (all_g(op), all_w(op))
                 } else if name.starts_with("rawBufferLoad")
@@ -754,6 +792,13 @@ impl Module {
         if (!ctx.is_compute && !ctx.is_mesh) || self.blocks.is_empty() {
             return false;
         }
+        let has_barrier = self
+            .blocks
+            .iter()
+            .any(|blk| blk.body.iter().any(|&i| self.barrier_mode(i).is_some()));
+        if !has_barrier {
+            return false;
+        }
         let effects = self.effects();
         let tree = self.dominator_tree();
         let reached = self.reached();
@@ -781,6 +826,7 @@ impl Module {
         let mut uav_out = vec![false; n_blocks];
         let mut lds_in = vec![false; n_blocks];
         let mut lds_out = vec![false; n_blocks];
+        let mut settled = false;
         for _ in 0..32 {
             let mut df_changed = false;
             for &b in &tree.order {
@@ -806,8 +852,13 @@ impl Module {
                 }
             }
             if !df_changed {
+                settled = true;
                 break;
             }
+        }
+        if !settled {
+            uav_in.fill(true);
+            lds_in.fill(true);
         }
 
         // Step 1: Classify individual barriers by resource-class necessity and
@@ -829,7 +880,7 @@ impl Module {
                 if !summary.has_lds_write || !cur_lds {
                     mode &= !BARRIER_TGSM;
                 }
-                if (!summary.has_uav_write || !cur_uav) && !summary.has_rovs {
+                if (!summary.has_uav_write || !cur_uav) && !summary.has_uav_read && !summary.has_rovs {
                     mode &= !(BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP);
                 }
                 // A pure compute shader with zero LDS writes, zero UAV writes, zero
@@ -948,6 +999,7 @@ impl Module {
             next
         };
 
+        let mut settled = false;
         for _ in 0..16 {
             let mut df_changed = false;
             for &b in &tree.order {
@@ -969,8 +1021,12 @@ impl Module {
                 }
             }
             if !df_changed {
+                settled = true;
                 break;
             }
+        }
+        if !settled {
+            avail_in.fill(0);
         }
 
         for &b in &tree.order {
@@ -1673,9 +1729,11 @@ impl Module {
         }
         let tree = self.dominator_tree();
         let unif = self.uniformity(&tree, ctx);
+        let unified = self.uniform_analysis(Scope::of_context(ctx));
         let n_insts = self.insts.len();
         let mut repl: Vec<Option<V>> = vec![None; n_insts];
         let mut removed = vec![false; n_insts];
+        let mut substituted: Vec<u32> = Vec::new();
         let mut changed = false;
 
         let threads_total = ctx
@@ -1749,6 +1807,7 @@ impl Module {
                             let x = resolve(&repl, args[1]);
                             if is_wave_unif(x) {
                                 repl[i as usize] = Some(x);
+                                substituted.push(i);
                                 changed = true;
                             }
                         }
@@ -1760,7 +1819,9 @@ impl Module {
                             let p = resolve(&repl, args[1]);
                             if self.int_k(p).is_some_and(|(_, k)| k == 0) {
                                 ballot_zero.insert(i);
-                            } else if is_wave_unif(p) {
+                            } else if is_wave_unif(p)
+                                && unified.resolves_at(&repl, args[1], b, Level::Wave)
+                            {
                                 if !unif.block_ever_div_wave[b]
                                     && let Some((d0, d1)) = full_wave_dwords
                                 {
@@ -1870,7 +1931,10 @@ impl Module {
                         continue;
                     };
                     let mine = resolve(&repl, mine_raw);
-                    if !self.is_lds_ptr(st_ptr) || !is_group_unif(mine) {
+                    if !self.is_lds_ptr(st_ptr)
+                        || !is_group_unif(mine)
+                        || !unified.resolves_at(&repl, mine_raw, b, Level::Group)
+                    {
                         pos += 1;
                         continue;
                     }
@@ -1955,6 +2019,7 @@ impl Module {
         }
 
         if changed {
+            unified.keep_uniform_substitutions(&mut repl, &substituted);
             self.apply_rewrites(&repl, &removed);
         }
         changed
@@ -2067,7 +2132,11 @@ impl Module {
         let Op::Call(fa, a_args) = &self.insts[a as usize].op else {
             return false;
         };
-        if self.funcs[*fa as usize].name != "dx.op.annotateHandle" {
+        if self
+            .funcs
+            .get(*fa as usize)
+            .is_none_or(|func| func.name != "dx.op.annotateHandle")
+        {
             return false;
         }
         let Some(&V::Inst(b)) = a_args.get(1) else {
@@ -2076,7 +2145,11 @@ impl Module {
         let Op::Call(fb, b_args) = &self.insts[b as usize].op else {
             return false;
         };
-        if self.funcs[*fb as usize].name != "dx.op.createHandleFromBinding" {
+        if self
+            .funcs
+            .get(*fb as usize)
+            .is_none_or(|func| func.name != "dx.op.createHandleFromBinding")
+        {
             return false;
         }
         let Some(&V::Const(bind)) = b_args.get(1) else {
@@ -2871,7 +2944,7 @@ impl Module {
                     if !summary.has_lds_write {
                         mode &= !BARRIER_TGSM;
                     }
-                    if !summary.has_uav_write {
+                    if !summary.has_uav_write && !summary.has_uav_read {
                         mode &= !(BARRIER_UAV_GLOBAL | BARRIER_UAV_GROUP);
                     }
                     if mode == 0 {
@@ -3981,5 +4054,174 @@ mod tests {
                 .count();
             assert_eq!(bars, 1, "cross-thread LDS barrier must be preserved");
         }
+    }
+
+    fn barrier_modes_before_uav_read(mode: u32, passes: u32) -> Vec<u32> {
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let void = m.void();
+        let arr = m.array(64, i32t);
+        let lds = m.global("lds", arr, 3);
+        let bty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(bty);
+        let bar = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let rty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(rty);
+        let uav_load = m.function("dx.op.bufferLoad.i32", rty, Some(Attr::ReadOnly), false);
+
+        let (op80, fence, zero, one) = (m.i32(80), m.i32(mode), m.i32(0), m.i32(1));
+        let p0 = m.element(b, lds, zero);
+        m.store(b, p0, one);
+        m.call(b, bar, vec![op80, fence]);
+        let seen = m.call(b, uav_load, vec![zero, zero]);
+        let p1 = m.element(b, lds, one);
+        m.store(b, p1, seen);
+        m.terminate(b, Term::Ret);
+
+        let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+        m.optimise_with(BASE_OPTS | passes, &ctx);
+        let modes = m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&i| m.barrier_mode(i))
+            .collect();
+        m.write();
+        modes
+    }
+
+    #[test]
+    fn d2_1_barrier_keeps_uav_fence_before_uav_reads_without_uav_writes() {
+        let mode = BARRIER_SYNC | BARRIER_TGSM | BARRIER_UAV_GLOBAL;
+        assert_eq!(barrier_modes_before_uav_read(mode, BARRIER), [mode]);
+    }
+
+    #[test]
+    fn memory_only_uav_fence_before_uav_reads_survives_without_uav_writes() {
+        for passes in [BARRIER, MEMFENCE, BARRIER | MEMFENCE] {
+            assert_eq!(
+                barrier_modes_before_uav_read(BARRIER_UAV_GLOBAL, passes),
+                [BARRIER_UAV_GLOBAL]
+            );
+        }
+    }
+
+    #[test]
+    fn wavesplit_matches_wave_any_by_name_and_opcode() {
+        for (name, code, fold) in [
+            ("dx.op.waveAnyTrue", 113, true),
+            ("dx.op.waveAnyTrue", 114, false),
+            ("dx.op.waveAllTrue", 114, false),
+        ] {
+            let (mut m, b) = base_module();
+            let (i32t, i1t) = (m.int(32), m.int(1));
+            let ty = m.func_ty(i1t, vec![i32t, i1t]);
+            m.ptr(ty);
+            let vote = m.function(name, ty, Some(Attr::NoUnwind), false);
+            let (op, yes) = (m.i32(code), m.bool(true));
+            let v = m.call(b, vote, vec![op, yes]);
+            let (a, z) = (m.new_block(), m.new_block());
+            m.terminate(b, Term::CondBr(v, a, z));
+            m.terminate(a, Term::Ret);
+            m.terminate(z, Term::Ret);
+            let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+            m.optimise_with(WAVESPLIT, &ctx);
+            let Some(Term::CondBr(result, ..)) = m.blocks[b].term else {
+                unreachable!()
+            };
+            assert_eq!(result, if fold { yes } else { v }, "{name} {code}");
+        }
+    }
+
+    #[test]
+    fn d2_3_wavesplit_keeps_an_exchange_of_a_first_lane_read_that_left_a_divergent_loop() {
+        let (mut m, entry) = base_module();
+        let i32t = m.int(32);
+        let void = m.void();
+        let arr = m.array(128, i32t);
+        let lds = m.global("lds", arr, 3);
+        let bty = m.func_ty(void, vec![i32t, i32t]);
+        m.ptr(bty);
+        let bar = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let rfl_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(rfl_ty);
+        let rfl_fn = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            rfl_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
+        let tid_ty = m.func_ty(i32t, vec![i32t]);
+        m.ptr(tid_ty);
+        let tid_fn = m.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            tid_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+
+        let (op80, m9, op96, op118) = (m.i32(80), m.i32(9), m.i32(96), m.i32(118));
+        let (zero, one, five, six, slot) = (m.i32(0), m.i32(1), m.i32(5), m.i32(6), m.i32(64));
+        let tid = m.call(entry, tid_fn, vec![op96]);
+        let body = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(body));
+        let i = m.phi(body, i32t);
+        let first = m.call(body, rfl_fn, vec![op118, tid]);
+        let mine = m.call(body, rfl_fn, vec![op118, first]);
+        let next = m.bin(body, Bin::Add, i, one);
+        let more = m.cmp(body, pred::IULT, i, tid);
+        m.terminate(body, Term::CondBr(more, body, exit));
+        m.set_phi(i, vec![(zero, entry), (next, body)]);
+        let wave = m.bin(exit, Bin::LShr, tid, six);
+        let twice = m.bin(exit, Bin::Shl, wave, one);
+        let pair = m.bin(exit, Bin::Add, slot, twice);
+        let half = m.bin(exit, Bin::LShr, tid, five);
+        let idx = m.bin(exit, Bin::Add, pair, half);
+        let p_st = m.element(exit, lds, idx);
+        m.store(exit, p_st, mine);
+        m.call(exit, bar, vec![op80, m9]);
+        let k1 = m.bin(exit, Bin::Add, pair, one);
+        let p0 = m.element(exit, lds, pair);
+        let p1 = m.element(exit, lds, k1);
+        let lo = m.load(exit, p0);
+        let hi = m.load(exit, p1);
+        m.call(exit, bar, vec![op80, m9]);
+        let sum = m.bin(exit, Bin::Add, lo, hi);
+        let out_p = m.element(exit, lds, zero);
+        m.store(exit, out_p, sum);
+        m.terminate(exit, Term::Ret);
+
+        let ctx = compute_ctx([32, 1, 1], Some(32), 32);
+        m.pass_wavesplit(&ctx);
+        assert_eq!(count_barriers(&m), 2);
+        m.write();
+    }
+
+    #[test]
+    fn handle_helpers_read_out_of_bounds_func_ids_as_unknown() {
+        let (mut m, b) = base_module();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let dead_fn = m.function("dx.op.unaryBits.i32", fty, Some(Attr::ReadNone), false);
+        let one = m.i32(1);
+        let V::Inst(dead) = m.call(b, dead_fn, vec![one, one]) else {
+            unreachable!()
+        };
+        m.terminate(b, Term::Ret);
+        // Simulate a stale func id left on a dropped instruction after `drop_dead`.
+        m.funcs.pop();
+        let Op::Call(f, _) = m.insts[dead as usize].op else {
+            unreachable!()
+        };
+        assert_eq!(m.dx_name(f), "");
+        assert_eq!(m.handle_annotation(V::Inst(dead)), None);
+        assert!(!m.is_host_table_handle(V::Inst(dead)));
+        assert!(!m.is_slot_shifts_handle(V::Inst(dead)));
+        let n = m.insts.len();
+        assert_eq!(
+            m.inst_uniformity(dead, &vec![true; n], &vec![true; n], false),
+            (false, false)
+        );
     }
 }

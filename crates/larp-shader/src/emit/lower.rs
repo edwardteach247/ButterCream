@@ -2510,6 +2510,10 @@ struct Lower<'a> {
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
     quad_live_on: HashSet<Value>,
+    /// The SGPR values of first-lane / lane reads a helper lane takes its own value of
+    /// ([`Self::helper_reads_own`]): they may differ between the lanes of the host wave
+    /// (`09-darner` `f5456b63`, `#1118`).
+    helper_own: HashSet<Value>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -6724,6 +6728,31 @@ pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_amd_windows`] as given, whatever
+    /// [`set_host_amd`] and `on_wine` say.
+    pub(super) static TEST_HOST_AMD_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`super::nonuniform_helper_on`], whatever the environment says.
+    pub(super) static TEST_NONUNIFORM_HELPER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Pure predicate for [`host_amd_windows`]: `true` only on native Windows AMD.
+fn host_amd_windows_for(amd: bool, wine: bool) -> bool {
+    amd && !wine
+}
+
+/// Whether the host GPU is AMD under native Windows (`host_amd() && !on_wine()`).
+/// False on NVIDIA, Intel, and under Wine/Proton (including AMD on RADV/vkd3d-proton)
+/// (`47-clancy-larp` `5c89aee` / `51-larp-battlemage` `dfde9e1`, WD-5).
+pub fn host_amd_windows() -> bool {
+    #[cfg(test)]
+    if let Some(amd_win) = TEST_HOST_AMD_WINDOWS.get() {
+        return amd_win;
+    }
+    host_amd_windows_for(host_amd(), super::on_wine())
+}
+
 /// Whether the host GPU needs RDNA 2-specific descriptor-heap workarounds on native Windows
 /// (`37-legend d2447ea`, `W8D-4`).
 pub fn set_host_rdna2(rdna2: bool) {
@@ -8328,6 +8357,7 @@ impl<'a> Lower<'a> {
             every: if shared.left.is_empty() { None } else { shared.whole_blocks(x.st) },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
+            helper_own: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
@@ -8978,17 +9008,23 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
-        // `[CLEAN-ROOM ONLY]` (`W8D-5` / `0x4af5fbd9`, `0xed4cf75b`): in pixel-shader
-        // "next distinct value" waterfall loops, `WaveActiveMin` excludes helper lanes and
-        // returns identity (`u32::MAX`) once all non-helper lanes leave, trapping active
-        // helper lanes until `LOOP_LIMIT`. Returning the helper lane's own `arg` lets it
-        // match on pass 1 and exit immediately while inactive helpers still see `u32::MAX`.
-        let r = if self.s.pixel && prefix.is_none() && op == Op::MinU {
-            self.helper_reads_own(arg, r)
+        // (`11-larp-rtx` `74936197` + `12-funk-larp` `d996b820`, GPL-3.0-or-later):
+        // Host wave operations leave helper lanes out, so their result in a helper lane
+        // has no defined value. In pixel-shader waterfall loops (`4af5fbd9`, `ed4cf75b`),
+        // a lone helper lane otherwise never matches or sees the identity and spins to
+        // `LOOP_LIMIT` (113 ms/draw). For idempotent reductions (MIN/MAX/AND/OR), give
+        // pixel helper lanes their own masked operand `arg` so they advance and exit.
+        let r = if float { self.as_int(r) } else { r };
+        let idempotent = matches!(
+            op,
+            Op::MinU | Op::MaxU | Op::MinI | Op::MaxI | Op::MinF | Op::MaxF | Op::Or | Op::And
+        );
+        let own = if float { self.as_int(arg) } else { arg };
+        Ok(if prefix.is_none() && idempotent {
+            self.helper_reads_own(own, r)
         } else {
             r
-        };
-        Ok(if float { self.as_int(r) } else { r })
+        })
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
@@ -13316,6 +13352,55 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, helper, own, first)
     }
 
+    /// Whether the scalar load at `load` (a descriptor's) reads at an address made from a
+    /// first-lane/lane read that helper lanes take their own value of ([`Self::helper_reads_own`],
+    /// `helper_own`), through scalar instructions and phis (`09-darner` `f5456b63`, `#1118`).
+    /// Its descriptor then may differ between lanes of the host wave, and a handle made from it
+    /// must say `NonUniformResourceIndex`: AMD compilers otherwise scalarise to one lane's
+    /// descriptor (RX 9070 XT TDR in `35dff737`).
+    fn helper_address(&self, load: Site) -> bool {
+        if self.helper_own.is_empty() || !super::nonuniform_helper_on() {
+            return false;
+        }
+        let p = self.x.p;
+        let li = &p.blocks[load.0].insts[load.1];
+        let mut todo: Vec<Value> = li
+            .reads
+            .iter()
+            .filter(|r| matches!(r.0, Reg::S(_)))
+            .map(|r| r.1)
+            .collect();
+        let mut seen: HashSet<Value> = HashSet::new();
+        while let Some(v) = todo.pop() {
+            if self.helper_own.contains(&v) {
+                return true;
+            }
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 4096 {
+                return true;
+            }
+            if let Some(&(b, i)) = self.phi_at.get(&v) {
+                todo.extend(p.blocks[b].phis[i].args.iter().copied());
+            } else if let Some(&b) = self.def_block.get(&v) {
+                let def = p.blocks[b]
+                    .insts
+                    .iter()
+                    .find(|i| i.writes.iter().any(|w| w.1 == v));
+                if let Some(def) = def.filter(|d| d.name().starts_with("s_")) {
+                    todo.extend(
+                        def.reads
+                            .iter()
+                            .filter(|r| !matches!(r.0, Reg::V(_)))
+                            .map(|r| r.1),
+                    );
+                }
+            }
+        }
+        false
+    }
+
     /// `x` in the first lane of this host wave where `guard` holds, and whether it has such a
     /// lane: the console reads the first lane of EXEC, and a lane that got here with EXEC clear
     /// (a guard, not a branch) is not one. With none, `x` of the wave's first lane here.
@@ -15940,11 +16025,12 @@ impl<'a> Lower<'a> {
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                // A waterfall loop's load at the first lane's offset, or a lifted
-                // RayQuery callback's candidate-dependent bindless load, reads
-                // each lane's own entry (`NonUniformResourceIndex`).
+                // A waterfall loop's load at the first lane's offset, a lifted
+                // RayQuery callback's candidate-dependent bindless load, or a pixel load at
+                // a helper-own address (`#1118`) reads each lane's own entry (`NonUniformResourceIndex`).
                 let per_lane = self.x.res.waterfall.loads.contains(load)
-                    || self.shared.divergent_desc_loads.contains(load);
+                    || self.shared.divergent_desc_loads.contains(load)
+                    || self.helper_address(*load);
                 let h = self
                     .s
                     .heap_handle(self.cur, index, sampler, per_lane, props);
@@ -16058,6 +16144,7 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, .. } => {
                 self.x.res.waterfall.loads.contains(load)
                     || self.shared.divergent_desc_loads.contains(load)
+                    || self.helper_address(*load)
             }
             Source::Phi { args, .. } | Source::Select { args, .. } => {
                 args.iter().any(|a| self.is_divergent_source(a))
@@ -16085,6 +16172,7 @@ impl<'a> Lower<'a> {
         let wave = if self.x.native.wave64 { 64 } else { 32 };
         let widenable = matches!(self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() <= wave)
             && !(self.x.native.wave64 && host_uses_wave32())
+            && !host_amd_windows()
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && self.whole_blocks().is_some();
@@ -16379,7 +16467,8 @@ impl<'a> Lower<'a> {
                 (
                     entry,
                     self.x.res.waterfall.loads.contains(load)
-                        || self.shared.divergent_desc_loads.contains(load),
+                        || self.shared.divergent_desc_loads.contains(load)
+                        || self.helper_address(*load),
                 )
             }
             Source::Phi { block, args } => {
@@ -18171,7 +18260,7 @@ impl<'a> Lower<'a> {
             "v_cvt_f16_f32" if v.opsel == 0 => {
                 // Rounded as MODE says (nearest even by default) into the low half.
                 let a = f(self, 0)?;
-                if self.use_native_half() {
+                if self.use_native_half() && !(super::f16_rne_opt() && host_amd()) {
                     let f16t = self.s.m.half();
                     let h = self.s.m.cast(c, Cast::FpTrunc, a, f16t);
                     return self.write_native_half(inst, h, guard);
@@ -18364,14 +18453,14 @@ impl<'a> Lower<'a> {
                     lane
                 };
                 let r = self.read_lane(a, lane);
-                // `[CLEAN-ROOM ONLY]` (`W8D-5` / `0x4af5fbd9`, `0xed4cf75b`): dynamic
-                // ballot-driven `v_readlane_b32` in pixel waterfalls sees `lane = -1` once
-                // non-helper lanes exit; give helper lanes their own `a` so they exit on pass 1.
-                let r = if !matches!(lane, V::Const(_)) {
-                    self.helper_reads_own(a, r)
-                } else {
-                    r
-                };
+                // (`11-larp-rtx` `74936197` + `12-funk-larp` `d996b820`, GPL-3.0-or-later):
+                // A helper lane reads its own value (`helper_reads_own`): a host lane read
+                // has no defined result for a lone helper lane, which otherwise ran loops
+                // bounded by a lane read (e.g. `4af5fbd9` at `0xa68`) to `LOOP_LIMIT`.
+                let r = self.helper_reads_own(a, r);
+                if self.s.pixel {
+                    self.helper_own.extend(inst.writes.first().map(|w| w.1));
+                }
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -18509,6 +18598,9 @@ impl<'a> Lower<'a> {
                     mine
                 };
                 let r = self.helper_reads_own(a, r);
+                if self.s.pixel {
+                    self.helper_own.extend(inst.writes.first().map(|w| w.1));
+                }
                 int(self, r)
             }
             _ => {
@@ -21760,7 +21852,6 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -21772,40 +21863,63 @@ impl<'a> Lower<'a> {
             let k8 = self.s.m.i32(8);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
+                // Guard read-only ResourceHeap raw loads on `t255` on AMD (`04-jaxe` `0d0dc76`):
+                // `heap_stride` (`word & VIEW_STRIDE_BITS`) is 0 for null/texture/RTAS/CBV slots
+                // (`VIEW_CONSTANT` leaves `VIEW_STRIDE_BITS == 0`), returning 0 without touching
+                // a mismatched descriptor. 0 NVIDIA DXIL change.
+                let load_guard = if !uav
+                    && !typed
+                    && used.is_none()
+                    && host_amd()
+                    && let Some(stride) = heap_stride
+                {
+                    let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+                    Some(match guard {
+                        Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                        None => is_buffer,
+                    })
+                } else {
+                    None
+                };
+                let at = self.begin_guarded(load_guard);
+                let h = self.handle(site, src, false, (11 | u, 0))?;
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
+                let b = self.cur;
                 let dword = |l: &mut Self, at: V| {
                     let r = l.s.op(
-                        c,
+                        b,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(c, r, 0);
+                    let f = l.s.m.extract(b, r, 0);
                     l.as_int(f)
                 };
                 let low = dword(self, aligned);
-                let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
+                let mut x = self.s.m.bin(b, Bin::LShr, low, shift);
                 if bits == 16 {
                     let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                    let high = self.s.m.bin(b, Bin::Shl, high, k8);
+                    let high = self.s.m.select(b, straddles, high, zero);
+                    x = self.s.m.bin(b, Bin::Or, x, high);
                 }
-                x = self.s.m.bin(c, Bin::And, x, ones);
+                x = self.s.m.bin(b, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
-                    x = self.s.m.bin(c, Bin::Shl, x, up);
-                    x = self.s.m.bin(c, Bin::AShr, x, up);
+                    x = self.s.m.bin(b, Bin::Shl, x, up);
+                    x = self.s.m.bin(b, Bin::AShr, x, up);
                 }
+                let x = self.end_guarded(at, &[(x, zero)])[0];
                 let Some(Operand::Vector { reg, .. }) = *data else {
                     return Err("a buffer result");
                 };
                 self.write(inst, Reg::V(reg), x, guard);
                 return Ok(());
             }
+            let h = self.handle(site, src, false, (11 | u, 0))?;
             let d = data.as_ref().ok_or("buffer store data")?;
             let v = self.vgprs(inst, d, 1)?[0];
             // Phase 20D: native SM 6.2 `dx.op.rawBufferStore.i16` when the byte offset is
@@ -22053,6 +22167,53 @@ impl<'a> Lower<'a> {
                 for (k, x) in vals.into_iter().enumerate() {
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
                 }
+            }
+            return Ok(());
+        }
+        // Guard read-only ResourceHeap vector `rawBufferLoad` on `t255` on AMD (`04-jaxe`
+        // `0d0dc76`): non-buffer / null / Texture2D / CBV slots have `heap_stride == 0`
+        // (`VIEW_CONSTANT` leaves `VIEW_STRIDE_BITS == 0`) and safely return 0 without
+        // executing a buffer load on a mismatched descriptor. 0 NVIDIA DXIL change.
+        if !typed
+            && !uav
+            && used.is_none()
+            && index.is_none()
+            && !d16
+            && !halves
+            && host_amd()
+            && let Some(stride) = heap_stride
+        {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let zero = self.s.m.i32(0);
+            let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
+            let load_guard = match guard {
+                Some(g) => self.s.m.bin(self.cur, Bin::And, g, is_buffer),
+                None => is_buffer,
+            };
+            let at = self.begin_guarded(Some(load_guard));
+            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let mask = self.s.m.i8((1u8 << count) - 1);
+            let align = self.s.m.i32(4);
+            let b = self.cur;
+            let r = self.s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, off, iu, mask, align],
+            );
+            let mut vals = Vec::with_capacity(count as usize);
+            for k in 0..count {
+                let x = self.s.m.extract(b, r, k);
+                let x = self.as_int(x);
+                vals.push((x, zero));
+            }
+            let vals = self.end_guarded(at, &vals);
+            for (k, x) in vals.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
             return Ok(());
         }
@@ -25352,5 +25513,503 @@ mod skipped_scalar_tests {
             let off = lower_cs(&region, false, false, false);
             assert_eq!(on, off, "src={src}: identical origin must not change DXIL");
         }
+    }
+}
+
+#[cfg(test)]
+mod w9d_phase1_tests {
+    use super::int_image_load_tests::dxil_names;
+    use super::{
+        TEST_HOST_AMD_WINDOWS, TEST_HOST_WAVE32, TEST_NONUNIFORM_HELPER, host_amd_windows,
+        host_amd_windows_for,
+    };
+    use crate::emit::validator::Validator;
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_load_dwordx8(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    const fn image_load_2d(vdata: u8, vaddr: u8, srsrc: u8, dmask: u8) -> [u32; 2] {
+        [
+            0x3C << 26 | (1u32 << 21) | (dmask as u32) << 8,
+            ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+
+    const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+        op << 25 | vdst << 17 | vsrc1 << 9 | src0
+    }
+
+    const fn vop3(op: u32, vdst: u32, src0: u32, src1: u32, src2: u32) -> [u32; 2] {
+        [0xD400_0000 | op << 16 | vdst, src2 << 18 | src1 << 9 | src0]
+    }
+
+    const fn v_cmp_eq_v0(k: u32) -> u32 {
+        0x7C00_0000 | 0xC2 << 17 | (128 + k)
+    }
+
+    const fn s_and_saveexec_vcc(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x3C << 8 | VCC_LO
+    }
+
+    const fn s_or_exec(s: u32) -> u32 {
+        0x8000_0000 | 0x10 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+
+    const fn s_and_saveexec_vcc64(sdst: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | 0x24 << 8 | VCC_LO
+    }
+
+    const fn s_or_exec64(s: u32) -> u32 {
+        0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
+    }
+
+    const fn s_cbranch_execz(skip: u32) -> u32 {
+        0xBF80_0000 | 8 << 16 | skip
+    }
+
+    /// W9D-3a (`09-darner` `f5456b63`, `#1118`): pixel heap handle loaded at an address
+    /// derived from `helper_reads_own` must be marked `NonUniformResourceIndex`.
+    fn heap_handles_of_ps(set_s2: u32, nonuniform_helper: bool) -> Vec<(bool, bool)> {
+        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec();
+        words.push(vop1(0x001, 5, 256 + 4));
+        words.push(vop1(0x002, 3, 256 + 4));
+        words.push(set_s2);
+        words.push(0x8000_0000 | 4 << 16 | 2 << 8);
+        words.push(s_mov_b32(5, 0x80));
+        words.extend_from_slice(&s_load_dwordx8(8, 4));
+        words.extend_from_slice(&image_load_2d(0, 4, 8, 0xF));
+        words.extend_from_slice(&[0xF800_180F, 0x0302_0100, S_ENDPGM]);
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        let prev = TEST_NONUNIFORM_HELPER.replace(Some(nonuniform_helper));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        TEST_NONUNIFORM_HELPER.set(prev);
+        lowered.expect("lower");
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        handles.into_iter().filter(|&(sampler, _)| !sampler).collect()
+    }
+
+    #[test]
+    fn a_heap_handle_at_an_address_helper_lanes_have_their_own_of_is_nonuniform() {
+        let readfirstlane_s2 = vop1(0x002, 2, 256 + 4);
+        let handles = heap_handles_of_ps(readfirstlane_s2, true);
+        assert!(
+            !handles.is_empty() && handles.iter().all(|&(_, n)| n),
+            "{handles:?}"
+        );
+        let handles = heap_handles_of_ps(readfirstlane_s2, false);
+        assert!(
+            !handles.is_empty() && handles.iter().all(|&(_, n)| !n),
+            "{handles:?}"
+        );
+        let handles = heap_handles_of_ps(s_mov_b32(2, 0x80 + 32), true);
+        assert!(
+            !handles.is_empty() && handles.iter().all(|&(_, n)| !n),
+            "{handles:?}"
+        );
+    }
+
+    /// W9D-3c (`51-larp-battlemage` `dfde9e1` / `47-clancy-larp` `5c89aee`, WD-5):
+    /// Windows AMD keeps `split_join` per-lane (non-uniform); NVIDIA/Intel/Wine widen.
+    fn emit_per_lane_skip(
+        wave64: bool,
+        threads: u32,
+        host_wave32: bool,
+        amd_windows: bool,
+    ) -> (Vec<(bool, bool)>, usize, Vec<u8>) {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(v_cmp_eq_v0(0));
+        words.push(if wave64 {
+            s_and_saveexec_vcc64(20)
+        } else {
+            s_and_saveexec_vcc(20)
+        });
+        words.push(s_cbranch_execz(2));
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.push(if wave64 { s_or_exec64(20) } else { s_or_exec(20) });
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+
+        super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        super::super::WIDENED.set(0);
+        let prev_wave = TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let prev_amd_win = TEST_HOST_AMD_WINDOWS.replace(Some(amd_windows));
+        let shader = super::super::emit(&c, &native, &p, &st, &stage_io, &res).expect("emit");
+        TEST_HOST_AMD_WINDOWS.set(prev_amd_win);
+        TEST_HOST_WAVE32.set(prev_wave);
+
+        let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
+        assert!(!handles.is_empty(), "no heap handle made");
+        (handles, super::super::WIDENED.get(), shader.dxil)
+    }
+
+    #[test]
+    fn host_amd_windows_matrix() {
+        assert!(host_amd_windows_for(true, false), "Windows AMD must be true");
+        assert!(
+            !host_amd_windows_for(true, true),
+            "AMD under Wine/Proton must be false"
+        );
+        assert!(
+            !host_amd_windows_for(false, false),
+            "NVIDIA/Intel on Windows must be false"
+        );
+        assert!(
+            !host_amd_windows_for(false, true),
+            "NVIDIA/Intel under Wine must be false"
+        );
+
+        let prev = TEST_HOST_AMD_WINDOWS.replace(Some(true));
+        assert!(host_amd_windows());
+        TEST_HOST_AMD_WINDOWS.set(Some(false));
+        assert!(!host_amd_windows());
+        TEST_HOST_AMD_WINDOWS.set(prev);
+    }
+
+    #[test]
+    fn split_join_stays_per_lane_on_windows_amd_and_widens_elsewhere() {
+        for host_wave32 in [false, true] {
+            let (amd_handles, amd_widened, amd_dxil) =
+                emit_per_lane_skip(false, 32, host_wave32, true);
+            assert_eq!(
+                amd_widened, 0,
+                "Windows AMD must not widen split_join (host_wave32={host_wave32})"
+            );
+            assert!(
+                amd_handles.iter().all(|&(_, nonuniform)| nonuniform),
+                "Windows AMD must keep non-uniform handles: {amd_handles:?}"
+            );
+
+            let (other_handles, other_widened, other_dxil) =
+                emit_per_lane_skip(false, 32, host_wave32, false);
+            assert_eq!(
+                other_widened, 1,
+                "NVIDIA/Intel/Wine must still widen split_join (host_wave32={host_wave32})"
+            );
+            assert!(
+                other_handles.iter().all(|&(_, nonuniform)| !nonuniform),
+                "NVIDIA/Intel/Wine must produce uniform handles after widening: {other_handles:?}"
+            );
+            assert_ne!(amd_dxil, other_dxil);
+        }
+
+        let (amd64_handles, amd64_widened, amd64_dxil) = emit_per_lane_skip(true, 64, false, true);
+        assert_eq!(amd64_widened, 0, "Windows AMD wave64 must not widen split_join");
+        assert!(
+            amd64_handles.iter().all(|&(_, nonuniform)| nonuniform),
+            "Windows AMD wave64 must keep non-uniform handles: {amd64_handles:?}"
+        );
+
+        let (other64_handles, other64_widened, other64_dxil) =
+            emit_per_lane_skip(true, 64, false, false);
+        assert_eq!(
+            other64_widened, 1,
+            "Non-Windows-AMD wave64 host must still widen split_join"
+        );
+        assert!(
+            other64_handles.iter().all(|&(_, nonuniform)| !nonuniform),
+            "Non-Windows-AMD wave64 host must produce uniform handles: {other64_handles:?}"
+        );
+        assert_ne!(amd64_dxil, other64_dxil);
+    }
+
+    /// W9D-4 (`12-funk-larp` `d996b820` + `11-larp-rtx` `74936197`): pixel helper lane
+    /// takes its own operand in a wave-minimum waterfall loop (matching `4af5fbd951bb410a`).
+    fn waterfall_min() -> Vec<u32> {
+        let mut words = vec![
+            0xBEAC_047E,          // s_mov_b64 s[44:45], exec
+            0xBEFE_0A7E,          // s_wqm_b64 exec, exec
+            vop1(0x001, 6, 128),  // v_mov_b32 v6, 0
+            vop1(0x001, 10, 129), // v_mov_b32 v10, 1
+        ];
+        let head = words.len();
+        words.extend([
+            0x7C00_0000 | 0xC4 << 17 | 6 << 9 | 257, // v_cmp_gt_u32 vcc, v1, v6
+            vop2(0x01, 7, 6, 0xC1),                  // v_cndmask_b32 v7, -1, v6, vcc
+            0xBE80_25C1,                             // s_or_saveexec_b64 s[0:1], -1
+            0x8782_002C,                             // s_and_b64 s[2:3], s[44:45], s[0:1]
+        ]);
+        words.extend(vop3(0x101, 5, 0xC1, 256 + 7, 2)); // v_cndmask_b32 v5, -1, v7, s[2:3]
+        for sel in [
+            [1, 0, 3, 2, 5, 4, 7, 6],
+            [2, 2, 0, 0, 6, 6, 4, 4],
+            [4, 4, 4, 4, 0, 0, 0, 0],
+        ] {
+            let sel = sel
+                .iter()
+                .enumerate()
+                .fold(0u32, |a, (i, &l)| a | l << (3 * i));
+            words.extend([vop2(0x13, 5, 5, 0xE9), sel << 8 | 5]);
+        }
+        words.extend([
+            vop2(0x13, 5, 5, 0xFA),
+            0xF << 28 | 0xF << 24 | 1 << 19 | 0x140 << 8 | 5,
+        ]);
+        words.extend(vop3(0x378, 8, 256 + 5, 128, 128)); // v_permlanex16_b32 v8, v5, 0, 0
+        words.push(vop2(0x13, 5, 5, 256 + 8)); // v_min_u32 v5, v8, v5
+        words.extend(vop3(0x360, 2, 256 + 5, 128 + 32, 0)); // v_readlane_b32 s2, v5, 32
+        words.push(vop2(0x13, 5, 5, 2)); // v_min_u32 v5, s2, v5
+        words.extend(vop3(0x360, 2, 256 + 5, 128, 0)); // v_readlane_b32 s2, v5, 0
+        words.extend([
+            0xBEFE_0400,                              // s_mov_b64 exec, s[0:1]
+            0xBF00_0000 | 0x06 << 16 | 0xC1 << 8 | 2, // s_cmp_eq_u32 s2, -1
+        ]);
+        let exit_branch = words.len();
+        words.extend([
+            0xBF85_0000,                           // s_cbranch_scc1 out
+            0x7C00_0000 | 0xC2 << 17 | 7 << 9 | 2, // v_cmp_eq_u32 vcc, s2, v7
+            vop2(0x01, 9, 10, 128),                // v_cndmask_b32 v9, 0, v10, vcc
+            vop2(0x25, 6, 9, 256 + 6),             // v_add_nc_u32 v6, v6, v9
+        ]);
+        let back = head as i32 - (words.len() as i32 + 1);
+        words.push(0xBF82_0000 | (back as u16) as u32); // s_branch head
+        words[exit_branch] |= (words.len() - exit_branch - 1) as u32;
+        words.push(vop1(0x001, 0, 256 + 6)); // v_mov_b32 v0, v6
+        words
+    }
+
+    fn waterfall_dxil(stage: HwStage) -> Vec<String> {
+        let mut body = vec![s_mov_b32(5, 0x80)];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        // Per-lane dynamic count (`v1 = lane_index + s0`) so CS wavesplit does not fold the reduction away.
+        body.extend_from_slice(&vop3(0x365, 1, 193, 0, 128));
+        body.extend(waterfall_min());
+        body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        body.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 0,
+            }],
+            io: match stage {
+                HwStage::Ps => StageIo::Ps {
+                    inputs: Vec::new(),
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    cb_shader_mask: 0,
+                    patches: Vec::new(),
+                },
+                _ => StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [64, 1, 1],
+                }),
+            },
+            code: body.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, true, native.vgprs).expect("ir::build");
+        for name in [
+            "s_or_saveexec_b64",
+            "v_permlanex16_b32",
+            "v_readlane_b32",
+            "s_branch",
+        ] {
+            assert!(
+                p.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| i.name() == name),
+                "{name}"
+            );
+        }
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let prev = TEST_HOST_WAVE32.replace(Some(false));
+        let mut dxil = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+        .dxil;
+        TEST_HOST_WAVE32.set(prev);
+        if let Some(path) = Validator::default_path() {
+            Validator::load(Some(&path))
+                .unwrap()
+                .validate(&mut dxil)
+                .expect("waterfall DXIL");
+        }
+        dxil_names(&dxil)
+    }
+
+    #[test]
+    fn a_pixel_helper_lane_leaves_a_wave_minimum_waterfall() {
+        let names = waterfall_dxil(HwStage::Ps);
+        assert!(
+            names.iter().any(|n| n == "dx.op.waveActiveOp.i32"),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "dx.op.isHelperLane.i1"),
+            "a helper lane's minimum is its own operand: {names:?}"
+        );
+        let names = waterfall_dxil(HwStage::Cs);
+        assert!(
+            names.iter().any(|n| n == "dx.op.waveActiveOp.i32"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| n == "dx.op.isHelperLane.i1"),
+            "{names:?}"
+        );
     }
 }
