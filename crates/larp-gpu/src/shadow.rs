@@ -1463,6 +1463,7 @@ fn wide(jobs: Vec<Job>) {
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
+#[allow(dead_code)]
 pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }

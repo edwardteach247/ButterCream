@@ -27,6 +27,7 @@ macro_rules! eprintln {
 }
 
 mod submitzones;
+mod sendjoin;
 pub mod bench_ipc;
 pub mod antilag;
 mod display_awake;

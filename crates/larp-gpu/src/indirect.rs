@@ -1822,6 +1822,7 @@ pub(crate) struct MdeiRawJob {
 pub(crate) struct MdeiDispatchBatch {
     pub src_buf: ID3D12Resource,
     pub dst_buf: ID3D12Resource,
+    #[allow(dead_code)]
     pub upload_buf: ID3D12Resource,
     pub upload_gpu: u64,
     pub jobs_offset_dw: u32,

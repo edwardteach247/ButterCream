@@ -154,6 +154,7 @@ fn init_caches() -> &'static Config {
 static CHUNKS_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_BLOCKED_WAIT: AtomicU64 = AtomicU64::new(0);
 static CHUNKS_STOLEN: AtomicU64 = AtomicU64::new(0);
+static CHUNKS_COALESCED: AtomicU64 = AtomicU64::new(0);
 static LAST_REPORT_FRAME: AtomicU64 = AtomicU64::new(0);
 
 #[cold]
@@ -161,11 +162,13 @@ static LAST_REPORT_FRAME: AtomicU64 = AtomicU64::new(0);
 fn report_stats(f: u64, dispatched: u64) {
     let blocked = CHUNKS_BLOCKED_WAIT.load(Ordering::Relaxed);
     let stolen = CHUNKS_STOLEN.load(Ordering::Relaxed);
+    let coalesced = CHUNKS_COALESCED.load(Ordering::Relaxed);
     tracing::info!(
         frame = f,
         chunks_dispatched = dispatched,
         chunks_blocked_wait = blocked,
         chunks_stolen = stolen,
+        chunks_coalesced = coalesced,
         "parallel encode (LARP_PARALLEL_ENCODE=1) stats"
     );
 }
@@ -342,6 +345,11 @@ pub(crate) enum EncodeOp {
 pub(crate) struct EncodeChunk {
     pub(crate) title_list: usize,
     pub(crate) alloc_kind: usize,
+    /// Monotonic per-`ListEncoder` seal sequence number; consecutive chunks
+    /// with `prev.seq + 1 == next.seq`, identical `title_list`/`alloc_kind`,
+    /// `prev.end_at_write.is_none()`, and identical `own_rt_launches` can be
+    /// coalesced into a single `HostList` without re-replaying `initial_state`.
+    pub(crate) seq: u32,
     pub(crate) own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
     pub(crate) initial_state: LogicalState,
     pub(crate) ops: Vec<EncodeOp>,
@@ -363,6 +371,7 @@ impl EncodeChunk {
     fn clear_for_reuse(&mut self) {
         self.title_list = 0;
         self.alloc_kind = crate::allocators::DIRECT;
+        self.seq = 0;
         self.own_rt_launches.clear();
         self.initial_state.clear();
         self.ops.clear();
@@ -420,9 +429,17 @@ const MAX_RECYCLED_SLOTS: usize = 64;
 
 static SLOT_RECYCLE: Mutex<Vec<Arc<ChunkSlot>>> = Mutex::new(Vec::new());
 
+enum SlotOut {
+    Pending,
+    Ready(EncodedChunk),
+    /// Absorbed into an immediately preceding coalesced chunk (`try_steal_run`),
+    /// avoiding allocating a redundant `HostList` + `State` replay.
+    Merged,
+}
+
 struct ChunkSlot {
     ready: AtomicBool,
-    result: Mutex<Option<EncodedChunk>>,
+    result: Mutex<SlotOut>,
     cv: Condvar,
 }
 
@@ -430,18 +447,26 @@ impl ChunkSlot {
     fn take_or_new() -> Arc<Self> {
         if let Some(slot) = SLOT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             slot.ready.store(false, Ordering::Relaxed);
+            *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = SlotOut::Pending;
             return slot;
         }
         Arc::new(Self {
             ready: AtomicBool::new(false),
-            result: Mutex::new(None),
+            result: Mutex::new(SlotOut::Pending),
             cv: Condvar::new(),
         })
     }
 
     fn publish(&self, encoded: EncodedChunk) {
         let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(encoded);
+        *guard = SlotOut::Ready(encoded);
+        self.ready.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn publish_merged(&self) {
+        let mut guard = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = SlotOut::Merged;
         self.ready.store(true, Ordering::Release);
         self.cv.notify_all();
     }
@@ -469,13 +494,19 @@ impl ChunkHandle {
         self.slot.ready.load(Ordering::Acquire)
     }
 
-    /// Non-blocking take: returns `Ok(encoded)` if the worker has already
-    /// finished (97%+ of chunks by `list::detach` time!), or `Err(self)` if
-    /// encoding is still in flight so the caller can defer it without blocking.
+    /// Non-blocking take: returns `Ok(Some(encoded))` if the worker finished,
+    /// `Ok(None)` if this chunk was coalesced into a predecessor, or `Err(self)`
+    /// if encoding is still in flight.
     #[inline]
     pub(crate) fn try_take(self) -> Result<Option<EncodedChunk>, Self> {
         if self.slot.ready.load(Ordering::Acquire) {
-            let out = self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let out = match std::mem::replace(
+                &mut *self.slot.result.lock().unwrap_or_else(|e| e.into_inner()),
+                SlotOut::Pending,
+            ) {
+                SlotOut::Ready(enc) => Some(enc),
+                SlotOut::Merged | SlotOut::Pending => None,
+            };
             return_recycled_slot(self.slot);
             Ok(out)
         } else {
@@ -487,21 +518,30 @@ impl ChunkHandle {
     /// claimed it yet), removes it from the queue, encodes it inline on the
     /// caller thread, and publishes the result to `self.slot` so a subsequent
     /// [`Self::wait`] returns immediately without blocking.
-    ///
-    /// Returns `true` when this call stole and encoded the chunk. Never touches
-    /// `POOL` if the global pool has not been initialized (keeping unit tests
-    /// isolated from the D3D12 singleton), and skips the queue mutex in O(1)
-    /// when `pool.queued == 0`.
     pub(crate) fn try_steal_self(&self) -> bool {
-        if self.slot.ready.load(Ordering::Acquire) {
-            return false;
-        }
-        let Some(p) = POOL.get() else {
-            return false;
-        };
-        self.try_steal_from(p, run_chunk)
+        Self::try_steal_run(&[self]) > 0
     }
 
+    /// Coalesced steal (`V3-3.3`): pops `handles[0]` plus any immediately
+    /// following consecutive queued chunks in `handles[1..]` that share the
+    /// same `title_list`, `alloc_kind`, contiguous `seq`, `end_at_write == None`,
+    /// and matching RT launch context, encoding the entire run into ONE single
+    /// `HostList` + `State` (zero redundant `State::replay`, `Close`, or extra
+    /// `ExecuteCommandLists` list entry). Returns the number of chunks stolen.
+    pub(crate) fn try_steal_run(handles: &[&ChunkHandle]) -> usize {
+        let Some(first) = handles.first() else {
+            return 0;
+        };
+        if first.slot.ready.load(Ordering::Acquire) {
+            return 0;
+        }
+        let Some(p) = POOL.get() else {
+            return 0;
+        };
+        Self::try_steal_run_from(handles, p, run_chunks_coalesced)
+    }
+
+    #[cfg(test)]
     fn try_steal_from(
         &self,
         p: &EncodePool,
@@ -532,21 +572,97 @@ impl ChunkHandle {
         true
     }
 
+    fn try_steal_run_from(
+        handles: &[&ChunkHandle],
+        p: &EncodePool,
+        runner: fn(&[&EncodeChunk]) -> EncodedChunk,
+    ) -> usize {
+        let Some(first) = handles.first() else {
+            return 0;
+        };
+        if first.slot.ready.load(Ordering::Acquire) || p.queued.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let mut stolen: Vec<Job> = Vec::with_capacity(handles.len().min(4));
+        {
+            let mut q = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
+            let Some(pos) = q.iter().position(|j| Arc::ptr_eq(&j.slot, &first.slot)) else {
+                return 0;
+            };
+            stolen.push(q.remove(pos).unwrap());
+            for h in &handles[1..] {
+                if h.slot.ready.load(Ordering::Acquire) {
+                    break;
+                }
+                let prev = &stolen.last().unwrap().chunk;
+                if prev.end_at_write.is_some() {
+                    break;
+                }
+                let Some(next_pos) = q.iter().position(|j| Arc::ptr_eq(&j.slot, &h.slot)) else {
+                    break;
+                };
+                let can_merge = {
+                    let next = &q[next_pos].chunk;
+                    next.title_list == prev.title_list
+                        && next.alloc_kind == prev.alloc_kind
+                        && prev.seq.wrapping_add(1) == next.seq
+                        && next.own_rt_launches.len() == prev.own_rt_launches.len()
+                        && next
+                            .own_rt_launches
+                            .iter()
+                            .zip(prev.own_rt_launches.iter())
+                            .all(|(a, b)| Arc::ptr_eq(a, b))
+                };
+                if !can_merge {
+                    break;
+                }
+                stolen.push(q.remove(next_pos).unwrap());
+            }
+            p.queued.store(q.len(), Ordering::Release);
+        }
+        let n = stolen.len();
+        let _zone = larp_tracy::zone_fine!("encode: steal self");
+        CHUNKS_STOLEN.fetch_add(n as u64, Ordering::Relaxed);
+        if n > 1 {
+            CHUNKS_COALESCED.fetch_add((n - 1) as u64, Ordering::Relaxed);
+        }
+        let refs: Vec<&EncodeChunk> = stolen.iter().map(|j| j.chunk.as_ref()).collect();
+        let encoded = runner(&refs);
+        let mut iter = stolen.into_iter();
+        if let Some(first_job) = iter.next() {
+            first_job.slot.publish(encoded);
+            return_recycled_chunk(first_job.chunk);
+        }
+        for merged_job in iter {
+            merged_job.slot.publish_merged();
+            return_recycled_chunk(merged_job.chunk);
+        }
+        n
+    }
+
     /// Waits for the worker to finish encoding this chunk and returns its
     /// closed `HostList`(s) and `State`, recycling the `ChunkSlot` when unshared.
-    /// If the chunk is still queued in [`POOL`], steals and encodes it inline
-    /// rather than parking on the condvar.
+    /// Returns `None` if this chunk was absorbed into a preceding coalesced chunk.
     pub(crate) fn wait(self) -> Option<EncodedChunk> {
         let out = if self.slot.ready.load(Ordering::Acquire) || self.try_steal_self() {
-            self.slot.result.lock().unwrap_or_else(|e| e.into_inner()).take()
+            match std::mem::replace(
+                &mut *self.slot.result.lock().unwrap_or_else(|e| e.into_inner()),
+                SlotOut::Pending,
+            ) {
+                SlotOut::Ready(enc) => Some(enc),
+                SlotOut::Merged | SlotOut::Pending => None,
+            }
         } else {
             let _zone = larp_tracy::zone_fine!("encode: wait chunk");
             CHUNKS_BLOCKED_WAIT.fetch_add(1, Ordering::Relaxed);
             let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() {
+            while matches!(*guard, SlotOut::Pending) {
                 guard = self.slot.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
-            guard.take()
+            match std::mem::replace(&mut *guard, SlotOut::Pending) {
+                SlotOut::Ready(enc) => Some(enc),
+                SlotOut::Merged | SlotOut::Pending => None,
+            }
         };
         return_recycled_slot(self.slot);
         out
@@ -676,19 +792,30 @@ fn check_rt_trace_cut_slow(
 }
 
 fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
+    run_chunks_coalesced(&[chunk])
+}
+
+/// Encodes 1 or more contiguous same-list `EncodeChunk`s onto a SINGLE open
+/// `HostList` + `State` (`V3-3.3` coalesced encoding), applying `initial_state`
+/// and `state.replay(&host)` strictly ONCE at chunk 0.
+fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
     let _zone = larp_tracy::zone!("encode: chunk");
     let mut state = crate::list::spare_state();
-    let alloc_kind = chunk.alloc_kind;
+    let Some(&first) = chunks.first() else {
+        return EncodedChunk { hosts: Vec::new(), state };
+    };
+    let alloc_kind = first.alloc_kind;
     let is_compute = alloc_kind == crate::allocators::COMPUTE;
     let Some(mut host) = crate::list::fresh_list(alloc_kind) else {
         return EncodedChunk { hosts: Vec::new(), state };
     };
     let mut done_hosts: Vec<Box<HostList>> = Vec::new();
     crate::cardzones::own(&host, crate::cardzones::START);
-    chunk.initial_state.apply_to(&mut state);
+    first.initial_state.apply_to(&mut state);
     state.replay(&host);
 
-    for &op in &chunk.ops {
+    for &chunk in chunks {
+        for &op in &chunk.ops {
         match op {
             EncodeOp::SetPipeline(p) => {
                 let _ = state.set_pipeline(p as This);
@@ -924,12 +1051,13 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
                 crate::list::defer_write_on(&host, address, what, usize::from(bytes));
             }
         }
+        }
     }
 
     if state.has_pending_mdei() {
         state.flush_mdei(&host);
     }
-    if let Some((address, what, bytes)) = chunk.end_at_write {
+    if let Some((address, what, bytes)) = chunks.last().and_then(|c| c.end_at_write) {
         crate::list::defer_write_on(&host, address, what, usize::from(bytes));
         host.end_at_write();
     }
@@ -945,6 +1073,7 @@ pub(crate) struct ListEncoder {
     pub(crate) cur: Box<EncodeChunk>,
     pub(crate) draws_in_chunk: u32,
     pub(crate) weight_in_chunk: u32,
+    next_seq: u32,
     own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
     title_list: usize,
     alloc_kind: usize,
@@ -982,6 +1111,7 @@ impl ListEncoder {
             cur: take_recycled_chunk(),
             draws_in_chunk: 0,
             weight_in_chunk: 0,
+            next_seq: 1,
             own_rt_launches: Vec::new(),
             title_list: 0,
             alloc_kind: crate::allocators::DIRECT,
@@ -1003,6 +1133,8 @@ impl ListEncoder {
         self.cur.clear_for_reuse();
         self.cur.title_list = title_list;
         self.cur.alloc_kind = alloc_kind;
+        self.cur.seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.cur.own_rt_launches.clone_from(&self.own_rt_launches);
         self.logical.clone_into(&mut self.cur.initial_state);
         self.draws_in_chunk = 0;
@@ -1015,6 +1147,7 @@ impl ListEncoder {
         self.own_rt_launches.clear();
         self.draws_in_chunk = 0;
         self.weight_in_chunk = 0;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.title_list = 0;
         self.alloc_kind = crate::allocators::DIRECT;
     }
@@ -1078,6 +1211,8 @@ impl ListEncoder {
         let mut next = take_recycled_chunk();
         next.title_list = self.title_list;
         next.alloc_kind = self.alloc_kind;
+        next.seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
         next.own_rt_launches.clone_from(&self.own_rt_launches);
         self.logical.clone_into(&mut next.initial_state);
         let ready = std::mem::replace(&mut self.cur, next);
@@ -1487,5 +1622,59 @@ mod tests {
         // Both handles resolve immediately without blocking.
         assert!(h0.wait().is_some());
         assert!(h1.wait().is_some());
+    }
+
+    #[test]
+    fn try_steal_run_coalesces_contiguous_chunks_and_respects_boundaries() {
+        use std::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static TOTAL_CHUNKS: AtomicUsize = AtomicUsize::new(0);
+        fn count_runner(chunks: &[&EncodeChunk]) -> EncodedChunk {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            TOTAL_CHUNKS.fetch_add(chunks.len(), Ordering::Relaxed);
+            EncodedChunk { hosts: Vec::new(), state: Box::new(State::default()) }
+        }
+        CALLS.store(0, Ordering::Relaxed);
+        TOTAL_CHUNKS.store(0, Ordering::Relaxed);
+        let local_pool = EncodePool {
+            queue: Mutex::new(VecDeque::new()),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            cv: Condvar::new(),
+        };
+        let mut c0 = take_recycled_chunk();
+        c0.title_list = 0x3000;
+        c0.seq = 10;
+        let mut c1 = take_recycled_chunk();
+        c1.title_list = 0x3000;
+        c1.seq = 11;
+        c1.end_at_write = Some((0x1000, crate::queue::Written::Value(1), 4));
+        let mut c2 = take_recycled_chunk();
+        c2.title_list = 0x3000;
+        c2.seq = 12;
+        let s0 = ChunkSlot::take_or_new();
+        let s1 = ChunkSlot::take_or_new();
+        let s2 = ChunkSlot::take_or_new();
+        let h0 = ChunkHandle { slot: Arc::clone(&s0) };
+        let h1 = ChunkHandle { slot: Arc::clone(&s1) };
+        let h2 = ChunkHandle { slot: Arc::clone(&s2) };
+        {
+            let mut q = local_pool.queue.lock().unwrap();
+            q.push_back(Job { chunk: c0, slot: s0 });
+            q.push_back(Job { chunk: c1, slot: s1 });
+            q.push_back(Job { chunk: c2, slot: s2 });
+            local_pool.queued.store(q.len(), Ordering::Release);
+        }
+        // c0 + c1 coalesce into 1 runner call; c1.end_at_write stops c2 from merging.
+        let n = ChunkHandle::try_steal_run_from(&[&h0, &h1, &h2], &local_pool, count_runner);
+        assert_eq!(n, 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(TOTAL_CHUNKS.load(Ordering::Relaxed), 2);
+        assert_eq!(local_pool.queued.load(Ordering::Acquire), 1);
+        assert!(h0.wait().is_some());
+        assert!(h1.wait().is_none()); // absorbed into h0
+        // Remaining c2 steals cleanly on its own.
+        let n2 = ChunkHandle::try_steal_run_from(&[&h2], &local_pool, count_runner);
+        assert_eq!(n2, 1);
+        assert!(h2.wait().is_some());
     }
 }

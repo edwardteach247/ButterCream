@@ -1014,16 +1014,38 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
     let old = std::mem::take(lists);
     // Steal and encode any still-queued chunks belonging to THIS submission
     // inline while background encode workers finish earlier in-flight chunks,
-    // achieving 3-way parallelism on critical-path chunks without stealing
-    // unrelated future lists.
+    // coalescing maximal contiguous runs of compatible queued chunks into ONE
+    // `HostList` + `State` (`V3-3.3`) without re-replaying `initial_state`.
     loop {
         let mut stole = false;
-        for item in &old {
-            if let DetachedHost::Pending(ref pending) = item.inner
-                && pending.handle.try_steal_self()
+        let mut i = 0usize;
+        while i < old.len() {
+            if let DetachedHost::Pending(ref first_p) = old[i].inner
+                && !first_p.handle.is_ready()
             {
-                stole = true;
+                let mut run: Vec<&crate::encode::ChunkHandle> = vec![&first_p.handle];
+                let mut j = i + 1;
+                while j < old.len() {
+                    if let DetachedHost::Pending(ref next_p) = old[j].inner
+                        && !next_p.handle.is_ready()
+                        && next_p.readback_hold.is_none()
+                        && old[j]._uploads.is_empty()
+                        && old[j].split.is_none()
+                    {
+                        run.push(&next_p.handle);
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let n = crate::encode::ChunkHandle::try_steal_run(&run);
+                if n > 0 {
+                    stole = true;
+                    i += n;
+                    continue;
+                }
             }
+            i += 1;
         }
         if !stole {
             break;

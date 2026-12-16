@@ -891,13 +891,21 @@ pub(crate) struct State {
     /// address; 0 for none, 0) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_uav_slots: crate::host::FastMap<(usize, u64, u64), RootSlot>,
+    /// Typically 0–4 entries per list, so a flat `Vec` beats a `HashMap` on
+    /// lookup, clear, and last-ref `Arc<Shadow>` offload to `DeferredReap`.
+    root_uav_slots: Vec<((usize, u64, u64), RootSlot)>,
     /// Graphics, compute: by root parameter, the view table the title bound
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
     table_slots: [Vec<SlotTable>; 2],
-    /// Bitmask of dirty `table_slots[c]` indices (`< 64`) so `State::clear_into`
-    /// only forgets touched slots instead of sweeping all cold cross-core `SlotTable`s.
+    /// Monotonic reset generation stamped on `SlotTable::state_gen` so 15 out of
+    /// 16 `State::clear_into` calls skip touching cold `Box<Built>` memory on
+    /// `larp-land`, lazily forgetting each slot in L1 on first recording use.
+    slot_table_gen: u64,
+    /// Counts resets since the last periodic `table_slots` oversized-buffer sweep.
+    slot_table_sweep: u8,
+    /// Bitmask of dirty `table_slots[c]` indices (`< 64`) accumulated since the
+    /// last periodic sweep so oversized `SlotTable` buffers still trim cleanly.
     table_slots_dirty: [u64; 2],
     /// Set when any `table_slots` index `>= 64` became dirty.
     table_slots_dirty_hi: bool,
@@ -921,11 +929,11 @@ pub(crate) struct State {
     /// Per-submission memo of single-slot SRVs created by [`State::view_entry`]
     /// for fed-heap `built.bytes` entries (`(heap_key, raw_record) -> (slot, last_list_id)`),
     /// eliminating duplicate `CreateShaderResourceView` calls across draws in the same list.
-    byte_views: crate::host::FastMap<(usize, [u64; 4]), (u32, u64)>,
+    byte_views: crate::host::GenMap<(usize, [u64; 4]), (u32, u64)>,
     /// Per-submission memo of single-slot SRVs created for on-card `Constants::Card`
     /// views (`(heap_key, buffer_raw, offset, aligned_size) -> slot`), eliminating
     /// duplicate `CreateShaderResourceView` calls and dynamic slot allocations.
-    const_views: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    const_views: crate::host::GenMap<(usize, usize, u64, u64), u32>,
     /// O(1) per-heap cache of the zero-reading dynamic slot for null constant views
     /// (`(heap_key, slot)`), replacing linear `list_views` scans.
     null_const_slot: (usize, u32),
@@ -1460,6 +1468,9 @@ struct Memo {
     recent: [Option<crate::shadow::Bounded>; 4],
     recent_filled: u8,
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Occupied indices in `slots` so `Memo::clear_into` touches only populated
+    /// entries instead of scanning all 64 slots on every list reset.
+    dirty_slots: Vec<u16>,
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes, shadow table generation, and frame the answers were given at.
@@ -1486,17 +1497,12 @@ impl Memo {
             }
             self.recent_filled = 0;
         }
-        let mut remaining = self.filled;
-        if remaining > 0 {
-            for slot in &mut self.slots {
-                if let Some((_, _, shadow)) = slot.take() {
-                    if std::sync::Arc::strong_count(&shadow) == 1 {
-                        reap.push_shadow(shadow);
-                    }
-                    remaining -= 1;
-                    if remaining == 0 {
-                        break;
-                    }
+        if self.filled > 0 {
+            for idx in self.dirty_slots.drain(..) {
+                if let Some((_, _, shadow)) = self.slots[idx as usize].take()
+                    && std::sync::Arc::strong_count(&shadow) == 1
+                {
+                    reap.push_shadow(shadow);
                 }
             }
             self.filled = 0;
@@ -1691,6 +1697,7 @@ impl Memo {
         }
         if self.slots[i].is_none() {
             self.filled += 1;
+            self.dirty_slots.push(i as u16);
         }
         self.slots[i] = Some((address, len, bounded.copy));
         self.slots[i].as_ref().map(|s| &s.2)
@@ -1978,6 +1985,7 @@ fn retained_vec_bytes<T>(values: &Vec<T>) -> usize {
     values.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
+#[allow(dead_code)]
 fn retained_map_bytes<K, V>(values: &crate::host::FastMap<K, V>) -> usize {
     values
         .capacity()
@@ -2014,8 +2022,9 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described). Keep built scratch & persistent
         // map warm across mid-list dynamic-slot rollovers.
+        let slot_gen = self.slot_table_gen;
         self.table_slots.iter_mut().flatten().for_each(|s| {
-            if s.dirty {
+            if s.dirty && s.state_gen == slot_gen {
                 s.built.made = false;
                 s.built.slot_chunk = 0;
                 s.built.slot_mask = 0;
@@ -2302,6 +2311,7 @@ struct SlotTable {
     alt_dirty_mask: u8,
     alt_len: u8,
     alt_cursor: u8,
+    state_gen: u64,
     table: u64,
     described: Described,
     built: Box<Built>,
@@ -2327,6 +2337,7 @@ impl Default for SlotTable {
             alt_dirty_mask: 0,
             alt_len: 0,
             alt_cursor: 0,
+            state_gen: 0,
             table: 0,
             described: Described::None,
             built: Box::default(),
@@ -2339,27 +2350,29 @@ impl Default for SlotTable {
 }
 
 /// Direct-indexed storage for persistent table [`Built`] lists, avoiding
-/// per-bind `FastMap` hashing and using a generation counter + touched list
-/// so 16 out of 17 resets skip scanning idle `Box<Built>` pointers completely.
+/// per-bind `FastMap` hashing and using a generation counter so 16 out of 17
+/// `State::clear_into` calls do ZERO cross-core `Box<Built>` pointer chases on
+/// `larp-land`, lazily resetting/trimming each touched entry in L1 on next use.
 #[derive(Default)]
 struct PersistentBuilt {
     slots: Vec<Option<Box<Built>>>,
     active: Vec<u32>,
-    /// Indices touched during the current reset generation (`b.in_touched == true`).
-    touched: Vec<u32>,
     /// Monotonic reset generation counter.
     epoch: u32,
     /// Earliest `last_used_gen` among entries in `active` (lazy sweep trigger).
     oldest_gen: u32,
     /// Cached sum of `size_of::<Built>() + b.retained_bytes()` across all entries in `active`,
-    /// refreshed incrementally on `get_or_insert`, `retain_on_clear` (touched only), and eviction.
+    /// refreshed incrementally on `get_or_insert` (lazy reset/trim) and eviction.
     active_bytes: usize,
 }
 
 impl PersistentBuilt {
     #[inline]
     fn get(&self, i: u32) -> Option<&Built> {
-        self.slots.get(i as usize).and_then(Option::as_deref)
+        self.slots
+            .get(i as usize)
+            .and_then(Option::as_deref)
+            .filter(|b| b.last_used_gen == self.epoch)
     }
 
     #[inline]
@@ -2389,10 +2402,16 @@ impl PersistentBuilt {
             self.active.push(i);
         }
         let b = self.slots[idx].as_mut().unwrap();
-        b.last_used_gen = self.epoch;
-        if !b.in_touched {
-            b.in_touched = true;
-            self.touched.push(i);
+        if b.last_used_gen != self.epoch {
+            b.last_used_gen = self.epoch;
+            let was_made = b.made;
+            b.made = false;
+            if was_made {
+                b.trim_oversized();
+                let new_sz = std::mem::size_of::<Built>() + b.retained_bytes();
+                self.active_bytes = self.active_bytes.saturating_sub(b.cached_bytes) + new_sz;
+                b.cached_bytes = new_sz;
+            }
         }
         b
     }
@@ -2403,7 +2422,7 @@ impl PersistentBuilt {
     }
 
     fn invalidate_all(&mut self) {
-        for &i in &self.touched {
+        for &i in &self.active {
             if let Some(b) = self.slots[i as usize].as_mut() {
                 b.made = false;
                 b.slot_chunk = 0;
@@ -2413,24 +2432,22 @@ impl PersistentBuilt {
     }
 
     fn retain_on_clear(&mut self, pool: &mut Vec<Box<Built>>, pool_bytes: &mut usize) {
-        if self.touched.is_empty() && self.active.is_empty() {
+        if self.active.is_empty() {
             return;
         }
         self.epoch = self.epoch.wrapping_add(1);
-        for i in self.touched.drain(..) {
-            if let Some(b) = self.slots[i as usize].as_mut() {
-                b.in_touched = false;
-                let was_made = b.made;
-                b.made = false;
-                if was_made {
-                    b.trim_oversized();
+        if self.epoch == 0 {
+            self.epoch = 1;
+            self.oldest_gen = 1;
+            for &i in &self.active {
+                if let Some(b) = self.slots[i as usize].as_mut() {
+                    b.made = false;
+                    b.last_used_gen = 0;
                 }
-                let new_sz = std::mem::size_of::<Built>() + b.retained_bytes();
-                self.active_bytes = self.active_bytes.saturating_sub(b.cached_bytes) + new_sz;
-                b.cached_bytes = new_sz;
             }
+            return;
         }
-        if !self.active.is_empty() && self.epoch.wrapping_sub(self.oldest_gen) > u32::from(IDLE_RESETS) {
+        if self.epoch.wrapping_sub(self.oldest_gen) > u32::from(IDLE_RESETS) {
             use crate::host::Reuse;
             let epoch = self.epoch;
             let slots = &mut self.slots;
@@ -2444,6 +2461,13 @@ impl PersistentBuilt {
                 };
                 let age = epoch.wrapping_sub(b.last_used_gen);
                 if age <= u32::from(IDLE_RESETS) {
+                    if b.made {
+                        b.made = false;
+                        b.trim_oversized();
+                        let new_sz = std::mem::size_of::<Built>() + b.retained_bytes();
+                        *active_bytes = active_bytes.saturating_sub(b.cached_bytes) + new_sz;
+                        b.cached_bytes = new_sz;
+                    }
                     if age > max_age {
                         max_age = age;
                         new_oldest = b.last_used_gen;
@@ -2465,7 +2489,6 @@ impl PersistentBuilt {
             if self.active.is_empty() {
                 self.slots.reuse();
                 self.active.reuse();
-                self.touched.reuse();
                 self.active_bytes = 0;
             }
         }
@@ -2474,7 +2497,6 @@ impl PersistentBuilt {
     fn retained_bytes(&self) -> usize {
         retained_vec_bytes(&self.slots)
             + retained_vec_bytes(&self.active)
-            + retained_vec_bytes(&self.touched)
             + self.active_bytes
     }
 }
@@ -2708,6 +2730,16 @@ impl Built {
 }
 
 impl SlotTable {
+    #[inline(always)]
+    fn sync_gen(&mut self, epoch: u64) {
+        if self.state_gen != epoch {
+            if self.dirty {
+                self.forget();
+            }
+            self.state_gen = epoch;
+        }
+    }
+
     fn forget(&mut self) {
         if self.dirty {
             self.dirty = false;
@@ -7283,6 +7315,8 @@ impl State {
             seen,
             root_uav_slots,
             table_slots,
+            slot_table_gen,
+            slot_table_sweep,
             table_slots_dirty,
             table_slots_dirty_hi,
             persistent,
@@ -7417,29 +7451,59 @@ impl State {
         held.reuse();
         reap.push_live_serial(live.take_serial());
         seen.clear();
-        root_uav_slots.reuse();
-        // (Kept with bounded vectors' room: a list reset forgets only the slots touched.)
-        for c in 0..2 {
-            let mut mask = table_slots_dirty[c];
-            if mask != 0 {
-                let slots = &mut table_slots[c];
-                while mask != 0 {
-                    let s = mask.trailing_zeros() as usize;
-                    if let Some(st) = slots.get_mut(s) {
-                        st.forget();
-                    }
-                    mask &= mask - 1;
+        if !root_uav_slots.is_empty() {
+            for (_, (_, shadow)) in root_uav_slots.drain(..) {
+                if let Some(s) = shadow
+                    && std::sync::Arc::strong_count(&s) == 1
+                {
+                    reap.push_shadow(s);
                 }
-                table_slots_dirty[c] = 0;
             }
+            root_uav_slots.reuse();
         }
-        if *table_slots_dirty_hi {
-            *table_slots_dirty_hi = false;
+        // Wave 3B (`V3-3.4`): O(1) generation bump invalidates all transient
+        // `SlotTable`s without touching cold cross-core `Box<Built>` memory on
+        // `larp-land`; recording threads lazily forget each touched slot in L1,
+        // and every 16th reset sweeps accumulated dirty slots to trim oversized vecs.
+        *slot_table_gen = slot_table_gen.wrapping_add(1);
+        let wrapped = *slot_table_gen == 0;
+        if wrapped {
+            *slot_table_gen = 1;
             for slots in table_slots.iter_mut() {
-                if slots.len() > 64 {
-                    slots[64..].iter_mut().for_each(SlotTable::forget);
+                for st in slots.iter_mut() {
+                    st.forget();
+                    st.state_gen = 0;
                 }
             }
+            *table_slots_dirty = [0; 2];
+            *table_slots_dirty_hi = false;
+            *slot_table_sweep = 0;
+        } else if *slot_table_sweep >= 15 {
+            *slot_table_sweep = 0;
+            for c in 0..2 {
+                let mut mask = table_slots_dirty[c];
+                if mask != 0 {
+                    let slots = &mut table_slots[c];
+                    while mask != 0 {
+                        let s = mask.trailing_zeros() as usize;
+                        if let Some(st) = slots.get_mut(s) {
+                            st.forget();
+                        }
+                        mask &= mask - 1;
+                    }
+                    table_slots_dirty[c] = 0;
+                }
+            }
+            if *table_slots_dirty_hi {
+                *table_slots_dirty_hi = false;
+                for slots in table_slots.iter_mut() {
+                    if slots.len() > 64 {
+                        slots[64..].iter_mut().for_each(SlotTable::forget);
+                    }
+                }
+            }
+        } else {
+            *slot_table_sweep += 1;
         }
         // Keep hot persistent table entries in place across list resets for up
         // to `IDLE_RESETS` unused resets, avoiding per-list drain + rehash
@@ -7518,14 +7582,14 @@ impl State {
             + retained_vec_bytes(&self.root_constants[0])
             + retained_vec_bytes(&self.root_constants[1])
             + self.root_constants.iter().flatten().map(RootConstants::retained_bytes).sum::<usize>()
-            + retained_map_bytes(&self.root_uav_slots)
+            + retained_vec_bytes(&self.root_uav_slots)
             + retained_vec_bytes(&self.table_slots[0])
             + retained_vec_bytes(&self.table_slots[1])
             + self.persistent.retained_bytes()
             + retained_vec_bytes(&self.built_pool)
             + retained_vec_bytes(&self.singles.1)
-            + retained_map_bytes(&self.byte_views)
-            + retained_map_bytes(&self.const_views)
+            + self.byte_views.retained_bytes()
+            + self.const_views.retained_bytes()
             + retained_vec_bytes(&self.list_views)
             + retained_vec_bytes(&self.upload_blocks)
             + retained_vec_bytes(&self.scratch.values)
@@ -7535,6 +7599,7 @@ impl State {
             + retained_vec_bytes(&self.scratch.rtvs)
             + self.scratch.lists.as_ref().map_or(0, |l| l.retained_bytes())
             + retained_vec_bytes(&self.memo.slots)
+            + retained_vec_bytes(&self.memo.dirty_slots)
             + retained_vec_bytes(&self.input_copies)
             + self.seen.retained_bytes();
         for slot in self.table_slots.iter().flatten() {
@@ -8230,6 +8295,7 @@ impl State {
             Self::grow_table_slots(slots, s + 1);
         }
         let at = &mut slots[s];
+        at.sync_gen(self.slot_table_gen);
         let mut mutated = false;
         if let Some(layout) = layout {
             mutated = true;
@@ -10342,7 +10408,9 @@ impl State {
             }
             if let Some(&Root::Table(table)) = roots_ref.get(usize::from(tp.slot))
                 && bl.heap.index(table).is_some()
-                && let Some(s) = slots_ref.get(usize::from(tp.slot)).filter(|s| s.table == table)
+                && let Some(s) = slots_ref
+                    .get(usize::from(tp.slot))
+                    .filter(|s| s.state_gen == self.slot_table_gen && s.table == table)
                 && let Described::Persistent(pi) = s.described
             {
                 if p_len < STAGE_BIND_PERSISTENT_MAX {
@@ -10578,7 +10646,7 @@ impl State {
             return false;
         };
         let key = (heap.key(), address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
+        let (index, shadow) = match self.root_uav_slots.iter().find(|(k, _)| *k == key).map(|(_, v)| v) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
@@ -10606,7 +10674,7 @@ impl State {
                     }
                 }
                 self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
+                    .push((key, (index, shadow.as_ref().map(|(_, s)| s.clone()))));
                 (index, shadow)
             }
         };
@@ -13077,7 +13145,7 @@ impl State {
             let slot_idx = usize::from(slot);
             let slot_entry = self.table_slots[usize::from(compute)]
                 .get(slot_idx)
-                .filter(|s| s.table == table);
+                .filter(|s| s.state_gen == self.slot_table_gen && s.table == table);
             let described = slot_entry.map_or(Described::None, |s| s.described);
             let at = match described {
                 Described::None => {
@@ -14651,6 +14719,7 @@ impl State {
                     self.table_slots_dirty_hi = true;
                 }
                 let s = &mut self.table_slots[c][idx];
+                s.sync_gen(self.slot_table_gen);
                 s.dirty = true;
                 s.cached_bytes = usize::MAX;
                 &mut s.built
@@ -16333,7 +16402,7 @@ impl State {
                     }
                     let Some(s) = self.table_slots[0]
                         .get(usize::from(tp.slot))
-                        .filter(|s| s.table == table)
+                        .filter(|s| s.state_gen == self.slot_table_gen && s.table == table)
                     else {
                         return;
                     };
@@ -17252,7 +17321,7 @@ impl State {
                         }
                         let Some(s) = self.table_slots[bind_idx]
                             .get(usize::from(tp.slot))
-                            .filter(|s| s.table == table)
+                            .filter(|s| s.state_gen == self.slot_table_gen && s.table == table)
                         else {
                             return;
                         };
@@ -18983,7 +19052,7 @@ mod retained_capacity_tests {
         let expected = std::mem::size_of::<State>()
             + retained_vec_bytes(&state.scratch.values)
             + state.seen.retained_bytes()
-            + retained_map_bytes(&state.root_uav_slots)
+            + retained_vec_bytes(&state.root_uav_slots)
             + retained_vec_bytes(&state.table_slots[0])
             + nested_bytes;
         assert!(state.retained_bytes() >= expected);
@@ -19509,7 +19578,11 @@ impl LogicalState {
             dst_ts.clear();
             dst_ts.reserve(src_ts.len());
             for st in src_ts {
-                dst_ts.push((st.table, st.described));
+                if st.state_gen == s.slot_table_gen {
+                    dst_ts.push((st.table, st.described));
+                } else {
+                    dst_ts.push((0, Described::None));
+                }
             }
         }
         self.vertex = s.vertex;
@@ -19638,6 +19711,7 @@ impl LogicalState {
             }
             for (slot, &(table, described)) in self.table_slots[c].iter().enumerate() {
                 let at = &mut dst_ts[slot];
+                at.sync_gen(s.slot_table_gen);
                 at.table = table;
                 at.described = described;
                 at.built.made = false;
@@ -19651,6 +19725,7 @@ impl LogicalState {
             }
             for at in &mut dst_ts[self.table_slots[c].len()..] {
                 at.forget();
+                at.state_gen = s.slot_table_gen;
             }
             s.table_gen[c] = s.table_gen[c].wrapping_add(1);
             s.constants_gen[c] = s.constants_gen[c].wrapping_add(1);
@@ -20135,6 +20210,7 @@ impl State {
             heap: heap_key,
             moved: crate::descriptor::stage::moved_domains(),
             title_null: host.title_null(),
+            slot_table_gen: self.slot_table_gen,
         };
         if let Some(word) = ambient_built_word(
             &self.table_slots[1],
@@ -20609,6 +20685,7 @@ struct BuiltCheck {
     heap: usize,
     moved: [u64; 3],
     title_null: u32,
+    slot_table_gen: u64,
 }
 
 fn ambient_built_word(
@@ -20623,7 +20700,9 @@ fn ambient_built_word(
     if !offset.is_multiple_of(8) {
         return None;
     }
-    let s = slots.get(usize::from(slot)).filter(|s| s.table == table)?;
+    let s = slots
+        .get(usize::from(slot))
+        .filter(|s| s.state_gen == check.slot_table_gen && s.table == table)?;
     let (built, writes) = match s.described {
         Described::Transient(_) => (&*s.built, 0),
         Described::Persistent(i) => (persistent.get(i)?, writes_of(i)),
