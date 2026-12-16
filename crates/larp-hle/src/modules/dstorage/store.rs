@@ -168,11 +168,175 @@ impl Hasher for KeyHasher {
 
 type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
+const INDEX_SHARDS: usize = 64;
+const BLOOM_WORDS: usize = 1024; // 65,536 bits = 8 KiB L1-resident lock-free bloom filter
+
+#[repr(align(64))]
+struct IndexShard(RwLock<IndexMap>);
+
+impl IndexShard {
+    fn new() -> Self {
+        Self(RwLock::new(IndexMap::default()))
+    }
+}
+
+/// 64-way cache-line-padded sharded index + lock-free 65,536-bit presence bloom
+/// filter (`V3-2.9`). Eliminates global `RwLock<IndexMap>` reader/writer cache-line
+/// bouncing across DirectStorage worker threads while keeping O(1) single-entry inserts.
+struct ShardedIndex {
+    shards: [IndexShard; INDEX_SHARDS],
+    bloom: [AtomicU64; BLOOM_WORDS],
+}
+
+impl ShardedIndex {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| IndexShard::new()),
+            bloom: [const { AtomicU64::new(0) }; BLOOM_WORDS],
+        }
+    }
+
+    #[inline]
+    fn bloom_bits(key: &Key) -> (usize, u64, usize, u64) {
+        let a = u64::from_le_bytes(key.0[0..8].try_into().unwrap_or_default());
+        let b = u64::from_le_bytes(key.0[8..16].try_into().unwrap_or_default())
+            ^ u64::from_le_bytes(key.0[16..24].try_into().unwrap_or_default());
+        let h1 = a.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let h2 = b.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (h1 >> 29);
+        let b1 = (h1 as usize) & (BLOOM_WORDS * 64 - 1);
+        let b2 = (h2 as usize) & (BLOOM_WORDS * 64 - 1);
+        (b1 >> 6, 1u64 << (b1 & 63), b2 >> 6, 1u64 << (b2 & 63))
+    }
+
+    #[inline]
+    fn bloom_set(&self, key: &Key) {
+        let (w1, m1, w2, m2) = Self::bloom_bits(key);
+        self.bloom[w1].fetch_or(m1, Release);
+        self.bloom[w2].fetch_or(m2, Release);
+    }
+
+    #[inline]
+    fn bloom_may_contain(&self, key: &Key) -> bool {
+        let (w1, m1, w2, m2) = Self::bloom_bits(key);
+        (self.bloom[w1].load(Acquire) & m1) != 0 && (self.bloom[w2].load(Acquire) & m2) != 0
+    }
+
+    #[inline]
+    fn shard_of(&self, key: &Key) -> &RwLock<IndexMap> {
+        &self.shards[key.shard_index() & (INDEX_SHARDS - 1)].0
+    }
+
+    #[inline]
+    fn may_be_cached(&self, key: &Key) -> bool {
+        if !self.bloom_may_contain(key) {
+            return false;
+        }
+        self.shard_of(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
+    }
+
+    #[inline]
+    fn get(&self, key: &Key) -> Option<Loc> {
+        if !self.bloom_may_contain(key) {
+            return None;
+        }
+        self.shard_of(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn contains_key(&self, key: &Key) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert(&self, key: Key, loc: Loc) -> usize {
+        self.shard_of(&key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, loc);
+        self.bloom_set(&key);
+        self.len()
+    }
+
+    fn remove_if_eq(&self, key: &Key, loc: Loc) {
+        let mut shard = self.shard_of(key).write().unwrap_or_else(|e| e.into_inner());
+        if shard.get(key) == Some(&loc) {
+            shard.remove(key);
+        }
+    }
+
+    fn replace_all(&self, map: IndexMap) {
+        for w in &self.bloom {
+            w.store(0, Relaxed);
+        }
+        let mut buckets: [Vec<(Key, Loc)>; INDEX_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for (k, v) in map {
+            self.bloom_set(&k);
+            buckets[k.shard_index() & (INDEX_SHARDS - 1)].push((k, v));
+        }
+        for (shard, items) in self.shards.iter().zip(buckets) {
+            let mut m = IndexMap::with_capacity_and_hasher(items.len(), Default::default());
+            for (k, v) in items {
+                m.insert(k, v);
+            }
+            *shard.0.write().unwrap_or_else(|e| e.into_inner()) = m;
+        }
+    }
+
+    fn evict_range(&self, by_off: &mut BTreeMap<u64, Key>, at: u64, end: u64) -> usize {
+        let before = by_off.range(..at).next_back().map(|(&o, &k)| (o, k));
+        if before.is_none() && by_off.range(at..end).next().is_none() {
+            return self.len();
+        }
+        let inside: Vec<(u64, Key)> = by_off.range(at..end).map(|(&o, &k)| (o, k)).collect();
+        for (offset, key) in before.into_iter().chain(inside) {
+            let mut shard = self.shard_of(&key).write().unwrap_or_else(|e| e.into_inner());
+            match shard.get(&key).filter(|l| l.offset == offset).map(|l| offset + l.record_len()) {
+                Some(reach) if reach > at => {
+                    shard.remove(&key);
+                    by_off.remove(&offset);
+                    EVICTED.fetch_add(1, Relaxed);
+                }
+                Some(_) => {}
+                None => {
+                    by_off.remove(&offset);
+                }
+            }
+        }
+        self.len()
+    }
+
+    fn len(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).len())
+            .sum()
+    }
+
+    fn snapshot_records(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER as usize + self.len() * INDEX_RECORD);
+        bytes.extend_from_slice(&header());
+        for shard in &self.shards {
+            let guard = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            for (key, loc) in guard.iter() {
+                bytes.extend_from_slice(&loc.index_record(key));
+            }
+        }
+        bytes
+    }
+}
+
 struct Store {
     data: PathBuf,
     cap: u64,
-    /// By the exact 48-byte request key: where the entry's data record is.
-    index: RwLock<IndexMap>,
+    /// By the exact 48-byte request key: where the entry's data record is (64-way sharded + bloom).
+    index: ShardedIndex,
+    /// Shared `(overlapped, sync)` read-only handles on `data.bin` for Win11 `ioring::read_batch`.
+    batch_handles: OnceLock<(std::fs::File, std::fs::File)>,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
 }
@@ -189,6 +353,18 @@ pub(crate) struct Loc {
 impl Loc {
     fn record_len(&self) -> u64 {
         (RECORD_HEAD + self.path_len as usize + self.len as usize) as u64
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub(crate) fn head_len(&self) -> usize {
+        RECORD_HEAD + self.path_len as usize
+    }
+
+    pub(crate) fn record_len_usize(&self) -> usize {
+        self.record_len() as usize
     }
 
     /// The decoded bytes' length.
@@ -275,7 +451,8 @@ pub(crate) fn open(dir: PathBuf) {
     let store = Store {
         data: dir.join("data.bin"),
         cap,
-        index: RwLock::new(IndexMap::default()),
+        index: ShardedIndex::new(),
+        batch_handles: OnceLock::new(),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
     };
@@ -430,10 +607,38 @@ fn open_file(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Returns shared `(overlapped, sync)` read-only handles on `data.bin` so
+/// `dstorage::work()` can include BCPack cache hits inside `ioring::read_batch`.
+pub(crate) fn batch_read_handles() -> Option<(&'static std::fs::File, &'static std::fs::File)> {
+    if STATE.load(Acquire) != READY {
+        return None;
+    }
+    STORE.get()?.batch_handles.get().map(|(ov, sync)| (ov, sync))
+}
+
+fn open_batch_handles(path: &Path) -> Option<(std::fs::File, std::fs::File)> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+    let overlapped = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .open(path)
+        .ok()?;
+    let sync = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+        .ok()?;
+    Some((overlapped, sync))
+}
+
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let (data, index) = (open_file(&dir.join("data.bin"))?, open_file(&dir.join("index.bin"))?);
+    if let Some(handles) = open_batch_handles(&store.data) {
+        let _ = store.batch_handles.set(handles);
+    }
     let header = header();
     let ours = |file: &std::fs::File| {
         let mut found = [0u8; HEADER as usize];
@@ -527,7 +732,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - files.data_len,
         "dstorage store: read"
     );
-    *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
+    store.index.replace_all(map);
     Ok(files)
 }
 
@@ -535,15 +740,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
 /// `index.tmp`, then renamed over (the old one stays whole until then).
 /// The index is open again afterwards either way (`None`: it could not be).
 fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
-    let bytes = {
-        let index = store.index.read().unwrap_or_else(|e| e.into_inner());
-        let mut bytes = Vec::with_capacity(HEADER as usize + index.len() * INDEX_RECORD);
-        bytes.extend_from_slice(&header());
-        for (key, loc) in index.iter() {
-            bytes.extend_from_slice(&loc.index_record(key));
-        }
-        bytes
-    };
+    let bytes = store.index.snapshot_records();
     let tmp = files.dir.join("index.tmp");
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
         std::io::Write::write_all(&mut f, &bytes)?;
@@ -602,7 +799,7 @@ fn write_one_with(
     write_buf: &mut Vec<u8>,
     compute_crc: bool,
 ) -> std::io::Result<()> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
+    if store.index.contains_key(&entry.key) {
         DUPLICATES.fetch_add(1, Relaxed);
         return Ok(());
     }
@@ -634,9 +831,8 @@ fn write_one_with(
     let has_overlap = files.by_off.range(..loc.offset).next_back().is_some()
         || files.by_off.range(loc.offset..end).next().is_some();
     if has_overlap && (turn || files.by_off.range(loc.offset..end).next().is_some() || loc.offset < files.data_len) {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        evict(&mut index, &mut files.by_off, loc.offset, end);
-        ENTRIES.store(index.len() as u64, Relaxed);
+        let remaining = store.index.evict_range(&mut files.by_off, loc.offset, end);
+        ENTRIES.store(remaining as u64, Relaxed);
     }
     if turn {
         TURNS.fetch_add(1, Relaxed);
@@ -670,11 +866,7 @@ fn write_one_with(
     files.data_len = files.data_len.max(end);
     files.index_end += INDEX_RECORD as u64;
     files.by_off.insert(loc.offset, entry.key);
-    let entries = {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        index.insert(entry.key, loc);
-        index.len()
-    };
+    let entries = store.index.insert(entry.key, loc);
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
     ENTRIES.store(entries as u64, Relaxed);
@@ -931,32 +1123,46 @@ impl Drop for Kept {
 
 impl Wanted<'_> {
     /// Non-counting check for whether `self` is already in the store index
-    /// (used to skip unnecessary archive prefetching).
+    /// (used to skip unnecessary archive prefetching). Lock-free via bloom filter on misses!
     pub(crate) fn may_be_cached(&self) -> bool {
         if STATE.load(Acquire) != READY {
             return false;
         }
-        STORE.get().is_some_and(|store| {
-            store
-                .index
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&self.key)
-        })
+        STORE.get().is_some_and(|store| store.index.may_be_cached(&self.key))
     }
 
-    /// Where the stored result is, if there is one (a miss costs no read).
+    /// Where the stored result is, if there is one (a miss costs no read or lock via bloom).
     pub(crate) fn find(&self) -> Option<Loc> {
         if STATE.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
         let store = STORE.get()?;
-        let found = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied();
+        let found = store.index.get(&self.key);
         if found.is_none() {
             MISSES.fetch_add(1, Relaxed);
         }
         found
+    }
+
+    /// Validates a pre-read `(head, body)` pair fetched via `ioring::read_batch`
+    /// (`V3-2.9`), updating hit/bad counters and evicting corrupt entries on mismatch.
+    pub(crate) fn verify_and_count_batch(&self, loc: Loc, head: &[u8], body: &[u8]) -> bool {
+        let Some(store) = STORE.get() else {
+            return false;
+        };
+        let ok = body.len() == loc.decoded_len()
+            && self.head_is_mine(head, loc)
+            && (!crc_check_on() || zlib_rs::crc32::crc32(0, body) == loc.crc);
+        if ok {
+            HITS.fetch_add(1, Relaxed);
+            HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
+            true
+        } else {
+            BAD.fetch_add(1, Relaxed);
+            store.index.remove_if_eq(&self.key, loc);
+            false
+        }
     }
 
     /// The result at `loc` (from [`Self::find`]), checked.
@@ -986,10 +1192,7 @@ impl Wanted<'_> {
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-                if index.get(&self.key) == Some(&loc) {
-                    index.remove(&self.key);
-                }
+                store.index.remove_if_eq(&self.key, loc);
                 None
             }
         }
@@ -1163,7 +1366,8 @@ mod tests {
         Store {
             data: dir.join("data.bin"),
             cap,
-            index: RwLock::new(IndexMap::default()),
+            index: ShardedIndex::new(),
+            batch_handles: OnceLock::new(),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
@@ -1214,7 +1418,7 @@ mod tests {
     /// The stored bytes of the request at `offset` (by both reads, verifying CRC).
     fn get(store: &Store, file: &FileId, offset: u64, n: u32) -> Option<Vec<u8>> {
         let wanted = Wanted { key: Key::of(file, &request(offset, n)), file };
-        let loc = store.index.read().unwrap().get(&wanted.key).copied()?;
+        let loc = store.index.get(&wanted.key)?;
         let copied = wanted.read_checked(store, loc, true).ok().map(|s| s.bytes().to_vec());
         let mut direct = vec![0xee; loc.decoded_len() + 3];
         let into = wanted.read_into_checked(store, loc, &mut direct, true).ok().map(|n| direct[..n].to_vec());
@@ -1243,13 +1447,13 @@ mod tests {
             assert_eq!(get(&store, &f, 8192, 2000), None, "never stored");
         }
         let (store, files) = reopen(&dir, 1 << 20);
-        assert_eq!(store.index.read().unwrap().len(), 2);
+        assert_eq!(store.index.len(), 2);
         assert_eq!(get(&store, &f, 0, 3000), Some(a.clone()));
         // Another file identity (the game updated): nothing old is found.
         let newer = FileId { time: 8, ..file() };
         assert_eq!(get(&store, &newer, 0, 3000), None);
         // A changed byte of the data: the record fails its CRC.
-        let at = store.index.read().unwrap().values().find(|l| l.len == 2000).unwrap().offset;
+        let at = store.index.get(&Key::of(&f, &request(4096, 2000))).unwrap().offset;
         write_all_at(&files.data, &[0xff], at + RECORD_HEAD as u64 + f.path.len() as u64 + 10).unwrap();
         assert_eq!(get(&store, &f, 4096, 2000), None);
         drop((store, files));
@@ -1259,14 +1463,14 @@ mod tests {
         write_all_at(&index, &[1, 2, 3], HEADER + 2 * INDEX_RECORD as u64).unwrap();
         drop(index);
         let (store, files) = reopen(&dir, 1 << 20);
-        assert_eq!(store.index.read().unwrap().len(), 1);
+        assert_eq!(store.index.len(), 1);
         assert_eq!(files.index_end, HEADER + 2 * INDEX_RECORD as u64);
         assert_eq!(get(&store, &f, 0, 3000), None, "its record was the damaged one");
         drop((store, files));
         // Another identity (a junk header): emptied, and works.
         std::fs::write(dir.join("index.bin"), b"junk").unwrap();
         let (store, mut files) = reopen(&dir, 1 << 20);
-        assert!(store.index.read().unwrap().is_empty());
+        assert_eq!(store.index.len(), 0);
         put(&store, &mut files, &f, 0, &a);
         assert_eq!(get(&store, &f, 0, 3000), Some(a));
         drop((store, files));
@@ -1299,7 +1503,7 @@ mod tests {
         }
         // Replayed: the same three, writing goes on after the fourth.
         let (store, mut files) = reopen(&dir, cap);
-        assert_eq!(store.index.read().unwrap().len(), 3);
+        assert_eq!(store.index.len(), 3);
         assert_eq!(files.head, HEADER + record);
         put(&store, &mut files, &f, 4 * 4096, &data[4]);
         assert_eq!(get(&store, &f, 4096, n as u32), None, "the second went next");
@@ -1307,7 +1511,7 @@ mod tests {
         drop((store, files));
         // A smaller cap: what lies past it goes.
         let (store, files) = reopen(&dir, HEADER + 2 * record + 10);
-        assert_eq!(store.index.read().unwrap().len(), 2);
+        assert_eq!(store.index.len(), 2);
         assert!(files.data_len <= HEADER + 2 * record);
         drop((store, files));
         // Larger than the whole store: not stored.

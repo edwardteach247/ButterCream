@@ -1137,42 +1137,25 @@ impl Xma {
         let slot = &self.slots[index as usize];
         let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
+        let write = context.field(0, 27, 5);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
-        let mut ring_full = false;
-        let mut pcm_adequate = false;
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
-            // `LARP_AUDIO_BUFFER_MS`: refill freed blocks immediately from
-            // lookahead PCM unless the decoder thread holds `voice`.
-            if tuning().lead_ms > 0
-                && let Ok(mut voice) = slot.voice.try_lock()
-                && let Some(voice) = &mut *voice
-            {
-                let mut words = context.snapshot(&taken);
-                while let Some(write) = fill_block(words, voice) {
-                    let full = publish(context, write);
-                    words.set_field(0, 27, 5, write);
-                    if full {
-                        words.set_field(1, 31, 1, 0);
-                        ring_full = true;
-                        break;
-                    }
-                }
-                let min_samples = lead_samples(words.rate(), 20) * words.channels();
-                pcm_adequate = voice.pcm.len() >= min_samples;
-            }
         }
+        // Only bypass the 2 ms decoder wake cooldown when buffered blocks in the ring
+        // drop to <= 2 (imminent underrun); otherwise coalesce wakes cleanly off-thread.
+        let buffered = (write + size - read) % size;
+        let urgent = buffered <= 2;
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        // Wave B.4 (Wall V2-18): Threshold-gate `unpark()` — if the hardware
-        // ring is full AND >=20 ms of lookahead PCM remains buffered, skip the
-        // wake completely; otherwise wake only the owning shard if parked!
-        if !(ring_full && pcm_adequate) {
-            wake_decoder(index, !ring_full);
+        // V3-2.9: All XMA `fill_block`/`publish` work runs strictly off-thread on the
+        // owning decoder shard (zero `slot.voice.try_lock()` or PCM copy on the title thread!).
+        if blocks > 0 {
+            wake_decoder(index, urgent);
         }
     }
 
