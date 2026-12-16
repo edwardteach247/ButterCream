@@ -5942,9 +5942,15 @@ pub(crate) struct HostList {
     /// (compute dispatch, copy, clear UAV, `any_stores` draw, clamp, RT write).
     /// Gates cross-list prelude hoisting of MDEI argument gathers.
     has_prior_gpu_write: std::sync::atomic::AtomicBool,
+    /// True once this recording has emitted an **unscoped** GPU write (`any_stores`
+    /// graphics draw, compute dispatch, RT build, foreign pass) whose target
+    /// buffer range is unknown. Decoupled from scoped `written_ranges` so a texture
+    /// barrier after `copy_owned`/clamp never promotes scoped writes into list-wide
+    /// `has_prior_indirect_hazard` (`V3-4.2`).
+    has_prior_unscoped_gpu_write: std::sync::atomic::AtomicBool,
     /// True once this recording has an earlier arbitrary GPU buffer producer
     /// (compute dispatch, RT build, foreign pass, or a barrier/sync following a
-    /// prior GPU UAV write) that could overwrite any indirect argument buffer.
+    /// prior unscoped GPU UAV write) that could overwrite any indirect argument buffer.
     has_prior_indirect_hazard: std::sync::atomic::AtomicBool,
     /// Large lock-free caches packed at the tail of `HostList` (~12.5 KiB) so
     /// all scalar flags, atomics, and mutexes touched on `Host::submit` and
@@ -5954,11 +5960,12 @@ pub(crate) struct HostList {
     textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
     pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
-    /// Specific `ID3D12Resource` raw pointers written on this list by scoped
-    /// operations (`copy_owned`, indirect clamp/rect expand) so unrelated indirect
-    /// argument buffers stay MDEI-eligible instead of latching a list-wide kill!
-    written_bufs: [std::sync::atomic::AtomicUsize; 8],
-    written_bufs_len: std::sync::atomic::AtomicU8,
+    /// Scoped `(buf_raw, start_off, end_off)` byte ranges written on this list
+    /// (`copy_owned`, indirect clamp/rect expand) so unrelated indirect argument
+    /// buffers AND non-overlapping sub-ranges inside the fed-heap card buffer stay
+    /// prelude-hoist MDEI-eligible (`V3-4.2`).
+    written_ranges: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 16],
+    written_ranges_len: std::sync::atomic::AtomicU8,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -13293,9 +13300,16 @@ impl Host {
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 has_mdei_pre: std::sync::atomic::AtomicBool::new(false),
                 has_prior_gpu_write: std::sync::atomic::AtomicBool::new(false),
+                has_prior_unscoped_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_prior_indirect_hazard: std::sync::atomic::AtomicBool::new(false),
-                written_bufs: [const { std::sync::atomic::AtomicUsize::new(0) }; 8],
-                written_bufs_len: std::sync::atomic::AtomicU8::new(0),
+                written_ranges: [const {
+                    (
+                        std::sync::atomic::AtomicUsize::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                    )
+                }; 16],
+                written_ranges_len: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -22130,8 +22144,9 @@ impl HostList {
         *self.indirect_epoch.get_mut() = 0;
         *self.has_mdei_pre.get_mut() = false;
         *self.has_prior_gpu_write.get_mut() = false;
+        *self.has_prior_unscoped_gpu_write.get_mut() = false;
         *self.has_prior_indirect_hazard.get_mut() = false;
-        *self.written_bufs_len.get_mut() = 0;
+        *self.written_ranges_len.get_mut() = 0;
         *self.pass_state.get_mut() = PASS_STATE_NONE;
         *self.bound_view_heap.get_mut() = 0;
         *self.pipe_count.get_mut() = 0;
@@ -22516,8 +22531,9 @@ impl HostList {
         self.has_gpu_write.store(false, Ordering::Relaxed);
         self.has_mdei_pre.store(false, Ordering::Relaxed);
         self.has_prior_gpu_write.store(false, Ordering::Relaxed);
+        self.has_prior_unscoped_gpu_write.store(false, Ordering::Relaxed);
         self.has_prior_indirect_hazard.store(false, Ordering::Relaxed);
-        self.written_bufs_len.store(0, Ordering::Relaxed);
+        self.written_ranges_len.store(0, Ordering::Relaxed);
         self.has_staged_dirs.store(false, Ordering::Relaxed);
         self.has_copies.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
@@ -23780,80 +23796,98 @@ impl HostList {
         self.indirect_epoch.load(Ordering::Relaxed)
     }
 
-    /// Notes that this recording emitted a GPU buffer/UAV-writing command
-    /// (e.g. an in-pass graphics draw with UAV stores). Conservative barrier
-    /// against cross-list MDEI hoisting; does not mark an intra-list indirect
-    /// hazard until a barrier/sync occurs (`note_barrier_after_write`).
-    #[inline(always)]
-    pub(crate) fn note_prior_gpu_write(&self) {
-        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
-    }
-
-    /// Notes that this recording emitted a GPU indirect-argument producer
-    /// (compute dispatch, buffer copy, clamp, RT build, foreign pass) so any
-    /// later `ExecuteIndirect` on THIS list must not hoist ahead of it.
-    #[inline(always)]
-    pub(crate) fn note_prior_indirect_hazard(&self) {
-        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
-        self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
-    }
-
-    /// Notes a title barrier/sync: promotes any prior in-pass GPU UAV write on
-    /// this list into an intra-list indirect-argument hazard.
-    #[inline(always)]
-    pub(crate) fn note_barrier_after_write(&self) {
-        if self.has_prior_gpu_write.load(Ordering::Relaxed) {
-            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// Notes that this recording emitted a scoped GPU write to ONE specific
-    /// host buffer `buf_raw` (`copy_owned`, clamp/rect scratch) so only later
-    /// `ExecuteIndirect` calls reading THAT exact buffer are blocked from MDEI
-    /// prelude hoisting (instead of permanently disabling MDEI list-wide!).
-    #[inline]
-    pub(crate) fn note_written_buffer(&self, buf_raw: usize) {
-        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
-        if self.has_prior_indirect_hazard.load(Ordering::Relaxed) || buf_raw == 0 {
-            return;
-        }
-        let len = usize::from(self.written_bufs_len.load(Ordering::Relaxed));
-        for i in 0..len {
-            if self.written_bufs[i].load(Ordering::Relaxed) == buf_raw {
-                return;
-            }
-        }
-        if len < self.written_bufs.len() {
-            self.written_bufs[len].store(buf_raw, Ordering::Relaxed);
-            self.written_bufs_len.store((len + 1) as u8, Ordering::Relaxed);
-        } else {
-            // Overflowed 8 distinct written buffers: conservatively fall back to list-wide hazard.
-            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
-        }
-    }
-
     #[inline(always)]
     pub(crate) fn has_prior_gpu_write(&self) -> bool {
         self.has_prior_gpu_write.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
+    /// Notes that this recording emitted an unscoped GPU buffer/UAV-writing command
+    /// (e.g. an in-pass graphics draw with UAV stores). Conservative barrier
+    /// against cross-list MDEI hoisting; promotes into an intra-list indirect
+    /// hazard once a barrier/sync occurs (`note_barrier_after_write`).
     #[inline(always)]
-    pub(crate) fn has_prior_indirect_hazard(&self) -> bool {
-        self.has_prior_indirect_hazard.load(Ordering::Relaxed)
+    pub(crate) fn note_prior_gpu_write(&self) {
+        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
+        self.has_prior_unscoped_gpu_write.store(true, Ordering::Relaxed);
     }
 
-    /// True if prelude-hoisting an indirect argument read from `buf_raw` is
-    /// unsafe because an earlier command on THIS list could have written `buf_raw`.
+    /// Notes that this recording emitted an unscoped GPU indirect-argument producer
+    /// (compute dispatch, RT build, foreign pass) so any later `ExecuteIndirect`
+    /// on THIS list must use in-line gather instead of prelude hoisting.
+    #[inline(always)]
+    pub(crate) fn note_prior_indirect_hazard(&self) {
+        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
+        self.has_prior_unscoped_gpu_write.store(true, Ordering::Relaxed);
+        self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes a title barrier/sync: promotes ONLY prior **unscoped** GPU UAV writes
+    /// (`has_prior_unscoped_gpu_write`) into an intra-list indirect-argument hazard;
+    /// scoped `written_ranges` stay range-exact across unrelated texture barriers!
+    #[inline(always)]
+    pub(crate) fn note_barrier_after_write(&self) {
+        if self.has_prior_unscoped_gpu_write.load(Ordering::Relaxed) {
+            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Notes that this recording emitted a scoped GPU write to `(buf_raw, start..start+len)`
+    /// (`copy_owned`, clamp/rect scratch) so only overlapping `ExecuteIndirect` reads
+    /// require in-line gather instead of poisoning unrelated fed-heap sub-ranges!
     #[inline]
-    pub(crate) fn has_indirect_hazard_for(&self, buf_raw: usize) -> bool {
+    pub(crate) fn note_written_range(&self, buf_raw: usize, start: u64, len: u64) {
+        self.has_prior_gpu_write.store(true, Ordering::Relaxed);
+        if self.has_prior_indirect_hazard.load(Ordering::Relaxed) || buf_raw == 0 || len == 0 {
+            return;
+        }
+        let end = start.saturating_add(len);
+        let count = usize::from(self.written_ranges_len.load(Ordering::Relaxed));
+        for i in 0..count {
+            let (b, s, e) = &self.written_ranges[i];
+            if b.load(Ordering::Relaxed) == buf_raw {
+                let cur_s = s.load(Ordering::Relaxed);
+                let cur_e = e.load(Ordering::Relaxed);
+                // Coalesce overlapping or adjacent ranges on the same buffer.
+                if start <= cur_e && cur_s <= end {
+                    if start < cur_s {
+                        s.store(start, Ordering::Relaxed);
+                    }
+                    if end > cur_e {
+                        e.store(end, Ordering::Relaxed);
+                    }
+                    return;
+                }
+            }
+        }
+        if count < self.written_ranges.len() {
+            let (b, s, e) = &self.written_ranges[count];
+            b.store(buf_raw, Ordering::Relaxed);
+            s.store(start, Ordering::Relaxed);
+            e.store(end, Ordering::Relaxed);
+            self.written_ranges_len.store((count + 1) as u8, Ordering::Relaxed);
+        } else {
+            // Overflowed 16 distinct written ranges: fall back to list-wide hazard.
+            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// True if prelude-hoisting an indirect argument read from `(buf_raw, off..off+len)`
+    /// is unsafe because an earlier command on THIS list could have written that range.
+    #[inline]
+    pub(crate) fn has_indirect_hazard_for(&self, buf_raw: usize, off: u64, len: u64) -> bool {
         if self.has_prior_indirect_hazard.load(Ordering::Relaxed) {
             return true;
         }
-        let len = usize::from(self.written_bufs_len.load(Ordering::Relaxed));
-        for i in 0..len {
-            if self.written_bufs[i].load(Ordering::Relaxed) == buf_raw {
-                return true;
+        let end = off.saturating_add(len.max(1));
+        let count = usize::from(self.written_ranges_len.load(Ordering::Relaxed));
+        for i in 0..count {
+            let (b, s, e) = &self.written_ranges[i];
+            if b.load(Ordering::Relaxed) == buf_raw {
+                let ws = s.load(Ordering::Relaxed);
+                let we = e.load(Ordering::Relaxed);
+                if off < we && ws < end {
+                    return true;
+                }
             }
         }
         false
