@@ -247,6 +247,14 @@ pub(crate) fn warm_at_startup() {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        // Keep background VAS scans + shader cache probe below render/encode threads.
+        // SAFETY: standard Win32 priority call on current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL as i32,
+            );
+        }
         let started = Instant::now();
         let mut views = find_full();
         let forced = needs_probe(&views);
@@ -572,6 +580,9 @@ fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_I
 #[inline]
 fn skip_known_private_end(at: usize) -> Option<usize> {
     let mut best = crate::regions::committed_heap_end(at);
+    if let Some(res_end) = crate::regions::reserved_end(at) {
+        best = Some(best.map_or(res_end, |cur| cur.max(res_end)));
+    }
     let (p_base, p_len) = crate::pager::arena_range();
     if p_len != 0 && at >= p_base {
         let p_end = p_base.saturating_add(p_len);

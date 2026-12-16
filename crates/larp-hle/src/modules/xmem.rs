@@ -250,6 +250,7 @@ pub(crate) fn on_title_virtual_free(
             forget_allocations(&mut va.private_commits, base, base.saturating_add(rlen));
             drop(va);
             pages_table().forget_reservation_only(base, rlen);
+            larp_gpu::regions::unreserved(base, rlen);
         }
     }
     freed
