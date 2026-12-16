@@ -13,6 +13,7 @@ pub(crate) mod bases;
 mod d2;
 mod gates;
 mod group;
+mod groups;
 mod latency;
 mod legacy;
 mod loops;
@@ -228,6 +229,31 @@ pub(crate) mod pred {
     pub const SGE: u8 = 39;
     pub const SLT: u8 = 40;
     pub const SLE: u8 = 41;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloatSign {
+    /// Never `-0.0` nor a negative denormal (which flushes to `-0.0`).
+    pub no_minus_zero: bool,
+    /// Always a finite number `>= +0.0` that is not `-0.0` nor a denormal.
+    pub finite_plus: bool,
+    /// Never `±0.0` nor a denormal (infinities and NaNs included): never compares equal to 0
+    /// under FTZ or IEEE, and magnitude bits are never all 0.
+    pub away: bool,
+    /// Never a NaN, and at least `f32::MIN_POSITIVE` (`+inf` included): implies `away` and `no_nan`.
+    pub pos: bool,
+    /// Never a NaN, whatever the inputs.
+    pub no_nan: bool,
+}
+
+impl FloatSign {
+    fn checked(self) -> Self {
+        debug_assert!(
+            !self.pos || (self.away && self.no_nan),
+            "pos without away and no_nan: {self:?}"
+        );
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -574,6 +600,180 @@ impl Module {
                 },
                 _ => return None,
             }
+        }
+    }
+
+    /// An upper bound on the unsigned value of the `i32` value `v` (`26-mandy` `W9D+-3`):
+    /// constants, `and`, `lshr`/`shl`, non-wrapping `add`/`mul`/`or`, `select`, `UMin`/`UMax`.
+    pub fn u32_bound(&self, v: V) -> u32 {
+        self.bound_at(v, 8)
+    }
+
+    fn bound_at(&self, v: V, depth: u32) -> u32 {
+        const ANY: u32 = u32::MAX;
+        if let Some(x) = self.int_value(v) {
+            return x as u32;
+        }
+        let V::Inst(i) = v else { return ANY };
+        if depth == 0 {
+            return ANY;
+        }
+        let b = |x: V| self.bound_at(x, depth - 1);
+        let shift = |s: V| self.int_value(s).filter(|s| (0..32).contains(s));
+        let fit = |x: u64| u32::try_from(x).unwrap_or(ANY);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, x, y) => b(*x).min(b(*y)),
+            Op::Bin(Bin::LShr, x, s) => shift(*s).map_or(ANY, |s| b(*x) >> s),
+            Op::Bin(Bin::Shl, x, s) => shift(*s).map_or(ANY, |s| fit(u64::from(b(*x)) << s)),
+            Op::Bin(Bin::Add, x, y) => fit(u64::from(b(*x)) + u64::from(b(*y))),
+            Op::Bin(Bin::Mul, x, y) => fit(u64::from(b(*x)) * u64::from(b(*y))),
+            Op::Bin(Bin::Or, x, y) => {
+                let m = b(*x) | b(*y);
+                if m == 0 { 0 } else { ANY >> m.leading_zeros() }
+            }
+            Op::Select(_, t, f) => b(*t).max(b(*f)),
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(40) =>
+            {
+                b(args[1]).min(b(args[2]))
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(39) =>
+            {
+                b(args[1]).max(b(args[2]))
+            }
+            _ => ANY,
+        }
+    }
+
+    fn bits_of(&self, mut v: V) -> V {
+        while let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => v = inner,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Exact sign/class facts proved by the instructions constructing f32 `v`
+    /// (`26-mandy 2dc01e7dc` by `underlight3d`, GPL-3.0-or-later, `W9D+-3`).
+    pub(crate) fn float_sign(&self, v: V) -> FloatSign {
+        self.float_sign_at(v, 4)
+    }
+
+    fn float_sign_at(&self, v: V, depth: u32) -> FloatSign {
+        self.float_sign_built(v, depth).checked()
+    }
+
+    fn float_sign_built(&self, v: V, depth: u32) -> FloatSign {
+        const NONE: FloatSign = FloatSign {
+            no_minus_zero: false,
+            finite_plus: false,
+            away: false,
+            pos: false,
+            no_nan: false,
+        };
+        if let Some(k) = self.float_k(v) {
+            let bits = k.to_bits();
+            let negative = bits >> 31 != 0;
+            let zero_or_denormal = bits & 0x7F80_0000 == 0;
+            return FloatSign {
+                no_minus_zero: !(negative && zero_or_denormal),
+                finite_plus: bits == 0 || (!negative && k.is_normal()),
+                away: !zero_or_denormal,
+                pos: k >= f32::MIN_POSITIVE,
+                no_nan: !k.is_nan(),
+            };
+        }
+        let V::Inst(i) = self.bits_of(v) else { return NONE };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: true,
+                no_nan: true,
+                ..NONE
+            },
+            Op::Cast(Cast::SiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                no_nan: true,
+                ..NONE
+            },
+            Op::Bin(Bin::Mul, a, b)
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                    && self.bits_of(*a) == self.bits_of(*b) =>
+            {
+                FloatSign {
+                    no_minus_zero: true,
+                    ..NONE
+                }
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(6) =>
+            {
+                FloatSign {
+                    no_minus_zero: true,
+                    ..NONE
+                }
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                let (t, f) = (
+                    self.float_sign_at(*t, depth - 1),
+                    self.float_sign_at(*f, depth - 1),
+                );
+                FloatSign {
+                    no_minus_zero: t.no_minus_zero && f.no_minus_zero,
+                    finite_plus: t.finite_plus && f.finite_plus,
+                    away: t.away && f.away,
+                    pos: t.pos && f.pos,
+                    no_nan: t.no_nan && f.no_nan,
+                }
+            }
+            Op::Bin(Bin::Add, a, b)
+                if depth > 0
+                    && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                let (a, b) = (
+                    self.float_sign_at(*a, depth - 1),
+                    self.float_sign_at(*b, depth - 1),
+                );
+                let pos = (a.pos && (b.pos || b.finite_plus)) || (b.pos && a.finite_plus);
+                FloatSign {
+                    away: pos,
+                    pos,
+                    no_nan: pos,
+                    ..NONE
+                }
+            }
+            Op::Call(f, args)
+                if depth > 0
+                    && self.funcs[*f as usize].name == "dx.op.binary.f32"
+                    && args.len() == 3
+                    && matches!(self.int_value(args[0]), Some(35 | 36)) =>
+            {
+                let max = self.int_value(args[0]) == Some(35);
+                let (a, b) = (
+                    self.float_sign_at(args[1], depth - 1),
+                    self.float_sign_at(args[2], depth - 1),
+                );
+                if !(a.no_nan && b.no_nan) {
+                    return NONE;
+                }
+                let pos = if max { a.pos || b.pos } else { a.pos && b.pos };
+                FloatSign {
+                    away: pos || (a.away && b.away),
+                    pos,
+                    no_nan: true,
+                    ..NONE
+                }
+            }
+            _ => NONE,
         }
     }
 

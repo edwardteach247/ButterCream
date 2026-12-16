@@ -88,7 +88,35 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     if fast {
         return product;
     }
+    // Exact `FloatSign` proofs (`26-mandy 2dc01e7dc`, W9D+-3):
+    // - Both factors never ±0 nor denormal (`away`) -> plain product.
+    // - Positive normal constant * `no_minus_zero` -> plain product.
+    // - Two `finite_plus` factors -> plain product.
+    // - Single `away` factor -> 1-compare `select(other == 0, +0, a * b)`.
+    let (sa, sb) = (m.float_sign(a), m.float_sign(b));
+    let plus_normal = |x: V| {
+        m.float_k(x)
+            .is_some_and(|k| k.is_sign_positive() && k.is_normal())
+    };
+    if (sa.away && sb.away)
+        || (plus_normal(a) && sb.no_minus_zero)
+        || (plus_normal(b) && sa.no_minus_zero)
+        || (sa.finite_plus && sb.finite_plus)
+    {
+        return product;
+    }
     let zero = m.f32(0);
+    let single_asked = if sa.away {
+        Some(b)
+    } else if sb.away {
+        Some(a)
+    } else {
+        None
+    };
+    if let Some(asked) = single_asked {
+        let z = m.cmp(block, pred::OEQ, asked, zero);
+        return m.select(block, z, zero, product);
+    }
     // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
     // check only the non-constant factor when one factor is a finite non-zero normal constant;
     // for two dynamic operands fall through to the 2-compare baseline instead of emitting
@@ -147,13 +175,22 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
 #[cfg(test)]
 #[test]
 fn legacy_product_fast_path_emits_one_instruction() {
-    for (fast, result) in [(true, V::Inst(0)), (false, V::Inst(4))] {
+    // `infinity` is `FloatSign::away == true`, so `!fast` needs only 1 compare + select (`Inst(2)`).
+    for (fast, result) in [(true, V::Inst(0)), (false, V::Inst(2))] {
         let mut module = Module::default();
         let block = module.new_block();
         let zero = module.f32(0);
         let infinity = module.f32(f32::INFINITY.to_bits());
         assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
     }
+    // Two unknown dynamic operands keep the full 2-compare + or + select (`Inst(6)` after 2 loads).
+    let mut m = Module::default();
+    let b = m.new_block();
+    let f32t = m.float();
+    let ptr = m.global("x", f32t, 3);
+    let a = m.load(b, ptr);
+    let c = m.load(b, ptr);
+    assert_eq!(legacy_product(&mut m, b, a, c, false), V::Inst(6));
 }
 
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
@@ -635,6 +672,10 @@ struct Shared<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    /// Parameters of 16-bit pairs that travel packed (`LARP_HALF_PAIRS`, `26-mandy` W9D+-3).
+    paired: Option<Vec<SigElement>>,
+    pairs: HashMap<u8, (usize, u8)>,
+    pairs_on: bool,
     writes_uavs: bool,
     uav_fenced: Option<HashSet<(usize, usize)>>,
     left: Vec<crate::ir::Left>,
@@ -719,6 +760,21 @@ impl<'a> Shared<'a> {
             &x.res.waterfall.reads,
             &x.res.waterfall.loads,
         );
+        let pixel = x.native.stage == HwStage::Ps;
+        let side = if pixel { &x.inputs } else { &x.outputs };
+        let hp_level = super::hpairs::current();
+        let hp_packed = super::hpairs::packed(&x.native.io, side, hp_level);
+        let hp_unread = if pixel && hp_level != super::hpairs::Level::Off {
+            super::hpairs::unread(&x.native.io, side)
+        } else {
+            Vec::new()
+        };
+        let (paired, pairs) = if hp_packed.is_empty() && hp_unread.is_empty() {
+            (None, HashMap::new())
+        } else {
+            let (host, at) = super::hpairs::host_signature(side, &hp_packed, &hp_unread);
+            (Some(host), at)
+        };
         Shared {
             phi_at,
             readers,
@@ -729,6 +785,9 @@ impl<'a> Shared<'a> {
             exports,
             interps,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
+            paired,
+            pairs,
+            pairs_on: hp_level == super::hpairs::Level::On,
             writes_uavs,
             uav_fenced,
             left,
@@ -2454,6 +2513,10 @@ struct Lower<'a> {
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
+    /// Parameters of 16-bit pairs traveling packed (`LARP_HALF_PAIRS`).
+    pairs: &'a HashMap<u8, (usize, u8)>,
+    pairs_on: bool,
+    inputs_paired: bool,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -7711,7 +7774,7 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 /// TEXCOORD4's second dword stays zero.
 type PackedLayout = Vec<(u8, Vec<(u8, u8, u8, u8)>)>;
 
-fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)]) -> PackedLayout {
+pub(super) fn packed_layout(elements: &[SigElement], packs: &[(u8, Option<u8>)]) -> PackedLayout {
     let of_row = |r: u8| {
         let mut of: Vec<&SigElement> = elements
             .iter()
@@ -7773,7 +7836,7 @@ fn packed_half(
 
 /// The pixel inputs packing two 16-bit rows per dword, as (first row,
 /// second row) ([`packed_layout`]).
-fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
+pub(super) fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
     let StageIo::Ps {
         inputs: entries, ..
     } = io
@@ -7798,7 +7861,7 @@ fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
 /// Vertex or mesh outputs of 16-bit values (see [`Lower::half_outputs`]):
 /// a packed row's partner is the next 16-bit row of the signature that no
 /// output entry names, taken in row order.
-fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
+pub(super) fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Option<u8>)> {
     let entries = match io {
         StageIo::Vs { outputs, .. } => outputs,
         StageIo::Ms(ms) => &ms.outputs,
@@ -8039,6 +8102,13 @@ impl<'a> Lower<'a> {
         s.m.fast_math_flags = host_float_bit4_flags(x.native.stage);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if let Some(host) = &shared.paired {
+            if s.pixel {
+                s.inputs = host.clone();
+            } else {
+                s.outputs = host.clone();
+            }
+        }
         let quad_mask = s.pixel && QUAD_MASK.get();
         s.quad_mask = quad_mask;
         s.console_late_only = console_late_only(&x.native.io);
@@ -8578,6 +8648,9 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             half_outputs: &shared.half_outputs,
+            pairs: &shared.pairs,
+            pairs_on: shared.pairs_on,
+            inputs_paired: x.native.stage == HwStage::Ps && shared.paired.is_some(),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
@@ -10024,16 +10097,41 @@ impl<'a> Lower<'a> {
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
         }
-        // One element per interpolation mode (the console's own, if its
-        // signature declares one): DXIL allows two.
+        // One element per interpolation mode (or per kind when `LARP_HALF_PAIRS` is on,
+        // since DXIL permits at most one perspective and one noperspective barycentric).
         let bary = |e: &SigElement| e.kind == 28;
-        let id = match self
-            .s
-            .inputs
-            .iter()
-            .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
-        {
-            Some(id) => id,
+        let found = if self.pairs_on {
+            let perspective = |m: u8| matches!(m, 2 | 3 | 6);
+            let kind = perspective(mode);
+            let inputs = &self.s.inputs;
+            let read = |e: &SigElement| bary(e) && e.usage != 0;
+            let unread = |e: &SigElement| bary(e) && e.usage == 0;
+            inputs
+                .iter()
+                .position(|e| read(e) && e.interp == mode)
+                .map(|id| (id, mode))
+                .or_else(|| {
+                    inputs
+                        .iter()
+                        .position(|e| read(e) && perspective(e.interp) == kind)
+                        .map(|id| (id, inputs[id].interp))
+                })
+                .or_else(|| {
+                    inputs
+                        .iter()
+                        .position(|e| unread(e) && perspective(e.interp) == kind)
+                        .map(|id| (id, mode))
+                })
+                .or_else(|| inputs.iter().position(unread).map(|id| (id, mode)))
+        } else {
+            self.s
+                .inputs
+                .iter()
+                .position(|e| bary(e) && (e.interp == mode || e.usage == 0))
+                .map(|id| (id, mode))
+        };
+        let (id, mode) = match found {
+            Some(found) => found,
             None => {
                 let index = self.s.inputs.iter().filter(|e| bary(e)).count() as u32;
                 if index >= 2 {
@@ -10053,7 +10151,7 @@ impl<'a> Lower<'a> {
                     usage: 0,
                     half: false,
                 });
-                self.s.inputs.len() - 1
+                (self.s.inputs.len() - 1, mode)
             }
         };
         let e = &mut self.s.inputs[id];
@@ -11171,17 +11269,15 @@ impl<'a> Lower<'a> {
             return r;
         }
         // Skip the -0/+0 ordering fixup whenever (-0, +0) is impossible:
-        // identical operands, either operand a non-zero non-subnormal constant,
-        // or both operands provably non-negative (sign bit 0).
-        let nonzero_const = |x: V| {
-            self.s
-                .m
-                .float_k(x)
-                .is_some_and(|k| k.is_normal() || k.is_infinite() || k.is_nan())
+        // identical operands, either operand's magnitude bits never zero (any non-±0
+        // constant or `FloatSign::away`, `26-mandy 2dc01e7dc` W9D+-3), or both non-negative.
+        let never_zero_bits = |x: V| match self.s.m.float_k(x) {
+            Some(k) => k.to_bits() & 0x7FFF_FFFF != 0,
+            None => self.s.m.float_sign(x).away,
         };
         if a == b
-            || nonzero_const(a)
-            || nonzero_const(b)
+            || never_zero_bits(a)
+            || never_zero_bits(b)
             || (self.s.m.is_provably_nonneg_f32(a, 4) && self.s.m.is_provably_nonneg_f32(b, 4))
         {
             return r;
@@ -16875,9 +16971,16 @@ impl<'a> Lower<'a> {
             entry
         };
         let slot = self.s.m.select(c, in_heap, heap_view, raw_slot);
-        // (The shift drops the flag: offsets are below 2^32 bytes.)
+        // (The shift drops the flag: offsets are below 2^32 bytes.) With `LARP_LOAD_GROUPS`,
+        // state the host's unit bound (`IN_HEAP_UNITS`) so `bitcode::groups` proves no wrap.
         let four = self.s.m.i32(4);
-        let offset = self.s.m.bin(c, Bin::Shl, entry, four);
+        let units = if super::load_groups_enabled() {
+            let keep = self.s.m.i32(super::shader::IN_HEAP_UNITS);
+            self.s.m.bin(c, Bin::And, entry, keep)
+        } else {
+            entry
+        };
+        let offset = self.s.m.bin(c, Bin::Shl, units, four);
         (in_heap, slot, offset)
     }
 
@@ -16887,7 +16990,13 @@ impl<'a> Lower<'a> {
     fn heap_bytes(&mut self, entry: V) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
-        let units = self.s.m.bin(c, Bin::Shl, entry, four);
+        let units_in = if super::load_groups_enabled() {
+            let keep = self.s.m.i32(super::shader::IN_HEAP_UNITS);
+            self.s.m.bin(c, Bin::And, entry, keep)
+        } else {
+            entry
+        };
+        let units = self.s.m.bin(c, Bin::Shl, units_in, four);
         let k26 = self.s.m.i32(super::shader::BYTES_PLACE.trailing_zeros() - 2);
         let k12 = self.s.m.i32(12);
         let high = self.s.m.bin(c, Bin::LShr, entry, k26);
@@ -17534,7 +17643,13 @@ impl<'a> Lower<'a> {
             let s = self.s.m.bin(c, Bin::LShr, word, k25);
             self.s.m.bin(c, Bin::And, s, k12)
         } else {
-            self.host_table_dword(super::shader::SLOT_SHIFTS, byte)
+            let shift = self.host_table_dword(super::shader::SLOT_SHIFTS, byte);
+            if super::load_groups_enabled() {
+                let keep = self.s.m.i32(super::shader::SHIFT_MASK);
+                self.s.m.bin(c, Bin::And, shift, keep)
+            } else {
+                shift
+            }
         }
     }
 
@@ -17566,6 +17681,9 @@ impl<'a> Lower<'a> {
     /// 0), lies outside the console's view and outside the host's, and must
     /// not wrap onto the bytes the host's view has before the console's.
     fn shifted(&mut self, off: V, shift: V) -> V {
+        if self.s.m.int_value(off) == Some(0) {
+            return shift;
+        }
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
         // A normal unsigned sum is at least off. An overflowing one is
@@ -20799,6 +20917,30 @@ impl<'a> Lower<'a> {
         let Operand::Vector { reg, .. } = dst else {
             return Err("an interpolation");
         };
+        // Packed 16-bit parameter (`LARP_HALF_PAIRS`, `26-mandy` W9D+-3): one `u32` component
+        // per console dword, declared constant (`nointerpolation`).
+        let (Interp::Interpolated { attribute, .. }
+        | Interp::Vertex { attribute, .. }
+        | Interp::Weighted { attribute }) = *interp;
+        let pair = self.pairs.get(&attribute.row).copied();
+        if let Some((id, dwords)) = pair {
+            match *interp {
+                Interp::Vertex { vertex: 2, .. } if !attribute.high => {
+                    let x = if attribute.channel < dwords {
+                        match self.load_any_input(id, attribute.channel) {
+                            Val::I32(x) => x,
+                            _ => return Err("an input"),
+                        }
+                    } else {
+                        self.s.m.i32(0)
+                    };
+                    self.write(inst, Reg::V(reg), x, None);
+                    return Ok(());
+                }
+                Interp::Vertex { .. } => return Err("a vertex difference of a packed 16-bit pair"),
+                _ => {}
+            }
+        }
         // A float operand of the instruction.
         let float = |l: &mut Self, op: Option<Operand>| -> Result<V, Why> {
             let x = l.operand(inst, &op.ok_or("an interpolation operand")?)?;
@@ -20814,8 +20956,8 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
-                    // The element is read per vertex elsewhere, so it is
+                let eval = if self.per_vertex(attribute.row) || pair.is_some() {
+                    // The element is read per vertex elsewhere (or travels packed), so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
                     for (index, w) in ij.iter_mut().enumerate() {
@@ -20890,7 +21032,7 @@ impl<'a> Lower<'a> {
                 .find(|i| i.row == attribute.row && i.fp16)
                 .map(|i| {
                     let packs = if i.pack2 {
-                        input_packs(&self.x.native.io, &self.s.inputs)
+                        input_packs(&self.x.native.io, self.layout_inputs())
                     } else {
                         Vec::new()
                     };
@@ -20918,8 +21060,18 @@ impl<'a> Lower<'a> {
                 // 16-bit values: one in the low half of each dword, or two
                 // per dword (`packed_half`); the host's are 32-bit floats.
                 let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
+                    if let Some((id, dwords)) = pair {
+                        if h / 2 >= dwords {
+                            return Ok(None);
+                        }
+                        let x = l.pair_half(id, h / 2, h % 2 == 1, eval)?;
+                        return Ok(Some(match add {
+                            Some(a) => l.s.m.bin(l.cur, Bin::Add, a, x),
+                            None => x,
+                        }));
+                    }
                     let src = if pack2 {
-                        packed_half(&l.s.inputs, &packs, attribute.row, h)
+                        packed_half(l.layout_inputs(), &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
                     };
@@ -21039,6 +21191,57 @@ impl<'a> Lower<'a> {
         }
         let acc = acc.ok_or("an interpolation")?;
         Ok(self.as_int(acc))
+    }
+
+    fn layout_inputs(&self) -> &[SigElement] {
+        if self.inputs_paired {
+            &self.x.inputs
+        } else {
+            &self.s.inputs
+        }
+    }
+
+    /// Evaluates half `high` of dword `dword` of a packed 16-bit parameter (`LARP_HALF_PAIRS`)
+    /// via per-vertex `attributeAtVertex` + `legacyF16ToF32` + `SV_Barycentrics` weights.
+    fn pair_half(&mut self, id: usize, dword: u8, high: bool, eval: Eval) -> Result<V, Why> {
+        let widen = |l: &mut Self, raw: V| -> V {
+            let c = l.cur;
+            let x = if high {
+                let k16 = l.s.m.i32(16);
+                l.s.m.bin(c, Bin::LShr, raw, k16)
+            } else {
+                raw
+            };
+            let f32t = l.s.t.f32;
+            l.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+        };
+        let (p0, i, j) = match eval {
+            Eval::Weights { p0, i, j } => (p0, i, j),
+            Eval::Mode(1) => {
+                let Val::I32(raw) = self.load_any_input(id, dword) else {
+                    return Err("an input");
+                };
+                return Ok(widen(self, raw));
+            }
+            Eval::Mode(_) => return Err("a packed 16-bit pair interpolated by the host"),
+        };
+        let vertex = |l: &mut Self, k: u8| -> V {
+            let f = l.vertex_input(id, dword, k);
+            let raw = l.as_int(f);
+            widen(l, raw)
+        };
+        let v0 = vertex(self, 0);
+        let mut acc = p0.then_some(v0);
+        for (k, w) in [(1, i), (2, j)] {
+            let Some(w) = w else { continue };
+            let vk = vertex(self, k);
+            let d = self.s.m.bin(self.cur, Bin::Sub, vk, v0);
+            acc = Some(match acc {
+                Some(a) => self.fmad(w, d, a),
+                None => self.s.m.bin(self.cur, Bin::Mul, w, d),
+            });
+        }
+        acc.ok_or("an interpolation")
     }
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
@@ -23262,10 +23465,24 @@ impl<'a> Lower<'a> {
             &self.s.outputs
         };
         let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
+        // Packed 16-bit parameter (`LARP_HALF_PAIRS`): each dword exported verbatim as one u32.
+        let pair = match e.target {
+            Target::Param { usage, row } => {
+                param_row(usage, row).and_then(|r| self.pairs.get(&r).copied())
+            }
+            _ => None,
+        };
+        if let Some((id, dwords)) = pair {
+            for ch in 0..dwords.min(4) {
+                if let Some(value) = e.values[usize::from(ch)] {
+                    stores.push((id, ch, value, None));
+                }
+            }
+        }
         // 16-bit vertex outputs: the halves each dword carries, as (output
         // element, channel, high half) per channel.
         let halves = match e.target {
-            Target::Param { usage, row } => {
+            Target::Param { usage, row } if pair.is_none() => {
                 param_row(usage, row).and_then(|r| self.half_outputs.get(&r).map(|&h| (r, h)))
             }
             _ => None,
@@ -23284,7 +23501,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(&self.x.outputs, &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };
@@ -23304,7 +23521,7 @@ impl<'a> Lower<'a> {
             let Some(value) = e.values[usize::from(ch)] else {
                 continue;
             };
-            if halves.is_some() {
+            if halves.is_some() || pair.is_some() {
                 break;
             }
             let found = match e.target {
@@ -23587,8 +23804,9 @@ impl<'a> Lower<'a> {
                 .iter()
                 .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
         };
+        // Inspect console outputs (`self.x.outputs`) since packed 16-bit pairs omit rows from `self.s.outputs`.
         let free: std::collections::BTreeSet<u32> = self
-            .s
+            .x
             .outputs
             .iter()
             .filter(|o| o.kind == 0)

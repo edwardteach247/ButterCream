@@ -102,6 +102,17 @@ pub const SLOT_SHIFTS: u8 = 253;
 /// first frames. No raw read goes through such a slot, so no offset takes it.
 pub const SHIFT_STRUCTURE: u32 = 0x80;
 
+/// With `LARP_LOAD_GROUPS` (`26-mandy` W9D+-3): bits kept from `SLOT_SHIFTS` (`t253`),
+/// preserving 0, 4, 8, 12 and [`SHIFT_STRUCTURE`] (`0x80`) while proving `shift <= 252`
+/// and 4-byte alignment for raw load coalescing (`bitcode::groups`).
+pub const SHIFT_MASK: u32 = 0xfc;
+
+/// With `LARP_LOAD_GROUPS` (`26-mandy` W9D+-3): bits kept for 16-byte unit offsets in
+/// [`CONSTANTS_IN_HEAP`] / [`BYTES_IN_HEAP`] words, covering every byte up to
+/// [`CONSTANTS_REACH`] (`0x7fff_0000`, `0x07ff_f000 <= 0x07ff_ffff` 16-byte units) while
+/// proving byte offsets stay strictly below `2^31` (leaving room for `+16` without wrap).
+pub const IN_HEAP_UNITS: u32 = 0x07ff_ffff;
+
 /// `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is a raw buffer of host view
 /// slots the host binds for the stage: a view table's user-data dword is
 /// the byte offset of the table's list there times 8, and the descriptor at
@@ -1402,6 +1413,15 @@ impl Shader {
             opt_summary = self.m.optimise_with(passes, &ctx);
             self.m.verify_after("optimise");
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+            if super::load_groups_enabled()
+                && passes & super::bitcode::opt::LOADS != 0
+                && self.m.group_raw_loads() > 0
+            {
+                if passes & super::bitcode::opt::DEAD != 0 {
+                    self.m.optimise_cleanup(super::bitcode::opt::DEAD);
+                }
+                self.m.verify_after("group_raw_loads");
+            }
             if self.mesh.is_some()
                 && passes & super::bitcode::opt::FOLD != 0
                 && super::mesh_guard_merge()
