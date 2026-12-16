@@ -66,7 +66,8 @@
 //! alone, and the words read here are not among the arrays it moves.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
@@ -191,8 +192,388 @@ const CALLS: [(usize, usize, callhook::Before); 4] = [
 
 /// Whether [`check`] found the code as the build has it.
 static CHECKED: AtomicBool = AtomicBool::new(false);
+/// Whether the 256-slot lock-free task ring (`V3-2.3`) replaced `RING` + `RING_LOCK`.
+static LF_RING_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// The title's image.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` when the 256-slot lock-free work-stealing ring replaced RAGE's
+/// `RING_LOCK` push/pop blocks (`subrender_lpt` skips hooking `0x43c42ac`).
+#[inline(always)]
+pub(crate) fn lf_ring_active() -> bool {
+    LF_RING_ACTIVE.load(Relaxed)
+}
+
+fn lf_ring_enabled() -> bool {
+    !matches!(
+        std::env::var("LARP_LF_RING").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+    )
+}
+
+/// 256-slot lock-free ABA-free bitmasked LPT work-stealing task ring (`V3-2.3`).
+///
+/// Replaces RAGE's 128-slot `RING` (`0x09C3_BA30`) + `RING_LOCK` (`0x09C3_BE30`)
+/// completely:
+/// - **Wait-free push:** Single producer (render thread) writes `meta[i]` +
+///   tagged `(gen << 48) | task` into `entries[i]` and publishes `occ_mask[i >> 6]`.
+/// - **Lock-free LPT pop:** Recording workers scan only set bits in the 4-word
+///   `occ_mask` (~15 ns), select the heaviest ready task within `REACH = 60` of
+///   `min_num`, claim it with a single `entries[i].compare_exchange(raw, 0)`,
+///   and then clear `occ_mask` bit `i` (strictly releasing slot `i` back to the
+///   producer with zero ABA or reuse races).
+/// - **Null sentinels (`task == 0`):** Counted separately in `null_sentinels`
+///   and only dispensed once all real tasks (`occ_mask == [0; 4]`) have been
+///   claimed, guaranteeing every real task runs before workers exit the row.
+const LF_RING_CAP: usize = 256;
+const LF_PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+
+#[repr(align(64))]
+struct AlignedAtomicU32(AtomicU32);
+
+#[repr(align(64))]
+struct AlignedOccMask([AtomicU64; 4]);
+
+struct LfTaskRing {
+    occ_mask: AlignedOccMask,
+    write_cursor: AlignedAtomicU32,
+    gen_counter: AlignedAtomicU32,
+    null_sentinels: AlignedAtomicU32,
+    entries: [AtomicU64; LF_RING_CAP],
+    meta: [AtomicU64; LF_RING_CAP],
+}
+
+impl LfTaskRing {
+    const fn new() -> Self {
+        Self {
+            occ_mask: AlignedOccMask([
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ]),
+            write_cursor: AlignedAtomicU32(AtomicU32::new(0)),
+            gen_counter: AlignedAtomicU32(AtomicU32::new(1)),
+            null_sentinels: AlignedAtomicU32(AtomicU32::new(0)),
+            entries: [const { AtomicU64::new(0) }; LF_RING_CAP],
+            meta: [const { AtomicU64::new(0) }; LF_RING_CAP],
+        }
+    }
+
+    #[inline]
+    fn push(&self, task: u64, weight: u32, number: u32) {
+        if task == 0 {
+            self.null_sentinels.0.fetch_add(1, Ordering::Release);
+            return;
+        }
+        let ptr_bits = task & LF_PTR_MASK;
+        debug_assert_ne!(ptr_bits, 0);
+        // Find an unoccupied slot (bit == 0 means no consumer owns or is reclaiming it).
+        let slot = loop {
+            let start = self.write_cursor.0.fetch_add(1, Ordering::Relaxed) as usize & (LF_RING_CAP - 1);
+            let word_idx = start >> 6;
+            let bit = 1u64 << (start & 63);
+            if (self.occ_mask.0[word_idx].load(Ordering::Acquire) & bit) == 0 {
+                break start;
+            }
+            // Fallback linear probe if cursor wrapped onto a still-occupied slot.
+            let mut found = None;
+            for off in 1..LF_RING_CAP {
+                let s = (start + off) & (LF_RING_CAP - 1);
+                if (self.occ_mask.0[s >> 6].load(Ordering::Acquire) & (1u64 << (s & 63))) == 0 {
+                    found = Some(s);
+                    break;
+                }
+            }
+            if let Some(s) = found {
+                break s;
+            }
+            std::hint::spin_loop();
+        };
+        let mut epoch_tag = (self.gen_counter.0.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u64;
+        if epoch_tag == 0 {
+            epoch_tag = 1;
+        }
+        let packed_meta = (u64::from(weight) << 32) | u64::from(number);
+        self.meta[slot].store(packed_meta, Ordering::Relaxed);
+        self.entries[slot].store((epoch_tag << 48) | ptr_bits, Ordering::Release);
+        self.occ_mask.0[slot >> 6].fetch_or(1u64 << (slot & 63), Ordering::Release);
+    }
+
+    #[inline]
+    fn pop_with<F>(&self, reach: u32, mut is_ready: F) -> u64
+    where
+        F: FnMut(u64) -> bool,
+    {
+        #[derive(Clone, Copy)]
+        struct Cand {
+            slot: u8,
+            raw: u64,
+            task: u64,
+            num: u32,
+            weight: u32,
+        }
+        let mut cands = [Cand { slot: 0, raw: 0, task: 0, num: 0, weight: 0 }; LF_RING_CAP];
+        loop {
+            let m0 = self.occ_mask.0[0].load(Ordering::Acquire);
+            let m1 = self.occ_mask.0[1].load(Ordering::Acquire);
+            let m2 = self.occ_mask.0[2].load(Ordering::Acquire);
+            let m3 = self.occ_mask.0[3].load(Ordering::Acquire);
+            if (m0 | m1 | m2 | m3) == 0 {
+                let mut ns = self.null_sentinels.0.load(Ordering::Acquire);
+                while ns > 0 {
+                    match self.null_sentinels.0.compare_exchange_weak(
+                        ns,
+                        ns - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return 0,
+                        Err(actual) => ns = actual,
+                    }
+                }
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let masks = [m0, m1, m2, m3];
+            let mut n = 0usize;
+            let mut min_num = u32::MAX;
+            for (wi, &word_init) in masks.iter().enumerate() {
+                let mut w = word_init;
+                let base_slot = wi << 6;
+                while w != 0 {
+                    let tz = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    let slot = base_slot + tz;
+                    let raw = self.entries[slot].load(Ordering::Acquire);
+                    if raw == 0 {
+                        // Already claimed by another consumer whose occ_mask clear is in flight.
+                        continue;
+                    }
+                    let task = raw & LF_PTR_MASK;
+                    let md = self.meta[slot].load(Ordering::Relaxed);
+                    let num = md as u32;
+                    let weight = (md >> 32) as u32;
+                    if num < min_num {
+                        min_num = num;
+                    }
+                    cands[n] = Cand {
+                        slot: slot as u8,
+                        raw,
+                        task,
+                        num,
+                        weight,
+                    };
+                    n += 1;
+                }
+            }
+
+            if n == 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+
+            let mut best_ready_idx: Option<usize> = None;
+            let mut best_ready_w: u32 = 0;
+            let mut best_ready_num: u32 = u32::MAX;
+            let mut lowest_idx: usize = 0;
+            let mut lowest_num: u32 = u32::MAX;
+
+            for (idx, c) in cands[..n].iter().enumerate() {
+                if c.num < lowest_num {
+                    lowest_num = c.num;
+                    lowest_idx = idx;
+                }
+                if c.num.saturating_sub(min_num) >= reach {
+                    continue;
+                }
+                if is_ready(c.task) {
+                    let better = match best_ready_idx {
+                        None => true,
+                        Some(_) => c.weight > best_ready_w || (c.weight == best_ready_w && c.num < best_ready_num),
+                    };
+                    if better {
+                        best_ready_idx = Some(idx);
+                        best_ready_w = c.weight;
+                        best_ready_num = c.num;
+                    }
+                }
+            }
+
+            let chosen = cands[best_ready_idx.unwrap_or(lowest_idx)];
+            let slot = chosen.slot as usize;
+            if self.entries[slot]
+                .compare_exchange(chosen.raw, 0, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                self.occ_mask.0[slot >> 6].fetch_and(!(1u64 << (slot & 63)), Ordering::Release);
+                return chosen.task;
+            }
+            // Contended steal on that exact slot: loop immediately and pick next best.
+        }
+    }
+}
+
+static LF_RING: LfTaskRing = LfTaskRing::new();
+
+/// Lock-free task push entry called directly from patched guest sites:
+/// - `0x043C_3150` (shutdown null sentinel, `task == 0`)
+/// - `0x043C_3B3E` (end-of-row null sentinel, `task == 0`)
+/// - `0x043C_3C74` (active row task, `task == %r14`)
+extern "system" fn lf_ring_push_hook(task: u64) {
+    if task == 0 {
+        LF_RING.push(0, 0, 0);
+        return;
+    }
+    let base = BASE.load(Relaxed);
+    let number = ((task as usize).wrapping_sub(base + TASKS) / TASK) as u32;
+    // SAFETY: `task` is a live task pointer just built by `sub_1455CC030`.
+    let key = unsafe { key_of(base, task) };
+    let measured = took(key);
+    let base_w = if measured > 0 {
+        measured
+    } else {
+        unsafe { crate::subrender_lpt::eval_task(task).1 }
+    };
+    let bias = unsafe { crate::subrender_lpt::task_priority_bias(task) };
+    LF_RING.push(task, base_w.saturating_add(bias), number);
+}
+
+/// Lock-free ready-aware LPT task pop called from patched worker loop `0x043C_42A9`.
+extern "system" fn lf_ring_pop_hook() -> u64 {
+    LF_RING.pop_with(REACH as u32, |task| unsafe {
+        crate::subrender_lpt::is_task_ready(task)
+    })
+}
+
+/// Patches a contiguous guest code block `[at .. at + len)` with `patch` followed
+/// by `0x90` NOP padding, verifying `expected_prefix` before modifying executable memory.
+unsafe fn patch_ring_block(at: usize, len: usize, expected_prefix: &[u8], patch: &[u8]) -> Result<(), &'static str> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if patch.len() > len || expected_prefix.len() > len {
+        return Err("patch length exceeds window");
+    }
+    // SAFETY: verified code range inside mapped title `.text`.
+    let live = unsafe { std::slice::from_raw_parts(at as *const u8, expected_prefix.len()) };
+    if live != expected_prefix {
+        return Err("expected prefix mismatch");
+    }
+    let mut old = 0u32;
+    if unsafe { VirtualProtect(at as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+        return Err("VirtualProtect(RWX) failed");
+    }
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(at as *mut u8, len);
+        dst[..patch.len()].copy_from_slice(patch);
+        for b in &mut dst[patch.len()..] {
+            *b = 0x90;
+        }
+        let mut ignored = 0u32;
+        let _ = VirtualProtect(at as *const c_void, len, old, &mut ignored);
+        FlushInstructionCache(GetCurrentProcess(), at as *const c_void, len);
+    }
+    Ok(())
+}
+
+/// Installs the 256-slot lock-free task ring across all 4 runtime push/pop sites.
+/// Verified byte-for-byte against build 1.0.2.1 before modifying any site.
+unsafe fn install_lf_ring(base: usize) -> bool {
+    // Verify all 4 sites BEFORE patching any of them (atomic all-or-nothing install).
+    const S1_RVA: usize = 0x043C_3150;
+    const S1_LEN: usize = 0x54; // 0x3150..0x31A4
+    const S1_PRE: [u8; 5] = [0xE8, 0xEB, 0x84, 0xAD, 0x00];
+
+    const S2_RVA: usize = 0x043C_3B3E;
+    const S2_LEN: usize = 0x5D; // 0x3B3E..0x3B9B
+    const S2_PRE: [u8; 8] = [0x48, 0x89, 0xD9, 0xE8, 0xFA, 0x7A, 0xAD, 0x00];
+
+    const S3_RVA: usize = 0x043C_3C74;
+    const S3_LEN: usize = 0x59; // 0x3C74..0x3CCD
+    const S3_PRE: [u8; 8] = [0x48, 0x89, 0xD9, 0xE8, 0xC4, 0x79, 0xAD, 0x00];
+
+    const S4_RVA: usize = 0x043C_42A9;
+    const S4_LEN: usize = 0x38; // 0x42A9..0x42E1
+    const S4_PRE: [u8; 8] = [0x48, 0x89, 0xD9, 0xE8, 0x8F, 0x73, 0xAD, 0x00];
+
+    let checks = [
+        (S1_RVA, &S1_PRE[..]),
+        (S2_RVA, &S2_PRE[..]),
+        (S3_RVA, &S3_PRE[..]),
+        (S4_RVA, &S4_PRE[..]),
+    ];
+    for &(rva, pre) in &checks {
+        if bytes(base, rva, pre.len()) != pre {
+            tracing::warn!(rva = format_args!("{rva:#x}"), "lf_ring: byte prefix mismatch, keeping RING_LOCK fallback");
+            return false;
+        }
+    }
+
+    let push_addr = (lf_ring_push_hook as *const () as usize as u64).to_le_bytes();
+    let pop_addr = (lf_ring_pop_hook as *const () as usize as u64).to_le_bytes();
+
+    // Site 1: xor ecx, ecx; mov rax, push_hook; call rax; jmp +rel8 (to 0x31A4)
+    let mut p1 = Vec::with_capacity(16);
+    p1.extend_from_slice(&[0x31, 0xC9, 0x48, 0xB8]);
+    p1.extend_from_slice(&push_addr);
+    p1.extend_from_slice(&[0xFF, 0xD0]);
+    let rel1 = (S1_LEN - (p1.len() + 2)) as u8;
+    p1.extend_from_slice(&[0xEB, rel1]);
+
+    // Site 2: xor ecx, ecx; mov rax, push_hook; call rax; jmp +rel8 (to 0x3B9B)
+    let mut p2 = Vec::with_capacity(16);
+    p2.extend_from_slice(&[0x31, 0xC9, 0x48, 0xB8]);
+    p2.extend_from_slice(&push_addr);
+    p2.extend_from_slice(&[0xFF, 0xD0]);
+    let rel2 = (S2_LEN - (p2.len() + 2)) as u8;
+    p2.extend_from_slice(&[0xEB, rel2]);
+
+    // Site 3: mov rcx, r14; mov rax, push_hook; call rax; jmp +rel8 (to 0x3CCD)
+    let mut p3 = Vec::with_capacity(17);
+    p3.extend_from_slice(&[0x4C, 0x89, 0xF1, 0x48, 0xB8]);
+    p3.extend_from_slice(&push_addr);
+    p3.extend_from_slice(&[0xFF, 0xD0]);
+    let rel3 = (S3_LEN - (p3.len() + 2)) as u8;
+    p3.extend_from_slice(&[0xEB, rel3]);
+
+    // Site 4: mov rax, pop_hook; call rax; mov r14, rax; jmp +rel8 (to 0x42E1)
+    let mut p4 = Vec::with_capacity(17);
+    p4.extend_from_slice(&[0x48, 0xB8]);
+    p4.extend_from_slice(&pop_addr);
+    p4.extend_from_slice(&[0xFF, 0xD0, 0x49, 0x89, 0xC6]);
+    let rel4 = (S4_LEN - (p4.len() + 2)) as u8;
+    p4.extend_from_slice(&[0xEB, rel4]);
+
+    unsafe {
+        if let Err(e) = patch_ring_block(base + S1_RVA, S1_LEN, &S1_PRE, &p1) {
+            tracing::warn!("lf_ring: site 1 patch failed: {e}");
+            return false;
+        }
+        if let Err(e) = patch_ring_block(base + S2_RVA, S2_LEN, &S2_PRE, &p2) {
+            tracing::warn!("lf_ring: site 2 patch failed: {e}");
+            return false;
+        }
+        if let Err(e) = patch_ring_block(base + S3_RVA, S3_LEN, &S3_PRE, &p3) {
+            tracing::warn!("lf_ring: site 3 patch failed: {e}");
+            return false;
+        }
+        if let Err(e) = patch_ring_block(base + S4_RVA, S4_LEN, &S4_PRE, &p4) {
+            tracing::warn!("lf_ring: site 4 patch failed: {e}");
+            return false;
+        }
+    }
+    LF_RING_ACTIVE.store(true, Ordering::Release);
+    tracing::info!(
+        cap = LF_RING_CAP,
+        reach = REACH,
+        "subrender_order: installed 256-slot lock-free LPT work-stealing ring (RING_LOCK eliminated, LARP_LF_RING=0 disables)"
+    );
+    true
+}
 /// Cache-line-isolated packed ring state bitmask (replaces 3 separate atomics):
 /// - bit 0 (`FLAG_DIRTY_PUSH`): ring had a new task pushed since last `order_locked`.
 /// - bit 1 (`FLAG_HAD_UNREADY`): last `order_locked` saw an unready (`dep_sem` unmet) task.
@@ -680,8 +1061,14 @@ pub unsafe fn install(base: usize) -> bool {
     BASE.store(base, Relaxed);
     AFTER.store(stub, Relaxed);
     DEALT.store(stub_dealt, Relaxed);
+    let lf_active = lf_ring_enabled() && unsafe { install_lf_ring(base) };
     let mut run_hooked = false;
     for (site, target, before) in CALLS {
+        // When the 256-slot lock-free ring is active, workers pick the heaviest ready task
+        // directly in `lf_ring_pop_hook` — no `RING_LOCK` sorting in `MADE_CALL` / `AWAITED_CALL`!
+        if lf_active && (site == MADE_CALL || site == AWAITED_CALL) {
+            continue;
+        }
         // SAFETY: all 4 hooked call sites (`ROW`, `RUN`, `MADE`, `AWAITED`) are
         // verified integer-ABI function calls; thin `redirect_call_int` skips YMM spills.
         if let Err(e) = unsafe { callhook::redirect_call_int(base + site, base + target, before) } {
@@ -696,7 +1083,10 @@ pub unsafe fn install(base: usize) -> bool {
             run_hooked = true;
         }
     }
-    tracing::info!("the title's recording threads take a row's recording tasks longest first");
+    tracing::info!(
+        lf_ring = lf_active,
+        "the title's recording threads take a row's recording tasks longest first"
+    );
     run_hooked
 }
 
@@ -766,5 +1156,64 @@ mod tests {
         assert!(!ring_is_clean_sorted());
         RING_FLAGS.0.store(0, Relaxed);
         assert!(ring_is_clean_sorted());
+    }
+
+    #[test]
+    fn lf_ring_respects_lpt_reach_and_null_sentinels_under_contention() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Single-threaded ordering + reach test.
+        let ring = LfTaskRing::new();
+        for n in 0..10u32 {
+            ring.push(0x1000 + u64::from(n) * 48, 100 * n, n);
+        }
+        ring.push(0, 0, 0);
+        let mut order = Vec::new();
+        loop {
+            let t = ring.pop_with(4, |_| true);
+            if t == 0 {
+                break;
+            }
+            order.push(((t - 0x1000) / 48) as u32);
+        }
+        assert_eq!(order, [3, 2, 1, 0, 7, 6, 5, 4, 9, 8]);
+
+        // 2. Concurrent 8-worker MPMC/SPMC stress across 4 rows (200 tasks each).
+        let ring = Arc::new(LfTaskRing::new());
+        for _row in 0..4 {
+            let total = 200usize;
+            let seen: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect());
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let r = ring.clone();
+                let s = seen.clone();
+                handles.push(std::thread::spawn(move || {
+                    let mut popped = 0usize;
+                    loop {
+                        let t = r.pop_with(60, |_| true);
+                        if t == 0 {
+                            break;
+                        }
+                        let idx = ((t - 0x2000) / 48) as usize;
+                        s[idx].fetch_add(1, Ordering::Relaxed);
+                        popped += 1;
+                    }
+                    popped
+                }));
+            }
+            for n in 0..total {
+                ring.push(0x2000 + (n as u64) * 48, ((n * 37) % 5000) as u32, n as u32);
+            }
+            for _ in 0..8 {
+                ring.push(0, 0, 0);
+            }
+            let sum: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+            assert_eq!(sum, total);
+            for (i, c) in seen.iter().enumerate() {
+                assert_eq!(c.load(Ordering::Relaxed), 1, "task {i} seen count mismatch");
+            }
+        }
     }
 }
