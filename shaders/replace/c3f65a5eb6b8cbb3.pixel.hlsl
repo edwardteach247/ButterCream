@@ -136,7 +136,7 @@ void frag_main()
     uint _61 = _59 + 12u;
     uint _74 = asuint(asfloat(_27.Load<uint>((((_55 >> 5u) << 2u) >> 2u) * 4 + 0)));
     bool _78 = (_74 >> 31u) != 0u;
-    uint _92 = _78 ? (_74 << 4u) : asuint(asfloat(_31.Load<uint>(((min(_74, 2097151u) << 2u) >> 2u) * 4 + 0)));
+    uint _92 = _78 ? ((_74 << 4u) | ((_74 >> 26u) & 12u)) : asuint(asfloat(_31.Load<uint>(((min(_74, 2097151u) << 2u) >> 2u) * 4 + 0)));
     uint _93 = _61 + _92;
     uint _96 = min((_78 ? HEAP_VIEW_SLOT : _74), NULL_SLOT);
     uint _105 = asuint(asfloat(heap_bab(_96).Load<uint>((min(((_93 < _92) ? _61 : _93), 2147483584u) >> 2u) * 4 + 0)));
@@ -162,7 +162,7 @@ void frag_main()
     uint _199 = asuint(asfloat(_27.Load<uint>(((((_55 + 32u) >> 5u) << 2u) >> 2u) * 4 + 0)));
     bool _201 = (_199 >> 31u) != 0u;
     uint _204 = min((_201 ? HEAP_VIEW_SLOT : _199), NULL_SLOT);
-    uint _214 = _201 ? (_199 << 4u) : asuint(asfloat(_31.Load<uint>(((min(_199, 2097151u) << 2u) >> 2u) * 4 + 0)));
+    uint _214 = _201 ? ((_199 << 4u) | ((_199 >> 26u) & 12u)) : asuint(asfloat(_31.Load<uint>(((min(_199, 2097151u) << 2u) >> 2u) * 4 + 0)));
     uint _215 = 52u + _214;
     float _223 = asfloat(heap_bab(_204).Load<uint>((min(((_215 < _214) ? 52u : _215), 2147483584u) >> 2u) * 4 + 0));
     uint _227 = min((_169 + 16u), 2147483584u) >> 2u;

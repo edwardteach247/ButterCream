@@ -34,7 +34,7 @@ ByteAddressBuffer bc_open_raw_srv(uint table_base, uint byte_off, out uint base_
 {
     uint w = bc_table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : WaveReadLaneFirst(t_shifts.Load(min(w, BC_SHIFT_MAX_SLOT) << 2u));
+    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : WaveReadLaneFirst(t_shifts.Load(min(w, BC_SHIFT_MAX_SLOT) << 2u));
     return ResourceDescriptorHeap[min(hi ? HEAP_VIEW_SLOT : w, NULL_SLOT)];
 }
 

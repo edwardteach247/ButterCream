@@ -2018,26 +2018,46 @@ impl HostHeap {
         }
     }
 
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    /// Encodes a 4-byte aligned offset inside the fed graphics heap into a `BYTES_IN_HEAP`
+    /// payload: low 28 bits = 16-byte unit, bits 28..29 (`BYTES_PLACE`) = 4-byte sub-offset
+    /// (`0/4/8/12`) (`W8D-3` / `#6846`).
+    #[inline]
+    pub(crate) fn placed_units(at: u64) -> Option<u32> {
+        at.is_multiple_of(4)
+            .then(|| ((at / 16) as u32) | (((at % 16 / 4) as u32) << larp_shader::emit::BYTES_PLACE.trailing_zeros()))
+    }
+
+    #[inline]
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed};
         // (The end is stored last with Release: Acquire synchronizes `start`.)
         let end = self.heap_view.0[1].load(Acquire);
         if end != 0 {
             let start = self.heap_view.0[0].load(Relaxed);
-            return (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32);
+            return (address >= start && address + u64::from(size) <= end).then(|| address - start);
         }
         self.heap_view_init(address, size)
     }
 
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// Like [`Self::heap_view`], but accepts any 4-byte-aligned raw SRV inside the fed
+    /// graphics heap, packing bits 28..29 (`BYTES_PLACE`) for off-16 byte offsets (`W8D-3`).
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        Self::placed_units(at)
+    }
+
     #[cold]
     #[inline(never)]
-    fn heap_view_init(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_view_init(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
+            (address >= start && address + u64::from(size) <= end).then(|| address - start)
         };
         // (Tried and not made.)
         if range[0].load(Relaxed) == u64::MAX {

@@ -92,7 +92,7 @@ RawBuf open_raw_word(uint w)
     uint sh   = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2);
     RawBuf r;
     r.buf  = ResourceDescriptorHeap[idx];
-    r.base = isHi ? (w << 4) : sh;
+    r.base = isHi ? ((w << 4) | ((w >> 26u) & 12u)) : sh;
     return r;
 }
 

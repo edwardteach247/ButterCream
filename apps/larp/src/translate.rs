@@ -220,6 +220,11 @@ fn probe_adapter_for_offline(host: &Host) {
         larp_shader::emit::set_host_vendor(desc.VendorId);
         larp_shader::emit::set_host_nvidia(desc.VendorId == 0x10DE);
         larp_shader::emit::set_host_amd(desc.VendorId == 0x1002);
+        let is_rdna2 = (0x73A0..=0x73FF).contains(&desc.DeviceId)
+            || (0x7420..=0x743F).contains(&desc.DeviceId);
+        larp_shader::emit::set_host_rdna2(
+            desc.VendorId == 0x1002 && !larp_shader::emit::on_wine() && is_rdna2,
+        );
     }
     let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: plain D3D12 options1 query.
@@ -271,6 +276,18 @@ pub fn run(
     // `LARP_HOST_MAX_WAVE=32`: explicit env override wins over probed wave width.
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
+    }
+    if let Some(v) = std::env::var("LARP_HOST_AMD").ok() {
+        let s = v.trim();
+        larp_shader::emit::set_host_amd(
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true"),
+        );
+    }
+    if let Some(v) = std::env::var("LARP_HOST_RDNA2").ok() {
+        let s = v.trim();
+        larp_shader::emit::set_host_rdna2(
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true"),
+        );
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {

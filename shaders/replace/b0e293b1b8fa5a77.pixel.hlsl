@@ -60,7 +60,7 @@ ByteAddressBuffer open_raw_at(uint tab4, uint word_off4, out uint base_off)
     uint w = table_word_at(tab4, word_off4);
     bool hi = (w >> 31u) != 0u;
     uint shift = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
-    base_off = hi ? (w << 4u) : shift;
+    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : shift;
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;

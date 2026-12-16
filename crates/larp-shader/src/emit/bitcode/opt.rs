@@ -4836,6 +4836,9 @@ impl Module {
             let n = self.low_ones_width(bits)?;
             return (self.unsigned_max(n, 32, 6) <= 31).then_some(n);
         }
+        if self.keep_first_lane {
+            return None;
+        }
         let x = self
             .unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118)
             .or_else(|| {
@@ -19052,7 +19055,7 @@ mod pr3145_tests {
 
         s.m.set_keep_first_lane(true);
         s.m.set_keep_non_uniform(true);
-        s.m.optimise(DEAD | FOLD);
+        s.m.optimise(ALL);
 
         // `pos` is provably nonzero finite so `eq0` folds to false and `guard` folds to `prod`!
         assert!(s.m.is_provably_nonzero_finite_f32(pos));

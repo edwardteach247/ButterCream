@@ -113,7 +113,7 @@ RawBuf open_raw(uint tab, uint off)
 {
     int slot = asint(table_slot(tab, off));
     uint idx = (slot < 0) ? HEAP_VIEW_SLOT : min(asuint(slot), NULL_VIEW_SLOT);
-    uint sh  = (slot < 0) ? (asuint(slot) << 4)
+    uint sh  = (slot < 0) ? ((asuint(slot) << 4) | ((asuint(slot) >> 26u) & 12u))
                           : t_shifts.Load(min(asuint(slot), SHIFT_MAX_SLOT) << 2);
     RawBuf r;
     r.buf  = ResourceDescriptorHeap[idx];
