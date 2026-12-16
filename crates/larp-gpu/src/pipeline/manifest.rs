@@ -447,6 +447,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORK_GRAPHS",
     "LARP_REFLECTION_RATES",
     "LARP_FG_NOTICE",
+    "LARP_DXCACHE_WARM",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[

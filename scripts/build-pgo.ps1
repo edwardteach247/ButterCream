@@ -17,7 +17,7 @@
 param(
     [string]$PgoDir = 'C:\projects\GTAVI CL\runs\buttercreme-fullnative\pgo-data',
     [string]$TrainOutRoot = 'C:\projects\GTAVI CL\runs\buttercreme-fullnative\pgo-train-runs',
-    [string]$CacheDir = 'C:\projects\GTAVI CL\runs\fullnative-cache-highfps5',
+    [string]$CacheDir = $(Join-Path $env:LOCALAPPDATA 'larp\cache'),
     [string]$WarmMode = 'used_only',
     [switch]$SkipTrain,
     [switch]$AlsoBuildDiag,
@@ -67,6 +67,13 @@ try {
 
         $profPat = Join-Path $PgoDir 'larp-train-%p-%m.profraw'
         $benchScript = Join-Path $repoRoot 'scripts\bench\buttercreme-bench.ps1'
+
+        Write-Host "[build-pgo] Ensuring warm PSO cache in '$CacheDir' before training..."
+        $prevCacheDir = [Environment]::GetEnvironmentVariable('LARP_CACHE_DIR', 'Process')
+        $env:LARP_CACHE_DIR = $CacheDir
+        & (Join-Path $repoRoot 'target\release\larp.exe') precompile --used-only --if-needed --progress
+        [Environment]::SetEnvironmentVariable('LARP_CACHE_DIR', $prevCacheDir, 'Process')
+        if ($LASTEXITCODE -ne 0) { throw "PGO precompile --if-needed failed (exit $LASTEXITCODE)." }
 
         Write-Host '[build-pgo] Training 1/2: tour-explosion maxfps (144 Hz)...'
         & $benchScript -Tour explosion -Profile release -Mode maxfps -Cycle 0 -Label pgo-train-explosion-maxfps144 -OutRoot $TrainOutRoot -ExtraEnv @{

@@ -216,6 +216,8 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
     let target = (enter + leave) / 2;
     let mut band = Band::Normal;
     let mut last_pass: Option<Instant> = None;
+    let mut dc_retrim_after: Option<Instant> = None;
+    let mut dc_slow_until: Option<Instant> = None;
     let mut low_gain_streak = 0u32;
     let mut give_back_off = false;
 
@@ -259,13 +261,33 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         let mut released = 0u64;
         let (mut dc_ms, mut heap_ms, mut wc_ms, mut spill_ms) = (0u128, 0u128, 0u128, 0u128);
 
-        // 1. Driver shader-cache working set (strictly time-budgeted in 4 MiB slices
-        //    so `WorkingSetMutex` never stalls mid-gameplay; re-sweeps trimmed views only in Red).
-        if free < target && t0.elapsed() < pass_budget {
+        // 1. Driver shader-cache working set (strictly time-budgeted in 1 MiB slices
+        //    so `WorkingSetMutex` never stalls mid-gameplay; re-sweeps trimmed views
+        //    under Red only when outside the productive/latency cooldown, and pauses
+        //    further trim_now calls for 120s whenever any call exceeds 100 ms).
+        let now_dc = Instant::now();
+        if free < target
+            && t0.elapsed() < pass_budget
+            && dc_slow_until.is_none_or(|until| now_dc >= until)
+        {
+            let include_done = band == Band::Red
+                && dc_retrim_after.is_none_or(|at| now_dc >= at);
             let s = Instant::now();
             let rem = pass_budget.saturating_sub(t0.elapsed());
-            released += crate::drivercache::trim_now(rem, band == Band::Red);
+            let dc_bytes = crate::drivercache::trim_now(rem, include_done);
+            released += dc_bytes;
             dc_ms = s.elapsed().as_millis();
+            if dc_ms >= 100 {
+                dc_slow_until = Some(Instant::now() + Duration::from_secs(120));
+            }
+            if include_done {
+                let wait = if dc_ms >= 100 || dc_bytes < MIN_PRODUCTIVE_BYTES {
+                    Duration::from_secs(120)
+                } else {
+                    Duration::from_secs(45)
+                };
+                dc_retrim_after = Some(Instant::now() + wait);
+            }
         }
         // 2. Process heap optimization: only under true imminent OOM (`Red` & `< 768 MiB` free),
         //    auto-disabled after the first slow heap (`> 10 ms`) because `HeapOptimizeResources`
