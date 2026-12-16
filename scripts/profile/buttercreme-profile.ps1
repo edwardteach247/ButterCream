@@ -51,6 +51,7 @@ param(
     [int]$CaptureAfterFrames = 90,
     [switch]$TracyFine,
     [switch]$WddmMemTrace,
+    [switch]$ResolveSymbols,
     [switch]$SkipZip,
     [switch]$Build,
     [string]$GameDir = "",
@@ -925,9 +926,10 @@ try {
             "--duration=$DurationSeconds",
             "--kill=true",
             "--trace=wddm",
+            "--wddm-backtraces=false",
             "--sample=process-tree",
-            "--cpuctxsw=process-tree",
-            "--resolve-symbols=true",
+            "--cpuctxsw=$(if ($ResolveSymbols) { 'process-tree' } else { 'none' })",
+            "--resolve-symbols=$(if ($ResolveSymbols) { 'true' } else { 'false' })",
             "--gpu-metrics-devices=all",
             "--gpu-metrics-frequency=1000"
         )

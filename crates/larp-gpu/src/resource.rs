@@ -1492,6 +1492,14 @@ pub(crate) struct HostTexture {
     /// render-target pixels may inherit stale VRAM from aliased siblings unless
     /// cleared on `LAYOUT_UNDEFINED` / `DISCARD` acquisition (`crate::barriers`).
     aliased: bool,
+    /// True when this aliased UAV-only texture was promoted with
+    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3`) so
+    /// `barriers::texture_aliased` routes it through `taken()` (skipping
+    /// `Kept`/`Written` while fast-clearing `Cleared`).
+    promoted_rt: bool,
+    /// Lazily pre-baked persistent CPU RTV handles for full-slice aliased
+    /// zero-clears (`V3-4.3`), eliminating per-discard `CreateRenderTargetView`.
+    aliased_rtvs: std::sync::OnceLock<Option<crate::barriers::PrebakedRtvs>>,
     /// Set once when `crate::vrs` downsamples this texture as a VRS rate image
     /// so `HostList::uses` only bumps `write_epoch` on actual VRS sources (0 RMW
     /// overhead on non-VRS textures; Atlas Loom C57).
@@ -2090,6 +2098,7 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
     host.aliased = aliased;
+    host.promoted_rt = aliased && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2444,6 +2453,8 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             aliased: false,
+            promoted_rt: false,
+            aliased_rtvs: std::sync::OnceLock::new(),
             vrs_watched: std::sync::atomic::AtomicBool::new(false),
             write_epoch: std::sync::atomic::AtomicU64::new(0),
             rest: None,
@@ -2574,6 +2585,19 @@ impl HostTexture {
     #[inline]
     pub(crate) fn aliased_rt(&self) -> bool {
         self.aliased && (self.flags & 1) != 0
+    }
+
+    /// Whether `ALLOW_RENDER_TARGET` was added solely by `#6604` / `V3-4.3`
+    /// alias-pool UAV promotion (not requested by the title).
+    #[inline]
+    pub(crate) fn promoted_rt(&self) -> bool {
+        self.promoted_rt
+    }
+
+    /// Persistent pre-baked full-slice CPU RTV handles for aliased zero-clears.
+    #[inline]
+    pub(crate) fn aliased_rtvs(&self) -> &std::sync::OnceLock<Option<crate::barriers::PrebakedRtvs>> {
+        &self.aliased_rtvs
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -2932,6 +2956,21 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     d
 }
 
+/// Adds `ALLOW_RENDER_TARGET` to a pooled UAV texture when `rule` allows
+/// (`#6604` / `V3-4.3`) so both `poolheap::member` (`create_at_address`) and
+/// `host_texture` agree on resource flags (`poolheap::same`).
+fn clearable_desc_with(mut d: ResourceDesc, rule: impl Fn(u32, u32, u32) -> bool) -> ResourceDesc {
+    const TARGET: u32 = 1;
+    if rule(d.flags, d.format, d.sample_count) {
+        d.flags |= TARGET;
+    }
+    d
+}
+
+fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
+    clearable_desc_with(d, crate::barriers::clearable)
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -3029,8 +3068,29 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let aliased_pool = std::cell::Cell::new(false);
+    // `#6604` / `V3-4.3`: promote clearable single-sample UAV alias-pool members with
+    // `ALLOW_RENDER_TARGET` matching `create_at_address` so discards use hardware
+    // `ClearRenderTargetView` instead of DMA `copy_zeros`. Non-pool/fallback textures
+    // keep the unmodified `plain` / `desc1` / `clear_value`.
+    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let pool_plain = if flagged {
+        D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0),
+            ..plain
+        }
+    } else {
+        plain
+    };
+    let pool_desc1 = D3D12_RESOURCE_DESC1 { Flags: pool_plain.Flags, ..desc1 };
+    // Provide an optimized `[0,0,0,0]` clear value for non-typeless promoted UAVs so
+    // the GPU executes metadata-only fast clears; D3D12 mandates NULL for typeless formats.
+    let pool_clear = if flagged && clear_value.is_none() && !crate::barriers::typeless_format(d.format) {
+        Some([d.format, 0, 0, 0, 0])
+    } else {
+        clear_value
+    };
     let in_pool = if at != 0 {
-        crate::poolheap::texture(at, &plain)
+        crate::poolheap::texture(at, &pool_plain)
             .or_else(|| crate::poolheap::shared_depth::texture(at, &plain))
     } else {
         None
@@ -3047,9 +3107,9 @@ fn host_texture(
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
+                    &pool_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    pool_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
                 )
@@ -3568,7 +3628,9 @@ pub(crate) extern "system" fn create_at_address(
                 None,
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            // Match `host_texture`'s `#6604` / `V3-4.3` promoted RT flag so the
+            // pool layout and placed resource agree (`poolheap::same`).
+            let d = clearable_desc(host_desc(&desc));
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -4647,5 +4709,44 @@ mod copyable_footprints_tests {
         assert_eq!(wrap_layouts, [NO_FOOTPRINT; 2]);
         assert_eq!(wrap_rows, [u32::MAX; 2]);
         assert_eq!(wrap_row_sizes, [u64::MAX; 2]);
+    }
+}
+
+#[cfg(test)]
+mod clearable_desc_tests {
+    use super::*;
+
+    fn desc(flags: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 160,
+            height: 90,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 26,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        }
+    }
+
+    #[test]
+    fn the_flag_is_added_only_where_the_rule_takes_the_texture() {
+        const TARGET: u32 = 1;
+        const UNORDERED: u32 = 4;
+        let taken = clearable_desc_with(desc(UNORDERED), |_, _, _| true);
+        assert_eq!(taken.flags, TARGET | UNORDERED);
+        let expected = ResourceDesc { flags: TARGET | UNORDERED, ..desc(UNORDERED) };
+        assert_eq!(format!("{taken:?}"), format!("{expected:?}"));
+        let left = clearable_desc_with(desc(UNORDERED), |_, _, _| false);
+        assert_eq!(format!("{left:?}"), format!("{:?}", desc(UNORDERED)));
+        let seen = std::cell::Cell::new(None);
+        clearable_desc_with(desc(UNORDERED), |flags, format, samples| {
+            seen.set(Some((flags, format, samples)));
+            false
+        });
+        assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
     }
 }

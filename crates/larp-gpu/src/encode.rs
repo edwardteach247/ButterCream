@@ -38,7 +38,7 @@ use crate::object::This;
 // stay unbroken while heavy barrier/dispatch runs never create 7-54 ms tail chunks.
 const DEFAULT_THRESHOLD: u32 = 256;
 const DEFAULT_CHUNK_DRAWS: u32 = 512;
-const DEFAULT_CHUNK_WEIGHT: u32 = 512;
+const DEFAULT_CHUNK_WEIGHT: u32 = 1152;
 const MAX_RECYCLED_CHUNKS: usize = 32;
 
 struct Config {
