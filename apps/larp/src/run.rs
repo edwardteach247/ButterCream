@@ -420,6 +420,8 @@ pub fn run(
                 crate::subrender::wait_semaphores_info(),
             );
         }
+        #[cfg(target_arch = "x86_64")]
+        let _ = crate::p78_parallel::install(&hash, image.base());
     }
     let late = LateDlls {
         host: resolver.host.clone(),

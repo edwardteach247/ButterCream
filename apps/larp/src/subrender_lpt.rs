@@ -908,7 +908,7 @@ static P78_PROF_BUILD_B_US: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_BUILD_A_CALLS: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_BUILD_B_CALLS: AtomicU64 = AtomicU64::new(0);
 
-fn p78_profile_enabled() -> bool {
+pub(crate) fn p78_profile_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         matches!(
@@ -918,19 +918,76 @@ fn p78_profile_enabled() -> bool {
     })
 }
 
+pub(crate) fn record_p78_3261fd0_profile(bidx: usize, dt_us: u32) {
+    if !p78_profile_enabled() {
+        return;
+    }
+    P78_PROF_BUCKETS_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    P78_PROF_3261FD0_US.fetch_add(u64::from(dt_us), Ordering::Relaxed);
+    P78_PROF_BUCKET_US[bidx.min(3)].fetch_add(u64::from(dt_us), Ordering::Relaxed);
+}
+
 extern "system" fn p78_prof_3261fd0(bucket: usize) -> u64 {
-    let t0 = crate::subrender_order::rdtsc_now();
     let base = LPT_BASE.load(Ordering::Relaxed);
+    let arr_base = base + 0x0840_A500;
+    let bidx = if bucket >= arr_base {
+        ((bucket - arr_base) / 0x460).min(3)
+    } else {
+        3
+    };
+    let (n0, n1, pre_d918, pre_dc54, pre_647a, pre_647c, pre_647e, pre_d894, pre_634c) = unsafe {
+        (
+            ((bucket + 0x9c) as *const u32).read(),
+            ((bucket + 0xac) as *const u32).read(),
+            ((base + 0x0840_D918) as *const u16).read(),
+            ((base + 0x0840_DC54) as *const u32).read(),
+            ((base + 0x0840_647A) as *const u16).read(),
+            ((base + 0x0840_647C) as *const u16).read(),
+            ((base + 0x0840_647E) as *const u16).read(),
+            ((base + 0x0840_D894) as *const u32).read(),
+            ((base + 0x0840_634C) as *const u32).read(),
+        )
+    };
+    let t0 = crate::subrender_order::rdtsc_now();
     let f: extern "system" fn(usize) -> u64 =
         unsafe { std::mem::transmute(base + 0x0326_1FD0) };
     let r = f(bucket);
     let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
     P78_PROF_BUCKETS_ACTIVE.fetch_add(1, Ordering::Relaxed);
     P78_PROF_3261FD0_US.fetch_add(u64::from(dt), Ordering::Relaxed);
-    let arr_base = base + 0x0840_A500;
-    if bucket >= arr_base {
-        let bidx = ((bucket - arr_base) / 0x460).min(3);
-        P78_PROF_BUCKET_US[bidx].fetch_add(u64::from(dt), Ordering::Relaxed);
+    P78_PROF_BUCKET_US[bidx].fetch_add(u64::from(dt), Ordering::Relaxed);
+    if bidx == 0 {
+        static B0_CALLS: AtomicU64 = AtomicU64::new(0);
+        let c = B0_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if c % 120 == 0 {
+            let (out_inst, post_d918, post_dc54, post_647a, post_647c, post_647e, post_d894, post_634c) = unsafe {
+                (
+                    ((bucket + 0x24) as *const u32).read(),
+                    ((base + 0x0840_D918) as *const u16).read(),
+                    ((base + 0x0840_DC54) as *const u32).read(),
+                    ((base + 0x0840_647A) as *const u16).read(),
+                    ((base + 0x0840_647C) as *const u16).read(),
+                    ((base + 0x0840_647E) as *const u16).read(),
+                    ((base + 0x0840_D894) as *const u32).read(),
+                    ((base + 0x0840_634C) as *const u32).read(),
+                )
+            };
+            tracing::info!(
+                c,
+                dt_us = dt,
+                n0,
+                n1,
+                out_inst,
+                d_d918 = post_d918.wrapping_sub(pre_d918),
+                d_dc54 = post_dc54.wrapping_sub(pre_dc54),
+                d_647a = post_647a.wrapping_sub(pre_647a),
+                d_647c = post_647c.wrapping_sub(pre_647c),
+                d_647e = post_647e.wrapping_sub(pre_647e),
+                d_d894 = post_d894.wrapping_sub(pre_d894),
+                d_634c = post_634c.wrapping_sub(pre_634c),
+                "p78 b0 anatomy (LARP_P78_PROFILE=1)"
+            );
+        }
     }
     r
 }
@@ -2301,7 +2358,17 @@ pub fn install(blake3_hex: &str, base: usize, threads: usize, order_active: bool
             const P78_3261FD0_OLD: [u8; 5] = [0xE8, 0x15, 0x25, 0xB7, 0x01];
             const P78_BUILD_A_OLD: [u8; 5] = [0xE8, 0xD1, 0xEC, 0xB6, 0x01];
             const P78_BUILD_B_OLD: [u8; 5] = [0xE8, 0x90, 0xEB, 0xB6, 0x01];
-            if p78_profile_enabled() {
+            let p78_par = {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                {
+                    crate::p78_parallel::enabled()
+                }
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                {
+                    false
+                }
+            };
+            if p78_profile_enabled() && !p78_par {
                 let _ = larp_loader::call_site(
                     base + 0x016E_FAB6,
                     &P78_3261FD0_OLD,
