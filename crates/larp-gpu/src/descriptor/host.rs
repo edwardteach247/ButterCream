@@ -8,13 +8,24 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
+use crate::shadow::{BufferFailure, Shadow};
+
+/// `W9D-3` (`04-jaxe 0d0dc76`, adapted to ButterCreme's fused `SLOT_META` `t255`
+/// ABI): bit 26 (`larp_shader::emit::VIEW_CONSTANT`) marks CBV slots in the
+/// stride/meta table without colliding with `VIEW_STRIDE_BITS` (`0..26`),
+/// `VIEW_SHIFT_MASK` (`27..28`), `VIEW_STRUCTURE` (`29`), `VIEW_SIGNED` (`30`),
+/// or `VIEW_INTEGER` (`31`).
+pub(crate) const SLOT_STRIDE_CBV: u32 = larp_shader::emit::VIEW_CONSTANT;
 
 const MADE_STRIPES: usize = 1024;
 const KEPT_STRIPES: usize = 256;
@@ -34,13 +45,323 @@ const fn made_stripe(index: u32) -> usize {
 }
 
 #[repr(align(64))]
-struct MadeStripe(Mutex<()>);
+struct KeptStripe(Mutex<()>);
+
+/// Only live buffer slots need a shadow (`W9A-6` / `02-larpcity #6873`). Store it
+/// under the same stripe as the slot's record key, including slots first mirrored
+/// outside a pass.
+#[repr(align(64))]
+struct MadeStripe<T = Shadow>(Mutex<Installed<T>>);
+
+struct Installed<T> {
+    shown: crate::host::FastMap<u32, Arc<T>>,
+    // A weak identity prevents address reuse without pinning a refused heap.
+    refused: crate::host::FastMap<u32, (u64, Weak<T>)>,
+}
+
+impl<T> Default for Installed<T> {
+    fn default() -> Self {
+        Self { shown: Default::default(), refused: Default::default() }
+    }
+}
+
+impl<T> Installed<T> {
+    fn refused(&mut self, index: u32, key: u64, wanted: Option<*const T>) -> bool {
+        let Some((record, backing)) = self.refused.get(&index) else {
+            return false;
+        };
+        if *record == key && wanted == Some(backing.as_ptr()) && backing.strong_count() != 0 {
+            return true;
+        }
+        self.refused.remove(&index);
+        false
+    }
+
+    fn current(&mut self, index: u32, key: u64, wanted: Option<&Arc<T>>) -> bool {
+        let wanted = wanted.map(Arc::as_ptr);
+        self.refused(index, key, wanted) || self.shown.get(&index).map(Arc::as_ptr) == wanted
+    }
+}
+
+// A hint only. The pending map is published and drained under its mutex.
+// Clear before draining so a concurrent enqueue always gets another turn.
+static HAS_PENDING_REBINDS: AtomicBool = AtomicBool::new(false);
+
+/// Settle before taking any heap or stripe lock (`W9A-6` / `02-larpcity #6873`).
+/// Empty submissions leave the request for the next batch, which can refresh new copies.
+pub(crate) fn handoff(settle: impl FnOnce(), drain: impl FnOnce()) {
+    handoff_if(&HAS_PENDING_REBINDS, settle, drain);
+}
+
+fn handoff_if(pending: &AtomicBool, settle: impl FnOnce(), drain: impl FnOnce()) {
+    if pending.load(Relaxed) {
+        pending.store(false, Relaxed);
+        settle();
+        drain();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    key: u64,
+    watch: BufferWatch,
+}
+
+/// One outstanding refresh per slot. A newer swap supersedes the older one:
+/// even a list recorded before both swaps can only see the last descriptor.
+struct Swap<T> {
+    generation: u64,
+    shadow: Arc<T>,
+    read: (u64, u64),
+}
+
+/// Checked submission-time reads as `(installed copy, title address, bytes)`.
+pub(crate) type Refreshes<T = Shadow> = Vec<(Arc<T>, u64, u64)>;
+
+struct Access<T> {
+    lists: usize,
+    replacing: bool,
+    readers: BTreeMap<u64, usize>,
+    swaps: BTreeMap<u32, Swap<T>>,
+}
+
+struct BufferUsers<T = Shadow> {
+    state: Mutex<Access<T>>,
+    ready: Condvar,
+    pending_rebinds: Mutex<BTreeMap<u32, Pending>>,
+    swap_gen: AtomicU64,
+    live_swaps: AtomicBool,
+    #[cfg(test)]
+    write_state_locks: AtomicU64,
+}
+
+impl<T> Default for BufferUsers<T> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(Access {
+                lists: 0,
+                replacing: false,
+                readers: BTreeMap::new(),
+                swaps: BTreeMap::new(),
+            }),
+            ready: Condvar::new(),
+            pending_rebinds: Mutex::default(),
+            swap_gen: AtomicU64::new(0),
+            live_swaps: AtomicBool::new(false),
+            #[cfg(test)]
+            write_state_locks: AtomicU64::new(0),
+        }
+    }
+}
+
+/// A list keeps its original generation until reset, including repeat submissions.
+pub(crate) struct BufferRead<T = Shadow> {
+    users: Arc<BufferUsers<T>>,
+    generation: u64,
+}
+
+struct Replacement<'a, T>(&'a BufferUsers<T>);
+
+enum Selection<'a, T> {
+    Keep { shadow: Option<Arc<T>>, retry: bool },
+    Replace(Replacement<'a, T>, Option<Arc<T>>),
+}
+
+impl<T> BufferUsers<T> {
+    fn read(self: &Arc<Self>) -> BufferRead<T> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.ready.wait_while(state, |s| s.replacing).unwrap_or_else(|e| e.into_inner());
+        let generation = self.swap_gen.load(Relaxed);
+        *state.readers.entry(generation).or_default() += 1;
+        state.lists += 1;
+        BufferRead { users: self.clone(), generation }
+    }
+
+    fn select<'a>(&'a self, installed: Option<&Arc<T>>, wanted: Option<Arc<T>>) -> Selection<'a, T> {
+        let changed = installed.map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr);
+        if changed && let Some(permit) = self.try_replace(1) {
+            return Selection::Replace(permit, wanted);
+        }
+        Selection::Keep { shadow: installed.cloned(), retry: changed }
+    }
+
+    fn try_replace(&self, own_reads: usize) -> Option<Replacement<'_, T>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.lists != own_reads || state.replacing {
+            return None;
+        }
+        state.replacing = true;
+        Some(Replacement(self))
+    }
+
+    fn queue(&self, index: u32, pending: Pending, flag: &AtomicBool) {
+        let mut queued = self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner());
+        if queued.insert(index, pending).is_some() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::REBIND_QUEUED, 1);
+        flag.store(true, Relaxed);
+    }
+
+    fn pick(
+        &self,
+        installed: &mut Installed<T>,
+        index: u32,
+        pending: Pending,
+        wanted: Option<Arc<T>>,
+        flag: &AtomicBool,
+    ) -> Selection<'_, T> {
+        if installed.refused(index, pending.key, wanted.as_ref().map(Arc::as_ptr)) {
+            return Selection::Keep { shadow: None, retry: false };
+        }
+        let selection = self.select(installed.shown.get(&index), wanted);
+        if matches!(selection, Selection::Keep { retry: true, .. }) {
+            self.queue(index, pending, flag);
+        }
+        selection
+    }
+
+    fn pending(&self) -> BTreeMap<u32, Pending> {
+        let pending = std::mem::take(&mut *self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(feature = "diagnostics")]
+        drawstat::add(drawstat::REBIND_DRAINED, pending.len() as u64);
+        pending
+    }
+
+    fn has_swaps(&self) -> bool {
+        self.live_swaps.load(Acquire)
+    }
+
+    fn note_swaps(&self, state: &Access<T>) {
+        self.live_swaps.store(!state.swaps.is_empty(), Release);
+    }
+
+    fn publish(
+        &self,
+        installed: &mut Installed<T>,
+        index: u32,
+        shown: Option<Arc<T>>,
+        batch: Option<&mut Refreshes<T>>,
+        read: Option<(u64, u64)>,
+    ) {
+        installed.refused.remove(&index);
+        let old = match shown {
+            Some(shadow) => installed.shown.insert(index, shadow),
+            None => installed.shown.remove(&index),
+        };
+        let Some(batch) = batch else {
+            if old.is_some() && self.has_swaps() {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(test)]
+                self.write_state_locks.fetch_add(1, Relaxed);
+                state.swaps.remove(&index);
+                self.note_swaps(&state);
+            }
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self.swap_gen.fetch_add(1, Relaxed) + 1;
+        state.swaps.remove(&index);
+        if let (Some(shadow), Some(read)) = (installed.shown.get(&index), read) {
+            batch.push((shadow.clone(), read.0, read.1));
+            if state.lists != 0 {
+                state.swaps.insert(index, Swap { generation, shadow: shadow.clone(), read });
+            }
+        }
+        self.note_swaps(&state);
+    }
+}
+
+impl<T> BufferRead<T> {
+    /// Append the slots swapped after this recording sampled the heap.
+    pub(crate) fn refreshes(&self, out: &mut Refreshes<T>) {
+        if self.generation == self.users.swap_gen.load(Relaxed) || !self.users.has_swaps() {
+            return;
+        }
+        let state = self.users.state.lock().unwrap_or_else(|e| e.into_inner());
+        for swap in state.swaps.values().filter(|s| s.generation > self.generation) {
+            out.push((swap.shadow.clone(), swap.read.0, swap.read.1));
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(drawstat::SWAP_REPLAYED, 1);
+        }
+    }
+}
+
+impl<T> Drop for Replacement<'_, T> {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).replacing = false;
+        self.0.ready.notify_all();
+    }
+}
+
+impl<T> Drop for BufferRead<T> {
+    fn drop(&mut self) {
+        let mut state = self.users.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lists -= 1;
+        if let Some(count) = state.readers.get_mut(&self.generation) {
+            *count -= 1;
+            if *count == 0 {
+                state.readers.remove(&self.generation);
+                let oldest = state.readers.keys().next().copied().unwrap_or(u64::MAX);
+                state.swaps.retain(|_, swap| swap.generation > oldest);
+                self.users.note_swaps(&state);
+            }
+        }
+    }
+}
+
+impl Pending {
+    // Use the ordinary placed-buffer maker without dereferencing a title
+    // object that may already have been released. Its descriptor words are
+    // identical, and the address and width came from the same record.
+    fn for_submit(self, view: View) -> Option<View> {
+        let unordered = matches!(view, View::Unordered(..));
+        let words = match view {
+            View::Placed(_, resource, _) if resource[0] == 1 => return Some(view),
+            View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words)) => words,
+            _ => return None,
+        };
+        let (base, width) = self.watch.extent?;
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        resource[4] = width as u32;
+        resource[5] = (width >> 32) as u32;
+        let mut desc = [0; 16];
+        desc[..10].copy_from_slice(&words);
+        desc[10] = base as u32;
+        desc[11] = (base >> 32) as u32;
+        Some(View::Placed(unordered, resource, desc))
+    }
+}
+
+/// Only issued on a list's first use of this heap, before its first indexed draw.
+pub(crate) struct BufferPass<'a>(&'a HostHeap);
+
+impl BufferPass<'_> {
+    /// The record, installed shadow and decision to retry are one observation.
+    #[allow(dead_code)]
+    pub(crate) fn pick_buffer(&self, index: u32, handle: u64) -> (Option<View>, BufferPick) {
+        self.0.pick_buffer_slot(index, handle)
+    }
+}
+
+/// What the title slot actually shows, sampled under its making stripe.
+/// A null descriptor has no shadow even if the lookup found a resource.
+#[derive(Default)]
+pub(crate) struct BufferPick {
+    pub(crate) shadow: Option<Arc<Shadow>>,
+    pub(crate) watch: Option<BufferWatch>,
+    pub(crate) entry: Option<u32>,
+    pub(crate) retry: bool,
+    pub(crate) held: bool,
+}
 
 /// Striped storage for per-slot retained host resources (`0..kept_end`).
 /// Eliminates the per-slot `Mutex` overhead (16 B -> 8 B per slot) and omits
 /// the `STAGED` region managed separately by `descriptor::stage`.
 struct KeptSlots {
-    locks: Box<[MadeStripe]>,
+    locks: Box<[KeptStripe]>,
     slots: Box<[std::cell::UnsafeCell<Option<ID3D12Resource>>]>,
     /// Lock-free mirror of each slot's raw COM pointer (`0` when `None`),
     /// written under `locks[kept_stripe(idx)]`, letting `keep_shown` /
@@ -59,7 +380,7 @@ unsafe impl Sync for KeptSlots {}
 impl KeptSlots {
     fn new(len: usize) -> Self {
         Self {
-            locks: (0..KEPT_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            locks: (0..KEPT_STRIPES).map(|_| KeptStripe(Mutex::new(()))).collect(),
             slots: (0..len).map(|_| std::cell::UnsafeCell::new(None)).collect(),
             raw_ptrs: (0..len).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             present: (0..len.div_ceil(64))
@@ -557,7 +878,8 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: KeptSlots,
+    kept: Arc<KeptSlots>,
+    buffer_users: Arc<BufferUsers>,
     /// Where the search for free dynamic slots starts, which are taken
     /// (2-level 64-bit bitmap, L1-resident), and an O(1) free stack of 16-slot runs.
     next: Mutex<(u32, SlotBitmap, Vec<u32>)>,
@@ -641,12 +963,24 @@ pub(crate) enum By {
 }
 
 /// Whether a making of a title slot takes the slot's record for changed
-/// (`02-larpcity #6070`).
-#[derive(Clone, Copy)]
-enum Again<'a> {
+/// (`02-larpcity #6070`, `#6873`).
+enum Again<'a, T = Shadow> {
     No,
     Yes,
-    Placed(&'a [usize]),
+    /// Mirror and check the backing even when the record did not change.
+    Pick(&'a mut BufferPick),
+    /// An unchanged record whose previous backing was in flight.
+    Rebind(Pending, &'a mut Refreshes<T>),
+    Placed(&'a [usize], &'a mut Refreshes<T>),
+}
+
+impl<'a, T> Again<'a, T> {
+    fn batch(self, by: By) -> Option<&'a mut Refreshes<T>> {
+        match (by, self) {
+            (By::Drain, Self::Placed(_, batch) | Self::Rebind(_, batch)) => Some(batch),
+            _ => None,
+        }
+    }
 }
 
 /// Whether a slot made from `view` (unchanged since) still shows what `view`
@@ -734,7 +1068,7 @@ fn view_stride_and_kind_from_elements(stride: u32, raw: bool, format: u32) -> u3
 #[inline]
 fn view_stride_and_kind(view: &View) -> Option<u32> {
     if matches!(view, View::Constant(..)) {
-        return Some(larp_shader::emit::VIEW_CONSTANT);
+        return Some(SLOT_STRIDE_CBV);
     }
     let (stride, raw, format) = view_elements(view)?;
     Some(view_stride_and_kind_from_elements(stride, raw, format))
@@ -1182,7 +1516,7 @@ impl HostHeap {
             slot_table_ring_bound: std::sync::atomic::AtomicBool::new(false),
             slot_table_ring_mu: Mutex::new(()),
             heap_view: Default::default(),
-            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
+            made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::default())).collect(),
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
@@ -1195,7 +1529,8 @@ impl HostHeap {
             sweep_kind: (0..if super::keptsweep::on() && !sampler { count as usize } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
                 .collect(),
-            kept: KeptSlots::new(kept_end as usize),
+            kept: Arc::new(KeptSlots::new(kept_end as usize)),
+            buffer_users: Arc::default(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1460,7 +1795,11 @@ pub(crate) mod drawstat {
     pub(crate) const UNORDERED_DECLARED: usize = 74;
     pub(crate) const RESOLVED_FED: usize = 75;
     pub(crate) const TEXTURE_KEPT: usize = 76;
-    const N: usize = 77;
+    pub(super) const REBIND_QUEUED: usize = 77;
+    pub(super) const REBIND_DRAINED: usize = 78;
+    pub(super) const REBIND_REFUSED: usize = 79;
+    pub(super) const SWAP_REPLAYED: usize = 80;
+    const N: usize = SWAP_REPLAYED + 1;
 
     static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
     /// The fewest dynamic slots free after some were taken (`u64::MAX`:
@@ -1510,7 +1849,7 @@ pub(crate) mod drawstat {
     }
 
     /// The thread's counts into the totals.
-    fn flush() {
+    pub(crate) fn flush() {
         BASE.get_or_init(|| (std::time::Instant::now(), ticks()));
         LOCAL.with(|l| {
             for (cell, total) in l.iter().zip(&TOTAL) {
@@ -1532,7 +1871,7 @@ pub(crate) mod drawstat {
         });
         let ms = |i: usize| v[i] * per_tick;
         tracing::debug!(
-            "  views for draws per frame, all recording threads: {:.0} binds' tables {:.1} ms; {:.0} entries looked at in the title's slots, {:.0} of them made anew ({:.0} buffer views, {:.1} ms), {:.0} waits for the heap's lock {:.1} ms; {:.0} asks that a view's memory be readable {:.1} ms: buffer views of memory the layer owns {:.0}, with a refresh step {:.0}, with no host copy {:.0}, texture views {:.0}, unordered texture views {:.0}, others {:.0}",
+            "  views for draws per frame, all recording threads: {:.0} binds' tables {:.1} ms; {:.0} entries looked at in the title's slots, {:.0} of them made anew ({:.0} buffer views, {:.1} ms), {:.0} waits for the heap's lock {:.1} ms; {:.0} asks that a view's memory be readable {:.1} ms: buffer views of memory the layer owns {:.0}, with a refresh step {:.0}, with no host copy {:.0}, texture views {:.0}, unordered texture views {:.0}, others {:.0}; indexed buffer rebinds: {:.1} queued, {:.1} drained, {:.1} refused, {:.1} swaps replayed",
             v[TABLES],
             ms(TABLES_T),
             v[LOOKED],
@@ -1549,6 +1888,10 @@ pub(crate) mod drawstat {
             v[TEXTURE],
             v[TEXTURE_UNORDERED],
             v[OTHER],
+            v[REBIND_QUEUED],
+            v[REBIND_DRAINED],
+            v[REBIND_REFUSED],
+            v[SWAP_REPLAYED],
         );
         tracing::debug!(
             "  texture reads on the bind path per frame: {:.0} with their host side found; {:.0} asks answered by a \
@@ -2344,7 +2687,7 @@ impl HostHeap {
     /// Acquires `made_locks[made_stripe(index)]`, waiting if `made[index]` is
     /// currently claimed by an active `mirror_batch` Phase 2 worker.
     #[inline]
-    fn lock_made_slot(&self, index: u32) -> (std::sync::MutexGuard<'_, ()>, u64) {
+    fn lock_made_slot(&self, index: u32) -> (std::sync::MutexGuard<'_, Installed<Shadow>>, u64) {
         let stripe = &self.made_locks[made_stripe(index)].0;
         loop {
             let guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -2833,7 +3176,7 @@ impl HostHeap {
         use std::sync::atomic::Ordering::Relaxed;
         let stride_val = stride_and_kind.unwrap_or(0);
         self.write_stride_lockfree(index, stride_val);
-        let is_buf = stride_and_kind.is_some_and(|w| w & larp_shader::emit::VIEW_CONSTANT == 0);
+        let is_buf = stride_and_kind.is_some_and(|w| w & SLOT_STRIDE_CBV == 0);
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
         let Some(w) = self.is_buffer.get(word) else {
@@ -3313,15 +3656,71 @@ impl HostHeap {
     }
 
     /// Remakes title slot `index` from its record if it still holds a resource
-    /// in one of `heaps` (`02-larpcity #6070`). Flights must be settled.
-    pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
+    /// in one of `heaps` (`02-larpcity #6070`, `#6873`). Flights must be settled.
+    pub(crate) fn remake_placed_in(
+        &self,
+        index: u32,
+        handle: u64,
+        heaps: &[usize],
+        fresh: &mut Refreshes,
+    ) -> Option<usize> {
         let phys = self.phys_slot(index)?;
         let before = self.kept.clone_at(phys as usize)?;
         let heap = crate::poolheap::heap_of(&before)?;
         let which = heaps.iter().position(|&h| h == heap)?;
-        let _ = self.make_from_with(index, handle, By::Drain, Again::Placed(heaps), true, None, None, false, None);
+        let _ = self.make_from_with(index, handle, By::Drain, Again::Placed(heaps, fresh), true, None, None, false, None);
         let after = self.phys_slot(index).and_then(|p| self.kept.clone_at(p as usize));
         (after.as_ref() != Some(&before)).then_some(which)
+    }
+
+    /// Rebinds slots queued while an earlier list was still reading the heap
+    /// (`W9A-6` / `02-larpcity #6873`). Flights must be settled first.
+    pub(super) fn rebind_pending(&self, heap: &super::Heap, fresh: &mut Refreshes) {
+        // Release `pending_rebinds` before acquiring any making stripe.
+        for (index, pending) in self.buffer_users.pending() {
+            if let Some(handle) = heap.handle(index) {
+                let _ = self.make_from_with(
+                    index,
+                    handle,
+                    By::Drain,
+                    Again::Rebind(pending, fresh),
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Keep the shared slots and their resources through this list's last
+    /// execution, including lists that skip the once-per-frame pass (`#6873`).
+    pub(crate) fn hold_buffers<'a>(&'a self, list: &'a crate::host::HostList) -> Option<BufferPass<'a>> {
+        if !list.first_use(Arc::as_ptr(&self.buffer_users) as usize) {
+            return None;
+        }
+        list.hold_buffers(self.buffer_users.read());
+        list.hold(Box::new(self.kept.clone()));
+        Some(BufferPass(self))
+    }
+
+    /// Mirrors and validates a buffer slot under its making stripe (`#6873`),
+    /// safe for parallel `HeapMirrorPool` workers and `BufferPass::pick_buffer`.
+    pub(crate) fn pick_buffer_slot(&self, index: u32, handle: u64) -> (Option<View>, BufferPick) {
+        let mut pick = BufferPick::default();
+        let view = self.make_from_with(
+            index,
+            handle,
+            By::Draw,
+            Again::Pick(&mut pick),
+            false,
+            None,
+            None,
+            true,
+            None,
+        );
+        (view, pick)
     }
 
     fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
@@ -3366,6 +3765,7 @@ impl HostHeap {
     /// Like [`mirror_for_pass`] for parallel `HeapMirrorPool` workers that do
     /// not need the 128-byte `View` moved across the return boundary.
     #[allow(clippy::type_complexity)]
+    #[allow(dead_code)]
     pub(crate) fn mirror_for_pass_entry(
         &self,
         index: u32,
@@ -3783,7 +4183,7 @@ impl HostHeap {
                                 .get(reg_word)
                                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit == 0)
                         {
-                            self.write_stride_lockfree(index, larp_shader::emit::VIEW_CONSTANT);
+                            self.write_stride_lockfree(index, SLOT_STRIDE_CBV);
                             if crate::bufahead::on() {
                                 let (addr, size) = super::constant_range(i, generation);
                                 if !self.in_heap_view(addr, u64::from(size)) {
@@ -3832,11 +4232,11 @@ impl HostHeap {
             None
         };
         #[cfg(not(feature = "diagnostics"))]
-        let (_made_guard, prev_made) = self.lock_made_slot(index);
+        let (mut installed, prev_made) = self.lock_made_slot(index);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
-        let (_made_guard, prev_made) = {
+        let (mut installed, prev_made) = {
             let stripe = &self.made_locks[made_stripe(index)].0;
             loop {
                 let free = if for_draw {
@@ -3859,7 +4259,7 @@ impl HostHeap {
         };
         let [tag, i, generation] = super::read_record::<3>(handle);
         if let Some(slot) = out_entry {
-            *slot = (tag == VIEW_TAG && generation >> super::KIND_SHIFT == 0).then_some(i);
+            *slot = super::entry_of([tag, i, generation]);
         }
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
@@ -3886,17 +4286,104 @@ impl HostHeap {
             return None;
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let placed_pass = matches!(again_mode, Again::Placed(_));
-        if let Again::Placed(heaps) = again_mode {
+        let placed_pass = matches!(again_mode, Again::Placed(..));
+        if let Again::Placed(heaps, _) = &again_mode {
             let phys = self.phys_slot(index)?;
             self.lets_go(phys, prev_made == key, view.as_ref(), heaps)?;
             view = view.filter(|view| !names_title_texture(view));
         }
         #[cfg(feature = "diagnostics")]
         let pass = placed_pass;
+        let force = matches!(again_mode, Again::Yes | Again::Placed(..));
+        let mut selected: Option<Option<Arc<Shadow>>> = None;
+        #[cfg(feature = "diagnostics")]
+        let pending_rebind = matches!(again_mode, Again::Rebind(..));
+        if let Again::Rebind(pending, _) = &again_mode {
+            if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
+                return None;
+            }
+            view = Some(pending.for_submit(view?)?);
+        }
+        let (mut pick, fresh) = match again_mode {
+            Again::Pick(out) => (Some(out), None),
+            other => (None, other.batch(by)),
+        };
+        let drain_watch = if fresh.is_some() {
+            view.as_ref().and_then(buffer_watch)
+        } else {
+            None
+        };
+        if let Some(watch) = drain_watch
+            && watch.extent.is_some()
+        {
+            let wanted = watch.find_wanted();
+            if !placed_pass && installed.current(index, key, wanted.as_ref()) {
+                return view;
+            }
+            selected = Some(wanted);
+        }
+        let mut replacement = None;
+        // A placed create forces a remake even for the same record (`#6873`).
+        // Keep the live slot while lists read this heap and hand off to submit drain.
+        if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
+            replacement = self.buffer_users.try_replace(0);
+            if (replacement.is_none() || installed.refused.contains_key(&index))
+                && let Some(watch) = view.as_ref().and_then(buffer_watch)
+                && watch.extent.is_some()
+            {
+                let wanted = watch.find_wanted();
+                if installed.refused(index, key, wanted.as_ref().map(Arc::as_ptr)) {
+                    return view;
+                }
+                if replacement.is_none()
+                    && installed.shown.get(&index).map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr)
+                {
+                    self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                }
+            }
+            if replacement.is_none() {
+                self.changed.mark(index);
+                return view;
+            }
+        }
+        if let Some(out) = pick.as_deref_mut() {
+            if self.buffer_slot_held(index) {
+                out.held = true;
+                return None;
+            }
+            out.entry = super::entry_of([tag, i, generation]);
+            out.watch = view.as_ref().and_then(buffer_watch);
+            if prev_made == key
+                && let Some(watch) = out.watch
+                && watch.extent.is_some()
+            {
+                let wanted = watch.find_wanted();
+                match self
+                    .buffer_users
+                    .pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS)
+                {
+                    Selection::Keep { shadow, retry } => {
+                        out.shadow = shadow;
+                        out.retry = retry;
+                        return view;
+                    }
+                    Selection::Replace(permit, wanted) => {
+                        replacement = Some(permit);
+                        selected = Some(wanted);
+                    }
+                }
+            }
+        }
+        let backing = selected.is_some() && !placed_pass;
+        let again = force || backing;
+        // Keep admission closed through every return path, including nulls.
+        let _replacement = replacement;
         // A buffer view slot the title freed keeps its host descriptor, stride,
         // and buffer membership until `crate::slotfree` returns it to the pool.
         if view.is_none() && !placed_pass && self.buffer_slot_held(index) {
+            if let Some(out) = pick {
+                out.held = true;
+            }
             return None;
         }
         // A slot the title freed while it showed a texture of
@@ -3910,13 +4397,16 @@ impl HostHeap {
             && was_reg_tex
             && crate::texevents::freed_held(handle, view.as_ref(), for_draw)
         {
+            if let Some(out) = pick {
+                out.held = true;
+            }
             return view;
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if prev_made != 0
-                || (matches!(again_mode, Again::Placed(_))
+                || (placed_pass
                     && self.phys_slot(index).is_some_and(|p| self.kept.is_some(p as usize)))
             {
                 #[cfg(feature = "diagnostics")]
@@ -4007,6 +4497,7 @@ impl HostHeap {
                     );
                     self.make_null(index);
                 }
+                self.buffer_users.publish(&mut installed, index, None, fresh, None);
                 self.note_buffer(index, None, mark_changed);
                 if was_reg_tex {
                     if let Some(w) = self.is_registry_tex.get(reg_word) {
@@ -4078,7 +4569,10 @@ impl HostHeap {
                     crate::texevents::not_shown(handle);
                 }
             }
-            self.note_buffer(index, Some(&view), mark_changed);
+            // A rebind changes neither membership nor stride (`#6873`).
+            if !backing {
+                self.note_buffer(index, Some(&view), mark_changed);
+            }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
             // when the texture gets its copy (`super::make_waiting`), or
@@ -4124,7 +4618,7 @@ impl HostHeap {
                     }
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && drain_watch.is_none() && (view.is_buffer() || waiting.is_some());
             if later
                 && view.is_buffer()
                 && crate::bufahead::on()
@@ -4162,6 +4656,8 @@ impl HostHeap {
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
             // With the bytes a raw buffer view begins early by.
+            let mut shown: Option<Arc<Shadow>> = None;
+            let mut failure: Option<BufferFailure> = None;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -4200,7 +4696,26 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make_with_shadow(&view, self.cpu(phys), out_shadow.as_deref_mut(), !self.sampler)
+                let extent = drain_watch
+                    .or_else(|| pick.as_ref().and_then(|p| p.watch))
+                    .and_then(|w| w.extent);
+                let mut local_shadow = None;
+                let res = make_with_shadow_ext(
+                    &view,
+                    self.cpu(phys),
+                    extent,
+                    selected.take(),
+                    Some(&mut local_shadow),
+                    &mut failure,
+                    !self.sampler,
+                );
+                if let Some((ref found, _)) = local_shadow {
+                    shown = Some(Arc::clone(found));
+                }
+                if let Some(slot) = out_shadow.as_deref_mut() {
+                    *slot = local_shadow;
+                }
+                res
             };
             let mut skip_keep_none = false;
             let mut stand_in: Option<&'static ID3D12Resource> = None;
@@ -4242,6 +4757,22 @@ impl HostHeap {
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(phys, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            // A null slot shows no copy (`#6873`). Only a deterministic refusal
+            // is cached weakly for this record and backing; transient placement
+            // failures (`BufferFailure::Retry`) retry on the next pass or drain.
+            let refused = match failure {
+                Some(BufferFailure::Refused) => shown.take(),
+                Some(BufferFailure::Retry) => {
+                    shown = None;
+                    if let Some(out) = pick.as_deref_mut() {
+                        out.retry = true;
+                    } else if let Some(watch) = drain_watch {
+                        self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                    }
+                    None
+                }
+                None => None,
+            };
             if !skip_keep_none {
                 let mut pinned_resource = false;
                 match (kept.flatten(), stand_in) {
@@ -4255,11 +4786,11 @@ impl HostHeap {
                     }
                     (None, None) => {
                         if made_ok
-                            && let Some(Some((found, _))) = out_shadow.as_deref()
+                            && let Some(ref shadow) = shown
                         {
                             // Deferred buffer keep: avoids COM AddRef/Release in
                             // `buffer_srv`/`buffer_uav` when `raw_ptrs[phys]` already matches.
-                            self.keep_shown(phys, &found.buffer);
+                            self.keep_shown(phys, &shadow.buffer);
                             pinned_resource = true;
                         } else {
                             self.keep(phys, None);
@@ -4285,6 +4816,22 @@ impl HostHeap {
             }
             if final_made != 0 {
                 self.store_made(index, final_made);
+            }
+            // Publish installed shadow only after the actual descriptor make.
+            if let Some(out) = pick {
+                out.shadow = shown.clone();
+            }
+            let read = drain_watch.and_then(|watch| {
+                let shadow = shown.as_ref()?;
+                watch.checked_read(|address| crate::shadow::logical_offset(shadow.span(), address))
+            });
+            self.buffer_users.publish(&mut installed, index, shown, fresh, read);
+            if let Some(copy) = refused {
+                installed.refused.insert(index, (key, Arc::downgrade(&copy)));
+                #[cfg(feature = "diagnostics")]
+                if pending_rebind {
+                    drawstat::add(drawstat::REBIND_REFUSED, 1);
+                }
             }
         }
         Some(view)
@@ -4792,10 +5339,91 @@ pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64,
 /// of. While no change of the copies there is told
 /// (`super::stage::changed`), the answer stands. `None` for other views and
 /// empty ranges.
-#[allow(clippy::type_complexity)]
-pub(crate) fn buffer_copy_watched(
-    view: &View,
-) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+/// Classification of how a buffer view's shader-read byte range meets GPU-taken
+/// allocations (`W9C-6` / `50-larp-nerr 8952554`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenRange {
+    Ordinary,
+    Single(usize),
+    Gather(usize, usize),
+    Unsupported,
+}
+
+#[inline]
+fn fits_backing_base(address: u64, len: u64, base: u64, width: u64) -> bool {
+    address >= base && address - base < width.max(1) && address.checked_add(len).is_some()
+}
+
+fn view_owner(base: u64, width: u64, address: u64, len: u64, writable: bool) -> TakenRange {
+    let Some(end) = address.checked_add(len) else {
+        return TakenRange::Unsupported;
+    };
+    if len == 0 || address < base || end - base > width {
+        return TakenRange::Ordinary;
+    }
+    if !crate::regions::touches_taken(address as usize, len as usize) {
+        return TakenRange::Ordinary;
+    }
+    let starts = crate::regions::taken_meeting(address as usize, len as usize);
+    if starts.is_empty() {
+        return TakenRange::Ordinary;
+    }
+    if starts.len() == 1 && crate::regions::in_taken(address as usize, len as usize) {
+        return TakenRange::Single(starts[0]);
+    }
+    if writable {
+        TakenRange::Unsupported
+    } else {
+        TakenRange::Gather(address as usize, end as usize)
+    }
+}
+
+fn find_backing(base: u64, width: u64, owner: TakenRange) -> Option<crate::shadow::Found> {
+    match owner {
+        TakenRange::Single(start) => crate::shadow::taken_view_at(start),
+        TakenRange::Gather(a, b) => crate::shadow::gather_view(a, b),
+        TakenRange::Unsupported => None,
+        TakenRange::Ordinary => crate::shadow::found(base, width),
+    }
+}
+
+/// The read, lookup extent and exact watch of a buffer view (`W9A-6` /
+/// `02-larpcity #6873`). Computing these never looks up a second shadow after
+/// a descriptor was installed.
+#[derive(Clone, Copy)]
+pub(crate) struct BufferWatch {
+    pub(crate) read: (u64, u64),
+    extent: Option<(u64, u64)>,
+    pub(crate) watch: (u64, u64),
+    writable: bool,
+}
+
+impl BufferWatch {
+    /// Descriptor validation uses the padded host allocation. Refreshes
+    /// address the logical copy, which can end inside that allocation.
+    pub(crate) fn checked_read(&self, offset_in: impl FnOnce(u64) -> Option<u64>) -> Option<(u64, u64)> {
+        let (address, len) = self.read;
+        offset_in(address)?;
+        address.checked_add(len)?;
+        Some((address, len))
+    }
+
+    fn find_wanted(&self) -> Option<Arc<Shadow>> {
+        let (address, len) = self.read;
+        if let Some((base, width)) = self.extent
+            && fits_backing_base(address, len, base, width)
+        {
+            let owner = view_owner(base, width, address, len, self.writable);
+            let copy = find_backing(base, width, owner);
+            if copy.is_some() || owner != TakenRange::Ordinary {
+                return copy.map(crate::shadow::Found::shared);
+            }
+        }
+        crate::shadow::find(address, len)
+    }
+}
+
+fn buffer_watch(view: &View) -> Option<BufferWatch> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
@@ -4805,15 +5433,34 @@ pub(crate) fn buffer_copy_watched(
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
     });
+    let writable = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    Some(BufferWatch { read: (address, len), extent, watch, writable })
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn buffer_copy_watched(
+    view: &View,
+) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+    buffer_copy_watched_with(view, find_backing)
+}
+
+#[allow(clippy::type_complexity)]
+fn buffer_copy_watched_with(
+    view: &View,
+    mut find: impl FnMut(u64, u64, TakenRange) -> Option<crate::shadow::Found>,
+) -> Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))> {
+    let BufferWatch { read: (address, len), extent, watch, writable } = buffer_watch(view)?;
     if let Some((base, width)) = extent
         // (The console is lax: a view may begin past its buffer's end.)
-        && address >= base
-        && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
+        && fits_backing_base(address, len, base, width)
     {
-        return Some((Some(((shadow, address, len), (base, width))), watch));
+        let owner = view_owner(base, width, address, len, writable);
+        let copy = find(base, width, owner);
+        if copy.is_some() || owner != TakenRange::Ordinary {
+            return Some((copy.map(|s| ((s, address, len), (base, width))), watch));
+        }
     }
-    let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
+    let found = find(address, len, TakenRange::Ordinary).map(|shadow| ((shadow, address, len), (address, len)));
     Some((found, watch))
 }
 
@@ -4828,13 +5475,8 @@ fn buffer_copy_watched_with_hint(
     let Some((shadow, (base, width))) = hint else {
         return buffer_copy_watched(view);
     };
-    let (address, len) = buffer_range(view)?;
-    if len == 0 {
-        return None;
-    }
-    let end = address.saturating_add(len);
-    let watch = (base.min(address), base.saturating_add(width.max(1)).max(end));
-    if address >= base && address - base < width.max(1) {
+    let BufferWatch { read: (address, len), watch, .. } = buffer_watch(view)?;
+    if fits_backing_base(address, len, base, width) {
         return Some((Some(((shadow, address, len), (base, width))), watch));
     }
     let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
@@ -5224,26 +5866,73 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+fn srv_shader_range(base: u64, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> Option<(u64, u64)> {
+    let element = element_size(desc);
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    let first = buffer.FirstElement.checked_mul(element)?;
+    let read = base.checked_add(first)?;
+    let bytes = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((read, bytes))
+}
+
+fn uav_shader_range(base: u64, desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<(u64, u64)> {
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    let element = if buffer.StructureByteStride > 0 {
+        u64::from(buffer.StructureByteStride)
+    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+        4
+    } else {
+        crate::resource::element(desc.Format.0 as u32)?.0
+    };
+    let first = buffer.FirstElement.checked_mul(element)?;
+    let read = base.checked_add(first)?;
+    let bytes = u64::from(buffer.NumElements).checked_mul(element)?;
+    Some((read, bytes))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
-    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    preselected: Option<Option<Arc<Shadow>>>,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+    failure: &mut Option<BufferFailure>,
 ) -> Option<(Kept, u32)> {
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let (read, bytes) = srv_shader_range(address, &desc)?;
+    let owner = view_owner(address, len, read, bytes, false);
+    let shadow = match preselected {
+        Some(wanted) => wanted.map(crate::shadow::Found::Shared),
+        None => find_backing(address, len, owner),
+    };
+    let Some(shadow) = shadow else {
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
+    let view_addr = if owner != TakenRange::Ordinary {
+        // The first element is already included in `read` (rebased onto owner/gather copy).
+        desc.Anonymous.Buffer.FirstElement = 0;
+        read
+    } else {
+        address
+    };
     let defer_keep = out_shadow.is_some();
-    let made = buffer_srv_on(&shadow, address, len, desc, at).map(|(on_grid, shift)| {
-        let kept = match on_grid {
-            Some(r) => Some(r),
-            None if defer_keep => None,
-            None => Some(shadow.buffer.clone()),
-        };
-        (kept, shift)
-    });
+    let made = match buffer_srv_on(&shadow, view_addr, len, desc, at) {
+        Ok((on_grid, shift)) => {
+            let kept = match on_grid {
+                Some(r) => Some(r),
+                None if defer_keep => None,
+                None => Some(shadow.buffer.clone()),
+            };
+            Some((kept, shift))
+        }
+        Err(why) => {
+            *failure = Some(why);
+            None
+        }
+    };
     if let Some(slot) = out_shadow {
         *slot = Some((shadow, (address, len)));
     }
@@ -5359,7 +6048,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Option<ID3D12Resource>, u32)> {
+) -> Result<(Option<ID3D12Resource>, u32), BufferFailure> {
     use buffer_null as w;
     let offset = shadow.offset(address);
     #[cfg(feature = "diagnostics")]
@@ -5438,7 +6127,7 @@ fn buffer_srv_on(
                         width,
                         "buffer view (byte offset): empty (count == 0), left null"
                     );
-                    return None;
+                    return Err(BufferFailure::Refused);
                 }
                 if crate::byteviews::srv_bytes(
                     &host.device,
@@ -5459,11 +6148,15 @@ fn buffer_srv_on(
                         window.map(|w| w.2),
                         offset,
                     );
-                    return Some((None, shift));
+                    return Ok((None, shift));
                 }
             }
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
-            let Some((grid, at, bytes)) = grid else {
+            let grid = if element > 0 {
+                shadow.on_element(address, element)
+            } else {
+                Err(BufferFailure::Refused)
+            };
+            let (grid, at, bytes) = grid.inspect_err(|_| {
                 once!(
                     offset,
                     element,
@@ -5476,8 +6169,7 @@ fn buffer_srv_on(
                 };
                 left_null(why, false, address, len, element, buffer.FirstElement);
                 null_buffer(why);
-                return None;
-            };
+            })?;
             #[cfg(feature = "diagnostics")]
             {
                 use crate::nullviews::{BUFFER_MADE, MADE_ON_GRID, MADE_ON_GRID_12};
@@ -5508,7 +6200,7 @@ fn buffer_srv_on(
             width,
             "buffer view: empty (count == 0), left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -5524,13 +6216,13 @@ fn buffer_srv_on(
             width,
             "buffer view: the host would refuse it, left null"
         );
-        return None;
+        return Err(BufferFailure::Refused);
     }
     // The console has no component mapping; one the host does not know is the default's.
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
+    let host = host().ok_or(BufferFailure::Retry)?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.
     let bytes = match () {
@@ -5543,7 +6235,7 @@ fn buffer_srv_on(
         let why = if raw { w::RAW_REFUSED } else { w::REFUSED };
         left_null(why, false, address, len, element, first);
         null_buffer(why);
-        return None;
+        return Err(BufferFailure::Refused);
     }
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -5553,11 +6245,11 @@ fn buffer_srv_on(
         window.map(|w| w.2),
         offset,
     );
-    Some((on_grid, shift))
+    Ok((on_grid, shift))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
-/// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
+/// bytes) on its host copy, as [`buffer_srv`]; refused if the copy cannot be
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
@@ -5566,13 +6258,21 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    preselected: Option<Option<Arc<Shadow>>>,
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+    failure: &mut Option<BufferFailure>,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     // W8A-8 (`03-gimzzy efeb417c`): Shaders may write through this UAV; evict any uploaded
     // buffer object here before shadow lookup so writes land on the mirrored copy.
     crate::bufobj::shader_writable(address as usize, len as usize);
-    let Some(shadow) = crate::shadow::found(address, len) else {
+    let (read, bytes) = uav_shader_range(address, &desc)?;
+    let owner = view_owner(address, len, read, bytes, true);
+    let shadow = match preselected {
+        Some(wanted) => wanted.map(crate::shadow::Found::Shared),
+        None => find_backing(address, len, owner),
+    };
+    let Some(shadow) = shadow else {
         null_buffer(w::NO_COPY);
         return None;
     };
@@ -5580,6 +6280,7 @@ fn buffer_uav(
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered buffer view: shaders cannot write its host copy, left null");
         null_buffer(w::NOT_WRITABLE);
+        *failure = Some(BufferFailure::Refused);
         if let Some(slot) = out_shadow {
             *slot = Some((shadow, (address, len)));
         }
@@ -5601,7 +6302,13 @@ fn buffer_uav(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
+    let view_addr = if owner != TakenRange::Ordinary {
+        buffer.FirstElement = 0;
+        read
+    } else {
+        address
+    };
+    let offset = shadow.offset(view_addr);
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
     let untyped = match () {
@@ -5619,8 +6326,12 @@ fn buffer_uav(
     } else {
         if element == 0 || offset % element != 0 {
             once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
-            left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
+            left_null(w::OFF_ELEMENT, true, view_addr, len, element, buffer.FirstElement);
             null_buffer(w::OFF_ELEMENT);
+            *failure = Some(BufferFailure::Refused);
+            if let Some(slot) = out_shadow {
+                *slot = Some((shadow, (address, len)));
+            }
             return None;
         }
         buffer.FirstElement += offset / element;
@@ -5640,7 +6351,7 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     if count == 0 {
-        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        left_null(w::NO_ELEMENTS, true, view_addr, len, element, first);
         null_buffer(w::NO_ELEMENTS);
         tracing::trace!(
             format = desc.Format.0,
@@ -5650,6 +6361,7 @@ fn buffer_uav(
             width,
             "unordered buffer view: empty (count == 0), left null"
         );
+        *failure = Some(BufferFailure::Refused);
         if let Some(slot) = out_shadow {
             *slot = Some((shadow, (address, len)));
         }
@@ -5658,7 +6370,7 @@ fn buffer_uav(
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
-        left_null(why, true, address, len, element, first);
+        left_null(why, true, view_addr, len, element, first);
         null_buffer(why);
         once!(
             format = desc.Format.0,
@@ -5669,12 +6381,14 @@ fn buffer_uav(
             width,
             "unordered buffer view: the host would refuse it, left null"
         );
+        *failure = Some(BufferFailure::Refused);
         if let Some(slot) = out_shadow {
             *slot = Some((shadow, (address, len)));
         }
         return None;
     }
     let Some(host) = host() else {
+        *failure = Some(BufferFailure::Retry);
         if let Some(slot) = out_shadow {
             *slot = Some((shadow, (address, len)));
         }
@@ -6083,18 +6797,39 @@ fn make_with_shadow(
     out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
     bindless: bool,
 ) -> Option<(Kept, u32)> {
+    let mut failure = None;
+    make_with_shadow_ext(view, at, None, None, out_shadow, &mut failure, bindless)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_with_shadow_ext(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    extent: Option<(u64, u64)>,
+    preselected: Option<Option<Arc<Shadow>>>,
+    out_shadow: Option<&mut Option<(crate::shadow::Found, (u64, u64))>>,
+    failure: &mut Option<BufferFailure>,
+    bindless: bool,
+) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
         &View::Constant(address, size) => {
             let len = u64::from(size);
-            let shadow = crate::shadow::found(address, len)?;
+            let shadow = match preselected {
+                Some(wanted) => wanted.map(crate::shadow::Found::Shared)?,
+                None => crate::shadow::found(address, len)?,
+            };
             let gpu = shadow.gpu(address);
             if gpu % 256 != 0 {
                 once!(
                     address = format_args!("{address:#x}"),
                     "constant view: not on 256 bytes on the host, not made"
                 );
+                *failure = Some(BufferFailure::Refused);
+                if let Some(slot) = out_shadow {
+                    *slot = Some((shadow, (address, len)));
+                }
                 return None;
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -6167,7 +6902,7 @@ fn make_with_shadow(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, out_shadow)
+                buffer_srv(data as u64, len, srv_desc(desc), at, preselected, out_shadow, failure)
             } else {
                 None
             }
@@ -6177,7 +6912,7 @@ fn make_with_shadow(
             let Some((copy, twin_opt)) = crate::resource::host_side_ref(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, out_shadow)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, preselected, out_shadow, failure)
                     }
                     _ => None,
                 };
@@ -6297,12 +7032,12 @@ fn make_with_shadow(
             }
             // The resource description's width, after the alignment, cut
             // to the buffer it pads ([`buffer_extent`]).
-            let (address, len) = buffer_extent(view)?;
+            let (address, len) = extent.or_else(|| buffer_extent(view))?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, out_shadow)
+                buffer_uav(address, len, uav_desc(words), at, preselected, out_shadow, failure)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, out_shadow)
+                buffer_srv(address, len, srv_desc(words), at, preselected, out_shadow, failure)
             }
         }
     }
@@ -6541,10 +7276,10 @@ pub(crate) struct TextureSide {
     /// Of an unordered view of a depth texture: its colour twin, which the
     /// writes go to (`crate::resource::Twin`).
     pub(crate) twin: Option<std::sync::Arc<crate::resource::Twin>>,
-    /// Of a shader view of a texture made for a placed view: the texture the
-    /// host writes in the same memory, whose texels it shows
-    /// (`crate::resource::alias_of`).
-    pub(crate) alias: Option<usize>,
+    /// The staged descriptor outlives individual writers at this address
+    /// (`W9C-6` / `50-larp-nerr d0a1346`): resolve and pin the current alias
+    /// dynamically via `crate::resource::alias_of(this)` while recording.
+    pub(crate) alias: bool,
 }
 
 impl TextureSide {
@@ -6559,7 +7294,7 @@ impl TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
                     copy: crate::resource::host_side(this).map(|(copy, _)| copy),
                     twin: None,
-                    alias: crate::resource::alias_of(this).map(|source| source as usize),
+                    alias: crate::resource::made_for_views(this),
                 }
             }
             View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
@@ -7229,7 +7964,18 @@ mod tests {
             VIEW_STRIDE_BITS & (VIEW_CONSTANT | VIEW_INTEGER | VIEW_SIGNED),
             0
         );
-        assert_eq!(view_stride_and_kind(&View::Constant(0, 256)), Some(VIEW_CONSTANT));
+        assert_eq!(view_stride_and_kind(&View::Constant(0, 256)), Some(SLOT_STRIDE_CBV));
+        assert_eq!(SLOT_STRIDE_CBV, VIEW_CONSTANT);
+        assert_eq!(
+            SLOT_STRIDE_CBV
+                & (VIEW_STRIDE_BITS
+                    | larp_shader::emit::VIEW_SHIFT_MASK
+                    | larp_shader::emit::VIEW_STRUCTURE
+                    | VIEW_INTEGER
+                    | VIEW_SIGNED),
+            0,
+            "SLOT_STRIDE_CBV must stay disjoint from stride/shift/structure/int/signed bits"
+        );
         for v in [
             uav(12, 0, 0),
             uav(57, 0, 0),
@@ -7540,5 +8286,178 @@ mod tests {
             assert_eq!(null_buffer_kind_of(kind), Some((shape, uav)), "kind {kind}");
         }
         assert_eq!(null_buffer_kind_of(NULL_KIND_CBV), None);
+    }
+
+    fn retry_view() -> Pending {
+        Pending {
+            key: 42,
+            watch: BufferWatch {
+                read: (0x1020, 8),
+                extent: Some((0x1000, 64)),
+                watch: (0x1000, 0x1040),
+                writable: false,
+            },
+        }
+    }
+
+    #[test]
+    fn first_pick_compares_with_the_mirrored_slot_even_without_a_cached_pick() {
+        let users = Arc::new(BufferUsers::default());
+        let _pass = users.read();
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        match users.select(Some(&a), Some(b.clone())) {
+            Selection::Replace(_permit, Some(selected)) => assert!(Arc::ptr_eq(&selected, &b)),
+            _ => panic!("a first pass must replace the stale mirror"),
+        }
+        assert!(matches!(users.select(Some(&b), Some(b.clone())), Selection::Keep { retry: false, .. }));
+        assert!(matches!(users.select(Some(&b), None), Selection::Replace(_, None)));
+    }
+
+    #[test]
+    fn overlapping_readers_handoff_before_the_next_batch_and_replay_on_open_lists() {
+        let users = Arc::new(BufferUsers::default());
+        let flag = AtomicBool::new(false);
+        let stripe = MadeStripe(Mutex::default());
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        let l1 = users.read();
+        let l2 = users.read();
+        {
+            let mut slot = stripe.0.lock().unwrap();
+            users.publish(&mut slot, 7, Some(a.clone()), None, None);
+            for _ in 0..2 {
+                match users.pick(&mut slot, 7, retry_view(), Some(b.clone()), &flag) {
+                    Selection::Keep { shadow: Some(old), retry: true } => assert!(Arc::ptr_eq(&old, &a)),
+                    _ => panic!("a live slot must queue a retry"),
+                }
+            }
+        }
+        let l3 = users.read();
+        let settled = std::cell::Cell::new(false);
+        let mut batch = Vec::new();
+        handoff_if(
+            &flag,
+            || {
+                assert!(stripe.0.try_lock().is_ok());
+                assert!(users.pending_rebinds.try_lock().is_ok());
+                drop(l1);
+                settled.set(true);
+            },
+            || {
+                assert!(settled.get());
+                assert_eq!(users.state.lock().unwrap().lists, 2);
+                let pending = users.pending();
+                assert_eq!(pending.len(), 1);
+                let mut slot = stripe.0.lock().unwrap();
+                assert_eq!(*slot.shown[&7], 1);
+                let remake = Again::Rebind(pending[&7], &mut batch);
+                users.publish(&mut slot, 7, Some(b.clone()), remake.batch(By::Drain), Some(pending[&7].watch.read));
+            },
+        );
+        assert_eq!(batch, [(b.clone(), 0x1020, 8)]);
+        handoff_if(&flag, || panic!("idle submission settled"), || unreachable!());
+        for reader in [&l2, &l3, &l3] {
+            let mut refresh = Vec::new();
+            reader.refreshes(&mut refresh);
+            assert_eq!(refresh, batch);
+        }
+        let l4 = users.read();
+        let mut refresh = Vec::new();
+        l4.refreshes(&mut refresh);
+        assert!(refresh.is_empty());
+        let mut slot = stripe.0.lock().unwrap();
+        assert!(matches!(
+            users.pick(&mut slot, 7, retry_view(), Some(b.clone()), &flag),
+            Selection::Keep { shadow: Some(shown), retry: false } if Arc::ptr_eq(&shown, &b)
+        ));
+        assert!(!flag.load(Relaxed));
+        drop((l2, l3));
+        assert!(users.state.lock().unwrap().swaps.is_empty());
+    }
+
+    #[test]
+    fn pruned_swaps_restore_the_lock_free_write_path() {
+        let users = Arc::new(BufferUsers::default());
+        let mut installed = Installed::default();
+        let old = users.read();
+        let mut batch = Vec::new();
+        for index in [7, 8] {
+            users.publish(&mut installed, index, Some(Arc::new(index)), Some(&mut batch), Some((0x1000, 4)));
+        }
+        users.publish(&mut installed, 8, None, None, None);
+        assert_eq!(users.write_state_locks.load(Relaxed), 1);
+        assert!(users.has_swaps());
+        let current = users.read();
+        drop(old);
+        assert!(users.state.lock().unwrap().swaps.is_empty());
+        assert!(!users.has_swaps(), "a past generation must not force a state lock");
+        users.publish(&mut installed, 7, None, None, None);
+        assert!(installed.shown.is_empty());
+        assert_eq!(users.write_state_locks.load(Relaxed), 1, "idle title write locked state");
+        drop(current);
+    }
+
+    #[test]
+    fn refusal_is_weak_and_expires_on_either_identity_change() {
+        let users = Arc::new(BufferUsers::default());
+        let flag = AtomicBool::new(false);
+        let (_old, _next) = (users.read(), users.read());
+        let mut installed = Installed::default();
+        let pending = retry_view();
+        let copy = Arc::new(1);
+        for (key, wanted) in [(pending.key + 1, copy.clone()), (pending.key, Arc::new(2))] {
+            installed.refused.insert(7, (pending.key, Arc::downgrade(&copy)));
+            for _ in 0..4 {
+                assert!(matches!(
+                    users.pick(&mut installed, 7, pending, Some(copy.clone()), &flag),
+                    Selection::Keep { shadow: None, retry: false }
+                ));
+                handoff_if(&flag, || panic!("unchanged refusal settled"), || unreachable!());
+            }
+            let changed = Pending { key, ..pending };
+            assert!(matches!(
+                users.pick(&mut installed, 7, changed, Some(wanted), &flag),
+                Selection::Keep { shadow: None, retry: true }
+            ));
+            assert!(installed.refused.is_empty());
+            handoff_if(&flag, || {}, || assert_eq!(users.pending()[&7].key, key));
+            assert!(users.pending().is_empty());
+        }
+        let weak = Arc::downgrade(&copy);
+        installed.refused.insert(7, (pending.key, weak.clone()));
+        drop(copy);
+        assert!(weak.upgrade().is_none());
+        assert!(!installed.refused(7, pending.key, Some(weak.as_ptr())));
+        assert!(installed.refused.is_empty());
+    }
+
+    #[test]
+    fn view_owner_classifies_single_gather_and_writable_taken_spans() {
+        let base = 0x5774_0000_0000usize;
+        assert!(crate::regions::take(base + 64, 64));
+        assert_eq!(
+            view_owner(base as u64, 256, (base + 80) as u64, 48, false),
+            TakenRange::Single(base + 64)
+        );
+        assert_eq!(
+            view_owner(base as u64, 256, (base + 80) as u64, 49, false),
+            TakenRange::Gather(base + 80, base + 129)
+        );
+        assert_eq!(
+            view_owner(base as u64, 256, (base + 80) as u64, 49, true),
+            TakenRange::Unsupported
+        );
+        assert!(crate::regions::take(base + 128, 64));
+        assert_eq!(
+            view_owner(base as u64, 256, (base + 80) as u64, 49, false),
+            TakenRange::Gather(base + 80, base + 129)
+        );
+        assert!(crate::regions::untake(base + 128).is_some());
+        assert!(crate::regions::untake(base + 64).is_some());
+        assert_eq!(
+            view_owner(base as u64, 256, (base + 80) as u64, 48, false),
+            TakenRange::Ordinary
+        );
     }
 }

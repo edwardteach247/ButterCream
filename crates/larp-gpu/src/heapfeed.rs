@@ -1612,6 +1612,27 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// The fed heap's `Shadow` copy once initialized (lock-free, for `W9A-5`
+/// `fills_after::plan` GPU-written CBV fill recovery).
+#[inline(always)]
+pub(crate) fn fed_shadow() -> Option<&'static Arc<Shadow>> {
+    FED.get()
+}
+
+/// Sorted, non-overlapping title ranges in the fed heap that only the GPU writes
+/// (`cards_own`), snapped lock-free when `<= CARDS_OWN_INLINE_CAP` (`W9A-5`).
+pub(crate) fn card_owned_snapshot() -> Vec<(u64, u64)> {
+    if let Some((len, buf)) = try_read_cards_own_inline() {
+        return buf[..len].iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+    }
+    CARDS_OWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(a, b)| (a as u64, b as u64))
+        .collect()
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
