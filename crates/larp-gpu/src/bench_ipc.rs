@@ -332,7 +332,7 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
         let auto_exit = rec.auto_exit;
         drop(rec);
         if auto_exit {
-            tracing::info!("bench_ipc: tour finished (LARP_BENCH_AUTO_EXIT=1); flushing CSV and closing cleanly");
+            tracing::info!("bench_ipc: tour finished (LARP_BENCH_AUTO_EXIT=1); flushing CSV, PSO vault, and closing cleanly");
             crate::hitch::flush_csv_now();
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(600));
@@ -348,6 +348,10 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
                     let rc = unsafe { __llvm_profile_write_file() };
                     tracing::info!(rc, "bench_ipc: flushed LLVM PGO counters before exit");
                 }
+                // R2-4 P0 #1: seal active ID3D12PipelineLibrary1 shard + drain blob writer
+                // and restore auto-toggled Windows HDR before `ExitProcess` skips normal shutdown.
+                crate::pipeline::blobs::end();
+                crate::hdrauto::restore();
                 std::process::exit(0);
             });
         }

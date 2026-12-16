@@ -641,15 +641,42 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
-        // A heap the title committed at its reservation, OR the layer's own
-        // streaming pager arena (`crate::pager`): neither holds a thread stack
-        // or `PAGE_GUARD` page and neither uses runtime views or `watch` guards.
-        // Any uncommitted/decommitted page in the pager arena raises an access
-        // violation caught cleanly by our VEH backstop (`read_in_place_raw` -> 1).
-        if crate::regions::in_committed_heap(src as usize, len) || crate::pager::in_arena(src as usize, len) {
+        // A heap the title committed at its reservation holds no thread stack,
+        // `PAGE_GUARD` page, runtime view, or uncommitted page: sub-64B reads
+        // take Wave 4's branchless AVX2 path (`crate::w4::copy_sub64_avx2`) when
+        // enabled, avoiding `rep movsb` startup latency.
+        if crate::regions::in_committed_heap(src as usize, len) {
+            if len < 64 && crate::w4::guest_read_fast() {
+                crate::w4::guest_read(len, true);
+                let done = crate::vmcalls::timed(
+                    || {
+                        // SAFETY: `dst` is the caller's mapped writable buffer of `len` bytes;
+                        // `src` lies in a committed title heap (`in_committed_heap`).
+                        unsafe { crate::w4::copy_sub64_avx2(dst, src, len) };
+                        true
+                    },
+                    |_| crate::vmcalls::Vm::ReadInPlace,
+                );
+                step_read(how::HEAPS);
+                return done;
+            }
+            crate::w4::guest_read(len, false);
             // SAFETY: `dst` is the caller's mapped writable memory of `len`
-            // bytes; `src` lies in a committed title heap or our pager arena
-            // (no guard pages; any decommitted page faults cleanly to return 1).
+            // bytes; `src` lies in a committed title heap.
+            let done = crate::vmcalls::timed(
+                || unsafe { read_in_place_raw(dst, src, len) } == 0,
+                |_| crate::vmcalls::Vm::ReadInPlace,
+            );
+            step_read(if done { how::HEAPS } else { how::FAULTED });
+            return done;
+        }
+        // The layer's own streaming pager arena (`crate::pager`): may hold
+        // uncommitted/decommitted pages, so always copy via VEH-protected
+        // `read_in_place_raw` (-> 1 on fault).
+        if crate::pager::in_arena(src as usize, len) {
+            crate::w4::guest_read(len, false);
+            // SAFETY: `dst` is the caller's mapped writable memory of `len`
+            // bytes; any decommitted page in the pager arena faults cleanly to return 1.
             let done = crate::vmcalls::timed(
                 || unsafe { read_in_place_raw(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
@@ -679,6 +706,23 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             }
             how::GUARDS
         };
+        if len < 64 && crate::w4::guest_read_fast() {
+            crate::w4::guest_read(len, true);
+            let done = crate::vmcalls::timed(
+                || {
+                    // SAFETY: `dst` is the caller's mapped writable memory of `len`
+                    // bytes; the source's pages are committed and read-only by our
+                    // hand, or shown by views the runtime mapped committed, and stay
+                    // committed while `_held` is held.
+                    unsafe { crate::w4::copy_sub64_avx2(dst, src, len) };
+                    true
+                },
+                |_| crate::vmcalls::Vm::ReadInPlace,
+            );
+            step_read(taken);
+            return done;
+        }
+        crate::w4::guest_read(len, false);
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; the source's pages are committed and read-only by our
         // hand, or shown by views the runtime mapped committed, and stay

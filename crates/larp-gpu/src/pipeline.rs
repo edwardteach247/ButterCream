@@ -1488,8 +1488,7 @@ pub(crate) fn bind_and_peek(this: This) -> Option<&'static host::HostPipeline> {
     }
     let ready = make::peek_for_bind(&p.host);
     if let Some(hp) = ready
-        && hp.mesh
-        && quad_prewarm_mode() == QuadPrewarm::Mesh
+        && wants_quad_prewarm(false, hp.mesh)
     {
         prewarm_quad(this);
     }
@@ -1577,8 +1576,7 @@ pub(crate) fn resolve_ready<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let ready = make::ready(&p.host);
     if let Some(hp) = ready
-        && hp.mesh
-        && quad_prewarm_mode() == QuadPrewarm::Mesh
+        && wants_quad_prewarm(false, hp.mesh)
     {
         prewarm_quad(this);
     }
@@ -2134,7 +2132,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-mod blobs;
+pub(crate) mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
@@ -2187,9 +2185,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
-/// while the title's threads wait for pipelines it is fed ([`make`]).
+/// while the title's threads wait for pipelines or long host GPU waits it is fed
+/// ([`make`] + [`crate::host::register_watchdog_heartbeat_addr`]).
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
+    // SAFETY: `at` is the title's watchdog heartbeat counter pointer registered by `larp-loader`.
+    unsafe { crate::host::register_watchdog_heartbeat_addr(at) };
 }
 
 /// Feeds the title's watchdog heartbeat once during long host GPU waits (`host::card_wait_feeds`).

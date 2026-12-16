@@ -163,6 +163,7 @@ struct StageBindCacheInsert<'a> {
     list_id: u64,
     pso_raw: usize,
     now: Counts,
+    shift_epoch: u64,
     list_view_ptr: u64,
     made_mask: u64,
     made_offsets: &'a [u32; MADE_INLINE_SLOTS],
@@ -181,6 +182,7 @@ struct StageBindCache {
     constants_gen: u64,
     has_indexed: bool,
     counts: Counts,
+    shift_epoch: u64,
     persistent_len: u8,
     persistent: [(u32, u64); STAGE_BIND_PERSISTENT_MAX],
     list_view_ptr: u64,
@@ -202,6 +204,7 @@ impl Default for StageBindCache {
             constants_gen: 0,
             has_indexed: false,
             counts: Counts::default(),
+            shift_epoch: 0,
             persistent_len: 0,
             persistent: [(0, 0); STAGE_BIND_PERSISTENT_MAX],
             list_view_ptr: 0,
@@ -2057,6 +2060,7 @@ struct CarryLoopState<'a> {
     lasts_mask: u8,
     all_in_heap: bool,
     counts_clean: bool,
+    shifts_clean: bool,
     emptied: bool,
     opened: bool,
     pack_t252: bool,
@@ -2077,6 +2081,7 @@ struct StandBuildReq<'a> {
     layout: u64,
     list_id: u64,
     now: Counts,
+    now_shift_epoch: u64,
     reads: Reads<'a>,
     is_transient: bool,
     pack_t252: bool,
@@ -2089,6 +2094,7 @@ struct StandRetakeReq<'a> {
     first: u32,
     in_heap: u32,
     now: Counts,
+    now_shift_epoch: u64,
     reads: Reads<'a>,
     pack_t252: bool,
 }
@@ -2402,6 +2408,11 @@ struct Built {
     /// Unpacked HLSL replacement shaders (`!t.host.packed_t252`) strip bits `28..30`
     /// only when this flag is true, keeping 97%+ of tables on the zero-copy fast path.
     has_packed_shift: bool,
+    /// `HostHeap::table_shift_epoch()` observed before packing `words[..word_len]`.
+    /// When the live epoch advances, `sync_built_packed_shifts` re-verifies every
+    /// non-heap word against `HostHeap::shift_of` so packed `t252` shift bits can
+    /// never go stale (`#6436`).
+    shift_epoch: u64,
 }
 
 const PACKED_SHIFT_BITS: u32 =
@@ -2448,6 +2459,74 @@ fn unpack_table_slot(word: u32) -> u32 {
 #[inline(always)]
 fn word_has_packed_shift(word: u32) -> bool {
     (word & larp_shader::emit::CONSTANTS_IN_HEAP) == 0 && (word & PACKED_SHIFT_BITS) != 0
+}
+
+/// Re-checks packed raw-view shift bits (`bits 28..30`) on every built, non-heap
+/// entry of `built` against the live shift table (`shift_of`), updating `built.words`
+/// and `ENTRY_PACKED_SHIFT` in place whenever a referenced slot's shift changed.
+/// Returns `true` iff at least one table word changed (requiring a fresh ReBAR /
+/// scratch upload of `built.word_slice()`).
+#[inline]
+fn sync_packed_shifts_with(
+    built: &mut Built,
+    now_shift_epoch: u64,
+    mut shift_of: impl FnMut(u32) -> u32,
+) -> bool {
+    built.slot_chunk = 0;
+    built.slot_mask = 0;
+    let mut changed = false;
+    let mut has_packed = false;
+    let n_words = built.word_len.min(built.words.len());
+    for e in &mut built.entries {
+        let v = *e;
+        if (v & (UNBUILT | ENTRY_BYTES)) != 0 {
+            continue;
+        }
+        let k = (v & crate::tablefill::INDEX) as usize;
+        if k >= n_words {
+            continue;
+        }
+        let old_word = built.words[k];
+        if (old_word as i32) < 0 {
+            continue;
+        }
+        let slot = old_word & larp_shader::emit::TABLE_SLOT_MASK;
+        let sh = shift_of(slot);
+        let new_word = if sh == 0 {
+            slot
+        } else if sh == larp_shader::emit::SHIFT_STRUCTURE {
+            slot | larp_shader::emit::TABLE_STRUCTURE
+        } else {
+            slot | (((sh >> 2) & 3) << larp_shader::emit::TABLE_SHIFT_SHIFT)
+        };
+        let entry_packed = (new_word & PACKED_SHIFT_BITS) != 0;
+        has_packed |= entry_packed;
+        if new_word != old_word {
+            built.words[k] = new_word;
+            changed = true;
+        }
+        let next_v = if entry_packed {
+            v | ENTRY_PACKED_SHIFT
+        } else {
+            v & !ENTRY_PACKED_SHIFT
+        };
+        if next_v != v {
+            *e = next_v;
+        }
+    }
+    built.has_packed_shift = has_packed;
+    built.shift_epoch = now_shift_epoch;
+    changed
+}
+
+#[cold]
+#[inline(never)]
+fn sync_built_packed_shifts(
+    host: &crate::descriptor::host::HostHeap,
+    built: &mut Built,
+    now_shift_epoch: u64,
+) -> bool {
+    sync_packed_shifts_with(built, now_shift_epoch, |slot| host.shift_of(slot))
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2589,11 +2668,13 @@ impl PersistentBuilt {
             let was_made = b.made;
             // `V3-4.1`: preserve cross-reset persistent `Built` lists placed in the
             // unified 32 MiB ReBAR `SlotTableRing` when no entry owns a per-list
-            // `SINGLES` slot; `State::stand()` validates `writes`, `moved_stale`,
+            // `SINGLES` slot or per-frame `FrameSet` slot (`DOMAIN_SHARED_FRAMED`);
+            // `State::stand()` validates `writes`, `moved_stale`, `shift_epoch`,
             // quadrant safety, and re-owes `readable()` on the new `HostList`.
             let keep_rebar = !cfg!(feature = "diagnostics")
                 && was_made
                 && !b.has_list_owned
+                && (b.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) == 0
                 && b.ring_quad_abs != 0
                 && b.chunk != 0
                 && b.chunk == crate::descriptor::indirection::slot_table_ring_chunk();
@@ -2661,6 +2742,7 @@ impl PersistentBuilt {
                     if b.made {
                         let keep_rebar = !cfg!(feature = "diagnostics")
                             && !b.has_list_owned
+                            && (b.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) == 0
                             && b.ring_quad_abs != 0
                             && b.chunk != 0
                             && b.chunk == crate::descriptor::indirection::slot_table_ring_chunk();
@@ -2892,6 +2974,7 @@ impl Built {
         reuse_built_vec(&mut self.found);
         reuse_built_vec(&mut self.slot_words);
         self.has_packed_shift = false;
+        self.shift_epoch = 0;
     }
 
     /// Releases only oversized outlier capacities without clearing active
@@ -3013,8 +3096,18 @@ const UNBUILT: u32 = 1 << 24;
 /// or `TABLE_STRUCTURE` tag (eliminates the O(N) `has_packed_shift` second scan
 /// on every transient table bind!).
 const ENTRY_PACKED_SHIFT: u32 = 1 << 23;
+/// In an entry of [`Built::entries`]: slot word references a per-list `SINGLES`
+/// slot (`self.null_const_slot`) that is carriable within the same `HostList`
+/// (`ENTRY_CARRIABLE`) yet MUST NOT be reused across `HostList` resets
+/// (`has_list_owned`, `#6436`).
+const ENTRY_LIST_DYNAMIC: u32 = 1 << 22;
 const LASTS_MASK_COUNTS: u8 = 1 << 0;
 const LASTS_MASK_OPENING: u8 = 1 << 1;
+
+#[inline(always)]
+fn entry_is_list_owned(entry: u32) -> bool {
+    ((entry & (ENTRY_CARRIABLE | UNBUILT)) == 0) || ((entry & ENTRY_LIST_DYNAMIC) != 0)
+}
 
 #[inline(always)]
 fn unbuilt_on() -> bool {
@@ -3029,7 +3122,15 @@ fn unbuilt_on() -> bool {
 
 #[inline(always)]
 fn mark_unbuilt(entry: u32) -> u32 {
-    entry & !(3 << OWN_SHIFT | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES | ENTRY_PACKED_SHIFT) | OWED | UNBUILT
+    entry
+        & !(3 << OWN_SHIFT
+            | 3 << LASTS_SHIFT
+            | ENTRY_CARRIABLE
+            | ENTRY_BYTES
+            | ENTRY_PACKED_SHIFT
+            | ENTRY_LIST_DYNAMIC)
+        | OWED
+        | UNBUILT
 }
 
 /// How long the work of making an entry's memory readable stands in its
@@ -3131,6 +3232,10 @@ struct Entry {
     lasts: Lasts,
     own: Own,
     domain: u8,
+    /// True for per-list `SINGLES` slots that stay `Own::None` for intra-list
+    /// `from_before` carry (`self.null_const_slot`) yet are retired at `HostList`
+    /// reset and therefore forbid cross-list `reused_persistent`.
+    list_dynamic: bool,
 }
 
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
@@ -8536,6 +8641,9 @@ impl State {
         self.quad_mask = Some(mask);
         self.quad_classed = None;
         self.bump_draw_state();
+        if self.pipeline != 0 && crate::pipeline::wants_quad_prewarm(true, false) {
+            crate::pipeline::prewarm_quad(self.pipeline as This);
+        }
         #[cfg(feature = "diagnostics")]
         {
             quad_count(QuadN::Set, 1);
@@ -9155,6 +9263,7 @@ impl State {
         let next_ui_halved = crate::ui_half::rescales(ui_half_counts);
         if next_ui_halved != self.ui_halved {
             self.ui_halved = next_ui_halved;
+            self.ff_host_set &= !(FF_VIEWPORTS | FF_SCISSORS);
             if !self.viewports.is_empty() {
                 self.ff_dirty |= FF_VIEWPORTS;
             }
@@ -9788,6 +9897,9 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
+        if self.pipeline != 0 && crate::pipeline::wants_quad_prewarm(self.quad_mask.is_some(), p.mesh) {
+            crate::pipeline::prewarm_quad(self.pipeline as This);
+        }
         let p = if self.quad_mask.is_some() { self.quad_pipeline(p) } else { p };
         match list.take_pass_state() {
             crate::host::PASS_STATE_FULL => self.set_again(list),
@@ -10228,6 +10340,22 @@ impl State {
                     return false;
                 }
             }
+            // W4 (`crate::w4::stand_idle_elide`): skip all per-stage binding work when the
+            // stage has no user data, root views, or descriptor tables.
+            let user_data_dwords = stage.user_data.map_or(0, |(_, d)| d as usize);
+            let root_views = stage.root_cbvs.len()
+                + stage.root_srvs.len()
+                + stage.root_uavs.len()
+                + usize::from(stage.tables_param.is_some())
+                + usize::from(stage.strides_param.is_some())
+                + usize::from(stage.shifts_param.is_some())
+                + usize::from(plan.memory)
+                + usize::from(stage.layer_constants.is_some())
+                + usize::from(stage.layer_constants_cbv.is_some());
+            let tables = usize::from(plan.lists) + plan.table_used.len();
+            if crate::w4::stand_idle_elide(user_data_dwords, root_views, tables, 0) {
+                continue;
+            }
             let stage_stores = t.stores;
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
@@ -10258,6 +10386,8 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         let cache_hit: Option<(Arg, u64)> = None;
                         #[cfg(not(feature = "diagnostics"))]
+                        let shift_epoch = if packed_t252_fast() { bl.host.table_shift_epoch() } else { 0 };
+                        #[cfg(not(feature = "diagnostics"))]
                         if cache_ways > 0
                             && let Some(cache) = self.stage_bind_cache.as_deref_mut()
                         {
@@ -10274,6 +10404,7 @@ impl State {
                                     && c.pso_raw == pso_raw
                                     && c.stage_idx == stage_idx as u8
                                     && c.table_gen == tgen
+                                    && c.shift_epoch == shift_epoch
                                     && (!c.has_indexed || c.constants_gen == cgen)
                                 {
                                     let now = match stage_counts {
@@ -10375,6 +10506,7 @@ impl State {
                                         list_id,
                                         pso_raw,
                                         now,
+                                        shift_epoch,
                                         list_view_ptr: _v.1,
                                         made_mask,
                                         made_offsets: &made_offsets,
@@ -10440,6 +10572,24 @@ impl State {
                 crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
+            }
+            // Root CBV (`b13 space50`, 128 B / 32 dwords) for `larp_shader::emit::hdr_join` (`W9D-15`).
+            if let Some(param) = stage.layer_constants_cbv {
+                let mut cb = [0u32; 32];
+                cb[..16].copy_from_slice(&crate::tonemap::constants());
+                if crate::hdr::vignette_off() {
+                    cb[25] = 1.0f32.to_bits();
+                }
+                let Some((_, _, gpu, to)) = list.scratch_view_aligned(256, 256) else {
+                    return false;
+                };
+                // SAFETY: 256-byte aligned scratch allocation of 256 bytes; `cb` is 128 bytes.
+                unsafe {
+                    std::ptr::write_bytes(to, 0, 256);
+                    std::ptr::copy_nonoverlapping(cb.as_ptr().cast::<u8>(), to, std::mem::size_of_val(&cb));
+                    self.sent.set(list, compute, param, Arg::Cbv, gpu);
+                }
+                crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
@@ -10935,6 +11085,7 @@ impl State {
             list_id,
             pso_raw,
             now,
+            shift_epoch,
             list_view_ptr,
             made_mask,
             made_offsets,
@@ -11007,6 +11158,7 @@ impl State {
             constants_gen: self.constants_gen[bind_idx],
             has_indexed,
             counts: now,
+            shift_epoch,
             persistent_len: p_len as u8,
             persistent: p_arr,
             list_view_ptr,
@@ -11880,7 +12032,25 @@ impl State {
             (x, y, z)
         };
         let native = crate::native::any_on() && self.native_dispatch(list, p, dx, dy, dz);
-        if !native {
+        let mut ser_dispatched = false;
+        if !native && let Some(ser) = p.ser.as_ref() {
+            match ser.dispatch_rays(&list.list, dx, dy, dz) {
+                Ok(()) => {
+                    // `SetPipelineState1` replaces the active graphics/compute PSO on `list`.
+                    self.host_pipeline = 0;
+                    self.bump_draw_state();
+                    ser_dispatched = true;
+                }
+                Err(e) => {
+                    once!(
+                        p.name_id,
+                        error = %e,
+                        "DXR 1.2 SER DispatchRays failed; falling back to compute Dispatch"
+                    );
+                }
+            }
+        }
+        if !native && !ser_dispatched {
             let max_x = if dy == 1 && dz == 1 {
                 crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART)
             } else {
@@ -13793,6 +13963,8 @@ impl State {
         };
         let mut first_chunk: usize = 0;
         let mut all_same_chunk = true;
+        let pack_t252 = packed_t252_fast();
+        let now_shift_epoch = if pack_t252 { host.table_shift_epoch() } else { 0 };
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -13855,6 +14027,7 @@ impl State {
                     && b.live == live_serial
                     && b.heap == heap_key
                     && b.writes == writes
+                    && (!pack_t252 || b.shift_epoch == now_shift_epoch)
                     && !b.moved_stale(now.moved)
                     && ((b.lasts_mask & LASTS_MASK_COUNTS) == 0
                         || (b.counts.buffers == now.buffers && b.counts.textures == now.textures))
@@ -14146,9 +14319,33 @@ impl State {
         };
         let same_record = in_range && record_eq_32(&built.records[i], &record);
         if same_record && (old & ENTRY_CARRIABLE) != 0 {
+            let mut cur_e = old;
+            if s.pack_t252 && !s.shifts_clean && (old & ENTRY_BYTES) == 0 {
+                let cur_word = built.words[k as usize];
+                if (cur_word as i32) >= 0 {
+                    let repacked = pack_table_word(
+                        ctx.host,
+                        cur_word & larp_shader::emit::TABLE_SLOT_MASK,
+                        true,
+                    );
+                    let entry_packed = word_has_packed_shift(repacked);
+                    if repacked != cur_word {
+                        built.words[k as usize] = repacked;
+                        s.changed = true;
+                    }
+                    cur_e = if entry_packed {
+                        cur_e | ENTRY_PACKED_SHIFT
+                    } else {
+                        cur_e & !ENTRY_PACKED_SHIFT
+                    };
+                    if cur_e != old {
+                        built.entries[i] = cur_e;
+                    }
+                }
+            }
             #[cfg(feature = "diagnostics")]
             if crate::perf_flags::diag_checks() {
-                let was_bytes = (old & ENTRY_BYTES) != 0;
+                let was_bytes = (cur_e & ENTRY_BYTES) != 0;
                 self.carry_checked(
                     ctx.list,
                     in_range.then_some(s.first + k),
@@ -14156,29 +14353,29 @@ impl State {
                     ctx.heap_key,
                     ctx.staged_here,
                     handle_k,
-                    old,
+                    cur_e,
                     built.words[k as usize],
                     was_bytes,
                 );
             }
-            if s.pack_t252 && (old & ENTRY_PACKED_SHIFT) != 0 {
+            if s.pack_t252 && (cur_e & ENTRY_PACKED_SHIFT) != 0 {
                 s.has_packed_shift = true;
             }
-            if s.counts_clean && (old & OWED) == 0 {
-                s.lasts_mask |= Lasts::mask_bit_of(old);
+            if s.counts_clean && (cur_e & OWED) == 0 {
+                s.lasts_mask |= Lasts::mask_bit_of(cur_e);
                 s.carried_slow += 1;
                 return Some(());
             }
             let next_e = if s.counts_clean {
-                old
+                cur_e
             } else {
-                match Lasts::of(old) {
-                    Lasts::Counts if s.emptied => old | OWED,
-                    Lasts::Opening if s.opened => old | OWED,
-                    _ => old,
+                match Lasts::of(cur_e) {
+                    Lasts::Counts if s.emptied => cur_e | OWED,
+                    Lasts::Opening if s.opened => cur_e | OWED,
+                    _ => cur_e,
                 }
             };
-            if next_e != old {
+            if next_e != cur_e {
                 built.entries[i] = next_e;
             }
             if next_e & OWED != 0 {
@@ -14250,6 +14447,7 @@ impl State {
                 lasts: Lasts::List,
                 own: Own::Place,
                 domain: 0,
+                list_dynamic: false,
             },
             None => {
                 #[cfg(not(feature = "diagnostics"))]
@@ -14263,6 +14461,7 @@ impl State {
                             lasts: Lasts::List,
                             own: Own::None,
                             domain: 0,
+                            list_dynamic: true,
                         })
                     }
                     crate::descriptor::ParsedRecord::Constant(address, size)
@@ -14278,6 +14477,7 @@ impl State {
                                 lasts: Lasts::List,
                                 own: Own::Place,
                                 domain: 0,
+                                list_dynamic: false,
                             })
                         })
                     }
@@ -14481,6 +14681,7 @@ impl State {
                         lasts: Lasts::List,
                         own: Own::Place,
                         domain: 0,
+                        list_dynamic: false,
                     }
                 }
                 None => {
@@ -14495,6 +14696,7 @@ impl State {
                                 lasts: Lasts::List,
                                 own: Own::None,
                                 domain: 0,
+                                list_dynamic: true,
                             })
                         }
                         crate::descriptor::ParsedRecord::Constant(address, size)
@@ -14510,6 +14712,7 @@ impl State {
                                     lasts: Lasts::List,
                                     own: Own::Place,
                                     domain: 0,
+                                    list_dynamic: false,
                                 })
                             })
                         }
@@ -14554,7 +14757,8 @@ impl State {
             built.entries[i] = walked(e, &entry, is_bytes, entry_packed_shift);
         }
         built.has_packed_shift = has_packed_shift;
-        built.has_list_owned = built.entries.iter().any(|&e| (e & (ENTRY_CARRIABLE | UNBUILT)) == 0);
+        built.shift_epoch = req.now_shift_epoch;
+        built.has_list_owned = built.entries.iter().any(|&e| entry_is_list_owned(e));
         built.has_fed_heap_ref = !built.bytes.is_empty()
             || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
         built.lasts_mask = lasts_mask;
@@ -14693,7 +14897,8 @@ impl State {
             }
         }
         built.has_packed_shift = has_packed_shift;
-        built.has_list_owned = built.entries.iter().any(|&e| (e & (ENTRY_CARRIABLE | UNBUILT)) == 0);
+        built.shift_epoch = req.now_shift_epoch;
+        built.has_list_owned = built.entries.iter().any(|&e| entry_is_list_owned(e));
         built.has_fed_heap_ref = !built.bytes.is_empty()
             || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
         built.stage_domains = new_domains;
@@ -14861,6 +15066,10 @@ impl State {
         let mut touched_counts = false;
         let list_id = list.id();
         let pack_t252 = packed_t252_fast();
+        // Capture `table_shift_epoch` (Acquire) BEFORE reading any `host.shift_of`
+        // so any concurrent `write_shift` either appears in `shift_of` now or leaves
+        // a newer epoch that forces `sync_built_packed_shifts` on the next bind (`#6436`).
+        let now_shift_epoch = if pack_t252 { host.table_shift_epoch() } else { 0 };
         let ctx = ListEntryCtx { list, host, heap_key, staged_here, stores };
         let stands = built.made
             && built.part == self.part
@@ -14886,6 +15095,7 @@ impl State {
                 && matches!(described, Described::Persistent(_))
                 && built.made
                 && !built.has_list_owned
+                && (built.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) == 0
                 && built.heap == heap_key
                 && built.writes == writes
                 && built.ring_quad_abs != 0
@@ -14907,9 +15117,14 @@ impl State {
                     false
                 };
                 if fed_ok {
-                    let quad_ok = if crate::descriptor::indirection::slot_table_ring_touch_quad(
-                        built.ring_quad_abs - 1,
-                    ) {
+                    let shifts_changed = pack_t252
+                        && built.shift_epoch != now_shift_epoch
+                        && sync_built_packed_shifts(host, built, now_shift_epoch);
+                    let quad_ok = if !shifts_changed
+                        && crate::descriptor::indirection::slot_table_ring_touch_quad(
+                            built.ring_quad_abs - 1,
+                        )
+                    {
                         true
                     } else if let Some(place) = self.put(list, heap_key, host, built.word_slice()) {
                         (built.chunk, built.offset, built.ring_quad_abs) = place;
@@ -14976,6 +15191,7 @@ impl State {
                 let opened = built.counts.objects != now.objects;
                 let all_in_heap = count <= in_heap;
                 let counts_clean = !emptied && !opened;
+                let shifts_clean = !pack_t252 || built.shift_epoch == now_shift_epoch;
                 let owing_words = built.word_len.div_ceil(64);
                 if built.owing.len() != owing_words {
                     built.owing.clear();
@@ -14987,7 +15203,8 @@ impl State {
                 let n_entries = built.entries.len().min(built.records.len());
                 debug_assert_eq!(built.records.len(), built.entries.len());
                 let hv_range = host.heap_view_range();
-                let fast_carry_ok = all_in_heap && counts_clean && !cfg!(feature = "diagnostics");
+                let fast_carry_ok =
+                    all_in_heap && counts_clean && shifts_clean && !cfg!(feature = "diagnostics");
                 let mut carry = CarryLoopState {
                     built,
                     stage_ctx_cache,
@@ -15006,6 +15223,7 @@ impl State {
                     lasts_mask: 0,
                     all_in_heap,
                     counts_clean,
+                    shifts_clean,
                     emptied,
                     opened,
                     pack_t252,
@@ -15099,10 +15317,15 @@ impl State {
                     built.owing_lo = owing_lo;
                     built.owing_hi = owing_hi;
                 }
+                if !shifts_clean {
+                    built.slot_chunk = 0;
+                    built.slot_mask = 0;
+                }
+                built.shift_epoch = now_shift_epoch;
                 if changed {
                     built.slot_chunk = 0;
                     built.slot_mask = 0;
-                    built.has_list_owned = built.entries.iter().any(|&e| (e & (ENTRY_CARRIABLE | UNBUILT)) == 0);
+                    built.has_list_owned = built.entries.iter().any(|&e| entry_is_list_owned(e));
                     built.has_fed_heap_ref = !built.bytes.is_empty()
                         || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
                     (built.chunk, built.offset, built.ring_quad_abs) =
@@ -15132,6 +15355,7 @@ impl State {
                     layout,
                     list_id,
                     now,
+                    now_shift_epoch,
                     reads,
                     is_transient,
                     pack_t252,
@@ -15147,10 +15371,20 @@ impl State {
                 first,
                 in_heap,
                 now,
+                now_shift_epoch,
                 reads,
                 pack_t252,
             };
             return self.stand_retake_moved(&ctx, &mut req, built);
+        }
+        if pack_t252 && built.shift_epoch != now_shift_epoch {
+            if sync_built_packed_shifts(host, built, now_shift_epoch) {
+                let Some(place) = self.put(list, heap_key, host, built.word_slice()) else {
+                    built.made = false;
+                    return None;
+                };
+                (built.chunk, built.offset, built.ring_quad_abs) = place;
+            }
         }
         if built.counts != now {
             Self::stand_reowe_counts(built, now);
@@ -15220,7 +15454,7 @@ impl State {
                     built.stage_domains |= entry.domain;
                     let next_e = walked(e, &entry, false, entry_packed_shift);
                     built.entries[i] = next_e;
-                    if (next_e & ENTRY_CARRIABLE) == 0 {
+                    if entry_is_list_owned(next_e) {
                         built.has_list_owned = true;
                     }
                     if (packed & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
@@ -15281,7 +15515,7 @@ impl State {
                     built.stage_domains |= entry.domain;
                     let next_e = walked(e, &entry, false, entry_packed_shift);
                     built.entries[i] = next_e;
-                    if (next_e & ENTRY_CARRIABLE) == 0 {
+                    if entry_is_list_owned(next_e) {
                         built.has_list_owned = true;
                     }
                     if (packed & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
@@ -15793,6 +16027,7 @@ impl State {
                     lasts: lasts_of(steady),
                     own: Own::Refused,
                     domain: 0,
+                    list_dynamic: false,
                 });
             }
             ColdEntryView::View(view) => view,
@@ -15804,6 +16039,7 @@ impl State {
                 lasts: Lasts::List,
                 own: Own::Place,
                 domain: 0,
+                list_dynamic: false,
             })
         };
         // A constant view's place, kept: its bytes were asked for when it was
@@ -15823,13 +16059,15 @@ impl State {
                 let index = self.null_constants(heap_key, host)?;
                 count(constant_kind);
                 // The null constant slot is list-immutable: mark `Own::None` so `from_before`
-                // carries identical null constant records without rebuilding.
+                // carries identical null constant records without rebuilding, while
+                // `list_dynamic: true` keeps `has_list_owned = true` across `HostList` resets.
                 Some(Entry {
                     word: index,
                     owed: false,
                     lasts: Lasts::List,
                     own: Own::None,
                     domain: 0,
+                    list_dynamic: true,
                 })
             }
             // A constant view: where its constants lie, for the shader's
@@ -15908,6 +16146,7 @@ impl State {
                         lasts: Lasts::List,
                         own: Own::None,
                         domain: 0,
+                        list_dynamic: false,
                     })
                 }
             },
@@ -15948,6 +16187,7 @@ impl State {
                     lasts: lasts_of(steady),
                     own: Own::View,
                     domain: 0,
+                    list_dynamic: false,
                 })
             }
             None => {
@@ -15959,6 +16199,7 @@ impl State {
                     lasts: Lasts::List,
                     own: Own::None,
                     domain: 0,
+                    list_dynamic: false,
                 })
             }
         }
@@ -16005,6 +16246,7 @@ impl State {
                 lasts: Lasts::List,
                 own: Own::None,
                 domain: 0,
+                list_dynamic: false,
             });
         }
         let parsed = match pre_parsed {
@@ -16038,6 +16280,7 @@ impl State {
                                     lasts: Lasts::List,
                                     own: Own::None,
                                     domain: q.domain,
+                                    list_dynamic: false,
                                 });
                             }
                         }
@@ -16056,6 +16299,7 @@ impl State {
                                         lasts: Lasts::Counts,
                                         own: Own::None,
                                         domain: q.domain,
+                                        list_dynamic: false,
                                     });
                                 }
                             } else if ready.is_some() || !read {
@@ -16073,6 +16317,7 @@ impl State {
                                     lasts,
                                     own: Own::None,
                                     domain: q.domain,
+                                    list_dynamic: false,
                                 });
                             }
                         }
@@ -16210,6 +16455,7 @@ impl State {
                     lasts,
                     own: Own::None,
                     domain: taken.domain,
+                    list_dynamic: false,
                 });
             }
             Got::Direct(view) | Got::Other(view) => ColdEntryView::View(Some(view)),
@@ -16508,7 +16754,7 @@ impl State {
         let &[target] = self.targets.as_slice() else {
             return;
         };
-        crate::fsr_reactive::before_target_draw(list, target as This, p, is_fsr_alpha_blend_state(&p.state));
+        crate::fsr_reactive::before_target_draw(list, target as This, p, p.alpha_blend);
     }
 
     #[inline]
@@ -19766,13 +20012,22 @@ fn walked(entry: u32, found: &Entry, is_bytes: bool, packed_shift: bool) -> u32 
     let carries = matches!(found.own, Own::None)
         || (matches!(found.own, Own::Place)
             && (is_bytes || (found.word & larp_shader::emit::CONSTANTS_IN_HEAP) != 0));
-    entry & !(3 << OWN_SHIFT | OWED | 3 << LASTS_SHIFT | ENTRY_CARRIABLE | ENTRY_BYTES | UNBUILT | ENTRY_PACKED_SHIFT)
+    entry
+        & !(3 << OWN_SHIFT
+            | OWED
+            | 3 << LASTS_SHIFT
+            | ENTRY_CARRIABLE
+            | ENTRY_BYTES
+            | UNBUILT
+            | ENTRY_PACKED_SHIFT
+            | ENTRY_LIST_DYNAMIC)
         | (found.own as u32) << OWN_SHIFT
         | if found.owed { OWED } else { 0 }
         | (found.lasts as u32) << LASTS_SHIFT
         | if carries { ENTRY_CARRIABLE } else { 0 }
         | if is_bytes { ENTRY_BYTES } else { 0 }
         | if packed_shift { ENTRY_PACKED_SHIFT } else { 0 }
+        | if found.list_dynamic { ENTRY_LIST_DYNAMIC } else { 0 }
 }
 
 impl Built {
@@ -22176,6 +22431,7 @@ fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
 /// depth-write-disabled non-additive alpha blending for `crate::fsr_reactive`.
 /// Returns `false` when `state` is empty (release builds rely on `after_title_copy`
 /// or `LARP_FSR_REACTIVE_BEFORE=<hash>` until coordinator adds `HostPipeline::alpha_blend`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_fsr_alpha_blend_state(state: &str) -> bool {
     if state.is_empty() {
         return false;
@@ -22291,5 +22547,102 @@ mod r2_integration_tests {
         assert!(!is_fsr_alpha_blend_state("depth true write 1 func 4; blend false src 2 dst 1 op 1 mask 0xf"));
         assert!(!is_fsr_alpha_blend_state("depth true write 0 func 4; blend true src 2 dst 2 op 1 mask 0xf"));
         assert!(is_fsr_alpha_blend_state("depth true write 0 func 4; blend true src 5 dst 6 op 1 mask 0xf"));
+    }
+
+    #[test]
+    fn sync_packed_shifts_repacks_stale_slots_and_preserves_heap_bytes() {
+        use larp_shader::emit::{
+            BYTES_IN_HEAP, BYTES_PLACE, SHIFT_STRUCTURE, TABLE_SHIFT_SHIFT, TABLE_STRUCTURE,
+        };
+
+        let mut built = Built::default();
+        built.word_len = 4;
+        // slot 0: dynamic slot 100 with initial shift 4
+        // slot 1: dynamic slot 101 with initial shift 0
+        // slot 2: BYTES_IN_HEAP with off-16 BYTES_PLACE=2 (8 bytes)
+        // slot 3: UNBUILT deferred slot
+        let w0_init = 100u32 | (1u32 << TABLE_SHIFT_SHIFT);
+        let w1_init = 101u32;
+        let w2_heap = BYTES_IN_HEAP | (2u32 << BYTES_PLACE.trailing_zeros()) | 0x42;
+        built.words = vec![w0_init, w1_init, w2_heap, 0];
+        built.entries = vec![
+            0 | ENTRY_CARRIABLE | ENTRY_PACKED_SHIFT,
+            1 | ENTRY_CARRIABLE,
+            2 | ENTRY_CARRIABLE | ENTRY_BYTES,
+            3 | UNBUILT | OWED,
+        ];
+        built.slot_chunk = 0x1234;
+        built.slot_mask = 0x1;
+        built.has_packed_shift = true;
+        built.shift_epoch = 1;
+
+        // Epoch bumped due to unrelated slot: no words changed, `shift_epoch` advances cleanly.
+        let changed = sync_packed_shifts_with(&mut built, 2, |slot| match slot {
+            100 => 4,
+            101 => 0,
+            _ => 0,
+        });
+        assert!(!changed);
+        assert_eq!(built.shift_epoch, 2);
+        assert_eq!(built.slot_chunk, 0);
+        assert_eq!(built.slot_mask, 0);
+        assert!(built.has_packed_shift);
+        assert_eq!(built.words[0], w0_init);
+        assert_eq!(built.words[2], w2_heap);
+
+        // Slot 100 changes shift 4 -> 12 and slot 101 becomes SHIFT_STRUCTURE.
+        let changed2 = sync_packed_shifts_with(&mut built, 3, |slot| match slot {
+            100 => 12,
+            101 => SHIFT_STRUCTURE,
+            _ => 0,
+        });
+        assert!(changed2);
+        assert_eq!(built.shift_epoch, 3);
+        assert_eq!(built.words[0], 100u32 | (3u32 << TABLE_SHIFT_SHIFT));
+        assert_eq!(built.words[1], 101u32 | TABLE_STRUCTURE);
+        assert_eq!(built.words[2], w2_heap);
+        assert_ne!(built.entries[0] & ENTRY_PACKED_SHIFT, 0);
+        assert_ne!(built.entries[1] & ENTRY_PACKED_SHIFT, 0);
+        assert!(built.has_packed_shift);
+
+        // Both return to shift 0 -> `has_packed_shift` clears cleanly.
+        let changed3 = sync_packed_shifts_with(&mut built, 4, |_| 0);
+        assert!(changed3);
+        assert_eq!(built.words[0], 100u32);
+        assert_eq!(built.words[1], 101u32);
+        assert_eq!(built.entries[0] & ENTRY_PACKED_SHIFT, 0);
+        assert_eq!(built.entries[1] & ENTRY_PACKED_SHIFT, 0);
+        assert!(!built.has_packed_shift);
+    }
+
+    #[test]
+    fn null_const_slot_entry_is_carriable_yet_list_owned() {
+        let entry = Entry {
+            word: 42,
+            owed: false,
+            lasts: Lasts::List,
+            own: Own::None,
+            domain: 0,
+            list_dynamic: true,
+        };
+        let packed_e = walked(0, &entry, false, false);
+        assert_ne!(packed_e & ENTRY_CARRIABLE, 0, "null_const_slot must carry within the same list");
+        assert_ne!(packed_e & ENTRY_LIST_DYNAMIC, 0, "null_const_slot must mark ENTRY_LIST_DYNAMIC");
+        assert!(entry_is_list_owned(packed_e), "null_const_slot must prevent cross-list persistent reuse");
+
+        let staged_e = walked(
+            0,
+            &Entry {
+                word: 99,
+                owed: false,
+                lasts: Lasts::List,
+                own: Own::None,
+                domain: 1,
+                list_dynamic: false,
+            },
+            false,
+            false,
+        );
+        assert!(!entry_is_list_owned(staged_e), "staged entry remains cross-list reusable");
     }
 }
