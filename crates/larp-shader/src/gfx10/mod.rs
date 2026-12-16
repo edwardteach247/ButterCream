@@ -17,6 +17,8 @@
 mod fields;
 mod opcodes;
 mod sp3;
+mod writes;
+pub use writes::{Writes, writes};
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, SmallOps, Valu};
 
@@ -261,14 +263,25 @@ pub(crate) fn control<'a>(
 }
 
 fn flow(inst: &Instruction, next: usize, len: usize) -> Result<Flow, ShaderError> {
+    flow_at(inst.encoding, inst.opcode, inst.words[0], inst.offset, next, len)
+}
+
+fn flow_at(
+    encoding: Encoding,
+    opcode: u16,
+    first: u32,
+    offset: usize,
+    next: usize,
+    len: usize,
+) -> Result<Flow, ShaderError> {
     let target = || {
-        let delta = 4 * i64::from(inst.words[0] as u16 as i16);
+        let delta = 4 * i64::from(first as u16 as i16);
         usize::try_from(next as i64 + delta)
             .ok()
             .filter(|&t| t < len)
-            .ok_or(isa(inst.offset, "branch target outside the code"))
+            .ok_or(isa(offset, "branch target outside the code"))
     };
-    Ok(match (inst.encoding, inst.name().unwrap_or("")) {
+    Ok(match (encoding, name(encoding, opcode).unwrap_or("")) {
         (
             Encoding::Sopp,
             "s_endpgm" | "s_endpgm_saved" | "s_endpgm_ordered_ps_done" | "s_code_end",
@@ -329,12 +342,28 @@ fn far_jump<'a>(
     Ok(None)
 }
 
+fn word_at(code: &[u8], offset: usize, i: usize) -> Result<u32, ShaderError> {
+    code.get(offset + 4 * i..offset + 4 * i + 4)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+        .ok_or(isa(offset, "instruction runs past the end of the code"))
+}
+
 fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
-    let word = |i: usize| {
-        code.get(offset + 4 * i..offset + 4 * i + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
-            .ok_or(isa(offset, "instruction runs past the end of the code"))
-    };
+    let (encoding, opcode, len, _) = header(code, offset)?;
+    let mut words = Words::empty();
+    for i in 0..len {
+        words.push(word_at(code, offset, i)?);
+    }
+    Ok(Instruction {
+        offset,
+        encoding,
+        opcode,
+        words,
+    })
+}
+
+fn header(code: &[u8], offset: usize) -> Result<(Encoding, u16, usize, u32), ShaderError> {
+    let word = |i: usize| word_at(code, offset, i);
     let w = word(0)?;
     let (encoding, opcode, len) = if w >> 31 == 0 {
         let src0 = w & 0x1FF;
@@ -420,16 +449,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
-    let mut words = Words::empty();
-    for i in 0..len {
-        words.push(word(i)?);
-    }
-    Ok(Instruction {
-        offset,
-        encoding,
-        opcode: opcode as u16,
-        words,
-    })
+    Ok((encoding, opcode as u16, len, w))
 }
 
 /// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1

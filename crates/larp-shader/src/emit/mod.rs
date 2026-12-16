@@ -118,6 +118,7 @@ mod made;
 mod mesh_bounds;
 pub mod mesh_link;
 mod meshexact;
+mod origins;
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_grid_enabled, postfx_strips_for, with_postfx_strips};

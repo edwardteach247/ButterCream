@@ -371,8 +371,8 @@ pub(crate) struct Parts<'a> {
 }
 
 enum Stop {
-    /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// One or more phis whose incoming value has no DXIL form were read: redo with them missing.
+    Retry(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -1837,8 +1837,12 @@ fn lower_with_ieee<'a>(
                 }
                 return Ok(l);
             }
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(more)) => {
+                let before = bad.len();
+                for (v, why) in more {
+                    bad.entry(v).or_insert(why);
+                }
+                if bad.len() == before {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -2200,9 +2204,13 @@ struct Lower<'a> {
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
+    /// Lazy scalar origin index for [`Self::skipped_scalar`] (built only on
+    /// compute shaders that hit a skipped-region scalar join).
+    origins: Option<super::origins::Origins<'a>>,
     mask_phis: FxHashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
-    data_phis: Vec<(V, usize, usize)>,
+    /// `(phi_value, block, phi_index, wave_way_places_phi)`.
+    data_phis: Vec<(V, usize, usize, Option<V>)>,
     read_phis: HashSet<Value>,
     params: &'a FxHashMap<Value, (usize, u32)>,
     user_data: Option<V>,
@@ -7218,6 +7226,49 @@ pub fn host_uses_wave32() -> bool {
     FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SKIPPED_SCALARS: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether scalars written inside a compute region skipped by `s_cbranch_execz`
+/// are broadcast wave-wide at forward joins (`LARP_SKIPPED_SCALARS=0` turns
+/// it off). Matches the console's wave-wide scalar execution when any lane runs
+/// the skipped region.
+/// Ported from `iamsandakelum/ravana` (`4806dcc4`, GPL-3.0-or-later) via `17-revive` (`70f0e6a`).
+pub fn skipped_scalars_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIPPED_SCALARS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SKIPPED_SCALARS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+/// Retry each phi whose zeroed edge became live while the other joins were filled.
+/// Multiple live edges for one phi still produce one retry, using the first live edge reason.
+/// Ported from `02-larpcity` (`61331723`, `#3426`, GPL-3.0-or-later).
+fn live_zeroed_retries(
+    zeroed: &[(Value, usize, Why)],
+    live: &HashSet<(Value, usize)>,
+) -> Vec<(Value, Why)> {
+    let mut retries = Vec::new();
+    let mut seen = HashSet::new();
+    for &(value, edge, why) in zeroed {
+        if live.contains(&(value, edge)) && seen.insert(value) {
+            retries.push((value, why));
+        }
+    }
+    retries
+}
+
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let ops: Vec<&Operand> = match &i.fields {
@@ -7905,6 +7956,7 @@ impl<'a> Lower<'a> {
             data_phis: Vec::new(),
             read_phis: HashSet::new(),
             stale: HashSet::new(),
+            origins: None,
             params: &shared.params,
             user_data: None,
             user_reads: BTreeMap::new(),
@@ -8939,6 +8991,7 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            let mut whole_joins = Vec::new();
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -8946,12 +8999,16 @@ impl<'a> Lower<'a> {
                     Reg::ModeIeee if !self.ieee.runtime.contains(&phi.value) => continue,
                     Reg::Scc => {
                         let v = self.s.m.phi(self.cur, self.s.t.i1);
-                        self.data_phis.push((v, b, i));
+                        self.data_phis.push((v, b, i, None));
                         Val::Bit(v)
                     }
                     _ => {
                         let v = self.s.m.phi(self.cur, self.s.t.i32);
-                        self.data_phis.push((v, b, i));
+                        let at = self.data_phis.len();
+                        if self.wave_join(b, i) {
+                            whole_joins.push((phi.value, v, at));
+                        }
+                        self.data_phis.push((v, b, i, None));
                         Val::I32(v)
                     }
                 };
@@ -8968,6 +9025,11 @@ impl<'a> Lower<'a> {
                     self.free_phis.push((v, b, i));
                     self.free.insert(phi.value, v);
                 }
+            }
+            for (value, made, at) in whole_joins {
+                let (places, joined) = self.wave_way(made);
+                self.data_phis[at].3 = Some(places);
+                self.vals.insert(value, Val::I32(joined));
             }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].start) {
                 let left = self.lds_left.start.get(b).copied().unwrap_or(false)
@@ -22555,6 +22617,158 @@ impl<'a> Lower<'a> {
         live
     }
 
+    /// Whether `phi` (`index` of block `b`) is an SGPR dword written inside a
+    /// compute region skipped by a per-lane `s_cbranch_execz`, with edges
+    /// bringing values of more than one origin (`Origins`).
+    /// Ported from `iamsandakelum/ravana` (`4806dcc4`, GPL-3.0-or-later) via `17-revive` (`70f0e6a`).
+    fn skipped_scalar(&mut self, b: usize, index: usize) -> bool {
+        if !skipped_scalars_enabled() {
+            return false;
+        }
+        let p = self.x.p;
+        let st = self.x.st;
+        let phi = &p.blocks[b].phis[index];
+        if !matches!(phi.reg, Reg::S(0..=105))
+            || st.masks.contains_key(&phi.value)
+            || st.highs.contains_key(&phi.value)
+        {
+            return false;
+        }
+        let has_skip = p.blocks[b].preds.iter().any(|&q| {
+            if self.block[q].is_none() || st.wide.contains(&q) {
+                return false;
+            }
+            let body = &p.blocks[q];
+            let skipping = body
+                .insts
+                .last()
+                .is_some_and(|op| op.name() == "s_cbranch_execz");
+            let past = matches!(body.exit, Exit::Branch { taken, .. } if taken == b);
+            let per_lane = matches!(st.exits[q], LaneExit::Branch { when, .. }
+                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
+            skipping && past && per_lane
+        });
+        if !has_skip {
+            return false;
+        }
+        let origins = self
+            .origins
+            .get_or_insert_with(|| super::origins::Origins::new(p));
+        !origins.one(&phi.args)
+    }
+
+    /// Whether an instruction reads `value`, or the value of a join it feeds,
+    /// through joins (`self.readers`).
+    fn read_somewhere(&self, value: Value) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![value];
+        while let Some(at) = pending.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            if self.readers.insts.get(&at).is_some_and(|v| !v.is_empty()) {
+                return true;
+            }
+            if let Some(phis) = self.readers.phis.get(&at) {
+                pending.extend(phis.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// Whether the console wave takes scalar join `index` of block `b` as a
+    /// whole via [`Self::wave_way`]: a forward-only numeric SGPR join in a
+    /// compute shader running whole console waves on a single host wave (32-lane
+    /// waves on any host, or native 64-lane waves on a 64-lane host, excluding
+    /// `LANE_PAIRS`), of a scalar written inside a skipped region and actually
+    /// read downstream.
+    /// Ported from `iamsandakelum/ravana` (`4806dcc4`, GPL-3.0-or-later) via `17-revive` (`70f0e6a`).
+    fn wave_join(&mut self, b: usize, index: usize) -> bool {
+        if self.x.native.stage != HwStage::Cs
+            || self.exchange.is_some()
+            || self.local
+            || LANE_PAIRS.get()
+        {
+            return false;
+        }
+        let wave = if self.x.native.wave64 { 64 } else { 32 };
+        if wave == 64 && host_uses_wave32() {
+            return false;
+        }
+        if self.s.wave_size.is_some_and(|w| w != wave) {
+            return false;
+        }
+        let p = self.x.p;
+        let phi = &p.blocks[b].phis[index];
+        let place = self.rpo[b];
+        let mut reachable = 0usize;
+        for &q in &p.blocks[b].preds {
+            if self.block[q].is_none() {
+                continue;
+            }
+            if self.rpo[q] >= place {
+                return false;
+            }
+            reachable += 1;
+        }
+        if reachable < 2 {
+            return false;
+        }
+        let numbers = phi
+            .args
+            .iter()
+            .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+        numbers && self.skipped_scalar(b, index) && self.read_somewhere(phi.value)
+    }
+
+    /// Emits the wave-wide broadcast of a skipped-region scalar join (`made`):
+    /// tracks the RPO index of the predecessor each lane arrived from in
+    /// `places`, finds the latest predecessor any active lane came from via
+    /// `WaveActiveOp(UMax)`, and reads `made` from the first lane that came
+    /// from that predecessor.
+    /// Ported from `iamsandakelum/ravana` (`4806dcc4`, GPL-3.0-or-later) via `17-revive` (`70f0e6a`).
+    fn wave_way(&mut self, made: V) -> (V, V) {
+        self.s.flags |= flags::WAVE_OPS;
+        let wave = if self.x.native.wave64 { 64 } else { 32 };
+        self.s.wave_size = Some(wave);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let places = self.s.m.phi(c, i32t);
+        let k_max = self.s.m.i8(3);
+        let k_unsigned = self.s.m.i8(1);
+        let latest = self.s.op(
+            c,
+            "waveActiveOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            119,
+            &[places, k_max, k_unsigned],
+        );
+        let came = self.s.m.cmp(c, pred::EQ, places, latest);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let ballot = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[came]);
+        let lo = self.s.m.extract(c, ballot, 0);
+        let lane_lo = self
+            .s
+            .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
+        let lane = if wave == 64 {
+            let hi = self.s.m.extract(c, ballot, 1);
+            let zero = self.s.m.i32(0);
+            let lo_any = self.s.m.cmp(c, pred::NE, lo, zero);
+            let hi_bit = self
+                .s
+                .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let k32 = self.s.m.i32(32);
+            let lane_hi = self.s.m.bin(c, Bin::Add, hi_bit, k32);
+            self.s.m.select(c, lo_any, lane_lo, lane_hi)
+        } else {
+            lane_lo
+        };
+        (places, self.read_lane(made, lane))
+    }
+
     fn fill_phis(&mut self) -> Result<(), Stop> {
         // What an edge brings to a join of one kind may ask for a join of another (a mask
         // joined with numbers comes as its ballot, which asks for the mask's own join), so
@@ -22573,11 +22787,13 @@ impl<'a> Lower<'a> {
             }
         }
         // A join first read while the joins were filled (a mask's ballot, an SCC test): an
-        // edge taken for dead may be live.
-        if marked.is_some_and(|n| n != self.read_phis.len()) {
+        // edge taken for dead may be live. Skip the liveness walk when no edge was zeroed
+        // (`18-larpcity-neo` `835b021f`), and batch all newly live retries (`02-larpcity` `61331723`).
+        if !zeroed.is_empty() && marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
-                return Err(Stop::Retry(v, why));
+            let retries = live_zeroed_retries(&zeroed, &live);
+            if !retries.is_empty() {
+                return Err(Stop::Retry(retries));
             }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
@@ -22643,116 +22859,152 @@ impl<'a> Lower<'a> {
             self.fill_slot_word_phi(p_sw.phi, p_sw.block, p_sw.args.as_ref())
                 .map_err(|w| unsupported(p.blocks[p_sw.block].offset, w))?;
         }
-        // The edges over which a join is read ([`Self::live_edges`]); what the others bring
-        // is never read.
-        let live = self.live_edges();
+        // Keep the first round's read count even if this round has no data
+        // joins (`18-larpcity-neo` `835b021f`). Only the data joins below
+        // consume the live edges.
         marked.get_or_insert(self.read_phis.len());
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
-            let phi = &p.blocks[b].phis[i];
-            let bit = phi.reg == Reg::Scc;
-            // A join of numbers with dead registers (`dead`): the paths that bring those
-            // never read the result, so they bring zero. Not for a join that is itself a
-            // lane mask (a ballot gives that one as data).
-            let st = self.x.st;
-            let numbers = !bit
-                && !st.masks.contains_key(&phi.value)
-                && !st.highs.contains_key(&phi.value)
-                && phi
-                    .args
-                    .iter()
-                    .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
-            let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
-                let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
-                let arg = phi.args[n];
-                let read = live.contains(&(phi.value, n));
-                if read && !self.vals.contains_key(&arg) {
-                    let _ = self.lazy_barycentric(arg);
-                    // A root parameter nothing read before the join (user
-                    // data is loaded on first use, in the entry block).
-                    if !self.vals.contains_key(&arg)
-                        && let Some(&(param, dword)) = self.params.get(&arg)
-                    {
-                        let val = self.user(param, dword);
-                        self.vals.insert(arg, val);
-                    }
-                }
-                let x = match (self.vals.get(&arg).copied(), bit) {
-                    (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
-                    (Some(Val::Missing(_)) | None, false)
-                        if numbers && self.dead(arg, &mut Vec::new()) =>
-                    {
-                        self.s.m.i32(0)
-                    }
-                    // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
-                    // a stack with its node numbers): the mask comes as the number it is, the
-                    // ballot of its lanes where it is written.
-                    (Some(Val::Missing(_)) | None, false)
-                        if read
-                            && self.mask_data == MaskData::Console
-                            && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
-                    {
-                        match self.mask_dword(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+        if !self.data_phis.is_empty() {
+            // The edges over which a join is read ([`Self::live_edges`]); what the others bring
+            // is never read.
+            let live = self.live_edges();
+            let mut retries: Vec<(Value, Why)> = Vec::new();
+            for (v, b, i, places) in std::mem::take(&mut self.data_phis) {
+                let phi = &p.blocks[b].phis[i];
+                let bit = phi.reg == Reg::Scc;
+                // A join of numbers with dead registers (`dead`): the paths that bring those
+                // never read the result, so they bring zero. Not for a join that is itself a
+                // lane mask (a ballot gives that one as data).
+                let st = self.x.st;
+                let numbers = !bit
+                    && !st.masks.contains_key(&phi.value)
+                    && !st.highs.contains_key(&phi.value)
+                    && phi
+                        .args
+                        .iter()
+                        .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
+                let mut incoming = Vec::new();
+                let mut places_incoming = places.map(|_| Vec::new());
+                let mut retry: Option<Why> = None;
+                for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+                    let Some(qb) = self.tail[q] else { continue };
+                    let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                    let arg = phi.args[n];
+                    let read = live.contains(&(phi.value, n));
+                    if read && !self.vals.contains_key(&arg) {
+                        let _ = self.lazy_barycentric(arg);
+                        // A root parameter nothing read before the join (user
+                        // data is loaded on first use, in the entry block).
+                        if !self.vals.contains_key(&arg)
+                            && let Some(&(param, dword)) = self.params.get(&arg)
+                        {
+                            let val = self.user(param, dword);
+                            self.vals.insert(arg, val);
                         }
                     }
-                    // SCC of a mask operation ("some lane is left") joined with a scalar test:
-                    // the compiler branches around code that sets SCC and tests SCC after it,
-                    // the skip bringing "no lane" along. As data it is "some lane of the wave
-                    // has the bit" - right only if the wave took that skip together, as the
-                    // console does: a lane that skipped alone would bring "some lane" where the
-                    // console has the skipped code's SCC. So the branch must be one the wave
-                    // takes together; else its region is named for `emit`'s retry to widen it.
-                    (Some(Val::Missing(_)) | None, true)
-                        if read
-                            && self.mask_data == MaskData::Console
-                            && st.scc_some.contains_key(&arg) =>
-                    {
-                        let per_lane = !st.wide.contains(&q)
-                            && matches!(st.exits[q], LaneExit::Branch { when, .. }
-                                if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
-                        if per_lane {
-                            for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
-                                need(other);
-                            }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
-                        }
-                        match self.scc_some(arg) {
-                            Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
-                        }
-                    }
-                    (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
-                    }
-                    (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
-                    }
-                    _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
-                    }
-                    (val, _) => {
-                        zeroed.push((
-                            phi.value,
-                            n,
-                            match (val, bit) {
-                                (Some(Val::Missing(why)), _) => why,
-                                (Some(Val::Bit(_)), false) => "an SCC joined with SGPR values",
-                                _ => "a join of mismatched values",
-                            },
-                        ));
-                        if bit {
-                            self.s.m.bool(false)
-                        } else {
+                    let x = match (self.vals.get(&arg).copied(), bit) {
+                        (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
+                        (Some(Val::Missing(_)) | None, false)
+                            if numbers && self.dead(arg, &mut Vec::new()) =>
+                        {
                             self.s.m.i32(0)
                         }
+                        // A lane mask joined with numbers (a traversal that keeps its lanes' masks on
+                        // a stack with its node numbers): the mask comes as the number it is, the
+                        // ballot of its lanes where it is written.
+                        (Some(Val::Missing(_)) | None, false)
+                            if read
+                                && self.mask_data == MaskData::Console
+                                && (st.masks.contains_key(&arg) || st.highs.contains_key(&arg)) =>
+                        {
+                            match self.mask_dword(arg) {
+                                Ok(x) => x,
+                                Err(why) => {
+                                    retry = Some(why);
+                                    break;
+                                }
+                            }
+                        }
+                        // SCC of a mask operation ("some lane is left") joined with a scalar test:
+                        // the compiler branches around code that sets SCC and tests SCC after it,
+                        // the skip bringing "no lane" along. As data it is "some lane of the wave
+                        // has the bit" - right only if the wave took that skip together, as the
+                        // console does: a lane that skipped alone would bring "some lane" where the
+                        // console has the skipped code's SCC. So the branch must be one the wave
+                        // takes together; else its region is named for `emit`'s retry to widen it.
+                        (Some(Val::Missing(_)) | None, true)
+                            if read
+                                && self.mask_data == MaskData::Console
+                                && st.scc_some.contains_key(&arg) =>
+                        {
+                            let per_lane = !st.wide.contains(&q)
+                                && matches!(st.exits[q], LaneExit::Branch { when, .. }
+                                    if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))));
+                            if per_lane {
+                                // Widening needs the other predecessors even when an
+                                // earlier phi already forced this attempt to be discarded.
+                                for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
+                                    need(other);
+                                }
+                                retry = Some(LANE_MASK);
+                                break;
+                            }
+                            match self.scc_some(arg) {
+                                Ok(x) => x,
+                                Err(why) => {
+                                    retry = Some(why);
+                                    break;
+                                }
+                            }
+                        }
+                        (Some(Val::Bit(_)), false) if read => {
+                            retry = Some("an SCC joined with SGPR values");
+                            break;
+                        }
+                        (Some(Val::Missing(why)), _) if read => {
+                            retry = Some(why);
+                            break;
+                        }
+                        _ if read => {
+                            retry = Some("a join of mismatched values");
+                            break;
+                        }
+                        (val, _) => {
+                            zeroed.push((
+                                phi.value,
+                                n,
+                                match (val, bit) {
+                                    (Some(Val::Missing(why)), _) => why,
+                                    (Some(Val::Bit(_)), false) => "an SCC joined with SGPR values",
+                                    _ => "a join of mismatched values",
+                                },
+                            ));
+                            if bit {
+                                self.s.m.bool(false)
+                            } else {
+                                self.s.m.i32(0)
+                            }
+                        }
+                    };
+                    incoming.push((x, qb));
+                    if let Some(ref mut pin) = places_incoming {
+                        let place = self.s.m.i32(self.rpo[q] as u32);
+                        pin.push((place, qb));
                     }
-                };
-                incoming.push((x, qb));
+                }
+                if let Some(why) = retry {
+                    retries.push((phi.value, why));
+                    continue;
+                }
+                if retries.is_empty() {
+                    self.s.m.set_phi(v, incoming);
+                    if let (Some(places_phi), Some(pin)) = (places, places_incoming) {
+                        self.s.m.set_phi(places_phi, pin);
+                    }
+                }
             }
-            self.s.m.set_phi(v, incoming);
+            if !retries.is_empty() {
+                return Err(Stop::Retry(retries));
+            }
         }
         for (v, b, i) in std::mem::take(&mut self.free_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -23087,7 +23339,7 @@ mod rcp_tests {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(super) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -23258,7 +23510,7 @@ mod int_image_load_tests {
     /// Uses `IDxcCompiler3::Disassemble` when available (handles abbreviated
     /// LLVM bitcode written by `IDxcOptimizer`), falling back to raw
     /// unabbreviated bitcode scanning otherwise.
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(super) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         if let Some(ir) = crate::emit::dxc_opt::disassemble_dxil(dxil) {
             let mut names = Vec::new();
             for line in ir.lines() {
@@ -24475,4 +24727,276 @@ fn cbuffer_pick(count: u32, k: u32, first: u32) -> (usize, u32) {
     let fixed = (count - 1) / 4 + 1;
     let j = first + k;
     ((j / 4).min(fixed) as usize, j % 4)
+}
+
+#[cfg(test)]
+mod phi_retry_tests {
+    use super::*;
+    use crate::{io, ir, native::ComputeIo, resource, structure};
+
+    fn check_batch(lane_first: bool) {
+        // A skip from block 0 over block 1 to 2. Supply two live joins at
+        // the fill boundary so neither failure can hide the other.
+        let words = [
+            0x7C00_0000u32 | 0xC2 << 17 | 128, // v_cmp_eq_u32 vcc_lo, 0, v0
+            0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+            0xBF88_0001, // s_cbranch_execz join
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xBF81_0000, // join: s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let mut p = ir::build(&native.code, false, native.vgprs).unwrap();
+        let mut st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &[], native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        assert_eq!(p.blocks[2].preds, [0, 1]);
+        let mask = Value(100);
+        st.scc_some.insert(mask, Bool::TRUE);
+        let data = ir::Phi {
+            reg: Reg::S(1),
+            value: Value(101),
+            args: vec![Value(102), Value(103)],
+        };
+        let lane = ir::Phi {
+            reg: Reg::Scc,
+            value: Value(104),
+            args: vec![mask, Value(105)],
+        };
+        p.blocks[2].phis = if lane_first {
+            vec![lane, data]
+        } else {
+            vec![data, lane]
+        };
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let empty = HashSet::new();
+        let direct = Direct::of(&[]);
+        let mut l = Lower::new(
+            &parts,
+            &shared,
+            &shared.ieee,
+            &bad,
+            &empty,
+            &empty,
+            &empty,
+            &direct,
+        );
+        l.vals.insert(Value(102), Val::Missing("missing data"));
+        for tail in &mut l.tail {
+            *tail = Some(l.s.m.new_block());
+        }
+        for (i, phi) in p.blocks[2].phis.iter().enumerate() {
+            let ty = if phi.reg == Reg::Scc {
+                l.s.t.i1
+            } else {
+                l.s.t.i32
+            };
+            let v = l.s.m.phi(l.tail[2].unwrap(), ty);
+            l.data_phis.push((v, 2, i, None));
+            l.read_phis.insert(phi.value);
+        }
+        take_needs();
+        let result = l.fill_phis();
+        let needs = take_needs();
+        let Err(Stop::Retry(batch)) = result else {
+            panic!("expected retry");
+        };
+        assert_eq!(needs, [1]);
+        let mut expected = [(Value(101), "missing data"), (Value(104), LANE_MASK)];
+        if lane_first {
+            expected.reverse();
+        }
+        assert_eq!(batch, expected);
+    }
+
+    #[test]
+    fn late_liveness_batches_retries_once_per_phi_and_keeps_first_live_reason() {
+        let first = Value(200);
+        let second = Value(201);
+        let dead = Value(202);
+        let zeroed = [
+            (first, 0, "first live edge"),
+            (first, 1, "second live edge"),
+            (second, 0, "dead edge"),
+            (second, 1, "first live edge for second phi"),
+            (dead, 0, "not live"),
+        ];
+        let live = HashSet::from([(first, 0), (first, 1), (second, 1)]);
+        assert_eq!(
+            live_zeroed_retries(&zeroed, &live),
+            vec![
+                (first, "first live edge"),
+                (second, "first live edge for second phi"),
+            ],
+        );
+    }
+
+    #[test]
+    fn lane_after_data_still_names_the_other_predecessor() {
+        check_batch(false);
+    }
+
+    #[test]
+    fn lane_before_data_does_not_end_the_batch() {
+        check_batch(true);
+    }
+}
+
+#[cfg(test)]
+mod skipped_scalar_tests {
+    use super::int_image_load_tests::dxil_names;
+    use super::{TEST_HOST_WAVE32, TEST_SKIPPED_SCALARS};
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const EXEC_LO: u32 = 0x7E;
+
+    const fn s_mov(dst: u32, src: u32) -> u32 {
+        0xBE80_0300 | dst << 16 | src
+    }
+
+    const fn s_and_saveexec(saved: u32, wide: bool) -> u32 {
+        let op = if wide { 0x24 } else { 0x3C };
+        0xBE80_0000 | saved << 16 | op << 8 | 0x6A
+    }
+
+    const fn s_or_exec(saved: u32, wide: bool) -> u32 {
+        let op = if wide { 0x11 } else { 0x10 };
+        0x8000_0000 | op << 23 | EXEC_LO << 16 | saved << 8 | EXEC_LO
+    }
+
+    const fn s_cbranch_execz(skip: u32) -> u32 {
+        0xBF88_0000 | skip
+    }
+
+    const fn v_cmp_eq_u32(s0: u32, v1: u32) -> u32 {
+        0x7C00_0000 | 0xC2 << 17 | v1 << 9 | s0
+    }
+
+    const fn v_cmp_gt_u32(s0: u32, v1: u32) -> u32 {
+        0x7C00_0000 | 0xC4 << 17 | v1 << 9 | s0
+    }
+
+    fn lower_cs(region: &[u32], wide: bool, host_wave32: bool, on: bool) -> Vec<u8> {
+        let mut words = vec![s_mov(16, 129), s_mov(17, 16)];
+        words.extend_from_slice(region);
+        words.push(s_or_exec(20, wide));
+        // v_mov_b32 v0, s2; v1, s3; v2, s16
+        words.extend([0x7E00_0202, 0x7E02_0203, 0x7E04_0210]);
+        // global_store_dword v[0:1], v2, off
+        words.extend([0xDC00_8000 | 0x1C << 18, 125 << 16 | 2 << 8]);
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: wide,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 4 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let was_w = TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was_s = TEST_SKIPPED_SCALARS.replace(Some(on));
+        let res = (|| {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, &native).expect("io::raise");
+            super::lower(&super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower")
+            .dxil
+        })();
+        TEST_SKIPPED_SCALARS.set(was_s);
+        TEST_HOST_WAVE32.set(was_w);
+        res
+    }
+
+    #[test]
+    fn nested_skipped_scalar_emits_wave_way_in_wave32_and_native_wave64() {
+        let nested = |wide: bool| {
+            vec![
+                v_cmp_gt_u32(128 + 16, 0),
+                s_and_saveexec(20, wide),
+                s_cbranch_execz(5),
+                s_mov(16, 130),
+                v_cmp_eq_u32(0, 0),
+                s_and_saveexec(22, wide),
+                s_cbranch_execz(1),
+                s_mov(16, 131),
+            ]
+        };
+        for (wide, host_wave32) in [(false, true), (false, false), (true, false)] {
+            let on = dxil_names(&lower_cs(&nested(wide), wide, host_wave32, true));
+            assert!(
+                on.iter().any(|n| n == "dx.op.waveActiveOp.i32")
+                    && on.iter().any(|n| n == "dx.op.waveActiveBallot")
+                    && on.iter().any(|n| n == "dx.op.waveReadLaneAt.i32"),
+                "wide={wide} host_wave32={host_wave32}: expected wave_way ops, got {on:?}"
+            );
+            let off = dxil_names(&lower_cs(&nested(wide), wide, host_wave32, false));
+            assert!(
+                !off.iter().any(|n| n == "dx.op.waveActiveOp.i32"),
+                "wide={wide} host_wave32={host_wave32}: switch off should not emit waveActiveOp: {off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn redundant_copy_or_same_constant_keeps_plain_lowering() {
+        for src in [17u32, 129u32] {
+            let region = vec![
+                v_cmp_eq_u32(0, 0),
+                s_and_saveexec(20, false),
+                s_cbranch_execz(1),
+                s_mov(16, src),
+            ];
+            let on = lower_cs(&region, false, false, true);
+            let off = lower_cs(&region, false, false, false);
+            assert_eq!(on, off, "src={src}: identical origin must not change DXIL");
+        }
+    }
 }
