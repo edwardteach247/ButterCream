@@ -983,7 +983,6 @@ pub(crate) struct Stage {
     pub(crate) layer_constants: Option<u32>,
     /// Root CBV parameter (`b13 space50`, 128 B / 32 dwords) for `larp_shader::emit::hdr_join`
     /// (`W9D-15`), bound via scratch upload CBV when `hdr_join::needs_layer_constants` is active.
-    #[allow(dead_code)]
     pub(crate) layer_constants_cbv: Option<u32>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
@@ -1354,6 +1353,16 @@ fn compute_simple_draw_eligible(
         })
 }
 
+fn is_alpha_blend_pipeline(g: &GraphicsState) -> bool {
+    let rt0 = &g.blend.RenderTarget[0];
+    let additive = rt0.SrcBlend == D3D12_BLEND_ONE
+        && rt0.DestBlend == D3D12_BLEND_ONE
+        && rt0.BlendOp == D3D12_BLEND_OP_ADD;
+    rt0.BlendEnable.as_bool()
+        && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+        && !additive
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) depth_bias: Option<[f32; 3]>,
     _shared_shadow: Option<Arc<ShadowSlot>>,
@@ -1361,7 +1370,14 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// R2-3: non-additive alpha-blended graphics pipeline with `DepthWriteMask == ZERO`
+    /// (available in release builds too so FSR reactive-mask tagging does not rely on
+    /// diagnostics-only `state` text).
+    pub(crate) alpha_blend: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// R2-2 / V3-6.1: optional DXR 1.2 SER RayGen-only state object sharing `root`
+    /// for compute RT shaders replaced with a `.raygen.hlsl` SER library (`LARP_RT_SER=1`).
+    pub(crate) ser: Option<crate::shader_replace::SerStateObject>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -2108,12 +2124,35 @@ impl HostPipeline {
                 .first()
                 .is_some_and(|s| s.shader.hash.eq_ignore_ascii_case("c89f7bd38af4f529"))
                 && crate::host::host().is_some_and(|h| h.is_nvidia_blackwell());
+            let ser = if !fallback {
+                stages
+                    .first()
+                    .and_then(|s| crate::shader_replace::ser_raygen(&s.shader.hash, &s.translated().host))
+                    .and_then(|rg| match crate::shader_replace::SerStateObject::create(&host.device, &root, &rg) {
+                        Ok(so) => {
+                            tracing::info!(hash = %stages[0].shader.hash, "DXR 1.2 SER state object ready");
+                            Some(so)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                hash = %stages[0].shader.hash,
+                                error = %e,
+                                "DXR 1.2 SER state object creation failed; falling back to compute PSO"
+                            );
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
             return Some(HostPipeline {
                 depth_bias: None,
                 _shared_shadow: None,
                 compute: true,
                 mesh: false,
+                alpha_blend: false,
                 pso,
+                ser,
                 root,
                 stages,
                 shared_table_reads: Vec::new(),
@@ -2261,12 +2300,15 @@ impl HostPipeline {
             let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
             let shared_table_reads = compute_shared_table_reads(&stages);
             let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
+            let alpha_blend = is_alpha_blend_pipeline(g);
             return Some(HostPipeline {
                 depth_bias,
                 _shared_shadow: shared,
                 compute: false,
                 mesh: true,
+                alpha_blend,
                 pso,
+                ser: None,
                 root,
                 stages,
                 shared_table_reads,
@@ -2471,12 +2513,15 @@ impl HostPipeline {
         let any_uav_writes = any_stores || stages.iter().any(|s| s.translated().stores_images);
         let shared_table_reads = compute_shared_table_reads(&stages);
         let simple_draw_eligible = compute_simple_draw_eligible(false, any_uav_writes, traces_structures, &stages);
+        let alpha_blend = is_alpha_blend_pipeline(g);
         Some(HostPipeline {
             depth_bias,
             _shared_shadow: shared,
             compute: false,
             mesh: false,
+            alpha_blend,
             pso,
+            ser: None,
             root,
             stages,
             shared_table_reads,
@@ -3871,5 +3916,37 @@ mod graphics_state_tests {
         extreme.rasterizer.DepthBias = i32::MAX;
         extreme.depth_d16 = true;
         assert_eq!(extreme.host_depth_bias(), i32::MAX);
+    }
+
+    #[test]
+    fn alpha_blend_pipeline_distinguishes_non_additive_from_additive_and_opaque() {
+        use windows::core::BOOL;
+
+        let opaque = GraphicsState::default();
+        assert!(!is_alpha_blend_pipeline(&opaque));
+
+        let mut depth_writing = GraphicsState::default();
+        depth_writing.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        depth_writing.blend.RenderTarget[0].BlendEnable = BOOL(1);
+        depth_writing.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        depth_writing.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        depth_writing.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        assert!(!is_alpha_blend_pipeline(&depth_writing));
+
+        let mut additive = GraphicsState::default();
+        additive.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        additive.blend.RenderTarget[0].BlendEnable = BOOL(1);
+        additive.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
+        additive.blend.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+        additive.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        assert!(!is_alpha_blend_pipeline(&additive));
+
+        let mut alpha = GraphicsState::default();
+        alpha.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        alpha.blend.RenderTarget[0].BlendEnable = BOOL(1);
+        alpha.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        alpha.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        alpha.blend.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        assert!(is_alpha_blend_pipeline(&alpha));
     }
 }

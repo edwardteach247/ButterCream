@@ -3919,9 +3919,12 @@ pub(crate) fn removal_context() -> String {
 
 /// `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) and `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`)
 /// are the only removal reasons a GPU timeout (TDR) leaves (`02-larpcity 390b460b` `#130`).
+#[cfg(test)]
 const DXGI_DEVICE_HUNG: u32 = 0x887A_0006;
+#[cfg(test)]
 const DXGI_DEVICE_RESET: u32 = 0x887A_0007;
 
+#[cfg(test)]
 fn may_be_timeout(reason: Option<u32>) -> bool {
     reason.is_none_or(|r| matches!(r, DXGI_DEVICE_HUNG | DXGI_DEVICE_RESET))
 }
@@ -4025,19 +4028,7 @@ pub(crate) fn log_removal_context() {
     {
         tracing::error!("{line}");
     }
-    if may_be_timeout(reason) {
-        crate::tdr::note_removal();
-    } else {
-        let delay = crate::tdr::read_values()[1]
-            .map_or_else(|| "default".to_owned(), |v| v.to_string());
-        tracing::error!(
-            reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
-            delay = %delay,
-            "device removal with a reason a GPU timeout does not leave (that is \
-             {DXGI_DEVICE_HUNG:#010X} or {DXGI_DEVICE_RESET:#010X}, with a display driver event 4101 in \
-             Windows' System log): a longer TdrDelay is not expected to help this one"
-        );
-    }
+    crate::tdr::note_removal_reason(reason);
     QUEUE_RINGS[0].with_flights_diag(|gfx| {
         QUEUE_RINGS[1].with_flights_diag(|cmp| {
             let mut flights: Vec<&Flight> = Vec::with_capacity(gfx.len() + cmp.len());
@@ -4706,6 +4697,11 @@ fn host_init() -> Option<&'static Host> {
     if let Some(host) = res {
         static HEAPS_BOOT_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !HEAPS_BOOT_WARM.load(Ordering::Relaxed) && !HEAPS_BOOT_WARM.swap(true, Ordering::AcqRel) {
+            let adapter_name = CHOSEN_ADAPTER
+                .get()
+                .map(|(name, _)| name.as_str())
+                .unwrap_or("");
+            crate::bug_bundle::note_gpu(adapter_name, (host.adapter_memory() >> 20) as usize);
             crate::heaps::prewarm_boot();
             crate::texheap::prewarm_boot();
             // V3-1.1.3: Pre-allocate 128 MiB alias-pool slabs asynchronously at boot AFTER
@@ -28802,6 +28798,7 @@ impl Drop for HudlessSkipGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             crate::hudless::discard_skipped_present(self.shown);
+            crate::dlssfg::discard_skipped_present();
         }
     }
 }
@@ -29310,6 +29307,7 @@ impl Meter {
         crate::cardzones::frame();
         crate::profile::frame();
         crate::outputrate::on_tick();
+        let _ = crate::hdr::note_world_draws(crate::draw::drawn());
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -29351,6 +29349,7 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
+        crate::w4::line();
         let debug_on = tracing::enabled!(tracing::Level::DEBUG);
         if debug_on {
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -29881,7 +29880,9 @@ impl Host {
                         frame,
                         "swap chain: recreating for tearing/monitor policy change (W9A-11)"
                     );
-                    self.prepare_swap_chain_change();
+                    if !self.prepare_swap_chain_recreate() {
+                        return None;
+                    }
                     *presenter = None;
                     match self.create_presenter_for_hwnd(target_hwnd, was_fallback, width, height, format) {
                         Ok(new_p) => {
@@ -29950,7 +29951,8 @@ impl Host {
         let _ = crate::hdr::refresh_swap_chain_once(&p.swap_chain, p.format);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let bundle_req = crate::bug_bundle::ARM.wants();
+        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || bundle_req != 0;
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1, plane.4)).collect();
         // Streamline's or Intel XeFG's frame generation: the proxy swap chain
         // generates at our present; larp's own frame pacer stays out.
@@ -30010,6 +30012,7 @@ impl Host {
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                crate::dlssfg::discard_skipped_present();
                 return None;
             };
             presentq::back_buffer_written(self);
@@ -30290,6 +30293,16 @@ impl Host {
                     }
                 })
                 .flatten();
+            let bundle_frame = (bundle_req != 0)
+                .then(|| {
+                    if drawn {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        crate::capture::read_back(&self.device, list, &back)
+                    } else {
+                        crate::capture::read_back(&self.device, list, scene_tex)
+                    }
+                })
+                .flatten();
             let shot = crate::screenshot::take().and_then(|mode| {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 crate::screenshot::record(self, list, &back, format, mode)
@@ -30373,6 +30386,9 @@ impl Host {
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            if let Some((buffer, footprint)) = bundle_frame {
+                crate::bug_bundle::take_frame(bundle_req, &buffer, &footprint);
             }
             if let Some(shot) = shot {
                 crate::screenshot::sent(self, shot);
@@ -30501,8 +30517,24 @@ impl Host {
         released
     }
 
+    fn prepare_swap_chain_recreate(&self) -> bool {
+        drain_present_flip_all();
+        settle_now(WHY_SYNC);
+        let mut released = false;
+        let ok = crate::dlssfg::before_swap_chain_recreate(|| {
+            released = discard_deferred_frame(crate::slfg::resizing(), crate::dlssfg::for_streamline);
+        })
+        .is_some();
+        if ok && released {
+            presentq::idle(self);
+            true
+        } else {
+            false
+        }
+    }
+
     fn retire_presenter(&self, presenter: &mut Option<Presenter>) {
-        self.prepare_swap_chain_change();
+        let _ = self.prepare_swap_chain_recreate();
         if let Some(p) = presenter.as_mut() {
             window_destroyed(p.hwnd.0);
         }

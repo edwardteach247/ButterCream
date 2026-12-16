@@ -532,6 +532,277 @@ struct Mips {
     /// Newly opened/copied `Arc<Hosted>` handles queued to `texevents::prewarm_texture`
     /// immediately after releasing `MIPS` lock, breaking `MIPS -> PREWARM` lock nesting.
     prewarm_hosted: Vec<Arc<Hosted>>,
+    /// Resident `Hosted` textures currently painted by `crate::texture_override`,
+    /// keyed by `Arc::as_ptr(&hosted) as usize`:
+    /// `(weak_hosted, content, paint_ptr, optional_original_backup)`.
+    overridden: crate::host::FastMap<usize, (std::sync::Weak<Hosted>, Content, usize, Option<Arc<Hosted>>)>,
+}
+
+#[inline]
+fn is_paintable_2d(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count <= 1
+}
+
+/// Builds an `Op::Upload` painting every mip level of `hosted` with `paint`.
+/// Runs outside `MIPS` mutex so BC1–BC7 encoding never contends with streaming.
+fn paint_hosted_upload(hosted: &Arc<Hosted>, paint: &crate::texture_override::Paint) -> Option<Op> {
+    let desc = hosted.desc();
+    if !is_paintable_2d(desc) {
+        return None;
+    }
+    let mips = u32::from(desc.MipLevels).max(1);
+    let mut parts = Vec::with_capacity(mips as usize);
+    let mut total = 0u64;
+    for mip in 0..mips {
+        let (mut f, rows, row_bytes, n) = footprint(desc, mip)?;
+        total = total.next_multiple_of(PLACEMENT);
+        f.Offset = total;
+        total += n;
+        parts.push((mip, f, rows, row_bytes));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let (buffer, at, data) = crate::texevents::upload_memory(total)?;
+    let mut copies = Vec::with_capacity(parts.len());
+    for (mip, mut f, rows, row_bytes) in parts {
+        // SAFETY: `upload_memory(total)` returned a writable mapping covering every footprint.
+        unsafe {
+            crate::texture_override::fill(
+                data,
+                f.Offset,
+                f.Footprint.RowPitch,
+                f.Footprint.Width,
+                f.Footprint.Height,
+                rows,
+                f.Footprint.Depth,
+                row_bytes,
+                f.Footprint.Format,
+                paint,
+            );
+        }
+        f.Offset += at;
+        copies.push((mip, f));
+    }
+    Some(Op::Upload { into: hosted.clone(), buffer, copies })
+}
+
+fn override_repaint_impl(paints: &[(Content, crate::texture_override::Paint)], only_new: bool) -> usize {
+    if paints.is_empty() {
+        return 0;
+    }
+    let wanted: crate::host::FastMap<(u32, u32), &crate::texture_override::Paint> = paints
+        .iter()
+        .map(|(c, p)| ((c.path, c.index), p))
+        .collect();
+    // Collect `(hosted, content, paint, optional_backup_spec)` under `MIPS` lock.
+    let targets: Vec<(Arc<Hosted>, Content, crate::texture_override::Paint, Option<([u32; 14], u32)>)> =
+        with_mips(|m| {
+            m.overridden.retain(|_, (w, ..)| w.strong_count() > 0);
+            let mut seen = crate::host::FastSet::default();
+            let mut out = Vec::new();
+            let mut consider = |hosted: &Arc<Hosted>, content: Content, key: [u32; 14], first: u32| {
+                let Some(&paint) = wanted.get(&(content.path, content.index)) else {
+                    return;
+                };
+                if !is_paintable_2d(hosted.desc()) {
+                    return;
+                }
+                let ptr = Arc::as_ptr(hosted) as usize;
+                if !seen.insert(ptr) {
+                    return;
+                }
+                let paint_ptr = Arc::as_ptr(paint) as usize;
+                let existing = m.overridden.get(&ptr).filter(|(w, ..)| w.strong_count() > 0);
+                if only_new && existing.is_some_and(|(_, _, prev_paint, _)| *prev_paint == paint_ptr) {
+                    return;
+                }
+                let need_backup = existing.is_none();
+                out.push((
+                    hosted.clone(),
+                    content,
+                    paint.clone(),
+                    need_backup.then_some((key, first)),
+                ));
+            };
+            for (name, stored) in &m.store.by_name {
+                consider(
+                    &stored.hosted,
+                    Content { path: name.path, index: name.index },
+                    stored.key,
+                    name.first,
+                );
+            }
+            for slot in &m.slots {
+                if let Some(r) = slot.record.as_deref()
+                    && let (Some(content), Some((first, _, hosted))) = (r.range.content, r.shown.as_ref())
+                {
+                    consider(hosted, content, r.key, *first);
+                }
+            }
+            out
+        });
+    if targets.is_empty() {
+        return 0;
+    }
+    let mut ops = Vec::with_capacity(targets.len() * 2);
+    let mut painted_meta = Vec::with_capacity(targets.len());
+    for (hosted, content, paint, backup_spec) in targets {
+        let Some(upload) = paint_hosted_upload(&hosted, &paint) else {
+            continue;
+        };
+        let backup = backup_spec.and_then(|(key, first)| {
+            let shape = crate::texevents::handle_shape(&key, first)?;
+            let copy = Hosted::for_handle(&shape)?;
+            let mips = u32::from(hosted.desc().MipLevels).min(u32::from(copy.desc().MipLevels));
+            if mips > 0 {
+                ops.push(Op::Copy {
+                    from: hosted.clone(),
+                    into: copy.clone(),
+                    subresources: (0..mips).map(|m| (m, m)).collect(),
+                });
+                Some(copy)
+            } else {
+                None
+            }
+        });
+        ops.push(upload);
+        let ptr = Arc::as_ptr(&hosted) as usize;
+        let paint_ptr = Arc::as_ptr(&paint) as usize;
+        painted_meta.push((ptr, Arc::downgrade(&hosted), content, paint_ptr, backup));
+    }
+    let count = painted_meta.len();
+    if !ops.is_empty() {
+        with_mips(|m| {
+            queue(ops);
+            for (ptr, weak, content, paint_ptr, backup) in painted_meta {
+                m.overridden
+                    .entry(ptr)
+                    .and_modify(|entry| {
+                        entry.0 = weak.clone();
+                        entry.1 = content;
+                        entry.2 = paint_ptr;
+                        if entry.3.is_none() {
+                            entry.3 = backup.clone();
+                        }
+                    })
+                    .or_insert((weak, content, paint_ptr, backup));
+            }
+        });
+    }
+    count
+}
+
+fn override_repaint_many(paints: &[(Content, crate::texture_override::Paint)]) -> usize {
+    override_repaint_impl(paints, false)
+}
+
+fn override_repaint_new(paints: &[(Content, crate::texture_override::Paint)]) -> usize {
+    override_repaint_impl(paints, true)
+}
+
+fn override_restore_many(contents: &[Content]) -> usize {
+    if contents.is_empty() {
+        return 0;
+    }
+    let clearing: crate::host::FastSet<(u32, u32)> = contents
+        .iter()
+        .map(|c| (c.path, c.index))
+        .collect();
+    with_mips(|m| {
+        let mut ops = Vec::new();
+        let mut restored = 0usize;
+        let mut drop_kept = Vec::new();
+        m.overridden.retain(|_, (weak, content, _, backup)| {
+            let Some(hosted) = weak.upgrade() else {
+                return false;
+            };
+            if !clearing.contains(&(content.path, content.index)) {
+                return true;
+            }
+            if let Some(orig) = backup.take() {
+                let mips = u32::from(hosted.desc().MipLevels).min(u32::from(orig.desc().MipLevels));
+                if mips > 0 {
+                    ops.push(Op::Copy {
+                        from: orig,
+                        into: hosted,
+                        subresources: (0..mips).map(|mip| (mip, mip)).collect(),
+                    });
+                    restored += 1;
+                }
+            }
+            false
+        });
+        for (&name, stored) in &m.store.by_name {
+            if clearing.contains(&(name.path, name.index)) && stored.users == 0 {
+                drop_kept.push(name);
+            }
+        }
+        for name in drop_kept {
+            if let Some(stored) = m.store.by_name.remove(&name) {
+                let _ = m.store.remove_kept(stored.since, stored.protected_seg);
+                m.store.kept_bytes = m.store.kept_bytes.saturating_sub(stored.bytes);
+                m.store.evicted.push(stored);
+            }
+        }
+        if !ops.is_empty() {
+            queue(ops);
+        }
+        restored
+    })
+}
+
+fn override_listed(min: u32, max: u32) -> Vec<(Content, u32, u32, i32)> {
+    with_mips(|m| {
+        let mut best: crate::host::FastMap<(u32, u32), (u32, u32, i32)> = crate::host::FastMap::default();
+        let mut consider = |content: Content, hosted: &Hosted| {
+            let d = hosted.desc();
+            if !is_paintable_2d(d) {
+                return;
+            }
+            let w = d.Width as u32;
+            let h = d.Height;
+            let side = w.max(h);
+            if side < min || side > max {
+                return;
+            }
+            let fmt = d.Format.0;
+            best.entry((content.path, content.index))
+                .and_modify(|cur| {
+                    if side > cur.0.max(cur.1) {
+                        *cur = (w, h, fmt);
+                    }
+                })
+                .or_insert((w, h, fmt));
+        };
+        for (name, stored) in &m.store.by_name {
+            consider(Content { path: name.path, index: name.index }, &stored.hosted);
+        }
+        for slot in &m.slots {
+            if let Some(r) = slot.record.as_deref()
+                && let (Some(content), Some((_, _, hosted))) = (r.range.content, r.shown.as_ref())
+            {
+                consider(content, hosted);
+            }
+        }
+        best.into_iter()
+            .map(|((path, index), (w, h, fmt))| (Content { path, index }, w, h, fmt))
+            .collect()
+    })
+}
+
+fn register_override_hooks() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        crate::texture_override::register_mips_hooks(crate::texture_override::MipsHooks {
+            repaint_many: override_repaint_many,
+            repaint_new: override_repaint_new,
+            restore_many: override_restore_many,
+            listed: override_listed,
+        });
+    });
 }
 
 fn kept_over_drop_on() -> bool {
@@ -592,6 +863,7 @@ pub(crate) fn frame_reset() {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    register_override_hooks();
     let (res, evicted, evicted_hosted, evicted_records, evicted_resources, released_handles, prewarm_hosted) = {
         let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(Mips::default);
@@ -1425,7 +1697,16 @@ pub fn landed(into: Destination, ok: bool) {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
+        Change {
+            id: u64,
+            shape: Arc<Shape>,
+            hosted: Arc<Hosted>,
+            new: (u32, u32),
+            cpu: bool,
+            image: Image,
+            origin: (Kind, bool),
+            content: Option<Content>,
+        },
         Check(Box<Check>, Image),
     }
     type Image = Option<([u32; 14], u32)>;
@@ -1488,7 +1769,8 @@ pub fn landed(into: Destination, ok: bool) {
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            let content = r.range.content;
+            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin, content }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1514,22 +1796,30 @@ pub fn landed(into: Destination, ok: bool) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
+    let (id, d, shape, new, origin, painted) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false, None);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change { id, shape, hosted, new, cpu, image, origin, content } => {
             // Ensure the host texture is placed on this background IO thread before
             // queuing `Op::Upload`, keeping D3D12MA CreatePlacedResource/CreateHeap
             // off the critical submit thread in `Host::mips_send`.
             let _ = hosted.texture(crate::texevents::Maker::Thread);
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
-            (id, d, shape, new, origin)
+            let paint = if crate::texture_override::has_overrides() {
+                content.and_then(crate::texture_override::paint_for)
+            } else {
+                None
+            };
+            let painted = paint.as_ref().zip(content).map(|(p, c)| {
+                (Arc::as_ptr(&hosted) as usize, Arc::downgrade(&hosted), c, Arc::as_ptr(p) as usize)
+            });
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true, paint.as_ref());
+            (id, d, shape, new, origin, painted)
         }
     };
     if d.misplaced {
@@ -1555,6 +1845,16 @@ pub fn landed(into: Destination, ok: bool) {
     // holds it.
     drop(b);
     with_mips(|m| {
+        if let Some((ptr, weak, content, paint_ptr)) = painted {
+            m.overridden
+                .entry(ptr)
+                .and_modify(|e| {
+                    e.0 = weak.clone();
+                    e.1 = content;
+                    e.2 = paint_ptr;
+                })
+                .or_insert((weak, content, paint_ptr, None));
+        }
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
@@ -1801,6 +2101,7 @@ fn detile(
     count: usize,
     hashes: bool,
     allow_gpu: bool,
+    override_paint: Option<&crate::texture_override::Paint>,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -1863,7 +2164,14 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    if allow_gpu && crate::gpu_detile::eligible(layout, total, bytes.len(), cpu, hashes) {
+    let paint_2d = override_paint.filter(|_| {
+        layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+            && slices == 1
+            && layout.desc.samples == 1
+            && !cpu
+            && !hashes
+    });
+    if paint_2d.is_none() && allow_gpu && crate::gpu_detile::eligible(layout, total, bytes.len(), cpu, hashes) {
         let (pat_y_off, pat_z_off, tiled_base) = crate::gpu_detile::pattern_header(layout);
         let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
         let mut jobs = Vec::with_capacity(parts.len());
@@ -1934,6 +2242,34 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
+    if let Some(paint) = paint_2d {
+        for &(level, slice, sub, mut f, rows, row_bytes) in &parts {
+            // SAFETY: `upload_memory(total)` covers every planned footprint.
+            unsafe {
+                crate::texture_override::fill(
+                    data,
+                    f.Offset,
+                    f.Footprint.RowPitch,
+                    f.Footprint.Width,
+                    f.Footprint.Height,
+                    rows,
+                    f.Footprint.Depth,
+                    row_bytes,
+                    f.Footprint.Format,
+                    paint,
+                );
+            }
+            d.done.push((level, slice));
+            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            f.Offset += at;
+            copies.push((sub, f));
+        }
+        if !copies.is_empty() {
+            d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+            d.base = data.wrapping_sub(at as usize).cast_const();
+        }
+        return d;
+    }
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
@@ -3707,7 +4043,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             // in parallel with CPU detiling so `Host::mips_send` finds it ready.
             crate::texevents::prewarm_texture(hosted.clone());
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, None);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);

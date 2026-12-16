@@ -1539,7 +1539,7 @@ impl HostHeap {
                     std::sync::Arc::clone(&strides_held),
                     phys_cap,
                 ),
-                None => Shifts::new(buffer, data as *mut u32),
+                None => Shifts::new(buffer, data as *mut u32, phys_cap),
             };
             (gpu, std::sync::Arc::new(s))
         });
@@ -2679,13 +2679,22 @@ impl HostHeap {
     }
 
     /// Current raw-view shift (0, 4, 8, 12, or `SHIFT_STRUCTURE`) of host slot
-    /// `index` from the lock-free CPU shadow (`Shifts::held`, 1-cycle relaxed load).
+    /// `index` from the lock-free CPU shadow (`Shifts::held`, Acquire load).
     #[inline(always)]
     pub(crate) fn shift_of(&self, index: u32) -> u32 {
         self.shifts
             .as_ref()
             .and_then(|s| s.1.held.get(index as usize))
-            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)))
+            .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
+    }
+
+    /// Monotonic epoch bumped whenever any dynamic/staged slot (`index >= phys_cap`)
+    /// changes its packed `t252` shift or structure bits (`#6436` / Phase 20B safety).
+    #[inline(always)]
+    pub(crate) fn table_shift_epoch(&self) -> u64 {
+        self.shifts
+            .as_ref()
+            .map_or(0, |s| s.1.table_shift_epoch.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// The table's buffer, for a list to hold.
@@ -5625,10 +5634,17 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8, 12, or `SHIFT_STRUCTURE`).
     held: Box<[std::sync::atomic::AtomicU8]>,
+    /// Physical title-heap slot count: slots `>= title_count` are dynamic
+    /// (`SINGLES` / `STAGED`) and can appear in `SLOT_TABLES` (`t252`).
+    title_count: u32,
+    /// Monotonic epoch incremented with `Release` whenever any slot with
+    /// `index >= title_count` changes its packed `t252` shift/structure bits,
+    /// allowing `draw.rs` to detect and re-pack stale `Built` words (`#6436`).
+    table_shift_epoch: std::sync::atomic::AtomicU64,
     /// Phase 20B fused `SLOT_META` (`t255`) mirror: keeps `strides` buffer alive alongside
     /// `Shifts` so both `HostHeap::set_shift` and `stage::Heap` updates fuse bits 27..29
     /// (`VIEW_SHIFT_MASK | VIEW_STRUCTURE`) into `t255` atomically.
-    fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>, u32)>,
+    fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>)>,
 }
 // SAFETY: `buffer` (and `fused_strides.0`) own the mappings for as long as `Shifts` lives;
 // a slot's shift dword has one writer at a time and `fused_strides` uses atomic CAS.
@@ -5641,12 +5657,28 @@ unsafe impl Sync for Shifts<ID3D12Resource> {}
 #[cfg(feature = "diagnostics")]
 static SHIFTS_SET: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+#[inline(always)]
+fn packed_table_shift_bits(shift: u32) -> u32 {
+    if shift == larp_shader::emit::SHIFT_STRUCTURE {
+        larp_shader::emit::TABLE_STRUCTURE
+    } else {
+        ((shift >> 2) & 3) << larp_shader::emit::TABLE_SHIFT_SHIFT
+    }
+}
+
 impl<B> Shifts<B> {
     /// Over the table mapped at `card`, kept alive by `buffer`:
     /// `SLOT_STRIDES_COUNT` dwords of zero.
-    fn new(buffer: B, card: *mut u32) -> Self {
+    fn new(buffer: B, card: *mut u32, title_count: u32) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held, fused_strides: None }
+        Self {
+            buffer,
+            card,
+            held,
+            title_count,
+            table_shift_epoch: std::sync::atomic::AtomicU64::new(1),
+            fused_strides: None,
+        }
     }
 
     fn new_fused(
@@ -5658,7 +5690,14 @@ impl<B> Shifts<B> {
         title_count: u32,
     ) -> Self {
         let held = (0..larp_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
-        Self { buffer, card, held, fused_strides: Some((strides_buf, strides_card, strides_held, title_count)) }
+        Self {
+            buffer,
+            card,
+            held,
+            title_count,
+            table_shift_epoch: std::sync::atomic::AtomicU64::new(1),
+            fused_strides: Some((strides_buf, strides_card, strides_held)),
+        }
     }
 }
 
@@ -5668,7 +5707,7 @@ impl<B> Shifts<B> {
 /// list's own slot, the title's writer of a slot of its heap.
 #[inline]
 pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{Relaxed, Release};
     debug_assert_eq!(shift & larp_shader::emit::SHIFT_MASK, shift);
     const SHIFT_META_MASK: u32 =
         larp_shader::emit::VIEW_SHIFT_MASK | larp_shader::emit::VIEW_STRUCTURE;
@@ -5676,18 +5715,19 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
         return;
     };
     // (A shift past a byte never equals what is held, and is stored.)
-    let same = u32::from(held.load(Relaxed)) == shift;
+    let old = u32::from(held.load(Relaxed));
+    let same = old == shift;
     #[cfg(feature = "diagnostics")]
     SHIFTS_SET[usize::from(same)].fetch_add(1, Relaxed);
     if same {
         return;
     }
-    held.store(shift as u8, Relaxed);
+    held.store(shift as u8, Release);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
-    if let Some((_, strides_card, strides_held, title_count)) = &shifts.fused_strides
+    if let Some((_, strides_card, strides_held)) = &shifts.fused_strides
         && let Some(sh) = strides_held.get(index as usize)
     {
         let shift_bits = if shift == larp_shader::emit::SHIFT_STRUCTURE {
@@ -5695,7 +5735,7 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
         } else {
             ((shift >> 2) & 3) << larp_shader::emit::VIEW_SHIFT_SHIFT
         };
-        if index >= *title_count {
+        if index >= shifts.title_count {
             // Dynamic/staged slots (`index >= title_count`) are single-writer and
             // never written by `write_stride_lockfree`: skip `LOCK CMPXCHG` so we
             // never serialize/flush CPU write-combining fill buffers!
@@ -5704,23 +5744,29 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
                 // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
                 unsafe { strides_card.add(index as usize).write_volatile(shift_bits) };
             }
-            return;
-        }
-        let mut cur = sh.load(Relaxed);
-        loop {
-            let next = (cur & !SHIFT_META_MASK) | shift_bits;
-            if next == cur {
-                break;
-            }
-            match sh.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
-                Ok(_) => {
-                    // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
-                    unsafe { strides_card.add(index as usize).write_volatile(next) };
+        } else {
+            let mut cur = sh.load(Relaxed);
+            loop {
+                let next = (cur & !SHIFT_META_MASK) | shift_bits;
+                if next == cur {
                     break;
                 }
-                Err(actual) => cur = actual,
+                match sh.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                    Ok(_) => {
+                        // SAFETY: inside `strides_card` (`index < strides_held.len() <= SLOT_STRIDES_COUNT`).
+                        unsafe { strides_card.add(index as usize).write_volatile(next) };
+                        break;
+                    }
+                    Err(actual) => cur = actual,
+                }
             }
         }
+    }
+    // Publish `table_shift_epoch` AFTER `held.store(..., Release)` so any reader that
+    // loads `table_shift_epoch (Acquire)` before `shift_of (Acquire)` is guaranteed to
+    // observe either the new shift or a subsequent epoch mismatch (`#6436`).
+    if index >= shifts.title_count && packed_table_shift_bits(old) != packed_table_shift_bits(shift) {
+        shifts.table_shift_epoch.fetch_add(1, Release);
     }
 }
 
@@ -8241,7 +8287,7 @@ mod tests {
         let ptr = mem.as_mut_ptr();
         let backing = Backing { dropped: dropped.clone(), _mem: mem };
 
-        let heap_side = Rc::new(Shifts::new(backing, ptr));
+        let heap_side = Rc::new(Shifts::new(backing, ptr, 0));
         let stage_side = Rc::clone(&heap_side);
         drop(heap_side);
         assert!(!dropped.load(Ordering::SeqCst));
@@ -8293,6 +8339,46 @@ mod tests {
         assert_eq!(w2 & (VIEW_INTEGER | VIEW_SIGNED), VIEW_INTEGER | VIEW_SIGNED);
         assert_eq!(w2 & VIEW_SHIFT_MASK, 0);
         assert_eq!(w2 & VIEW_STRUCTURE, VIEW_STRUCTURE);
+    }
+
+    #[test]
+    fn table_shift_epoch_tracks_dynamic_slot_shift_changes_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use larp_shader::emit::SHIFT_STRUCTURE;
+
+        let mut shift_mem = vec![0u32; 128].into_boxed_slice();
+        let mut stride_mem = vec![0u32; 128].into_boxed_slice();
+        let held: Arc<[AtomicU32]> = (0..128).map(|_| AtomicU32::new(0)).collect();
+        let shifts = Shifts::new_fused(
+            (),
+            shift_mem.as_mut_ptr(),
+            (),
+            stride_mem.as_mut_ptr(),
+            Arc::clone(&held),
+            64,
+        );
+        let ep0 = shifts.table_shift_epoch.load(Ordering::Acquire);
+        // Title-heap slots (< 64) never enter `t252` and must not bump `table_shift_epoch`.
+        write_shift(Some(&shifts), 5, 12);
+        write_shift(Some(&shifts), 63, SHIFT_STRUCTURE);
+        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep0);
+
+        // Dynamic/staged slots (>= 64) bump `table_shift_epoch` on packed shift transitions.
+        write_shift(Some(&shifts), 64, 0); // unchanged (already 0)
+        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep0);
+        write_shift(Some(&shifts), 64, 4);
+        let ep1 = shifts.table_shift_epoch.load(Ordering::Acquire);
+        assert_eq!(ep1, ep0 + 1);
+        write_shift(Some(&shifts), 64, 4); // idempotent
+        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1);
+        write_shift(Some(&shifts), 64, 12);
+        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1 + 1);
+        write_shift(Some(&shifts), 64, SHIFT_STRUCTURE);
+        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1 + 2);
+        write_shift(Some(&shifts), 64, 0);
+        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1 + 3);
+        assert_eq!(shifts.held[64].load(Ordering::Acquire), 0);
     }
 
     #[test]

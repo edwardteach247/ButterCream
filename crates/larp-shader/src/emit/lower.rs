@@ -17805,9 +17805,22 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
         // `W8D-3` (#6846/#6847): decode bits 28..29 (`BYTES_PLACE`) for off-16 `BYTES_IN_HEAP`
-        // raw SRVs, and always read live shift from `shift_at` (fused `SLOT_STRIDES` under
-        // `LARP_PACKED_T252=1`, zero `t253` SRV!) instead of stale packed table bits (`#6436`!).
+        // raw SRVs.
         let offset = self.heap_bytes(index);
+        if super::packed_t252_enabled() && self.through_tables(src, true) {
+            // Phase 20B (hardened against `#6436` by `HostHeap::table_shift_epoch` +
+            // `sync_built_packed_shifts` and cross-list `DOMAIN_SHARED_FRAMED` /
+            // `ENTRY_LIST_DYNAMIC` guards in `larp-gpu::draw`): `(shift >> 2)` is
+            // packed live in bits 28..29 of every non-heap `t252` word, so
+            // `(index >> 26) & 12` recovers `{0, 4, 8, 12}` in 2 ALU ops (CSE'd with
+            // `heap_bytes`'s `BYTES_PLACE` extract) with ZERO dependent `t255`/`t253`
+            // global load!
+            let k26 = self.s.m.i32(super::shader::TABLE_SHIFT_SHIFT - 2);
+            let k12 = self.s.m.i32(12);
+            let s = self.s.m.bin(c, Bin::LShr, index, k26);
+            let shift = self.s.m.bin(c, Bin::And, s, k12);
+            return self.s.m.select(c, in_heap, offset, shift);
+        }
         // Clamp `in_heap` lanes to cache line 0 so constant-in-heap handles never pull
         // divergent cache lines (`G4`, OceanDrive) without splitting the basic block.
         let clean_idx = if super::packed_t252_enabled() {
@@ -25464,7 +25477,7 @@ pub(super) mod int_image_load_tests {
         ]
     }
 
-    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+    fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -25542,7 +25555,7 @@ pub(super) mod int_image_load_tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
         let stage_io = io::raise(&p, &native).expect("io::raise");
-        let lowered = super::lower(&super::Parts {
+        super::lower(&super::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -25553,8 +25566,11 @@ pub(super) mod int_image_load_tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .expect("lower");
-        lowered.dxil
+        .expect("lower")
+    }
+
+    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        lower_image_load_cs_with(load, body).dxil
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -25879,6 +25895,38 @@ pub(super) mod int_image_load_tests {
             assert!(ir.contains("fpext half"), "expected native fpext half to float:\n{ir}");
             assert!(!ir.contains("legacyF16ToF32"), "expected zero legacyF16ToF32 round-trips:\n{ir}");
             assert!(!ir.contains("legacyF32ToF16"), "expected zero legacyF32ToF16 round-trips:\n{ir}");
+        }
+    }
+
+    #[test]
+    fn packed_t252_table_buffer_uses_zero_load_listed_shift() {
+        // Compute shader with table-backed image SRV + table-backed raw UAV store:
+        // when `LARP_PACKED_T252` is enabled (default), `listed_shift` decodes `(index >> 26) & 12`
+        // directly from `t252` with ZERO `SLOT_STRIDES` (`t255`) or `SLOT_SHIFTS` (`t253`) load.
+        if !crate::emit::packed_t252_enabled() {
+            return;
+        }
+        let lowered = lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]);
+        assert!(
+            lowered.root_srvs.contains(&crate::emit::shader::SLOT_TABLES),
+            "expected SLOT_TABLES in root_srvs: {:?}",
+            lowered.root_srvs
+        );
+        assert!(
+            !lowered.root_srvs.contains(&crate::emit::shader::SLOT_STRIDES),
+            "table-only packed listed_shift must not require SLOT_STRIDES (t255): {:?}",
+            lowered.root_srvs
+        );
+        assert!(
+            !lowered.root_srvs.contains(&crate::emit::shader::SLOT_SHIFTS),
+            "table-only packed listed_shift must not require SLOT_SHIFTS (t253): {:?}",
+            lowered.root_srvs
+        );
+        if let Some(ir) = crate::emit::dxc_opt::disassemble_dxil(&lowered.dxil) {
+            assert!(
+                ir.contains("lshr i32") && ir.contains(", 26"),
+                "expected zero-load `(index >> 26) & 12` packed shift extract in IR:\n{ir}"
+            );
         }
     }
 }
