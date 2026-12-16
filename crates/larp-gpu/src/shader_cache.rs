@@ -13,13 +13,15 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use larp_pipeline::cert::{Armed, Cert, CertError, CertLookup, FLAG_QUAD_MASK};
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, StoreKind, StoreProvenance, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -112,10 +114,27 @@ pub(crate) fn rv_report() -> Option<String> {
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static CERT: OnceLock<Option<Armed>> = OnceLock::new();
+static CERT_REKEYS: AtomicU64 = AtomicU64::new(0);
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 static DISK_PAUSED: AtomicBool = AtomicBool::new(false);
 static DISK_CHECK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+const CERT_FILE: &str = "translations.viccert";
+const QUAD_MASK_ID: &str = "shader-quad-mask.dxil";
+const STORE_PROVENANCE_MAGIC: &[u8; 4] = b"STP1";
+
+/// Opt-in `LARP_STORE_PROVENANCE=1` (`57-larp-more-better`, W9D+-5): records
+/// static + DXIL-scanned UAV [`StoreProvenance`] alongside translated shaders.
+pub(crate) fn store_provenance_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_STORE_PROVENANCE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
 
 /// Minimum free disk space reserved before shader-cache writes pause (`4 GiB` default,
 /// `LARP_CACHE_MIN_FREE_MIB=0` disables; 512 MiB hysteresis before resuming).
@@ -242,12 +261,27 @@ fn build() -> &'static [u8; 32] {
     BUILD.get_or_init(|| build_hash_of(false))
 }
 
+/// Public accessor for the active translator build digest (for `VICCERT1` certification).
+#[allow(dead_code)]
+pub(crate) fn build_digest() -> &'static [u8; 32] {
+    build()
+}
+
+/// Host-dependent translation settings digest paired with [`build_digest`] when
+/// arming a `VICCERT1` translation certificate ([`apply_cert_if_present`]).
+pub(crate) fn host_profile_digest() -> &'static [u8; 32] {
+    static PROFILE: OnceLock<[u8; 32]> = OnceLock::new();
+    PROFILE.get_or_init(|| host_profile_hash(false))
+}
+
 fn rv_neutral_build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| build_hash_of(true))
 }
 
-fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
+fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
+    // Latch HDR join settings before capturing host-dependent translation keys.
+    let _ = crate::hdr::hdr_enabled();
     let limit = larp_shader::emit::loop_limit();
     if !omit_rv_switches && limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
         tracing::info!(
@@ -256,15 +290,6 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
         );
     }
     let mut hash = blake3::Hasher::new();
-    if omit_rv_switches {
-        hash.update(RV_TAG);
-    }
-    for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
-        hash.update(&(source.len() as u64).to_le_bytes());
-        hash.update(source.as_bytes());
-    }
-    hash.update(&FORMAT_VERSION.to_le_bytes());
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&limit.to_le_bytes());
     crate::descriptor::host::probe_view_limit();
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
@@ -279,6 +304,20 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
     hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
+    if larp_shader::emit::dxc_opt_active()
+        && let Some(fp) = larp_shader::emit::dxc_opt_fingerprint()
+    {
+        hash.update(b"dxc_opt_fp=");
+        hash.update(&fp);
+    }
+    hash.update(&[
+        u8::from(larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On),
+        u8::from(larp_shader::emit::host_native_float()),
+    ]);
+    if let Some(key) = larp_shader::emit::structured_exits_key() {
+        hash.update(b"structured_exits=");
+        hash.update(key.as_bytes());
+    }
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
     }
@@ -300,6 +339,7 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
         u8::from(larp_shader::emit::repeated_tests_enabled()),
         u8::from(larp_shader::emit::join_edges()),
         u8::from(larp_shader::emit::postfx_grid_enabled()),
+        u8::from(larp_shader::emit::host_ultra_gi_reflections()),
     ]);
     for name in larp_shader::SWITCHES {
         if omit_rv_switches && RV_SWITCHES.contains(name) {
@@ -314,6 +354,202 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
     }
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     *hash.finalize().as_bytes()
+}
+
+fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    if omit_rv_switches {
+        hash.update(RV_TAG);
+    }
+    for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&FORMAT_VERSION.to_le_bytes());
+    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hash.update(&host_profile_hash(omit_rv_switches));
+    *hash.finalize().as_bytes()
+}
+
+/// Arms a `VICCERT1` translation certificate at `cert_path` for `cache_dir`:
+/// certified lookups for `(current_build, host_profile_digest)` reuse the older
+/// build's verified disk record without retranslating (`57-larp-more-better`, W9D+-6).
+#[allow(dead_code)]
+pub fn apply_cert_if_present(
+    cache_dir: &Path,
+    cert_path: &Path,
+    current_build: &[u8; 32],
+    host_profile_digest: &[u8; 32],
+) -> usize {
+    let armed = CERT.get_or_init(|| arm_cert(cache_dir, cert_path, current_build, host_profile_digest));
+    armed.as_ref().map_or(0, Armed::len)
+}
+
+fn arm_cert(
+    cache_dir: &Path,
+    cert_path: &Path,
+    current_build: &[u8; 32],
+    host_profile_digest: &[u8; 32],
+) -> Option<Armed> {
+    if !cache_dir.is_dir() {
+        return None;
+    }
+    let cert = match Cert::read(cert_path) {
+        Ok(cert) => cert,
+        Err(CertError::Io(_)) => return None,
+        Err(e) => {
+            tracing::warn!(path = %cert_path.display(), error = %e, "shader cache: VICCERT1 certificate refused");
+            return None;
+        }
+    };
+    let armed = cert.arm(current_build, host_profile_digest);
+    match &armed {
+        Some(a) => tracing::info!(
+            path = %cert_path.display(),
+            entries = a.len(),
+            "shader cache: VICCERT1 translation certificate armed"
+        ),
+        None => tracing::debug!(
+            path = %cert_path.display(),
+            "shader cache: VICCERT1 certificate is for another build or host profile"
+        ),
+    }
+    armed
+}
+
+fn armed_cert() -> Option<&'static Armed> {
+    CERT.get_or_init(|| {
+        let cache_dir = CACHE_DIR.get()?;
+        if let Some(explicit) = std::env::var_os("LARP_SHADER_CERT").map(PathBuf::from)
+            && explicit.is_file()
+        {
+            return arm_cert(cache_dir, &explicit, build(), host_profile_digest());
+        }
+        let beside_exe = std::env::current_exe().ok()?.parent()?.join(CERT_FILE);
+        let path = [beside_exe, cache_dir.join(CERT_FILE)]
+            .into_iter()
+            .find(|p| p.is_file())?;
+        arm_cert(cache_dir, &path, build(), host_profile_digest())
+    })
+    .as_ref()
+}
+
+/// Attempts to satisfy a cache miss from an older build's entry certified by `armed`.
+fn rekey_from_cert(
+    cache: &Cache,
+    armed: &Armed,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> Option<Vec<u8>> {
+    if *build != armed.new_build {
+        return None;
+    }
+    let quad_flag = if id == QUAD_MASK_ID { FLAG_QUAD_MASK } else { 0 };
+    let lookup = CertLookup {
+        container_blake3: *blake3::hash(container).as_bytes(),
+        wave32: u8::from(wave32),
+        flags: u8::from(diagnostics) | quad_flag,
+        rules_new: *rules,
+    };
+    let entry = armed.find(&lookup)?;
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    let old_key = CacheKey::from_parts(
+        id,
+        CACHE_VERSION,
+        &[&armed.old_build[..], &flags[..], &entry.rules_old[..], container],
+    );
+    let old_path = cache.path_for(&old_key);
+    let bytes = std::fs::read(&old_path).ok()?;
+    if entry.certifies(&bytes) && decode(&bytes).is_some() {
+        CERT_REKEYS.fetch_add(1, Ordering::Relaxed);
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Direct shed-DXIL reload from an on-disk `VSH1` shader cache entry (`12-funk-larp e0e770e3`,
+/// `W9C-7`): validates `VSH1` magic and reads ONLY the raw DXIL slice at [`DXIL_OFFSET`]
+/// without decoding `HostShader` metadata.
+pub(crate) fn reload_dxil_at(path: &Path) -> Option<Vec<u8>> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; DXIL_OFFSET as usize];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..4] != MAGIC {
+        return None;
+    }
+    let len = u32::from_le_bytes(header[8..12].try_into().ok()?) as usize;
+    if len == 0 || len > (64 << 20) {
+        return None;
+    }
+    let mut dxil = vec![0u8; len];
+    file.seek(SeekFrom::Start(DXIL_OFFSET)).ok()?;
+    file.read_exact(&mut dxil).ok()?;
+    Some(dxil)
+}
+
+#[allow(dead_code)]
+pub(crate) fn reload_dxil_from(cache: &Cache, key: &CacheKey) -> Option<Vec<u8>> {
+    reload_dxil_at(&cache.path_for(key))
+}
+
+#[allow(dead_code)]
+pub(crate) fn reload_dxil(key: &CacheKey) -> Option<Vec<u8>> {
+    reload_dxil_from(CACHE.get()?, key)
+}
+
+/// Mixes `hdr_join::cache_tag(hash)` and active per-program `postfx::Strips` into a
+/// per-program rules digest ONLY when active for this container (zero cache impact for
+/// SDR runs and non-matching shaders).
+fn mix_program_tags(
+    mut rules: [u8; 32],
+    container: &[u8],
+    applied_strips: larp_shader::emit::Strips,
+) -> [u8; 32] {
+    let b = blake3::hash(container);
+    let hash = u64::from_be_bytes(b.as_bytes()[..8].try_into().unwrap_or([0; 8]));
+    if let Some(tag) = larp_shader::emit::hdr_join::cache_tag(hash) {
+        let mut h = blake3::Hasher::new();
+        h.update(&rules);
+        h.update(b"hdr_join_tag=");
+        h.update(&tag.to_le_bytes());
+        rules = *h.finalize().as_bytes();
+    }
+    if applied_strips.any() {
+        let mut h = blake3::Hasher::new();
+        h.update(&rules);
+        h.update(b"postfx_strips=");
+        h.update(&[
+            u8::from(applied_strips.vignette),
+            u8::from(applied_strips.gradient),
+            u8::from(applied_strips.dof),
+            u8::from(applied_strips.heat_haze),
+        ]);
+        rules = *h.finalize().as_bytes();
+    }
+    rules
+}
+
+/// Content-addressed translation inputs digest for a single shader container
+/// (used by offline `pipeline::precompile` to detect rule/postfx/HDR-join changes).
+pub(crate) fn program_inputs(container: &[u8]) -> [u8; 32] {
+    let _ = crate::hdr::hdr_enabled();
+    let asked = crate::postfx::asked_strips();
+    let applied = if asked.any() {
+        larp_shader::emit::postfx_strips_for(container, asked)
+    } else {
+        larp_shader::emit::Strips::default()
+    };
+    let rules = mix_program_tags(larp_shader::emit::rules_for(container), container, applied);
+    let mut h = blake3::Hasher::new();
+    h.update(b"larp-program-inputs-v1\0");
+    h.update(&rules);
+    h.update(blake3::hash(container).as_bytes());
+    *h.finalize().as_bytes()
 }
 
 /// Byte offset of raw DXIL bytes inside an encoded `VSH1` cache file:
@@ -391,6 +627,131 @@ pub(crate) fn host_shader_quad_unpromoted_cached(
     translation(container, "shader-quad-mask-lean.dxil", translate)
 }
 
+/// Unpacked (`hpairs::Level::Off`) translation for pipelines paired with replaced
+/// stages or non-triangle topologies (`26-mandy`, W9D+-3).
+pub(crate) fn host_shader_unpacked_cached(
+    container: &[u8],
+    force_space0: bool,
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    if force_space0 {
+        let translate = |c: &[u8]| {
+            larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate_unpacked(c))
+                .map_err(|e| e.to_string())
+        };
+        translation(container, "shader-unpacked-s0.dxil", translate)
+    } else {
+        let translate = |c: &[u8]| larp_shader::emit::translate_unpacked(c).map_err(|e| e.to_string());
+        translation(container, "shader-unpacked.dxil", translate)
+    }
+}
+
+/// Unpacked (`hpairs::Level::Off`) quad-mask pixel variant.
+pub(crate) fn host_shader_quad_masked_unpacked_cached(
+    container: &[u8],
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_quad_masked_unpacked(c).map_err(|e| e.to_string());
+    translation(container, "shader-quad-mask-unpacked.dxil", translate)
+}
+
+/// Unpacked + unpromoted (`with_lists`) translation when a pipeline needs both.
+pub(crate) fn host_shader_with_lists_unpacked_cached(
+    container: &[u8],
+    force_space0: bool,
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    if force_space0 {
+        let translate = |c: &[u8]| {
+            larp_shader::emit::hpairs::with_level(larp_shader::emit::hpairs::Level::Off, || {
+                larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate_with_lists(c))
+            })
+            .map_err(|e| e.to_string())
+        };
+        translation(container, "shader-lists-unpacked-s0.dxil", translate)
+    } else {
+        let translate = |c: &[u8]| {
+            larp_shader::emit::hpairs::with_level(larp_shader::emit::hpairs::Level::Off, || {
+                larp_shader::emit::translate_with_lists(c)
+            })
+            .map_err(|e| e.to_string())
+        };
+        translation(container, "shader-lists-unpacked.dxil", translate)
+    }
+}
+
+/// Unpacked + unpromoted (`lean`) quad-mask pixel variant.
+pub(crate) fn host_shader_quad_unpromoted_unpacked_cached(
+    container: &[u8],
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::hpairs::with_level(larp_shader::emit::hpairs::Level::Off, || {
+            larp_shader::emit::translate_quad_masked_with_lists(c)
+        })
+        .map_err(|e| e.to_string())
+    };
+    translation(container, "shader-quad-mask-lean-unpacked.dxil", translate)
+}
+
+/// Translates `container` alongside optional [`StoreProvenance`] (`LARP_STORE_PROVENANCE=1`,
+/// `57-larp-more-better`, W9D+-5), caching the provenance trailer in `VSH1` entries.
+pub(crate) fn host_shader_with_stores_cached(
+    container: &[u8],
+    force_space0: bool,
+) -> Result<(HostShader, Option<StoreProvenance>, Option<PathBuf>), String> {
+    if !store_provenance_enabled() {
+        let (shader, path) = host_shader_cached_opts(container, force_space0)?;
+        return Ok((shader, None, path));
+    }
+    let _ = crate::hdr::hdr_enabled();
+    let asked = crate::postfx::asked_strips();
+    let applied_strips = if asked.any() {
+        larp_shader::emit::postfx_strips_for(container, asked)
+    } else {
+        larp_shader::emit::Strips::default()
+    };
+    let id = if force_space0 { "shader-stores-s0.dxil" } else { "shader-stores.dxil" };
+    let translate = |c: &[u8]| {
+        let run = || {
+            if force_space0 {
+                larp_shader::emit::with_space0_samplers(|| larp_shader::emit::translate_with_stores(c))
+            } else {
+                larp_shader::emit::translate_with_stores(c)
+            }
+        };
+        if applied_strips.any() {
+            larp_shader::emit::with_postfx_strips(applied_strips, run)
+        } else {
+            run()
+        }
+        .map_err(|e| e.to_string())
+    };
+    let Some(cache) = CACHE.get() else {
+        let (shader, stores) = translate(container)?;
+        return Ok((shader, Some(stores), None));
+    };
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    let rules = mix_program_tags(larp_shader::emit::rules_for(container), container, applied_strips);
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    let key = CacheKey::from_parts(id, CACHE_VERSION, &[&build()[..], &flags[..], &rules[..], container]);
+    let path = cache.path_for(&key);
+    if path.is_file() {
+        if let Some((shader, Some(stores))) = std::fs::read(&path).ok().and_then(|b| decode_with_stores(&b)) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok((shader, Some(stores), Some(path)));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    let (shader, stores) = translate(container)?;
+    let encoded = encode_with_stores(&shader, Some(&stores));
+    let stored = if disk_space_allows_write() {
+        cache.store_at(&path, &encoded).ok().map(|()| path.clone())
+    } else {
+        None
+    };
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    Ok((shader, Some(stores), stored))
+}
+
 /// Mesh-linked pixel consumer variant (`37-legend fc9bb4c`, `W8D-5`): strips unused
 /// generic pixel inputs so an oversized mesh producer fits under 32 KiB.
 pub(crate) fn linked_pixel(container: &[u8], quad: bool) -> Result<HostShader, String> {
@@ -451,12 +812,27 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<(HostShader, Option<PathBuf>), String> {
+    // Ensure HDR join settings are latched before reading rules or translating.
+    let _ = crate::hdr::hdr_enabled();
+    let asked = crate::postfx::asked_strips();
+    let applied_strips = if asked.any() {
+        larp_shader::emit::postfx_strips_for(container, asked)
+    } else {
+        larp_shader::emit::Strips::default()
+    };
+    let run_translate = |c: &[u8]| {
+        if applied_strips.any() {
+            larp_shader::emit::with_postfx_strips(applied_strips, || translate(c))
+        } else {
+            translate(c)
+        }
+    };
     let Some(cache) = CACHE.get() else {
-        return translate(container).map(|s| (s, None));
+        return run_translate(container).map(|s| (s, None));
     };
     let wave32 = larp_shader::emit::host_uses_wave32();
     let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
-    let rules = larp_shader::emit::rules_for(container);
+    let rules = mix_program_tags(larp_shader::emit::rules_for(container), container, applied_strips);
     let rv = rv_key();
     if rv != RvKey::Off {
         let flags = [u8::from(wave32), u8::from(diagnostics)];
@@ -473,7 +849,7 @@ fn translation(
             HITS.fetch_add(1, Ordering::Relaxed);
             RV_HITS.fetch_add(1, Ordering::Relaxed);
             if rv == RvKey::Check {
-                let fresh = translate(container)?;
+                let fresh = run_translate(container)?;
                 RV_CHECKED.fetch_add(1, Ordering::Relaxed);
                 if encode(&fresh) != bytes {
                     RV_DIFFERED.fetch_add(1, Ordering::Relaxed);
@@ -497,7 +873,7 @@ fn translation(
             container,
             |c: &[u8]| {
                 larp_shader::emit::rv_free_begin();
-                let made = translate(c);
+                let made = run_translate(c);
                 let free = larp_shader::emit::rv_free_end() == Some(true);
                 state.store(if free { 1 } else { 2 }, Ordering::Relaxed);
                 made
@@ -519,7 +895,7 @@ fn translation(
         }
         return Ok((shader, path));
     }
-    cached(cache, id, build(), wave32, diagnostics, &rules, container, translate)
+    cached(cache, id, build(), wave32, diagnostics, &rules, container, run_translate)
 }
 
 /// `diagnostics`: whether this build's translation of the container is one a
@@ -537,6 +913,20 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    cached_with_cert(cache, id, build, wave32, diagnostics, rules, container, translate, armed_cert)
+}
+
+fn cached_with_cert(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    cert: impl FnOnce() -> Option<&'static Armed>,
 ) -> Result<(HostShader, Option<PathBuf>), String> {
     let flags = [u8::from(wave32), u8::from(diagnostics)];
     let path = {
@@ -556,6 +946,19 @@ fn cached(
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
+    }
+    if let Some(armed) = cert()
+        && let Some(certified) = rekey_from_cert(cache, armed, id, build, wave32, diagnostics, rules, container)
+        && let Some(shader) = decode(&certified)
+    {
+        let stored = if disk_space_allows_write() {
+            cache.store_at(&path, &certified).ok().map(|()| path.clone())
+        } else {
+            None
+        };
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::trace!(path = %path.display(), "shader cache: certified hit via VICCERT1");
+        return Ok((shader, stored));
     }
     let shader = translate(container)?;
     let encoded = {
@@ -701,7 +1104,32 @@ fn encode(s: &HostShader) -> Vec<u8> {
     out
 }
 
+/// Encodes `s` with an optional trailing `STP1` [`StoreProvenance`] block
+/// while preserving [`DXIL_OFFSET`] and backward compatibility with [`decode`].
+fn encode_with_stores(s: &HostShader, stores: Option<&StoreProvenance>) -> Vec<u8> {
+    let mut out = encode(s);
+    if let Some(sp) = stores {
+        out.extend_from_slice(STORE_PROVENANCE_MAGIC);
+        let flags_and_access = u32::from(sp.store_flags) | (u32::from(sp.accesses_resources) << 16);
+        out.extend_from_slice(&flags_and_access.to_le_bytes());
+        out.extend_from_slice(&(sp.written_table_uavs.len() as u32).to_le_bytes());
+        for &(slot, dword, kind) in &sp.written_table_uavs {
+            let k = match kind {
+                StoreKind::Buffer => 0u32,
+                StoreKind::Image => 1u32,
+            };
+            out.extend_from_slice(&(u32::from(slot) | (k << 8)).to_le_bytes());
+            out.extend_from_slice(&dword.to_le_bytes());
+        }
+    }
+    out
+}
+
 fn decode(bytes: &[u8]) -> Option<HostShader> {
+    decode_with_stores(bytes).map(|(shader, _)| shader)
+}
+
+fn decode_with_stores(bytes: &[u8]) -> Option<(HostShader, Option<StoreProvenance>)> {
     struct Reader<'a>(&'a [u8]);
     impl<'a> Reader<'a> {
         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
@@ -797,26 +1225,212 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             end: r.word()?,
         });
     }
-    r.0.is_empty().then_some(HostShader {
-        stage,
-        dxil,
-        user_data,
-        user_data_reg,
-        packed_t252,
-        direct_constants,
-        samplers,
-        static_samplers,
-        global_samplers_mask,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_indexed_views,
-        half_views,
-        half_accesses,
-        lds_meetings,
-        constant_reads,
-        slot_views,
-    })
+    let stores = if r.0.is_empty() {
+        None
+    } else {
+        if r.take(4)? != STORE_PROVENANCE_MAGIC {
+            return None;
+        }
+        let flags_and_access = r.word()?;
+        let store_flags = (flags_and_access & 0xFFFF) as u16;
+        let accesses_resources = ((flags_and_access >> 16) & 1) != 0;
+        let count = r.word()? as usize;
+        if count > 4096 {
+            return None;
+        }
+        let mut written_table_uavs = Vec::with_capacity(count.min(256));
+        for _ in 0..count {
+            let meta = r.word()?;
+            let slot = (meta & 0xFF) as u8;
+            let kind = match (meta >> 8) & 0xFF {
+                0 => StoreKind::Buffer,
+                1 => StoreKind::Image,
+                _ => return None,
+            };
+            let dword = r.word()?;
+            written_table_uavs.push((slot, dword, kind));
+        }
+        if !r.0.is_empty() {
+            return None;
+        }
+        Some(StoreProvenance { store_flags, accesses_resources, written_table_uavs })
+    };
+    Some((
+        HostShader {
+            stage,
+            dxil,
+            user_data,
+            user_data_reg,
+            packed_t252,
+            direct_constants,
+            samplers,
+            static_samplers,
+            global_samplers_mask,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            root_indexed_views,
+            half_views,
+            half_accesses,
+            lds_meetings,
+            constant_reads,
+            slot_views,
+        },
+        stores,
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn store_provenance_trailer_and_direct_dxil_reload_roundtrip() {
+    let payload: Vec<u8> = (0u8..=255).cycle().take(384).collect();
+    let hs = HostShader {
+        stage: HwStage::Cs,
+        dxil: payload.clone(),
+        user_data: Vec::new(),
+        user_data_reg: 0,
+        packed_t252: false,
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        global_samplers_mask: 0,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+    };
+    let sp = StoreProvenance {
+        store_flags: StoreProvenance::STORES_FIXED_TABLE_BUF | StoreProvenance::HAS_ATOMICS,
+        accesses_resources: true,
+        written_table_uavs: vec![(1, 16, StoreKind::Buffer), (2, 48, StoreKind::Image)],
+    };
+    let enc = encode_with_stores(&hs, Some(&sp));
+    let (dec, dec_sp) = decode_with_stores(&enc).expect("decode with stores");
+    assert_eq!(dec, hs);
+    assert_eq!(dec_sp, Some(sp));
+    assert_eq!(decode(&enc), Some(hs.clone()), "plain decode ignores STP1 trailer cleanly");
+
+    let dir = std::env::temp_dir().join(format!("larp-shader-reload-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("entry.bin");
+    std::fs::write(&p, &enc).unwrap();
+    assert_eq!(reload_dxil_at(&p).as_deref(), Some(payload.as_slice()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+#[test]
+fn viccert1_rekeys_certified_entry_and_rejects_tampered_payload() {
+    use larp_pipeline::cert::CertEntry;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-viccert-test-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).unwrap();
+    let old_build = [0x11u8; 32];
+    let new_build = [0x22u8; 32];
+    let host_profile = [0x33u8; 32];
+    let rules_old = [0x44u8; 32];
+    let rules_new = [0x55u8; 32];
+    let container = b"dummy-console-container-bytes";
+    let hs = HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3, 4],
+        user_data: Vec::new(),
+        user_data_reg: 0,
+        packed_t252: false,
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        global_samplers_mask: 0,
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+        direct_constants: Vec::new(),
+    };
+    let encoded = encode(&hs);
+    let flags = [1u8, 0u8];
+    let old_key = CacheKey::from_parts(
+        "shader.dxil",
+        CACHE_VERSION,
+        &[&old_build[..], &flags[..], &rules_old[..], container],
+    );
+    cache.store_at(&cache.path_for(&old_key), &encoded).unwrap();
+
+    let cert = Cert {
+        old_build,
+        new_build,
+        host_profile_digest: host_profile,
+        entries: vec![CertEntry {
+            container_blake3: *blake3::hash(container).as_bytes(),
+            wave32: 1,
+            flags: 0,
+            rules_old,
+            rules_new,
+            translated_blake3: *blake3::hash(&encoded).as_bytes(),
+        }],
+    };
+    let armed: &'static Armed = Box::leak(Box::new(cert.arm(&new_build, &host_profile).unwrap()));
+
+    // Certified lookup must serve old_build's payload without invoking translate.
+    let (served, path) = cached_with_cert(
+        &cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules_new,
+        container,
+        |_| panic!("VICCERT1 should have rekeyed without translating"),
+        || Some(armed),
+    )
+    .unwrap();
+    assert_eq!(served, hs);
+    assert!(path.is_some());
+
+    // Tampered old payload must be rejected (falls back to translate).
+    let mut tampered = encoded.clone();
+    tampered[DXIL_OFFSET as usize] ^= 0xFF;
+    cache.store_at(&cache.path_for(&old_key), &tampered).unwrap();
+    let new_key = CacheKey::from_parts(
+        "shader.dxil",
+        CACHE_VERSION,
+        &[&new_build[..], &flags[..], &rules_new[..], container],
+    );
+    let _ = std::fs::remove_file(cache.path_for(&new_key));
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let (rebuilt, _) = cached_with_cert(
+        &cache,
+        "shader.dxil",
+        &new_build,
+        true,
+        false,
+        &rules_new,
+        container,
+        |_| {
+            called.store(true, Ordering::Relaxed);
+            Ok(hs.clone())
+        },
+        || Some(armed),
+    )
+    .unwrap();
+    assert!(called.load(Ordering::Relaxed), "tampered certified entry must fall back to translation");
+    assert_eq!(rebuilt, hs);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(test)]

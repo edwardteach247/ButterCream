@@ -26,6 +26,7 @@
 #include <atomic>
 #include <mutex>
 #include <new>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -752,39 +753,52 @@ extern "C" void larp_d3d12ma_where(Heaps* /*heaps*/, ID3D12Resource* texture, UI
 }
 
 // Sparse non-target pool heaps holding at most `most` thousandths of block size,
-// sparsest first, plus total free bytes across the denser heaps (zero global mutex).
+// sparsest first, plus total free bytes across the denser heaps of the listed pools
+// (zero global mutex). Per-pool room check adapted from `26-mandy 0c7d2adbb` /
+// `skuza-oss/vodka v0.7.2` (GPL-3.0-or-later): a texture moves only within its own
+// pool (`relocate`), so a sparse heap is listed only when denser heaps of its OWN
+// pool have free space elsewhere.
 extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* free) {
     *count = 0;
     *free = 0;
     struct CollectCtx {
         UINT64 most;
-        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
-        UINT64 elsewhere = 0;
+        int current_pool = 0;
+        std::vector<std::tuple<UINT64, int, ID3D12Heap*>> found;
+        UINT64 elsewhere[POOL_COUNT] = {};
     };
-    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, {}, 0};
+    CollectCtx* ctx = new (std::nothrow) CollectCtx{most, 0, {}, {}};
     if (!ctx) return;
     auto cb = [](ID3D12Heap* heap, UINT64 taken, UINT64 block_size, void* raw) {
         auto* c = static_cast<CollectCtx*>(raw);
         if (taken == 0 || block_size == 0) return;
         try {
             if (taken * 1000 <= block_size * c->most) {
-                c->found.emplace_back(taken, heap);
+                c->found.emplace_back(taken, c->current_pool, heap);
             } else {
-                c->elsewhere += block_size - (std::min)(taken, block_size);
+                c->elsewhere[c->current_pool] += block_size - (std::min)(taken, block_size);
             }
         } catch (...) {
         }
     };
     for (int i = 0; i < POOL_COUNT; ++i) {
         if (i == TARGET_POOL || i == LARGE_RT_DS_POOL || !heaps->pools[i]) continue;
+        ctx->current_pool = i;
         heaps->pools[i]->CollectBlockUsage(cb, ctx);
     }
     std::sort(ctx->found.begin(), ctx->found.end());
-    for (const auto& f : ctx->found) {
+    bool listed[POOL_COUNT] = {};
+    for (const auto& [bytes, pool, heap] : ctx->found) {
         if (*count == cap) break;
-        sparse[(*count)++] = reinterpret_cast<UINT64>(f.second);
+        if (pool < 0 || pool >= POOL_COUNT || ctx->elsewhere[pool] == 0) continue;
+        sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        listed[pool] = true;
     }
-    *free = ctx->elsewhere;
+    UINT64 room = 0;
+    for (int i = 0; i < POOL_COUNT; ++i) {
+        if (listed[i]) room += ctx->elsewhere[i];
+    }
+    *free = room;
     delete ctx;
 }
 

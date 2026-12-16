@@ -88,6 +88,49 @@ pub(crate) fn is_composite(stage: &str, hash: &str) -> bool {
     stage == "pixel" && COMPOSITE.contains(&hash)
 }
 
+/// Whether heat-haze shimmer distortion is stripped via the built-in zero-heat-haze
+/// shader skip path (`LARP_HEAT_HAZE=0` or F10 `heat_haze = off`, `12-funk-larp 34b2a113`, `W8E-3`).
+pub(crate) fn heat_haze_stripped() -> bool {
+    crate::host::heat_haze_stripped()
+}
+
+fn strip_env_on(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+fn strip_env_off(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+/// Active screen-effect strips forwarded into `larp_shader::emit::with_postfx_strips`
+/// (`shader_cache.rs`). Reads `crate::host::heat_haze_stripped()` so F10/INI `ask_heat_haze`
+/// and `LARP_HEAT_HAZE` stay unified with zero shader-cache invalidation for unaffected shaders.
+pub(crate) fn asked_strips() -> larp_shader::emit::Strips {
+    static ASKED: OnceLock<larp_shader::emit::Strips> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let strips = larp_shader::emit::Strips {
+            vignette: strip_env_on("LARP_NO_VIGNETTE"),
+            gradient: strip_env_on("LARP_NO_SCREEN_GRADIENT"),
+            dof: strip_env_on("LARP_NO_DOF") || strip_env_off("LARP_DEPTH_OF_FIELD"),
+            heat_haze: heat_haze_stripped(),
+        };
+        if strips.any() {
+            tracing::info!(
+                vignette = strips.vignette,
+                gradient = strips.gradient,
+                dof = strips.dof,
+                heat_haze = strips.heat_haze,
+                "postfx: screen-effect strips enabled (per-shader cache isolation)"
+            );
+        }
+        strips
+    })
+}
+
 /// The switches, read once.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Settings {

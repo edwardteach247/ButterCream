@@ -515,6 +515,8 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// The pipeline whose graphics state this one reuses ([`Pending::ab_of`], `W8E-2`).
+    state_of: Option<Arc<Pending>>,
     /// Refusals for want of memory, and the frame before which it is not
     /// made again ([`Pending::make`], [`ready`]).
     out_of_memory: AtomicU32,
@@ -644,6 +646,7 @@ impl Pending {
             timed_out: AtomicBool::new(false),
             first_asked: OnceLock::new(),
             base: None,
+            state_of: None,
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
@@ -684,6 +687,41 @@ impl Pending {
             timed_out: AtomicBool::new(false),
             first_asked: OnceLock::new(),
             base: Some(base.clone()),
+            state_of: None,
+            out_of_memory: AtomicU32::new(0),
+            retry_at: AtomicU64::new(0),
+            maker_tid: AtomicU32::new(0),
+            lazy: AtomicBool::new(false),
+            entry_scope: OnceLock::new(),
+        }
+    }
+
+    /// What the A/B variant of `base`'s host pipeline is made from (`crate::host::shader_ab`, `W8E-2`).
+    pub(crate) fn ab_of(base: &Arc<Pending>, shaders: Vec<Arc<Shader>>) -> Pending {
+        let key = ab_key(&base.key);
+        Pending {
+            shaders: shaders.into_boxed_slice(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            made: Made::new(),
+            completion: Completion::new(),
+            key,
+            last_used: AtomicU64::new(u64::MAX),
+            pressed: AtomicBool::new(false),
+            cache_used_ms: AtomicU64::new(0),
+            asked: AtomicU64::new(u64::MAX),
+            warmed: AtomicBool::new(false),
+            keep_resident: AtomicBool::new(false),
+            is_base: AtomicBool::new(false),
+            deferred: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            dropped: Mutex::new(None),
+            dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            timed_out: AtomicBool::new(false),
+            first_asked: OnceLock::new(),
+            base: None,
+            state_of: Some(base.clone()),
             out_of_memory: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
@@ -779,7 +817,13 @@ impl Pending {
             let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
             match &self.base {
-                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                None => {
+                    let graphics = self
+                        .graphics
+                        .as_deref()
+                        .or_else(|| self.state_of.as_ref()?.graphics.as_deref());
+                    HostPipeline::new(&self.shaders, graphics, false)
+                }
                 Some(base) => {
                     let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
                     if let Some(p) = &made {
@@ -968,12 +1012,13 @@ impl Pending {
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
     }
 
-    /// Graphics state for this pipeline, following quad-mask variants back to
+    /// Graphics state for this pipeline, following quad-mask and A/B variants back to
     /// their base pipeline's state.
     fn graphics_state(&self) -> Option<&GraphicsState> {
         self.graphics
             .as_deref()
             .or_else(|| self.base.as_deref().and_then(|b| b.graphics.as_deref()))
+            .or_else(|| self.state_of.as_deref().and_then(|b| b.graphics.as_deref()))
     }
 
     /// Depth-tested world geometry or depth-only shadow PSO that can compile
@@ -1042,7 +1087,6 @@ fn inline_key_of<'a>(
     InlineKey::from_hash(key.finalize())
 }
 
-#[cfg(test)]
 pub(crate) fn key_of<'a>(
     shaders: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     graphics: Option<&GraphicsState>,
@@ -1158,6 +1202,41 @@ fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
 #[inline]
 pub(crate) fn peek(p: &Pending) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
+}
+
+/// Non-blocking A/B variant fetch (`42-yotikz 3785751`, `W8E-2`): returns the
+/// compiled `~b` pipeline if already ready, else queues it ahead of background
+/// work without blocking the frame (the frame runs the A pipeline meanwhile).
+pub(crate) fn ab_ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.made.get().is_none() {
+        let frame = crate::frame::current();
+        let _ = p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+        if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED {
+            start(p, REQUESTED);
+        }
+        return None;
+    }
+    let made = p.made.get()?.as_ref()?;
+    let frame = crate::frame::current();
+    if p.last_used.load(Ordering::Relaxed) != frame {
+        p.last_used.store(frame, Ordering::Relaxed);
+    }
+    Some(made)
+}
+
+/// `LARP_QUAD_PREWARM` (`20-tequila 856a875`, `W9C-7`): queues quad-mask
+/// variant `q` in the background before the first fade, keeping it resident
+/// once made without ever blocking the calling draw thread.
+pub(crate) fn prewarm(q: &Arc<Pending>) -> bool {
+    if q.base.is_none()
+        || q.made.get().is_some()
+        || q.warmed.load(Ordering::Relaxed)
+        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    q.keep_resident.store(true, Ordering::Relaxed);
+    queue(q, false)
 }
 
 /// Non-blocking peek for `pipeline::bind_and_peek`: returns `Some` only if
@@ -1568,7 +1647,18 @@ static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`).
 pub(crate) fn feed_watchdog_at(at: usize) {
     HEARTBEAT.store(at, Ordering::Relaxed);
+    crate::host::register_watchdog_feeder(card_wait_feeds);
     feeder();
+}
+
+/// Feeds the title's watchdog heartbeat once during long host GPU waits (`host.rs`).
+pub(crate) fn card_wait_feeds() {
+    let at = HEARTBEAT.load(Ordering::Relaxed);
+    if at != 0 {
+        // SAFETY: `HEARTBEAT` holds the title's aligned 8-byte watchdog heartbeat (`larp_loader::watchdog_heartbeat`).
+        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+        FEEDS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether the watchdog is fed for the whole run and not only while a title
@@ -2149,6 +2239,13 @@ fn quad_key(key: &str) -> InlineKey {
     let mut h = blake3::Hasher::new();
     h.update(key.as_bytes());
     h.update(b" quad mask");
+    InlineKey::from_hash(h.finalize())
+}
+
+fn ab_key(key: &str) -> InlineKey {
+    let mut h = blake3::Hasher::new();
+    h.update(key.as_bytes());
+    h.update(crate::host::shader_ab::B_SUFFIX.as_bytes());
     InlineKey::from_hash(h.finalize())
 }
 
