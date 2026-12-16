@@ -873,6 +873,7 @@ mod fsr_bridge_and_version_tests {
         assert!(!resolve_bridge_ranges(&mut partial, 1, super::ffx::STATE_COMPUTE_READ, false));
         assert!(resolve_bridge_ranges(&mut partial, 0, super::ffx::STATE_COMPUTE_READ, false));
         assert_eq!(partial[7], mip);
-        assert!(partial[..7].iter().all(|entry| entry.1 == LAYOUT_GENERIC_READ));
+        let expected_srv = crate::barriers::made_in(crate::barriers::LAYOUT_SHADER_RESOURCE, false);
+        assert!(partial[..7].iter().all(|entry| entry.1 == expected_srv));
     }
 }

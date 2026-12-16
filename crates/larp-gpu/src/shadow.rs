@@ -8131,7 +8131,12 @@ pub(crate) enum ExistingCopies {
     Fallback,
 }
 
-const MAX_SCOPED_BARRIER_COPIES: usize = 32;
+/// Safety ceiling for scoped multi-copy buffer barriers (`V3-4.4`): lifted from
+/// the old 32-copy hard cap so large overlapping ranges spill cleanly into the
+/// reusable TLS scratch `Vec` instead of degrading to `D3D12_GLOBAL_BARRIER`.
+const MAX_SCOPED_BARRIER_COPIES: usize = 4096;
+/// Cap on how many `Arc<Shadow>`s a single `BARRIER_COPY_CACHE` entry pins.
+const MAX_CACHED_MULTI_COPIES: usize = 64;
 
 /// V2 Loop 1 (`LARP_BARRIER_COPY_CACHE`, default ON; `0`/`off`/`false` disables):
 /// lock-free 16-entry MRU TLS cache for `shadow::existing_copies`, validated by
@@ -8618,6 +8623,7 @@ pub(crate) fn existing_copies_with(
     if !scratch.is_empty() {
         let n = scratch.len();
         if let Some((o, rem, lg)) = cache_key
+            && n <= MAX_CACHED_MULTI_COPIES
             && OPENED.load(Ordering::Acquire) == o
             && OPENED_REMOVED.load(Ordering::Acquire) == rem
             && LOOSE_GEN.load(Ordering::Acquire) == lg

@@ -118,6 +118,7 @@ const SYNC_NON_PIXEL_SHADING: u32 = D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 as u3
 const SYNC_CLEAR_UAV: u32 = 0x8000;
 const SYNC_BUILD_RTAS: u32 = 0x80_0000;
 const SYNC_COPY_RTAS: u32 = 0x100_0000;
+pub(crate) const SYNC_SPLIT: u32 = D3D12_BARRIER_SYNC_SPLIT.0 as u32;
 
 /// Expands hierarchical D3D12 `D3D12_BARRIER_SYNC` umbrella bits (`DRAW`,
 /// `ALL_SHADING`, `NON_PIXEL_SHADING`) into the concrete stage bits they cover
@@ -147,6 +148,10 @@ fn expand_sync(mut s: u32) -> u32 {
 
 #[inline]
 fn sync_covers(have: u32, need: u32) -> bool {
+    // `SYNC_SPLIT` is a distinct half-barrier token: never subsume or elide across it.
+    if (have | need) & SYNC_SPLIT != 0 {
+        return have == need;
+    }
     if have & SYNC_ALL != 0 || need == SYNC_NONE {
         return true;
     }
@@ -1216,17 +1221,33 @@ impl ListBarrierTracker {
             let prev_flags = prev.map_or(0, |e| e.flags);
             let mut narrowed = false;
             if let Some(entry) = prev {
-                if !forbid_elide
-                    && t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
-                    && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                let is_readonly_noop = t.layout[0] == t.layout[1]
+                    && t.layout[0] != LAYOUT_UNDEFINED
+                    && t.access[0] != ACCESS_COMMON
+                    && t.access[1] != ACCESS_COMMON
+                    && (t.access[0] & !TEX_READ_ONLY_ACCESS) == 0
+                    && (t.access[1] & !TEX_READ_ONLY_ACCESS) == 0
                     && t.sync[0] != SYNC_NONE
                     && t.sync[1] != SYNC_NONE
-                    && sync_covers(entry.sync_before, t.sync[0])
-                    && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
-                    && sync_covers(entry.sync_after, t.sync[1])
-                    && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
-                    && cs_epoch == entry.cs_epoch
-                    && gfx_uav_epoch == entry.gfx_uav_epoch
+                    && t.sync[0] != SYNC_SPLIT
+                    && t.sync[1] != SYNC_SPLIT;
+                if !forbid_elide
+                    && ((t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
+                        && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                        && t.sync[0] != SYNC_NONE
+                        && t.sync[1] != SYNC_NONE
+                        && t.sync[0] != SYNC_SPLIT
+                        && t.sync[1] != SYNC_SPLIT
+                        && sync_covers(entry.sync_before, t.sync[0])
+                        && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
+                        && sync_covers(entry.sync_after, t.sync[1])
+                        && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
+                        && cs_epoch == entry.cs_epoch
+                        && gfx_uav_epoch == entry.gfx_uav_epoch)
+                        || (is_readonly_noop
+                            && sync_covers(entry.sync_before, t.sync[0])
+                            && sync_covers(entry.sync_after, t.sync[1])
+                            && access_covers(entry.access_after, t.access[1])))
                 {
                     textures.clear();
                     return;
@@ -1281,17 +1302,33 @@ impl ListBarrierTracker {
             let mut elided = false;
             let mut narrowed = false;
             if let Some(entry) = prev {
-                if !forbid_elide
-                    && t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
-                    && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                let is_readonly_noop = t.layout[0] == t.layout[1]
+                    && t.layout[0] != LAYOUT_UNDEFINED
+                    && t.access[0] != ACCESS_COMMON
+                    && t.access[1] != ACCESS_COMMON
+                    && (t.access[0] & !TEX_READ_ONLY_ACCESS) == 0
+                    && (t.access[1] & !TEX_READ_ONLY_ACCESS) == 0
                     && t.sync[0] != SYNC_NONE
                     && t.sync[1] != SYNC_NONE
-                    && sync_covers(entry.sync_before, t.sync[0])
-                    && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
-                    && sync_covers(entry.sync_after, t.sync[1])
-                    && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
-                    && cs_epoch == entry.cs_epoch
-                    && gfx_uav_epoch == entry.gfx_uav_epoch
+                    && t.sync[0] != SYNC_SPLIT
+                    && t.sync[1] != SYNC_SPLIT;
+                if !forbid_elide
+                    && ((t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
+                        && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+                        && t.sync[0] != SYNC_NONE
+                        && t.sync[1] != SYNC_NONE
+                        && t.sync[0] != SYNC_SPLIT
+                        && t.sync[1] != SYNC_SPLIT
+                        && sync_covers(entry.sync_before, t.sync[0])
+                        && access_covers(entry.access_before, ACCESS_UNORDERED_ACCESS)
+                        && sync_covers(entry.sync_after, t.sync[1])
+                        && access_covers(entry.access_after, ACCESS_UNORDERED_ACCESS)
+                        && cs_epoch == entry.cs_epoch
+                        && gfx_uav_epoch == entry.gfx_uav_epoch)
+                        || (is_readonly_noop
+                            && sync_covers(entry.sync_before, t.sync[0])
+                            && sync_covers(entry.sync_after, t.sync[1])
+                            && access_covers(entry.access_after, t.access[1])))
                 {
                     elided = true;
                 } else if matches!(
@@ -1376,9 +1413,33 @@ impl ListBarrierTracker {
     }
 }
 
-/// Deduplicates exact/subsumed duplicate same-resource, same-subresource,
-/// same-layout `UAV -> UAV` texture barriers within a single `Barrier` call,
-/// skipping discarding or `no_elide`-flagged entries.
+const TEX_READ_ONLY_ACCESS: u32 = ACCESS_SHADER_RESOURCE | 0x40 /* DEPTH_STENCIL_READ */ | ACCESS_COPY_SOURCE | 0x2000 /* RESOLVE_SOURCE */;
+
+/// True if subresource range `a` completely covers subresource range `b`
+/// (`04-jaxe` `range_covers`, conservative when mixing flattened index with explicit ranges).
+#[inline]
+fn range_covers(a: [u32; 6], b: [u32; 6]) -> bool {
+    if a == b || a[0] == ALL_SUBRESOURCES {
+        return true;
+    }
+    if b[0] == ALL_SUBRESOURCES {
+        return false;
+    }
+    if a[1] > 0 && b[1] > 0 {
+        return a[0] <= b[0]
+            && b[0].saturating_add(b[1]) <= a[0].saturating_add(a[1])
+            && a[2] <= b[2]
+            && b[2].saturating_add(b[3].max(1)) <= a[2].saturating_add(a[3].max(1))
+            && a[4] <= b[4]
+            && b[4].saturating_add(b[5].max(1)) <= a[4].saturating_add(a[5].max(1));
+    }
+    false
+}
+
+/// Deduplicates exact and range-covered (`04-jaxe` `range_dedup_textures`,
+/// ZERO global fallback!) same-resource, same-layout `UAV -> UAV` or pure
+/// read-only texture barriers within a single `Barrier` call, skipping
+/// discarding, `SYNC_SPLIT`, or `no_elide`-flagged entries.
 fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mut Vec<bool>>) {
     if textures.len() <= 1 {
         return;
@@ -1388,11 +1449,20 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
     for i in 0..textures.len() {
         let t = textures[i];
         let t_forbid = no_elide.as_deref().and_then(|v| v.get(i).copied()).unwrap_or(false);
+        let is_uav = t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
+            && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS];
+        let is_ro = t.layout[0] == t.layout[1]
+            && t.layout[0] != LAYOUT_UNDEFINED
+            && t.access[0] != ACCESS_COMMON
+            && t.access[1] != ACCESS_COMMON
+            && (t.access[0] & !TEX_READ_ONLY_ACCESS) == 0
+            && (t.access[1] & !TEX_READ_ONLY_ACCESS) == 0;
         let eligible = !t_forbid
-            && t.layout == [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS]
-            && t.access == [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]
+            && (is_uav || is_ro)
             && t.sync[0] != SYNC_NONE
             && t.sync[1] != SYNC_NONE
+            && t.sync[0] != SYNC_SPLIT
+            && t.sync[1] != SYNC_SPLIT
             && !t.discards_contents();
         let mut merged = false;
         if eligible && eligible_seen {
@@ -1403,17 +1473,25 @@ fn coalesce_textures_inner(textures: &mut Vec<Texture>, mut no_elide: Option<&mu
                 }
                 let dst = &mut textures[j];
                 if dst.resource == t.resource
-                    && dst.sub == t.sub
                     && dst.layout == t.layout
-                    && dst.access == t.access
                     && dst.flags == t.flags
                     && !dst.discards_contents()
                 {
-                    if sync_covers(dst.sync[0], t.sync[0]) && sync_covers(dst.sync[1], t.sync[1]) {
+                    if range_covers(dst.sub, t.sub)
+                        && sync_covers(dst.sync[0], t.sync[0])
+                        && sync_covers(dst.sync[1], t.sync[1])
+                        && access_covers(dst.access[0], t.access[0])
+                        && access_covers(dst.access[1], t.access[1])
+                    {
                         merged = true;
                         break;
                     }
-                    if sync_covers(t.sync[0], dst.sync[0]) && sync_covers(t.sync[1], dst.sync[1]) {
+                    if range_covers(t.sub, dst.sub)
+                        && sync_covers(t.sync[0], dst.sync[0])
+                        && sync_covers(t.sync[1], dst.sync[1])
+                        && access_covers(t.access[0], dst.access[0])
+                        && access_covers(t.access[1], dst.access[1])
+                    {
                         *dst = t;
                         merged = true;
                         break;
@@ -1750,6 +1828,38 @@ fn written_layout(layout: u32) -> bool {
 /// synchronized across lists.
 const UNDEFINED_SYNC: u32 = SYNC_ALL;
 
+/// `V3-4.4` (`LARP_EXACT_SRV_LAYOUT`, default ON; `=0` reverts to legacy
+/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE | SYNC_COPY` widening): keeps SRV
+/// textures in exact `LAYOUT_SHADER_RESOURCE` (re-enabling NVIDIA/AMD lossless
+/// DCC compression and killing copy-engine sync bubbles; all live copy paths
+/// explicitly bracket via `bracket_title_copy` / `read_first`).
+#[inline(always)]
+fn exact_srv_layout() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_EXACT_SRV_LAYOUT").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(
+                on,
+                "barriers: exact LAYOUT_SHADER_RESOURCE without forced GENERIC_READ/SYNC_COPY (LARP_EXACT_SRV_LAYOUT)"
+            );
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 #[inline(always)]
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
     if layout == LAYOUT_UNDEFINED {
@@ -1772,13 +1882,17 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
             )
         }
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
-            let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
-            let add_copy = (access != ACCESS_NO_ACCESS) & ((access & ACCESS_SHADER_RESOURCE) != 0);
-            (
-                out_layout,
-                if add_copy { access | ACCESS_COPY_SOURCE } else { access },
-                if add_copy { sync_with_copy } else { sync },
-            )
+            if exact_srv_layout() {
+                (layout, access, sync)
+            } else {
+                let out_layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+                let add_copy = (access != ACCESS_NO_ACCESS) & ((access & ACCESS_SHADER_RESOURCE) != 0);
+                (
+                    out_layout,
+                    if add_copy { access | ACCESS_COPY_SOURCE } else { access },
+                    if add_copy { sync_with_copy } else { sync },
+                )
+            }
         }
         _ => (layout, access, sync),
     }
@@ -1824,9 +1938,9 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// compatible with.
 pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
-        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
-        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
-        ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
+        ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21 | 24 | 25 | 27),
+        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | 24 | 25 | 28),
+        ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
         _ => false,
     }
 }
@@ -1894,22 +2008,55 @@ pub(crate) fn resolve_subresource_layout(
 /// Whether a title-issued GPU copy (`CopyResource` / `CopyTextureRegion` /
 /// `read_back`) reading a title-managed texture in `layout` needs a temporary
 /// `layout -> LAYOUT_COPY_SOURCE -> layout` bracket (`17-revive` `e1e6790` / `#145`).
+/// Requires `from_in_list`: when a copy runs on a parallel-encoded or
+/// unsubmitted follow-up list (`from_in_list == false`), the texture's
+/// submitted `initial` layout may be stale (an earlier unsubmitted list already
+/// transitioned it from `LAYOUT_SHADER_RESOURCE` to `LAYOUT_COPY_SOURCE`).
 pub(crate) fn needs_title_copy_bracket(layout: u32, from_in_list: bool) -> bool {
+    from_in_list && layout != LAYOUT_UNDEFINED && !holds(layout, ACCESS_COPY_SOURCE)
+}
+
+/// Whether a host-layer copy (`dlssfg` upscaler input copy, `texture::alias`
+/// cast-view copy) reading a title texture that the title left in a shader-read
+/// layout needs a temporary `layout -> LAYOUT_COPY_SOURCE -> layout` bracket.
+pub(crate) fn needs_layer_copy_bracket(layout: u32, from_in_list: bool) -> bool {
     layout != LAYOUT_UNDEFINED
         && !holds(layout, ACCESS_COPY_SOURCE)
-        && (layout == LAYOUT_SHADER_RESOURCE || layout == LAYOUT_DIRECT_SHADER_RESOURCE || from_in_list)
+        && (layout == LAYOUT_SHADER_RESOURCE
+            || layout == LAYOUT_DIRECT_SHADER_RESOURCE
+            || layout == LAYOUT_COMPUTE_SHADER_RESOURCE
+            || from_in_list)
 }
 
 /// Brackets a title-issued GPU copy reading `texture` (`subresource = Some(i)`
 /// for `CopyTextureRegion` / `read_back`, `None` for whole-texture
-/// `CopyResource`) to `LAYOUT_COPY_SOURCE` and back whenever the source layout
-/// does not hold `ACCESS_COPY_SOURCE` (e.g. `LAYOUT_SHADER_RESOURCE` keeping
-/// RDNA 4 DCC compressed, or an in-list write layout). Returns empty vectors
-/// for layer-owned textures (`rest().is_some()`) and copy-compatible layouts.
+/// `CopyResource`) to `LAYOUT_COPY_SOURCE` and back whenever this command list
+/// explicitly placed the source in a layout that does not hold
+/// `ACCESS_COPY_SOURCE`.
 pub(crate) fn bracket_title_copy(
     list: &HostList,
     texture: &crate::resource::HostTexture,
     subresource: Option<u32>,
+) -> (Vec<Texture>, Vec<Texture>) {
+    bracket_copy_with(list, texture, subresource, needs_title_copy_bracket)
+}
+
+/// Brackets a host-layer GPU copy (`dlssfg`, `texture::alias`) reading a title
+/// texture whose layout may have been set to `LAYOUT_SHADER_RESOURCE` in an
+/// earlier list (`LARP_EXACT_SRV_LAYOUT=1`).
+pub(crate) fn bracket_layer_copy(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    subresource: Option<u32>,
+) -> (Vec<Texture>, Vec<Texture>) {
+    bracket_copy_with(list, texture, subresource, needs_layer_copy_bracket)
+}
+
+fn bracket_copy_with(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    subresource: Option<u32>,
+    needs: fn(u32, bool) -> bool,
 ) -> (Vec<Texture>, Vec<Texture>) {
     if texture.rest().is_some() {
         return (Vec::new(), Vec::new());
@@ -1919,7 +2066,7 @@ pub(crate) fn bracket_title_copy(
     match subresource {
         Some(sub) => {
             if let Some((layout, from_in_list)) = list.layout_of_now_sourced(texture, sub)
-                && needs_title_copy_bracket(layout, from_in_list)
+                && needs(layout, from_in_list)
             {
                 let [to, from] = around(&texture.texture, [sub, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE);
                 there.push(to);
@@ -1928,7 +2075,7 @@ pub(crate) fn bracket_title_copy(
         }
         None => {
             for (sub, layout, from_in_list) in list.layouts_now_sourced(texture) {
-                if needs_title_copy_bracket(layout, from_in_list) {
+                if needs(layout, from_in_list) {
                     let [to, from] = around(&texture.texture, sub, layout, ACCESS_COPY_SOURCE);
                     there.push(to);
                     back.push(from);
@@ -2062,6 +2209,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        0x40 | 0x80 | 0xc0 if exact_srv_layout() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -2183,13 +2331,16 @@ pub(crate) fn compute_uav_sync(list: &crate::host::HostList) {
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
 /// where an entry takes the whole texture out of UNORDERED_ACCESS.
+/// Narrowed from `SYNC_ALL` -> `SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY`
+/// (`W8C-2`, `41-allan 5b3fdee`).
 pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
     use windows::core::Interface;
+    const DEPTH_USERS: u32 = SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY;
     let resource = texture.texture.as_raw();
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
     [
         Texture {
-            sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
+            sync: [DEPTH_USERS, SYNC_DEPTH_STENCIL],
             access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
             layout: [common, write],
             resource,
@@ -2197,7 +2348,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             flags: 0,
         },
         Texture {
-            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
+            sync: [SYNC_DEPTH_STENCIL, DEPTH_USERS],
             access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
             layout: [write, common],
             resource,
@@ -4039,6 +4190,11 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> Option<(u32, u32
         return Some((UNDEFINED_SYNC, no_access, layout));
     }
     let (s, a) = compute_global_side(sync, access);
+    // Preserve `(SYNC_SPLIT, a)` split-barrier halves (`V3-4.4`): D3D12 split barriers
+    // keep identical `(AccessBefore, AccessAfter, LayoutBefore, LayoutAfter)` on both halves.
+    if s == SYNC_SPLIT {
+        return Some((SYNC_SPLIT, a, layout));
+    }
     if s == SYNC_NONE || a == no_access {
         return Some((SYNC_NONE, no_access, layout));
     }
@@ -6907,17 +7063,27 @@ mod scoped_copy_tests {
         for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
             assert!(!needs_title_copy_bracket(layout, false));
             assert!(!needs_title_copy_bracket(layout, true));
+            assert!(!needs_layer_copy_bracket(layout, false));
+            assert!(!needs_layer_copy_bracket(layout, true));
         }
-        for layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_SHADER_RESOURCE] {
-            assert!(needs_title_copy_bracket(layout, false));
+        for layout in [LAYOUT_SHADER_RESOURCE, LAYOUT_DIRECT_SHADER_RESOURCE, LAYOUT_COMPUTE_SHADER_RESOURCE] {
+            // Title copies only bracket when the layout is proven in this list (avoid stale cross-list SRV).
+            assert!(!needs_title_copy_bracket(layout, false));
             assert!(needs_title_copy_bracket(layout, true));
+            // Host-layer copies (dlssfg, alias) also bracket resting SRV textures from earlier lists.
+            assert!(needs_layer_copy_bracket(layout, false));
+            assert!(needs_layer_copy_bracket(layout, true));
         }
         for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST] {
             assert!(!needs_title_copy_bracket(layout, false));
             assert!(needs_title_copy_bracket(layout, true));
+            assert!(!needs_layer_copy_bracket(layout, false));
+            assert!(needs_layer_copy_bracket(layout, true));
         }
         assert!(!needs_title_copy_bracket(LAYOUT_UNDEFINED, false));
         assert!(!needs_title_copy_bracket(LAYOUT_UNDEFINED, true));
+        assert!(!needs_layer_copy_bracket(LAYOUT_UNDEFINED, false));
+        assert!(!needs_layer_copy_bracket(LAYOUT_UNDEFINED, true));
     }
 
     #[test]
@@ -6972,5 +7138,44 @@ mod scoped_copy_tests {
         assert_eq!(clear_subresource_bounds([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], 4, 1), (0..4, 0, 1));
         assert_eq!(clear_subresource_bounds([2, 0, 0, 0, 0, 0], 4, 1), (2..3, 0, 1));
         assert_eq!(clear_subresource_bounds([1, 2, 0, 1, 0, 1], 4, 1), (1..3, 0, 1));
+    }
+
+    #[test]
+    fn sync_split_preserved_by_compute_texture_side_and_sync_covers() {
+        assert!(!sync_covers(SYNC_ALL, SYNC_SPLIT));
+        assert!(!sync_covers(SYNC_SPLIT, SYNC_COMPUTE_SHADING));
+        assert!(sync_covers(SYNC_SPLIT, SYNC_SPLIT));
+        assert_eq!(
+            compute_texture_side(SYNC_SPLIT, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE),
+            Some((SYNC_SPLIT, ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE))
+        );
+    }
+
+    #[test]
+    fn range_covers_and_coalesce_textures_dedup_subranges_without_global_fallback() {
+        assert!(range_covers(WHOLE, [0, 1, 0, 1, 0, 1]));
+        assert!(range_covers([0, 4, 0, 2, 0, 1], [1, 2, 0, 1, 0, 1]));
+        assert!(!range_covers([1, 2, 0, 1, 0, 1], [0, 4, 0, 2, 0, 1]));
+        let mut tex = vec![
+            Texture {
+                sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                resource: 0x1000 as *mut std::ffi::c_void,
+                sub: [0, 4, 0, 1, 0, 1],
+                flags: 0,
+            },
+            Texture {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+                layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS],
+                resource: 0x1000 as *mut std::ffi::c_void,
+                sub: [1, 2, 0, 1, 0, 1],
+                flags: 0,
+            },
+        ];
+        coalesce_textures(&mut tex);
+        assert_eq!(tex.len(), 1);
+        assert_eq!(tex[0].sub, [0, 4, 0, 1, 0, 1]);
     }
 }

@@ -23,8 +23,10 @@ use super::{
     ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_SOURCE, ACCESS_NO_ACCESS,
     ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, Buffer, Global, LAYOUT_COMMON,
     LAYOUT_DIRECT_GENERIC_READ, LAYOUT_GENERIC_READ, LAYOUT_SHADER_RESOURCE,
-    LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY,
-    SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING, SYNC_VERTEX_SHADING, Texture,
+    LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING,
+    SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_DRAW,
+    SYNC_INDEX_INPUT, SYNC_NONE, SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING,
+    SYNC_RENDER_TARGET, SYNC_SPLIT, SYNC_VERTEX_SHADING, Texture,
 };
 use crate::host::{FastMutex, HostList};
 
@@ -71,6 +73,26 @@ fn sync_after_copy() -> bool {
     *ON.get_or_init(|| env_on_by_default("LARP_SYNC_AFTER_COPY"))
 }
 
+/// `V3-4.4` (`LARP_SYNC_SPLIT`, default ON; `=0` disables): splits graphics-only-consumer
+/// `Buffer` & `Texture` barriers encountered right before a compute dispatch into true
+/// D3D12 Enhanced Barriers split pairs (`SyncAfter=SYNC_NONE, AccessAfter=NO_ACCESS` now +
+/// `SyncBefore=SYNC_SPLIT, AccessBefore=NO_ACCESS` before the consumer draw/close) so
+/// producer flushes & layout transitions overlap asynchronously across compute waves.
+fn sync_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_on_by_default("LARP_SYNC_SPLIT"))
+}
+
+/// Pure non-compute graphics consumer stages eligible for `SYNC_SPLIT` on
+/// `D3D12_TEXTURE_BARRIER`s across intervening compute dispatches (`SYNC_EXECUTE_INDIRECT`
+/// is excluded because indirect compute `DISPATCH`es execute under `loom::dispatch`).
+const SPLIT_GFX_ONLY_AFTER: u32 = SYNC_DRAW
+    | SYNC_INDEX_INPUT
+    | SYNC_VERTEX_SHADING
+    | SYNC_PIXEL_SHADING
+    | SYNC_DEPTH_STENCIL
+    | SYNC_RENDER_TARGET;
+
 /// Whether any Loom barrier feature or `rtpar` is enabled (`AtomicU8` fast-cache:
 /// `0` = uninit, `1` = off, `2` = on — avoids `OnceLock` on every draw/dispatch).
 #[inline(always)]
@@ -87,7 +109,8 @@ pub(crate) fn on() -> bool {
             let loom = compute_chain()
                 || compute_chain_tex()
                 || barrier_coalesce()
-                || sync_after_compute();
+                || sync_after_compute()
+                || sync_split();
             let on = loom || super::rtpar::on();
             if loom {
                 tracing::info!(
@@ -96,7 +119,8 @@ pub(crate) fn on() -> bool {
                     barrier_coalesce = barrier_coalesce(),
                     sync_after_compute = sync_after_compute(),
                     sync_after_copy = sync_after_copy(),
-                    "barriers: Atlas Loom active (with LarpCeption a521335 & Mangrove soundness guards)"
+                    sync_split = sync_split(),
+                    "barriers: Atlas Loom active (with LarpCeption a521335, Mangrove guards, per-resource chain & SYNC_SPLIT)"
                 );
             }
             on
@@ -221,6 +245,18 @@ struct Pending {
     tex_bloom: u64,
     calls: u32,
     owed: Option<Owed>,
+    /// Open `D3D12_BARRIER_SYNC_SPLIT` End halves owed before the next graphics
+    /// work, conflicting barrier on the same resource, or list close (`V3-4.4`).
+    split_bufs: Vec<Buffer>,
+    split_texs: Vec<Texture>,
+    split_buf_bloom: u64,
+    split_tex_bloom: u64,
+    /// Per-resource compute chain state (`V3-4.4` Loom `chain_narrowed` revival):
+    /// tracks `(resource_ptr, Chain)` for scoped buffer/texture barriers since the
+    /// last graphics work (`loom::work` / `opened`), reviving compute-chain narrowing
+    /// even when `BF_SCOPED_BUFFER` empties `kept`.
+    res_chains: Vec<(usize, Chain)>,
+    res_chain_bloom: u64,
     /// True when the buffer holds only a held `Wait::BufferCopyAfter`/`TextureCopyAfter`.
     copy_after: bool,
 }
@@ -238,6 +274,110 @@ impl Pending {
         self.tex_bloom = 0;
         self.calls = 0;
         self.copy_after = false;
+    }
+
+    fn clear_splits(&mut self) {
+        self.split_bufs.clear();
+        self.split_texs.clear();
+        self.split_buf_bloom = 0;
+        self.split_tex_bloom = 0;
+    }
+
+    fn clear_res_chains(&mut self) {
+        self.res_chains.clear();
+        self.res_chain_bloom = 0;
+    }
+
+    fn has_splits(&self) -> bool {
+        !self.split_bufs.is_empty() || !self.split_texs.is_empty()
+    }
+
+    #[inline]
+    fn split_conflicts(&self, buffers: &[Buffer], textures: &[Texture]) -> bool {
+        if self.split_tex_bloom != 0 && !textures.is_empty() {
+            for t in textures {
+                let bits = ptr_bloom_bits(t.resource);
+                if (self.split_tex_bloom & bits) == bits && self.split_texs.iter().any(|p| p.resource == t.resource) {
+                    return true;
+                }
+            }
+        }
+        if self.split_buf_bloom != 0 && !buffers.is_empty() {
+            for b in buffers {
+                let bits = ptr_bloom_bits(b.resource);
+                if (self.split_buf_bloom & bits) == bits && self.split_bufs.iter().any(|p| p.resource == b.resource) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Records any open `SYNC_SPLIT` End halves in their own `Barrier` call
+    /// **before** any buffered `Pending` barriers (`self.textures`/`self.buffers`)
+    /// so an End half can never be ordered after a later barrier on the same
+    /// resource or conflated inside the same group.
+    fn record_splits(&mut self, list: &HostList) {
+        if !self.has_splits() {
+            return;
+        }
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let mut empty_g = Vec::new();
+        super::record_in_place(
+            &list.list7,
+            is_compute,
+            &mut empty_g,
+            &mut self.split_bufs,
+            &mut self.split_texs,
+        );
+        self.clear_splits();
+    }
+
+    #[inline]
+    fn get_res_chain(&self, ptr: *mut std::ffi::c_void) -> Option<Chain> {
+        let bits = ptr_bloom_bits(ptr);
+        if (self.res_chain_bloom & bits) != bits {
+            return None;
+        }
+        let key = ptr as usize;
+        self.res_chains.iter().find(|&&(k, _)| k == key).map(|&(_, c)| c)
+    }
+
+    fn upsert_res_chain(&mut self, ptr: *mut std::ffi::c_void, new: Chain) {
+        const MAX_RES_CHAINS: usize = 64;
+        let key = ptr as usize;
+        let bits = ptr_bloom_bits(ptr);
+        if (self.res_chain_bloom & bits) == bits {
+            if let Some(entry) = self.res_chains.iter_mut().find(|(k, _)| *k == key) {
+                if entry.1.level <= new.level {
+                    if entry.1.level == new.level {
+                        entry.1.access |= new.access;
+                        entry.1.any |= new.any;
+                    } else {
+                        entry.1 = new;
+                    }
+                }
+                return;
+            }
+        }
+        if self.res_chains.len() < MAX_RES_CHAINS {
+            self.res_chains.push((key, new));
+            self.res_chain_bloom |= bits;
+        }
+    }
+
+    fn remove_res_chain(&mut self, ptr: *mut std::ffi::c_void) {
+        let bits = ptr_bloom_bits(ptr);
+        if (self.res_chain_bloom & bits) != bits {
+            return;
+        }
+        let key = ptr as usize;
+        if let Some(pos) = self.res_chains.iter().position(|&(k, _)| k == key) {
+            self.res_chains.swap_remove(pos);
+            if self.res_chains.is_empty() {
+                self.res_chain_bloom = 0;
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -312,7 +452,8 @@ const C_COALESCED: usize = 2;
 const C_SYNC_AFTER: usize = 3;
 const C_DEFERRED: usize = 4;
 const C_TITLE_CALLS: usize = 5;
-static C: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const C_SYNC_SPLIT: usize = 6;
+static C: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 #[inline]
 fn count(i: usize, n: u64) {
@@ -361,9 +502,11 @@ pub(crate) fn opened(list: &HostList) {
     s.chain_access.store(0, Relaxed);
     s.chain_any.store(false, Relaxed);
     let had = s.has_pending.swap(false, Relaxed) | s.has_deferred_gfx.swap(false, Relaxed);
-    if had {
-        let mut p = s.pending.lock();
+    let mut p = s.pending.lock();
+    if had || p.has_splits() || !p.res_chains.is_empty() {
         p.clear_pending();
+        p.clear_splits();
+        p.clear_res_chains();
         p.owed = None;
     }
 }
@@ -375,7 +518,14 @@ pub(crate) fn work(list: &HostList) {
     if !on() {
         return;
     }
-    list.loom.chain.store(0, Relaxed);
+    let s = &list.loom;
+    s.chain.store(0, Relaxed);
+    {
+        let mut p = s.pending.lock();
+        if !p.res_chains.is_empty() {
+            p.clear_res_chains();
+        }
+    }
     flush(list);
 }
 
@@ -430,6 +580,9 @@ fn flush_slow(list: &HostList) {
     let mut p = s.pending.lock();
     s.has_pending.store(false, Relaxed);
     s.has_deferred_gfx.store(false, Relaxed);
+    if p.has_splits() {
+        p.record_splits(list);
+    }
     if let Some(owed) = p.owed.take() {
         let wait = owed.global();
         let covered = p.globals.iter().any(|e| super::deep::subsumes(e, &wait));
@@ -446,22 +599,40 @@ fn flush_dispatch_slow(list: &HostList) {
     let s = &list.loom;
     let mut p = s.pending.lock();
     s.has_pending.store(false, Relaxed);
-    if sync_after_compute() && !p.is_empty() {
+    let is_compute_list = list.alloc_kind() == crate::allocators::COMPUTE;
+    if !p.is_empty() {
         let pb = &mut *p;
-        let (n, owed) = narrow_sync_after_for_dispatch(
-            &mut pb.globals,
-            &mut pb.buffers,
-            &mut pb.textures,
-            sync_after_copy(),
-        );
-        if n > 0 {
-            count(C_SYNC_AFTER, u64::from(n));
-            let is_compute_list = list.alloc_kind() == crate::allocators::COMPUTE;
-            if !is_compute_list {
-                match &mut pb.owed {
-                    Some(existing) => existing.join(owed),
-                    none => *none = Some(owed),
+        if sync_after_compute() {
+            let (n, owed) = narrow_sync_after_for_dispatch(
+                &mut pb.globals,
+                &mut pb.buffers,
+                &mut pb.textures,
+                sync_after_copy(),
+            );
+            if n > 0 {
+                count(C_SYNC_AFTER, u64::from(n));
+                if !is_compute_list {
+                    match &mut pb.owed {
+                        Some(existing) => existing.join(owed),
+                        none => *none = Some(owed),
+                    }
+                    s.has_deferred_gfx.store(true, Relaxed);
                 }
+            }
+        }
+        // `V3-4.4`: split graphics-only-consumer Buffer & Texture barriers into
+        // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches.
+        if sync_split() && !is_compute_list {
+            let split_n = split_gfx_only_for_dispatch(
+                &mut pb.buffers,
+                &mut pb.textures,
+                &mut pb.split_bufs,
+                &mut pb.split_texs,
+                &mut pb.split_buf_bloom,
+                &mut pb.split_tex_bloom,
+            );
+            if split_n > 0 {
+                count(C_SYNC_SPLIT, u64::from(split_n));
                 s.has_deferred_gfx.store(true, Relaxed);
             }
         }
@@ -538,10 +709,85 @@ pub(crate) fn title(
             }
         }
     }
-    if !(barrier_coalesce() || sync_after_compute()) {
+    if !(barrier_coalesce() || sync_after_compute() || sync_split()) {
         return false;
     }
     let mut p = s.pending.lock();
+    // Close any open `SYNC_SPLIT` end-half touching an incoming resource BEFORE
+    // pushing or recording the new barrier on that resource.
+    if p.split_conflicts(buffers, textures) {
+        p.record_splits(list);
+        if p.owed.is_none() {
+            s.has_deferred_gfx.store(false, Relaxed);
+        }
+    }
+    // `V3-4.4`: per-resource scoped compute chain revival (`read.buffers` & `read.textures`).
+    // Tracks per-resource `Chain` across compute-only intervals (cleared by `loom::work`)
+    // so scoped barriers narrow `SyncBefore -> SYNC_COMPUTE_SHADING` even when `kept` is empty.
+    if (compute_chain() || compute_chain_tex()) && (!buffers.is_empty() || !textures.is_empty()) {
+        let chain_tex = compute_chain_tex();
+        let mut rn = 0u32;
+        for b in buffers.iter_mut() {
+            let orig_sync = b.sync;
+            let orig_a0 = b.access[0];
+            if let Some(rc) = p.get_res_chain(b.resource) {
+                if narrows_before(b.sync[0], b.sync[1], b.access[0], rc, false) {
+                    b.sync[0] = SYNC_COMPUTE_SHADING;
+                    rn += 1;
+                }
+            }
+            let lvl = entry_level(orig_sync);
+            if lvl > 0 {
+                p.upsert_res_chain(
+                    b.resource,
+                    Chain {
+                        level: lvl,
+                        access: if orig_a0 == ACCESS_COMMON || orig_a0 == ACCESS_NO_ACCESS { 0 } else { orig_a0 },
+                        any: orig_a0 == ACCESS_COMMON,
+                    },
+                );
+            }
+        }
+        if chain_tex {
+            for t in textures.iter_mut() {
+                let orig_sync = t.sync;
+                let orig_a0 = t.access[0];
+                if compute_layout(t.layout[0]) {
+                    if let Some(rc) = p.get_res_chain(t.resource) {
+                        if narrows_before(
+                            t.sync[0],
+                            t.sync[1],
+                            t.access[0],
+                            rc,
+                            t.layout[1] == LAYOUT_GENERIC_READ,
+                        ) {
+                            t.sync[0] = SYNC_COMPUTE_SHADING;
+                            rn += 1;
+                        }
+                    }
+                    let lvl = entry_level(orig_sync);
+                    if lvl > 0 && compute_layout(t.layout[1]) {
+                        p.upsert_res_chain(
+                            t.resource,
+                            Chain {
+                                level: lvl,
+                                access: if orig_a0 == ACCESS_COMMON || orig_a0 == ACCESS_NO_ACCESS { 0 } else { orig_a0 },
+                                any: orig_a0 == ACCESS_COMMON,
+                            },
+                        );
+                    } else if !compute_layout(t.layout[1]) {
+                        p.remove_res_chain(t.resource);
+                    }
+                } else {
+                    p.remove_res_chain(t.resource);
+                }
+            }
+        }
+        if rn > 0 {
+            count(C_CHAIN_CALLS, 1);
+            count(C_CHAIN_ENTRIES, u64::from(rn));
+        }
+    }
     if p.copy_after || p.conflicts(buffers, textures) {
         p.record(list);
     }
@@ -711,6 +957,67 @@ fn narrow_sync_after_for_dispatch(
     (n, owed)
 }
 
+/// Splits graphics-only-consumer `Texture` barriers right before a compute
+/// dispatch into true D3D12 Enhanced Barriers `SYNC_SPLIT` pairs (matching the
+/// D3D12 spec: both Begin and End share identical `AccessBefore`, `AccessAfter`,
+/// `LayoutBefore`, and `LayoutAfter`; Begin sets `SyncAfter = SYNC_SPLIT`, End
+/// sets `SyncBefore = SYNC_SPLIT`). Buffer barriers are intentionally NOT split
+/// because shared multi-subrange buffers (`heapfeed`, `Shadow` arenas) can be
+/// read at unrelated offsets by intervening compute dispatches.
+fn split_gfx_only_for_dispatch(
+    _buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    _split_bufs: &mut Vec<Buffer>,
+    split_texs: &mut Vec<Texture>,
+    _split_buf_bloom: &mut u64,
+    split_tex_bloom: &mut u64,
+) -> u32 {
+    let mut n = 0u32;
+    let len = textures.len();
+    for i in 0..len {
+        let t = &textures[i];
+        let s0 = t.sync[0];
+        let s1 = t.sync[1];
+        if s0 == SYNC_NONE
+            || s0 == SYNC_SPLIT
+            || s1 == SYNC_NONE
+            || s1 == SYNC_SPLIT
+            || t.access[0] == ACCESS_NO_ACCESS
+            || t.access[1] == ACCESS_NO_ACCESS
+            || (s1 & !SPLIT_GFX_ONLY_AFTER) != 0
+            || t.layout[0] == LAYOUT_UNDEFINED
+            || t.layout[1] == LAYOUT_UNDEFINED
+            || t.flags != 0
+        {
+            continue;
+        }
+        let res = t.resource;
+        // Never split if another entry in the same pending batch also references
+        // this resource (same-batch `[Begin(R), Normal(R)]` violates D3D12 id=533).
+        if textures.iter().enumerate().any(|(j, other)| j != i && other.resource == res) {
+            continue;
+        }
+        let bits = ptr_bloom_bits(res);
+        if (*split_tex_bloom & bits) == bits && split_texs.iter().any(|p| p.resource == res) {
+            continue;
+        }
+        let t = &mut textures[i];
+        let end_half = Texture {
+            sync: [SYNC_SPLIT, s1],
+            access: t.access,
+            layout: t.layout,
+            resource: t.resource,
+            sub: t.sub,
+            flags: 0,
+        };
+        t.sync[1] = SYNC_SPLIT;
+        *split_tex_bloom |= bits;
+        split_texs.push(end_half);
+        n += 1;
+    }
+    n
+}
+
 /// Periodic 30 s Loom telemetry summary (called from `Meter`).
 pub(crate) fn second(frames: f64) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -735,13 +1042,14 @@ pub(crate) fn second(frames: f64) {
     super::rtpar::report(total);
     super::copybatch::report(total);
     let per = |i: usize| C[i].swap(0, Relaxed) as f64 / total.max(1.0);
-    let [calls, chain_calls, chain_entries, coalesced, sync_after, deferred] = [
+    let [calls, chain_calls, chain_entries, coalesced, sync_after, deferred, split_pairs] = [
         C_TITLE_CALLS,
         C_CHAIN_CALLS,
         C_CHAIN_ENTRIES,
         C_COALESCED,
         C_SYNC_AFTER,
         C_DEFERRED,
+        C_SYNC_SPLIT,
     ]
     .map(per);
     if calls == 0.0 {
@@ -753,6 +1061,7 @@ pub(crate) fn second(frames: f64) {
         chain_narrowed_entries = format_args!("{chain_entries:.1}"),
         coalesced_calls = format_args!("{coalesced:.1}"),
         sync_after_narrowed = format_args!("{sync_after:.1}"),
+        sync_split_pairs = format_args!("{split_pairs:.1}"),
         graphics_waits_owed = format_args!("{deferred:.1}"),
         "barriers: Loom per frame over the last 30 s"
     );
@@ -900,5 +1209,60 @@ mod tests {
         let g = o.global();
         assert_eq!(g.access[0] & ACCESS_NO_ACCESS, 0);
         assert_eq!(g.access[1], ACCESS_SHADER_RESOURCE);
+    }
+
+    #[test]
+    fn split_gfx_only_emits_valid_begin_and_end_pairs() {
+        let mut bufs = [
+            // Shared multi-subrange buffers must NOT be split (compute may read other offsets).
+            buf([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT], 0x10),
+            buf([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], 0x20),
+        ];
+        let mut texs = [
+            // RT -> Pixel SRV (gfx-only consumer): splits with identical access & layout on both halves!
+            tex(
+                [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x100,
+            ),
+            // UNDEFINED -> Pixel SRV: skipped (stay atomic)!
+            tex(
+                [SYNC_ALL, SYNC_PIXEL_SHADING],
+                [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE],
+                0x200,
+            ),
+        ];
+        let (mut sb, mut st) = (Vec::new(), Vec::new());
+        let (mut bb, mut tb) = (0u64, 0u64);
+        let n = split_gfx_only_for_dispatch(&mut bufs, &mut texs, &mut sb, &mut st, &mut bb, &mut tb);
+        assert_eq!(n, 1);
+        assert_eq!(bufs[0].sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
+        assert!(sb.is_empty());
+        assert_eq!(texs[0].sync, [SYNC_RENDER_TARGET, SYNC_SPLIT]);
+        assert_eq!(texs[0].access, [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(texs[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert_eq!(texs[1].sync, [SYNC_ALL, SYNC_PIXEL_SHADING]);
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].sync, [SYNC_SPLIT, SYNC_PIXEL_SHADING]);
+        assert_eq!(st[0].access, [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE]);
+        assert_eq!(st[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+    }
+
+    #[test]
+    fn res_chains_tracks_per_resource_compute_narrowing() {
+        let mut p = Pending::default();
+        let r1 = 0x1000 as *mut std::ffi::c_void;
+        let r2 = 0x2000 as *mut std::ffi::c_void;
+        assert!(p.get_res_chain(r1).is_none());
+        p.upsert_res_chain(r1, Chain { level: 1, access: ACCESS_UNORDERED_ACCESS, any: false });
+        assert_eq!(
+            p.get_res_chain(r1),
+            Some(Chain { level: 1, access: ACCESS_UNORDERED_ACCESS, any: false })
+        );
+        assert!(p.get_res_chain(r2).is_none());
+        p.remove_res_chain(r1);
+        assert!(p.get_res_chain(r1).is_none());
     }
 }
