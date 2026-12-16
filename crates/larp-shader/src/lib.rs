@@ -52,6 +52,8 @@ pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 /// How many files [`SOURCES`] is the digest of.
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
+include!(concat!(env!("OUT_DIR"), "/scoped_digests.rs"));
+
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,
@@ -83,6 +85,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/signs.rs"),
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/pass.rs"),
+        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/cascade_tiles.rs"),
         include_str!("emit/container.rs"),
@@ -113,6 +117,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tile_balance.rs"),
         include_str!("emit/tiles.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
@@ -207,6 +212,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_OPT",
     "LARP_SHADER_PROFILES",
     "LARP_SHADER_SIGNS",
+    "LARP_SHADER_SINK_LCA",
+    "LARP_SHADER_TUNE_JSON",
     "LARP_SINK",
     "LARP_SKIPPED_SCALARS",
     "LARP_SKIP_GATES",
@@ -215,9 +222,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SMEM_VEC",
     "LARP_TARGET_SM",
     "LARP_TILE_ALLOC_PATCH",
+    "LARP_TILE_BALANCE_CLAMP",
     "LARP_ULTRAWIDE_TILES",
     "LARP_USER_ZERO",
     "LARP_W32_BARRIER_OPT",
+    "LARP_W4_CLIFF",
     "LARP_WAVE32_NATIVE",
     "LARP_WAVE_FOLDED",
     "RAVANA_LDS_WAVE_FENCE",

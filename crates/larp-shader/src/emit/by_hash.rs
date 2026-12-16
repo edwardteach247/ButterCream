@@ -33,6 +33,8 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
+pub(crate) mod tune_table;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -768,6 +770,70 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// Programs whose raw buffer loads stay inside the view in lanes outside EXEC
+/// (`57-larp-more-better` `W9D+-6`: `0xe07a678d8cc6929b`).
+const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
+
+/// Whether the program in `c` is one of [`IDLE_RAW_LOADS`].
+pub(super) fn idle_raw_loads(c: &Container) -> bool {
+    idle_raw_loads_of(hash(c))
+}
+
+fn idle_raw_loads_of(h: u64) -> bool {
+    IDLE_RAW_LOADS.contains(&h)
+}
+
+// CS_TemporalResolve2_Water (`9a33a94e28209a2f`, `57-larp-more-better` W9D+-6):
+// fallback searches omit the depth-guided taps' ray-ID check.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+const WATER_FALLBACK_TAG: u64 = 21;
+
+pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
+}
+
+fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(WATER_FALLBACK_TAG);
+    f.u32(WATER_REJECT_BIT);
+    for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -1032,6 +1098,9 @@ fn rule_of(h: u64) -> Option<Rule> {
 }
 
 fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    if let Some(wm) = tune_table::tune_for(h).and_then(|tv| tv.wave_mode) {
+        return wm.to_rule();
+    }
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
@@ -1252,6 +1321,55 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         f.bool(vb_join);
         any = true;
     }
+    // (tag 21) `CS_TemporalResolve2_Water` fallback ray-ID check
+    any |= feed_water_fallback(&mut f, h);
+    // (tag 22) `IDLE_RAW_LOADS` (`e07a678d`)
+    if idle_raw_loads_of(h) {
+        f.u64(22);
+        any = true;
+    }
+    // (tag 23 / 24) `tune_table`: per-hash `ShaderTuneVec` (`Cache: PARTIAL`)
+    if let Some(tv) = tune_table::tune_for(h) {
+        f.u64(23);
+        tv.feed(&mut f);
+        any = true;
+    }
+    if let Some(ov) = tune_table::override_for(h) {
+        f.u64(24);
+        ov.feed(&mut f);
+        any = true;
+    }
+    // (tags 41..=43) `hdr_join`: HDR-keyed composite/blit/vignette (0 SDR cache impact)
+    if let Some(tag) = super::hdr_join::cache_tag(h) {
+        f.u64(tag);
+        if tag == 41 {
+            f.list(super::hdr_join::digest(), |f, &b| f.u64(u64::from(b)));
+        }
+        any = true;
+    }
+    // (tag 47) Scoped source digests: changes to `emit/hdr_join.rs` / `emit/join.rs`
+    // only invalidate the HDR shaders they govern, never SDR shaders.
+    {
+        let mut scoped_open = Vec::new();
+        if super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h) {
+            scoped_open.push("emit/hdr_join.rs");
+        }
+        if super::hdr_join::cache_tag(h) == Some(41) {
+            scoped_open.push("emit/join.rs");
+        }
+        if !scoped_open.is_empty() {
+            f.u64(47);
+            f.list(&scoped_open, |f, name| {
+                f.bytes(name.as_bytes());
+                let digest = crate::SCOPED_DIGESTS
+                    .iter()
+                    .find(|(n, _)| *n == *name)
+                    .map_or([0xff; 32], |(_, d)| *d);
+                f.bytes(&digest);
+            });
+            any = true;
+        }
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1418,6 +1536,11 @@ impl Feed {
         for item in items {
             each(self, item);
         }
+    }
+
+    pub(super) fn bytes(&mut self, bytes: &[u8]) {
+        self.usize(bytes.len());
+        self.0.update(bytes);
     }
 }
 

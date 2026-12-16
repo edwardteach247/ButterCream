@@ -27,6 +27,10 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where canonical global static samplers (`CANONICAL_SAMPLERS[0..27]`) are
 /// bound (`s0..s26, space2`) for unified global root signatures (`LARP_GLOBAL_ROOT_SIG=1`).
 pub const GLOBAL_SAMPLER_SPACE: u32 = 2;
+/// Layer constants root CBV (`b13, space50`) for [`super::hdr_join`] (RenoDX / LMB `W9D-15`).
+pub const LAYER_CONSTANTS_REGISTER: u32 = 13;
+pub const LAYER_CONSTANTS_SPACE: u32 = 50;
+pub const LAYER_CONSTANTS_BYTES: u32 = 128;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] (fused `SLOT_META`):
 /// a raw buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps per view heap
@@ -515,6 +519,8 @@ pub(crate) struct Shader {
     global_sampler_handles: Vec<(u32, bool, V)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
+    /// Optional layer constants CBV (`b13, space50`) for [`super::hdr_join`].
+    layer_cbv: Option<V>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
@@ -629,6 +635,7 @@ impl Shader {
             sampler_handles: Vec::new(),
             global_sampler_handles: Vec::new(),
             root_cbvs: Vec::new(),
+            layer_cbv: None,
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
@@ -902,6 +909,31 @@ impl Shader {
         );
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the layer's constants, `b13 space50` (the HDR tone mapping's settings,
+    /// larp-gpu `tonemap`: a root CBV the host adds to the pipelines of a program translated
+    /// with [`super::hdr_join`]), made in the entry block.
+    pub fn layer_constants_handle(&mut self) -> V {
+        if let Some(h) = self.layer_cbv {
+            return h;
+        }
+        let r = self.m.i32(LAYER_CONSTANTS_REGISTER);
+        let bind = [r, r, self.m.i32(LAYER_CONSTANTS_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, LAYER_CONSTANTS_BYTES);
+        self.layer_cbv = Some(h);
         h
     }
 
@@ -1307,8 +1339,10 @@ impl Shader {
                 total_lds_dwords: self.lds_dwords,
             };
             opt_summary = self.m.optimise_with(passes, &ctx);
+            self.m.verify_after("optimise");
             if !self.pixel && super::skip_gates_enabled() {
                 self.m.skip_gates();
+                self.m.verify_after("skip_gates");
             }
             if super::lower::flag_gates_wanted() {
                 super::lower::note_flag_gates(self.m.flag_gates());
@@ -1365,6 +1399,7 @@ impl Shader {
     }
 
     fn serialize(mut self, ud_size: u32, opt_summary: super::bitcode::opt::OptSummary) -> Vec<u8> {
+        self.m.verify_after("final");
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1374,6 +1409,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || self.layer_cbv.is_some()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -1424,6 +1460,29 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    dxil_kind: 13,
+                });
+            }
+            if self.layer_cbv.is_some() {
+                let blob = self.m.array(LAYER_CONSTANTS_BYTES / 4, self.t.i32);
+                let ty = self.m.named_struct("LayerConstants", vec![blob]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_SPACE)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_REGISTER)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, LAYER_CONSTANTS_BYTES)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: LAYER_CONSTANTS_SPACE,
+                    register: LAYER_CONSTANTS_REGISTER,
                     dxil_kind: 13,
                 });
             }
