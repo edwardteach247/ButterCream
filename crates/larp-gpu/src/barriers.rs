@@ -5147,7 +5147,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
-            if read.twins.is_empty() && !do_zeros && read.textures.len() == read.copies.len() {
+            if read.twins.is_empty()
+                && read.forget.is_empty()
+                && !do_zeros
+                && read.textures.len() == read.copies.len()
+            {
                 list.stated_batch_owned(&mut read.copies, &read.textures, &read.says);
             } else {
                 list.stated_batch(
