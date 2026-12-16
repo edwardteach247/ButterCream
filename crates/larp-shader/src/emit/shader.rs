@@ -1695,7 +1695,7 @@ impl Shader {
         dxil_header[16..20].copy_from_slice(&16u32.to_le_bytes());
         let mut reflected_sfi0 = None;
         if dxc_active {
-            let dxc_mode = if opt_summary.used_sink_remat {
+            let dxc_mode = if opt_summary.used_sink_remat && super::dxc_opt::post_remat_enabled() {
                 super::dxc_opt::DxcOptMode::PostRemat
             } else if !opt_summary.has_rt_proceed && opt_summary.est_vgprs < 48 {
                 super::dxc_opt::DxcOptMode::LowPressure
