@@ -31,6 +31,8 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod p78_parallel;
 mod pieces;
 mod play_log;
 mod rage_opt;

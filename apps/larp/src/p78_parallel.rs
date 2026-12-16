@@ -1,0 +1,2564 @@
+//! `V3-2.1` — Multi-threaded parallelization & software prefetching of `phase 78`
+//! (`0x143261FD0`, RT visibility / instance-gather & material staging, `~5.4 ms/f`).
+//!
+//! Full `.pdata`-exact static closure + live anatomy proved `0x143261FD0` has:
+//! - 0 indirect jumps across all 12 cloned regions (`~95 KiB` per worker) covering
+//!   `0x143261FD0..0x14326C771` and every transitive callee touching the static
+//!   scratch structs `[0x14840DCD0 .. 0x1484207B0)` or `d918` / `647e` / `644c` / `dc54`.
+//! - Static `atFixedArray` scratch `[0x14840DCD0 .. 0x1484207B0)` (~76.5 KiB):
+//!   constructor-initialized capacities are snapshotted once on first entry into each
+//!   worker's private 128 KiB data slice.
+//! - Three early-read-before-bump GPU staging arrays (`0x14840D918`, `0x14840647E`,
+//!   `0x14840644C`) partitioned cleanly across workers (100% lock-free).
+//! - One contiguous 72-byte staging array (`0x14840DC54`, 11 sites) atomized in place
+//!   with lock-free `lock xadd`.
+//! - Low-frequency shared mutators (`0x144E93BD0`, `0x140291A00`, `0x14503B340`,
+//!   `0x14326BE60`, `0x14840D894`, `0x14840647A`, `0x14840647C`, `0x14840DB10`, and
+//!   9 external helpers) serialized via zero-stack-shift Win64 spinlock wrappers.
+//! - Software prefetching (`prefetcht0`) 4 entries ahead at `0x1432626FF` attacks the
+//!   `CPI = 29.10` entity-pointer-chase stall measured by AMD uProf.
+//! - `LARP_P78_PARALLEL=0` disables cleanly (zero-overhead stock fallback).
+
+#![cfg(all(windows, target_arch = "x86_64"))]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, SetThreadPriority, SwitchToThread,
+    THREAD_PRIORITY_ABOVE_NORMAL, WakeByAddressAll,
+};
+
+/// Build 1.0.2.1 BLAKE3 prefix (same build guard as `subrender_lpt.rs`).
+const BUILD_1021: &str = "b99f876b74d4a77f";
+
+const NUM_WORKERS: usize = 5;
+const SLICE_WORKERS: usize = 4; // w = 0..4 dynamically steal chunks of b0/b1; w = 4 overlaps independent buckets
+const MIN_SLICE_ITEMS: u32 = 96;
+const CHUNK_SIZE: u32 = 24;
+const D918_SLAB_SIZE: u32 = 256;
+const D918_REFILL_HEADROOM: u32 = 64;
+
+// Cloned code regions (RVAs from image base; verified 0 indirect jumps via full `.pdata` closure).
+const R_MAIN_START: usize = 0x0326_1FD0;
+const R_MAIN_END: usize = 0x0326_6D09; // main loop + 3 small unlocked helpers (6060, 6270, 64a0)
+const R_H1_START: usize = 0x006A_8870;
+const R_H1_END: usize = 0x006A_B770;
+const R_H2_START: usize = 0x04ED_F6C0;
+const R_H2_END: usize = 0x04EE_01AB;
+const R_H3_START: usize = 0x0503_B340; // SwissTable A + 634c + 0075230 (LOCK_SWISS_A + LOCK_ITEMS)
+const R_H3_END: usize = 0x0503_CA90;
+const R_H4_START: usize = 0x0515_F6E0;
+const R_H4_END: usize = 0x0516_0CAC;
+const R_H5_START: usize = 0x0326_D570;
+const R_H5_END: usize = 0x0326_D8F1;
+const R_H6_START: usize = 0x006A_8720;
+const R_H6_END: usize = 0x006A_87B5;
+const R_H7_START: usize = 0x04DA_1300;
+const R_H7_END: usize = 0x04DA_1354;
+const R_H8_START: usize = 0x0029_1A00; // SwissTable B seqlock fast-path + LOCK_SWISS_B + leaf LOCK_ITEMS
+const R_H8_END: usize = 0x0029_3AE5;
+const R_H9_START: usize = 0x0536_D5F0;
+const R_H9_END: usize = 0x0536_F76B;
+const R_H10_START: usize = 0x0552_D4C0; // SwissTable A seqlock fast-path + LOCK_SWISS_A + leaf LOCK_ITEMS
+const R_H10_END: usize = 0x0552_E370;
+const R_H11_START: usize = 0x0557_58B0;
+const R_H11_END: usize = 0x0557_6525;
+const R_H12_START: usize = 0x0326_9CD0; // SwissTable A seqlock + unlocked material build + double-check LOCK_SWISS_A
+const R_H12_END: usize = 0x0326_AD0F;
+const R_H13_START: usize = 0x0326_AD60; // unlocked small internal helper
+const R_H13_END: usize = 0x0326_B1D6;
+const R_H14_START: usize = 0x0326_B1E0; // SwissTable A mutator (LOCK_SWISS_A + leaf LOCK_ITEMS)
+const R_H14_END: usize = 0x0326_BE53;
+const R_H15_START: usize = 0x0326_BE60; // SwissTable B epilogue helper (LOCK_SWISS_B + leaf LOCK_ITEMS)
+const R_H15_END: usize = 0x0326_C771;
+const R_H16_START: usize = 0x0326_6D10; // SwissTable A helper calling 0x140180D00 + 0x144EE12F0 (LOCK_SWISS_A)
+const R_H16_END: usize = 0x0326_847C;
+const R_H17_START: usize = 0x0326_8480; // unlocked helper calling 0x140291A00
+const R_H17_END: usize = 0x0326_8D2B;
+const R_H18_START: usize = 0x0326_8D30; // SwissTable A helper calling 0x144EE2B60 + 0x144EE12F0 (LOCK_SWISS_A)
+const R_H18_END: usize = 0x0326_94D3;
+const R_H19_START: usize = 0x0326_94E0; // SwissTable A helper (LOCK_SWISS_A)
+const R_H19_END: usize = 0x0326_9CC5;
+
+const NUM_REGIONS: usize = 20;
+const REGIONS: [(usize, usize); NUM_REGIONS] = [
+    (R_MAIN_START, R_MAIN_END),
+    (R_H1_START, R_H1_END),
+    (R_H2_START, R_H2_END),
+    (R_H3_START, R_H3_END),
+    (R_H4_START, R_H4_END),
+    (R_H5_START, R_H5_END),
+    (R_H6_START, R_H6_END),
+    (R_H7_START, R_H7_END),
+    (R_H8_START, R_H8_END),
+    (R_H9_START, R_H9_END),
+    (R_H10_START, R_H10_END),
+    (R_H11_START, R_H11_END),
+    (R_H12_START, R_H12_END),
+    (R_H13_START, R_H13_END),
+    (R_H14_START, R_H14_END),
+    (R_H15_START, R_H15_END),
+    (R_H16_START, R_H16_END),
+    (R_H17_START, R_H17_END),
+    (R_H18_START, R_H18_END),
+    (R_H19_START, R_H19_END),
+];
+
+// Global `.bss` RVAs.
+const BSS_SCRATCH_START: usize = 0x0840_DCD0;
+const BSS_SCRATCH_END: usize = 0x0842_07B0; // covers both dcd0..16e34 and 17240..203a4 (right before 0x0842_07C0!)
+const BSS_SCRATCH_LEN: usize = BSS_SCRATCH_END - BSS_SCRATCH_START; // 0x12AE0 = 76,512 B
+const BSS_D918: usize = 0x0840_D918;
+const BSS_647E: usize = 0x0840_647E;
+const BSS_647C: usize = 0x0840_647C;
+const BSS_647A: usize = 0x0840_647A;
+const BSS_6448: usize = 0x0840_6448;
+const BSS_644C: usize = 0x0840_644C;
+const BSS_D894: usize = 0x0840_D894;
+const BSS_DB10: usize = 0x0840_DB10;
+const BSS_DC54: usize = 0x0840_DC54;
+const BSS_BUCKETS_COUNT: usize = 0x0840_A4F4;
+const BSS_BUCKETS_ARRAY: usize = 0x0840_A500;
+const BSS_DCB0_CAP: usize = 0x0840_DCA8; // u32 capacity of 0x14840DCB0 array
+const BSS_DCB0_LEN: usize = 0x0840_DCAC; // u32 length of 0x14840DCB0 array
+const BSS_SWISS_B_ARRAY: usize = 0x0840_D850; // 2× 16B double-buffered SwissTable B
+const BSS_SWISS_A_ARRAY: usize = 0x0840_D870; // 2× 16B double-buffered SwissTable A
+const BUCKET_STRIDE: usize = 0x460;
+
+// External callee RVAs.
+const FN_D918_CAP: usize = 0x04EE_01B0;
+const FN_647E_CAP: usize = 0x0554_F7C0;
+const FN_647C_ALLOC: usize = 0x055B_B6A0;
+const FN_BUCKET_APPEND: usize = 0x04E9_3BD0;
+const FN_BUCKET_ACTIVE: usize = 0x04FD_8590;
+const FN_SWISS_A_REHASH: usize = 0x0200_AB10;
+const FN_SWISS_B_REHASH: usize = 0x0200_A950;
+const FN_DCB0_GROW: usize = 0x05D4_25E0;
+
+// External callees split strictly by lock domain (strict deadlock-free hierarchy:
+// `LOCK_SWISS_A` or `LOCK_SWISS_B` (never both!) -> `LOCK_ITEMS` -> `LOCK_BUCKET`).
+const SWISS_A_EXT_CALLEES: [usize; 3] = [
+    0x04EE_1950, // db10 + d900 + SwissTable A move
+    0x04EE_2B60, // SwissTable A find-or-insert
+    0x0018_0D00, // SwissTable A find-or-insert variant
+];
+const SWISS_B_EXT_CALLEES: [usize; 1] = [
+    0x055B_B360, // SwissTable B find-or-insert
+];
+const ITEMS_EXT_CALLEES: [usize; 10] = [
+    0x04EE_12F0, // items_634c + d8ec + a4b0 + 0x140075240
+    0x0007_51C0, // d90c + dc50
+    0x0007_5240, // 6358/635c/6360 + d8f8 + db10 + BLAS free
+    0x0007_5230, // RT BLAS allocator
+    0x00BF_AFA0, // RT BLAS free (0x140093420 hook)
+    0x04FA_F600, // RT compaction query free
+    0x04EE_02D0, // d90c
+    0x04EE_03D0, // d900
+    0x04E9_4180, // 647a SwissTable insert
+    0x05D4_2850, // d898 realloc
+];
+
+// Near-image per-worker data layout (128 KiB per worker in `DATA_SLAB`).
+const WORKER_DATA_STRIDE: usize = 0x2_0000;
+const OFF_SCRATCH: usize = 0x0000; // 0x12AE0 bytes ([0x14840DCD0 .. 0x1484207B0))
+const OFF_D918: usize = 0x1_5000; // u16
+const OFF_D918_CAP: usize = 0x1_5004; // u32
+const OFF_647E: usize = 0x1_5008; // u16
+const OFF_647E_CAP: usize = 0x1_500C; // u32
+const OFF_644C: usize = 0x1_5010; // u32
+const OFF_644C_CAP: usize = 0x1_5014; // u32
+const OFF_RET_SWISS_A: usize = 0x1_5020; // u64
+const OFF_RET_SWISS_B: usize = 0x1_5028; // u64
+const OFF_RET_ITEMS: usize = 0x1_5030; // u64
+const OFF_RET_BUCKET: usize = 0x1_5038; // u64
+const OFF_HOLDS_SWISS_A: usize = 0x1_5040; // u8 (1 while this worker holds LOCK_SWISS_A)
+const OFF_HOLDS_SWISS_B: usize = 0x1_5041; // u8 (1 while this worker holds LOCK_SWISS_B)
+const OFF_HOLDS_ITEMS: usize = 0x1_5042; // u8 (1 while this worker holds LOCK_ITEMS)
+const OFF_SEQ_A_TMP: usize = 0x1_5044; // u32 seqlock snapshot for SwissTable A probe
+const OFF_SEQ_B_TMP: usize = 0x1_5048; // u32 seqlock snapshot for SwissTable B probe
+const OFF_RET_9CD0_A567: usize = 0x1_5050; // u64 return save for R12 0x0326_A567 acquire+reprobe
+
+// Shared data region at the end of `DATA_SLAB` (offset `NUM_WORKERS * WORKER_DATA_STRIDE`, 64B cacheline-separated!).
+const SHARED_DATA_OFF: usize = NUM_WORKERS * WORKER_DATA_STRIDE;
+const OFF_LOCK_BUCKET: usize = 0x0000; // u8 dedicated spinlock for 0x144E93BD0 ONLY
+const OFF_LOCK_SWISS_B: usize = 0x0040; // u8 spinlock for SwissTable B (`0x14840D850`)
+const OFF_SEQ_SWISS_B: usize = 0x0044; // u32 seqlock counter (odd = write in progress, even = clean)
+const OFF_LOCK_SWISS_A: usize = 0x0080; // u8 spinlock for SwissTable A (`0x14840D870`)
+const OFF_SEQ_SWISS_A: usize = 0x0084; // u32 seqlock counter (odd = write in progress, even = clean)
+const OFF_LOCK_ITEMS: usize = 0x00C0; // u8 leaf spinlock for items_634c/635c, RT alloc/free, d900/d90c
+const OFF_LOCK_D894: usize = 0x0100; // u8 spinlock
+const OFF_LOCK_647A: usize = 0x0140; // u8 spinlock
+const OFF_PROLOGUE_254: usize = 0x0180; // u32
+const OFF_PROLOGUE_258: usize = 0x0184; // u32
+const OFF_PROLOGUE_EPOCH: usize = 0x0188; // u32 (written by W0 after prologue; read by W1..3)
+const OFF_TARGET_EPOCH: usize = 0x018C; // u32 (current dispatch epoch for W1..3 spin check)
+const OFF_CHUNK_NEXT: usize = 0x01C0; // u32 atomic next-chunk cursor (`lock xadd` by W0..3)
+const OFF_CHUNK_TOTAL: usize = 0x01C4; // u32 total entities in current sliced bucket
+const OFF_D918_NEXT: usize = 0x0200; // u32 atomic next-slab cursor for `d918` material staging
+const OFF_D918_GLOBAL_CAP: usize = 0x0204; // u32 global ceiling for sliced-worker `d918` slabs
+
+const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + 0x1000; // 644 KiB
+const CODE_SLAB_BYTES: usize = 0xE_0000; // 896 KiB (5 * ~96 KiB + 3-domain wrappers & seqlock stubs)
+
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static DATA_SLAB: AtomicUsize = AtomicUsize::new(0);
+static SCRATCH_SEEDED: AtomicBool = AtomicBool::new(false);
+static WORKER_ENTRIES: [AtomicUsize; NUM_WORKERS] = [const { AtomicUsize::new(0) }; NUM_WORKERS];
+
+// Dispatch coordination between Worker 0 (main p78 thread) and persistent workers 1..4.
+static DISPATCH_EPOCH: AtomicU32 = AtomicU32::new(0);
+static B0_SLICES_DONE: AtomicU32 = AtomicU32::new(0);
+static B0_SLICE_EXPECTED: AtomicU32 = AtomicU32::new(0);
+static W4_DONE: AtomicU32 = AtomicU32::new(0);
+static W4_ACTIVE: AtomicBool = AtomicBool::new(false);
+static B0_SLICED_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+static DISPATCH_BUCKET_B0: AtomicUsize = AtomicUsize::new(0);
+static DISPATCH_W4_BUCKETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static DISPATCH_W4_COUNT: AtomicU32 = AtomicU32::new(0);
+static DISPATCH_TLS_1448: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_MXCSR: AtomicU32 = AtomicU32::new(0);
+
+// Bitmask of bucket indices (1..3) already completed concurrently by Worker 4 in this frame.
+static PRECOMPUTED_MASK: AtomicU32 = AtomicU32::new(0);
+
+// Diagnostics / telemetry counters.
+static WARN_TIGHT_ONCE: AtomicBool = AtomicBool::new(false);
+static PARALLEL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static OVERLAP_W4_COUNT: AtomicU64 = AtomicU64::new(0);
+
+// Per-callee lock profiling (active ONLY when `LARP_P78_LOCK_PROF=1`, zero cost otherwise).
+const PROF_SLOTS: usize = 24;
+const PROF_NAMES: [&str; PROF_SLOTS] = [
+    "3266d10", "3268d30", "32694e0", "326b1e0", "326be60", "503b340",
+    "4e93bd0",
+    "4ee1950", "4ee2b60", "0180d00", "55bb360",
+    "4ee12f0", "00751c0", "0075240", "0075230", "0bfafa0", "4faf600",
+    "4ee02d0", "4ee03d0", "4e94180", "5d42850",
+    "0291_slow", "552d_slow", "9cd0_slow",
+];
+// Lock domain IDs for `p78_prof_lock_enter` / `p78_prof_lock_exit`:
+// 0 = LOCK_SWISS_A (+SEQ_SWISS_A), 1 = LOCK_SWISS_B (+SEQ_SWISS_B), 2 = LOCK_ITEMS, 3 = LOCK_BUCKET.
+const DOM_SWISS_A: u32 = 0;
+const DOM_SWISS_B: u32 = 1;
+const DOM_ITEMS: u32 = 2;
+const DOM_BUCKET: u32 = 3;
+
+static PROF_CALLS: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_HOLD_TSC: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_WAIT_TSC: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_SPINS: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_SLOTS];
+static PROF_WORKER_TSC: [AtomicU64; NUM_WORKERS] = [const { AtomicU64::new(0) }; NUM_WORKERS];
+static PROF_DOM_ENTERS: [[AtomicU64; NUM_WORKERS]; 4] =
+    [const { [const { AtomicU64::new(0) }; NUM_WORKERS] }; 4];
+static PROF_B_CHILD_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn domain_lock_seq(dom: u32) -> (usize, Option<usize>) {
+    match dom {
+        DOM_SWISS_A => (OFF_LOCK_SWISS_A, Some(OFF_SEQ_SWISS_A)),
+        DOM_SWISS_B => (OFF_LOCK_SWISS_B, Some(OFF_SEQ_SWISS_B)),
+        DOM_ITEMS => (OFF_LOCK_ITEMS, None),
+        _ => (OFF_LOCK_BUCKET, None),
+    }
+}
+
+extern "win64" fn p78_prof_lock_enter(slot_dom: u32, w: u32) {
+    let slot = slot_dom & 0xFFFF;
+    let dom = (slot_dom >> 16) & 3;
+    let t0 = crate::subrender_order::rdtsc_now();
+    let (lock_off, seq_off) = domain_lock_seq(dom);
+    let lock = unsafe { &*(shared_data_addr(lock_off) as *const AtomicBool) };
+    loop {
+        if lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+        while lock.load(Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    }
+    if let Some(so) = seq_off {
+        let seq = unsafe { &*(shared_data_addr(so) as *const AtomicU32) };
+        seq.fetch_add(1, Ordering::Release);
+    }
+    let t1 = crate::subrender_order::rdtsc_now();
+    let s = (slot as usize).min(PROF_SLOTS - 1);
+    PROF_CALLS[s].fetch_add(1, Ordering::Relaxed);
+    PROF_WAIT_TSC[s].fetch_add(t1.wrapping_sub(t0), Ordering::Relaxed);
+    PROF_DOM_ENTERS[dom as usize][(w as usize).min(NUM_WORKERS - 1)].store(t1, Ordering::Relaxed);
+}
+
+extern "win64" fn p78_prof_lock_exit(slot_dom: u32, w: u32) {
+    let slot = slot_dom & 0xFFFF;
+    let dom = (slot_dom >> 16) & 3;
+    let t2 = crate::subrender_order::rdtsc_now();
+    let wi = (w as usize).min(NUM_WORKERS - 1);
+    let (lock_off, seq_off) = domain_lock_seq(dom);
+    let t1 = PROF_DOM_ENTERS[dom as usize][wi].load(Ordering::Relaxed);
+    let s = (slot as usize).min(PROF_SLOTS - 1);
+    PROF_HOLD_TSC[s].fetch_add(t2.wrapping_sub(t1), Ordering::Relaxed);
+    if let Some(so) = seq_off {
+        let seq = unsafe { &*(shared_data_addr(so) as *const AtomicU32) };
+        seq.fetch_add(1, Ordering::Release);
+    }
+    let lock = unsafe { &*(shared_data_addr(lock_off) as *const AtomicBool) };
+    lock.store(false, Ordering::Release);
+}
+
+/// Exact SwissTable A (`0x14840D870[cur]`) lookup used for the double-checked re-probe
+/// inside `R12` (`0x143269CD0`) at `0x0326_A567` under `LOCK_SWISS_A`.
+/// Returns `&entry.value` (`group + 0x18 + slot * 0x78`) if `key` is already in `cur`, else `0`.
+extern "win64" fn p78_swiss_a_find_cur(key: u64) -> usize {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    unsafe { swiss_find_in_table(base + BSS_SWISS_A_ARRAY, ((base + 0x0840_D8A8) as *const u32).read(), key) }
+}
+
+unsafe fn swiss_find_in_table(array_addr: usize, cur_idx: u32, key: u64) -> usize {
+    let tbl = array_addr + ((cur_idx & 1) as usize) * 16;
+    let groups_count = unsafe { (tbl as *const u32).read() };
+    if groups_count == 0 {
+        return 0;
+    }
+    let groups_ptr = unsafe { ((tbl + 8) as *const usize).read() };
+    let mut h = key ^ (key >> 33);
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    h ^= h >> 33;
+    let h2 = (h & 0x7F) as u8;
+    let mask = groups_count - 1;
+    let mut g = ((h as u32) >> 7) & mask;
+    loop {
+        let grp = groups_ptr + (g as usize) * 0x790;
+        let ctrl = unsafe { std::slice::from_raw_parts(grp as *const u8, 16) };
+        let mut saw_empty = false;
+        for (slot, &b) in ctrl.iter().enumerate() {
+            if b == h2 {
+                let k = unsafe { ((grp + 0x10 + slot * 0x78) as *const u64).read() };
+                if k == key {
+                    return grp + 0x18 + slot * 0x78;
+                }
+            } else if b == 0x80 {
+                saw_empty = true;
+            }
+        }
+        if saw_empty {
+            return 0;
+        }
+        g = (g.wrapping_add(1)) & mask;
+    }
+}
+
+#[inline(always)]
+unsafe fn get_mxcsr() -> u32 {
+    let mut v = 0u32;
+    unsafe {
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags));
+    }
+    v
+}
+
+#[inline(always)]
+unsafe fn set_mxcsr(v: u32) {
+    unsafe {
+        std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, preserves_flags));
+    }
+}
+
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_P78_PARALLEL").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        )
+    })
+}
+
+/// Opt-in heavy per-lock XMM-saving instrumentation (`LARP_P78_LOCK_PROF=1`).
+/// Kept strictly separate from `LARP_P78_PROFILE=1` so timing profiles run full-speed spinlocks.
+fn lock_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_P78_LOCK_PROF").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES")
+        )
+    })
+}
+
+#[inline(always)]
+fn worker_data_addr(w: usize, off: usize) -> usize {
+    DATA_SLAB.load(Ordering::Relaxed) + w * WORKER_DATA_STRIDE + off
+}
+
+#[inline(always)]
+fn shared_data_addr(off: usize) -> usize {
+    DATA_SLAB.load(Ordering::Relaxed) + SHARED_DATA_OFF + off
+}
+
+/// Lock-free atomic replacement for `0x1455BB6A0` (`0x14840647C` u16 bump <= 0x8000).
+extern "win64" fn p78_atomic_647c(count: u16) -> u16 {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let cell = unsafe { &*((base + BSS_647C) as *const AtomicU16) };
+    let add = u32::from(count);
+    let mut cur = cell.load(Ordering::Relaxed);
+    loop {
+        let next = u32::from(cur) + add;
+        if next > 0x8000 {
+            return u16::MAX;
+        }
+        match cell.compare_exchange_weak(cur, next as u16, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return cur,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Called by Worker 0 right at `0x143265E57` (end of `b0`'s main loop, BEFORE running
+/// `b0`'s epilogue) to guarantee Workers 1..3 have finished appending all `b0` instances.
+extern "win64" fn p78_w0_join_b0_slices() {
+    if !B0_SLICED_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let expected = B0_SLICE_EXPECTED.load(Ordering::Acquire);
+    let mut spins = 0u32;
+    while B0_SLICES_DONE.load(Ordering::Acquire) < expected {
+        if spins < 256 {
+            std::hint::spin_loop();
+            spins += 1;
+        } else {
+            unsafe { SwitchToThread() };
+            spins = 0;
+        }
+    }
+}
+
+/// Small x86-64 machine-code emitter into `CODE_SLAB`.
+struct CodeWriter {
+    base: usize,
+    buf: Vec<u8>,
+}
+
+impl CodeWriter {
+    fn new(base: usize, cap: usize) -> Self {
+        Self { base, buf: Vec::with_capacity(cap) }
+    }
+
+    fn pc(&self) -> usize {
+        self.base + self.buf.len()
+    }
+
+    fn align(&mut self, a: usize) {
+        while !self.buf.len().is_multiple_of(a) {
+            self.buf.push(0xCC);
+        }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn emit_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn rel32_to(&self, target: usize, insn_len: usize) -> anyhow::Result<i32> {
+        let next_rip = (self.pc() + insn_len) as i64;
+        i32::try_from(target as i64 - next_rip).map_err(|_| {
+            anyhow::anyhow!(
+                "p78_parallel: target {target:#x} out of rel32 reach from {:#x}",
+                self.pc()
+            )
+        })
+    }
+
+    fn emit_rel32_at(&mut self, prefix: &[u8], target: usize) -> anyhow::Result<()> {
+        let disp = self.rel32_to(target, prefix.len() + 4)?;
+        self.emit(prefix);
+        self.emit(&disp.to_le_bytes());
+        Ok(())
+    }
+
+    fn emit_jmp_rel32(&mut self, target: usize) -> anyhow::Result<()> {
+        self.emit_rel32_at(&[0xE9], target)
+    }
+
+    fn emit_call_rel32(&mut self, target: usize) -> anyhow::Result<()> {
+        self.emit_rel32_at(&[0xE8], target)
+    }
+
+    fn emit_abs_jmp(&mut self, target: usize) {
+        // jmp qword ptr [rip+0]; dq target
+        self.emit(&[0xFF, 0x25, 0, 0, 0, 0]);
+        self.emit_u64(target as u64);
+    }
+}
+
+fn patch_rel32_in_clone(
+    code: &mut [u8],
+    clone_base: usize,
+    off: usize,
+    slot_len: usize,
+    opcode: u8,
+    target: usize,
+    expected_prefix: &[u8],
+) -> anyhow::Result<()> {
+    if off + slot_len > code.len() || slot_len < 5 {
+        anyhow::bail!("p78_parallel: patch out of range off={off:#x} len={slot_len}");
+    }
+    if !code[off..].starts_with(expected_prefix) {
+        anyhow::bail!(
+            "p78_parallel: unexpected bytes at +{off:#x}: got {:02x?}, expected {:02x?}",
+            &code[off..off + expected_prefix.len()],
+            expected_prefix
+        );
+    }
+    let patch_va = clone_base + off;
+    let disp = i32::try_from(target as i64 - (patch_va + 5) as i64).map_err(|_| {
+        anyhow::anyhow!("p78_parallel: rel32 overflow at {patch_va:#x} -> {target:#x}")
+    })?;
+    code[off] = opcode;
+    code[off + 1..off + 5].copy_from_slice(&disp.to_le_bytes());
+    for b in &mut code[off + 5..off + slot_len] {
+        *b = 0x90;
+    }
+    Ok(())
+}
+
+fn patch_nops_in_clone(
+    code: &mut [u8],
+    off: usize,
+    len: usize,
+    expected_prefix: &[u8],
+) -> anyhow::Result<()> {
+    if off + len > code.len() {
+        anyhow::bail!("p78_parallel: nop patch out of range off={off:#x} len={len}");
+    }
+    if !code[off..].starts_with(expected_prefix) {
+        anyhow::bail!(
+            "p78_parallel: unexpected bytes for nop at +{off:#x}: got {:02x?}, expected {:02x?}",
+            &code[off..off + expected_prefix.len()],
+            expected_prefix
+        );
+    }
+    for b in &mut code[off..off + len] {
+        *b = 0x90;
+    }
+    Ok(())
+}
+
+/// Emits a zero-stack-shift Win64 TTAS spinlock wrapper (`r10b` scratch only),
+/// optionally reentrant via `holds_addr` (tail-jumps straight to `target_addr` when this
+/// worker already holds the domain lock!) and optionally bumping `seq_addr` odd/even.
+fn emit_spinlock_call_wrapper(
+    cw: &mut CodeWriter,
+    lock_addr: usize,
+    seq_addr: Option<usize>,
+    holds_addr: Option<usize>,
+    ret_save_addr: usize,
+    target_addr: usize,
+    prof_relays: Option<(usize, usize, u32, u32, u32)>,
+) -> anyhow::Result<usize> {
+    cw.align(16);
+    let entry = cw.pc();
+    if let Some(ha) = holds_addr {
+        let d_chk = cw.rel32_to(ha, 7)?;
+        cw.emit(&[0x80, 0x3D]);
+        cw.emit(&d_chk.to_le_bytes());
+        cw.emit(&[0x00]); // cmp byte ptr [holds], 0
+        cw.emit(&[0x74, 0x05]); // je +5 (skip 5B jmp target_addr)
+        cw.emit_jmp_rel32(target_addr)?; // reentrant fast tail-jump (0 stack shift!)
+    }
+    if let Some((enter_relay, exit_relay, slot, dom, w)) = prof_relays {
+        let slot_dom = (dom << 16) | (slot & 0xFFFF);
+        cw.emit_rel32_at(&[0x8F, 0x05], ret_save_addr)?;
+        cw.emit(&[0x51, 0x52, 0x41, 0x50, 0x41, 0x51]); // push rcx, rdx, r8, r9
+        cw.emit(&[0x48, 0x83, 0xEC, 0x60]); // sub rsp, 0x60
+        cw.emit(&[0xC5, 0xF8, 0x29, 0x44, 0x24, 0x20]);
+        cw.emit(&[0xC5, 0xF8, 0x29, 0x4C, 0x24, 0x30]);
+        cw.emit(&[0xC5, 0xF8, 0x29, 0x54, 0x24, 0x40]);
+        cw.emit(&[0xC5, 0xF8, 0x29, 0x5C, 0x24, 0x50]);
+        cw.emit(&[0xC5, 0xF8, 0x77]);
+        cw.emit(&[0xB9]);
+        cw.emit(&slot_dom.to_le_bytes());
+        cw.emit(&[0xBA]);
+        cw.emit(&w.to_le_bytes());
+        cw.emit_call_rel32(enter_relay)?;
+        if let Some(ha) = holds_addr {
+            let d_set = cw.rel32_to(ha, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_set.to_le_bytes());
+            cw.emit(&[0x01]);
+        }
+        cw.emit(&[0xC5, 0xF8, 0x28, 0x44, 0x24, 0x20]);
+        cw.emit(&[0xC5, 0xF8, 0x28, 0x4C, 0x24, 0x30]);
+        cw.emit(&[0xC5, 0xF8, 0x28, 0x54, 0x24, 0x40]);
+        cw.emit(&[0xC5, 0xF8, 0x28, 0x5C, 0x24, 0x50]);
+        cw.emit(&[0x48, 0x83, 0xC4, 0x60]);
+        cw.emit(&[0x41, 0x59, 0x41, 0x58, 0x5A, 0x59]);
+        cw.emit_call_rel32(target_addr)?;
+        if let Some(ha) = holds_addr {
+            let d_clr = cw.rel32_to(ha, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_clr.to_le_bytes());
+            cw.emit(&[0x00]);
+        }
+        cw.emit(&[0x50]);
+        cw.emit(&[0x48, 0x83, 0xEC, 0x38]);
+        cw.emit(&[0xC5, 0xF8, 0x29, 0x44, 0x24, 0x20]);
+        cw.emit(&[0xC5, 0xF8, 0x77]);
+        cw.emit(&[0xB9]);
+        cw.emit(&slot_dom.to_le_bytes());
+        cw.emit(&[0xBA]);
+        cw.emit(&w.to_le_bytes());
+        cw.emit_call_rel32(exit_relay)?;
+        cw.emit(&[0xC5, 0xF8, 0x28, 0x44, 0x24, 0x20]);
+        cw.emit(&[0x48, 0x83, 0xC4, 0x38]);
+        cw.emit(&[0x58]);
+        cw.emit_rel32_at(&[0xFF, 0x25], ret_save_addr)?;
+        return Ok(entry);
+    }
+    // TTAS (Test-and-Test-and-Set) spinlock: zero RFO cache-line ping-pong on Zen 4 while waiting!
+    let try_pc = cw.pc();
+    cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
+    cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
+    cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+    let jz_got = cw.buf.len();
+    cw.emit(&[0x74, 0x00]); // jz .got
+    let spin_read = cw.pc();
+    cw.emit(&[0xF3, 0x90]); // pause
+    let d_cmp = cw.rel32_to(lock_addr, 7)?;
+    cw.emit(&[0x80, 0x3D]);
+    cw.emit(&d_cmp.to_le_bytes());
+    cw.emit(&[0x00]); // cmp byte ptr [lock], 0
+    let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
+    cw.emit(&[0x75, jne_spin as i8 as u8]); // jne .spin_read
+    let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
+    cw.emit(&[0xEB, jmp_try as i8 as u8]); // jmp .try
+    let got_off = cw.buf.len();
+    cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+    if let Some(sa) = seq_addr {
+        cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
+    }
+    if let Some(ha) = holds_addr {
+        let d_set = cw.rel32_to(ha, 7)?;
+        cw.emit(&[0xC6, 0x05]);
+        cw.emit(&d_set.to_le_bytes());
+        cw.emit(&[0x01]);
+    }
+    cw.emit_rel32_at(&[0x8F, 0x05], ret_save_addr)?; // pop qword ptr [ret_save]
+    cw.emit_call_rel32(target_addr)?; // call target
+    if let Some(ha) = holds_addr {
+        let d_clr = cw.rel32_to(ha, 7)?;
+        cw.emit(&[0xC6, 0x05]);
+        cw.emit(&d_clr.to_le_bytes());
+        cw.emit(&[0x00]);
+    }
+    if let Some(sa) = seq_addr {
+        cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now even!)
+    }
+    let disp_unlock = cw.rel32_to(lock_addr, 7)?;
+    cw.emit(&[0xC6, 0x05]); // mov byte ptr [lock], 0
+    cw.emit(&disp_unlock.to_le_bytes());
+    cw.emit(&[0x00]);
+    cw.emit_rel32_at(&[0xFF, 0x25], ret_save_addr)?; // jmp qword ptr [ret_save]
+    Ok(entry)
+}
+
+/// Clones `[orig_start .. orig_end)` to `clone_base`, rewriting every RIP-relative
+/// memory operand and near relative branch/call via `iced-x86`.
+#[allow(clippy::too_many_arguments)]
+fn clone_and_relocate_region(
+    src: &[u8],
+    orig_start: usize,
+    clone_base: usize,
+    base: usize,
+    w: usize,
+    region_clones: &[usize; NUM_REGIONS],
+    call_redirects: &[(usize, usize)],
+) -> anyhow::Result<Vec<u8>> {
+    let mut dst = src.to_vec();
+    let orig_end = orig_start + src.len();
+    let scratch_orig_start = base + BSS_SCRATCH_START;
+    let scratch_orig_end = base + BSS_SCRATCH_END;
+    let scratch_dst = worker_data_addr(w, OFF_SCRATCH);
+    let d918_orig = base + BSS_D918;
+    let d918_dst = worker_data_addr(w, OFF_D918);
+    let c647e_orig = base + BSS_647E;
+    let c647e_dst = worker_data_addr(w, OFF_647E);
+    let c644c_orig = base + BSS_644C;
+    let c644c_dst = worker_data_addr(w, OFF_644C);
+    let c6448_orig = base + BSS_6448;
+    let c6448_dst = worker_data_addr(w, OFF_644C_CAP);
+
+    let mut decoder = Decoder::with_ip(64, src, orig_start as u64, DecoderOptions::NONE);
+    let mut instr = Instruction::default();
+    while decoder.can_decode() {
+        let off = decoder.position();
+        decoder.decode_out(&mut instr);
+        if instr.is_invalid() {
+            anyhow::bail!(
+                "p78_parallel: invalid instruction at {:#x} (off {off:#x})",
+                orig_start + off
+            );
+        }
+        let len = instr.len();
+        let clone_next = clone_base + off + len;
+
+        // 1. Rewrite RIP-relative memory operand `[rip + disp32]`.
+        if instr.is_ip_rel_memory_operand() {
+            let co = decoder.get_constant_offsets(&instr);
+            if co.displacement_size() != 4 {
+                anyhow::bail!("p78_parallel: non-4B RIP disp at {:#x}", orig_start + off);
+            }
+            let target = instr.ip_rel_memory_address() as usize;
+            let new_target = if (scratch_orig_start..scratch_orig_end).contains(&target) {
+                scratch_dst + (target - scratch_orig_start)
+            } else if target == d918_orig {
+                d918_dst
+            } else if target == c647e_orig {
+                c647e_dst
+            } else if target == c644c_orig {
+                c644c_dst
+            } else if target == c6448_orig {
+                c6448_dst
+            } else {
+                target
+            };
+            let new_disp = i32::try_from(new_target as i64 - clone_next as i64).map_err(|_| {
+                anyhow::anyhow!(
+                    "p78_parallel: RIP disp32 overflow at {:#x} -> {new_target:#x}",
+                    clone_base + off
+                )
+            })?;
+            let doff = off + co.displacement_offset();
+            dst[doff..doff + 4].copy_from_slice(&new_disp.to_le_bytes());
+        }
+
+        // 2. Rewrite near relative calls and branches (`E8`, `E9`, `0F 8x`).
+        let fc = instr.flow_control();
+        if matches!(
+            fc,
+            FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+        ) && instr.op0_kind() == OpKind::NearBranch64
+        {
+            let target = instr.near_branch64() as usize;
+            let co = decoder.get_constant_offsets(&instr);
+            if co.immediate_size() == 1 {
+                if !(orig_start..orig_end).contains(&target) {
+                    anyhow::bail!(
+                        "p78_parallel: rel8 branch escapes region at {:#x} -> {target:#x}",
+                        orig_start + off
+                    );
+                }
+            } else if co.immediate_size() == 4 {
+                let mut redirected = None;
+                if fc == FlowControl::Call {
+                    for &(orig_fn, new_fn) in call_redirects {
+                        if target == orig_fn {
+                            redirected = Some(new_fn);
+                            break;
+                        }
+                    }
+                }
+                let new_target = if let Some(r) = redirected {
+                    r
+                } else if (orig_start..orig_end).contains(&target) {
+                    continue;
+                } else {
+                    let mut found_reg = None;
+                    for (ri, &(rs, _re)) in REGIONS.iter().enumerate() {
+                        if target == base + rs {
+                            found_reg = Some(region_clones[ri]);
+                            break;
+                        }
+                    }
+                    found_reg.unwrap_or(target)
+                };
+                let new_rel =
+                    i32::try_from(new_target as i64 - clone_next as i64).map_err(|_| {
+                        anyhow::anyhow!(
+                            "p78_parallel: branch rel32 overflow at {:#x} -> {new_target:#x}",
+                            clone_base + off
+                        )
+                    })?;
+                let ioff = off + co.immediate_offset();
+                dst[ioff..ioff + 4].copy_from_slice(&new_rel.to_le_bytes());
+            }
+        }
+    }
+    Ok(dst)
+}
+
+/// Builds all 5 per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
+fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
+    let data_slab = larp_loader::near_data(base + 0x0400_0000, DATA_SLAB_BYTES)
+        .map_err(|e| anyhow::anyhow!("near_data(DATA_SLAB) failed: {e}"))?;
+    DATA_SLAB.store(data_slab, Ordering::Release);
+
+    let code_slab = larp_loader::near_data(base + 0x0400_0000, CODE_SLAB_BYTES)
+        .map_err(|e| anyhow::anyhow!("near_data(CODE_SLAB) failed: {e}"))?;
+    let mut cw = CodeWriter::new(code_slab, CODE_SLAB_BYTES);
+
+    // ---- Shared stubs (used by all 5 workers) ----
+    cw.align(16);
+    let stub_lock_add_db10 = cw.pc();
+    cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x05], base + BSS_DB10)?;
+    cw.emit(&[0xC3]);
+
+    cw.align(16);
+    let stub_lock_add_db10_rdi = cw.pc();
+    cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x3D], base + BSS_DB10)?;
+    cw.emit(&[0xC3]);
+
+    cw.align(16);
+    let stub_xadd_dc54_1 = cw.pc();
+    cw.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00]);
+    cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], base + BSS_DC54)?;
+    cw.emit(&[0xC3]);
+
+    cw.align(16);
+    let stub_xadd_dc54_2 = cw.pc();
+    cw.emit(&[0xB8, 0x02, 0x00, 0x00, 0x00]);
+    cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], base + BSS_DC54)?;
+    cw.emit(&[0xC3]);
+
+    cw.align(16);
+    let stub_xadd_dc54_r13d = cw.pc();
+    cw.emit(&[0x44, 0x89, 0xE8]);
+    cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], base + BSS_DC54)?;
+    cw.emit(&[0xC3]);
+
+    cw.align(16);
+    let relay_atomic_647c = cw.pc();
+    cw.emit_abs_jmp(p78_atomic_647c as *const () as usize);
+
+    cw.align(16);
+    let relay_w0_join = cw.pc();
+    cw.emit_abs_jmp(p78_w0_join_b0_slices as *const () as usize);
+
+    cw.align(16);
+    let relay_swiss_a_find_cur = cw.pc();
+    cw.emit_abs_jmp(p78_swiss_a_find_cur as *const () as usize);
+
+    let prof_lock = lock_prof_enabled();
+    cw.align(16);
+    let relay_prof_enter = cw.pc();
+    cw.emit_abs_jmp(p78_prof_lock_enter as *const () as usize);
+    cw.align(16);
+    let relay_prof_exit = cw.pc();
+    cw.emit_abs_jmp(p78_prof_lock_exit as *const () as usize);
+
+    let lock_d894 = shared_data_addr(OFF_LOCK_D894);
+    cw.align(16);
+    let stub_d894_lock_and_load = cw.pc();
+    {
+        let try_pc = cw.pc();
+        cw.emit(&[0xB0, 0x01]);
+        cw.emit_rel32_at(&[0x86, 0x05], lock_d894)?;
+        cw.emit(&[0x84, 0xC0]);
+        let jz_got = cw.buf.len();
+        cw.emit(&[0x74, 0x00]);
+        let spin_read = cw.pc();
+        cw.emit(&[0xF3, 0x90]);
+        let d_cmp = cw.rel32_to(lock_d894, 7)?;
+        cw.emit(&[0x80, 0x3D]);
+        cw.emit(&d_cmp.to_le_bytes());
+        cw.emit(&[0x00]);
+        let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
+        cw.emit(&[0x75, jne_spin as i8 as u8]);
+        let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
+        cw.emit(&[0xEB, jmp_try as i8 as u8]);
+        let got_off = cw.buf.len();
+        cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+        cw.emit_rel32_at(&[0x8B, 0x05], base + BSS_D894)?;
+        cw.emit(&[0xC3]);
+    }
+
+    cw.align(16);
+    let stub_d894_store_and_unlock = cw.pc();
+    {
+        cw.emit(&[0x41, 0x89, 0x6C, 0x00, 0x08]);
+        let d = cw.rel32_to(lock_d894, 7)?;
+        cw.emit(&[0xC6, 0x05]);
+        cw.emit(&d.to_le_bytes());
+        cw.emit(&[0x00, 0xC3]);
+    }
+
+    let lock_647a = shared_data_addr(OFF_LOCK_647A);
+    cw.align(16);
+    let stub_647a_lock_and_load = cw.pc();
+    {
+        let spin = cw.pc();
+        cw.emit(&[0xB0, 0x01]);
+        cw.emit_rel32_at(&[0x86, 0x05], lock_647a)?;
+        cw.emit(&[0x84, 0xC0, 0x74, 0x04, 0xF3, 0x90]);
+        let back = spin as isize - (cw.pc() as isize + 2);
+        cw.emit(&[0xEB, back as i8 as u8]);
+        cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], base + BSS_647A)?;
+        cw.emit(&[0xC3]);
+    }
+
+    cw.align(16);
+    let stub_647a_write_and_unlock = cw.pc();
+    {
+        cw.emit_rel32_at(&[0x66, 0x89, 0x15], base + BSS_647A)?;
+        cw.emit(&[0x41, 0x89, 0x04, 0x88]);
+        let d = cw.rel32_to(lock_647a, 7)?;
+        cw.emit(&[0xC6, 0x05]);
+        cw.emit(&d.to_le_bytes());
+        cw.emit(&[0x00, 0xC3]);
+    }
+
+    let lock_bucket = shared_data_addr(OFF_LOCK_BUCKET);
+    let lock_swiss_b = shared_data_addr(OFF_LOCK_SWISS_B);
+    let seq_swiss_b = shared_data_addr(OFF_SEQ_SWISS_B);
+    let lock_swiss_a = shared_data_addr(OFF_LOCK_SWISS_A);
+    let seq_swiss_a = shared_data_addr(OFF_SEQ_SWISS_A);
+    let lock_items = shared_data_addr(OFF_LOCK_ITEMS);
+    let mut entries = [0usize; NUM_WORKERS];
+
+    // ---- Per-worker clones & per-worker stubs ----
+    for w in 0..NUM_WORKERS {
+        let ret_swiss_a = worker_data_addr(w, OFF_RET_SWISS_A);
+        let ret_swiss_b = worker_data_addr(w, OFF_RET_SWISS_B);
+        let ret_items = worker_data_addr(w, OFF_RET_ITEMS);
+        let ret_bucket = worker_data_addr(w, OFF_RET_BUCKET);
+        let holds_swiss_a = worker_data_addr(w, OFF_HOLDS_SWISS_A);
+        let holds_swiss_b = worker_data_addr(w, OFF_HOLDS_SWISS_B);
+        let holds_items = worker_data_addr(w, OFF_HOLDS_ITEMS);
+        let seq_a_tmp = worker_data_addr(w, OFF_SEQ_A_TMP);
+        let seq_b_tmp = worker_data_addr(w, OFF_SEQ_B_TMP);
+        let ret_9cd0_a567 = worker_data_addr(w, OFF_RET_9CD0_A567);
+        let dcd4_addr = worker_data_addr(w, OFF_SCRATCH + 4);
+        let s17244_addr = worker_data_addr(w, OFF_SCRATCH + (0x0841_7244 - BSS_SCRATCH_START));
+
+        cw.align(16);
+        let stub_xadd_dcd4 = cw.pc();
+        cw.emit_rel32_at(&[0x8B, 0x05], dcd4_addr)?;
+        cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], base + BSS_DC54)?;
+        cw.emit(&[0xC3]);
+
+        cw.align(16);
+        let stub_xadd_17244 = cw.pc();
+        cw.emit_rel32_at(&[0x8B, 0x05], s17244_addr)?;
+        cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], base + BSS_DC54)?;
+        cw.emit(&[0xC3]);
+
+        cw.align(16);
+        let stub_d918_cap = cw.pc();
+        cw.emit_rel32_at(&[0x8B, 0x05], worker_data_addr(w, OFF_D918_CAP))?;
+        cw.emit(&[0xC3]);
+
+        cw.align(16);
+        let stub_647e_cap = cw.pc();
+        cw.emit_rel32_at(&[0x8B, 0x05], worker_data_addr(w, OFF_647E_CAP))?;
+        cw.emit(&[0xC3]);
+
+        // Pre-reserve aligned slots for all 20 cloned regions so we know their exact addresses first!
+        let mut region_clones = [0usize; NUM_REGIONS];
+        let mut region_buf_offsets = [0usize; NUM_REGIONS];
+        for (ri, &(rs, re)) in REGIONS.iter().enumerate() {
+            cw.align(16);
+            region_clones[ri] = cw.pc();
+            region_buf_offsets[ri] = cw.buf.len();
+            cw.buf.resize(cw.buf.len() + (re - rs), 0xCC);
+        }
+        entries[w] = region_clones[0];
+
+        // Leaf `LOCK_BUCKET` wrapper (`0x144E93BD0`).
+        let wrap_bucket_append = emit_spinlock_call_wrapper(
+            &mut cw,
+            lock_bucket,
+            None,
+            None,
+            ret_bucket,
+            base + FN_BUCKET_APPEND,
+            prof_lock.then_some((relay_prof_enter, relay_prof_exit, 6, DOM_BUCKET, w as u32)),
+        )?;
+
+        // Leaf `LOCK_ITEMS` wrappers (reentrant via `holds_items`; used from ALL regions!).
+        let mut items_wrappers: Vec<(usize, usize)> = Vec::with_capacity(ITEMS_EXT_CALLEES.len());
+        let mut wrap_items_00751c0 = 0usize;
+        for (idx, &rva) in ITEMS_EXT_CALLEES.iter().enumerate() {
+            let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, (11 + idx) as u32, DOM_ITEMS, w as u32));
+            let wfn = emit_spinlock_call_wrapper(&mut cw, lock_items, None, Some(holds_items), ret_items, base + rva, pr)?;
+            if rva == 0x0007_51C0 {
+                wrap_items_00751c0 = wfn;
+            }
+            items_wrappers.push((base + rva, wfn));
+        }
+
+        // Redirects for unlocked regions (`R0, R1, R2, R4, R5, R6, R7, R9, R11, R13, R17`):
+        // - R8 (`0291a00`), R10 (`552d4c0`), R12 (`3269cd0`) enter 100% LOCK-FREE with seqlock + double-check!
+        // - R16, R18, R19, R14 hold `LOCK_SWISS_A`; R3 holds `LOCK_SWISS_A -> LOCK_ITEMS`; R15 holds `LOCK_SWISS_B`.
+        // - All domain wrappers are per-worker reentrant (`holds_swiss_a/b/items`), so nested calls like
+        //   `R16 -> R2 -> 0x144EE1950` tail-jump cleanly without deadlocking!
+        let mut call_redirects_normal: Vec<(usize, usize)> = Vec::with_capacity(32);
+        call_redirects_normal.push((base + FN_D918_CAP, stub_d918_cap));
+        call_redirects_normal.push((base + FN_647E_CAP, stub_647e_cap));
+        call_redirects_normal.push((base + FN_647C_ALLOC, relay_atomic_647c));
+        call_redirects_normal.push((base + FN_BUCKET_APPEND, wrap_bucket_append));
+        call_redirects_normal.extend_from_slice(&items_wrappers);
+
+        // Whole-function SwissA regions: R16 (0), R18 (1), R19 (2), R14 (3).
+        for &(slot, ri, rva) in &[
+            (0u32, 16usize, R_H16_START),
+            (1, 18, R_H18_START),
+            (2, 19, R_H19_START),
+            (3, 14, R_H14_START),
+        ] {
+            let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, slot, DOM_SWISS_A, w as u32));
+            call_redirects_normal.push((
+                base + rva,
+                emit_spinlock_call_wrapper(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), ret_swiss_a, region_clones[ri], pr)?,
+            ));
+        }
+        // Whole-function SwissB region: R15 (slot 4).
+        {
+            let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, 4, DOM_SWISS_B, w as u32));
+            call_redirects_normal.push((
+                base + R_H15_START,
+                emit_spinlock_call_wrapper(&mut cw, lock_swiss_b, Some(seq_swiss_b), Some(holds_swiss_b), ret_swiss_b, region_clones[15], pr)?,
+            ));
+        }
+        // Whole-function SwissA + Items region: R3 (`0x0503_B340`, slot 5, touches both SwissA and inline 634c).
+        {
+            let r3_inner = emit_spinlock_call_wrapper(&mut cw, lock_items, None, Some(holds_items), ret_items, region_clones[3], None)?;
+            let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, 5, DOM_SWISS_A, w as u32));
+            call_redirects_normal.push((
+                base + R_H3_START,
+                emit_spinlock_call_wrapper(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), ret_swiss_a, r3_inner, pr)?,
+            ));
+        }
+        // External SwissA callees (slots 7..9).
+        for (idx, &rva) in SWISS_A_EXT_CALLEES.iter().enumerate() {
+            let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, (7 + idx) as u32, DOM_SWISS_A, w as u32));
+            call_redirects_normal.push((
+                base + rva,
+                emit_spinlock_call_wrapper(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), ret_swiss_a, base + rva, pr)?,
+            ));
+        }
+        // External SwissB callee (slot 10).
+        for (idx, &rva) in SWISS_B_EXT_CALLEES.iter().enumerate() {
+            let pr = prof_lock.then_some((relay_prof_enter, relay_prof_exit, (10 + idx) as u32, DOM_SWISS_B, w as u32));
+            call_redirects_normal.push((
+                base + rva,
+                emit_spinlock_call_wrapper(&mut cw, lock_swiss_b, Some(seq_swiss_b), Some(holds_swiss_b), ret_swiss_b, base + rva, pr)?,
+            ));
+        }
+
+        // Redirects for regions ALREADY executing under `LOCK_SWISS_A` or `LOCK_SWISS_B`
+        // (keep leaf `LOCK_ITEMS` + `LOCK_BUCKET`!).
+        let mut call_redirects_swiss: Vec<(usize, usize)> = Vec::with_capacity(4 + items_wrappers.len());
+        call_redirects_swiss.push((base + FN_D918_CAP, stub_d918_cap));
+        call_redirects_swiss.push((base + FN_647E_CAP, stub_647e_cap));
+        call_redirects_swiss.push((base + FN_647C_ALLOC, relay_atomic_647c));
+        call_redirects_swiss.push((base + FN_BUCKET_APPEND, wrap_bucket_append));
+        call_redirects_swiss.extend_from_slice(&items_wrappers);
+
+        // Redirects for R3 (already holds BOTH `LOCK_SWISS_A` and `LOCK_ITEMS`!).
+        let call_redirects_r3: [(usize, usize); 4] = [
+            (base + FN_D918_CAP, stub_d918_cap),
+            (base + FN_647E_CAP, stub_647e_cap),
+            (base + FN_647C_ALLOC, relay_atomic_647c),
+            (base + FN_BUCKET_APPEND, wrap_bucket_append),
+        ];
+
+        // ---- Register-preserving TTAS inline lock helper (preserves ALL GPRs incl. r10!) ----
+        let emit_inline_lock = |cw: &mut CodeWriter,
+                                lock_addr: usize,
+                                seq_addr: Option<usize>,
+                                holds_addr: Option<usize>,
+                                prof_slot: Option<u32>|
+         -> anyhow::Result<()> {
+            cw.emit(&[0x41, 0x52]); // push r10
+            let try_pc = cw.pc();
+            cw.emit(&[0x41, 0xB2, 0x01]); // mov r10b, 1
+            cw.emit_rel32_at(&[0x44, 0x86, 0x15], lock_addr)?; // xchg [lock], r10b
+            cw.emit(&[0x45, 0x84, 0xD2]); // test r10b, r10b
+            let jz_got = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            let spin_read = cw.pc();
+            cw.emit(&[0xF3, 0x90]); // pause
+            if prof_lock {
+                if let Some(slot) = prof_slot {
+                    let sp_addr = (&raw const PROF_SPINS[slot as usize]) as usize;
+                    cw.emit(&[0x49, 0xBA]);
+                    cw.emit_u64(sp_addr as u64);
+                    cw.emit(&[0xF0, 0x49, 0xFF, 0x02]);
+                }
+            }
+            let d_cmp = cw.rel32_to(lock_addr, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_cmp.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_spin = spin_read as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0x75, jne_spin as i8 as u8]);
+            let jmp_try = try_pc as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0xEB, jmp_try as i8 as u8]);
+            let got_off = cw.buf.len();
+            cw.buf[jz_got + 1] = (got_off - (jz_got + 2)) as u8;
+            if let Some(sa) = seq_addr {
+                cw.emit_rel32_at(&[0xFF, 0x05], sa)?; // inc dword ptr [seq] (now odd!)
+            }
+            if prof_lock {
+                if let Some(slot) = prof_slot {
+                    let cnt_addr = (&raw const PROF_CALLS[slot as usize]) as usize;
+                    cw.emit(&[0x49, 0xBA]);
+                    cw.emit_u64(cnt_addr as u64);
+                    cw.emit(&[0xF0, 0x49, 0xFF, 0x02]);
+                }
+            }
+            if let Some(ha) = holds_addr {
+                let d_set = cw.rel32_to(ha, 7)?;
+                cw.emit(&[0xC6, 0x05]);
+                cw.emit(&d_set.to_le_bytes());
+                cw.emit(&[0x01]);
+            }
+            cw.emit(&[0x41, 0x5A]); // pop r10
+            Ok(())
+        };
+
+        // ---- 1) R8 (`0x0029_1A00`, SwissTable B): seqlock cur-probe + LOCK_SWISS_B + leaf LOCK_ITEMS ----
+        // Seqlock read-begin at `0x0029_1C5E` (`mov eax, [0x14840D8A8]`, 6B; eax is dead!).
+        cw.align(16);
+        let stub_0291_probe_begin = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_held = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            let spin_seq = cw.pc();
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_b)?; // mov eax, [seq_swiss_b]
+            cw.emit(&[0xA8, 0x01]); // test al, 1
+            let jz_even = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0xF3, 0x90]); // pause
+            let back = spin_seq as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0xEB, back as i8 as u8]);
+            let even_off = cw.buf.len();
+            cw.buf[jz_even + 1] = (even_off - (jz_even + 2)) as u8;
+            cw.emit_rel32_at(&[0x89, 0x05], seq_b_tmp)?; // mov [seq_b_tmp], eax
+            let held_off = cw.buf.len();
+            cw.buf[jne_held + 1] = (held_off - (jne_held + 2)) as u8;
+            cw.emit_rel32_at(&[0x8B, 0x05], base + 0x0840_D8A8)?; // mov eax, [0x14840D8A8]
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_1C64 - R_H8_START))?;
+        }
+
+        // Seqlock verify on `cur` hit at `0x0029_1F14` (`add r12, 8; jmp 0x0029_312E`, 9B; eax is dead!).
+        cw.align(16);
+        let stub_0291_hit_verify = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_ok = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_b)?;
+            cw.emit_rel32_at(&[0x3B, 0x05], seq_b_tmp)?;
+            let je_ok = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0x4C, 0x8B, 0xAD, 0xF8, 0x00, 0x00, 0x00]); // mov r13, [rbp+0xf8]
+            cw.emit(&[0x8A, 0x9D, 0x67, 0x01, 0x00, 0x00]); // mov bl, [rbp+0x167]
+            cw.emit_jmp_rel32(stub_0291_probe_begin)?;
+            let ok_off = cw.buf.len();
+            cw.buf[jne_ok + 1] = (ok_off - (jne_ok + 2)) as u8;
+            cw.buf[je_ok + 1] = (ok_off - (je_ok + 2)) as u8;
+            cw.emit(&[0x49, 0x83, 0xC4, 0x08]); // add r12, 8
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_312E - R_H8_START))?;
+        }
+
+        // Seqlock verify on `cur` null-BLAS hit at `0x0029_1EB2` (`je 0x0029_312B`, 6B; eax is dead!).
+        cw.align(16);
+        let stub_0291_null_verify = cw.pc();
+        {
+            cw.emit_rel32_at(&[0x0F, 0x85], region_clones[8] + (0x0029_1EB8 - R_H8_START))?; // jne 1eb8
+            let d_chk = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_ok = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_b)?;
+            cw.emit_rel32_at(&[0x3B, 0x05], seq_b_tmp)?;
+            let je_ok = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0x4C, 0x8B, 0xAD, 0xF8, 0x00, 0x00, 0x00]);
+            cw.emit(&[0x8A, 0x9D, 0x67, 0x01, 0x00, 0x00]);
+            cw.emit_jmp_rel32(stub_0291_probe_begin)?;
+            let ok_off = cw.buf.len();
+            cw.buf[jne_ok + 1] = (ok_off - (jne_ok + 2)) as u8;
+            cw.buf[je_ok + 1] = (ok_off - (je_ok + 2)) as u8;
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_312B - R_H8_START))?;
+        }
+
+        cw.align(16);
+        let stub_0291_miss = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_already = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            emit_inline_lock(&mut cw, lock_swiss_b, Some(seq_swiss_b), Some(holds_swiss_b), Some(21))?;
+            cw.emit(&[0x4C, 0x8B, 0xAD, 0xF8, 0x00, 0x00, 0x00]); // mov r13, [rbp+0xf8]
+            cw.emit(&[0x8A, 0x9D, 0x67, 0x01, 0x00, 0x00]); // mov bl, [rbp+0x167]
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_1C5E - R_H8_START))?;
+            let already_off = cw.buf.len();
+            cw.buf[jne_already + 1] = (already_off - (jne_already + 2)) as u8;
+            cw.emit(&[0xB9, 0x01, 0x00, 0x00, 0x00]); // mov ecx, 1
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_1DD0 - R_H8_START))?;
+        }
+
+        cw.align(16);
+        let stub_0291_unlock_2665 = cw.pc();
+        {
+            let d_clr = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_clr.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_rel32_at(&[0xFF, 0x05], seq_swiss_b)?; // inc [seq_swiss_b] (now even!)
+            let d_ul = cw.rel32_to(lock_swiss_b, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_ul.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit(&[0x80, 0xBD, 0x20, 0x01, 0x00, 0x00, 0x00]); // cmp byte ptr [rbp+0x120], 0
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_266C - R_H8_START))?;
+        }
+
+        cw.align(16);
+        let stub_0291_ed0 = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_do = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            emit_inline_lock(&mut cw, lock_swiss_b, Some(seq_swiss_b), Some(holds_swiss_b), Some(21))?;
+            cw.emit(&[0x49, 0x8B, 0x44, 0x24, 0x18]); // mov rax, [r12+0x18]
+            cw.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+            cw.emit_rel32_at(&[0x0F, 0x88], region_clones[8] + (0x0029_1F14 - R_H8_START))?;
+            let do_off = cw.buf.len();
+            cw.buf[jne_do + 1] = (do_off - (jne_do + 2)) as u8;
+            cw.emit(&[0x41, 0x81, 0x4C, 0x24, 0x08, 0x00, 0x00, 0xFF, 0xFF]);
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_1ED9 - R_H8_START))?;
+        }
+
+        cw.align(16);
+        let stub_0291_ret = cw.pc();
+        {
+            cw.emit(&[0x5D, 0xC5, 0xF8, 0x77]); // pop rbp; vzeroupper
+            let d_chk = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let je_ret = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            let d_clr = cw.rel32_to(holds_swiss_b, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_clr.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_rel32_at(&[0xFF, 0x05], seq_swiss_b)?; // inc [seq_swiss_b] (now even!)
+            let d_ul = cw.rel32_to(lock_swiss_b, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_ul.to_le_bytes());
+            cw.emit(&[0x00]);
+            let ret_off = cw.buf.len();
+            cw.buf[je_ret + 1] = (ret_off - (je_ret + 2)) as u8;
+            cw.emit(&[0xC3]);
+        }
+
+        // Leaf `LOCK_ITEMS` around R8's inline `0x14840634c` (`371d..37dd`) and `0x14840635c` (`39bb..3ac1`) pushes.
+        cw.align(16);
+        let stub_r8_634c_lock = cw.pc();
+        {
+            emit_inline_lock(&mut cw, lock_items, None, None, None)?;
+            cw.emit(&[0x49, 0x8B, 0x5C, 0x24, 0x08]); // mov rbx, [r12+8]
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_3722 - R_H8_START))?;
+        }
+        cw.align(16);
+        let stub_r8_634c_unlock = cw.pc();
+        {
+            cw.emit(&[0xC6, 0x44, 0x06, 0x08, 0x00]); // mov byte ptr [rsi+rax+8], 0
+            let d_ul = cw.rel32_to(lock_items, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_ul.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_37E2 - R_H8_START))?;
+        }
+        cw.align(16);
+        let stub_r8_635c_lock = cw.pc();
+        {
+            emit_inline_lock(&mut cw, lock_items, None, None, None)?;
+            cw.emit_rel32_at(&[0x44, 0x8B, 0x35], base + 0x0840_635C)?; // mov r14d, [0x14840635c]
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_39C2 - R_H8_START))?;
+        }
+        cw.align(16);
+        let stub_r8_635c_unlock = cw.pc();
+        {
+            cw.emit(&[0xC6, 0x44, 0x06, 0x08, 0x00]); // mov byte ptr [rsi+rax+8], 0
+            let d_ul = cw.rel32_to(lock_items, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_ul.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_jmp_rel32(region_clones[8] + (0x0029_3AC6 - R_H8_START))?;
+        }
+
+        // R0 inline SwissTable B probe seqlock (`0x0326_4114` begin, `0x0326_4222` verify; eax dead at both!).
+        cw.align(16);
+        let stub_r0_4114_begin = cw.pc();
+        {
+            let spin_seq = cw.pc();
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_b)?;
+            cw.emit(&[0xA8, 0x01]);
+            let jz_even = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0xF3, 0x90]);
+            let back = spin_seq as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0xEB, back as i8 as u8]);
+            let even_off = cw.buf.len();
+            cw.buf[jz_even + 1] = (even_off - (jz_even + 2)) as u8;
+            cw.emit_rel32_at(&[0x89, 0x05], seq_b_tmp)?;
+            cw.emit_rel32_at(&[0x8B, 0x05], base + 0x0840_D8A8)?;
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_411A - R_MAIN_START))?;
+        }
+        cw.align(16);
+        let stub_r0_4222_verify = cw.pc();
+        {
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_b)?;
+            cw.emit_rel32_at(&[0x3B, 0x05], seq_b_tmp)?;
+            let je_ok = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit_jmp_rel32(stub_r0_4114_begin)?;
+            let ok_off = cw.buf.len();
+            cw.buf[je_ok + 1] = (ok_off - (je_ok + 2)) as u8;
+            cw.emit(&[0x48, 0x8B, 0xBC, 0x24, 0x38, 0x01, 0x00, 0x00]); // mov rdi, [rsp+0x138]
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_422A - R_MAIN_START))?;
+        }
+
+        // ---- 2) R10 (`0x0552_D4C0`, SwissTable A): seqlock cur-probe + double-checked LOCK_SWISS_A ----
+        cw.align(16);
+        let stub_552d_probe_begin = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_held = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            let spin_seq = cw.pc();
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_a)?;
+            cw.emit(&[0xA8, 0x01]);
+            let jz_even = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0xF3, 0x90]);
+            let back = spin_seq as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0xEB, back as i8 as u8]);
+            let even_off = cw.buf.len();
+            cw.buf[jz_even + 1] = (even_off - (jz_even + 2)) as u8;
+            cw.emit_rel32_at(&[0x89, 0x05], seq_a_tmp)?;
+            let held_off = cw.buf.len();
+            cw.buf[jne_held + 1] = (held_off - (jne_held + 2)) as u8;
+            cw.emit(&[0x4C, 0x89, 0xC1, 0x48, 0xC1, 0xE1, 0x04]); // mov rcx, r8; shl rcx, 4
+            cw.emit_jmp_rel32(region_clones[10] + (0x0552_D528 - R_H10_START))?;
+        }
+
+        cw.align(16);
+        let stub_552d_hit_verify = cw.pc();
+        {
+            // Replaces 6B at `0x0552_D5E1..0x0552_D5E7` (`je 0x0552_D63E; add rax, 8`),
+            // leaving the `0x0552_D5E7` shared epilogue branch target 100% untouched!
+            cw.emit_rel32_at(&[0x0F, 0x84], region_clones[10] + (0x0552_D63E - R_H10_START))?;
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_ok = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            cw.emit_rel32_at(&[0x8B, 0x0D], seq_swiss_a)?; // mov ecx, [seq_swiss_a] (rax live, ecx dead!)
+            cw.emit_rel32_at(&[0x3B, 0x0D], seq_a_tmp)?;
+            let je_ok = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0x48, 0x8B, 0x54, 0x24, 0x78]); // mov rdx, [rsp+0x78]
+            cw.emit_jmp_rel32(stub_552d_probe_begin)?;
+            let ok_off = cw.buf.len();
+            cw.buf[jne_ok + 1] = (ok_off - (jne_ok + 2)) as u8;
+            cw.buf[je_ok + 1] = (ok_off - (je_ok + 2)) as u8;
+            cw.emit(&[0x48, 0x83, 0xC0, 0x08]); // add rax, 8
+            cw.emit_jmp_rel32(region_clones[10] + (0x0552_D5E7 - R_H10_START))?;
+        }
+
+        cw.align(16);
+        let stub_552d_miss = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_already = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            emit_inline_lock(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), Some(22))?;
+            cw.emit(&[0x48, 0x8B, 0x54, 0x24, 0x78]); // mov rdx, [rsp+0x78]
+            cw.emit_jmp_rel32(region_clones[10] + (0x0552_D521 - R_H10_START))?;
+            let already_off = cw.buf.len();
+            cw.buf[jne_already + 1] = (already_off - (jne_already + 2)) as u8;
+            cw.emit(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, 1
+            cw.emit_jmp_rel32(region_clones[10] + (0x0552_D643 - R_H10_START))?;
+        }
+
+        cw.align(16);
+        let stub_552d_ret = cw.pc();
+        {
+            cw.emit(&[0x41, 0x5F, 0xC5, 0xF8, 0x77]); // pop r15; vzeroupper
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let je_ret = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            let d_clr = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_clr.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_rel32_at(&[0xFF, 0x05], seq_swiss_a)?; // inc [seq_swiss_a] (now even!)
+            let d_ul = cw.rel32_to(lock_swiss_a, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_ul.to_le_bytes());
+            cw.emit(&[0x00]);
+            let ret_off = cw.buf.len();
+            cw.buf[je_ret + 1] = (ret_off - (je_ret + 2)) as u8;
+            cw.emit(&[0xC3]);
+        }
+
+        // ---- 3) R12 (`0x0326_9CD0`, SwissTable A): seqlock cur-probe + UNLOCKED material build
+        //         + double-checked LOCK_SWISS_A at `0x0326_A567`! ----
+        cw.align(16);
+        let stub_9cd0_probe_begin = cw.pc();
+        {
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_held = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            let spin_seq = cw.pc();
+            cw.emit_rel32_at(&[0x8B, 0x15], seq_swiss_a)?; // mov edx, [seq_swiss_a] (edx dead!)
+            cw.emit(&[0xF6, 0xC2, 0x01]); // test dl, 1
+            let jz_even = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0xF3, 0x90]);
+            let back = spin_seq as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0xEB, back as i8 as u8]);
+            let even_off = cw.buf.len();
+            cw.buf[jz_even + 1] = (even_off - (jz_even + 2)) as u8;
+            cw.emit_rel32_at(&[0x89, 0x15], seq_a_tmp)?;
+            let held_off = cw.buf.len();
+            cw.buf[jne_held + 1] = (held_off - (jne_held + 2)) as u8;
+            cw.emit_rel32_at(&[0x8B, 0x15], base + 0x0840_D8A8)?; // mov edx, [0x14840D8A8]
+            cw.emit_jmp_rel32(region_clones[12] + (0x0326_9FB9 - R_H12_START))?;
+        }
+
+        cw.align(16);
+        let stub_9cd0_hit_verify = cw.pc();
+        {
+            cw.emit(&[0x4C, 0x8D, 0x44, 0x10, 0x18]); // lea r8, [rax+rdx+0x18]
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let jne_ok = cw.buf.len();
+            cw.emit(&[0x75, 0x00]);
+            cw.emit_rel32_at(&[0x8B, 0x05], seq_swiss_a)?; // mov eax, [seq_swiss_a] (eax/edx dead!)
+            cw.emit_rel32_at(&[0x3B, 0x05], seq_a_tmp)?;
+            let je_ok = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit_jmp_rel32(stub_9cd0_probe_begin)?;
+            let ok_off = cw.buf.len();
+            cw.buf[jne_ok + 1] = (ok_off - (jne_ok + 2)) as u8;
+            cw.buf[je_ok + 1] = (ok_off - (je_ok + 2)) as u8;
+            cw.emit_jmp_rel32(region_clones[12] + (0x0326_A0C7 - R_H12_START))?;
+        }
+
+        cw.align(16);
+        let stub_9cd0_a567 = cw.pc();
+        {
+            // Pop return address (`0x0326_A56C`) so rsp matches R12 frame (0 mod 16!).
+            cw.emit_rel32_at(&[0x8F, 0x05], ret_9cd0_a567)?;
+            emit_inline_lock(&mut cw, lock_swiss_a, Some(seq_swiss_a), Some(holds_swiss_a), Some(23))?;
+            // Double-check SwissTable A `cur` for `r14` (preserving ecx/edx = args to 0x1400751c0!).
+            cw.emit(&[0x51, 0x52]); // push rcx; push rdx (rsp still 0 mod 16!)
+            cw.emit(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 0x20
+            cw.emit(&[0x4C, 0x89, 0xF1]); // mov rcx, r14
+            cw.emit(&[0xC5, 0xF8, 0x77]); // vzeroupper
+            cw.emit_call_rel32(relay_swiss_a_find_cur)?;
+            cw.emit(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 0x20
+            cw.emit(&[0x5A, 0x59]); // pop rdx; pop rcx
+            cw.emit(&[0x48, 0x85, 0xC0]); // test rax, rax
+            let jz_miss = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            // Another worker already inserted `r14` while we extracted materials!
+            // Restore exact `0x0326_A0C7` register state and jump straight to `0x144E93BD0` + return!
+            cw.emit(&[0x49, 0x89, 0xC0]); // mov r8, rax
+            cw.emit(&[0x4C, 0x8D, 0x8C, 0x24, 0xD0, 0x00, 0x00, 0x00]); // lea r9, [rsp+0xd0]
+            cw.emit(&[0x48, 0x8B, 0xB4, 0x24, 0xC0, 0x02, 0x00, 0x00]); // mov rsi, [rsp+0x2c0]
+            cw.emit(&[0x40, 0x8A, 0xBC, 0x24, 0xC8, 0x02, 0x00, 0x00]); // mov dil, [rsp+0x2c8]
+            cw.emit(&[0x8B, 0xAC, 0x24, 0xA4, 0x00, 0x00, 0x00]); // mov ebp, [rsp+0xa4]
+            cw.emit(&[0x31, 0xC9]); // xor ecx, ecx
+            cw.emit_jmp_rel32(region_clones[12] + (0x0326_A0C7 - R_H12_START))?;
+            let miss_off = cw.buf.len();
+            cw.buf[jz_miss + 1] = (miss_off - (jz_miss + 2)) as u8;
+            // Still missing -> call `0x1400751C0` under leaf `LOCK_ITEMS`, keep `LOCK_SWISS_A` held until ret!
+            cw.emit_call_rel32(wrap_items_00751c0)?;
+            cw.emit_rel32_at(&[0xFF, 0x25], ret_9cd0_a567)?;
+        }
+
+        cw.align(16);
+        let stub_9cd0_ret = cw.pc();
+        {
+            cw.emit(&[0x41, 0x5F, 0xC5, 0xF8, 0x77]); // pop r15; vzeroupper
+            let d_chk = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0x80, 0x3D]);
+            cw.emit(&d_chk.to_le_bytes());
+            cw.emit(&[0x00]);
+            let je_ret = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            let d_clr = cw.rel32_to(holds_swiss_a, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_clr.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_rel32_at(&[0xFF, 0x05], seq_swiss_a)?; // inc [seq_swiss_a] (now even!)
+            let d_ul = cw.rel32_to(lock_swiss_a, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d_ul.to_le_bytes());
+            cw.emit(&[0x00]);
+            let ret_off = cw.buf.len();
+            cw.buf[je_ret + 1] = (ret_off - (je_ret + 2)) as u8;
+            cw.emit(&[0xC3]);
+        }
+
+        // Per-worker `647a` unlock trampolines.
+        cw.align(16);
+        let stub_647a_unlock_404e = cw.pc();
+        {
+            let d = cw.rel32_to(lock_647a, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_404E - R_MAIN_START))?;
+        }
+
+        cw.align(16);
+        let stub_647a_unlock_477b = cw.pc();
+        {
+            let d = cw.rel32_to(lock_647a, 7)?;
+            cw.emit(&[0xC6, 0x05]);
+            cw.emit(&d.to_le_bytes());
+            cw.emit(&[0x00]);
+            cw.emit(&[0x45, 0x31, 0xD2]);
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_477B - R_MAIN_START))?;
+        }
+
+        // Per-worker software prefetch stub at `0x1432626FF`.
+        cw.align(16);
+        let stub_prefetch = cw.pc();
+        {
+            cw.emit(&[0x4A, 0x8B, 0x0C, 0xF7]);
+            cw.emit(&[0x48, 0x89, 0x8C, 0x24, 0xA0, 0x00, 0x00, 0x00]);
+            cw.emit(&[0x41, 0x8D, 0x45, 0x04]);
+            cw.emit(&[0x3B, 0x44, 0x24, 0x6C]);
+            let jae_done_1 = cw.buf.len();
+            cw.emit(&[0x73, 0x00]);
+            cw.emit(&[0x41, 0x39, 0xED]);
+            let jae_do_pf = cw.buf.len();
+            cw.emit(&[0x73, 0x00]);
+            cw.emit(&[0x39, 0xE8]);
+            let jae_done_2 = cw.buf.len();
+            cw.emit(&[0x73, 0x00]);
+
+            let do_pf_off = cw.buf.len();
+            cw.buf[jae_do_pf + 1] = (do_pf_off - (jae_do_pf + 2)) as u8;
+            cw.emit(&[0x42, 0x0F, 0x18, 0x4C, 0xF7, 0x60]);
+            cw.emit(&[0x4A, 0x8B, 0x44, 0xF7, 0x30]);
+            cw.emit(&[0x48, 0x85, 0xC0]);
+            let jz_done = cw.buf.len();
+            cw.emit(&[0x74, 0x00]);
+            cw.emit(&[0x0F, 0x18, 0x48, 0x08]);
+            cw.emit(&[0x0F, 0x18, 0x88, 0xC0, 0x00, 0x00, 0x00]);
+            cw.emit(&[0x0F, 0x18, 0x88, 0x20, 0x01, 0x00, 0x00]);
+
+            let done_off = cw.buf.len();
+            cw.buf[jae_done_1 + 1] = (done_off - (jae_done_1 + 2)) as u8;
+            cw.buf[jae_done_2 + 1] = (done_off - (jae_done_2 + 2)) as u8;
+            cw.buf[jz_done + 1] = (done_off - (jz_done + 2)) as u8;
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_270B - R_MAIN_START))?;
+        }
+
+        // Dynamic `AtomicU32` chunk-stealing stubs at `0x143262640` (first chunk, preserves `rax`)
+        // and `0x143262907` (next chunk when current chunk finishes; jumps directly to `0x1432626DD`).
+        // Also refills the worker's `d918` 640-slot slab on chunk boundaries so `d918` has zero
+        // static-partition holes and never hits per-worker ceilings!
+        let (stub_slice_bounds, stub_chunk_next) = if w < SLICE_WORKERS {
+            let chunk_next_addr = shared_data_addr(OFF_CHUNK_NEXT);
+            let chunk_total_addr = shared_data_addr(OFF_CHUNK_TOTAL);
+            let d918_next_addr = shared_data_addr(OFF_D918_NEXT);
+            let d918_gcap_addr = shared_data_addr(OFF_D918_GLOBAL_CAP);
+            let w_d918_addr = worker_data_addr(w, OFF_D918);
+            let w_d918_cap_addr = worker_data_addr(w, OFF_D918_CAP);
+            let ep_target = if w == 0 {
+                region_clones[0] + (0x0326_5E57 - R_MAIN_START)
+            } else {
+                region_clones[0] + (0x0326_5FEA - R_MAIN_START)
+            };
+
+            let emit_d918_refill = |cw: &mut CodeWriter| -> anyhow::Result<()> {
+                cw.emit_rel32_at(&[0x0F, 0xB7, 0x05], w_d918_addr)?; // movzx eax, word ptr [w_d918]
+                cw.emit(&[0x05]);
+                cw.emit(&D918_REFILL_HEADROOM.to_le_bytes()); // add eax, 128
+                cw.emit_rel32_at(&[0x3B, 0x05], w_d918_cap_addr)?; // cmp eax, [w_d918_cap]
+                let jbe_ok = cw.buf.len();
+                cw.emit(&[0x76, 0x00]);
+                // Pre-check global pool before xadd so `d918_next` never runs away past `d918_gcap`!
+                cw.emit_rel32_at(&[0x8B, 0x05], d918_next_addr)?; // mov eax, [d918_next]
+                cw.emit_rel32_at(&[0x3B, 0x05], d918_gcap_addr)?; // cmp eax, [d918_gcap]
+                let jae_pre = cw.buf.len();
+                cw.emit(&[0x73, 0x00]);
+                cw.emit(&[0xB8]);
+                cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // mov eax, 512
+                cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], d918_next_addr)?; // lock xadd [d918_next], eax
+                cw.emit_rel32_at(&[0x3B, 0x05], d918_gcap_addr)?; // cmp eax, [d918_gcap]
+                let jae_ok = cw.buf.len();
+                cw.emit(&[0x73, 0x00]);
+                cw.emit_rel32_at(&[0x66, 0x89, 0x05], w_d918_addr)?; // mov [w_d918], ax
+                cw.emit(&[0x05]);
+                cw.emit(&D918_SLAB_SIZE.to_le_bytes()); // add eax, 512
+                cw.emit_rel32_at(&[0x3B, 0x05], d918_gcap_addr)?; // cmp eax, [d918_gcap]
+                cw.emit(&[0x76, 0x06]); // jbe +6
+                cw.emit_rel32_at(&[0x8B, 0x05], d918_gcap_addr)?; // mov eax, [d918_gcap]
+                cw.emit_rel32_at(&[0x89, 0x05], w_d918_cap_addr)?; // mov [w_d918_cap], eax
+                let ok_off = cw.buf.len();
+                cw.buf[jbe_ok + 1] = (ok_off - (jbe_ok + 2)) as u8;
+                cw.buf[jae_pre + 1] = (ok_off - (jae_pre + 2)) as u8;
+                cw.buf[jae_ok + 1] = (ok_off - (jae_ok + 2)) as u8;
+                Ok(())
+            };
+
+            cw.align(16);
+            let p_first = cw.pc();
+            {
+                cw.emit(&[0x50]); // push rax (live across 0x143262640 -> 0x143262645!)
+                cw.emit(&[0xB8]);
+                cw.emit(&CHUNK_SIZE.to_le_bytes()); // mov eax, CHUNK_SIZE
+                cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], chunk_next_addr)?; // lock xadd [chunk_next], eax
+                cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
+                let jae_done = cw.buf.len();
+                cw.emit(&[0x73, 0x00]);
+                cw.emit(&[0x41, 0x89, 0xC5]); // mov r13d, eax
+                cw.emit(&[0x83, 0xC0, CHUNK_SIZE as u8]); // add eax, CHUNK_SIZE
+                cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
+                cw.emit(&[0x76, 0x06]); // jbe +6 (skip 6B mov)
+                cw.emit_rel32_at(&[0x8B, 0x05], chunk_total_addr)?; // mov eax, [chunk_total]
+                cw.emit(&[0x41, 0x89, 0xC7]); // mov r15d, eax
+                emit_d918_refill(&mut cw)?;
+                cw.emit(&[0x58]); // pop rax
+                cw.emit(&[0x44, 0x89, 0x7C, 0x24, 0x6C]); // mov [rsp+0x6c], r15d
+                cw.emit_jmp_rel32(region_clones[0] + (0x0326_2645 - R_MAIN_START))?;
+                let done_off = cw.buf.len();
+                cw.buf[jae_done + 1] = (done_off - (jae_done + 2)) as u8;
+                cw.emit(&[0x58]); // pop rax
+                cw.emit_jmp_rel32(ep_target)?;
+            }
+
+            cw.align(16);
+            let p_next = cw.pc();
+            {
+                cw.emit(&[0xB8]);
+                cw.emit(&CHUNK_SIZE.to_le_bytes()); // mov eax, CHUNK_SIZE
+                cw.emit_rel32_at(&[0xF0, 0x0F, 0xC1, 0x05], chunk_next_addr)?; // lock xadd [chunk_next], eax
+                cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
+                let jae_done = cw.buf.len();
+                cw.emit(&[0x73, 0x00]);
+                cw.emit(&[0x41, 0x89, 0xC5]); // mov r13d, eax
+                cw.emit(&[0x83, 0xC0, CHUNK_SIZE as u8]); // add eax, CHUNK_SIZE
+                cw.emit_rel32_at(&[0x3B, 0x05], chunk_total_addr)?; // cmp eax, [chunk_total]
+                cw.emit(&[0x76, 0x06]); // jbe +6
+                cw.emit_rel32_at(&[0x8B, 0x05], chunk_total_addr)?; // mov eax, [chunk_total]
+                cw.emit(&[0x41, 0x89, 0xC7]); // mov r15d, eax
+                emit_d918_refill(&mut cw)?;
+                cw.emit(&[0x44, 0x89, 0x7C, 0x24, 0x6C]); // mov [rsp+0x6c], r15d
+                cw.emit_jmp_rel32(region_clones[0] + (0x0326_26DD - R_MAIN_START))?;
+                let done_off = cw.buf.len();
+                cw.buf[jae_done + 1] = (done_off - (jae_done + 2)) as u8;
+                cw.emit_jmp_rel32(ep_target)?;
+            }
+
+            (Some(p_first), Some(p_next))
+        } else {
+            (None, None)
+        };
+
+        let (stub_w0_pub, stub_w0_join) = if w == 0 {
+            cw.align(16);
+            let p_pub = cw.pc();
+            cw.emit(&[0x89, 0xAC, 0x24, 0x58, 0x02, 0x00, 0x00]);
+            cw.emit(&[0x8B, 0x84, 0x24, 0x54, 0x02, 0x00, 0x00]);
+            cw.emit_rel32_at(&[0x89, 0x05], shared_data_addr(OFF_PROLOGUE_254))?;
+            cw.emit_rel32_at(&[0x89, 0x2D], shared_data_addr(OFF_PROLOGUE_258))?;
+            cw.emit_rel32_at(&[0x8B, 0x05], shared_data_addr(OFF_TARGET_EPOCH))?;
+            cw.emit_rel32_at(&[0x89, 0x05], shared_data_addr(OFF_PROLOGUE_EPOCH))?;
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_25EB - R_MAIN_START))?;
+
+            cw.align(16);
+            let p_join = cw.pc();
+            cw.emit(&[0xC5, 0xF8, 0x77]);
+            cw.emit(&[0x48, 0x83, 0xEC, 0x20]);
+            cw.emit_call_rel32(relay_w0_join)?;
+            cw.emit(&[0x48, 0x83, 0xC4, 0x20]);
+            cw.emit(&[0x48, 0x89, 0xF1]);
+            cw.emit(&[0xC5, 0xF8, 0x77]);
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_5E5D - R_MAIN_START))?;
+            (Some(p_pub), Some(p_join))
+        } else {
+            (None, None)
+        };
+
+        let stub_slice_skip = if (1..SLICE_WORKERS).contains(&w) {
+            cw.align(16);
+            let p = cw.pc();
+            cw.emit_rel32_at(&[0x8B, 0x05], shared_data_addr(OFF_TARGET_EPOCH))?;
+            let spin = cw.pc();
+            cw.emit_rel32_at(&[0x3B, 0x05], shared_data_addr(OFF_PROLOGUE_EPOCH))?;
+            cw.emit(&[0x74, 0x04]);
+            cw.emit(&[0xF3, 0x90]);
+            let back = spin as isize - (cw.pc() as isize + 2);
+            cw.emit(&[0xEB, back as i8 as u8]);
+            cw.emit_rel32_at(&[0x8B, 0x05], shared_data_addr(OFF_PROLOGUE_254))?;
+            cw.emit(&[0x89, 0x84, 0x24, 0x54, 0x02, 0x00, 0x00]);
+            cw.emit_rel32_at(&[0x8B, 0x05], shared_data_addr(OFF_PROLOGUE_258))?;
+            cw.emit(&[0x89, 0x84, 0x24, 0x58, 0x02, 0x00, 0x00]);
+            cw.emit_jmp_rel32(region_clones[0] + (0x0326_25EB - R_MAIN_START))?;
+            Some(p)
+        } else {
+            None
+        };
+
+        // Clone, relocate, and patch all 20 regions for worker `w`.
+        for (ri, &(rs, re)) in REGIONS.iter().enumerate() {
+            let src = unsafe { std::slice::from_raw_parts((base + rs) as *const u8, re - rs) };
+            let redirects: &[(usize, usize)] = match ri {
+                3 => &call_redirects_r3,
+                8 | 10 | 12 | 14 | 15 | 16 | 18 | 19 => &call_redirects_swiss,
+                _ => &call_redirects_normal,
+            };
+            let mut cloned = clone_and_relocate_region(
+                src,
+                base + rs,
+                region_clones[ri],
+                base,
+                w,
+                &region_clones,
+                redirects,
+            )?;
+            let cb = region_clones[ri];
+
+            match ri {
+                0 => {
+                    // `0x0326_1FD0..0x0326_6D09`: main loop + 3 small unlocked helpers
+                    // 1× `d894` spinlock
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_5A68 - rs, 6, 0xE8, stub_d894_lock_and_load, &[0x8B, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_5AB5 - rs, 5, 0xE8, stub_d894_store_and_unlock, &[0x41, 0x89, 0x6C, 0x00, 0x08])?;
+
+                    // 1× `647a` spinlock (all 3 exits; preserves `0x0326_404E: mov al, 4`)
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_3EB9 - rs, 7, 0xE8, stub_647a_lock_and_load, &[0x0F, 0xB7, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_3F97 - rs, 5, 0xE9, stub_647a_unlock_404e, &[0xE9])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_3FA9 - rs, 8, 0xE9, stub_647a_unlock_477b, &[0x45, 0x31, 0xD2, 0xE9])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_4043 - rs, 11, 0xE8, stub_647a_write_and_unlock, &[0x66, 0x89, 0x15])?;
+
+                    // Seqlock on inline SwissTable B read (`0x0326_4114..0x0326_4222`)
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_4114 - rs, 6, 0xE9, stub_r0_4114_begin, &[0x8B, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_4222 - rs, 8, 0xE9, stub_r0_4222_verify, &[0x48, 0x8B, 0xBC, 0x24, 0x38, 0x01, 0x00, 0x00])?;
+
+                    // 4-ahead software prefetch at `0x0326_26FF`
+                    patch_rel32_in_clone(
+                        &mut cloned,
+                        cb,
+                        0x0326_26FF - rs,
+                        12,
+                        0xE9,
+                        stub_prefetch,
+                        &[0x4A, 0x8B, 0x0C, 0xF7, 0x48, 0x89, 0x8C, 0x24, 0xA0, 0x00, 0x00, 0x00],
+                    )?;
+
+                    // Dynamic chunk-stealing hooks
+                    if let Some(sb) = stub_slice_bounds {
+                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_2640 - rs, 5, 0xE9, sb, &[0x44, 0x89, 0x7C, 0x24, 0x6C])?;
+                    }
+                    if let Some(cn) = stub_chunk_next {
+                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_2907 - rs, 5, 0xE9, cn, &[0xE9, 0x4B, 0x35, 0x00, 0x00])?;
+                    }
+                    if let Some(pub_s) = stub_w0_pub {
+                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_25E4 - rs, 7, 0xE9, pub_s, &[0x89, 0xAC, 0x24, 0x58, 0x02, 0x00, 0x00])?;
+                    }
+                    if let Some(join_s) = stub_w0_join {
+                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_5E57 - rs, 6, 0xE9, join_s, &[0x48, 0x89, 0xF1, 0xC5, 0xF8, 0x77])?;
+                    }
+                    if let Some(skip_s) = stub_slice_skip {
+                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_22E1 - rs, 6, 0xE9, skip_s, &[0x41, 0xBE, 0xFF, 0xFF, 0xFF, 0xFF])?;
+                        patch_rel32_in_clone(
+                            &mut cloned,
+                            cb,
+                            0x0326_5E57 - rs,
+                            6,
+                            0xE9,
+                            cb + (0x0326_5FEA - rs),
+                            &[0x48, 0x89, 0xF1, 0xC5, 0xF8, 0x77],
+                        )?;
+                    }
+                }
+                1 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x006A_B332 - rs, 6, 0xE8, stub_xadd_dc54_r13d, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x006A_B34E - rs, 6, &[0x89, 0x05])?;
+                }
+                2 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x04ED_FE9D - rs, 6, 0xE8, stub_xadd_dcd4, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x04ED_FEBE - rs, 6, &[0x89, 0x05])?;
+                }
+                3 => {
+                    for rva in [0x0503_C22C, 0x0503_C82B] {
+                        patch_rel32_in_clone(&mut cloned, cb, rva - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
+                    }
+                }
+                4 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0516_0162 - rs, 6, 0xE8, stub_xadd_dcd4, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0516_0183 - rs, 6, &[0x89, 0x05])?;
+                }
+                5 | 6 | 7 | 13 | 17 => {}
+                8 => {
+                    // `0x0029_1A00..0x0029_3AE5`: seqlock cur-probe + LOCK_SWISS_B + leaf LOCK_ITEMS!
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_1C5E - rs, 6, 0xE9, stub_0291_probe_begin, &[0x8B, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_1EB2 - rs, 6, 0xE9, stub_0291_null_verify, &[0x0F, 0x84])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_1F14 - rs, 9, 0xE9, stub_0291_hit_verify, &[0x49, 0x83, 0xC4, 0x08, 0xE9])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_1DCB - rs, 5, 0xE9, stub_0291_miss, &[0xB9, 0x01, 0x00, 0x00, 0x00])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_1ED0 - rs, 9, 0xE9, stub_0291_ed0, &[0x41, 0x81, 0x4C, 0x24, 0x08, 0x00, 0x00, 0xFF, 0xFF])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_2665 - rs, 7, 0xE9, stub_0291_unlock_2665, &[0x80, 0xBD, 0x20, 0x01, 0x00, 0x00, 0x00])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_3153 - rs, 5, 0xE9, stub_0291_ret, &[0x5D, 0xC5, 0xF8, 0x77, 0xC3])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_3707 - rs, 7, 0xE8, stub_lock_add_db10_rdi, &[0x48, 0x01, 0x3D])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_39C2 - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_371D - rs, 5, 0xE9, stub_r8_634c_lock, &[0x49, 0x8B, 0x5C, 0x24, 0x08])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_37DD - rs, 5, 0xE9, stub_r8_634c_unlock, &[0xC6, 0x44, 0x06, 0x08, 0x00])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_39BB - rs, 7, 0xE9, stub_r8_635c_lock, &[0x44, 0x8B, 0x35])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0029_3AC1 - rs, 5, 0xE9, stub_r8_635c_unlock, &[0xC6, 0x44, 0x06, 0x08, 0x00])?;
+                }
+                9 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0536_E4D6 - rs, 6, 0xE8, stub_xadd_dcd4, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0536_E4F7 - rs, 6, &[0x89, 0x15])?;
+                }
+                10 => {
+                    // `0x0552_D4C0..0x0552_E370`: seqlock cur-probe + double-checked LOCK_SWISS_A + dc54/db10!
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0552_D521 - rs, 7, 0xE9, stub_552d_probe_begin, &[0x4C, 0x89, 0xC1, 0x48, 0xC1, 0xE1, 0x04])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0552_D5E1 - rs, 6, 0xE9, stub_552d_hit_verify, &[0x74, 0x5B, 0x48, 0x83, 0xC0, 0x08])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0552_D63E - rs, 5, 0xE9, stub_552d_miss, &[0xB8, 0x01, 0x00, 0x00, 0x00])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0552_D61C - rs, 6, 0xE9, stub_552d_ret, &[0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xC3])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0552_E159 - rs, 6, 0xE8, stub_xadd_dc54_2, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0552_E18A - rs, 6, &[0x89, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0552_D78D - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
+                }
+                11 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0557_6097 - rs, 6, 0xE8, stub_xadd_17244, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0557_60C3 - rs, 6, &[0x89, 0x0D])?;
+                }
+                12 => {
+                    // `0x0326_9CD0..0x0326_AD0F`: seqlock cur-probe + UNLOCKED material build + double-checked LOCK_SWISS_A!
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_9FB3 - rs, 6, 0xE9, stub_9cd0_probe_begin, &[0x8B, 0x15])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_A0C2 - rs, 5, 0xE9, stub_9cd0_hit_verify, &[0x4C, 0x8D, 0x44, 0x10, 0x18])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_A567 - rs, 5, 0xE8, stub_9cd0_a567, &[0xE8])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_A827 - rs, 6, 0xE9, stub_9cd0_ret, &[0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xC3])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_A959 - rs, 6, 0xE8, stub_xadd_dcd4, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0326_A97A - rs, 6, &[0x89, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_A725 - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
+                }
+                14 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_BAB7 - rs, 6, 0xE8, stub_xadd_dc54_2, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0326_BAE8 - rs, 6, &[0x89, 0x05])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_B6F3 - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
+                }
+                15 => {
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_C043 - rs, 7, 0xE8, stub_lock_add_db10, &[0x48, 0x01, 0x05])?;
+                }
+                16 => {
+                    // `0x0326_6D10..0x0326_847C` (LOCK_SWISS_A): `dc54`
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_8201 - rs, 6, 0xE8, stub_xadd_dcd4, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0326_8248 - rs, 6, &[0x89, 0x05])?;
+                }
+                18 => {
+                    // `0x0326_8D30..0x0326_94D3` (LOCK_SWISS_A): `dc54`
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_93EC - rs, 6, 0xE8, stub_xadd_dcd4, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0326_940D - rs, 6, &[0x89, 0x05])?;
+                }
+                19 => {
+                    // `0x0326_94E0..0x0326_9CC5` (LOCK_SWISS_A): `dc54`
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_9C03 - rs, 6, 0xE8, stub_xadd_dc54_1, &[0x8B, 0x05])?;
+                    patch_nops_in_clone(&mut cloned, 0x0326_9C2B - rs, 6, &[0x89, 0x05])?;
+                }
+                _ => unreachable!(),
+            }
+
+            let bo = region_buf_offsets[ri];
+            cw.buf[bo..bo + cloned.len()].copy_from_slice(&cloned);
+        }
+    }
+
+    if cw.buf.len() > CODE_SLAB_BYTES {
+        anyhow::bail!("p78_parallel: CODE_SLAB overflow ({} > {CODE_SLAB_BYTES})", cw.buf.len());
+    }
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), code_slab as *mut u8, cw.buf.len());
+        let mut old = 0u32;
+        if VirtualProtect(code_slab as *const c_void, CODE_SLAB_BYTES, PAGE_EXECUTE_READ, &mut old) == 0 {
+            anyhow::bail!("p78_parallel: VirtualProtect(RX) failed");
+        }
+        FlushInstructionCache(GetCurrentProcess(), code_slab as *const c_void, cw.buf.len());
+    }
+
+    tracing::info!(
+        code_bytes = cw.buf.len(),
+        data_bytes = DATA_SLAB_BYTES,
+        regions = NUM_REGIONS,
+        code_slab = format_args!("{code_slab:#x}"),
+        data_slab = format_args!("{data_slab:#x}"),
+        "p78_parallel: built 5 cloned RT visibility instances (0x143261FD0 + 11 helpers)"
+    );
+    Ok(entries)
+}
+
+/// Copies the title's constructor-initialized `.bss` scratch template
+/// `[base + 0x0840_DCD0 .. base + 0x0842_07B0)` (including all inline `atFixedArray`
+/// capacity fields like `0x14840DCD0`, `0x14840F8E0`, `0x148417240`) into every
+/// worker's private scratch slice once on the very first in-world dispatch.
+#[inline]
+unsafe fn ensure_scratch_seeded(base: usize) {
+    if SCRATCH_SEEDED.load(Ordering::Acquire) {
+        return;
+    }
+    let src = (base + BSS_SCRATCH_START) as *const u8;
+    for w in 0..NUM_WORKERS {
+        let dst = worker_data_addr(w, OFF_SCRATCH) as *mut u8;
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, BSS_SCRATCH_LEN);
+        }
+    }
+    SCRATCH_SEEDED.store(true, Ordering::Release);
+}
+
+fn spawn_workers() {
+    static SPAWNED: OnceLock<()> = OnceLock::new();
+    SPAWNED.get_or_init(|| {
+        for w in 1..NUM_WORKERS {
+            let name = format!("larp-p78-{w}");
+            let _ = std::thread::Builder::new()
+                .name(name)
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || worker_loop(w));
+        }
+    });
+}
+
+fn worker_loop(w: usize) {
+    // Match `subrender_lpt` recording worker priority so `W0` (`ABOVE_NORMAL`) never
+    // suffers OS priority inversion on spinlocks or slice joins during saturated city frames.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    larp_loader::init_title_tls_current_thread();
+    let entry: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(WORKER_ENTRIES[w].load(Ordering::Acquire)) };
+    let mut last_epoch = 0u32;
+
+    loop {
+        let mut cur = DISPATCH_EPOCH.load(Ordering::Acquire);
+        if cur == last_epoch {
+            for _ in 0..256 {
+                std::hint::spin_loop();
+                cur = DISPATCH_EPOCH.load(Ordering::Acquire);
+                if cur != last_epoch {
+                    break;
+                }
+            }
+        }
+        while cur == last_epoch {
+            unsafe {
+                let _ = larp_hle::wait_on_address(
+                    (&raw const DISPATCH_EPOCH).cast::<c_void>(),
+                    (&raw const last_epoch).cast::<c_void>(),
+                    4,
+                    50,
+                );
+            }
+            cur = DISPATCH_EPOCH.load(Ordering::Acquire);
+        }
+        last_epoch = cur;
+
+        unsafe {
+            set_mxcsr(DISPATCH_MXCSR.load(Ordering::Relaxed));
+            let tls = larp_loader::current_title_tls_block();
+            if tls != 0 {
+                ((tls + 0x1448) as *mut u64).write(DISPATCH_TLS_1448.load(Ordering::Relaxed));
+            }
+        }
+
+        if w < SLICE_WORKERS {
+            if B0_SLICED_ACTIVE.load(Ordering::Acquire) {
+                let wt0 = crate::subrender_order::rdtsc_now();
+                let bucket = DISPATCH_BUCKET_B0.load(Ordering::Acquire);
+                entry(bucket);
+                PROF_WORKER_TSC[w].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
+                B0_SLICES_DONE.fetch_add(1, Ordering::Release);
+            }
+        } else if W4_ACTIVE.load(Ordering::Acquire) {
+            let n = DISPATCH_W4_COUNT.load(Ordering::Acquire) as usize;
+            for i in 0..n {
+                let b = DISPATCH_W4_BUCKETS[i].load(Ordering::Acquire);
+                if b != 0 {
+                    entry(b);
+                }
+            }
+            W4_DONE.store(cur, Ordering::Release);
+        }
+    }
+}
+
+/// Installs the `V3-2.1` parallel hook at `base + 0x016E_FAB6` (`call 0x143261FD0`).
+pub fn install(blake3_hex: &str, base: usize) -> bool {
+    if !enabled() || !blake3_hex.starts_with(BUILD_1021) {
+        return false;
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    match build_cloned_code(base) {
+        Ok(entries) => {
+            for (w, &e) in entries.iter().enumerate() {
+                WORKER_ENTRIES[w].store(e, Ordering::Release);
+            }
+            const P78_3261FD0_OLD: [u8; 5] = [0xE8, 0x15, 0x25, 0xB7, 0x01];
+            match unsafe {
+                larp_loader::call_site(
+                    base + 0x016E_FAB6,
+                    &P78_3261FD0_OLD,
+                    p78_hook_3261fd0_entry as *const () as usize,
+                )
+            } {
+                Ok(()) => {
+                    tracing::info!(
+                        "p78_parallel: installed V3-2.1 4-way b0 slicing + concurrent b1/b2 + 4-ahead prefetch at 0x016E_FAB6"
+                    );
+                    true
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "p78_parallel: call_site hook failed, falling back to stock 0x143261FD0");
+                    false
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(%err, "p78_parallel: code clone failed, falling back to stock 0x143261FD0");
+            false
+        }
+    }
+}
+
+#[inline]
+unsafe fn setup_worker_partitions(
+    base: usize,
+    active_workers: usize,
+    cap_d918: u32,
+    cap_647e: u32,
+    cap_644c: u32,
+) -> Option<(u32, [u16; NUM_WORKERS], [u32; NUM_WORKERS])> {
+    let cur_d918 = unsafe { ((base + BSS_D918) as *const u16).read() };
+    let cur_647e = unsafe { ((base + BSS_647E) as *const u16).read() };
+    let cur_644c = unsafe { ((base + BSS_644C) as *const u32).read() };
+
+    let avail_d918 = cap_d918.saturating_sub(u32::from(cur_d918));
+    let avail_647e = cap_647e.saturating_sub(u32::from(cur_647e));
+    let avail_644c = cap_644c.saturating_sub(cur_644c);
+
+    if avail_d918 < (active_workers as u32) * D918_SLAB_SIZE
+        || avail_647e < (active_workers as u32) * 256
+        || (cap_644c > 0 && avail_644c < (active_workers as u32) * 32)
+    {
+        return None;
+    }
+
+    // Sliced workers (0..SLICE_WORKERS) dynamically pull 640-slot `d918` slabs on chunk boundaries!
+    // If W4 is also overlapping independent buckets, reserve the top 1/5 of `d918` for W4.
+    let d918_slice_cap = if active_workers > SLICE_WORKERS {
+        let w4_share = avail_d918 / (active_workers as u32);
+        let w4_start = cap_d918 - w4_share;
+        unsafe {
+            (worker_data_addr(SLICE_WORKERS, OFF_D918) as *mut u16).write(w4_start as u16);
+            (worker_data_addr(SLICE_WORKERS, OFF_D918_CAP) as *mut u32).write(cap_d918);
+        }
+        w4_start
+    } else {
+        cap_d918
+    };
+    unsafe {
+        (shared_data_addr(OFF_D918_NEXT) as *mut u32).write(u32::from(cur_d918));
+        (shared_data_addr(OFF_D918_GLOBAL_CAP) as *mut u32).write(d918_slice_cap);
+    }
+
+    let div = active_workers as u32;
+    let stride_647e = avail_647e / div;
+    let stride_644c = avail_644c / div;
+
+    let mut c647e_starts = [0u16; NUM_WORKERS];
+    let mut c644c_starts = [0u32; NUM_WORKERS];
+
+    for w in 0..active_workers {
+        let wu = w as u32;
+        let es = u32::from(cur_647e) + wu * stride_647e;
+        let ee = if w + 1 == active_workers { cap_647e } else { es + stride_647e };
+        let cs = cur_644c + wu * stride_644c;
+        let ce = if w + 1 == active_workers { cap_644c } else { cs + stride_644c };
+
+        c647e_starts[w] = es as u16;
+        c644c_starts[w] = cs;
+
+        unsafe {
+            if w < SLICE_WORKERS {
+                (worker_data_addr(w, OFF_D918) as *mut u16).write(0);
+                (worker_data_addr(w, OFF_D918_CAP) as *mut u32).write(0);
+            }
+            (worker_data_addr(w, OFF_647E) as *mut u16).write(es as u16);
+            (worker_data_addr(w, OFF_647E_CAP) as *mut u32).write(ee);
+            (worker_data_addr(w, OFF_644C) as *mut u32).write(cs);
+            (worker_data_addr(w, OFF_644C_CAP) as *mut u32).write(ce);
+        }
+    }
+    Some((d918_slice_cap, c647e_starts, c644c_starts))
+}
+
+#[inline]
+unsafe fn merge_worker_partitions(
+    base: usize,
+    active_workers: usize,
+    d918_slice_cap: u32,
+    c647e_starts: &[u16; NUM_WORKERS],
+    c644c_starts: &[u32; NUM_WORKERS],
+) {
+    let mut max_d918 = unsafe { ((base + BSS_D918) as *const u16).read() };
+    let mut max_647e = unsafe { ((base + BSS_647E) as *const u16).read() };
+    let mut max_644c = unsafe { ((base + BSS_644C) as *const u32).read() };
+
+    let next_d918 = unsafe { (shared_data_addr(OFF_D918_NEXT) as *const u32).read() };
+    let slice_used = next_d918.min(d918_slice_cap) as u16;
+    if slice_used > max_d918 {
+        max_d918 = slice_used;
+    }
+    if next_d918 >= d918_slice_cap && !WARN_TIGHT_ONCE.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            next = next_d918,
+            cap = d918_slice_cap,
+            "p78_parallel: dynamic d918 slab pool reached ceiling"
+        );
+    }
+
+    if active_workers > SLICE_WORKERS {
+        let w4_d = unsafe { (worker_data_addr(SLICE_WORKERS, OFF_D918) as *const u16).read() };
+        if u32::from(w4_d) > d918_slice_cap && w4_d > max_d918 {
+            max_d918 = w4_d;
+        }
+    }
+
+    for w in 0..active_workers {
+        unsafe {
+            let e = (worker_data_addr(w, OFF_647E) as *const u16).read();
+            if e > c647e_starts[w] && e > max_647e {
+                max_647e = e;
+            }
+            let c = (worker_data_addr(w, OFF_644C) as *const u32).read();
+            if c > c644c_starts[w] && c > max_644c {
+                max_644c = c;
+            }
+        }
+    }
+    unsafe {
+        ((base + BSS_D918) as *mut u16).write(max_d918);
+        ((base + BSS_647E) as *mut u16).write(max_647e);
+        ((base + BSS_644C) as *mut u32).write(max_644c);
+    }
+}
+
+/// Hook entry installed at `base + 0x016E_FAB6` replacing `call 0x143261FD0`.
+extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    let arr_base = base + BSS_BUCKETS_ARRAY;
+    let bidx = if bucket >= arr_base {
+        ((bucket - arr_base) / BUCKET_STRIDE).min(3)
+    } else {
+        3
+    };
+
+    if bidx > 0 && bidx < 4 {
+        let bit = 1u32 << bidx;
+        if (PRECOMPUTED_MASK.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
+            crate::subrender_lpt::record_p78_3261fd0_profile(bidx, 0);
+            return 0;
+        }
+    } else if bidx == 0 {
+        PRECOMPUTED_MASK.store(0, Ordering::Release);
+    }
+
+    let prof = crate::subrender_lpt::p78_profile_enabled();
+    let t0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
+
+    let (n0, n1) = unsafe {
+        (
+            ((bucket + 0x9C) as *const u32).read(),
+            ((bucket + 0xAC) as *const u32).read(),
+        )
+    };
+    let total = n0.saturating_add(n1);
+
+    if total < MIN_SLICE_ITEMS {
+        let orig: extern "system" fn(usize) -> u64 =
+            unsafe { std::mem::transmute(base + R_MAIN_START) };
+        let r = orig(bucket);
+        if prof {
+            let dt = crate::subrender_order::tsc_delta_us(
+                crate::subrender_order::rdtsc_now().wrapping_sub(t0),
+            );
+            crate::subrender_lpt::record_p78_3261fd0_profile(bidx, dt);
+        }
+        return r;
+    }
+
+    unsafe { ensure_scratch_seeded(base) };
+    // Pre-grow double-buffered SwissTables A (`0x14840D870`) and B (`0x14840D850`) on Worker 0
+    // BEFORE waking Workers 1..4 so `groups` pointers never reallocate during unlocked inline probes!
+    unsafe {
+        let rehash_a: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_A_REHASH);
+        let rehash_b: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_B_REHASH);
+        for &(arr_rva, rehash_fn) in &[(BSS_SWISS_A_ARRAY, rehash_a), (BSS_SWISS_B_ARRAY, rehash_b)] {
+            for slot in 0..2usize {
+                let tbl = (base + arr_rva + slot * 16) as *mut u8;
+                let gc = (tbl as *const u32).read();
+                let len = (tbl.add(4) as *const u32).read();
+                let thresh = (((u64::from(gc.wrapping_mul(0x570))).wrapping_mul(0x51eb_851f)) >> 37) as u32;
+                if gc == 0 || len.saturating_add(512) >= thresh {
+                    let want = len.saturating_add(1024).max(256);
+                    rehash_fn(tbl, want);
+                }
+            }
+        }
+        // Also pre-grow `0x14840DCB0` (`cap` at `0x14840DCA8`, `len` at `0x14840DCAC`) so `0x140291A00`
+        // never reallocates `0x14840DCB0` while `0x144E93BD0` reads it under separate `LOCK_BUCKET`!
+        let dcb0_cap = ((base + BSS_DCB0_CAP) as *const u32).read();
+        let dcb0_len = ((base + BSS_DCB0_LEN) as *const u32).read();
+        if dcb0_cap < dcb0_len.saturating_add(1024) {
+            let grow_dcb0: extern "win64" fn(u32) = std::mem::transmute(base + FN_DCB0_GROW);
+            grow_dcb0(dcb0_len.saturating_add(2048).max(2048));
+        }
+    }
+    spawn_workers();
+
+    let (cap_d918, cap_647e, cap_644c) = unsafe {
+        let f_d918: extern "win64" fn() -> u32 = std::mem::transmute(base + FN_D918_CAP);
+        let f_647e: extern "win64" fn() -> u32 = std::mem::transmute(base + FN_647E_CAP);
+        (f_d918(), f_647e(), ((base + BSS_6448) as *const u32).read())
+    };
+
+    let mut w4_buckets = [0usize; 3];
+    let mut w4_count = 0usize;
+    let mut w4_mask = 0u32;
+    if bidx == 0 {
+        unsafe {
+            let nb = ((base + BSS_BUCKETS_COUNT) as *const u32).read().min(4) as usize;
+            let b0_child = ((bucket + 0xE0) as *const usize).read();
+            if !PROF_B_CHILD_LOGGED.swap(true, Ordering::Relaxed) {
+                let mut children = [0usize; 4];
+                for bi in 0..nb {
+                    children[bi] = ((arr_base + bi * BUCKET_STRIDE + 0xE0) as *const usize).read();
+                }
+                tracing::info!(
+                    nb,
+                    b0 = format_args!("{:#x}", arr_base),
+                    c0 = format_args!("{:#x}", children[0]),
+                    c1 = format_args!("{:#x}", children[1]),
+                    c2 = format_args!("{:#x}", children[2]),
+                    "p78_parallel: bucket +0xE0 links"
+                );
+            }
+            if nb > 1 && b0_child == 0 {
+                let f_active: extern "win64" fn(usize) -> u8 =
+                    std::mem::transmute(base + FN_BUCKET_ACTIVE);
+                let mut any_child = false;
+                for bi in 1..nb {
+                    let bp = arr_base + bi * BUCKET_STRIDE;
+                    if ((bp + 0xE0) as *const usize).read() != 0 {
+                        any_child = true;
+                        break;
+                    }
+                }
+                if !any_child {
+                    for bi in 1..nb {
+                        let bp = arr_base + bi * BUCKET_STRIDE;
+                        if f_active(bp) != 0 {
+                            w4_buckets[w4_count] = bp;
+                            w4_count += 1;
+                            w4_mask |= 1u32 << bi;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let active_workers = if w4_count > 0 { NUM_WORKERS } else { SLICE_WORKERS };
+    let Some((d918_slice_cap, c647e_starts, c644c_starts)) =
+        (unsafe { setup_worker_partitions(base, active_workers, cap_d918, cap_647e, cap_644c) })
+    else {
+        let orig: extern "system" fn(usize) -> u64 =
+            unsafe { std::mem::transmute(base + R_MAIN_START) };
+        let r = orig(bucket);
+        if prof {
+            let dt = crate::subrender_order::tsc_delta_us(
+                crate::subrender_order::rdtsc_now().wrapping_sub(t0),
+            );
+            crate::subrender_lpt::record_p78_3261fd0_profile(bidx, dt);
+        }
+        return r;
+    };
+
+    unsafe {
+        (shared_data_addr(OFF_CHUNK_NEXT) as *mut u32).write(0);
+        (shared_data_addr(OFF_CHUNK_TOTAL) as *mut u32).write(total);
+    }
+
+    unsafe {
+        let main_tls = larp_loader::current_title_tls_block();
+        let tls_1448 = if main_tls != 0 {
+            ((main_tls + 0x1448) as *const u64).read()
+        } else {
+            0
+        };
+        DISPATCH_TLS_1448.store(tls_1448, Ordering::Relaxed);
+        DISPATCH_MXCSR.store(get_mxcsr(), Ordering::Relaxed);
+    }
+
+    let next_epoch = DISPATCH_EPOCH.load(Ordering::Relaxed).wrapping_add(1).max(1);
+    unsafe {
+        (shared_data_addr(OFF_TARGET_EPOCH) as *mut u32).write(next_epoch);
+        (shared_data_addr(OFF_PROLOGUE_EPOCH) as *mut u32).write(0);
+    }
+    B0_SLICES_DONE.store(0, Ordering::Relaxed);
+    B0_SLICE_EXPECTED.store((SLICE_WORKERS - 1) as u32, Ordering::Release);
+    B0_SLICED_ACTIVE.store(true, Ordering::Release);
+    DISPATCH_BUCKET_B0.store(bucket, Ordering::Release);
+
+    if w4_count > 0 {
+        for i in 0..w4_count {
+            DISPATCH_W4_BUCKETS[i].store(w4_buckets[i], Ordering::Relaxed);
+        }
+        DISPATCH_W4_COUNT.store(w4_count as u32, Ordering::Release);
+        W4_ACTIVE.store(true, Ordering::Release);
+        OVERLAP_W4_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        W4_ACTIVE.store(false, Ordering::Release);
+    }
+
+    DISPATCH_EPOCH.store(next_epoch, Ordering::Release);
+    unsafe {
+        WakeByAddressAll((&raw const DISPATCH_EPOCH).cast::<c_void>());
+    }
+
+    let wt0 = crate::subrender_order::rdtsc_now();
+    let w0_entry: extern "win64" fn(usize) =
+        unsafe { std::mem::transmute(WORKER_ENTRIES[0].load(Ordering::Acquire)) };
+    w0_entry(bucket);
+    PROF_WORKER_TSC[0].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
+
+    p78_w0_join_b0_slices();
+    if w4_count > 0 {
+        let mut spins = 0u32;
+        while W4_DONE.load(Ordering::Acquire) != next_epoch {
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                unsafe { SwitchToThread() };
+                spins = 0;
+            }
+        }
+        PRECOMPUTED_MASK.store(w4_mask, Ordering::Release);
+    }
+
+    B0_SLICED_ACTIVE.store(false, Ordering::Release);
+    W4_ACTIVE.store(false, Ordering::Release);
+
+    unsafe {
+        merge_worker_partitions(base, active_workers, d918_slice_cap, &c647e_starts, &c644c_starts);
+    }
+
+    let n_disp = PARALLEL_DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+    if prof {
+        let dt = crate::subrender_order::tsc_delta_us(
+            crate::subrender_order::rdtsc_now().wrapping_sub(t0),
+        );
+        crate::subrender_lpt::record_p78_3261fd0_profile(bidx, dt);
+        if bidx == 0 && n_disp % 240 == 0 {
+            let mut top = String::new();
+            let d = n_disp as f64;
+            for i in 0..PROF_SLOTS {
+                let c = PROF_CALLS[i].load(Ordering::Relaxed);
+                let sp = PROF_SPINS[i].load(Ordering::Relaxed);
+                if c > 0 || sp > 0 {
+                    let h_us = crate::subrender_order::tsc_delta_us(PROF_HOLD_TSC[i].load(Ordering::Relaxed) / n_disp);
+                    let w_us = crate::subrender_order::tsc_delta_us(PROF_WAIT_TSC[i].load(Ordering::Relaxed) / n_disp);
+                    if h_us >= 15 || w_us >= 15 || i >= 21 || sp > 0 {
+                        use std::fmt::Write;
+                        if sp > 0 {
+                            let _ = write!(top, "{}({:.0}x,sp={:.0}) ", PROF_NAMES[i], c as f64 / d, sp as f64 / d);
+                        } else {
+                            let _ = write!(top, "{}({:.0}x,h={}us,w={}us) ", PROF_NAMES[i], c as f64 / d, h_us, w_us);
+                        }
+                    }
+                }
+            }
+            let w0 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[0].load(Ordering::Relaxed) / n_disp);
+            let w1 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[1].load(Ordering::Relaxed) / n_disp);
+            let w2 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[2].load(Ordering::Relaxed) / n_disp);
+            let w3 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[3].load(Ordering::Relaxed) / n_disp);
+            tracing::info!(
+                dispatches = n_disp,
+                overlap_w4 = OVERLAP_W4_COUNT.load(Ordering::Relaxed),
+                total,
+                dt_us = dt,
+                w_us = format_args!("{w0}/{w1}/{w2}/{w3}"),
+                locks = %top,
+                "p78_parallel: lock anatomy (LARP_P78_PROFILE=1)"
+            );
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_writer_rel32_and_spinlock_wrapper_decode_cleanly() {
+        let slab = larp_loader::near_data(
+            0x1_0000_0000usize.min(&p78_atomic_647c as *const _ as usize),
+            0x4000,
+        )
+        .unwrap_or(0x2000_0000usize);
+        let base = slab;
+        let mut cw = CodeWriter::new(base, 0x1000);
+        let lock_addr = base + 0x800;
+        let seq_addr = base + 0x804;
+        let holds_addr = base + 0x808;
+        let ret_save = base + 0x840;
+        let target = base + 0x900;
+        let entry = emit_spinlock_call_wrapper(&mut cw, lock_addr, Some(seq_addr), Some(holds_addr), ret_save, target, None).unwrap();
+        assert_eq!(entry, base);
+        let mut dec = Decoder::with_ip(64, &cw.buf, base as u64, DecoderOptions::NONE);
+        let mut instr = Instruction::default();
+        let mut count = 0usize;
+        while dec.can_decode() {
+            dec.decode_out(&mut instr);
+            assert!(!instr.is_invalid(), "invalid insn in spinlock wrapper at {:#x}", instr.ip());
+            count += 1;
+        }
+        assert!(count >= 12, "expected >= 12 insns in seqlocked TTAS spinlock wrapper, got {count}");
+    }
+
+    #[test]
+    fn swiss_find_in_table_matches_hash_tombstone_and_empty() {
+        let mut groups = vec![0x80u8; 2 * 0x790];
+        let key: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut h = key ^ (key >> 33);
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        h ^= h >> 33;
+        let h2 = (h & 0x7F) as u8;
+        let g = ((h as u32) >> 7) & 1;
+        let grp_off = (g as usize) * 0x790;
+        // Put a tombstone (0xFF) in slot 0, our key in slot 3.
+        groups[grp_off] = 0xFF;
+        groups[grp_off + 3] = h2;
+        groups[grp_off + 0x10 + 3 * 0x78..grp_off + 0x18 + 3 * 0x78]
+            .copy_from_slice(&key.to_le_bytes());
+
+        #[repr(C)]
+        struct Tbl {
+            groups_count: u32,
+            len: u32,
+            groups_ptr: usize,
+        }
+        let arr = [
+            Tbl { groups_count: 2, len: 1, groups_ptr: groups.as_ptr() as usize },
+            Tbl { groups_count: 0, len: 0, groups_ptr: 0 },
+        ];
+        let found = unsafe { swiss_find_in_table(arr.as_ptr() as usize, 0, key) };
+        let expected = groups.as_ptr() as usize + grp_off + 0x18 + 3 * 0x78;
+        assert_eq!(found, expected);
+        assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 0, key ^ 1) }, 0);
+        assert_eq!(unsafe { swiss_find_in_table(arr.as_ptr() as usize, 1, key) }, 0);
+    }
+
+    #[test]
+    fn clone_and_relocate_rewrites_rip_rel_scratch_and_d918() {
+        let base = 0x1_4000_0000usize;
+        let orig_start = base + R_MAIN_START;
+        let fake_data = 0x1_5000_0000usize;
+        DATA_SLAB.store(fake_data, Ordering::Release);
+        let clone_base = 0x1_5100_0000usize;
+
+        let mut src = Vec::new();
+        let scratch4 = base + BSS_SCRATCH_START + 4;
+        let d1 = (scratch4 as i64 - (orig_start + 6) as i64) as i32;
+        src.extend_from_slice(&[0x8B, 0x05]);
+        src.extend_from_slice(&d1.to_le_bytes());
+
+        let d918 = base + BSS_D918;
+        let d2 = (d918 as i64 - (orig_start + 6 + 7) as i64) as i32;
+        src.extend_from_slice(&[0x0F, 0xB7, 0x0D]);
+        src.extend_from_slice(&d2.to_le_bytes());
+
+        // Extended scratch at 0x148417244 (Region 11)
+        let s17244 = base + 0x0841_7244;
+        let d3 = (s17244 as i64 - (orig_start + 6 + 7 + 6) as i64) as i32;
+        src.extend_from_slice(&[0x8B, 0x0D]);
+        src.extend_from_slice(&d3.to_le_bytes());
+        src.push(0xC3);
+
+        let clones = [clone_base; NUM_REGIONS];
+        let out = clone_and_relocate_region(&src, orig_start, clone_base, base, 2, &clones, &[]).unwrap();
+        let mut dec = Decoder::with_ip(64, &out, clone_base as u64, DecoderOptions::NONE);
+        let i0 = dec.decode();
+        let i1 = dec.decode();
+        let i2 = dec.decode();
+        assert_eq!(i0.ip_rel_memory_address() as usize, fake_data + 2 * WORKER_DATA_STRIDE + OFF_SCRATCH + 4);
+        assert_eq!(i1.ip_rel_memory_address() as usize, fake_data + 2 * WORKER_DATA_STRIDE + OFF_D918);
+        assert_eq!(
+            i2.ip_rel_memory_address() as usize,
+            fake_data + 2 * WORKER_DATA_STRIDE + OFF_SCRATCH + (0x0841_7244 - BSS_SCRATCH_START)
+        );
+    }
+}
