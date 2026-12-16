@@ -282,7 +282,7 @@ pub(crate) enum EncodeOp {
         kind: u32,
         stride: u32,
         max: u32,
-        address: u64,
+        records_idx: u32,
         counter: u64,
         has_counter: bool,
         sig_raw: usize,
@@ -365,6 +365,7 @@ pub(crate) struct EncodeChunk {
     pub(crate) barrier_words: Vec<u64>,
     pub(crate) legacy_barriers: Vec<Barrier>,
     pub(crate) copy_tex: Vec<CopyTexArgs>,
+    pub(crate) indirect_records: Vec<crate::indirect::Records>,
 }
 
 impl EncodeChunk {
@@ -387,6 +388,7 @@ impl EncodeChunk {
         self.barrier_words.clear();
         self.legacy_barriers.clear();
         self.copy_tex.clear();
+        self.indirect_records.clear();
         // Clamp extreme outlier capacities so idle chunks never pin large buffers.
         if self.ops.capacity() > 16_384 {
             self.ops.shrink_to(4096);
@@ -932,17 +934,18 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                 check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
                 state.dispatch_mesh(&host, x);
             }
-            EncodeOp::ExecuteIndirect { kind, stride, max, address, counter, has_counter, sig_raw } => {
+            EncodeOp::ExecuteIndirect { kind, stride, max, records_idx, counter, has_counter, sig_raw } => {
                 const DISPATCH: u32 = 2;
                 if is_compute && kind != DISPATCH {
                     crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                     continue;
                 }
                 check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
+                let records = chunk.indirect_records[records_idx as usize];
                 let outcome = state.execute_indirect(
                     &host,
                     (kind, stride, max),
-                    address,
+                    records,
                     has_counter.then_some(counter),
                 );
                 if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
@@ -954,7 +957,7 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                         stride,
                         kind,
                         max,
-                        address,
+                        records.address(0, 0).unwrap_or(0),
                         has_counter,
                     );
                 }

@@ -1419,6 +1419,9 @@ impl Drop for Backing {
 #[repr(C)]
 struct Resource {
     object: Object,
+    /// Monotonic allocation identity: unlike a title pointer it does not recur
+    /// on address reuse (`W9C-6` / `50-larp-nerr d0a1346`).
+    identity: u64,
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
@@ -1856,7 +1859,7 @@ fn targets_at() -> &'static std::sync::RwLock<crate::host::FastMap<u64, usize>> 
 /// With `crate::formatviews` such a view of a pair its table casts is a
 /// view of the written texture itself ([`cast_at`]), and has no texture of
 /// its own.
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<TextureRef> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return None;
@@ -1865,10 +1868,47 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    // Pin the current owner before releasing `targets_at()`'s lock (`W9C-6` /
+    // `50-larp-nerr d0a1346`). Final release unlinks under `targets_at().write()`
+    // before reclaiming the Box. Drop the lock before even a shape rejection
+    // could drop the last reference (avoiding re-entrant write-lock deadlock!).
+    let other = {
+        let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
+        TextureRef::acquire(*targets.get(&(r.data() as u64))?)?
+    };
+    same_shape(&resource(other.get()).desc, &r.desc).then_some(other)
+}
+
+/// Pinned reference to a live title texture resource (`W9C-6` / `50-larp-nerr d0a1346`),
+/// preventing release/reuse races while recording render-target alias copies.
+pub(crate) struct TextureRef(usize);
+
+impl TextureRef {
+    fn acquire(at: usize) -> Option<Self> {
+        if at == 0 {
+            return None;
+        }
+        // SAFETY: caller holds `targets_at()` read lock; `Drop for Resource`
+        // takes `targets_at().write()` before deallocating `Box<Resource>`, and
+        // `add_ref_alive` returns `false` if refcount already reached 0.
+        unsafe { object::add_ref_alive(at as This) }.then_some(Self(at))
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> This {
+        self.0 as This
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        resource(self.get()).identity
+    }
+}
+
+impl Drop for TextureRef {
+    fn drop(&mut self) {
+        resource_release(self.0 as This);
+    }
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -3433,8 +3473,10 @@ fn new_resource(
     clear: *const c_void,
     casts: &[u32],
 ) -> Box<Resource> {
+    static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
+        identity: NEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         desc,
         heap,
         heap_flags,
@@ -4844,5 +4886,53 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+
+    #[test]
+    fn alias_source_survives_release_and_replacement_at_the_same_address() {
+        let mut bytes = [0u8; 256];
+        let data = bytes.as_mut_ptr();
+        let make = |flags| {
+            let desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 8,
+                height: 8,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let heap = HeapProperties {
+                kind: 1,
+                cpu_pages: 0,
+                pool: 0,
+                creation_nodes: 1,
+                visible_nodes: 1,
+            };
+            let r = new_resource(desc, heap, 0, Backing::Address(data), 0, std::ptr::null(), &[]);
+            r.host.placed.store(flags == 0, std::sync::atomic::Ordering::Relaxed);
+            let ptr = Box::into_raw(r) as This;
+            object::add_ref(ptr); // title's reference, as in hand_out
+            textures().insert(ptr as usize);
+            if flags != 0 {
+                targets_at().write().unwrap().insert(data as u64, ptr as usize);
+            }
+            ptr
+        };
+        let view = make(0);
+        let old = make(1);
+        let held = alias_of(view).unwrap();
+        assert_eq!(resource_release(old), 1);
+        let replacement = make(1);
+        assert_ne!(alias_of(view).unwrap().id(), held.id());
+        drop(held);
+        assert_eq!(alias_of(view).unwrap().get(), replacement);
+        assert_eq!(resource_release(replacement), 0);
+        assert!(alias_of(view).is_none());
+        resource_release(view);
     }
 }
