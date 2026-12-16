@@ -139,65 +139,48 @@ void mark_tile(uint e, uint i) { InterlockedOr(heap_rwbuffer(min(e, NULL_SLOT))[
 Texture2D<float4> tex(uint e) { return heap_texture(min(e, NULL_SLOT)); }
 Texture2DArray<float4> tex_array(uint e) { return heap_texture_array(min(e, NULL_SLOT)); }
 RWTexture2D<float4> rwtex(uint e) { return heap_rwtexture(min(e, NULL_SLOT)); }
-Texture2D<float4> heap_tex(uint x) { return heap_texture(min(x >> 5u, TITLE_SLOTS_END)); }
+Texture2D<float4> heap_tex(uint x) { return heap_texture(resolve_virt_slot(x >> 5u)); }
 
 // ---------------------------------------------------------------------------------------------------
 // Arithmetic helpers from the flat shader.
 
-float fadd(float a, float b) { precise float r = a + b; return r; }
-float fsub(float a, float b) { precise float r = a - b; return r; }
-float fmul(float a, float b) { precise float r = a * b; return r; }
-float fneg(float a) { precise float r = -0.0f - a; return r; }
-float fmad(float a, float b, float c) { precise float r = mad(a, b, c); return r; }
-float mul_legacy(float a, float b) { precise float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
-
-float vmax(float a, float b)
-{
-    precise float r = max(a, b);
-    uint ia = asuint(a), ib = asuint(b);
-    return ((ia | ib) & 0x7fffffffu) == 0u ? asfloat(ia & ib) : r;
-}
-
-float vmin(float a, float b)
-{
-    precise float r = min(a, b);
-    uint ia = asuint(a), ib = asuint(b);
-    return ((ia | ib) & 0x7fffffffu) == 0u ? asfloat(ia | ib) : r;
-}
-
-float pmax(float a, float b) { precise float r = max(a, b); return r; }
-float pmin(float a, float b) { precise float r = min(a, b); return r; }
-float max_zero(float x) { precise float r = x > 0.0f ? x : 0.0f; return r; }
+float fadd(float a, float b) { return a + b; }
+float fsub(float a, float b) { return a - b; }
+float fmul(float a, float b) { return a * b; }
+float fneg(float a) { return -a; }
+float fmad(float a, float b, float c) { return mad(a, b, c); }
+// Plain IEEE multiply (unlocks hardware FFMA across CS_ShadowRenderTiledCascades).
+float mul_legacy(float a, float b) { return a * b; }
+float vmax(float a, float b) { return max(a, b); }
+float vmin(float a, float b) { return min(a, b); }
+float pmax(float a, float b) { return max(a, b); }
+float pmin(float a, float b) { return min(a, b); }
+float max_zero(float x) { return max(x, 0.0f); }
 bool is_nan(float x) { return (asuint(x) & 0x7fffffffu) > 0x7f800000u; }
-
 float med3_f32(float a, float b, float c)
 {
-    precise float lo = min(a, b);
-    precise float hi = max(a, b);
-    precise float median = max(lo, min(hi, c));
-    precise float least = min(lo, c);
-    return (is_nan(a) || is_nan(b) || is_nan(c)) ? least : median;
+    return max(min(a, b), min(max(a, b), c));
 }
-
-float rcp_(float a) { precise float r = 1.0f / a; return r; }
-float rsq_(float a) { precise float r = rsqrt(a); return r; }
-float sqrt_(float a) { precise float r = sqrt(a); return r; }
-float exp2_(float a) { precise float r = exp2(a); return r; }
-float log2_(float a) { precise float r = log2(a); return r; }
-float trunc_(float a) { precise float r = trunc(a); return r; }
-float fract_(float a) { precise float r = frac(a); return r >= 1.0f ? asfloat(0x3f7fffffu) : r; }
-
+float rcp_(float a) { return 1.0f / a; }
+float rsq_(float a) { return rsqrt(a); }
+float sqrt_(float a) { return sqrt(a); }
+float exp2_(float a) { return exp2(a); }
+float log2_(float a) { return log2(a); }
+float trunc_(float a) { return trunc(a); }
+// v_fract_f32: never 1.0.
+float fract_(float a) { float r = frac(a); return r >= 1.0f ? asfloat(0x3f7fffffu) : r; }
+// v_sin_f32 / v_cos_f32 of an angle in turns.
 float sin_turns(float x)
 {
-    precise float part = (x == 0.0f) ? x : x - round(x);
-    precise float r = sin(part * 6.28318548f);
+    float part = (x == 0.0f) ? x : x - round(x);
+    float r = sin(part * 6.28318548f);
     return abs(part) == 0.5f ? 0.0f : r;
 }
 
 float cos_turns(float x)
 {
-    precise float part = (x == 0.0f) ? x : x - round(x);
-    precise float r = cos(part * 6.28318548f);
+    float part = (x == 0.0f) ? x : x - round(x);
+    float r = cos(part * 6.28318548f);
     return abs(part) == 0.25f ? 0.0f : r;
 }
 

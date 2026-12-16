@@ -66,7 +66,7 @@ static const uint MAX_ELEMENT = 134217727u;   // the translation's bound on a ty
 uint table_entry(uint table, uint b) { return table_lists.Load(min(((table + b) >> 5u) << 2u, MAX_BYTE)); }
 uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLOT); }
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
-uint heap_slot(uint b) { return min(min(b >> 5u, TITLE_SLOTS_END), NULL_SLOT); }
+uint heap_slot(uint b) { return min(resolve_virt_slot(b >> 5u), NULL_SLOT); }
 
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load(min(slot, 2097151u) * 4u); uint b = off + s; return b < s ? off : b; }
 uint at(uint slot, uint off) { return min(shifted(slot, off), MAX_BYTE); }
@@ -87,7 +87,7 @@ uint4 table_cbv(uint e, uint row)
     return b.Load4((placed ? (e << 4u) : 0u) + (row << 4u));
 }
 
-float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 
 // The descriptors of table 0 (user-data dword 4) and table 1 (dword 5) the program reads, and the
 // constants. Group-uniform.

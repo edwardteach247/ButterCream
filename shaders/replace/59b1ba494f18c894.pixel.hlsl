@@ -99,9 +99,9 @@ PSOutput main(PSInput input) {
     RawView rv_x480 = make_raw(table_entry(ud[2].x, 480u));
 
     uint3 slots = rv_x480.buf.Load3(rv_x480.base + mat_idx * 4u);
-    Texture2D<float4> tex0 = ResourceDescriptorHeap[NonUniformResourceIndex(min(slots.x, TITLE_LIMIT))];
-    Texture2D<float4> tex1 = ResourceDescriptorHeap[NonUniformResourceIndex(min(slots.y, TITLE_LIMIT))];
-    Texture2D<float4> tex2 = ResourceDescriptorHeap[NonUniformResourceIndex(min(slots.z, TITLE_LIMIT))];
+    Texture2D<float4> tex0 = ResourceDescriptorHeap[NonUniformResourceIndex(resolve_virt_slot(slots.x))];
+    Texture2D<float4> tex1 = ResourceDescriptorHeap[NonUniformResourceIndex(resolve_virt_slot(slots.y))];
+    Texture2D<float4> tex2 = ResourceDescriptorHeap[NonUniformResourceIndex(resolve_virt_slot(slots.z))];
 
     float w0 = quant_f16(input.tc7.x);
     float w1 = quant_f16(input.tc7.y);
@@ -240,7 +240,7 @@ PSOutput main(PSInput input) {
     float3 n_final = float3(rot_n.x, rot_n.y, acc_n.z);
     float spec_final = spec_norm;
     if (0.0f < obj_w36_44.z) {
-        Texture2D<float4> tex_y192 = ResourceDescriptorHeap[min(table_entry(ud[2].y, 192u), TITLE_LIMIT)];
+        Texture2D<float4> tex_y192 = ResourceDescriptorHeap[resolve_virt_slot(table_entry(ud[2].y, 192u))];
         float2 s_det = tex_y192.SampleLevel(s1, input.tc2.zw, 0.0f).xy;
         float2 w48 = asfloat(rv_x0.buf.Load2(rv_x0.base + obj_base + 48u));
 

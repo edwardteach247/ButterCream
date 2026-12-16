@@ -367,11 +367,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             int cy = select(pass < 4u, baseCell.y + (int)(pass & 1u),  select(pass == 4u, curCell.y,         curCell.y + stepY));
             uint cellIdx = (uint)clamp(cy, 0, maxGridY) * gridW + (uint)clamp(cx, 0, maxGridX);
 
+            uint3 pRaw = probeBuf.Load3(raw_off(probeBase, cellIdx * 12u));
             [loop]
             for (int layer = 0; layer < layerCap; ++layer)
             {
                 uint probeIdx = (uint)layer * gridStride + cellIdx;
-                uint3 pRaw = probeBuf.Load3(raw_off(probeBase, probeIdx * 12u));
                 float pZ = asfloat(pRaw.y);
                 if (pZ < 0.0f)
                 {
@@ -379,6 +379,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
+                // Prefetch the next layer's probe record so its raw-buffer load
+                // overlaps this iteration's weight math; the value is unused when
+                // this record ends the cell's probe list.
+                uint3 pRawNext = probeBuf.Load3(raw_off(probeBase, (probeIdx + gridStride) * 12u));
                 float2 pUV  = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam68.zw;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
                 float3 pPos = reconstruct_ray(pNdc, cam8, cam24, cam40) * pZ;
@@ -427,6 +431,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     break;
                 }
+                pRaw = pRawNext;
             }
         }
     }

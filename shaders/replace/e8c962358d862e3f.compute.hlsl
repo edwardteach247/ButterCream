@@ -177,7 +177,7 @@ uint candidate_decision(uint _6495, uint _6598, uint _6677, float _6434, float _
         float _6791 = _6790 + asfloat(heap_srv_raw(_6732).Load<uint>(shifted(_6732, (min((_6726 + 28u), 2147483584u) >> 2u) * 4 + 0)));
         float _6796 = _6786 + _6784;
         float _6797 = _6789 + _6791;
-        float4 _6801 = heap_tex2d_nu(min(((asuint(asfloat(heap_srv_raw(_6709).Load<uint>(shifted(_6709, (min((_6701 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT)).SampleLevel(_55, float2(_6796, _6797), 0.0f);
+        float4 _6801 = heap_tex2d_nu(resolve_virt_slot(((asuint(asfloat(heap_srv_raw(_6709).Load<uint>(shifted(_6709, (min((_6701 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u))).SampleLevel(_55, float2(_6796, _6797), 0.0f);
         uint _6903 = (((f32tof16(_6801.x)) | ((f32tof16(_6801.y)) << 16u)) >> 16u) & 65535u;
         _6911 = (_6437 && (_6438 && (_6440 && (spvUnpackHalf2x16(_6903).x >= asfloat(heap_srv_raw(_6686).Load<uint>(shifted(_6686, (min(((_6637 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
     }

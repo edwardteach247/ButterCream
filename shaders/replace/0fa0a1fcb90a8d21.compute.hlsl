@@ -1305,7 +1305,7 @@ void comp_main()
                                                         }
                                                         precise float _10231 = 1.0f - _9432;
                                                         precise float _10233 = _10231 - _9435;
-                                                        uint _10235 = min(((asuint(asfloat(heap_ByteAddressBuffer(_10049).Load<uint>((min(((_10068 < _10045) ? _10067 : _10068), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT);
+                                                        uint _10235 = resolve_virt_slot(((asuint(asfloat(heap_ByteAddressBuffer(_10049).Load<uint>((min(((_10068 < _10045) ? _10067 : _10068), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u));
                                                         uint _10236 = min(_10235, NULL_SLOT);
                                                         uint _10240 = min((min(_10235, 2097151u) << 2u), 2147483584u);
                                                         uint _10247 = min(asuint(asfloat(view_shifts.Load<uint>((_10240 >> 2u) * 4 + 0))), 2147483584u) >> 2u;
@@ -1338,7 +1338,7 @@ void comp_main()
                                                         uint _10377 = _10371 + _10376;
                                                         uint _10385 = asuint(asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_10236)).Load<uint>((min(((_10377 < _10376) ? _10371 : _10377), 2147483584u) >> 2u) * 4 + 0)));
                                                         uint _10390 = (asuint(asfloat(heap_ByteAddressBuffer(_10049).Load<uint>((min(((_10078 < _10045) ? _10077 : _10078), 2147483584u) >> 2u) * 4 + 0))) << 5u);
-                                                        uint _10393 = min((_10390 >> 5u), TITLE_LIMIT);
+                                                        uint _10393 = resolve_virt_slot((_10390 >> 5u));
                                                         uint _10394 = min(_10393, NULL_SLOT);
                                                         uint _10398 = min((min(_10393, 2097151u) << 2u), 2147483584u);
                                                         uint _10403 = asuint(asfloat(view_shifts.Load<uint>((_10398 >> 2u) * 4 + 0)));
@@ -1507,7 +1507,7 @@ void comp_main()
                                                         {
                                                             uint _10709 = _10704;
                                                             uint _10716_dummy_parameter;
-                                                            uint2 _10716 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10709 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _10716_dummy_parameter);
+                                                            uint2 _10716 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_10709 >> 5u)), NULL_SLOT))), 0u, _10716_dummy_parameter);
                                                             uint _10719 = _10716.x - 1u;
                                                             _10708 = ((_10719 << 30u) >> 30u) | ((((_10719 >> 2u) & 16383u) | ((_10716.y - 1u) << 14u)) << 2u);
                                                         }
@@ -1516,7 +1516,7 @@ void comp_main()
                                                         {
                                                             uint _10736 = _10704;
                                                             uint _10743_dummy_parameter;
-                                                            uint2 _10743 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10736 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _10743_dummy_parameter);
+                                                            uint2 _10743 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_10736 >> 5u)), NULL_SLOT))), 0u, _10743_dummy_parameter);
                                                             _10753 = (((((_10743.x - 1u) >> 2u) & 16383u) | ((_10743.y - 1u) << 14u)) >> 14u) & 65535u;
                                                         }
                                                         uint _10771;
@@ -1524,7 +1524,7 @@ void comp_main()
                                                         {
                                                             uint _10759 = _10704;
                                                             uint _10766;
-                                                            spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10759 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _10766);
+                                                            spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_10759 >> 5u)), NULL_SLOT))), 0u, _10766);
                                                             _10771 = ((2415923116u | ((_10766 - 1u) << 16u)) >> 12u) & 15u;
                                                         }
                                                         uint _10774 = _10771 & 31u;
@@ -1540,7 +1540,7 @@ void comp_main()
                                                         float _10805 = ((asuint(_10800) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _10800);
                                                         uint _10808 = _10798 | asuint(_10805);
                                                         bool _10818 = _9412 && (_9413 && (_9415 && (_9882 && (_9883 && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(_10049).Load<uint>((min(((_10046 < _10045) ? _10032 : _10046), 2147483584u) >> 2u) * 4 + 0)))))))));
-                                                        bool _10840 = _9412 && (_9413 && (_9415 && (_9882 && (_9883 && (0.100000001490116119384765625f <= heap_Texture2D_float4(NonUniformResourceIndex(min(min((_10704 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_68, float2(_10697, _10699), asfloat(_10818 ? 1077936128u : asuint(((_10808 & 2147483647u) == 0u) ? asfloat(_10808) : min(_10797, _10805)))).w)))));
+                                                        bool _10840 = _9412 && (_9413 && (_9415 && (_9882 && (_9883 && (0.100000001490116119384765625f <= heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_10704 >> 5u)), NULL_SLOT))).SampleLevel(_68, float2(_10697, _10699), asfloat(_10818 ? 1077936128u : asuint(((_10808 & 2147483647u) == 0u) ? asfloat(_10808) : min(_10797, _10805)))).w)))));
                                                         _10843 = _10840 ? _8428 : ((_10818 ? _1053 : 1u) + _8428);
                                                         _10844 = uint(_10840);
                                                         _10845 = _10798;
@@ -2769,7 +2769,7 @@ void comp_main()
                                                             }
                                                             precise float _4386 = 1.0f - _3991;
                                                             precise float _4388 = _4386 - _3994;
-                                                            uint _4390 = min(((asuint(asfloat(heap_ByteAddressBuffer(_4203).Load<uint>((min(((_4212 < _4199) ? _4211 : _4212), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT);
+                                                            uint _4390 = resolve_virt_slot(((asuint(asfloat(heap_ByteAddressBuffer(_4203).Load<uint>((min(((_4212 < _4199) ? _4211 : _4212), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u));
                                                             uint _4392 = min(_4390, NULL_SLOT);
                                                             uint _4396 = min((min(_4390, 2097151u) << 2u), 2147483584u);
                                                             uint _4403 = min(asuint(asfloat(view_shifts.Load<uint>((_4396 >> 2u) * 4 + 0))), 2147483584u) >> 2u;
@@ -2803,7 +2803,7 @@ void comp_main()
                                                             uint _4546 = asuint(asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_4392)).Load<uint>((min(((_4538 < _4537) ? _4526 : _4538), 2147483584u) >> 2u) * 4 + 0)));
                                                             uint _4550 = _4546 >> 16u;
                                                             uint _4552 = (asuint(asfloat(heap_ByteAddressBuffer(_4203).Load<uint>((min(((_4222 < _4199) ? _4221 : _4222), 2147483584u) >> 2u) * 4 + 0))) << 5u);
-                                                            uint _4556 = min((_4552 >> 5u), TITLE_LIMIT);
+                                                            uint _4556 = resolve_virt_slot((_4552 >> 5u));
                                                             uint _4557 = min(_4556, NULL_SLOT);
                                                             uint _4561 = min((min(_4556, 2097151u) << 2u), 2147483584u);
                                                             uint _4566 = asuint(asfloat(view_shifts.Load<uint>((_4561 >> 2u) * 4 + 0)));
@@ -2970,7 +2970,7 @@ void comp_main()
                                                             {
                                                                 uint _4873 = _4868;
                                                                 uint _4880_dummy_parameter;
-                                                                uint2 _4880 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4873 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _4880_dummy_parameter);
+                                                                uint2 _4880 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_4873 >> 5u)), NULL_SLOT))), 0u, _4880_dummy_parameter);
                                                                 uint _4883 = _4880.x - 1u;
                                                                 _4872 = ((_4883 << 30u) >> 30u) | ((((_4883 >> 2u) & 16383u) | ((_4880.y - 1u) << 14u)) << 2u);
                                                             }
@@ -2979,7 +2979,7 @@ void comp_main()
                                                             {
                                                                 uint _4900 = _4868;
                                                                 uint _4907_dummy_parameter;
-                                                                uint2 _4907 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4900 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _4907_dummy_parameter);
+                                                                uint2 _4907 = spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_4900 >> 5u)), NULL_SLOT))), 0u, _4907_dummy_parameter);
                                                                 _4917 = (((((_4907.x - 1u) >> 2u) & 16383u) | ((_4907.y - 1u) << 14u)) >> 14u) & 65535u;
                                                             }
                                                             uint _4936;
@@ -2987,7 +2987,7 @@ void comp_main()
                                                             {
                                                                 uint _4923 = _4868;
                                                                 uint _4930;
-                                                                spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4923 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _4930);
+                                                                spvTextureSize(heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_4923 >> 5u)), NULL_SLOT))), 0u, _4930);
                                                                 _4936 = ((2415923116u | ((_4930 - 1u) << 16u)) >> 12u) & 15u;
                                                             }
                                                             uint _4939 = _4936 & 31u;
@@ -3001,7 +3001,7 @@ void comp_main()
                                                             float _4965 = ((asuint(_4956) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4956);
                                                             float _4970 = ((asuint(_4959) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _4959);
                                                             uint _4973 = asuint(_4970) | asuint(_4965);
-                                                            float4 _4986 = heap_Texture2D_float4(NonUniformResourceIndex(min(min((_4868 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(_68, float2(_4862, _4865), ((_4973 & 2147483647u) == 0u) ? asfloat(_4973) : min(_4970, _4965));
+                                                            float4 _4986 = heap_Texture2D_float4(NonUniformResourceIndex(min(resolve_virt_slot((_4868 >> 5u)), NULL_SLOT))).SampleLevel(_68, float2(_4862, _4865), ((_4973 & 2147483647u) == 0u) ? asfloat(_4973) : min(_4970, _4965));
                                                             float _4988 = _4986.w;
                                                             _20724 = _2986;
                                                             _20725 = asuint(_4862);
@@ -5590,7 +5590,7 @@ void comp_main()
                                         uint _17667;
                                         if (_17509)
                                         {
-                                            uint _17511 = min((_17508 >> 5u), TITLE_LIMIT);
+                                            uint _17511 = resolve_virt_slot((_17508 >> 5u));
                                             uint _17512 = min(_17511, NULL_SLOT);
                                             uint _17516 = min((min(_17511, 2097151u) << 2u), 2147483584u);
                                             uint _17523 = min(asuint(asfloat(view_shifts.Load<uint>((_17516 >> 2u) * 4 + 0))), 2147483584u) >> 2u;
@@ -5646,12 +5646,12 @@ void comp_main()
                                         else
                                         {
                                             uint _17671 = (2147483647u & _17665) + ((_12355 << 1u) + _12355);
-                                            uint _17674 = min(min((_17664 >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                            uint _17674 = min(resolve_virt_slot((_17664 >> 5u)), NULL_SLOT);
                                             _17691 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17674)).Load(min(_17671, 134217727u)).x);
                                             _17692 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17674)).Load(min((2u + _17671), 134217727u)).x);
                                             _17693 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17674)).Load(min((1u + _17671), 134217727u)).x);
                                         }
-                                        uint _17700 = min(min(((_17376 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                                        uint _17700 = min(resolve_virt_slot(((_17376 << 5u) >> 5u)), NULL_SLOT);
                                         uint _17706 = asuint(heap_Buffer_float4(NonUniformResourceIndex(_17700)).Load(min((1u + ((_17691 + _17501) * _17503)), 134217727u)).x);
                                         uint _17709 = _17706 >> 9u;
                                         uint _17710 = _17706 >> 18u;

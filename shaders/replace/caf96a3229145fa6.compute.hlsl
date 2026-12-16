@@ -142,7 +142,7 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         uint _6467 = primitive;
         float _6468 = 1.0f - bary_i;
         float _6470 = _6468 - bary_j;
-        uint _6474 = min(((asuint(asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 12u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT);
+        uint _6474 = resolve_virt_slot(((asuint(asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 12u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u));
         uint _6477 = min(0u, 2147483584u) >> 2u;
         float2 _6484 = asfloat(uint2(heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, _6477 * 4 + 0)), heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, (_6477 + 1u) * 4 + 0))));
         uint _6493 = ((asuint(_6484.x) << 4u) & 2097136u) | 12u;
@@ -159,7 +159,7 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         uint _6572 = asuint(asfloat(heap_srv_raw_nu(_6474).Load<uint>(shifted(_6474, (min((2147483644u & _6563), 2147483584u) >> 2u) * 4 + 0))));
         uint _6576 = _6572 >> 16u;
         uint _6578 = (asuint(asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 16u), 2147483584u) >> 2u) * 4 + 0)))) << 5u);
-        uint _6583 = min((_6578 >> 5u), TITLE_LIMIT);
+        uint _6583 = resolve_virt_slot((_6578 >> 5u));
         uint _6586 = (1u == (1u & (_6563 >> 1u))) ? _6576 : (65535u & _6572);
         bool _6587 = 1u == (1u & (asuint(asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 4u), 2147483584u) >> 2u) * 4 + 0)))) >> 6u));
         uint _6588 = _6587 ? _6586 : _6549;
@@ -294,12 +294,12 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         // each lane's own descriptor's (the translation's three loops of WaveReadLaneFirst, read here
         // with the lane's own index, as their exit leaves each lane with).
         uint _6827_dummy_parameter;
-        uint2 _6827 = spvTextureSize(heap_tex2d_nu(min((_6815 >> 5u), TITLE_LIMIT)), 0u, _6827_dummy_parameter);
+        uint2 _6827 = spvTextureSize(heap_tex2d_nu(resolve_virt_slot((_6815 >> 5u))), 0u, _6827_dummy_parameter);
         uint _6830 = _6827.x - 1u;
         uint _6819 = ((_6830 << 30u) >> 30u) | ((((_6830 >> 2u) & 16383u) | ((_6827.y - 1u) << 14u)) << 2u);
         uint _6864 = (((((_6827.x - 1u) >> 2u) & 16383u) | ((_6827.y - 1u) << 14u)) >> 14u) & 65535u;
         uint _6877;
-        spvTextureSize(heap_tex2d_nu(min((_6815 >> 5u), TITLE_LIMIT)), 0u, _6877);
+        spvTextureSize(heap_tex2d_nu(resolve_virt_slot((_6815 >> 5u))), 0u, _6877);
         uint _6883 = ((2415923116u | ((_6877 - 1u) << 16u)) >> 12u) & 15u;
         uint _6886 = _6883 & 31u;
         float _6889 = float(int((_6864 + 1u) >> _6886));
@@ -310,7 +310,7 @@ bool candidate_decision(uint contribution, uint geometry, uint primitive, float 
         float _6910 = ((asuint(_6901) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6901);
         float _6915 = ((asuint(_6904) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _6904);
         uint _6918 = asuint(_6910) | asuint(_6915);
-        _6935 = (heap_tex2d_nu(min((_6815 >> 5u), TITLE_LIMIT)).SampleLevel(_56, float2(mad(mad(asfloat(_6778), bary_j, mad(asfloat(_6721), bary_i, ((_6794 == 0.0f) || _6797) ? 0.0f : _6795)), _6351.x, _6354), mad(mad(asfloat(_6779), bary_j, mad(asfloat(_6722), bary_i, ((_6800 == 0.0f) || _6797) ? 0.0f : _6801)), _6351.y, _6351.w)), ((_6918 & 2147483647u) == 0u) ? asfloat(_6918) : min(_6910, _6915)).w >= asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 84u), 2147483584u) >> 2u) * 4 + 0)))) ? 4294967295u : 0u;
+        _6935 = (heap_tex2d_nu(resolve_virt_slot((_6815 >> 5u))).SampleLevel(_56, float2(mad(mad(asfloat(_6778), bary_j, mad(asfloat(_6721), bary_i, ((_6794 == 0.0f) || _6797) ? 0.0f : _6795)), _6351.x, _6354), mad(mad(asfloat(_6779), bary_j, mad(asfloat(_6722), bary_i, ((_6800 == 0.0f) || _6797) ? 0.0f : _6801)), _6351.y, _6351.w)), ((_6918 & 2147483647u) == 0u) ? asfloat(_6918) : min(_6910, _6915)).w >= asfloat(heap_srv_raw(_6314).Load<uint>(shifted(_6314, (min((_6291 + 84u), 2147483584u) >> 2u) * 4 + 0)))) ? 4294967295u : 0u;
     }
     else
     {
@@ -3546,7 +3546,7 @@ void comp_main()
                         uint _7676 = asuint(_7672.y);
                         float _7678 = asfloat(_7472);
                         float _7679 = _7598 - _7678;
-                        uint _7682 = min(((asuint(asfloat(heap_srv_raw(_7553).Load<uint>(shifted(_7553, (min((_7484 + 12u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT);
+                        uint _7682 = resolve_virt_slot(((asuint(asfloat(heap_srv_raw(_7553).Load<uint>(shifted(_7553, (min((_7484 + 12u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u));
                         uint _7685 = min(0u, 2147483584u) >> 2u;
                         float2 _7692 = asfloat(uint2(heap_srv_raw_nu(_7682).Load<uint>(shifted(_7682, _7685 * 4 + 0)), heap_srv_raw_nu(_7682).Load<uint>(shifted(_7682, (_7685 + 1u) * 4 + 0))));
                         uint _7699 = ((asuint(_7692.x) << 4u) & 2097136u) | 12u;
@@ -3590,7 +3590,7 @@ void comp_main()
                                 uint _7905;
                                 if (_7785)
                                 {
-                                    uint _7788 = min((_7778 >> 5u), TITLE_LIMIT);
+                                    uint _7788 = resolve_virt_slot((_7778 >> 5u));
                                     uint _7795 = asuint(asfloat(heap_srv_raw_nu(_7788).Load<uint>(shifted(_7788, (min(_7781, 2147483584u) >> 2u) * 4 + 0))));
                                     bool _7796 = int(0u) > int(_7795);
                                     uint _7846;
@@ -3695,7 +3695,7 @@ void comp_main()
                                     uint _10163;
                                     if (0u == _7594)
                                     {
-                                        uint _7909 = min((_7778 >> 5u), TITLE_LIMIT);
+                                        uint _7909 = resolve_virt_slot((_7778 >> 5u));
                                         uint _7916 = asuint(asfloat(heap_srv_raw_nu(_7909).Load<uint>(shifted(_7909, (min(_7781, 2147483584u) >> 2u) * 4 + 0))));
                                         float _7924 = float((_7916 >> 20u) & 1023u);
                                         _10155 = asuint(mad(0.00195503421127796173095703125f, float(1023u & _7916), -1.0f));
@@ -3749,7 +3749,7 @@ void comp_main()
                             {
                                 uint _7942 = _7661 << 5u;
                                 uint _7943 = (_7940 + _7674) * _7676;
-                                uint _7952 = asuint(heap_buf_nu(min((_7942 >> 5u), TITLE_LIMIT)).Load(min(_7943, 134217727u)).x);
+                                uint _7952 = asuint(heap_buf_nu(resolve_virt_slot((_7942 >> 5u))).Load(min(_7943, 134217727u)).x);
                                 bool _7953 = 2u == _7594;
                                 uint _8059;
                                 uint _8060;
@@ -3914,7 +3914,7 @@ void comp_main()
                         }
                         else
                         {
-                            uint _8124 = min((_7778 >> 5u), TITLE_LIMIT);
+                            uint _8124 = resolve_virt_slot((_7778 >> 5u));
                             uint _8131 = asuint(asfloat(heap_srv_raw_nu(_8124).Load<uint>(shifted(_8124, (min(_8120, 2147483584u) >> 2u) * 4 + 0))));
                             _8146 = asuint(mad(0.00195503421127796173095703125f, float(1023u & _8131), -1.0f));
                             _8147 = asuint(mad(0.00195503421127796173095703125f, float((_8131 >> 10u) & 1023u), -1.0f));
@@ -3941,7 +3941,7 @@ void comp_main()
                                 uint _8264;
                                 if (_8152)
                                 {
-                                    uint _8155 = min((_7778 >> 5u), TITLE_LIMIT);
+                                    uint _8155 = resolve_virt_slot((_7778 >> 5u));
                                     uint _8162 = asuint(asfloat(heap_srv_raw_nu(_8155).Load<uint>(shifted(_8155, (min(_8150, 2147483584u) >> 2u) * 4 + 0))));
                                     bool _8163 = int(0u) > int(_8162);
                                     uint _8210;
@@ -4035,7 +4035,7 @@ void comp_main()
                                     uint _10135;
                                     if (0u == _7594)
                                     {
-                                        uint _8268 = min((_7778 >> 5u), TITLE_LIMIT);
+                                        uint _8268 = resolve_virt_slot((_7778 >> 5u));
                                         uint _8275 = asuint(asfloat(heap_srv_raw_nu(_8268).Load<uint>(shifted(_8268, (min(_8150, 2147483584u) >> 2u) * 4 + 0))));
                                         float _8283 = float((_8275 >> 20u) & 1023u);
                                         _10129 = asuint(mad(0.00195503421127796173095703125f, float(1023u & _8275), -1.0f));
@@ -4082,7 +4082,7 @@ void comp_main()
                             {
                                 uint _8300 = _7661 << 5u;
                                 uint _8301 = (_8295 + _7674) * _7676;
-                                uint _8310 = asuint(heap_buf_nu(min((_8300 >> 5u), TITLE_LIMIT)).Load(min(_8301, 134217727u)).x);
+                                uint _8310 = asuint(heap_buf_nu(resolve_virt_slot((_8300 >> 5u))).Load(min(_8301, 134217727u)).x);
                                 bool _8311 = 2u == _7594;
                                 uint _8413;
                                 uint _8414;
@@ -4230,7 +4230,7 @@ void comp_main()
                         }
                         else
                         {
-                            uint _8474 = min((_7778 >> 5u), TITLE_LIMIT);
+                            uint _8474 = resolve_virt_slot((_7778 >> 5u));
                             uint _8481 = asuint(asfloat(heap_srv_raw_nu(_8474).Load<uint>(shifted(_8474, (min(_8471, 2147483584u) >> 2u) * 4 + 0))));
                             _8496 = asuint(mad(0.00195503421127796173095703125f, float(1023u & _8481), -1.0f));
                             _8497 = asuint(mad(0.00195503421127796173095703125f, float((_8481 >> 10u) & 1023u), -1.0f));
@@ -4262,7 +4262,7 @@ void comp_main()
                                 uint _8624;
                                 if (_8502)
                                 {
-                                    uint _8505 = min((_7778 >> 5u), TITLE_LIMIT);
+                                    uint _8505 = resolve_virt_slot((_7778 >> 5u));
                                     uint _8512 = asuint(asfloat(heap_srv_raw_nu(_8505).Load<uint>(shifted(_8505, (min(_8500, 2147483584u) >> 2u) * 4 + 0))));
                                     bool _8513 = int(0u) > int(_8512);
                                     uint _8562;
@@ -4378,7 +4378,7 @@ void comp_main()
                                     uint _10110;
                                     if (0u == _7594)
                                     {
-                                        uint _8628 = min((_7778 >> 5u), TITLE_LIMIT);
+                                        uint _8628 = resolve_virt_slot((_7778 >> 5u));
                                         uint _8635 = asuint(asfloat(heap_srv_raw_nu(_8628).Load<uint>(shifted(_8628, (min(_8500, 2147483584u) >> 2u) * 4 + 0))));
                                         float _8642 = float((_8635 >> 10u) & 1023u);
                                         float _8644 = float((_8635 >> 20u) & 1023u);
@@ -4438,7 +4438,7 @@ void comp_main()
                             {
                                 uint _8664 = _8658 << 5u;
                                 uint _8665 = (_8662 + _8659) * _8660;
-                                uint _8674 = asuint(heap_buf_nu(min((_8664 >> 5u), TITLE_LIMIT)).Load(min(_8665, 134217727u)).x);
+                                uint _8674 = asuint(heap_buf_nu(resolve_virt_slot((_8664 >> 5u))).Load(min(_8665, 134217727u)).x);
                                 bool _8675 = 2u == _8657;
                                 uint _8783;
                                 uint _8784;
@@ -4610,7 +4610,7 @@ void comp_main()
                         }
                         else
                         {
-                            uint _8848 = min((_8845 >> 5u), TITLE_LIMIT);
+                            uint _8848 = resolve_virt_slot((_8845 >> 5u));
                             uint _8855 = asuint(asfloat(heap_srv_raw_nu(_8848).Load<uint>(shifted(_8848, (min(_8843, 2147483584u) >> 2u) * 4 + 0))));
                             _8870 = asuint(mad(0.00195503421127796173095703125f, float(1023u & _8855), -1.0f));
                             _8871 = asuint(mad(0.00195503421127796173095703125f, float((_8855 >> 10u) & 1023u), -1.0f));

@@ -67,9 +67,8 @@
 //   shifts with them; table 0 +0x780 is one handle for the load (0x124) and the stores (0x10f4), as the
 //   console's one descriptor s[12:15].
 // - thread 0's clears and sums done by thread 0: by thread t the clear of dword t (t < 800) and the sums of
-//   class t (t < 25), each under thread 0's test, which every thread makes for itself (gid = s6 << 10 through
-//   the same division, compares and count). Each class's sums touch only its own dwords (c * 32 + w for w up
-//   to 15, 800 + c); the dwords and their values are the console's.
+//   class t (t < 25) for every in-range group, even if pixel zero is clipped. Each class's sums touch only
+//   its own dwords (c * 32 + w, 800 + c); pixel eligibility controls the contributions, not initialization.
 // - the barriers' order of all memory (AllMemoryBarrierWithGroupSync): each orders group-shared memory alone.
 //   Every buffer read before a barrier has its value used before it (the word in the mask and the counts'
 //   exchange, the first elements in dwords 800-824), and every buffer write follows the last barrier.
@@ -90,13 +89,10 @@
 // Not established:
 // - The numbering of the threads: the conversion rules let it go for a group of one console wave; this group is 16, and
 //   whether the host's lanes of a wave are always 32 consecutive threads of the group is not shown here.
-// - Thread 0: the console clears and sums only when thread 0 is live; when it is not, the counts of the live
-//   waves stay raw and dwords 800-824 hold what group-shared memory held, here as on the console (whose
-//   contents are not the host's). Thread 0 can be not live while another is only through the x test (x of
-//   s6 << 10 past f17 while a later thread's row wraps to x = 0), which depends on s10 and f17, not read.
+// - For a padded row, thread 0 can be clipped in x while a later thread wraps to live x = 0.
+//   Unlike the original, both passes initialize every in-range group, independent of lane 0's pixel.
 // - The console's v_rcp_iflag_f32 (0x58) is an approximation; here, as in the translation, a division. The
-//   corrections (0x98-0xc4) make the quotient exact for s10 != 0; for s10 == 0 the result is the host's
-//   conversion of +inf.
+//   corrections (0x98-0xc4) make the quotient exact for s10 != 0; skip zero-width grids in both passes.
 // - The typed buffer is the tile list, an R32_UINT view of packed words: read and written as
 //   RWBuffer<uint>, so the bits reach the texel unchanged (a float view of it would convert them).
 // - The strides of table 1 +0x40 and +0x20 (100, 8) are the translation's, not read in the listing (they are
@@ -141,7 +137,7 @@ void divide(uint n, uint d, out uint q, out uint r)
 
 [numthreads(1024, 1, 1)]
 [WaveSize(32)]
-void main(uint3 group_id : SV_GroupID)
+void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
 {
     uint4 u = ud[1u];
     uint table0 = u.x;
@@ -149,7 +145,7 @@ void main(uint3 group_id : SV_GroupID)
     uint group = group_id.x + u.z;              // s6
 
     // The translation's numbering of the console's threads: host wave by host wave, in the order they come.
-    lds[928u] = 0u;
+    if (index == 0u) lds[928u] = 0u;
     GroupMemoryBarrierWithGroupSync();
     uint first;
     InterlockedAdd(lds[928u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, first);
@@ -168,6 +164,7 @@ void main(uint3 group_id : SV_GroupID)
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
     uint width = k.z;
+    if (width == 0u || (group << 10u) >= count) return;
     // 0x38: table 0 +0x780, the typed buffer read at 0x124 and written at 0x10f4.
     RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
@@ -177,7 +174,7 @@ void main(uint3 group_id : SV_GroupID)
     // 0x80, 0xa4, 0xdc-0xf8: table 1 +0x0, the floats at bytes 68 and 72.
     uint se = list_word(table1, 0u);
     bool se_heap = (se >> 31u) != 0u;
-    uint ss = se_heap ? (se << 4u) : view_shift(se);
+    uint ss = se_heap ? ((se << 4u) | ((se >> 26u) & 12u)) : view_shift(se);
     ByteAddressBuffer sv = ResourceDescriptorHeap[min(se_heap ? HEAP_VIEW_SLOT : se, NULL_SLOT)];
     float edge_x = asfloat(sv.Load(min(68u + ss, MAX_BYTE)));
     float edge_y = asfloat(sv.Load(min(72u + ss, MAX_BYTE)));
@@ -193,12 +190,6 @@ void main(uint3 group_id : SV_GroupID)
         word = words[min((count << 1u) + gid, MAX_ELEMENT)];
         live = true;
     }
-
-    // Thread 0's test (0xfc-0x130 for gid = s6 << 10), which every thread makes for itself: thread 0 alone
-    // clears the counts (0x28c-0xf2c) and makes their sums (0xfc0-0x1050), and only when it is live.
-    uint x0, y0;
-    divide(group << 10u, width, y0, x0);
-    bool live0 = edge_x > float(x0 << 4u) && edge_y > float(y0 << 4u) && (group << 10u) < count;
 
     // 0x138-0x280: its classes, at most two, as a mask.
     uint mask = 0u;
@@ -243,8 +234,8 @@ void main(uint3 group_id : SV_GroupID)
     if (lane == 0u)
         xch[host_wave * 26u + 25u] = (live_lanes != 0u) ? 1u : 0u;
 
-    // 0x28c-0xf2c: the counts cleared, dwords 0 to 799, when thread 0 is live.
-    if (live0 && t < 800u)
+    // 0x28c-0xf2c: clear the counts even if the first tile is padding.
+    if (t < 800u)
         lds[t] = 0u;
     GroupMemoryBarrierWithGroupSync();          // 0xf34
 
@@ -260,10 +251,10 @@ void main(uint3 group_id : SV_GroupID)
     }
     GroupMemoryBarrierWithGroupSync();          // 0xfbc
 
-    // 0xfc0-0x1050, when thread 0 is live, class c by thread c: the counts made exclusive sums over the 16
+    // 0xfc0-0x1050, class c by thread c: the counts made exclusive sums over the 16
     // waves (0xffc), and the group's first element, the dword at element s6, byte 4 c of table 1 +0x40 (its
     // stride 100; descriptor 0xfc8, load 0x1038).
-    if (live0 && t < 25u)
+    if (t < 25u)
     {
         uint c = t;
         uint sum = 0u;

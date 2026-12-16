@@ -59,7 +59,7 @@ void main(PSInput input)
 
     // A +0x740 (1856 B): bindless texture slot at byte offset raw_idx
     uint tex_word = load_raw_dword(tableA, 1856u, raw_idx);
-    uint tex_slot = min(tex_word & 0x07ffffffu, TITLE_LIMIT);
+    uint tex_slot = resolve_virt_slot(tex_word & 0x07ffffffu);
 
     // B +0x20 (32 B): alpha scale at byte 0; A +0x400 (1024 B): alpha threshold at byte 16
     float alpha_scale = asfloat(load_raw_dword(tableB, 32u, 0u));

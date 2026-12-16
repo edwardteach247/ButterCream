@@ -2594,11 +2594,11 @@ void comp_main()
                                 float _3944 = asfloat(_3909) - _3937;
                                 float _3945 = asfloat(_3911) - _3938;
                                 float _3946 = asfloat(_3912) - _3938;
-                                _3954 = asuint(heap_Texture2D_float4(min(min((_3811 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_3892), asfloat(_3900)), float2(_3943, _3945), float2(_3944, _3946)).w);
+                                _3954 = asuint(heap_Texture2D_float4(min(resolve_virt_slot((_3811 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_3892), asfloat(_3900)), float2(_3943, _3945), float2(_3944, _3946)).w);
                             }
                             else
                             {
-                                _3954 = _3664 ? asuint(heap_Texture2D_float4(min(min((_3811 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_3892), asfloat(_3900)), asfloat(_3795)).w) : _3233;
+                                _3954 = _3664 ? asuint(heap_Texture2D_float4(min(resolve_virt_slot((_3811 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_3892), asfloat(_3900)), asfloat(_3795)).w) : _3233;
                             }
                             uint _3955 = _3664 ? 4294967295u : _3837;
                             uint _3956 = _3664 ? 4294967295u : _3849;
@@ -2636,11 +2636,11 @@ void comp_main()
                                 float _4078 = asfloat(_4044) - _4071;
                                 float _4079 = asfloat(_4046) - _4072;
                                 float _4080 = asfloat(_4047) - _4072;
-                                _4088 = asuint(heap_Texture2D_float4(min(min((_3811 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4030), asfloat(_4037)), float2(_4077, _4079), float2(_4078, _4080)).w);
+                                _4088 = asuint(heap_Texture2D_float4(min(resolve_virt_slot((_3811 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4030), asfloat(_4037)), float2(_4077, _4079), float2(_4078, _4080)).w);
                             }
                             else
                             {
-                                _4088 = _3664 ? asuint(heap_Texture2D_float4(min(min((_3811 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4030), asfloat(_4037)), asfloat(_3795)).w) : _3982;
+                                _4088 = _3664 ? asuint(heap_Texture2D_float4(min(resolve_virt_slot((_3811 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4030), asfloat(_4037)), asfloat(_3795)).w) : _3982;
                             }
                             float _4089 = asfloat(_3766);
                             uint _4096 = _3664 ? asuint(clamp(((_3766 & 2147483647u) == 0u) ? _4089 : max(_4089, _4089), 0.0f, 1.0f)) : _3648;
@@ -2732,7 +2732,7 @@ void comp_main()
                                 float _4291 = asfloat(QuadReadLaneAt(_4232, 2u)) - _4284;
                                 float _4292 = asfloat(QuadReadLaneAt(_4240, 1u)) - _4285;
                                 float _4293 = asfloat(QuadReadLaneAt(_4240, 2u)) - _4285;
-                                float4 _4295 = heap_Texture2D_float4(min(min((_4151 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4232), asfloat(_4240)), float2(_4290, _4292), float2(_4291, _4293));
+                                float4 _4295 = heap_Texture2D_float4(min(resolve_virt_slot((_4151 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4232), asfloat(_4240)), float2(_4290, _4292), float2(_4291, _4293));
                                 _4307 = asuint(_4295.x);
                                 _4308 = asuint(_4295.y);
                                 _4309 = asuint(_4295.z);
@@ -2740,7 +2740,7 @@ void comp_main()
                             }
                             else
                             {
-                                float4 _4252 = heap_Texture2D_float4(min(min((_4151 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4232), asfloat(_4240)), asfloat(_3795));
+                                float4 _4252 = heap_Texture2D_float4(min(resolve_virt_slot((_4151 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4232), asfloat(_4240)), asfloat(_3795));
                                 _4307 = _3664 ? asuint(_4252.x) : _4177;
                                 _4308 = _3664 ? asuint(_4252.y) : _4189;
                                 _4309 = _3664 ? asuint(_4252.z) : _4122;
@@ -2781,7 +2781,7 @@ void comp_main()
                                 float _4446 = asfloat(QuadReadLaneAt(_4389, 2u)) - _4439;
                                 float _4447 = asfloat(QuadReadLaneAt(_4396, 1u)) - _4440;
                                 float _4448 = asfloat(QuadReadLaneAt(_4396, 2u)) - _4440;
-                                float4 _4450 = heap_Texture2D_float4(min(min((_4151 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4389), asfloat(_4396)), float2(_4445, _4447), float2(_4446, _4448));
+                                float4 _4450 = heap_Texture2D_float4(min(resolve_virt_slot((_4151 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4389), asfloat(_4396)), float2(_4445, _4447), float2(_4446, _4448));
                                 _4462 = asuint(_4450.x);
                                 _4463 = asuint(_4450.y);
                                 _4464 = asuint(_4450.z);
@@ -2789,7 +2789,7 @@ void comp_main()
                             }
                             else
                             {
-                                float4 _4407 = heap_Texture2D_float4(min(min((_4151 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4389), asfloat(_4396)), asfloat(_3795));
+                                float4 _4407 = heap_Texture2D_float4(min(resolve_virt_slot((_4151 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4389), asfloat(_4396)), asfloat(_3795));
                                 _4462 = _3664 ? asuint(_4407.x) : _3238;
                                 _4463 = _3664 ? asuint(_4407.y) : _3636;
                                 _4464 = _3664 ? asuint(_4407.z) : _3637;
@@ -2871,14 +2871,14 @@ void comp_main()
                                     float _4685 = asfloat(QuadReadLaneAt(_4630, 2u)) - _4678;
                                     float _4686 = asfloat(QuadReadLaneAt(_4638, 1u)) - _4679;
                                     float _4687 = asfloat(QuadReadLaneAt(_4638, 2u)) - _4679;
-                                    float4 _4689 = heap_Texture2D_float4(min(min((_4555 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4630), asfloat(_4638)), float2(_4684, _4686), float2(_4685, _4687));
+                                    float4 _4689 = heap_Texture2D_float4(min(resolve_virt_slot((_4555 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4630), asfloat(_4638)), float2(_4684, _4686), float2(_4685, _4687));
                                     _4699 = asuint(_4689.x);
                                     _4700 = asuint(_4689.y);
                                     _4701 = asuint(_4689.z);
                                 }
                                 else
                                 {
-                                    float4 _4649 = heap_Texture2D_float4(min(min((_4555 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4630), asfloat(_4638)), asfloat(_3795));
+                                    float4 _4649 = heap_Texture2D_float4(min(resolve_virt_slot((_4555 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4630), asfloat(_4638)), asfloat(_3795));
                                     _4699 = _3664 ? asuint(_4649.x) : _4577;
                                     _4700 = _3664 ? asuint(_4649.y) : _4589;
                                     _4701 = _3664 ? asuint(_4649.z) : _3626;
@@ -2913,14 +2913,14 @@ void comp_main()
                                     float _4827 = asfloat(QuadReadLaneAt(_4773, 2u)) - _4820;
                                     float _4828 = asfloat(QuadReadLaneAt(_4780, 1u)) - _4821;
                                     float _4829 = asfloat(QuadReadLaneAt(_4780, 2u)) - _4821;
-                                    float4 _4831 = heap_Texture2D_float4(min(min((_4555 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4773), asfloat(_4780)), float2(_4826, _4828), float2(_4827, _4829));
+                                    float4 _4831 = heap_Texture2D_float4(min(resolve_virt_slot((_4555 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(asfloat(_4773), asfloat(_4780)), float2(_4826, _4828), float2(_4827, _4829));
                                     _4841 = asuint(_4831.x);
                                     _4842 = asuint(_4831.y);
                                     _4843 = asuint(_4831.z);
                                 }
                                 else
                                 {
-                                    float4 _4791 = heap_Texture2D_float4(min(min((_4555 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4773), asfloat(_4780)), asfloat(_3795));
+                                    float4 _4791 = heap_Texture2D_float4(min(resolve_virt_slot((_4555 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(asfloat(_4773), asfloat(_4780)), asfloat(_3795));
                                     _4841 = _3664 ? asuint(_4791.x) : _4725;
                                     _4842 = _3664 ? asuint(_4791.y) : _4737;
                                     _4843 = _3664 ? asuint(_4791.z) : _4464;
@@ -3534,7 +3534,7 @@ void comp_main()
                                     uint _6762;
                                     if (_192)
                                     {
-                                        float4 _6755 = heap_Texture2D_float4(min(min((_6653 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(_6704, _6710), asfloat(_3795));
+                                        float4 _6755 = heap_Texture2D_float4(min(resolve_virt_slot((_6653 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(_6704, _6710), asfloat(_3795));
                                         _6761 = asuint(_6755.x);
                                         _6762 = asuint(_6755.y);
                                     }
@@ -3547,7 +3547,7 @@ void comp_main()
                                         float _6735 = asfloat(QuadReadLaneAt(_6705, 2u)) - _6728;
                                         float _6736 = asfloat(QuadReadLaneAt(_6711, 1u)) - _6729;
                                         float _6737 = asfloat(QuadReadLaneAt(_6711, 2u)) - _6729;
-                                        float4 _6739 = heap_Texture2D_float4(min(min((_6653 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(_6704, _6710), float2(_6734, _6736), float2(_6735, _6737));
+                                        float4 _6739 = heap_Texture2D_float4(min(resolve_virt_slot((_6653 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(_6704, _6710), float2(_6734, _6736), float2(_6735, _6737));
                                         _6761 = asuint(_6739.x);
                                         _6762 = asuint(_6739.y);
                                     }
@@ -3570,7 +3570,7 @@ void comp_main()
                                     uint _6867;
                                     if (_192)
                                     {
-                                        float4 _6860 = heap_Texture2D_float4(min(min((_6653 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(_6810, _6815), asfloat(_3795));
+                                        float4 _6860 = heap_Texture2D_float4(min(resolve_virt_slot((_6653 >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(_6810, _6815), asfloat(_3795));
                                         _6866 = asuint(_6860.x);
                                         _6867 = asuint(_6860.y);
                                     }
@@ -3583,7 +3583,7 @@ void comp_main()
                                         float _6840 = asfloat(QuadReadLaneAt(_6811, 2u)) - _6833;
                                         float _6841 = asfloat(QuadReadLaneAt(_6816, 1u)) - _6834;
                                         float _6842 = asfloat(QuadReadLaneAt(_6816, 2u)) - _6834;
-                                        float4 _6844 = heap_Texture2D_float4(min(min((_6653 >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleGrad(_57, float2(_6810, _6815), float2(_6839, _6841), float2(_6840, _6842));
+                                        float4 _6844 = heap_Texture2D_float4(min(resolve_virt_slot((_6653 >> 5u)), NULL_SLOT)).SampleGrad(_57, float2(_6810, _6815), float2(_6839, _6841), float2(_6840, _6842));
                                         _6866 = asuint(_6844.x);
                                         _6867 = asuint(_6844.y);
                                     }
@@ -5796,7 +5796,7 @@ void comp_main()
                                                             bool _12171 = _12166 == 0.0f;
                                                             float _12174 = _12164 * _12166;
                                                             float _12178 = (-0.0f) - asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_12127 < _11682) ? _11977 : _12127), 2147483584u) >> 2u) * 4 + 0));
-                                                            _12194 = asuint(heap_Texture2D_float4(min(min(((asuint(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_12110 < _11682) ? _11978 : _12110), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleCmpLevelZero(_58, float2(mad(_12169, -0.5f, 0.5f), mad(_12174, 0.5f, 0.5f)), mad(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_12119 < _11682) ? _11979 : _12119), 2147483584u) >> 2u) * 4 + 0)), _12168, _12178)).xxxx.x);
+                                                            _12194 = asuint(heap_Texture2D_float4(min(resolve_virt_slot(((asuint(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_12110 < _11682) ? _11978 : _12110), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u)), NULL_SLOT)).SampleCmpLevelZero(_58, float2(mad(_12169, -0.5f, 0.5f), mad(_12174, 0.5f, 0.5f)), mad(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_12119 < _11682) ? _11979 : _12119), 2147483584u) >> 2u) * 4 + 0)), _12168, _12178)).xxxx.x);
                                                         }
                                                         else
                                                         {
@@ -5877,7 +5877,7 @@ void comp_main()
                                                             float _11947 = (-0.0f) - _11915;
                                                             float _11951 = (-0.0f) - asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_11890 < _11682) ? _11707 : _11890), 2147483584u) >> 2u) * 4 + 0));
                                                             float _11955 = 1.0f / abs(_11940);
-                                                            _12194 = asuint(heap_Texture2DArray_float4(min(min(((asuint(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_11865 < _11682) ? _11842 : _11865), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleCmpLevelZero(_58, float3(mad(_11955, _11928 ? (_11930 ? _11941 : _11920) : (_11929 ? _11920 : (_11932 ? _11910 : _11942)), 0.5f), mad(_11955, _11928 ? _11947 : (_11929 ? (_11931 ? _11942 : _11910) : _11947), 0.5f), float(uint(_11928 ? (_11930 ? 5.0f : 4.0f) : (_11929 ? (_11931 ? 3.0f : 2.0f) : float(_11932))) >> (((_11691 >> 6u) & 1u) & 31u))), mad(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_11882 < _11682) ? _11877 : _11882), 2147483584u) >> 2u) * 4 + 0)), _11922, _11951)).xxxx.x);
+                                                            _12194 = asuint(heap_Texture2DArray_float4(min(resolve_virt_slot(((asuint(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_11865 < _11682) ? _11842 : _11865), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u)), NULL_SLOT)).SampleCmpLevelZero(_58, float3(mad(_11955, _11928 ? (_11930 ? _11941 : _11920) : (_11929 ? _11920 : (_11932 ? _11910 : _11942)), 0.5f), mad(_11955, _11928 ? _11947 : (_11929 ? (_11931 ? _11942 : _11910) : _11947), 0.5f), float(uint(_11928 ? (_11930 ? 5.0f : 4.0f) : (_11929 ? (_11931 ? 3.0f : 2.0f) : float(_11932))) >> (((_11691 >> 6u) & 1u) & 31u))), mad(asfloat(heap_ByteAddressBuffer(_11672).Load<uint>((min(((_11882 < _11682) ? _11877 : _11882), 2147483584u) >> 2u) * 4 + 0)), _11922, _11951)).xxxx.x);
                                                         }
                                                         float _12196 = (-1.0f) + asfloat(_12194);
                                                         uint _12197 = _11255 + 96u;
@@ -6196,7 +6196,7 @@ void comp_main()
                                                                     bool _15016 = _15013 == 0.0f;
                                                                     float _15019 = _15008 * _15013;
                                                                     float _15023 = (-0.0f) - mad(spvUnpackHalf2x16(_12383 >> 16u).x, 0.5f, 0.0f);
-                                                                    float4 _15033 = heap_Texture2D_float4(min(min(((_12366 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_59, float2(mad(mad(spvUnpackHalf2x16(_12383).x, 0.5f, 0.0f), _15019, 0.5f), mad(_15023, _15014, 0.5f)), 0.0f);
+                                                                    float4 _15033 = heap_Texture2D_float4(min(resolve_virt_slot(((_12366 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_59, float2(mad(mad(spvUnpackHalf2x16(_12383).x, 0.5f, 0.0f), _15019, 0.5f), mad(_15023, _15014, 0.5f)), 0.0f);
                                                                     _15041 = asuint(_15033.x);
                                                                     _15042 = asuint(_15033.y);
                                                                     _15043 = asuint(_15033.z);
@@ -6239,7 +6239,7 @@ void comp_main()
                                                                     float _15065 = clamp(mad(spvUnpackHalf2x16(_12316).x, _14757, 0.0f), 0.0f, 1.0f);
                                                                     float _15072 = _12407 * _15065;
                                                                     float _15078 = (-0.0f) - mad(mad(_15058, _11485, mad(_15052, _11486, _15055)), spvUnpackHalf2x16(_12416).x, 0.0f);
-                                                                    float4 _15087 = heap_Texture2D_float4(min(min(((_12372 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(mad(mad(mad(_15058, _11520, mad(_15052, _11512, _15053)), spvUnpackHalf2x16(_12393).x, 0.0f), _15061, _12411), mad(_15078, _15061, _12415)), _15072);
+                                                                    float4 _15087 = heap_Texture2D_float4(min(resolve_virt_slot(((_12372 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(mad(mad(mad(_15058, _11520, mad(_15052, _11512, _15053)), spvUnpackHalf2x16(_12393).x, 0.0f), _15061, _12411), mad(_15078, _15061, _12415)), _15072);
                                                                     _19739 = _11455;
                                                                     _19744 = _14814;
                                                                     _19749 = _14841;
@@ -6755,7 +6755,7 @@ void comp_main()
                                                                                 float _14482 = 1.0f / _14475;
                                                                                 float _14483 = _14482 * 0.5f;
                                                                                 float _14492 = (-0.0f) - mad(mad(_14053, spvUnpackHalf2x16(_12316).x, 0.0f), spvUnpackHalf2x16(_12383 >> 16u).x, 0.0f);
-                                                                                float4 _14501 = heap_Texture2D_float4(min(min(((_12366 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_56, float2(mad(mad(mad(_14032, spvUnpackHalf2x16(_12368).x, 0.0f), spvUnpackHalf2x16(_12383).x, 0.0f), _14483, 0.5f), mad(_14492, _14483, 0.5f)), 0.0f);
+                                                                                float4 _14501 = heap_Texture2D_float4(min(resolve_virt_slot(((_12366 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_56, float2(mad(mad(mad(_14032, spvUnpackHalf2x16(_12368).x, 0.0f), spvUnpackHalf2x16(_12383).x, 0.0f), _14483, 0.5f), mad(_14492, _14483, 0.5f)), 0.0f);
                                                                                 _14509 = asuint(_14501.x);
                                                                                 _14510 = asuint(_14501.y);
                                                                                 _14511 = asuint(_14501.z);
@@ -6792,7 +6792,7 @@ void comp_main()
                                                                                 float _14533 = clamp(_14528, 0.0f, 1.0f);
                                                                                 float _14535 = (-0.0f) - mad(_14053, spvUnpackHalf2x16(_12416).x, 0.0f);
                                                                                 float _14537 = _12407 * _14533;
-                                                                                float4 _14549 = heap_Texture2D_float4(min(min(((_12372 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_57, float2(mad(mad(_14032, spvUnpackHalf2x16(_12393).x, 0.0f), _14524, _12411), mad(_14535, _14524, _12415)), _14537);
+                                                                                float4 _14549 = heap_Texture2D_float4(min(resolve_virt_slot(((_12372 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_57, float2(mad(mad(_14032, spvUnpackHalf2x16(_12393).x, 0.0f), _14524, _12411), mad(_14535, _14524, _12415)), _14537);
                                                                                 _19830 = _14188;
                                                                                 _19831 = _14253;
                                                                                 _19832 = _14270;
@@ -7113,7 +7113,7 @@ void comp_main()
                                                                             bool _13528 = _13523 == 3u;
                                                                             bool _13530 = _13523 == 4u;
                                                                             bool _13532 = _13523 == 5u;
-                                                                            float4 _13544 = heap_TextureCube_float4(min(min(((_12366 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_56, float3(_13532 ? _13521 : (_13530 ? _13518 : (_13528 ? _13518 : (_13526 ? _13518 : (_13524 ? (-1.0f) : 1.0f)))), _13532 ? _13522 : (_13530 ? _13522 : (_13528 ? (-1.0f) : (_13526 ? 1.0f : _13522))), _13532 ? (-1.0f) : (_13530 ? 1.0f : (_13528 ? _13522 : (_13526 ? _13520 : (_13524 ? _13518 : _13521))))), 0.0f);
+                                                                            float4 _13544 = heap_TextureCube_float4(min(resolve_virt_slot(((_12366 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_56, float3(_13532 ? _13521 : (_13530 ? _13518 : (_13528 ? _13518 : (_13526 ? _13518 : (_13524 ? (-1.0f) : 1.0f)))), _13532 ? _13522 : (_13530 ? _13522 : (_13528 ? (-1.0f) : (_13526 ? 1.0f : _13522))), _13532 ? (-1.0f) : (_13530 ? 1.0f : (_13528 ? _13522 : (_13526 ? _13520 : (_13524 ? _13518 : _13521))))), 0.0f);
                                                                             _13552 = asuint(_13544.x);
                                                                             _13553 = asuint(_13544.y);
                                                                             _13554 = asuint(_13544.z);
@@ -7174,7 +7174,7 @@ void comp_main()
                                                                             bool _13608 = _13603 == 3u;
                                                                             bool _13610 = _13603 == 4u;
                                                                             bool _13612 = _13603 == 5u;
-                                                                            float4 _13624 = heap_TextureCube_float4(min(min(((_12372 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_60, float3(_13612 ? _13601 : (_13610 ? _13598 : (_13608 ? _13598 : (_13606 ? _13598 : (_13604 ? (-1.0f) : 1.0f)))), _13612 ? _13602 : (_13610 ? _13602 : (_13608 ? (-1.0f) : (_13606 ? 1.0f : _13602))), _13612 ? (-1.0f) : (_13610 ? 1.0f : (_13608 ? _13602 : (_13606 ? _13600 : (_13604 ? _13598 : _13601))))), mad(40.0f, _12262, 0.0f));
+                                                                            float4 _13624 = heap_TextureCube_float4(min(resolve_virt_slot(((_12372 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_60, float3(_13612 ? _13601 : (_13610 ? _13598 : (_13608 ? _13598 : (_13606 ? _13598 : (_13604 ? (-1.0f) : 1.0f)))), _13612 ? _13602 : (_13610 ? _13602 : (_13608 ? (-1.0f) : (_13606 ? 1.0f : _13602))), _13612 ? (-1.0f) : (_13610 ? 1.0f : (_13608 ? _13602 : (_13606 ? _13600 : (_13604 ? _13598 : _13601))))), mad(40.0f, _12262, 0.0f));
                                                                             _19736 = _13178;
                                                                             _19741 = _13276;
                                                                             _19746 = _13288;
@@ -7392,7 +7392,7 @@ void comp_main()
                                                                         bool _13026 = _13021 == 3u;
                                                                         bool _13028 = _13021 == 4u;
                                                                         bool _13030 = _13021 == 5u;
-                                                                        float4 _13042 = heap_TextureCube_float4(min(min(((_12366 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_56, float3(_13030 ? _13019 : (_13028 ? _13016 : (_13026 ? _13016 : (_13024 ? _13016 : (_13022 ? (-1.0f) : 1.0f)))), _13030 ? _13020 : (_13028 ? _13020 : (_13026 ? (-1.0f) : (_13024 ? 1.0f : _13020))), _13030 ? (-1.0f) : (_13028 ? 1.0f : (_13026 ? _13020 : (_13024 ? _13018 : (_13022 ? _13016 : _13019))))), 0.0f);
+                                                                        float4 _13042 = heap_TextureCube_float4(min(resolve_virt_slot(((_12366 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_56, float3(_13030 ? _13019 : (_13028 ? _13016 : (_13026 ? _13016 : (_13024 ? _13016 : (_13022 ? (-1.0f) : 1.0f)))), _13030 ? _13020 : (_13028 ? _13020 : (_13026 ? (-1.0f) : (_13024 ? 1.0f : _13020))), _13030 ? (-1.0f) : (_13028 ? 1.0f : (_13026 ? _13020 : (_13024 ? _13018 : (_13022 ? _13016 : _13019))))), 0.0f);
                                                                         _13050 = asuint(_13042.x);
                                                                         _13051 = asuint(_13042.y);
                                                                         _13052 = asuint(_13042.z);
@@ -7453,7 +7453,7 @@ void comp_main()
                                                                         bool _13107 = _13102 == 3u;
                                                                         bool _13109 = _13102 == 4u;
                                                                         bool _13111 = _13102 == 5u;
-                                                                        float4 _13123 = heap_TextureCube_float4(min(min(((_12372 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_60, float3(_13111 ? _13100 : (_13109 ? _13097 : (_13107 ? _13097 : (_13105 ? _13097 : (_13103 ? (-1.0f) : 1.0f)))), _13111 ? _13101 : (_13109 ? _13101 : (_13107 ? (-1.0f) : (_13105 ? 1.0f : _13101))), _13111 ? (-1.0f) : (_13109 ? 1.0f : (_13107 ? _13101 : (_13105 ? _13099 : (_13103 ? _13097 : _13100))))), mad(40.0f, _12262, 0.0f));
+                                                                        float4 _13123 = heap_TextureCube_float4(min(resolve_virt_slot(((_12372 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_60, float3(_13111 ? _13100 : (_13109 ? _13097 : (_13107 ? _13097 : (_13105 ? _13097 : (_13103 ? (-1.0f) : 1.0f)))), _13111 ? _13101 : (_13109 ? _13101 : (_13107 ? (-1.0f) : (_13105 ? 1.0f : _13101))), _13111 ? (-1.0f) : (_13109 ? 1.0f : (_13107 ? _13101 : (_13105 ? _13099 : (_13103 ? _13097 : _13100))))), mad(40.0f, _12262, 0.0f));
                                                                         _19735 = _11455;
                                                                         _19740 = _12850;
                                                                         _19745 = _12861;
@@ -7717,7 +7717,7 @@ void comp_main()
                                                                     float _12667 = _12658 * _12659;
                                                                     bool _12669 = _12659 == 0.0f;
                                                                     float _12672 = _12657 * _12659;
-                                                                    float4 _12685 = heap_Texture2D_float4(min(min(((_12366 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_59, float2(mad(mad(spvUnpackHalf2x16(_12383).x, 0.5f, 0.0f), _12672, 0.5f), mad(mad(spvUnpackHalf2x16(_12383 >> 16u).x, 0.5f, 0.0f), _12667, 0.5f)), 0.0f);
+                                                                    float4 _12685 = heap_Texture2D_float4(min(resolve_virt_slot(((_12366 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_59, float2(mad(mad(spvUnpackHalf2x16(_12383).x, 0.5f, 0.0f), _12672, 0.5f), mad(mad(spvUnpackHalf2x16(_12383 >> 16u).x, 0.5f, 0.0f), _12667, 0.5f)), 0.0f);
                                                                     _12693 = asuint(_12685.x);
                                                                     _12694 = asuint(_12685.y);
                                                                     _12695 = asuint(_12685.z);
@@ -7794,7 +7794,7 @@ void comp_main()
                                                                     bool _12751 = _12746 == 3u;
                                                                     bool _12753 = _12746 == 4u;
                                                                     bool _12755 = _12746 == 5u;
-                                                                    float4 _12768 = heap_TextureCube_float4(min(min(((_12366 << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT)).SampleLevel(_56, float3(_12755 ? _12744 : (_12753 ? _12741 : (_12751 ? _12741 : (_12749 ? _12741 : (_12747 ? (-1.0f) : 1.0f)))), _12755 ? _12745 : (_12753 ? _12745 : (_12751 ? (-1.0f) : (_12749 ? 1.0f : _12745))), _12755 ? (-1.0f) : (_12753 ? 1.0f : (_12751 ? _12745 : (_12749 ? _12743 : (_12747 ? _12741 : _12744))))), 0.0f);
+                                                                    float4 _12768 = heap_TextureCube_float4(min(resolve_virt_slot(((_12366 << 5u) >> 5u)), NULL_SLOT)).SampleLevel(_56, float3(_12755 ? _12744 : (_12753 ? _12741 : (_12751 ? _12741 : (_12749 ? _12741 : (_12747 ? (-1.0f) : 1.0f)))), _12755 ? _12745 : (_12753 ? _12745 : (_12751 ? (-1.0f) : (_12749 ? 1.0f : _12745))), _12755 ? (-1.0f) : (_12753 ? 1.0f : (_12751 ? _12745 : (_12749 ? _12743 : (_12747 ? _12741 : _12744))))), 0.0f);
                                                                     _19697 = _11455;
                                                                     _19699 = _12482;
                                                                     _19701 = _12483;

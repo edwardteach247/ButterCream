@@ -251,7 +251,7 @@ void main(
     [branch]
     if ((meshletParam & 0x10000000u) != 0u)
     {
-        uint listSlot = min(meshletParam & 1023u, VIEW_TITLE_LIMIT);
+        uint listSlot = resolve_virt_slot(meshletParam & 1023u);
         uint listIdx  = ((meshletParam >> 6u) & 2097136u) + gid;
         Buffer<float4> indBuf = ResourceDescriptorHeap[listSlot];
         meshletIdx = WaveReadLaneFirst(asuint(indBuf.Load(listIdx).x)) & 65535u;

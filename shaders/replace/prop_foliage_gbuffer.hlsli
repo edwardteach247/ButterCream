@@ -72,7 +72,7 @@ uint raw_off(uint base_off, uint off)
 
 uint title_slot(uint idx)
 {
-    return min(idx & 0x07ffffffu, TITLE_VIEW_LIMIT);
+    return resolve_virt_slot(idx & 0x07ffffffu);
 }
 
 float3 safe_normalize(float3 v)
@@ -294,26 +294,32 @@ PSOutput main(PSInput inp)
 
                         uint dimsPacked = dMin.x;
                         float3 bMin = asfloat(dMin.yzw);
+                        float3 d = relPos - float3(r0.w, r1.w, r2.w);
+                        float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
+
+                        // Exact AABB outer reject before division/sqrt: if outside by > maxDist on any axis, SDF > maxDist.
+                        if (any(local < (bMin - maxDist)) || any(local > (bMax + maxDist)))
+                        {
+                            continue;
+                        }
+
                         uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
                         float3 fDims = float3(dims);
                         float3 extent = bMax - bMin;
-                        float3 voxelSize = extent * rcp(fDims);
                         float3 invVoxelSize = fDims * rcp(extent);
-
-                        float3 d = relPos - float3(r0.w, r1.w, r2.w);
-                        float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
                         float3 gridPos = (local - bMin) * invVoxelSize;
 
                         float sdf;
                         if (all(gridPos >= 0.0f) && all(gridPos < fDims))
                         {
+                            float3 voxelSize = extent * rcp(fDims);
                             float3 edgeDist = min(fDims - gridPos, gridPos) * voxelSize;
                             sdf = -min(edgeDist.x, min(edgeDist.y, edgeDist.z));
                         }
                         else
                         {
-                            float3 delta = (gridPos - clamp(gridPos, 0.0f, fDims)) * voxelSize;
-                            sdf = length(delta);
+                            float3 clamped = clamp(local, bMin, bMax);
+                            sdf = length(local - clamped);
                         }
 
                         if (sdf <= maxDist)
