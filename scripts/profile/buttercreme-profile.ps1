@@ -43,6 +43,7 @@ param(
     [string]$PixCapture = "timing",
     [ValidateSet("assess", "assess_ext", "tbp", "hotspots", "pipeline_util", "inst_access", "data_access", "cpi", "branch")]
     [string]$UProfConfig = "assess",
+    [int]$UProfCutoff = 100,
     [ValidateSet("CPU+GPU", "CPU", "CPU+GPU+Disk", "Light")]
     [string]$EtwProfile = "CPU+GPU",
     [switch]$NgfxUi,
@@ -1250,8 +1251,8 @@ public static class LarpWinShowBg {
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
         $sessionDir = Get-ChildItem -LiteralPath $uprofOut -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
         if ($sessionDir) {
-            Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName)..."
-            & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff 100 --report-output $uprofOut 2>&1 | Out-Null
+            Write-Host "[buttercreme-profile] Generating AMD uProf CSV report from $($sessionDir.FullName) (cutoff=$UProfCutoff)..."
+            & $inv.Tools.uprof report --input-dir $sessionDir.FullName --symbol-path $binDir --show-percentage --cutoff $UProfCutoff --report-output $uprofOut 2>&1 | Out-Null
             $uprofCsv = Get-ChildItem -LiteralPath $uprofOut -Recurse -Filter "*.csv" -ErrorAction SilentlyContinue | Sort-Object Length -Descending | Select-Object -First 1
             if ($uprofCsv) {
                 Invoke-Analyzer @("--title", "AMD uProf $UProfConfig Profile ($Mode / $Label)", "--uprof-csv", $uprofCsv.FullName, "--out", $summaryMd)
@@ -1305,7 +1306,17 @@ public static class LarpWinShowBg {
             }
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = "Continue"
-            & $inv.Tools.ngfx @ngfxArgs 2>&1 | Tee-Object -FilePath $stderrLog
+            $ngfxHostDir = Split-Path -Parent $inv.Tools.ngfx
+            $oldQtPlugin = $env:QT_PLUGIN_PATH
+            $oldQtPlatform = $env:QT_QPA_PLATFORM_PLUGIN_PATH
+            $env:QT_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins"
+            $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins\platforms"
+            try {
+                & $inv.Tools.ngfx @ngfxArgs 2>&1 | Tee-Object -FilePath $stderrLog
+            } finally {
+                $env:QT_PLUGIN_PATH = $oldQtPlugin
+                $env:QT_QPA_PLATFORM_PLUGIN_PATH = $oldQtPlatform
+            }
             $ErrorActionPreference = $oldEap
             Write-Host "[buttercreme-profile] GPU Trace captures saved under $runDir (open in $($inv.Tools.ngfx_ui))." -ForegroundColor Green
         }

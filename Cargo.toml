@@ -25,6 +25,7 @@ larp-simd = { path = "crates/larp-simd" }
 larp-deflate = { path = "crates/larp-deflate" }
 larp-opus = { path = "crates/larp-opus" }
 larp-recomp = { path = "crates/larp-recomp" }
+larp-bolt = { path = "crates/larp-bolt" }
 zrox-link = { path = "crates/zrox-link" }
 
 # External crates
