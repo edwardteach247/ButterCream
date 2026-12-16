@@ -2601,12 +2601,12 @@ fn rt_held_back() -> bool {
 }
 
 pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
-    // Only wait for an in-flight async TLAS build if `title` is not yet published in `TOP_CACHE`
-    // (or `title` is None): steady-state movable TLAS rebuilds are in-place at the exact same GPU
-    // VA/resource/span, and `buildq::launch()` drains `record_seq` before the GPU executes.
-    if title.is_none_or(|t| tlas_ready_fence(t).is_none()) {
-        wait_async_record_top(WAIT_STRUCTURE);
-    }
+    // Always drain any in-flight async TLAS build (`RT_RECORD_TOP_SEQ`) before reading
+    // `TOP_CACHE`/`MAP`: an in-place TLAS rebuild replaces `ready_fence`, `array`
+    // (`SLOT_INSTANCES`), and `holds`, so reading stale `TOP_CACHE` while a TLAS record
+    // is pending can elide the GPU `buildq` wait and hang the GPU (`0x887A0006`).
+    // 1-ns lock-free fast path whenever `RT_RECORD_DONE >= RT_RECORD_TOP_SEQ`.
+    wait_async_record_top(WAIT_STRUCTURE);
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
@@ -3379,9 +3379,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    if tlas_ready_fence(title).is_none() {
-        wait_async_record_top(WAIT_SHOW);
-    }
+    wait_async_record_top(WAIT_SHOW);
     let mut s = heap_slots();
     let s = s.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
@@ -3547,6 +3545,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    wait_async_record_top(WAIT_SHOW);
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     let shown = HEAP_STRUCT_SCRATCH.with_borrow_mut(|sc| {
@@ -3983,16 +3982,17 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // ONE short `map_read()` scope so `MAP` is NEVER held across `job_from_header`,
     // `placed` (takes title arena locks), `title_scratch`, or `record`.
     type Standing = (BuildSource, Option<(BlockRange, Option<Arc<Span>>)>);
+    // Drain any colliding in-flight `larp-rt-record` destination BEFORE mutating `MAP`
+    // (`reuse`/`clear_destination`/`placed`) or reading `standing_infos` (1-ns fast path
+    // whenever `larp-rt-record` is caught up).
+    wait_if_any_inflight_dest(
+        raw_descs.iter().filter_map(|w| {
+            let d = u64_w(w, 0);
+            (d != 0).then_some(d)
+        }),
+        WAIT_BUILT,
+    );
     let any_update = raw_descs.iter().any(|w| u64_w(w, 0) != 0 && (w[3] & 0x20) != 0);
-    if any_update {
-        wait_if_any_inflight_dest(
-            raw_descs.iter().filter_map(|w| {
-                let d = u64_w(w, 0);
-                (d != 0 && (w[3] & 0x20) != 0).then_some(d)
-            }),
-            WAIT_BUILT,
-        );
-    }
     let mut standing_infos: Vec<Option<Standing>> = if any_update {
         let guard = map_read();
         raw_descs
@@ -4076,11 +4076,16 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let prior_job = prior_idx.map(|idx| &jobs[idx]);
             let plan = job.reservation_with_prior(prior_job, || standing.as_ref().map(|(src, _)| *src));
             let need = plan.bytes;
-            let (block, span) = if plan.updating()
+            let (block, span, placed_bytes) = if built_key.is_some() {
+                // Static cacheable `built()` BLAS (`W8C-4` #19): build into a layer-owned
+                // `SLABS` `Lease` (`job.block = None`) rather than the title's BVH arena so
+                // `rt::cache` aliases remain 100% immune if the title frees/overwrites `dest`.
+                (None, None, 0)
+            } else if plan.updating()
                 && !has_prior_same_dest
                 && let Some((blk, sp)) = standing.as_mut().and_then(|(_, r)| r.take())
             {
-                (blk, sp)
+                (Some(blk), sp, need)
             } else {
                 let what = match (plan.updating(), job.flags & 0x20 != 0) {
                     (true, _) => "an update",
@@ -4099,7 +4104,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     }
                     continue;
                 };
-                (blk, sp)
+                (Some(blk), sp, need)
             };
             let Some(scratch) = title_scratch(u64_w(w, 10), &sorted_scratches, &mut last_scratch) else {
                 if has_prior_same_dest || any_instances {
@@ -4113,9 +4118,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 }
                 continue;
             };
-            job.block = Some(block);
+            job.block = block;
             job.span = span;
-            job.placed_bytes = need;
+            job.placed_bytes = placed_bytes;
             job.scratch = Some(scratch);
             if job.instances.is_some() {
                 any_instances = true;
@@ -4335,11 +4340,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// at `dest` without recording any GPU build work, forwarding `dest -> hit.gpu`
 /// straight into `StructureMap` for immediate TLAS `INSTANCES` resolution.
 fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>) {
-    let cache::Hit { backing, range, compacted, compactable } = hit;
-    let (resource, gpu, size, lease, span) = match backing {
-        cache::Backing::Lease(l) => (l.resource.clone(), l.gpu, l.len, Some(l), None),
-        cache::Backing::Placed { resource, gpu, size, span } => (resource, gpu, size, None, span),
-    };
+    let cache::Hit { lease, range, compacted, compactable } = hit;
+    let (resource, gpu, size) = (lease.resource.clone(), lease.gpu, lease.len);
     let old = {
         let mut m = map();
         let m = m.get_or_insert_with(StructureMap::new);
@@ -4350,8 +4352,8 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 resource,
                 gpu,
                 size,
-                lease,
-                span,
+                lease: Some(lease),
+                span: None,
                 block_range: 0,
                 sparse_loc: None,
                 top: false,
@@ -4445,7 +4447,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     };
     let mut block_span = Some((placement, span));
     if buildq::mode() == buildq::COMPUTE && buildq::copy_compute_enabled() && !is_top {
-        if rt_async_record_enabled() {
+        if rt_async_record_enabled() && rt_async_copy_enabled() {
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
                 let Some((placement, span)) = block_span.take() else { return false };
@@ -5945,6 +5947,47 @@ fn maybe_log_p78_rt_prof() {
 /// offloads `record_jobs` & `record_copy` for movable `buildq::COMPUTE` batches onto a
 /// dedicated FIFO `larp-rt-record` worker thread so `phase 78` (`build_b`) returns
 /// immediately after `copy.refresh` + `note_rt_write`.
+/// `LARP_RT_ASYNC_TLAS` (default OFF; `1`/`on`/`true` opts in):
+/// Top-level acceleration structure builds (`has_top == true`, only 1–3 calls/frame,
+/// ~40 us total CPU) stay synchronous on `buildq` (`wait_async_record_all()` then
+/// `record_jobs(..., defer_list: Some(t))`) so `shown_built` attaches `Remake` to
+/// `t.defer_host` (graphics fence) rather than `p.defer_on_launch` (where `host::retire`
+/// can drop `Remake` early and overwrite live heap SRVs while `buildq` is still running
+/// on the compute queue -> `0x887A0006` in Keys `steady_hold`), and `TOP_CACHE` is
+/// immediately coherent without cross-thread condvar ping-pong on `rt::structure()`.
+/// All bottom-level BLAS builds, decode passes, position copies, eager `pre_post` `SLOTS`,
+/// and `rt::copied` compaction/clone calls (~99.5% of phase 78 RT CPU) run asynchronously
+/// on `larp-rt-record`.
+#[inline]
+fn rt_async_tlas_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RT_ASYNC_TLAS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+#[inline]
+fn rt_async_prepost_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_ASYNC_PREPOST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn rt_async_copy_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_RT_ASYNC_COPY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 #[inline]
 fn rt_async_record_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -6145,7 +6188,7 @@ fn enqueue_async_record(
     let has_asked_posts = jobs
         .iter()
         .any(|j| !j.refused && (j.flags & ALLOW_COMPACTION) != 0 && !j.posts.is_empty());
-    if has_asked_posts && total_compactable > 0 {
+    if rt_async_prepost_enabled() && !has_top && has_asked_posts && total_compactable > 0 {
         if let Some(pb) = post_build(total_compactable, Some(Arc::clone(&pending))) {
             let mut next_slot = 0u32;
             let mut slot_inserts: Vec<(u64, usize)> = Vec::new();
@@ -6169,11 +6212,12 @@ fn enqueue_async_record(
                 }
             }
             pre_post = Some((pb, next_slot));
-        } else {
-            for j in &jobs {
-                if !j.posts.is_empty() {
-                    post_dests.extend_from_slice(&j.posts);
-                }
+        }
+    }
+    if pre_post.is_none() {
+        for j in &jobs {
+            if !j.posts.is_empty() {
+                post_dests.extend_from_slice(&j.posts);
             }
         }
     }
@@ -6219,11 +6263,15 @@ fn enqueue_async_copy(
     span: Option<Arc<Span>>,
 ) {
     let w = async_record_worker();
-    let dests = vec![dest];
+    // Track both `dest` AND `source` so `rt::freed(source)` / `rt::released` cannot
+    // destroy the copy source before `larp-rt-record` executes `record_copy`.
+    let dests = if source != dest { vec![dest, source] } else { vec![dest] };
     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
     let seq = RT_RECORD_ENQUEUED.fetch_add(1, Ordering::AcqRel) + 1;
     pending.note_async_record(seq);
-    *st.inflight_dests.entry(dest).or_insert(0) += 1;
+    for &d in &dests {
+        *st.inflight_dests.entry(d).or_insert(0) += 1;
+    }
     let was_empty = st.queue.is_empty();
     st.queue.push_back(AsyncRecordJob {
         seq,
@@ -6368,8 +6416,9 @@ fn record_inner(
     let mut jobs = Some(jobs);
     let mut keyed = Some(keyed);
     let mut copies_opt = Some(copies);
+    let has_top = jobs.as_ref().is_some_and(|v| v.iter().any(|j| j.top));
     if movable {
-        if !slim::slim().compact && rt_async_record_enabled() {
+        if !slim::slim().compact && rt_async_record_enabled() && (!has_top || rt_async_tlas_enabled()) {
             let t0 = p78_prof_enabled().then(std::time::Instant::now);
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
@@ -6382,7 +6431,9 @@ fn record_inner(
                 let cache_after = keyed.take().filter(|v| !v.is_empty()).map(|v| {
                     let sent = Arc::new(AtomicBool::new(false));
                     let mark = Arc::clone(&sent);
-                    t.defer_host(move || mark.store(true, Ordering::Release));
+                    // Mark cached BLASes visible ONLY AFTER `buildq::launch(p)` executes and
+                    // advances `q.last_blas_fence` (never on `t.defer_host` before `p` launches!).
+                    p.defer_after_launch(move || mark.store(true, Ordering::Release));
                     (v, sent)
                 });
                 enqueue_async_record(ready, p, copies, jobs, rehydrate, cache_after);
@@ -6413,9 +6464,17 @@ fn record_inner(
                     for run in build_runs(&mut jobs) {
                         record_jobs(ready, c, Some(t), run, rehydrate, Some(&p), &mut no_pre_post, &mut no_pre_slots);
                     }
-                    if let Some(items) = keyed.take() {
+                    if let Some(items) = keyed.take()
+                        && !items.is_empty()
+                    {
+                        let sent = Arc::new(AtomicBool::new(false));
+                        let mark = Arc::clone(&sent);
+                        let mut any = false;
                         for (dest, k, bytes) in items {
-                            cache::built(t, dest, k, bytes);
+                            any |= cache::built_with_sent(Arc::clone(&sent), dest, k, bytes);
+                        }
+                        if any {
+                            p.defer_after_launch(move || mark.store(true, Ordering::Release));
                         }
                     }
                     true

@@ -1421,6 +1421,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let started = Instant::now();
     let made_here_flag = {
         let _in_use_wait = InUseWaitGuard::enter(frame);
+        // Temporarily boost throttled NVIDIA compiler threads (`drivercomp.rs`) for
+        // BOTH direct synchronous `make_here` (`PipelineMake`) and `PipelineWait` so
+        // an in-world on-demand PSO compile is never starved at priority `-1`.
+        let _driver_boost = super::drivercomp::boost_guard();
         let made_here_flag = claim_for_sync_wait(p);
         if made_here_flag {
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);

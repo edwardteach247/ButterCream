@@ -1913,6 +1913,33 @@ pub(crate) struct CopyUp {
     /// `UPLOAD_POOL` once the copy queue's fence completes.
     #[allow(dead_code)]
     pub(crate) upload_guard: Option<std::sync::Arc<PooledUpload>>,
+    /// Optional RAII `pieces::RingHold` pinning `pieces::UPLOAD_RING` slices
+    /// until the owning copy queue's fence completes (never graphics `FINISHED`).
+    #[allow(dead_code)]
+    pub(crate) ring_hold: Option<std::sync::Arc<crate::pieces::RingHold>>,
+}
+
+/// Sorts and coalesces adjacent/overlapping half-open `(start, end)` address spans
+/// before `watch::ask_once` (`16-darlinglucia 4bdd488`).
+fn merge_ask_spans(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (_, a_end) = ranges[write];
+        let (b_start, b_end) = ranges[read];
+        if b_start <= a_end {
+            if b_end > a_end {
+                ranges[write].1 = b_end;
+            }
+        } else {
+            write += 1;
+            ranges[write] = (b_start, b_end);
+        }
+    }
+    ranges.truncate(write + 1);
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -12586,7 +12613,7 @@ impl Host {
         let hitch = crate::hitch::enabled();
         let t0 = hitch.then(std::time::Instant::now);
         let (pieces_fresh, pieces_overwrite) = if kick_pieces {
-            crate::pieces::take_split_for(number)
+            crate::pieces::take_split()
         } else {
             (Vec::new(), Vec::new())
         };
@@ -13523,6 +13550,7 @@ impl Host {
                     at: send.copy.base() + send.at,
                     len: send.len,
                     upload_guard: None,
+                    ring_hold: None,
                 });
                 if send.tail > 0
                     && let Some(z) = zeros
@@ -13536,6 +13564,7 @@ impl Host {
                             at: send.copy.base() + at,
                             len,
                             upload_guard: None,
+                            ring_hold: None,
                         });
                     }
                 }
@@ -13947,6 +13976,7 @@ impl Host {
                     at: c.at,
                     len: c.len,
                     upload_guard: None,
+                    ring_hold: None,
                 })
                 .collect();
             let has_non_heap = copies.iter().any(|c| !matches!(c.class, CopyClass::Heap));
@@ -19565,24 +19595,8 @@ impl Host {
                 });
                 ranges.extend(spans.values().copied());
                 // W8C-4 (`16-darlinglucia 4bdd488`): sort and coalesce adjacent/overlapping
-                // `(start, len)` spans before `watch::ask_once` to minimize guard-table probes.
-                if ranges.len() > 1 {
-                    ranges.sort_unstable_by_key(|&(a, _)| a);
-                    let mut write = 0usize;
-                    for read in 1..ranges.len() {
-                        let (a, al) = ranges[write];
-                        let (b, bl) = ranges[read];
-                        let a_end = a.saturating_add(al);
-                        if b <= a_end {
-                            let new_end = a_end.max(b.saturating_add(bl));
-                            ranges[write].1 = new_end.saturating_sub(a);
-                        } else {
-                            write += 1;
-                            ranges[write] = (b, bl);
-                        }
-                    }
-                    ranges.truncate(write + 1);
-                }
+                // `(start, end)` spans before `watch::ask_once` to minimize guard-table probes.
+                merge_ask_spans(ranges);
                 crate::watch::ask_once(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
@@ -30977,5 +30991,25 @@ mod pending_write_tests {
         assert!(text.starts_with(", commands 3..6 between its barriers:"), "{text}");
         assert!(text.contains("command 4 (op 5): second"), "{text}");
         assert!(!text.contains("first") && !text.contains("third"), "{text}");
+    }
+
+    #[test]
+    fn merge_ask_spans_coalesces_half_open_start_end_ranges() {
+        let mut ranges = vec![
+            (0x5000_0000usize, 0x5000_2000usize),
+            (0x1000_0000, 0x1000_1000),
+            (0x1000_1000, 0x1000_3000),
+            (0x1000_2000, 0x1000_2800),
+            (0x9000_0000, 0x9000_4000),
+        ];
+        merge_ask_spans(&mut ranges);
+        assert_eq!(
+            ranges,
+            vec![
+                (0x1000_0000, 0x1000_3000),
+                (0x5000_0000, 0x5000_2000),
+                (0x9000_0000, 0x9000_4000),
+            ]
+        );
     }
 }
