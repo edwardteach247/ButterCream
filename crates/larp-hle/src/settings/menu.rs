@@ -228,6 +228,11 @@ pub fn input_with_keys(held: u32, anything: bool, _raw_vks: &[u8]) -> bool {
     }
     let now = Instant::now();
     let mut act = pressed;
+    // LB + RB pressed in the same poll (e.g. LB + RB + View to close the F10
+    // menu, `26-mandy`): cancel page turn so the chord does not flip tabs.
+    if pressed & (PREV_PAGE | NEXT_PAGE) == (PREV_PAGE | NEXT_PAGE) {
+        act &= !(PREV_PAGE | NEXT_PAGE);
+    }
     let mut repeat_for = Duration::ZERO;
     match s.menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {

@@ -243,14 +243,24 @@ extern "system" fn create_queue(
     )
 }
 
+/// Parses `LARP_DSTORAGE_STAGING_MB` (16..=512 MiB), saturating `PosOverflow`
+/// to `512` while rejecting empty, negative, or malformed text (`#5863`).
+fn parse_staging_mb(raw: Option<&str>) -> Option<u64> {
+    let s = raw?.trim();
+    match s.parse::<u64>() {
+        Ok(mb) => Some(mb.clamp(16, 512)),
+        Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => Some(512),
+        Err(_) => None,
+    }
+}
+
 fn staging_override() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("LARP_DSTORAGE_STAGING_MB")
+        let raw = std::env::var("LARP_DSTORAGE_STAGING_MB")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_STAGING_MB"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|mb| mb.clamp(16, 512) << 20)
+            .ok();
+        parse_staging_mb(raw.as_deref()).map(|mb| mb << 20)
     })
 }
 
@@ -2429,10 +2439,33 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Says why a request failed; its result.
+const ZLIB_STAGE: &str = "zlib";
+
+/// Flags corrupt/truncated game files when a file-backed DirectStorage read
+/// fails zlib inflation or hits unexpected EOF (`44-lumegx-rdna1 #14`).
+fn damage_note(hr: HRESULT, from_file: bool, why: &str) -> &'static str {
+    match hr {
+        INVALID_DATA if from_file && why == ZLIB_STAGE => {
+            "; the game file's bytes there do not inflate: the file is most likely damaged (check the game's files, or copy this one again)"
+        }
+        END_OF_FILE if from_file => {
+            "; the game file ends before the read: it may be cut short (check the game's files, or copy this one again)"
+        }
+        _ => "",
+    }
+}
+
+/// Says why a request failed, and the file it read (`44-lumegx-rdna1 #14`); its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    let from_file = request.options & MEMORY_SOURCE == 0 && !request.source.is_null();
+    let file = if from_file {
+        file_id(request).map_or("(a file the host could not read the size of)", store::FileId::path)
+    } else {
+        "(memory)"
+    };
     tracing::warn!(
         options = format_args!("{:#x}", request.options),
+        file,
         offset = request.offset,
         source_size = request.source_size,
         destination_size = request.destination_size,
@@ -2440,7 +2473,8 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         tag = request.tag,
         name = text(request.name),
         hr = format_args!("{:#010x}", hr as u32),
-        "dstorage: request failed: {why}"
+        "dstorage: request failed: {why}{}",
+        damage_note(hr, from_file, why)
     );
     hr
 }
@@ -3257,13 +3291,28 @@ fn into_destination(
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-    let done = fill(out);
-    // The GPU side is told the bytes changed once they are in: `fill` reads
-    // the file and decodes, and told before it a submission or a texture
-    // drain that began meanwhile took the destination half written, with
-    // nothing to tell it again. (After a failure too: part may be written.)
-    larp_gpu::kernel_wrote(request.destination as usize, len);
-    done.map(drop)
+    // The GPU side is told the bytes changed once they are in on every exit
+    // path — normal return, error, or panic unwind (`26-mandy 19efe699f`).
+    let _wrote = WroteOnDrop {
+        at: request.destination as usize,
+        len,
+        notify: larp_gpu::kernel_wrote,
+    };
+    fill(out).map(drop)
+}
+
+/// Calls `notify(at, len)` when dropped (`larp_gpu::kernel_wrote`) on normal
+/// return, error, or unwind alike (`26-mandy 19efe699f`).
+struct WroteOnDrop<F: Fn(usize, usize)> {
+    at: usize,
+    len: usize,
+    notify: F,
+}
+
+impl<F: Fn(usize, usize)> Drop for WroteOnDrop<F> {
+    fn drop(&mut self) {
+        (self.notify)(self.at, self.len);
+    }
 }
 
 /// Slots by the 2020 order, which the argument shapes at

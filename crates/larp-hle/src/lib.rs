@@ -1,3 +1,5 @@
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+
 //! Our implementation of the Xbox system API surface.
 //!
 //! A title imports from three kinds of DLLs, and each gets its own policy:
@@ -40,12 +42,14 @@ macro_rules! eprintln {
 }
 
 pub mod achievements;
+pub mod crashguard;
 pub mod exitgame;
 pub mod firstperson;
 pub mod fov;
 pub mod hookguard;
 mod host;
 pub mod joinwake;
+mod joinpending;
 pub mod mousehook;
 pub mod modules;
 pub mod population;
@@ -59,6 +63,7 @@ pub mod mapmouse;
 pub mod screenfx;
 pub mod scriptevents;
 pub mod settings;
+pub mod spin_floor;
 pub mod spatial_fallback;
 pub mod stallfeed;
 pub mod vehicle;
@@ -143,7 +148,7 @@ impl ImportResolver for HleResolver {
         }
         match self.host.resolve(dll, symbol) {
             Some(address) => Resolution::Found {
-                address,
+                address: spin_floor::enter_override(dll, symbol).unwrap_or(address),
                 provenance: Provenance::Host,
             },
             None => Resolution::Missing,

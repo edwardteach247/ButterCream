@@ -5,7 +5,9 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 
+pub mod commit;
 pub mod config;
+pub mod flight;
 pub mod i18n;
 pub mod logging;
 pub mod out;

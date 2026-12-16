@@ -89,6 +89,9 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0);
     // SAFETY: plain wait.
     larp_gpu::framewaits::title_sleep(place, ms, || {
+        if place == 0x1e9_51bb {
+            super::audio::scheduling::mixer_pacer();
+        }
         if ms == 1 && hires_sleep_enabled() && sleep_half_ms() {
             return;
         }

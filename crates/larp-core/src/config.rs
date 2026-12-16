@@ -77,19 +77,28 @@ pub fn env_path_value(v: &OsStr) -> Option<PathBuf> {
     if v.is_empty() { None } else { Some(PathBuf::from(v)) }
 }
 
+/// `create_dir_all`, also accepting a Wine symlink / reparse point whose
+/// entries can be listed (`09-darner ace17b8d`).
+fn make_dir(dir: &Path) -> std::io::Result<()> {
+    match std::fs::create_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::read_dir(dir).is_ok() => Ok(()),
+        other => other,
+    }
+}
+
 /// Returns `dir` as an absolute path, creating it after checking that it is
 /// outside the source tree.
 pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
     ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    make_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
     let dir = root.join(sub);
     ensure_outside_repo(&dir)?;
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    make_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
 }
 
@@ -101,4 +110,21 @@ fn default_dir(name: &str) -> Result<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
     Ok(base.join("larp").join(name))
+}
+
+#[cfg(test)]
+mod make_dir_tests {
+    use super::make_dir;
+
+    #[test]
+    fn a_folder_is_made_or_kept_and_a_file_is_refused() {
+        let root = std::env::temp_dir().join(format!("larp-make-dir-{}", std::process::id()));
+        let dir = root.join("a").join("storage");
+        make_dir(&dir).unwrap();
+        make_dir(&dir).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(make_dir(&file).is_err(), "a file is no folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

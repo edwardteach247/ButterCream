@@ -204,6 +204,8 @@ struct Installed {
     reapplied: u64,
     said_frame_odd: bool,
     said_tier_odd: bool,
+    /// We wrote the last observed `1 -> 0` transition on `sr_upscale_mode` (`37-legend 2913e33`).
+    q3_upscale_forced: bool,
     /// The GI tier the upscale switch was last logged for.
     upscale_logged: Option<i32>,
 }
@@ -383,6 +385,7 @@ pub unsafe fn hooked(base: usize, table: &'static RtClarity) {
         reapplied: 0,
         said_frame_odd: false,
         said_tier_odd: false,
+        q3_upscale_forced: false,
         upscale_logged: None,
     });
 }
@@ -815,22 +818,37 @@ impl Installed {
             }
             return;
         }
-        let is_q3 = active_gi == 3;
-        let want = u8::from(!is_q3);
         let now = upscale.load(Ordering::Relaxed);
-        if now != want {
-            if now <= 1 {
-                upscale.store(want, Ordering::Relaxed);
-                if self.upscale_logged != Some(active_gi) {
-                    self.upscale_logged = Some(active_gi);
-                    tracing::info!(active_gi, upscale_mode = want, "rt tuning: SR upscale mode synced (0 = Q3 full-res direct, 1 = half-res upscaler)");
-                }
-            } else if !self.said_tier_odd {
+        if now > 1 {
+            if !self.said_tier_odd {
                 self.said_tier_odd = true;
                 tracing::warn!(now, "rt tuning: the SR upscale switch at title+{:#x} is not 0 or 1; left alone", t.sr_upscale_mode);
             }
+            return;
         }
+        let is_q3 = active_gi == 3;
         larp_gpu::set_q3_indirect_split(is_q3);
+        // The timecycle can select direct mode (`0`) itself. Only undo a `1 -> 0`
+        // transition we made, and use CAS so concurrent title writes are never clobbered.
+        if is_q3 && now == 1 {
+            self.q3_upscale_forced = upscale
+                .compare_exchange(1, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+            if self.q3_upscale_forced && self.upscale_logged != Some(active_gi) {
+                self.upscale_logged = Some(active_gi);
+                tracing::info!(active_gi, upscale_mode = 0, "rt tuning: SR upscale mode synced (0 = Q3 full-res direct, 1 = half-res upscaler)");
+            }
+        } else if !is_q3
+            && std::mem::take(&mut self.q3_upscale_forced)
+            && now == 0
+            && upscale
+                .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            && self.upscale_logged != Some(active_gi)
+        {
+            self.upscale_logged = Some(active_gi);
+            tracing::info!(active_gi, upscale_mode = 1, "rt tuning: SR upscale mode restored (0 = Q3 full-res direct, 1 = half-res upscaler)");
+        }
     }
 
     /// At each frame: the four clarity values the title's timecycle tick writes (SR min alpha

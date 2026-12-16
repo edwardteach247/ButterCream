@@ -31,6 +31,7 @@ pub mod spatial;
 pub mod stream_gc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
+pub mod tupdate;
 
 use std::sync::atomic::AtomicU64;
 

@@ -83,7 +83,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Display",
         &[
             ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch"]),
-            ("Image & HDR", &["gamma", "exposure", "hdr", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_tonemap_peak", "hdr_tonemap_exposure", "hdr_tonemap_highlights", "hdr_tonemap_shadows", "hdr_tonemap_contrast", "hdr_tonemap_saturation", "hdr_tonemap_flare"]),
+            ("Image & HDR", &["gamma", "exposure", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_tonemap_peak", "hdr_tonemap_exposure", "hdr_tonemap_highlights", "hdr_tonemap_shadows", "hdr_tonemap_contrast", "hdr_tonemap_saturation", "hdr_tonemap_flare"]),
             ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],
@@ -91,7 +91,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Controls",
         &[
-            ("Mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+vehicle_auto_center"]),
+            ("Mouse", &["+sensitivity", "+invert_y", "+wheel_invert", "+mouse_linear_look", "+vehicle_auto_center"]),
             ("Controller & Prompts", &["+prompts", "key_icons", "+ds_triggers", "ds_trigger_strength"]),
         ],
     ),
@@ -293,6 +293,7 @@ fn start_label(key: &str) -> String {
         "nr_skin" => "NR skin structure",
         "nr_color" => "NR color strength",
         "nr_scale" => "NR working scale",
+        "mouse_linear_look" => "No stick acceleration for mouse",
         _ => key,
     }
     .to_owned()
@@ -319,6 +320,7 @@ fn start_about(key: &str) -> String {
         "nr_skin" => "Adjusts skin detail handling in dlssnr-amd.ini (enables AutoMask when set to Soft/Natural).",
         "nr_color" => "Adjusts color strength in dlssnr-amd.ini.",
         "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini.",
+        "mouse_linear_look" => "Removes console stick turn-speed ramp while mouse and keyboard are active; controllers keep the title's ramp. Works immediately.",
         _ => "",
     }
     .to_owned()

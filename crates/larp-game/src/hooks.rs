@@ -1225,6 +1225,15 @@ pub struct FenceWait {
     pub default_compare: usize,
 }
 
+/// Cutscene letterbox bar removal patch (`apps/larp/src/letterbox.rs`):
+/// verified against both surrounding `vmovsd` and `vmovlps` instructions.
+#[derive(Debug, Clone, Copy)]
+pub struct Letterbox {
+    pub before: (usize, &'static [u8]),
+    pub patch: Load,
+    pub after: (usize, &'static [u8]),
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1319,6 +1328,8 @@ pub struct Hooks {
     /// Eliminates upscaler/FG double-vision ghosting during rapid mouse flicks
     /// (`LARP_TURN_LIMIT=1` leaves the console clamp intact).
     pub turn_limit: Option<Load>,
+    /// Cutscene letterbox bar removal (`apps/larp/src/letterbox.rs`, `57-larp-more-better`).
+    pub letterbox: Option<Letterbox>,
     /// Ultra RT 2.0 (`DropItLikeItsHot` PR #282 / sov87): Q3 NaN + full-res direct SR +
     /// `sr_destroy` double-free guards, decoupled Q3 ScreenProbes, GI High+, and denoiser clarity.
     pub rt_clarity: Option<RtClarity>,
@@ -1328,6 +1339,14 @@ pub struct Hooks {
     pub camera_frame: Option<CameraFrame>,
     /// Spatial audio virtual-device fallback (`larp_hle::spatial_fallback`, `DropItLikeItsHot` / `larpcity` v1.2.6-rc.1).
     pub spatial_audio_init: Option<SpatialAudioInit>,
+    /// Frame task graph parallel-for batch context pool (`apps/larp/src/jobpool.rs`, `45-larp-frontier`).
+    pub job_pool: Option<JobPool>,
+    /// Boot-time 48B/32B GPU record pool expansion (`apps/larp/src/poolfix.rs`, `57-larp-more-better`).
+    pub record_pools: Option<RecordPools>,
+    /// Full element pool trap -> empty return (`apps/larp/src/poolfull.rs`, `57-larp-more-better`).
+    pub pool_full: Option<PoolFull>,
+    /// Vehicle GPU buffer pool free-list cycle/realloc guard (`apps/larp/src/vehfree.rs`, `45-larp-frontier`/`57-larp-more-better`).
+    pub veh_free_list: Option<VehFreeList>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1391,6 +1410,7 @@ pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
     pub script_mutex: usize,
+    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
     pub clock_paused_flag: usize,
@@ -1522,6 +1542,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
+            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
             clock_paused_flag: 0x7F0_28B3,
@@ -2314,6 +2335,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         old: &[0x0F, 0x87, 0x26, 0x03, 0x00, 0x00],
         new: &[0x90; 6],
     }),
+    // Cutscene letterbox bar removal (`title+0x1914942`, `57-larp-more-better`).
+    letterbox: Some(Letterbox {
+        // `vmovsd xmm2, [rip + 0x7facd92]` (0x1914932).
+        before: (0x191_4932, &[0xc5, 0xfb, 0x10, 0x15, 0x92, 0xcd, 0xfa, 0x07]),
+        // `vmulps xmm0, xmm2, xmm0` -> `vxorps xmm0, xmm2, xmm2` (0x1914942).
+        patch: Load {
+            rva: 0x191_4942,
+            old: &[0xc5, 0xe8, 0x59, 0xc0],
+            new: &[0xc5, 0xe8, 0x57, 0xc2],
+        },
+        // `vmovlps [rip + 0x7facd8a], xmm0` (0x1914946).
+        after: (0x191_4946, &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07]),
+    }),
     // Ultra RT 2.0 (DropItLikeItsHot PR #282 / sov87): `larp_hle::rt_clarity` verifies
     // each value against stock 1.0.2.1 data before writing.
     rt_clarity: Some(RtClarity {
@@ -2414,7 +2448,106 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         force_stereo_rva: 0x9AE_A534,
     }),
+    job_pool: Some(JobPool {
+        // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
+        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
+        default: 1,
+        pool: 0x99A_AD38,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x9660,
+    }),
+    record_pools: Some(RecordPools {
+        // `push r15, r14, rsi, rdi, rbx; sub rsp, 40h` (0x5C5FF00).
+        gpu_slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        // `push r15, r14, r13, r12, rsi, rdi, rbp, rbx` (0x0CC8170).
+        frameheap_layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_offset: 0x18,
+        // `mov rax, [rip + 0x5AEFFD9]` (`g_gameconfig_pools`, 0x50CEF10).
+        gpupool_count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        record32_pool_index: 9,
+    }),
+    pool_full: Some(PoolFull {
+        take: Function {
+            rva: 0xC3_2580,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
+    veh_free_list: Some(VehFreeList {
+        first_fit: Function { rva: 0x262_6830, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        last_fit: Function { rva: 0x262_6930, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        free: Function { rva: 0xAD_5100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        count: 0x908_F01C,
+        table: 0x908_F020,
+        first_free: 0x908_F02E,
+        head: 0x908_F030,
+        sentinel: 0x908_F032,
+        header: 0x908_F018,
+        header_len: 0x30,
+        records: 0x908_EFF0,
+        record_count: 0x908_F040,
+    }),
 }];
+
+/// The frame task graph's pool of parallel-for batch contexts (`apps/larp/src/jobpool.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    pub size_lookup: CallSite,
+    pub lookup: usize,
+    pub hash: u32,
+    pub default: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+}
+
+/// The vehicles' GPU buffer pool's free list (`apps/larp/src/vehfree.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct VehFreeList {
+    pub first_fit: Function,
+    pub last_fit: Function,
+    pub free: Function,
+    pub count: usize,
+    pub table: usize,
+    pub first_free: usize,
+    pub head: usize,
+    pub sentinel: usize,
+    pub header: usize,
+    pub header_len: usize,
+    pub records: usize,
+    pub record_count: usize,
+}
 
 /// Population density getter functions in the title executable (`larp_hle::population`).
 #[derive(Debug, Clone, Copy)]
@@ -2546,6 +2679,34 @@ pub struct FirstPerson {
     pub view_state_layout: ViewStateLayout,
 }
 
+/// Boot-time expansion of the 48-byte render record pool (`g_heap_events_pool`,
+/// backed by GPU slab R3) and the 32-byte GPU record pool (`pool[9]`, hash
+/// `0x037D22C8`, backed by GPU slab R4) (`apps/larp/src/poolfix.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    pub gpu_slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    pub frameheap_layout_init: Function,
+    pub record48_count_offset: usize,
+    pub gpupool_count_lookup: Function,
+    pub record32_pool_index: u32,
+}
+
+/// A title pool whose take traps (`int3`) when its free list is empty or
+/// its storage was never made (`apps/larp/src/poolfull.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PoolFull {
+    pub take: Function,
+    pub trap: Load,
+    pub pool: usize,
+    pub storage_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    pub empty: u32,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2584,6 +2745,12 @@ mod tests {
         assert_eq!(tl.rva, 0x87_52D4);
         assert_eq!(tl.old, &[0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
         assert_eq!(tl.new, &[0x90; 6]);
+        let lb = h.letterbox.expect("letterbox");
+        assert_eq!(lb.patch.rva, 0x191_4942);
+        assert_eq!(lb.patch.old.len(), 4);
+        assert_eq!(lb.patch.old.len(), lb.patch.new.len());
+        assert!(lb.before.0 + lb.before.1.len() <= lb.patch.rva);
+        assert_eq!(lb.patch.rva + lb.patch.old.len(), lb.after.0);
         let cap = h.capacities.expect("capacities");
         assert_eq!(cap.reflection_shifts, [0x6B4_D780, 0x6B4_D880, 0x6B4_D980]);
         for &(rva, old, new) in &cap.reflection_filter_off {

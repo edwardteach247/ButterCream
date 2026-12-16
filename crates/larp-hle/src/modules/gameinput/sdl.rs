@@ -22,7 +22,8 @@
 //! its joystick code makes message-only windows, which no enumeration of
 //! windows lists.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -37,8 +38,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::{
     A, B, ConnectedPad, DOWN, GUIDE, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS,
-    Packets, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host,
-    lock,
+    Packets, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y,
+    dualsense, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -58,6 +59,11 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+const SDL_JOYSTICK_CONNECTION_WIRELESS: c_int = 2;
+/// `SDL_GAMEPAD_BUTTON_BACK`: Xbox View, a DualSense's Create.
+const BACK: c_int = 4;
+/// `SDL_GAMEPAD_BUTTON_TOUCHPAD`: View on a DualSense in PS5 Parity mode.
+const DUALSENSE_VIEW: c_int = 20;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Guide (5) maps to host-only `GUIDE` (F10 toggle, masked out
@@ -169,6 +175,11 @@ api! {
         get_gamepad_type_for_id: c"SDL_GetGamepadTypeForID" => unsafe extern "C" fn(u32) -> c_int,
         send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
         set_gamepad_led: c"SDL_SetGamepadLED" => unsafe extern "C" fn(Gamepad, u8, u8, u8) -> bool,
+        get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+        get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+        hid_open_path: c"SDL_hid_open_path" => unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        hid_write: c"SDL_hid_write" => unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
+        hid_close: c"SDL_hid_close" => unsafe extern "C" fn(*mut c_void) -> c_int,
     }
 }
 
@@ -440,6 +451,15 @@ struct Pad {
     ds_triggers: super::playstation::Triggers,
     /// Last DualSense lightbar color sent through `SDL_SetGamepadLED`.
     ds_lightbar: Option<[u8; 3]>,
+    /// Opt-in DualSense PS5 Parity output state (`LARP_DS_PARITY=1`).
+    parity: Option<DualSenseParity>,
+}
+
+/// A DualSense's motor levels, PS5 parity reports, and HID path (`LARP_DS_PARITY=1`).
+struct DualSenseParity {
+    motors: (u16, u16),
+    output: dualsense::Output,
+    path: Option<CString>,
 }
 
 /// Builds the 47-byte `DS5EffectsState_t` payload (starting at `ucEnableBits1`,
@@ -470,13 +490,22 @@ struct Raw {
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
+    /// `parity_dualsense`: when true, Create (`BACK`) is ignored and touchpad click
+    /// is read as `VIEW`, matching the PS5 build's map button.
+    fn read(api: &Api, gamepad: Gamepad, parity_dualsense: bool) -> Raw {
         // SAFETY: an open gamepad and SDL's button and axis numbers.
         unsafe {
             Raw {
                 buttons: BUTTONS
                     .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
+                    .filter(|&&(button, _)| {
+                        let mapped = if parity_dualsense && button == BACK {
+                            DUALSENSE_VIEW
+                        } else {
+                            button
+                        };
+                        (api.get_gamepad_button)(gamepad, mapped)
+                    })
                     .fold(0, |all, (_, bit)| all | bit),
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
             }
@@ -516,6 +545,57 @@ impl Raw {
     }
 }
 
+/// Per-device exponential backoff when SDL lists a pad that is temporarily
+/// unavailable on first open (`18-larpcity-neo 91193f48`): retries from
+/// 250 ms up to 4 s, logs only the first failure, and resets on open or removal.
+#[derive(Default)]
+struct OpenRetries {
+    pending: HashMap<u32, OpenRetry>,
+}
+
+struct OpenRetry {
+    next: Instant,
+    delay: Duration,
+}
+
+impl OpenRetries {
+    const INITIAL_DELAY: Duration = Duration::from_millis(250);
+    const MAX_DELAY: Duration = Duration::from_millis(4000);
+
+    fn keep_listed(&mut self, listed: &[u32]) {
+        self.pending.retain(|id, _| listed.contains(id));
+    }
+
+    fn ready(&self, id: u32, now: Instant) -> bool {
+        self.pending.get(&id).is_none_or(|r| now >= r.next)
+    }
+
+    /// Returns true on the first failure for `id`, so only that attempt is logged.
+    fn failed(&mut self, id: u32, now: Instant) -> bool {
+        match self.pending.get_mut(&id) {
+            Some(r) => {
+                r.next = now + r.delay;
+                r.delay = (r.delay * 2).min(Self::MAX_DELAY);
+                false
+            }
+            None => {
+                self.pending.insert(
+                    id,
+                    OpenRetry {
+                        next: now + Self::INITIAL_DELAY,
+                        delay: (Self::INITIAL_DELAY * 2).min(Self::MAX_DELAY),
+                    },
+                );
+                true
+            }
+        }
+    }
+
+    fn opened(&mut self, id: u32) {
+        self.pending.remove(&id);
+    }
+}
+
 /// What the thread keeps across ticks.
 struct Thread<'a> {
     api: Api,
@@ -524,10 +604,12 @@ struct Thread<'a> {
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
-    /// Pads SDL did not open, not tried again while it lists them.
-    refused: Vec<u32>,
+    /// Per-device retry backoff for pads SDL failed to open.
+    retries: OpenRetries,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
+    /// SDL refused a DualSense parity report (said once).
+    effect_refused: bool,
     /// Last battery poll timestamp for `padcfg` HUD/F10 readout.
     last_power_poll: Option<Instant>,
 }
@@ -547,8 +629,9 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         shared,
         pads: [const { None }; PADS],
         changes: [0; PADS],
-        refused: Vec::new(),
+        retries: OpenRetries::default(),
         rumble_refused: false,
+        effect_refused: false,
         last_power_poll: None,
     };
     // The first poll sees the pads there are.
@@ -609,15 +692,19 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            if let Some(ds) = &pad.parity {
+                dualsense::closed(ds.path.as_ref());
+            }
             self.silence_pad(pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
         }
-        self.refused.retain(|id| listed.contains(id));
+        self.retries.keep_listed(&listed);
+        let now = Instant::now();
         for id in listed {
-            if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
+            if self.pads.iter().flatten().any(|p| p.id == id) || !self.retries.ready(id, now) {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
@@ -626,14 +713,16 @@ impl Thread<'_> {
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
             if gamepad.is_null() {
-                tracing::warn!(
-                    id,
-                    "host pads: SDL did not open a pad, it is left out: {}",
-                    self.api.error()
-                );
-                self.refused.push(id);
+                if self.retries.failed(id, now) {
+                    tracing::warn!(
+                        id,
+                        "host pads: SDL could not open a pad, will retry: {}",
+                        self.api.error()
+                    );
+                }
                 continue;
             }
+            self.retries.opened(id);
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             let sony = match (self.api.get_gamepad_vendor, self.api.get_gamepad_product) {
@@ -669,7 +758,8 @@ impl Thread<'_> {
                 trigger_rumble,
                 "host pads: connected: {name}"
             );
-            let raw = Raw::read(&self.api, gamepad);
+            let parity = self.dualsense_parity(gamepad);
+            let raw = Raw::read(&self.api, gamepad, parity.is_some());
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
@@ -683,6 +773,7 @@ impl Thread<'_> {
                 is_nintendo,
                 ds_triggers: super::playstation::Triggers::default(),
                 ds_lightbar: None,
+                parity,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -710,7 +801,7 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.parity.is_some());
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -729,6 +820,43 @@ impl Thread<'_> {
                 }
             }
         }
+    }
+
+    /// Opt-in DualSense PS5 Parity output channel (`LARP_DS_PARITY=1`).
+    fn dualsense_parity(&self, gamepad: Gamepad) -> Option<DualSenseParity> {
+        if !super::parity() || !dualsense::reports() {
+            return None;
+        }
+        let get_real = self.api.get_real_gamepad_type?;
+        let hid_open = self.api.hid_open_path?;
+        let hid_write = self.api.hid_write?;
+        let hid_close = self.api.hid_close?;
+        // SAFETY: open gamepad.
+        if unsafe { get_real(gamepad) } != dualsense::SDL_PS5 {
+            return None;
+        }
+        let path = self.api.get_gamepad_path.and_then(|get_path| {
+            // SAFETY: open gamepad; SDL string or null, copied immediately.
+            unsafe {
+                let p = get_path(gamepad);
+                (!p.is_null()).then(|| CStr::from_ptr(p).to_owned())
+            }
+        });
+        let bluetooth = self.api.get_gamepad_connection_state.is_some_and(|f| {
+            // SAFETY: open gamepad.
+            unsafe { f(gamepad) == SDL_JOYSTICK_CONNECTION_WIRELESS }
+        });
+        let hid = dualsense::Hid {
+            open: hid_open,
+            write: hid_write,
+            close: hid_close,
+        };
+        dualsense::opened(hid, path.clone(), bluetooth);
+        Some(DualSenseParity {
+            motors: (0, 0),
+            output: dualsense::Output::default(),
+            path,
+        })
     }
 
     /// Stops all vibration / trigger effects on a pad cleanly before closing.
@@ -765,6 +893,32 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
+            // 0. Opt-in DualSense PS5 Parity single-backend output (`LARP_DS_PARITY=1`).
+            if let Some(ds) = &mut pad.parity {
+                if let Some([low, high, _, _]) = asked[slot] {
+                    ds.motors = (low, high);
+                }
+                let Some(report) = ds.output.next(ds.motors) else {
+                    continue;
+                };
+                if let Some(send_effect) = self.api.send_gamepad_effect {
+                    // SAFETY: open DualSense gamepad and 47-byte `DS5EffectsState_t`.
+                    if unsafe { send_effect(pad.gamepad, report.as_ptr().cast(), report.len() as c_int) } {
+                        ds.output.delivered();
+                    } else {
+                        ds.output.refused();
+                        if !self.effect_refused {
+                            self.effect_refused = true;
+                            tracing::warn!(
+                                slot,
+                                "DualSense parity: SDL refused a report: {}",
+                                self.api.error()
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             // 1. Main low/high motors (all gamepads including DualSense).
             let asked_main = asked[slot].map(|[low, high, _, _]| (low, high));
             let held_main = pad
@@ -864,6 +1018,9 @@ impl Thread<'_> {
     fn stop(&mut self) {
         let pads = std::mem::take(&mut self.pads);
         for pad in pads.into_iter().flatten() {
+            if let Some(ds) = &pad.parity {
+                dualsense::closed(ds.path.as_ref());
+            }
             self.silence_pad(&pad);
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
