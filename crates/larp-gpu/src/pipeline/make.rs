@@ -2194,14 +2194,16 @@ pub(crate) fn pressure_pass() {
             };
             let was = PRESSURE_SHORT.load(Ordering::Relaxed);
             // Only shrink the idle PSO release window to 60s when OOM is truly imminent
-            // (`avail_phys < 2 GiB` or `commit_pct >= 97`), and stay calm while `avail_phys >= 3 GiB`
-            // and `commit_pct < 96` — evicting 492 active district PSOs saves only ~64 MB while
-            // causing 20+ synchronous `30–60.5 ms` `PipelineMake` reload hitches!
+            // (`commit_pct >= 96` or `avail_phys < 1 GiB && commit_pct >= 94`), and stay calm
+            // while `commit_pct < 94` (unless `avail_phys < 1 GiB && commit_pct >= 90`) —
+            // on Windows `ullAvailPhys` dips transiently under RPF/file-cache pressure while
+            // commit is only ~85–88%, and evicting 150–430 PSOs frees only ~19–56 MB while
+            // causing synchronous `40–85 ms` `PipelineMake` reload hitches (V3 §8)!
             let commit_pct = limit.checked_div(100).map_or(0, |u| commit.checked_div(u).unwrap_or(0));
-            if avail_phys < (2 << 30) || commit_pct >= 97 {
+            if commit_pct >= 96 || (avail_phys < (1 << 30) && commit_pct >= 94) {
                 use_short_idle = true;
             }
-            let why = if avail_phys >= (3 << 30) && commit_pct < 96 {
+            let why = if commit_pct < 94 && !(avail_phys < (1 << 30) && commit_pct >= 90) {
                 None
             } else {
                 short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes())

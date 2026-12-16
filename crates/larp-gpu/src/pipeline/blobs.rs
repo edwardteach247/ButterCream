@@ -2781,9 +2781,18 @@ pub(crate) fn evict_sealed_shards(idle_frames: u64) {
         return;
     }
     let force = matches!(std::env::var("LARP_EVICT_PIPELINE_LIB").ok().as_deref(), Some("1" | "true" | "on"));
-    const LOW_RAM_EVICT_BYTES: u64 = 4 << 30;
-    if !force && crate::host::available_physical_ram().is_none_or(|avail| avail >= LOW_RAM_EVICT_BYTES) {
-        return;
+    if !force {
+        // File-backed mmap shards cost 0 MB Private Commit and Windows automatically pages
+        // clean file pages out under RAM pressure. Unmapping `ID3D12PipelineLibrary1` forces
+        // synchronous 40–85 ms `CreatePipelineLibrary` re-parses on the next district miss,
+        // so only evict under true commit+RAM pressure (`avail_phys < 1.5 GiB && commit_pct >= 92`).
+        const LOW_RAM_EVICT_BYTES: u64 = 1536 << 20;
+        let low_ram = crate::host::available_physical_ram().is_some_and(|avail| avail < LOW_RAM_EVICT_BYTES);
+        let high_commit = crate::host::system_commit()
+            .is_some_and(|(used, limit)| limit > 0 && used.saturating_mul(100) / limit >= 92);
+        if !(low_ram && high_commit) {
+            return;
+        }
     }
     if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
         let (shards, bytes) = vault.evict_sealed(idle_frames);
