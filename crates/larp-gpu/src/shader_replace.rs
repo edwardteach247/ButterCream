@@ -1285,10 +1285,29 @@ fn skip_gated_mesh_foliage(hash: &str, stage: &str) -> bool {
         && !mesh_foliage_enabled()
 }
 
+/// V3-5.1 Gotcha 3: these 5 RT compute replacements index `ResourceDescriptorHeap[virt]`
+/// directly without passing through `IndirectionTable`; when `LARP_INDIRECTION_TABLE=1`
+/// is active, skip them so the translated shaders use `indirection_table_handle()`.
+fn skip_for_indirection(hash: &str, stage: &str) -> bool {
+    stage == "compute"
+        && larp_shader::emit::indirection_table_enabled()
+        && matches!(
+            hash,
+            "002e93a6cc2aa355"
+                | "07c93bfb77fecebb"
+                | "0e64f14fae060d04"
+                | "96ccb14ef981fd85"
+                | "dbdbf36298727135"
+        )
+}
+
 /// Whether `hash` of `stage` has an active replacement file (so `Shader::translated`
 /// translates with `SLOT_TABLES` lists instead of `DirectConstant` root views).
 pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
-    if skipped_by_filter(hash) || skip_gated_mesh_foliage(hash, stage) {
+    if skipped_by_filter(hash)
+        || skip_gated_mesh_foliage(hash, stage)
+        || skip_for_indirection(hash, stage)
+    {
         return false;
     }
     ReplacementHash::parse(hash)
@@ -1300,7 +1319,10 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    if skipped_by_filter(hash) || skip_gated_mesh_foliage(hash, stage) {
+    if skipped_by_filter(hash)
+        || skip_gated_mesh_foliage(hash, stage)
+        || skip_for_indirection(hash, stage)
+    {
         return None;
     }
     if stage == "compute"

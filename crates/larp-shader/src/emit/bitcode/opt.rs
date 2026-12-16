@@ -198,6 +198,7 @@ pub(crate) struct OptSummary {
 #[derive(Debug, Clone, Copy, Default)]
 struct PressureProfile {
     est_vgprs: usize,
+    loop_backedge_vgprs: usize,
     peak_predicates: usize,
     has_rt_proceed: bool,
 }
@@ -926,11 +927,33 @@ impl Module {
     pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) -> OptSummary {
         let profile = crate::emit::by_hash::current_opt_profile();
         let pressure = if passes & DEAD != 0 && !self.blocks.is_empty() {
+            // V3-5.2: run one pre-measure non-hoisting cleanup pass so `compute_pressure_profile()`
+            // measures post-DCE / post-fold VGPR pressure rather than raw uncleaned SSA noise.
+            // Use `drop_dead_insts()` (NOT `drop_dead()`) so `self.funcs` stays uncompacted
+            // until the end of `optimise_with`.
+            self.drop_dead_insts();
+            let pre_passes = passes & (FOLD | REUSE | FACTS | FIXED | LOADS);
+            if pre_passes != 0 {
+                let pre_cfg = OptConfig {
+                    cse: CseScope::AllCrossBlock,
+                    dom_loads: false,
+                    hoist_heap_handles: false,
+                    licm: LicmMode::None,
+                    descriptors: DescMode::None,
+                    sink_remat: SinkRematMode::None,
+                    wide_shifted_loads: false,
+                };
+                let mut pre_tree = None;
+                if self.merge(pre_passes, pre_cfg, &mut pre_tree) {
+                    self.drop_dead_insts();
+                }
+            }
             self.compute_pressure_profile()
         } else {
             PressureProfile::default()
         };
         let cfg = self.opt_config_for(passes, profile, ctx, &pressure);
+        let mut used_sink_remat = false;
         if passes & RAYQ != 0 {
             self.coalesce_ray_queries();
         }
@@ -1141,8 +1164,10 @@ impl Module {
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
             {
-                self.sink_and_rematerialize(cfg.sink_remat);
-                self.drop_dead();
+                used_sink_remat = self.sink_and_rematerialize(cfg.sink_remat);
+                if used_sink_remat {
+                    self.drop_dead();
+                }
             }
             // Opt-in `Mangrove` live-range, latency, group & view-bases passes.
             if !self.blocks.is_empty() {
@@ -1196,10 +1221,7 @@ impl Module {
             self.tails();
         }
         OptSummary {
-            used_sink_remat: passes & DEAD != 0
-                && passes & REUSE != 0
-                && cfg.sink_remat != SinkRematMode::None
-                && !self.blocks.is_empty(),
+            used_sink_remat,
             est_vgprs: pressure.est_vgprs,
             peak_predicates: pressure.peak_predicates,
             has_rt_proceed: pressure.has_rt_proceed,
@@ -1251,7 +1273,10 @@ impl Module {
         let Op::Call(f, args) = &self.insts[id as usize].op else {
             return false;
         };
-        match self.funcs[*f as usize].name.as_str() {
+        let Some(func) = self.funcs.get(*f as usize) else {
+            return false;
+        };
+        match func.name.as_str() {
             "dx.op.createHandleFromBinding" => true,
             "dx.op.annotateHandle" => args
                 .get(1)
@@ -1597,19 +1622,20 @@ impl Module {
         (cross_idx, words, live_in, live_out, peak_in_blk, peak)
     }
 
-    fn sink_and_rematerialize(&mut self, mode: SinkRematMode) {
+    fn sink_and_rematerialize(&mut self, mode: SinkRematMode) -> bool {
         if mode == SinkRematMode::None || self.blocks.is_empty() {
-            return;
+            return false;
         }
         const SINK_THRESHOLD: usize = 48;
         const REMAT_THRESHOLD: usize = 64;
         let tree = self.dominator_tree();
         let (_, _, _, _, _, initial_peak) = self.compute_liveness_info(&tree);
         if initial_peak < SINK_THRESHOLD {
-            return;
+            return false;
         }
         let loop_depth = self.loop_depths(&tree);
         let effects = self.effects();
+        let mut changed = false;
 
         for _ in 0..4 {
             let (cross_idx, words, live_in, _, peak_in_blk, _) = self.compute_liveness_info(&tree);
@@ -1702,6 +1728,7 @@ impl Module {
             if !any_sunk {
                 break;
             }
+            changed = true;
             for &b in &tree.order {
                 let mut new_body = std::mem::take(&mut prefix[b]);
                 for id in self.blocks[b].body.drain(..) {
@@ -1817,6 +1844,7 @@ impl Module {
             if per_blk_repl.is_empty() {
                 break;
             }
+            changed = true;
             for &b in &tree.order {
                 let mut pref = std::mem::take(&mut remat_prefix[b]);
                 if !pref.is_empty() {
@@ -1854,7 +1882,7 @@ impl Module {
         }
 
         if mode != SinkRematMode::CrossBlockRematAndIntraBlock {
-            return;
+            return changed;
         }
         let (cross_idx, words, _, live_out, _, _) = self.compute_liveness_info(&tree);
         let effects = self.effects();
@@ -1943,10 +1971,12 @@ impl Module {
                 if killed <= max_killed {
                     let moved = body.remove(idx);
                     body.insert(target - 1, moved);
+                    changed = true;
                 }
             }
             self.blocks[b].body = body;
         }
+        changed
     }
 
     /// Wave E.1 occupancy-aware pressure estimator: separates 1-bit `i1` predicates
@@ -1961,11 +1991,12 @@ impl Module {
             .iter()
             .any(|f| f.name == "dx.op.rayQuery_Proceed" || f.name.starts_with("dx.op.rayQuery_"));
         let tree = self.dominator_tree();
-        let (cross_idx, words, _live_in, live_out, _peak_in_blk, peak_raw) =
+        let (cross_idx, words, live_in, live_out, _peak_in_blk, peak_raw) =
             self.compute_liveness_info(&tree);
         if peak_raw == 0 {
             return PressureProfile {
                 est_vgprs: 0,
+                loop_backedge_vgprs: 0,
                 peak_predicates: 0,
                 has_rt_proceed,
             };
@@ -2083,8 +2114,37 @@ impl Module {
                 max_preds = max_preds.max(cur_p);
             }
         }
+        // V3-5.2: measure peak VGPRs live across any natural loop back-edge
+        // (`live_in` at every block dominated by itself through a back-edge predecessor).
+        let mut max_loop_backedge_vgprs = 0usize;
+        if words > 0 {
+            for &b in &tree.order {
+                let is_loop_header = tree.preds[b]
+                    .iter()
+                    .any(|&p| Self::dominates(&tree.idom, b, p));
+                if !is_loop_header {
+                    continue;
+                }
+                let mut hdr_v = 0usize;
+                let bb = b * words;
+                for w in 0..words {
+                    let mut bits = live_in[bb + w];
+                    while bits != 0 {
+                        let tz = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let ci = w * 64 + tz;
+                        let id = cross_to_inst[ci] as usize;
+                        if id < ni {
+                            hdr_v += usize::from(vgpr_w[id]);
+                        }
+                    }
+                }
+                max_loop_backedge_vgprs = max_loop_backedge_vgprs.max(hdr_v);
+            }
+        }
         PressureProfile {
             est_vgprs: max_vgprs,
+            loop_backedge_vgprs: max_loop_backedge_vgprs,
             peak_predicates: max_preds,
             has_rt_proceed,
         }
@@ -2202,31 +2262,48 @@ impl Module {
         if profile != OptProfile::Auto {
             return self.opt_config_of(profile);
         }
-        // Wave E.1 Blackwell/Ampere Occupancy Cost Model for `OptProfile::Auto`:
+        // V3-5.2 NVIDIA SM Occupancy Cost Model for `OptProfile::Auto`
+        // (Ampere/Ada/Blackwell register file cliffs: 32 / 40 / 48 / 64 / 80 / 96 / 128 VGPRs):
         // - Excludes `i1` SSA predicates from VGPR pressure (pre-DXC SSA `i1` counts
-        //   collapse inside `-instcombine` and previously false-triggered `Balanced`,
-        //   disabling `dom_loads`/`LICM` on hot loops; empirically caught in E-MID!).
-        // - Counts 64-bit scalars (`i64`/`f64`) as 2 VGPRs and factors high-LDS
-        //   occupancy ceilings (`>= 24 KiB` LDS + `>= 72` VGPRs).
-        // - Enables `CrossBlockAndRemat` + `wide_shifted_loads` for ALL stages on
-        //   true high-VGPR shaders, and `wide_shifted_loads` on low/moderate shaders.
-        const HIGH_PRESSURE_VGPRS: usize = 64;
-        const HIGH_PRESSURE_INV_HANDLES: usize = 10;
-        const VERY_HIGH_PRESSURE_VGPRS: usize = 84;
+        //   collapse inside `-instcombine`).
+        // - Counts 64-bit scalars (`i64`/`f64`) as 2 VGPRs, tracks loop-backedge VGPRs,
+        //   and factors high-LDS occupancy ceilings (`>= 24 KiB` LDS + `> 56` VGPRs).
+        // - Pairs `sink_and_rematerialize()` with `DxcOptMode::PostRemat` (no `-early-cse`)
+        //   so `IDxcOptimizer` preserves occupancy-saving rematerialization.
+        const AGGRESSIVE_VGPRS: usize = 80;
+        const AGGRESSIVE_LOOP_BACKEDGE_VGPRS: usize = 64;
+        const BALANCED_VGPRS: usize = 64;
+        const MODERATE_VGPRS: usize = 48;
+        const MODERATE_INV_HANDLES: usize = 8;
         const HIGH_LDS_BYTES: u32 = 24 * 1024;
-        const HIGH_LDS_VGPR_CLIFF: usize = 72;
+        const HIGH_LDS_VGPR_CLIFF: usize = 56;
         if passes & DEAD != 0 && !self.blocks.is_empty() {
             let vgprs = pressure.est_vgprs;
             let inv = self.count_invariant_heap_handles();
             let lds_bytes = ctx.total_lds_dwords.saturating_mul(4);
-            let high_pressure = vgprs >= VERY_HIGH_PRESSURE_VGPRS
-                || (vgprs >= HIGH_PRESSURE_VGPRS && inv >= HIGH_PRESSURE_INV_HANDLES)
-                || (lds_bytes >= HIGH_LDS_BYTES && vgprs >= HIGH_LDS_VGPR_CLIFF);
-            if high_pressure {
+            if vgprs > AGGRESSIVE_VGPRS
+                || pressure.loop_backedge_vgprs > AGGRESSIVE_LOOP_BACKEDGE_VGPRS
+            {
+                return OptConfig {
+                    sink_remat: SinkRematMode::CrossBlockRematAndIntraBlock,
+                    wide_shifted_loads: true,
+                    ..self.opt_config_of(OptProfile::Aggressive)
+                };
+            }
+            if vgprs > BALANCED_VGPRS
+                || (lds_bytes >= HIGH_LDS_BYTES && vgprs > HIGH_LDS_VGPR_CLIFF)
+                || (vgprs > MODERATE_VGPRS && inv >= MODERATE_INV_HANDLES)
+            {
                 return OptConfig {
                     sink_remat: SinkRematMode::CrossBlockAndRemat,
                     wide_shifted_loads: true,
                     ..self.opt_config_of(OptProfile::Balanced)
+                };
+            }
+            if vgprs > MODERATE_VGPRS {
+                return OptConfig {
+                    wide_shifted_loads: true,
+                    ..self.opt_config_of(OptProfile::NoHoist)
                 };
             }
             return self.opt_config_of(OptProfile::WideLoads);
@@ -8502,7 +8579,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    fn drop_dead_insts(&mut self) {
         let effects = self.effects();
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -8542,6 +8619,10 @@ impl Module {
                 blk.phis.clear();
             }
         }
+    }
+
+    fn drop_dead(&mut self) {
+        self.drop_dead_insts();
         self.drop_unused_functions();
         self.drop_unused_tables();
     }

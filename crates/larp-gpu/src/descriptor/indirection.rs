@@ -120,15 +120,18 @@ impl IndirectionTable {
         if virtual_count == 0 || phys_cap == 0 {
             return None;
         }
-        let bytes = u64::from(virtual_count) * 4;
+        // Allocate `virtual_count + 1` dwords (`V3-5.1` Gotcha 1): index `virtual_count`
+        // is a permanent `title_null` sentinel so OOB shader `UMin(index, VIRTUAL_VIEWS_MAX)`
+        // always resolves to `title_null` and NEVER falls back to physical slot 0.
+        let bytes = u64::from(virtual_count + 1) * 4;
         let (buffer, raw_ptr) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
             Some(made) => made,
             None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
         };
-        // SAFETY: `raw_ptr` spans `virtual_count` `u32` elements; `buffer` is live.
+        // SAFETY: `raw_ptr` spans `virtual_count + 1` `u32` elements; `buffer` is live.
         let gpu = unsafe {
             let dst = raw_ptr.cast::<u32>();
-            for i in 0..virtual_count as usize {
+            for i in 0..=virtual_count as usize {
                 dst.add(i).write(title_null);
             }
             buffer.GetGPUVirtualAddress()
@@ -157,7 +160,7 @@ impl IndirectionTable {
 
     #[cfg(test)]
     pub(crate) fn new_mock(virtual_count: u32, phys_cap: u32, title_null: u32) -> Self {
-        let mut store: Box<[u32]> = vec![title_null; virtual_count as usize].into_boxed_slice();
+        let mut store: Box<[u32]> = vec![title_null; (virtual_count + 1) as usize].into_boxed_slice();
         let data = store.as_mut_ptr();
         Self {
             buffer: None,
@@ -192,7 +195,7 @@ impl IndirectionTable {
 
     #[inline(always)]
     pub(crate) fn byte_width(&self) -> u64 {
-        u64::from(self.virtual_count) * 4
+        u64::from(self.virtual_count + 1) * 4
     }
 
     #[allow(dead_code)]
@@ -724,6 +727,18 @@ mod tests {
             assert!(seen.insert(p), "duplicate physical slot {p}");
         }
         assert_eq!(seen.len(), 512);
+    }
+
+    #[test]
+    fn indirection_sentinel_slot_maps_oob_to_title_null() {
+        let tbl = IndirectionTable::new_mock(4096, 512, 770_622);
+        // Sentinel lives at virtual index `virtual_count` (`4096`), so GPU shader clamp
+        // `UMin(virt, VIRTUAL_VIEWS_MAX)` reads `title_null` instead of physical slot 0.
+        assert_eq!(tbl.byte_width(), (4096 + 1) * 4);
+        let sentinel = unsafe { *tbl.data.add(4096) };
+        assert_eq!(sentinel, 770_622);
+        let slot0 = unsafe { *tbl.data.add(0) };
+        assert_eq!(slot0, 770_622);
     }
 
     #[test]

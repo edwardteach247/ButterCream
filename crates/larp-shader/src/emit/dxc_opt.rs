@@ -394,6 +394,21 @@ impl Drop for Optimizer {
 pub(crate) enum DxcOptMode {
     Standard,
     LowPressure,
+    /// `V3-5.2`: pass-order inversion when `sink_and_rematerialize()` actually
+    /// moved/cloned `>= 1` instruction — omits `-early-cse` so DXC does NOT
+    /// re-hoist rematerialized expressions back across high-pressure blocks.
+    PostRemat,
+}
+
+impl DxcOptMode {
+    #[cfg(test)]
+    pub(crate) fn pass_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Standard => PASS_NAMES,
+            Self::LowPressure => LOW_PRESSURE_PASS_NAMES,
+            Self::PostRemat => POST_REMAT_PASS_NAMES,
+        }
+    }
 }
 
 const PASS_NAMES: &[&str] = &[
@@ -406,6 +421,21 @@ const PASS_NAMES: &[&str] = &[
     "-adce",
     "-simplifycfg",
     "-early-cse",
+    "-dse",
+    "-dce",
+    "-globaldce",
+    "-hlsl-dxilfinalize",
+    "-hlsl-dxilemit",
+];
+
+const POST_REMAT_PASS_NAMES: &[&str] = &[
+    "-opt-mod-passes",
+    "-hlsl-dxilload",
+    "-simplifycfg",
+    "-sccp",
+    "-instcombine",
+    "-adce",
+    "-simplifycfg",
     "-dse",
     "-dce",
     "-globaldce",
@@ -456,10 +486,14 @@ fn encode_pass_list(names: &[&str]) -> EncodedPasses {
 fn encoded_passes(mode: DxcOptMode) -> &'static EncodedPasses {
     static STANDARD: OnceLock<EncodedPasses> = OnceLock::new();
     static LOW_PRESSURE: OnceLock<EncodedPasses> = OnceLock::new();
+    static POST_REMAT: OnceLock<EncodedPasses> = OnceLock::new();
     match mode {
         DxcOptMode::Standard => STANDARD.get_or_init(|| encode_pass_list(PASS_NAMES)),
         DxcOptMode::LowPressure => {
             LOW_PRESSURE.get_or_init(|| encode_pass_list(LOW_PRESSURE_PASS_NAMES))
+        }
+        DxcOptMode::PostRemat => {
+            POST_REMAT.get_or_init(|| encode_pass_list(POST_REMAT_PASS_NAMES))
         }
     }
 }

@@ -281,12 +281,49 @@ pub mod mesh_report_cell {
     pub const USED: u32 = 11;
 }
 
-/// The view-heap slot of the mesh count report's buffer: two past
-/// [`heap_view_slot`] (the slot after the loop report's), the same in every
-/// shader translated under one limit. The host shows the buffer there,
-/// writable; where it does not, the slot is null and the adds do nothing.
+/// Maximum virtual bindless view slots supported by the `V3-5.1` IndirectionTable
+/// (`1,245,184` slots; index `VIRTUAL_VIEWS_MAX` holds the permanent `title_null` sentinel).
+pub const VIRTUAL_VIEWS_MAX: u32 = 1_245_184;
+
+static INDIRECTION_TABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables virtual-to-physical `IndirectionTable` indirection in
+/// translated shaders (`V3-5.1` Option B, `dynamic_base + 3`, 0 root-sig dwords).
+pub fn set_indirection_table(on: bool) {
+    INDIRECTION_TABLE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether translated shaders indirect `RootType::ResourceHeap` virtual indices
+/// through [`indirection_view_slot`]. Defaults OFF unless `LARP_INDIRECTION_TABLE=1`
+/// or enabled by the host via [`set_indirection_table`].
+pub fn indirection_table_enabled() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let ov = *ENV.get_or_init(|| {
+        match std::env::var("LARP_INDIRECTION_TABLE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("1" | "on" | "true") => Some(true),
+            Some("0" | "off" | "false") => Some(false),
+            _ => None,
+        }
+    });
+    ov.unwrap_or_else(|| INDIRECTION_TABLE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// View-heap slot of the permanent `IndirectionTable` raw SRV (`dynamic_base + 3`,
+/// `V3-5.1` Option B — zero root-signature dwords).
+pub fn indirection_view_slot() -> u32 {
+    heap_view_slot() + 3
+}
+
+/// The view-heap slot of the mesh count report's buffer: four past
+/// [`heap_view_slot`] (after `+0 heap_view`, `+1 loop_report`, `+2 slot_table_ring`,
+/// `+3 indirection_view`, fixing the `+2` collision in `V3-5.1`).
 pub fn mesh_report_slot() -> u32 {
-    heap_view_slot() + 2
+    heap_view_slot() + 4
 }
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
@@ -483,6 +520,8 @@ pub(crate) struct Shader {
     lds: Option<V>,
     main: V,
     pub entry: usize,
+    /// Minimum DXIL shader model minor version required by emitted ops (`6`..=`10`, `V3-5.3`).
+    pub min_sm_minor: u32,
     /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
     const_handles: std::collections::HashMap<(V, bool, (u32, u32)), V>,
 }
@@ -577,8 +616,51 @@ impl Shader {
             lds: None,
             main,
             entry,
+            min_sm_minor: 6,
             const_handles: std::collections::HashMap::new(),
         }
+    }
+
+    /// Returns the hoisted entry-block raw-SRV handle for the `V3-5.1` Option B
+    /// `IndirectionTable` (`ResourceDescriptorHeap[indirection_view_slot()]`, 0 root-sig dwords).
+    pub fn indirection_table_handle(&mut self) -> V {
+        let idx = self.m.i32(indirection_view_slot());
+        self.heap_handle(self.entry, idx, false, false, (11, 0))
+    }
+
+    /// Effective DXIL shader model minor version (`6`..=`10`, `V3-5.3`).
+    /// Auto defaults stay clamped `<= 9` (matching bundled `dxil.dll 1.9`) unless
+    /// an SM 6.10 op (`min_sm_minor >= 10`) is emitted on an SM 6.10 host or
+    /// `LARP_TARGET_SM=6.10` is explicitly requested.
+    pub fn effective_sm_minor(&self) -> u32 {
+        let target = super::lower::target_shader_model() & 0xF;
+        let sm = target.max(self.min_sm_minor);
+        if self.min_sm_minor >= 10 && super::lower::host_supports_sm610() {
+            10
+        } else {
+            sm.clamp(6, 10)
+        }
+    }
+
+    /// SM 6.10 `dx.op.rayQuery_CommittedTrianglePositions` (op `260`, `V3-5.3`):
+    /// fetches the 3 world/object-space vertex positions (`[f32; 9]` / 3x float3)
+    /// directly from BLAS geometry without a manual vertex buffer read.
+    #[allow(dead_code)]
+    pub(super) fn ray_query_committed_triangle_positions(&mut self, block: usize, rq: V) -> V {
+        self.min_sm_minor = self.min_sm_minor.max(10);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let ret = self
+            .m
+            .named_struct("dx.types.TrianglePositions", vec![f32t; 9]);
+        self.op(
+            block,
+            "rayQuery_CommittedTrianglePositions",
+            Attr::ReadOnly,
+            ret,
+            260,
+            &[rq],
+        )
     }
 
     /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
@@ -1566,9 +1648,11 @@ impl Shader {
         let ident = self.m.md_str("larp");
         let ident = self.m.md_node(vec![Some(ident)]);
         self.m.named_md("llvm.ident", vec![ident]);
+        let sm_minor = self.effective_sm_minor();
         let one = i32c(&mut self, 1);
         let six = i32c(&mut self, 6);
-        let version = self.m.md_node(vec![Some(one), Some(six)]);
+        let minor_md = i32c(&mut self, sm_minor);
+        let version = self.m.md_node(vec![Some(one), Some(minor_md)]);
         self.m.named_md("dx.version", vec![version]);
         self.m.named_md("dx.valver", vec![version]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
@@ -1580,7 +1664,7 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
+        let sm = self.m.md_node(vec![Some(name), Some(six), Some(minor_md)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
@@ -1602,17 +1686,18 @@ impl Shader {
         // Opt-in DXC-style loop structurization for Linux/vkd3d-proton (`Whiskey`, `LARP_LOOP_SHAPE=1`).
         self.m.shape_loops();
         let mut bitcode = self.m.write();
+        let sm_word = kind << 16 | (0x60 | sm_minor);
+        let dxil_ver = 0x100u32 | sm_minor;
         let mut dxil_header = [0u8; 24];
-        dxil_header[0..4].copy_from_slice(&(kind << 16 | 0x66).to_le_bytes());
+        dxil_header[0..4].copy_from_slice(&sm_word.to_le_bytes());
         dxil_header[8..12].copy_from_slice(b"DXIL");
-        dxil_header[12..16].copy_from_slice(&0x106u32.to_le_bytes());
+        dxil_header[12..16].copy_from_slice(&dxil_ver.to_le_bytes());
         dxil_header[16..20].copy_from_slice(&16u32.to_le_bytes());
         let mut reflected_sfi0 = None;
         if dxc_active {
-            let dxc_mode = if !opt_summary.used_sink_remat
-                && !opt_summary.has_rt_proceed
-                && opt_summary.est_vgprs < 48
-            {
+            let dxc_mode = if opt_summary.used_sink_remat {
+                super::dxc_opt::DxcOptMode::PostRemat
+            } else if !opt_summary.has_rt_proceed && opt_summary.est_vgprs < 48 {
                 super::dxc_opt::DxcOptMode::LowPressure
             } else {
                 super::dxc_opt::DxcOptMode::Standard
@@ -1634,10 +1719,10 @@ impl Shader {
             }
         }
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
+        dxil.extend(sm_word.to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend(dxil_ver.to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
@@ -1708,6 +1793,7 @@ impl Shader {
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
             view_id: exact_view_id.as_deref(),
+            sm_minor,
         });
         let hash = [0u8; 20];
         let psg1 = program_signature(&self.prims, false);
@@ -1986,6 +2072,66 @@ mod tests {
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut container).expect("exact dx.viewIdState failed dxil.dll validation!");
         }
+    }
+
+    #[test]
+    fn dynamic_sm_66_through_69_validate_against_dxil_dll() {
+        use crate::emit::validator::Validator;
+        let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) else {
+            return;
+        };
+        for sm_minor in [6u32, 7, 8, 9] {
+            for wave_size in [None, Some(32u32)] {
+                let mut s = Shader::new(false);
+                s.threads = Some([64, 1, 1]);
+                s.wave_size = wave_size;
+                s.min_sm_minor = sm_minor;
+                let b = s.entry;
+                let i32t = s.t.i32;
+                let zero = s.m.i32(0);
+                let tid = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+                let h = s.indirection_table_handle();
+                let undef = s.m.undef(i32t);
+                let two = s.m.i32(2);
+                let byte_off = s.m.bin(b, Bin::Shl, tid, two);
+                let mask = s.m.i8(1);
+                let align = s.m.i32(4);
+                let res_ret = s.t.res_ret;
+                let ld = s.op(
+                    b,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    139,
+                    &[h, byte_off, undef, mask, align],
+                );
+                let val = s.m.extract(b, ld, 0);
+                let undef_f32 = s.m.undef(s.t.f32);
+                let h_uav = s.root_uav_handle(0);
+                let voidt = s.t.void;
+                s.op(
+                    b,
+                    "rawBufferStore.f32",
+                    Attr::NoUnwind,
+                    voidt,
+                    140,
+                    &[h_uav, byte_off, undef, val, undef_f32, undef_f32, undef_f32, mask, align],
+                );
+                s.m.terminate(b, Term::Ret);
+                let mut container = s.finish();
+                v.validate(&mut container).unwrap_or_else(|e| {
+                    panic!(
+                        "SM 6.{sm_minor} (wave_size={wave_size:?}) compute shader failed dxil.dll validation: {e}"
+                    )
+                });
+            }
+        }
+        // Verify `DxcOptMode::PostRemat` omits `-early-cse` so IDxcOptimizer never undoes remat.
+        let post_remat_passes = crate::emit::dxc_opt::DxcOptMode::PostRemat.pass_names();
+        assert!(
+            !post_remat_passes.iter().any(|&p| p.contains("early-cse")),
+            "DxcOptMode::PostRemat must omit -early-cse"
+        );
     }
 }
 

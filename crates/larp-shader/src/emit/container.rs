@@ -166,9 +166,11 @@ pub(crate) struct Psv<'a> {
     /// Exact input-to-output scalar dependency bitmask table (`ni * no.div_ceil(32)` u32s),
     /// matching `dx.viewIdState` when `Some`; `None` falls back to conservative all-ones.
     pub view_id: Option<&'a [u32]>,
+    /// Shader model minor version (6..=10); SM 6.8+ uses `PSVRuntimeInfo3` (52 bytes).
+    pub sm_minor: u32,
 }
 
-/// `PSV0` with runtime info version 2 (validator 1.6).
+/// `PSV0` with runtime info version 2 (SM 6.6–6.7, 48 bytes) or version 3 (SM 6.8+, 52 bytes).
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
@@ -184,7 +186,17 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             out.extend(v.to_le_bytes());
         }
     };
-    u32s(&mut out, &[48]);
+    let is_psv3 = p.sm_minor >= 8;
+    // Names of arbitrary semantics (system values use ""), plus entry name for PSV3.
+    let mut strings = vec![0u8];
+    let entry_name_off = if is_psv3 {
+        let off = strings.len() as u32;
+        strings.extend_from_slice(b"main\0");
+        off
+    } else {
+        0
+    };
+    u32s(&mut out, &[if is_psv3 { 52 } else { 48 }]);
     let mut info = [0u8; 48];
     info[0] = u8::from(p.flag);
     if p.stage == 0 {
@@ -225,6 +237,9 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
     out.extend(info);
+    if is_psv3 {
+        out.extend(entry_name_off.to_le_bytes());
+    }
     u32s(&mut out, &[p.bindings.len() as u32]);
     if !p.bindings.is_empty() {
         u32s(&mut out, &[24]);
@@ -235,8 +250,6 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             );
         }
     }
-    // Names of arbitrary semantics (system values use ""), then indices.
-    let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
