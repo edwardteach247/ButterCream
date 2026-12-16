@@ -1067,19 +1067,26 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some(depth_copy), Some(vectors_copy)) =
+        (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors))
+    else {
         return;
     };
+    let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    // Bracket title depth/vectors to COPY_SOURCE when resting in exact
+    // `LAYOUT_SHADER_RESOURCE` (`V3-4.4` `LARP_EXACT_SRV_LAYOUT=1`), and keep
+    // our private FG copies in `INPUT_REST`.
     crate::barriers::loom_work(list);
+    let (mut there, mut back) = crate::barriers::bracket_layer_copy(list, &depth_copy, None);
+    let (v_there, v_back) = crate::barriers::bracket_layer_copy(list, &vectors_copy, None);
+    there.extend(v_there);
+    back.extend(v_back);
     list.mark_gpu_work();
+    crate::barriers::record_textures7(&list.list7, &there);
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
