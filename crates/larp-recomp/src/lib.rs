@@ -323,18 +323,16 @@ fn alloc_near_rw(near_addr: usize) -> Option<usize> {
 #[cfg(windows)]
 unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), &'static str> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut old = 0u32;
     // SAFETY: valid code page inside mapped title image, before title threads run.
-    let ok = unsafe { VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) };
-    if ok == 0 {
+    if !unsafe { larp_loader::protect_for_patch(at, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } {
         return Err("VirtualProtect RWX failed");
     }
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        let mut ignored = 0u32;
-        VirtualProtect(at as *const _, bytes.len(), old, &mut ignored);
+        larp_loader::restore_after_patch(at, bytes.len(), old);
         FlushInstructionCache(GetCurrentProcess(), at as *const _, bytes.len());
     }
     Ok(())
@@ -344,12 +342,16 @@ unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<(), &'static str> {
 pub(crate) struct DetourPool {
     base: usize,
     used: usize,
+    from_slab: bool,
 }
 
 #[cfg(windows)]
 impl DetourPool {
     pub(crate) fn new(near_addr: usize) -> Option<Self> {
-        Some(Self { base: alloc_near_rw(near_addr)?, used: 0 })
+        if let Some(slab) = larp_loader::alloc_from_stub_slab(STUBS_LEN, 64) {
+            return Some(Self { base: slab, used: 0, from_slab: true });
+        }
+        Some(Self { base: alloc_near_rw(near_addr)?, used: 0, from_slab: false })
     }
 
     pub(crate) fn emit_tail_jump(&mut self, replacement: usize) -> Option<usize> {
@@ -375,9 +377,11 @@ impl DetourPool {
         let mut old = 0u32;
         // SAFETY: `self.base..self.base + STUBS_LEN` is our RW allocation; no title threads run yet.
         unsafe {
-            let ok = VirtualProtect(self.base as *const _, STUBS_LEN, PAGE_EXECUTE_READ, &mut old);
-            if ok == 0 {
-                tracing::warn!("larp-recomp: VirtualProtect(PAGE_EXECUTE_READ) on DetourPool failed");
+            if !self.from_slab {
+                let ok = VirtualProtect(self.base as *const _, STUBS_LEN, PAGE_EXECUTE_READ, &mut old);
+                if ok == 0 {
+                    tracing::warn!("larp-recomp: VirtualProtect(PAGE_EXECUTE_READ) on DetourPool failed");
+                }
             }
             if self.used > 0 {
                 FlushInstructionCache(GetCurrentProcess(), self.base as *const _, self.used);

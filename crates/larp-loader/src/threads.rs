@@ -524,6 +524,7 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
         notify.iter().for_each(notify_one);
     } else {
         notify.iter().rev().for_each(notify_one);
+        crate::tls::free_current_thread();
     }
     if let Some(saved) = saved {
         saved.restore();

@@ -2189,12 +2189,10 @@ static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)>
 /// module's block: a write at a title offset there lands past its end, in
 /// whatever the heap put behind it.
 pub(crate) fn title_tls_block() -> usize {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    let index = larp_loader::title_tls_index().unwrap_or(0) as usize;
-    // SAFETY: the array has a slot for every TLS index of the process.
-    unsafe { ((array + index * 8) as *const usize).read() }
+    // SAFETY: reads the calling thread's title static TLS block via direct inline
+    // TEB `TlsSlots` (supporting both `V3-2.4` manual large-page mapping and
+    // `LARP_TLS_DIRECT=1`) with automatic fallback to `gs:[0x58][index]`.
+    unsafe { larp_loader::current_title_tls_block() }
 }
 
 /// The camera of the frame the calling thread draws, from the title's
@@ -2203,19 +2201,12 @@ pub(crate) fn title_tls_block() -> usize {
 /// flags). For frame generation (`larp_gpu::dlssfg`), which checks it
 /// against the dispatch.
 fn camera() -> Option<larp_hle::dlssfg::Camera> {
-    let (v, base, tls_index) = VIEWPORTS.get()?;
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    if array == 0 {
-        return None;
-    }
-    // SAFETY: the thread's TLS array and, if the thread has one, the
-    // title's static block in it (the dispatch is recorded by a thread of
-    // the title's); the title's globals in its mapped image, the index
-    // bounded so that the record read is inside it.
+    let (v, base, _tls_index) = VIEWPORTS.get()?;
+    // SAFETY: the thread's title static TLS block (supports both manual
+    // large-page TLS and OS loader TLS) and the title's globals in its
+    // mapped image, the index bounded so that the record read is inside it.
     unsafe {
-        let block = ((array + 8 * *tls_index as usize) as *const usize).read();
+        let block = larp_loader::current_title_tls_block();
         if block == 0 {
             return None;
         }

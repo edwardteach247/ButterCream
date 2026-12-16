@@ -30,7 +30,7 @@ use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind, Register};
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 #[cfg(windows)]
-use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -424,13 +424,13 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
         for section in &code {
             let start = base + section.start as usize;
             let mut old = 0u32;
-            if VirtualProtect(start as *const _, section.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            if !crate::windows::protect_for_patch(start, section.len(), PAGE_EXECUTE_READWRITE, &mut old) {
                 return Err(MoveError::Protect(section.start));
             }
             for &(field, new) in aimed.iter().filter(|(field, _)| section.contains(field)) {
                 ((base + field as usize) as *mut i32).write_unaligned(new);
             }
-            VirtualProtect(start as *const _, section.len(), old, &mut old);
+            crate::windows::restore_after_patch(start, section.len(), old);
             FlushInstructionCache(GetCurrentProcess(), start as *const _, section.len());
         }
     }

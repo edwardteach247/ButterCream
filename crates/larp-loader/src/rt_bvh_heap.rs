@@ -17,7 +17,7 @@
 #[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 #[cfg(windows)]
-use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -224,11 +224,11 @@ unsafe fn write_rdata(target: usize, old: &[u8], new: &[u8]) -> Result<(), crate
             return Err(crate::DetourError::OtherCode(target));
         }
         let mut before = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_READWRITE, &mut before) == 0 {
+        if !crate::windows::protect_for_patch(target, len, PAGE_READWRITE, &mut before) {
             return Err(crate::DetourError::Protect(target));
         }
         std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, before, &mut before);
+        crate::windows::restore_after_patch(target, len, before);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     Ok(())

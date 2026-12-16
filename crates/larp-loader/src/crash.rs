@@ -671,18 +671,9 @@ fn read_cstr_if_readable(at: usize, max_len: usize) -> Option<String> {
     Some(format!("{}...", String::from_utf8_lossy(&buf)))
 }
 
-/// Reads the title TLS slot for `index` and its `+0x180..+0x1d0` diagnostic
-/// words only when both the TLS pointer slot and the block are readable.
-fn read_tls_block_words(array: usize, index: u32) -> Option<(usize, [u64; 10])> {
-    let slot = (array != 0)
-        .then(|| {
-            usize::try_from(index)
-                .ok()
-                .and_then(|i| i.checked_mul(size_of::<usize>()))
-                .and_then(|off| array.checked_add(off))
-        })
-        .flatten()?;
-    let block = read_usize_if_readable(slot)?;
+/// Reads the title TLS block's `+0x180..+0x1d0` diagnostic words only when
+/// `block` is committed readable memory.
+fn read_tls_block_words_at(block: usize) -> Option<(usize, [u64; 10])> {
     if block == 0 || block.checked_add(0x1D0).is_none() || !readable(block, 0x1D0) {
         return None;
     }
@@ -928,13 +919,11 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words
     // there say how wide the write that spoiled it was.
-    if code as u32 == 0x8000_0003
-        && let Some(index) = crate::tls::title_tls_index()
-    {
-        let array: usize;
-        // SAFETY: the thread's TLS array pointer, a plain load.
-        unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-        if let Some((block, words)) = read_tls_block_words(array, index) {
+    if code as u32 == 0x8000_0003 {
+        // SAFETY: reads the calling thread's title static TLS block via direct inline TEB
+        // slots (supporting both manual large-page mapping and OS loader TLS).
+        let block = unsafe { crate::tls::current_title_tls_block() };
+        if let Some((block, words)) = read_tls_block_words_at(block) {
             let formatted: Vec<String> = words.iter().map(|w| format!("{w:#x}")).collect();
             line(format!(
                 "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
@@ -1163,6 +1152,23 @@ pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
+static MANUAL_MODULES: std::sync::Mutex<Vec<(usize, usize, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a manually mapped (`V3-2.4` `MEM_LARGE_PAGES`) image range so crash
+/// stack walks resolve `larp-image+0x...` even without `LoadLibraryExW`.
+pub(crate) fn register_manual_module(base: usize, size: usize, name: String) {
+    if let Ok(mut list) = MANUAL_MODULES.lock() {
+        list.retain(|(b, _, _)| *b != base);
+        list.push((base, base.saturating_add(size), name));
+    }
+}
+
+pub(crate) fn unregister_manual_module(base: usize) {
+    if let Ok(mut list) = MANUAL_MODULES.lock() {
+        list.retain(|(b, _, _)| *b != base);
+    }
+}
+
 fn module_of(address: usize) -> Option<String> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
@@ -1174,6 +1180,13 @@ fn module_of(address: usize) -> Option<String> {
         )
     };
     if found == 0 {
+        if let Ok(list) = MANUAL_MODULES.try_lock() {
+            for (base, end, name) in list.iter() {
+                if address >= *base && address < *end {
+                    return Some(format!("{name}+{:#x}", address - *base));
+                }
+            }
+        }
         return None;
     }
     let mut path = [0u16; 260];

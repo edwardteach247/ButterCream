@@ -374,11 +374,16 @@ fn hooks() -> [usize; 2] {
         None => match crate::runtime::main_image() {
             Some(base) => *AT.get_or_init(|| {
                 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-                // SAFETY: a mapped image and a NUL-terminated name.
-                let at = unsafe {
-                    GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
-                }
-                .map_or(0, |f| f as usize);
+                let sym = c"__XMemAllocationHooks__".as_ptr().cast::<u8>();
+                // Resolve directly from the mapped PE export directory first so
+                // manually mapped `2 MiB MEM_LARGE_PAGES` images (`V3-2.4`) work
+                // identically to `LoadLibraryExW` images.
+                let at = unsafe { crate::runtime::resolve_image_export(base, sym) }
+                    .or_else(|| {
+                        // SAFETY: a mapped image and a NUL-terminated name.
+                        unsafe { GetProcAddress(base as _, sym) }.map(|f| f as usize)
+                    })
+                    .unwrap_or(0);
                 tracing::debug!(found = at != 0, "xmem allocation hooks: looked up");
                 at
             }),
