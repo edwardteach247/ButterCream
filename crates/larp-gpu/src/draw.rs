@@ -3576,7 +3576,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let Some((buffer, offset, _, to)) = list.scratch_view(u64::from(size)) else {
+    let Some((buffer, offset, gpu_base, width, to)) = list.scratch_view_meta(u64::from(size)) else {
         crate::host::CARD_CONSTANTS[11].fetch_add(1, Ordering::Relaxed);
         return None;
     };
@@ -3586,7 +3586,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::Scratch(buffer.as_raw(), offset))
+    Some(Constants::Scratch(buffer.as_raw(), offset, gpu_base, width))
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -3745,14 +3745,14 @@ enum Constants {
     /// In the heap view (`HostHeap::heap_view`), at this offset in units of
     /// 16 bytes: the card reads the fed heap's bytes where they are.
     InHeap(u32),
-    /// In an existing host card buffer held by `list` (`shadow.buffer.as_raw()`),
+    /// In an existing host card buffer held by `list` (`(raw, offset, gpu_base, width)`),
     /// on 256 bytes with room for the view: cached per list in `State::const_views`.
-    Card(*mut std::ffi::c_void, u64),
-    /// In one-shot scratch upload memory held by `list` (`buffer.as_raw()`),
+    Card(*mut std::ffi::c_void, u64, u64, u64),
+    /// In one-shot scratch upload memory held by `list` (`(raw, offset, gpu_base, width)`),
     /// on 256 bytes: unique per draw, zero `ID3D12Resource` COM refcount churn.
-    Scratch(*mut std::ffi::c_void, u64),
-    /// Owned resource returned by `list.card_constants_at`.
-    Owned(ID3D12Resource, u64),
+    Scratch(*mut std::ffi::c_void, u64, u64, u64),
+    /// Owned resource returned by `list.card_constants_at` (`(buf, offset, gpu_base, width)`).
+    Owned(ID3D12Resource, u64, u64, u64),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -3787,7 +3787,7 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             hold_fed_list(list, fed_held_list, shadow, address, u64::from(size), Who::TableCbv);
-            return Some(Constants::Card(shadow.buffer.as_raw(), offset));
+            return Some(Constants::Card(shadow.buffer.as_raw(), offset, shadow.buffer_gpu(), shadow.host_shape().0));
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -3809,7 +3809,7 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            return Some(Constants::Card(shadow.buffer.as_raw(), offset));
+            return Some(Constants::Card(shadow.buffer.as_raw(), offset, shadow.buffer_gpu(), shadow.host_shape().0));
         }
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
     }
@@ -3845,7 +3845,7 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
-            return Some(Constants::Card(shadow.buffer.as_raw(), offset));
+            return Some(Constants::Card(shadow.buffer.as_raw(), offset, shadow.buffer_gpu(), shadow.host_shape().0));
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -3863,7 +3863,8 @@ fn table_constants(
             );
         }
         drop(named);
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::Owned(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size))
+            .map(|(buffer, at, gpu_base, cap)| Constants::Owned(buffer, at, gpu_base, cap))
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -3885,11 +3886,11 @@ fn table_constants(
     if touches_owned {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
+    let (buffer, offset, gpu_base, width, to) = list.scratch_view_meta(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::Scratch(buffer.as_raw(), offset))
+    Some(Constants::Scratch(buffer.as_raw(), offset, gpu_base, width))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -4116,6 +4117,7 @@ fn mirror_heap_slot(
 
 fn process_heap_mirror_chunks(job: &HeapMirrorJob) {
     const CHUNK: usize = 128;
+    let _walk = crate::descriptor::host::HeapPassWalk::enter();
     let _retire_batch = crate::descriptor::host::batch_retire_guard();
     // SAFETY: valid for the duration of the active job.
     let heap = unsafe { &*job.heap };
@@ -4762,6 +4764,7 @@ fn run_heap_pass_core(
         0
     };
     if serial_start < slots.len() {
+        let _walk = crate::descriptor::host::HeapPassWalk::enter();
         let _retire_batch = crate::descriptor::host::batch_retire_guard();
         for (n, &index) in slots.iter().enumerate().skip(serial_start) {
             if host.buffer_slot_held(index) {
@@ -9439,28 +9442,12 @@ impl State {
         use larp_shader::emit::{DirectPlan, DirectSource, direct_plan};
         let (width, gpu, offset, source) = match at {
             Constants::InHeap(units) => {
-                let buf = crate::heapfeed::card_buffer()?.0;
-                // SAFETY: live fed-heap card buffer.
-                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
+                let (w, g) = crate::heapfeed::card_buffer_meta()?;
                 (w, g, u64::from(units) * 16, DirectSource::Heap)
             }
-            Constants::Card(raw, offset) => {
-                // SAFETY: borrowed D3D12 resource held alive by `list`.
-                let buf = unsafe { ID3D12Resource::from_raw_borrowed(&raw)? };
-                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
-                (w, g, offset, DirectSource::Card)
-            }
-            Constants::Scratch(raw, offset) => {
-                // SAFETY: borrowed list scratch buffer held alive by `list`.
-                let buf = unsafe { ID3D12Resource::from_raw_borrowed(&raw)? };
-                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
-                (w, g, offset, DirectSource::Cpu)
-            }
-            Constants::Owned(buf, offset) => {
-                // SAFETY: live D3D12 buffer owned by `at`.
-                let (w, g) = unsafe { (buf.GetDesc().Width, buf.GetGPUVirtualAddress()) };
-                (w, g, offset, DirectSource::Copied)
-            }
+            Constants::Card(_, offset, g, w) => (w, g, offset, DirectSource::Card),
+            Constants::Scratch(_, offset, g, w) => (w, g, offset, DirectSource::Cpu),
+            Constants::Owned(_buf, offset, g, w) => (w, g, offset, DirectSource::Copied),
         };
         let end = u64::from(d.end);
         let plan = direct_plan(source, width.saturating_sub(offset), size, d.end);
@@ -10892,6 +10879,7 @@ impl State {
             results.resize_with(slots.len(), || SlotMirror::Replace(None));
             HeapMirrorPool::get().run(heap, host, &slots, &mut results);
         } else {
+            let _walk = crate::descriptor::host::HeapPassWalk::enter();
             let _retire_batch = crate::descriptor::host::batch_retire_guard();
             for &index in &slots {
                 results.push(mirror_heap_slot(heap, host, index));
@@ -11641,10 +11629,9 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            let off = s.offset_in(address).unwrap_or_else(|| s.gpu(address).wrapping_sub(s.buffer_gpu()));
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), off, what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -14894,7 +14881,7 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Some(Constants::Card(raw, offset)) => {
+                Some(Constants::Card(raw, offset, _, _)) => {
                     if let Some(t) = cold.touched_counts.as_deref_mut() {
                         *t = true;
                     }
@@ -14916,7 +14903,7 @@ impl State {
                     count(constant_kind);
                     constants(index)
                 }
-                Some(Constants::Scratch(raw, offset)) => {
+                Some(Constants::Scratch(raw, offset, _, _)) => {
                     if let Some(t) = cold.touched_counts.as_deref_mut() {
                         *t = true;
                     }
@@ -14934,7 +14921,7 @@ impl State {
                     count(constant_kind);
                     constants(index)
                 }
-                Some(Constants::Owned(buffer, offset)) => {
+                Some(Constants::Owned(buffer, offset, _, _)) => {
                     if let Some(t) = cold.touched_counts.as_deref_mut() {
                         *t = true;
                     }

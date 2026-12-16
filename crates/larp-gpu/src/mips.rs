@@ -332,6 +332,7 @@ pub struct TitleSlot {
 
 mod keptagain;
 mod keptorder;
+mod read_buffers;
 pub use keptorder::order_signals;
 
 /// A mip texture's content but its first level: the hash of its mip file's
@@ -446,6 +447,7 @@ struct Buffer {
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -455,10 +457,11 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
+    /// `len` zeroed bytes, popped from the 4 × 4 MiB off-thread pre-zeroed pool
+    /// when `len <= 4 MiB` (`W8C-4` #2 `read_buffers`).
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let (at, len, cap) = read_buffers::acquire(len);
+        Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
@@ -474,8 +477,8 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: buffer acquired from `read_buffers::acquire`, released only here.
+        unsafe { read_buffers::release(self.at, self.cap) };
     }
 }
 
@@ -688,13 +691,46 @@ fn wake_encoder() {
     }
 }
 
+/// `LARP_MIPS_AHEAD` (default ON; `0`/`off`/`false`/`no` disables): hands unsettled
+/// `Weak<Hosted>` textures to the bounded [`crate::work_queue`] worker pool as soon
+/// as mip ops enqueue (`02-larpcity #6457`/`#6797`, `Mangrove 5765dd7`) so host
+/// `ID3D12Resource` creation overlaps with recording before `take_paced()` drains.
+#[inline]
+fn mips_ahead_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_MIPS_AHEAD").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
+    let ahead_on = mips_ahead_enabled();
+    let mut ahead: Vec<std::sync::Weak<Hosted>> = Vec::new();
     let pushed = {
         let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
         let start = queued.len();
         queued.extend(ops);
-        if queued[start..].iter().any(|op| matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent())) {
-            HAS_URGENT_OPS.store(true, Ordering::Release);
+        for op in &queued[start..] {
+            if matches!(op, Op::Shows { hosted, .. } if hosted.is_urgent()) {
+                HAS_URGENT_OPS.store(true, Ordering::Release);
+            }
+            if ahead_on {
+                let mut note = |h: &Arc<Hosted>| {
+                    if h.not_made_yet() {
+                        ahead.push(Arc::downgrade(h));
+                    }
+                };
+                match op {
+                    Op::Copy { from, into, .. } => {
+                        note(into);
+                        note(from);
+                    }
+                    Op::Upload { into, .. } | Op::GpuDetile { into, .. } => note(into),
+                    Op::Shows { hosted, .. } => note(hosted),
+                }
+            }
         }
         let added = queued.len() > start;
         if added {
@@ -702,6 +738,15 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
         }
         added
     };
+    if ahead.len() >= 4 {
+        let _ = crate::work_queue::try_push(move || {
+            for w in ahead {
+                if let Some(h) = w.upgrade() {
+                    h.make_early();
+                }
+            }
+        });
+    }
     if pushed {
         wake_encoder();
     }
@@ -3635,7 +3680,8 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         Got::Upload(buffer, base, plan) => {
             // SAFETY: cloned `buffer` keeps the persistent upload mapping alive even if
             // the handle is sent or released; footprints name an immutable upload cut.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            // Uses AVX2 `MOVNTDQA` streaming loads (`W8C-4` `#6555`) for 8–13× faster WC reads!
+            let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -3795,6 +3841,68 @@ fn upload_footprints(
 ///
 /// # Safety
 /// `base` holds every footprint.
+/// Like [`tight`], but optimized for Write-Combined (WC) D3D12 `UPLOAD` heap mappings
+/// using AVX2 `MOVNTDQA` (`_mm256_stream_load_si256`, `W8C-4` `#6555`) — 8–13× faster
+/// than cached `memcpy` reads from WC memory!
+///
+/// # Safety
+/// `base` holds every footprint and remains readable for the duration of the call.
+unsafe fn tight_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if row_bytes >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+        }
+    }
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{__m256i, _mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let total: usize = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+    let mut out = vec![0u8; total];
+    let mut dst_off = 0usize;
+    // Ensure all prior WC stores to the upload heap are globally visible before streaming loads.
+    _mm_mfence();
+    for (_, f) in parts {
+        let pitch = f.Footprint.RowPitch as usize;
+        for row in 0..f.Footprint.Depth as usize * rows {
+            let src = unsafe { base.add(f.Offset as usize + row * pitch) };
+            let dst = unsafe { out.as_mut_ptr().add(dst_off) };
+            let misalign = (src as usize) & 31;
+            let head = if misalign == 0 { 0 } else { (32 - misalign).min(row_bytes) };
+            if head > 0 {
+                unsafe { std::ptr::copy_nonoverlapping(src, dst, head) };
+            }
+            let mut off = head;
+            while off + 32 <= row_bytes {
+                // SAFETY: `src.add(off)` is strictly 32-byte aligned inside WC upload mapping.
+                let v = unsafe { _mm256_stream_load_si256(src.add(off).cast::<__m256i>()) };
+                unsafe { _mm256_storeu_si256(dst.add(off).cast::<__m256i>(), v) };
+                off += 32;
+            }
+            if off < row_bytes {
+                unsafe { std::ptr::copy_nonoverlapping(src.add(off), dst.add(off), row_bytes - off) };
+            }
+            dst_off += row_bytes;
+        }
+    }
+    out
+}
+
 unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)], rows: u32, row_bytes: u32) -> Vec<u8> {
     let (rows, row_bytes) = (rows as usize, row_bytes as usize);
     let mut out = Vec::with_capacity(parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum());

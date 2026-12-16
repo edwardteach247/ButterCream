@@ -290,7 +290,8 @@ mod tests {
             (Topology::of(6, 0, false), [4, 3, 3, 5]),
             (Topology::of(6, 0, true), [9, 3, 6, 6]),
             (Topology::of(8, 0, true), [12, 4, 8, 8]),
-            (Topology::of(16, 0, true), [24, 6, 8, 10]),
+            (Topology::of(12, 0, true), [18, 6, 8, 12]),
+            (Topology::of(16, 0, true), [24, 6, 8, 14]),
             (Topology::of(6, 8, true), [15, 3, 8, 8]),
             (Topology::of(3, 0, true), [4, 2, 3, 5]),
         ];

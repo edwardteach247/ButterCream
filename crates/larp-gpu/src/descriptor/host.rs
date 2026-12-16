@@ -290,6 +290,48 @@ pub(crate) fn any_buffer_changes() -> bool {
     ANY_BUFFER_CHANGES.load(std::sync::atomic::Ordering::Acquire)
 }
 
+thread_local! {
+    /// Active depth of `HeapPassWalk::enter()` on the current thread
+    /// (`17-revive c704d81`). While > 0 (and `LARP_PASS_ECHO` is not forced on),
+    /// `ChangedSlots::mark` suppresses self-echoing buffer slot marks produced
+    /// during heap-pass mirroring.
+    static HEAP_PASS_WALK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn pass_echo_enabled() -> bool {
+    static ECHO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ECHO.get_or_init(|| {
+        std::env::var("LARP_PASS_ECHO").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// RAII guard marking a thread as actively walking heap buffer views during
+/// a heap pass or catch-up (`17-revive c704d81`).
+pub(crate) struct HeapPassWalk(());
+
+impl HeapPassWalk {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        HEAP_PASS_WALK_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self(())
+    }
+}
+
+impl Drop for HeapPassWalk {
+    #[inline]
+    fn drop(&mut self) {
+        HEAP_PASS_WALK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+#[inline(always)]
+fn in_heap_pass_walk() -> bool {
+    HEAP_PASS_WALK_DEPTH.with(|d| d.get() != 0)
+}
+
 struct ChangedSlots {
     bits: Box<[std::sync::atomic::AtomicU64]>,
     summary: Box<[std::sync::atomic::AtomicU64]>,
@@ -311,6 +353,9 @@ impl ChangedSlots {
 
     #[inline]
     fn mark(&self, index: u32) {
+        if !pass_echo_enabled() && in_heap_pass_walk() {
+            return;
+        }
         use std::sync::atomic::Ordering::{Relaxed, Release};
         let word = (index as usize) >> 6;
         let bit = 1u64 << (index & 63);
@@ -422,6 +467,11 @@ pub(crate) struct HostHeap {
     /// so all 8 recording threads do not serialize on one global mutex.
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Compact 1-bit-per-slot L2-resident readiness bitmap (`128 KiB` for 1M slots
+    /// vs `8 MiB` for `made`, `17-revive c704d81`): set whenever `made[index]` holds
+    /// a non-zero live key (`!= 0 && != REMADE_AWAY && != BATCH_PENDING`), letting
+    /// fast checks skip cold 8-byte `made[index]` L3 loads.
+    made_ready: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -1006,6 +1056,9 @@ impl HostHeap {
             heap_view: Default::default(),
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
             made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            made_ready: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
@@ -2176,6 +2229,36 @@ impl HostHeap {
         self.changed.contains(index)
     }
 
+    #[inline(always)]
+    fn is_made_ready(&self, index: u32) -> bool {
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        self.made_ready
+            .get(word)
+            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
+    #[inline(always)]
+    fn store_made(&self, index: u32, val: u64) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let ready = val != 0 && val != REMADE_AWAY && val != BATCH_PENDING;
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if !ready
+            && let Some(w) = self.made_ready.get(word)
+            && (w.load(Relaxed) & bit) != 0
+        {
+            w.fetch_and(!bit, Release);
+        }
+        self.made[index as usize].store(val, Release);
+        if ready
+            && let Some(w) = self.made_ready.get(word)
+            && (w.load(Relaxed) & bit) == 0
+        {
+            w.fetch_or(bit, Release);
+        }
+    }
+
     /// Lock-free read of `index`'s bit in `is_buffer` (updated under `made_locks`).
     fn is_buffer_bit(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
@@ -2566,7 +2649,7 @@ impl HostHeap {
                 .is_registry_tex
                 .get(reg_word)
                 .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
-            self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            self.store_made(index, 0);
             self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
             self.set_shift(index, 0);
             #[cfg(feature = "diagnostics")]
@@ -2935,10 +3018,8 @@ impl HostHeap {
         index: u32,
         handle: u64,
     ) -> Option<(Option<u32>, Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>)> {
-        if index < self.count {
+        if index < self.count && self.is_made_ready(index) {
             let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Acquire);
-            // Skip pre-lock `read_record::<3>` completely for cold slots (`prev_made == 0`),
-            // letting `make_from_with` read the slot once under `made_locks`.
             if prev_made != 0 {
                 let reg_word = (index as usize) >> 6;
                 let reg_bit = 1u64 << (index & 63);
@@ -3038,7 +3119,7 @@ impl HostHeap {
                 }
                 self.note_buffer_known(index, stride_and_kind, true);
                 if prev_made != 0 {
-                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                    self.store_made(index, 0);
                 }
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -3149,7 +3230,7 @@ impl HostHeap {
                 }
                 self.note_buffer_known(index, stride_and_kind, true);
                 if prev_made != 0 {
-                    self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                    self.store_made(index, 0);
                 }
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -3220,7 +3301,10 @@ impl HostHeap {
             return;
         }
         let key = u64::from(generation) << 32 | u64::from(i);
-        if !again && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key {
+        if !again
+            && self.is_made_ready(index)
+            && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key
+        {
             return;
         }
         let Some(view) = view_at(i, generation) else { return };
@@ -3240,7 +3324,10 @@ impl HostHeap {
             return None;
         }
         let key = u64::from(generation) << 32 | u64::from(i);
-        if !again && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key {
+        if !again
+            && self.is_made_ready(index)
+            && self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) == key
+        {
             return None;
         }
         if !again && crate::viewhold::ahead_seen(key) {
@@ -3544,7 +3631,7 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                self.store_made(index, 0);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -3599,7 +3686,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
-                            self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Release);
+                            self.store_made(index, REMADE_AWAY);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -3680,7 +3767,7 @@ impl HostHeap {
             // readers wait on `stripe.lock()` until descriptor + shift + keep finish.
             let mut final_made = if later { 0 } else { key };
             if prev_made != 0 {
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                self.store_made(index, 0);
             }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -3792,7 +3879,7 @@ impl HostHeap {
                 self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
             }
             if final_made != 0 {
-                self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
+                self.store_made(index, final_made);
             }
         }
         Some(view)
@@ -3852,7 +3939,7 @@ impl HostHeap {
         {
             w.fetch_or(reg_bit, std::sync::atomic::Ordering::Release);
         }
-        self.made[index as usize].store(BATCH_PENDING, std::sync::atomic::Ordering::Release);
+        self.store_made(index, BATCH_PENDING);
         BatchClaim::Claimed { key, prev_made, view, was_reg_tex }
     }
 
@@ -3860,7 +3947,7 @@ impl HostHeap {
     /// `texevents::hold_batch` decision returned `Hold::Keep`.
     #[inline]
     pub(super) fn restore_batch_pending(&self, index: u32, prev_made: u64) {
-        self.made[index as usize].store(prev_made, std::sync::atomic::Ordering::Release);
+        self.store_made(index, prev_made);
     }
 
     /// Panic-safety scrub: clears any residual `BATCH_PENDING` sentinel to `0`.
@@ -3942,7 +4029,7 @@ impl HostHeap {
         if let Some(wanted) = publish_null_kind {
             self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
         }
-        self.made[index as usize].store(final_made, std::sync::atomic::Ordering::Release);
+        self.store_made(index, final_made);
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no

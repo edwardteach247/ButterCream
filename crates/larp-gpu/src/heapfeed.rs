@@ -1620,6 +1620,15 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
 }
 
+/// Lock-free cached `(width, gpu_base)` of the fed heap's card buffer for
+/// `draw::State::direct_place` (`LARP_DRAW_LEAN`), avoiding mutex lock, COM
+/// clone, `GetDesc().Width`, and `GetGPUVirtualAddress()`.
+#[inline(always)]
+pub(crate) fn card_buffer_meta() -> Option<(u64, u64)> {
+    let shadow = FED.get()?;
+    Some((shadow.host_shape().0, shadow.buffer_gpu()))
+}
+
 /// `[from, to)` without the ranges in `skip` (sorted and apart), in order.
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();

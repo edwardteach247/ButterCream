@@ -1743,6 +1743,7 @@ fn wake_decoder(voice_index: u32, urgent: bool) {
                             );
                         }
                     }
+                    super::apu::enable_audio_ftz_daz();
                     let mut busy = Vec::new();
                     loop {
                         #[cfg(feature = "diagnostics")]

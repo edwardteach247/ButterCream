@@ -1264,61 +1264,61 @@ public static class LarpWinShowBg {
         if (-not $inv.Tools.ngfx -and -not $inv.Tools.ngfx_ui) {
             throw "NVIDIA Nsight Graphics is not installed. Download from https://developer.nvidia.com/nsight-graphics and run <WORKSPACE>\tools\Install-Profiling-Tools-Admin.cmd (as Admin)."
         }
-        if ($NgfxUi -or -not $inv.Tools.ngfx) {
-            $uiExe = if ($inv.Tools.ngfx_ui) { $inv.Tools.ngfx_ui } else { $inv.Tools.ngfx }
-            Write-Host "[buttercreme-profile] Launching NVIDIA Nsight Graphics GUI ($uiExe) with LARP_PIX_MARKERS=1..." -ForegroundColor Cyan
-            Write-Host "  Target exe : $exePath"
-            Write-Host "  Work dir   : $binDir"
-            Write-Host "  Args       : $($larpArgList -join ' ')"
-            Write-Host "  Activity   : Choose 'GPU Trace Profiler' for SM occupancy / warp stalls / barrier bubbles / RT core analysis."
-            Start-Process -FilePath $uiExe -WorkingDirectory $binDir
-        } else {
-            $shortGame = (New-Object -ComObject Scripting.FileSystemObject).GetFile($gameExe).ShortPath
-            $ngfxLarpArgs = (@("run", $shortGame, "--execute") + $consoleArgs) -join " "
-            $ngfxEnvParts = @()
-            foreach ($k in $envMap.Keys) {
-                $ngfxEnvParts += "$k=$($envMap[$k])"
-            }
-            $ngfxEnvStr = ($ngfxEnvParts -join "; ") + ";"
-            $ngfxArgs = @(
-                "--verbose",
-                "--activity", "GPU Trace Profiler",
-                "--exe", $exePath,
-                "--dir", $binDir,
-                "--args", $ngfxLarpArgs,
-                "--env", $ngfxEnvStr,
-                "--output-dir", $runDir,
-                "--limit-to-frames", "1",
-                "--allocated-event-buffer-memory-kb", "65536",
-                "--set-gpu-clocks", "unaltered",
-                "--disable-collect-shader-pipelines",
-                "--auto-export"
-            )
-            if ($NgfxHotkey) {
-                $ngfxArgs += @("--start-after-hotkey", "--keep-going")
-                Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (hotkey mode)..." -ForegroundColor Cyan
-                Write-Host "  Press F11 in-world to capture a GPU Trace into $runDir." -ForegroundColor White
+        $ngfxHostDir = Split-Path -Parent $(if ($inv.Tools.ngfx) { $inv.Tools.ngfx } else { $inv.Tools.ngfx_ui })
+        $oldQtPlugin = $env:QT_PLUGIN_PATH
+        $oldQtPlatform = $env:QT_QPA_PLATFORM_PLUGIN_PATH
+        $env:QT_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins"
+        $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins\platforms"
+        try {
+            if ($NgfxUi -or -not $inv.Tools.ngfx) {
+                $uiExe = if ($inv.Tools.ngfx_ui) { $inv.Tools.ngfx_ui } else { $inv.Tools.ngfx }
+                Write-Host "[buttercreme-profile] Launching NVIDIA Nsight Graphics GUI ($uiExe) with LARP_PIX_MARKERS=1..." -ForegroundColor Cyan
+                Write-Host "  Target exe : $exePath"
+                Write-Host "  Work dir   : $binDir"
+                Write-Host "  Args       : $($larpArgList -join ' ')"
+                Write-Host "  Activity   : Choose 'GPU Trace Profiler' for SM occupancy / warp stalls / barrier bubbles / RT core analysis."
+                Start-Process -FilePath $uiExe -WorkingDirectory $ngfxHostDir
             } else {
-                $delayMs = [Math]::Max(5000, $DelaySeconds * 1000)
-                $ngfxArgs += @("--start-after-ms", "$delayMs", "--trace-timeout", "120")
-                $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
-                Write-Host "[buttercreme-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 1 frame -> $runDir)..." -ForegroundColor Cyan
-            }
-            $oldEap = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            $ngfxHostDir = Split-Path -Parent $inv.Tools.ngfx
-            $oldQtPlugin = $env:QT_PLUGIN_PATH
-            $oldQtPlatform = $env:QT_QPA_PLATFORM_PLUGIN_PATH
-            $env:QT_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins"
-            $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $ngfxHostDir "Plugins\platforms"
-            try {
+                $shortGame = (New-Object -ComObject Scripting.FileSystemObject).GetFile($gameExe).ShortPath
+                $ngfxLarpArgs = (@("run", $shortGame, "--execute") + $consoleArgs) -join " "
+                $ngfxEnvParts = @()
+                foreach ($k in $envMap.Keys) {
+                    $ngfxEnvParts += "$k=$($envMap[$k])"
+                }
+                $ngfxEnvStr = ($ngfxEnvParts -join "; ") + ";"
+                $ngfxArgs = @(
+                    "--verbose",
+                    "--activity", "GPU Trace Profiler",
+                    "--exe", $exePath,
+                    "--dir", $binDir,
+                    "--args", $ngfxLarpArgs,
+                    "--env", $ngfxEnvStr,
+                    "--output-dir", $runDir,
+                    "--limit-to-frames", "1",
+                    "--allocated-event-buffer-memory-kb", "65536",
+                    "--set-gpu-clocks", "unaltered",
+                    "--disable-collect-shader-pipelines",
+                    "--auto-export"
+                )
+                if ($NgfxHotkey) {
+                    $ngfxArgs += @("--start-after-hotkey", "--keep-going")
+                    Write-Host "[buttercreme-profile] Launching under NVIDIA Nsight Graphics CLI GPU Trace Profiler (hotkey mode)..." -ForegroundColor Cyan
+                    Write-Host "  Press F11 in-world to capture a GPU Trace into $runDir." -ForegroundColor White
+                } else {
+                    $delayMs = [Math]::Max(5000, $DelaySeconds * 1000)
+                    $ngfxArgs += @("--start-after-ms", "$delayMs", "--trace-timeout", "120")
+                    $padJob = Start-PadFeederJob -PadPath $padFile -TotalSeconds ([Math]::Max(90, $DelaySeconds + 30)) -MenuOnly:$tourMode
+                    Write-Host "[buttercreme-profile] Launching unattended NVIDIA Nsight Graphics CLI GPU Trace Profiler (start after ${delayMs}ms, 1 frame -> $runDir)..." -ForegroundColor Cyan
+                }
+                $oldEap = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
                 & $inv.Tools.ngfx @ngfxArgs 2>&1 | Tee-Object -FilePath $stderrLog
-            } finally {
-                $env:QT_PLUGIN_PATH = $oldQtPlugin
-                $env:QT_QPA_PLATFORM_PLUGIN_PATH = $oldQtPlatform
+                $ErrorActionPreference = $oldEap
+                Write-Host "[buttercreme-profile] GPU Trace captures saved under $runDir (open in $($inv.Tools.ngfx_ui))." -ForegroundColor Green
             }
-            $ErrorActionPreference = $oldEap
-            Write-Host "[buttercreme-profile] GPU Trace captures saved under $runDir (open in $($inv.Tools.ngfx_ui))." -ForegroundColor Green
+        } finally {
+            $env:QT_PLUGIN_PATH = $oldQtPlugin
+            $env:QT_QPA_PLATFORM_PLUGIN_PATH = $oldQtPlatform
         }
     }
     elseif ($selectedTool -eq "renderdoc") {

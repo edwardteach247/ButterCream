@@ -5680,7 +5680,7 @@ pub(crate) struct HostList {
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
     /// the buffer, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    card_constants: Mutex<Option<(ID3D12Resource, u64, bool, u64, u64)>>,
     /// Older `card_constants` buffers grown mid-list, kept alive until list reset.
     card_constants_old: Mutex<Vec<ID3D12Resource>>,
     /// What those copies read: the host copy (its pointer) and the title
@@ -12586,7 +12586,7 @@ impl Host {
         let hitch = crate::hitch::enabled();
         let t0 = hitch.then(std::time::Instant::now);
         let (pieces_fresh, pieces_overwrite) = if kick_pieces {
-            crate::pieces::take_split()
+            crate::pieces::take_split_for(number)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -19564,6 +19564,25 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
+                // W8C-4 (`16-darlinglucia 4bdd488`): sort and coalesce adjacent/overlapping
+                // `(start, len)` spans before `watch::ask_once` to minimize guard-table probes.
+                if ranges.len() > 1 {
+                    ranges.sort_unstable_by_key(|&(a, _)| a);
+                    let mut write = 0usize;
+                    for read in 1..ranges.len() {
+                        let (a, al) = ranges[write];
+                        let (b, bl) = ranges[read];
+                        let a_end = a.saturating_add(al);
+                        if b <= a_end {
+                            let new_end = a_end.max(b.saturating_add(bl));
+                            ranges[write].1 = new_end.saturating_sub(a);
+                        } else {
+                            write += 1;
+                            ranges[write] = (b, bl);
+                        }
+                    }
+                    ranges.truncate(write + 1);
+                }
                 crate::watch::ask_once(ranges);
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
@@ -19628,28 +19647,36 @@ impl Host {
                 // that write their bytes have landed ([`fill_late`]): waited
                 // for here, with no list's steps under way.
                 if any_waits {
-                    let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                        p.borrow().values().filter_map(|v| match v {
-                            &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                            _ => None,
-                        }).collect()
-                    });
-                    if !waits.is_empty() {
-                        let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                        if met(&line()) {
-                            let waiting = std::time::Instant::now();
-                            {
-                                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                                drop(submitted_guard.take());
-                                relay_wait(WHY_READ, |line| !met(line));
-                                submitted_guard = Some(self.lock_submitted());
-                            }
-                            let waited = waiting.elapsed();
-                            FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                            FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                            settled += waited;
-                        }
+                    thread_local! {
+                        static WAIT_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> =
+                            const { std::cell::RefCell::new(Vec::new()) };
                     }
+                    WAIT_SCRATCH.with_borrow_mut(|waits| {
+                        waits.clear();
+                        PLANNED.with(|p| {
+                            for v in p.borrow().values() {
+                                if let &Planned::Wait(l, a, b) = v && l == i {
+                                    waits.push((a, b));
+                                }
+                            }
+                        });
+                        if !waits.is_empty() {
+                            let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
+                            if met(&line()) {
+                                let waiting = std::time::Instant::now();
+                                {
+                                    let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                                    drop(submitted_guard.take());
+                                    relay_wait(WHY_READ, |line| !met(line));
+                                    submitted_guard = Some(self.lock_submitted());
+                                }
+                                let waited = waiting.elapsed();
+                                FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
+                                FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                                settled += waited;
+                            }
+                        }
+                    });
                 }
                 list.submit_prepare_and_run(this_submission, &mut batch)
             } else if list.has_gpu_work() {
@@ -21035,7 +21062,7 @@ impl HostList {
             self.rt_boundary.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if std::mem::replace(self.has_card_constants.get_mut(), false) {
-            if let Some((buf, _, _)) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some((buf, _, _, _, _)) = self.card_constants.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 if let Some(overflow) = return_card_const_slab(buf) {
                     reap.push_resource(overflow);
                 }
@@ -21299,7 +21326,7 @@ impl HostList {
         }
         if self.has_card_constants.load(Ordering::Relaxed) {
             self.has_card_constants.store(false, Ordering::Relaxed);
-            if let Some((buf, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some((buf, _, _, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 let _ = return_card_const_slab(buf);
             }
             for old in self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
@@ -22924,9 +22951,8 @@ impl HostList {
     /// shaders wrote without the wait; title writes to them reach the copy
     /// first, through its refresh.
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
-        let (buffer, at) = self.card_constants_at(shadow, address, len)?;
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+        let (_buffer, at, gpu_base, _) = self.card_constants_at(shadow, address, len)?;
+        Some(gpu_base + at)
     }
 
     /// [`Self::card_constants`] of `len` bytes followed by zeros up to `end`,
@@ -22962,13 +22988,13 @@ impl HostList {
                 room
             };
             let buffer = take_card_const_slab(host, init_sz)?;
-            *c = Some((buffer, 0, false));
+            // SAFETY: live D3D12 buffer.
+            let (cap, gpu_base) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+            *c = Some((buffer, 0, false, cap, gpu_base));
         }
         {
-            let (old, used, _) = c.as_ref()?;
-            // SAFETY: live D3D12 buffer.
-            let cap = unsafe { old.GetDesc().Width };
-            if *used + room > cap {
+            let (_, used, _, cap, _) = *c.as_ref()?;
+            if used + room > cap {
                 let mut next = cap.saturating_mul(2).max(room.next_power_of_two()).max(CARD_CONST_FULL);
                 if next > MAX_SIZE {
                     if room <= MAX_SIZE {
@@ -22978,15 +23004,18 @@ impl HostList {
                     }
                 }
                 let buffer = take_card_const_slab(host, next)?;
-                if let Some((prev, ..)) = c.replace((buffer, 0, false)) {
+                // SAFETY: live D3D12 buffer.
+                let (new_cap, new_gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+                if let Some((prev, ..)) = c.replace((buffer, 0, false, new_cap, new_gpu)) {
                     self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(prev);
                 }
             }
         }
-        let (buffer, used, readable) = c.as_mut()?;
+        let (buffer, used, readable, _, gpu_base) = c.as_mut()?;
         let buffer: ID3D12Resource = buffer.clone();
         let was_readable = *readable;
         let at = *used;
+        let gpu_base = *gpu_base;
         *used += room;
         *readable = true;
         drop(c);
@@ -23006,19 +23035,18 @@ impl HostList {
                 (address + len) as usize,
             ));
             self.has_card_reads.store(true, Ordering::Relaxed);
-            Some(buffer.GetGPUVirtualAddress() + at)
+            Some(gpu_base + at)
         }
     }
 
-    /// [`Self::card_constants`], as the buffer and the byte in it (on 256
-    /// bytes) the copy is at: what a raw view of the bytes is made from (a
-    /// table's constants, `crate::draw`).
+    /// [`Self::card_constants`], as `(buffer, offset, gpu_base, width)` so callers
+    /// avoid per-draw `GetDesc().Width` and `GetGPUVirtualAddress()` COM calls.
     pub(crate) fn card_constants_at(
         &self,
         shadow: &crate::shadow::Shadow,
         address: u64,
         len: u64,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Option<(ID3D12Resource, u64, u64, u64)> {
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -23029,24 +23057,28 @@ impl HostList {
         if c.is_none() {
             let init_sz = if room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_FULL.max(room) };
             let buffer = take_card_const_slab(host, init_sz)?;
-            *c = Some((buffer, 0, false));
+            // SAFETY: live D3D12 buffer.
+            let (cap, gpu_base) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+            *c = Some((buffer, 0, false, cap, gpu_base));
         }
         {
-            let (old, used, _) = c.as_ref()?;
-            // SAFETY: live D3D12 buffer.
-            let cap = unsafe { old.GetDesc().Width };
-            if *used + room > cap {
+            let (_, used, _, cap, _) = *c.as_ref()?;
+            if used + room > cap {
                 let next = CARD_CONST_FULL.max(room);
                 let buffer = take_card_const_slab(host, next)?;
-                if let Some((prev, ..)) = c.replace((buffer, 0, false)) {
+                // SAFETY: live D3D12 buffer.
+                let (new_cap, new_gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+                if let Some((prev, ..)) = c.replace((buffer, 0, false, new_cap, new_gpu)) {
                     self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(prev);
                 }
             }
         }
-        let (buffer, used, readable) = c.as_mut()?;
+        let (buffer, used, readable, cap, gpu_base) = c.as_mut()?;
         let buffer: ID3D12Resource = buffer.clone();
         let was_readable = *readable;
         let at = *used;
+        let cap = *cap;
+        let gpu_base = *gpu_base;
         *used += room;
         *readable = true;
         drop(c);
@@ -23064,7 +23096,7 @@ impl HostList {
                 (address + len) as usize,
             ));
             self.has_card_reads.store(true, Ordering::Relaxed);
-            Some((buffer, at))
+            Some((buffer, at, gpu_base, cap))
         }
     }
 
@@ -23289,10 +23321,16 @@ impl HostList {
         self.has_raw_backs.store(true, Ordering::Relaxed);
     }
 
-    /// For `crate::copyback`: the textures the list moved into a write
-    /// state since its reset, by resource, with their host copies.
-    pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
-        self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
+    /// Zero-clone visitor over textures this list moved into a write state
+    /// (`W8C-4` `16-darlinglucia 4bdd488`).
+    pub(crate) fn visit_wrote(
+        &self,
+        mut f: impl FnMut(usize, &std::sync::Arc<crate::resource::HostTexture>),
+    ) {
+        let d = self.deferred();
+        for (&k, c) in &d.wrote {
+            f(k, c);
+        }
     }
 
     /// Marks this list as part of a split title submission whose texture
@@ -23357,10 +23395,12 @@ impl HostList {
         }
     }
 
-    /// For `crate::copyback`: the readback objects' ranges the list
-    /// declared written since its reset ([`HostList::note_readback`]).
-    pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
-        self.deferred().readbacks.clone()
+    /// Zero-clone visitor over readback objects' written ranges (`W8C-4` `16-darlinglucia 4bdd488`).
+    pub(crate) fn visit_readback_writes(&self, mut f: impl FnMut(&crate::copyback::readbacks::Writes)) {
+        let d = self.deferred();
+        for w in &d.readbacks {
+            f(w);
+        }
     }
 
     /// For `crate::copyback`: copies of readback objects recorded behind
@@ -23462,6 +23502,18 @@ impl HostList {
         Some((buffer, offset, gpu, data))
     }
 
+    /// Like [`Self::scratch_view`], also returning the backing chunk's base GPU
+    /// address and byte width so `draw::State::direct_place` skips COM queries.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_view_meta(
+        &self,
+        len: u64,
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, u64, u64, *mut u8)> {
+        let (place, gpu, width, data) = self.scratch_at_meta(len, 256, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, gpu.wrapping_sub(offset), width, data))
+    }
+
     /// As [`Self::scratch_view`], with caller-specified power-of-two alignment
     /// (e.g., 16 bytes for raw `ByteAddressBuffer` `SLOT_TABLES` lists instead of 256-byte CBV alignment).
     #[inline]
@@ -23486,6 +23538,18 @@ impl HostList {
         align: u64,
         place: bool,
     ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+        let (place, gpu, _width, data) = self.scratch_at_meta(len, align, place)?;
+        Some((place, gpu, data))
+    }
+
+    #[inline]
+    #[allow(clippy::type_complexity)]
+    fn scratch_at_meta(
+        &self,
+        len: u64,
+        align: u64,
+        place: bool,
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, u64, *mut u8)> {
         debug_assert!(align.is_power_of_two() && align <= 256);
         let mask = align - 1;
         let len = (len.max(1) + mask) & !mask;
@@ -23494,7 +23558,7 @@ impl HostList {
             let at = (s.used + mask) & !mask;
             let entry = &s.chunks[s.current];
             if at.saturating_add(len) <= entry.1 {
-                let (data, gpu) = (entry.0.data, entry.0.gpu);
+                let (data, gpu, width) = (entry.0.data, entry.0.gpu, entry.1);
                 // SAFETY: a buffer the list holds until its reset or release, which
                 // a recording call that borrows the list does not see happen
                 // ([`Self::scratch_view`]).
@@ -23505,7 +23569,7 @@ impl HostList {
                     (r, at)
                 });
                 s.used = at + len;
-                return Some((place, gpu + at, (data + at as usize) as *mut u8));
+                return Some((place, gpu + at, width, (data + at as usize) as *mut u8));
             }
         }
         self.scratch_at_slow(s, len, mask, place)
@@ -23520,7 +23584,7 @@ impl HostList {
         len: u64,
         mask: u64,
         place: bool,
-    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, *mut u8)> {
+    ) -> Option<(Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64)>, u64, u64, *mut u8)> {
         let lent = |buffer: &ID3D12Resource| unsafe {
             windows::core::InterfaceRef::from_raw(std::ptr::NonNull::new_unchecked(buffer.as_raw()))
         };
@@ -23537,7 +23601,7 @@ impl HostList {
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() };
                 let place = place.then(|| (lent(&buffer), 0));
                 self.deferred().hold_upload(buffer, len);
-                return Some((place, gpu, data));
+                return Some((place, gpu, len, data));
             }
             let (buffer, data, cap, from_pool) = take_pooled_upload(host, Pool::Bind, len)?;
             if !from_pool {
@@ -23552,7 +23616,7 @@ impl HostList {
                 mapped,
                 cap,
             });
-            return Some((place, gpu, data));
+            return Some((place, gpu, cap, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
@@ -23560,9 +23624,9 @@ impl HostList {
             let at = (s.used + mask) & !mask;
             if at.saturating_add(len) <= s.chunks[s.current].1 {
                 s.used = at + len;
-                let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
+                let (data, gpu, width) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu, s.chunks[s.current].1);
                 let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), at));
-                return Some((place, gpu + at, (data + at as usize) as *mut u8));
+                return Some((place, gpu + at, width, (data + at as usize) as *mut u8));
             }
             (s.current, s.used) = (s.current + 1, 0);
         }
@@ -23573,7 +23637,7 @@ impl HostList {
         self.has_scratch.store(true, Ordering::Relaxed);
         let (data, gpu) = (s.chunks[s.current].0.data, s.chunks[s.current].0.gpu);
         let place = place.then(|| (lent(&s.chunks[s.current].0.buffer), 0));
-        Some((place, gpu, data as *mut u8))
+        Some((place, gpu, size, data as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

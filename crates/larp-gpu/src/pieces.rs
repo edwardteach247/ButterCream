@@ -308,9 +308,40 @@ impl FreeRuns {
     }
 }
 
+/// `LARP_PIECE_MERGE` (default ON; `0`/`off`/`false`/`no` disables): coalesces
+/// adjacent contiguous same-buffer piece `CopyUp` runs (`04-jaxe c3a9cd2d`).
+#[inline]
+fn piece_merge_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PIECE_MERGE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
+/// Opt-in `LARP_PIECES_DIRECT=1` (`04-jaxe c3a9cd2d`, default OFF until profiled):
+/// places non-sparse piece buffers in CPU-visible VRAM (`card_mapped_buffer_as`)
+/// so initial uploads write directly without staging + DMA copies.
+#[inline]
+fn pieces_direct_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIECES_DIRECT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        if on {
+            tracing::info!("LARP_PIECES_DIRECT=1: opt-in direct CPU-visible VRAM piece writes enabled");
+        }
+        on
+    })
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
+    /// Optional persistent CPU-visible VRAM mapping when `LARP_PIECES_DIRECT=1`.
+    mapped: Option<*mut u8>,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart, indexed by size.
@@ -338,6 +369,10 @@ struct Upload {
 unsafe impl Send for Upload {}
 
 static UPLOAD_BUF: Mutex<Option<Upload>> = Mutex::new(None);
+/// Persistent fence-tracked upload ring (`02-larpcity #6796`, `staging::PinnedStaging`)
+/// avoiding 8 MiB pooled upload churn on steady piece streaming.
+static UPLOAD_RING: Mutex<crate::staging::PinnedStaging> =
+    Mutex::new(crate::staging::PinnedStaging::new(UPLOAD * 2, "the pieces' pinned upload ring"));
 
 fn cut_upload(slot: &mut Option<Upload>, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
     if len > OWN_UPLOAD {
@@ -391,6 +426,7 @@ struct PendingCopy {
     address: u64,
     id: u64,
     overwrite: bool,
+    ring_ticket: Option<u64>,
     copy: crate::host::CopyUp,
 }
 
@@ -923,6 +959,7 @@ fn finish_released(items: &[(u64, u64, u64)]) {
         return;
     }
     let mut cancelled = 0u64;
+    let mut cancelled_tickets: Vec<u64> = Vec::new();
     let notify = {
         let mut q = copy_queue();
         if !q.copies.is_empty() {
@@ -931,6 +968,9 @@ fn finish_released(items: &[(u64, u64, u64)]) {
                     let drop_it = items.iter().any(|&(a, _, id)| pending.address == a && pending.id == id);
                     if drop_it {
                         cancelled += pending.copy.len;
+                        if let Some(t) = pending.ring_ticket {
+                            cancelled_tickets.push(t);
+                        }
                     }
                     !drop_it
                 });
@@ -943,6 +983,9 @@ fn finish_released(items: &[(u64, u64, u64)]) {
                     let drop_it = set.contains(&(pending.address, pending.id));
                     if drop_it {
                         cancelled += pending.copy.len;
+                        if let Some(t) = pending.ring_ticket {
+                            cancelled_tickets.push(t);
+                        }
                     }
                     !drop_it
                 });
@@ -957,6 +1000,9 @@ fn finish_released(items: &[(u64, u64, u64)]) {
         }
         cancelled != 0
     };
+    if !cancelled_tickets.is_empty() {
+        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).mark_tickets(&cancelled_tickets, 0);
+    }
     if notify {
         DRAINED.notify_all();
     }
@@ -1193,12 +1239,16 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 } else {
                     None
                 };
-                let resource = match &sparse {
+                let (resource, mapped) = match &sparse {
                     Some(sp) => {
                         crate::host::note_buffer("streamed geometry's pieces, reserved", sp.resource(), size);
-                        Some(sp.resource().clone())
+                        (Some(sp.resource().clone()), None)
                     }
-                    None => host.uav_buffer(crate::hostmem::Pool::Geometry, size),
+                    None if pieces_direct_enabled() => match host.card_mapped_buffer_as(crate::hostmem::Pool::Geometry, size, true) {
+                        Some((r, ptr)) => (Some(r), Some(ptr)),
+                        None => (host.uav_buffer(crate::hostmem::Pool::Geometry, size), None),
+                    },
+                    None => (host.uav_buffer(crate::hostmem::Pool::Geometry, size), None),
                 };
                 let Some(resource) = resource else {
                     add(NO_BUFFER, 1);
@@ -1219,11 +1269,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
                 });
                 let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
-                Some((resource, sparse, span, shadow, start))
+                Some((resource, mapped, sparse, span, shadow, start))
             })();
             let mut g = state_write();
             let s = g.get_or_insert_with(State::default);
-            let Some((resource, sparse, span, shadow, start)) = made_res else {
+            let Some((resource, mapped, sparse, span, shadow, start)) = made_res else {
                 for idx in slot..slot + slots {
                     if let Some(t) = s.taken.get_mut(idx as usize) {
                         *t = false;
@@ -1255,7 +1305,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             } else {
                 None
             };
-            s.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+            s.buffers.insert(slot, Buffer { resource, mapped, slots, free, sparse });
             if large {
                 s.large_made += 1;
                 add(LARGE_MADE, 1);
@@ -1444,13 +1494,48 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     if len == 0 {
         return;
     }
+    // Opt-in `LARP_PIECES_DIRECT=1`: direct write into CPU-visible VRAM backing.
+    if !overwrite && pieces_direct_enabled() {
+        let g = state_read();
+        if let Some(dst_ptr) = g.as_ref().and_then(|s| {
+            let p = s.pieces.get(&address).filter(|p| p.id == id)?;
+            let base = s.buffers.get(&p.slot)?.mapped?;
+            // SAFETY: `[p.offset + at, p.offset + at + len)` lies inside the buffer mapping.
+            Some(unsafe { base.add((p.offset + at) as usize) })
+        }) {
+            if !crate::safecopy::copy_known(system as *const u8, dst_ptr, len) {
+                // SAFETY: writable CPU-visible VRAM slice of `len` bytes.
+                let into = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
+                if !crate::host::read_title(system as *const u8, into) {
+                    add(UNREADABLE, 1);
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: flush write-combining buffers before GPU visibility.
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
+            return;
+        }
+    }
     wait_for_room(len as u64);
-    let upload = upload(len as u64);
-    let Some((buffer, offset, data)) = upload else {
-        add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
-        return;
+    let ring_cut = if (len as u64) <= OWN_UPLOAD {
+        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut(len as u64, 16)
+    } else {
+        None
+    };
+    let (from_res, offset, data, upload_guard, ring_ticket) = match ring_cut {
+        Some((res, off, ptr, ticket)) => (res, off, ptr, None, Some(ticket)),
+        None => {
+            let Some((buffer, offset, data)) = upload(len as u64) else {
+                add(NO_UPLOAD, 1);
+                said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
+                release_room(len as u64);
+                return;
+            };
+            let res = buffer.resource().clone();
+            (res, offset, data, Some(buffer), None)
+        }
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     // `system` lies inside the pager arena (verified in `made`), so try the
@@ -1470,6 +1555,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         .and_then(|s| s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset))));
     let Some((to, offset_in)) = to else {
         drop(g);
+        if let Some(ticket) = ring_ticket {
+            UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).mark_ticket(ticket, 0);
+        }
         release_room(len as u64);
         return;
     };
@@ -1478,14 +1566,15 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         address,
         id,
         overwrite,
+        ring_ticket,
         copy: crate::host::CopyUp {
             class: crate::host::CopyClass::Pieces,
             to,
-            from: buffer.resource().clone(),
+            from: from_res,
             offset,
             at: offset_in + at,
             len: len as u64,
-            upload_guard: Some(buffer),
+            upload_guard,
         },
     });
     if overwrite {
@@ -1527,11 +1616,44 @@ pub(crate) fn has_filled_copies() -> bool {
     HAS_FILLED_COPIES.load(Ordering::Acquire)
 }
 
-/// Returns `(fresh_copies, overwrite_copies)` waiting for the next submission.
-/// Locks ONLY `COPY_QUEUE` (<1 us) — never touches `STATE` or calls `settle()`
-/// on `larp-submit`, and keeps `stream_copy_queue` free of `GRAPHICS` waits by
-/// separating rare `filled()` overwrite copies onto `copy_queue`.
-pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp>) {
+/// Coalesces adjacent contiguous same-buffer piece `CopyUp` runs in place
+/// (`04-jaxe c3a9cd2d`), preserving exact order on any gap or overlap.
+fn merge_copy_runs(copies: &mut Vec<crate::host::CopyUp>) {
+    use windows::core::Interface;
+    if copies.len() < 2 {
+        return;
+    }
+    let mut write = 0usize;
+    for read in 1..copies.len() {
+        let can_merge = {
+            let prev = &copies[write];
+            let cur = &copies[read];
+            let same_guard = match (&prev.upload_guard, &cur.upload_guard) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            same_guard
+                && prev.to.as_raw() == cur.to.as_raw()
+                && prev.from.as_raw() == cur.from.as_raw()
+                && prev.offset.checked_add(prev.len) == Some(cur.offset)
+                && prev.at.checked_add(prev.len) == Some(cur.at)
+        };
+        if can_merge {
+            copies[write].len += copies[read].len;
+        } else {
+            write += 1;
+            if write != read {
+                copies.swap(write, read);
+            }
+        }
+    }
+    copies.truncate(write + 1);
+}
+
+/// Returns `(fresh_copies, overwrite_copies)` waiting for submission `submission`,
+/// coalescing contiguous same-buffer runs and retiring pinned-ring tickets cleanly.
+pub(crate) fn take_split_for(submission: u64) -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp>) {
     if !HAS_COPIES.load(Ordering::Acquire) {
         return (Vec::new(), Vec::new());
     }
@@ -1552,19 +1674,44 @@ pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp
     if taken_bytes != 0 {
         DRAINED.notify_all();
     }
-    if !has_overwrite {
-        return (copies.into_iter().map(|p| p.copy).collect(), Vec::new());
-    }
-    let mut fresh = Vec::with_capacity(copies.len());
-    let mut overwrites = Vec::new();
-    for p in copies {
-        if p.overwrite {
-            overwrites.push(p.copy);
-        } else {
-            fresh.push(p.copy);
+    let mut tickets: Vec<u64> = Vec::new();
+    let (mut fresh, mut overwrites) = if !has_overwrite {
+        let mut out = Vec::with_capacity(copies.len());
+        for p in copies {
+            if let Some(t) = p.ring_ticket {
+                tickets.push(t);
+            }
+            out.push(p.copy);
         }
+        (out, Vec::new())
+    } else {
+        let mut fresh = Vec::with_capacity(copies.len());
+        let mut overwrites = Vec::new();
+        for p in copies {
+            if let Some(t) = p.ring_ticket {
+                tickets.push(t);
+            }
+            if p.overwrite {
+                overwrites.push(p.copy);
+            } else {
+                fresh.push(p.copy);
+            }
+        }
+        (fresh, overwrites)
+    };
+    if !tickets.is_empty() {
+        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).mark_tickets(&tickets, submission);
+    }
+    if piece_merge_enabled() {
+        merge_copy_runs(&mut fresh);
+        merge_copy_runs(&mut overwrites);
     }
     (fresh, overwrites)
+}
+
+#[allow(dead_code)]
+pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp>) {
+    take_split_for(u64::MAX - 1)
 }
 
 /// The copies waiting for the submission about to start, plus whether any copy

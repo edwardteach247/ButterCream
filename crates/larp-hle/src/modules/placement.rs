@@ -471,9 +471,54 @@ pub fn bulk_mode() -> BulkMode {
     })
 }
 
+/// `LARP_CORES_E_SHARE` (`0..=100`, default `0`; `W8C-4` from `27-cnf-kittygasm bf9085b`):
+/// percentage of lesser-efficiency E-cores lent to title/frame threads on Intel hybrid CPUs
+/// (strictly disjoint from the remaining E-cores reserved for `slow_cores()` background pools).
+/// Ignored when `LARP_CORES=free|title` or on uniform-class CPUs.
+fn e_core_share_percent() -> u32 {
+    static SHARE: OnceLock<u32> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        if mode() != Mode::Fast {
+            return 0;
+        }
+        match std::env::var("LARP_CORES_E_SHARE").ok().as_deref().map(str::trim) {
+            None | Some("") => 0,
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) if v <= 100 => v,
+                _ => {
+                    tracing::warn!("thread placement: LARP_CORES_E_SHARE={raw} not in 0..=100; using 0");
+                    0
+                }
+            },
+        }
+    })
+}
+
+/// Splits `lesser` (E-core logical CPU bitmask) into `(overflow_for_title, remaining_for_bg)`
+/// strictly disjointly according to `share_pct` (`0..=100`).
+fn split_lesser_cores(lesser: u64, share_pct: u32) -> (u64, u64) {
+    let total = lesser.count_ones();
+    if total == 0 || share_pct == 0 {
+        return (0, lesser);
+    }
+    let want = ((total * share_pct + 50) / 100).min(total);
+    let mut rem = lesser;
+    let mut overflow = 0u64;
+    for _ in 0..want {
+        let lsb = rem & rem.wrapping_neg();
+        if lsb == 0 {
+            break;
+        }
+        overflow |= lsb;
+        rem &= !lsb;
+    }
+    (overflow, rem)
+}
+
 /// Slow (E-core) or secondary-CCD logical CPU mask within the process affinity mask.
-/// On Intel hybrid CPUs returns the E-core mask; on dual-CCD AMD Ryzen (X3D or
-/// multi-CCD with uniform efficiency class) returns the non-preferred CCD (`allowed & !better`).
+/// On Intel hybrid CPUs returns the remaining background E-core mask after applying
+/// `LARP_CORES_E_SHARE`; on dual-CCD AMD Ryzen (X3D or multi-CCD with uniform
+/// efficiency class) returns the non-preferred CCD (`allowed & !better`).
 /// Returns `None` on single-CCD uniform CPUs.
 pub fn slow_cores() -> Option<usize> {
     static SLOW: OnceLock<Option<usize>> = OnceLock::new();
@@ -492,14 +537,35 @@ pub fn slow_cores() -> Option<usize> {
                 .filter(|core| core.0 != fastest)
                 .fold(0u64, |all, core| all | core.1)
                 & allowed as u64;
-            if slow != 0 && slow != allowed as u64 {
-                return Some(slow as usize);
+            let (_, bg_only) = split_lesser_cores(slow, e_core_share_percent());
+            if bg_only != 0 && bg_only != allowed as u64 {
+                return Some(bg_only as usize);
             }
+            return None;
         }
         let best = better()? & allowed as u64;
         let other = (allowed as u64) & !best;
         (other != 0 && best != 0).then_some(other as usize)
     })
+}
+
+/// Optional disjoint portion of Intel hybrid E-cores lent to title/frame threads via `LARP_CORES_E_SHARE`.
+fn overflow_lesser_cores_mask(allowed: u64) -> u64 {
+    let share = e_core_share_percent();
+    if share == 0 {
+        return 0;
+    }
+    let Ok(cores) = classed_cores() else { return 0 };
+    let Some(fastest) = cores.iter().map(|c| c.0).max() else { return 0 };
+    if cores.iter().all(|c| c.0 == fastest) {
+        return 0;
+    }
+    let lesser = cores
+        .iter()
+        .filter(|c| c.0 != fastest)
+        .fold(0u64, |acc, c| acc | c.1)
+        & allowed;
+    split_lesser_cores(lesser, share).0
 }
 
 fn warm_over() -> bool {
@@ -575,8 +641,9 @@ fn chosen() -> Option<usize> {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
+    // (Inside what the process was started with, plus optional disjoint `LARP_CORES_E_SHARE` overflow.)
+    let overflow_e = overflow_lesser_cores_mask(allowed as u64);
+    let wanted = (better | overflow_e) & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),

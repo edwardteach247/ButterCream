@@ -48,6 +48,7 @@ mod tdr_cmd;
 mod tintfix;
 mod translate;
 mod weather;
+mod zeroing;
 mod ziplogs;
 mod zrox_load;
 

@@ -1209,20 +1209,490 @@ fn lock_block_stripe_list(stripes: &mut Vec<usize>) -> Vec<std::sync::MutexGuard
         .collect()
 }
 
+const PAGE_LEAF_BITS: usize = 14;
+const PAGE_LEAF_PAGES: usize = 1 << PAGE_LEAF_BITS;
+const PAGE_LEAF_WORDS: usize = PAGE_LEAF_PAGES / 64;
+const PAGE_MID_BITS: usize = 9;
+const PAGE_MID_FANOUT: usize = 1 << PAGE_MID_BITS;
+const PAGE_TOP_BITS: usize = 9;
+const PAGE_TOP_FANOUT: usize = 1 << PAGE_TOP_BITS;
+const PAGE_RADIX_LIMIT: usize = 1usize << (PAGE_TOP_BITS + PAGE_MID_BITS + PAGE_LEAF_BITS);
+
+struct PageLeaf {
+    words: [u64; PAGE_LEAF_WORDS],
+    count: u16,
+}
+
+impl PageLeaf {
+    fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: `PageLeaf` is valid as all-zero bytes (`[u64; 256]` + `u16`).
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout).cast::<Self>() };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: `ptr` was allocated with `layout` and zero-initialized.
+        unsafe { Box::from_raw(ptr) }
+    }
+}
+
+struct PageMid {
+    leaves: Box<[Option<Box<PageLeaf>>; PAGE_MID_FANOUT]>,
+    non_empty: u16,
+}
+
+impl PageMid {
+    fn new_boxed() -> Box<Self> {
+        let leaves: Box<[Option<Box<PageLeaf>>; PAGE_MID_FANOUT]> = (0..PAGE_MID_FANOUT)
+            .map(|_| None)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("PageMid fanout");
+        Box::new(Self { leaves, non_empty: 0 })
+    }
+}
+
+/// 3-level 9/9/14-bit sparse radix bitmap for 64 KiB guard blocks (`01-vodka 24c529a`).
+/// Each 2 KiB leaf covers 1 GiB of VA (`16,384` blocks); O(1) lookup/insert/remove
+/// with zero B-tree pointer chasing. Single-block `remove` retains leaves to avoid
+/// VEH fault allocator churn; `remove_range` reclaims empty leaves/mids on unmap.
+struct PageBits {
+    top: Vec<Option<Box<PageMid>>>,
+    count: usize,
+    overflow: BTreeSet<usize>,
+}
+
+impl PageBits {
+    const fn new() -> Self {
+        Self { top: Vec::new(), count: 0, overflow: BTreeSet::new() }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    fn indices(block: usize) -> (usize, usize, usize, u64) {
+        let top = (block >> (PAGE_MID_BITS + PAGE_LEAF_BITS)) & (PAGE_TOP_FANOUT - 1);
+        let mid = (block >> PAGE_LEAF_BITS) & (PAGE_MID_FANOUT - 1);
+        let word = (block >> 6) & (PAGE_LEAF_WORDS - 1);
+        let bit = 1u64 << (block & 63);
+        (top, mid, word, bit)
+    }
+
+    #[inline]
+    fn contains(&self, block: &usize) -> bool {
+        let b = *block;
+        if b >= PAGE_RADIX_LIMIT {
+            return self.overflow.contains(&b);
+        }
+        let (t, m, w, bit) = Self::indices(b);
+        self.top
+            .get(t)
+            .and_then(|o| o.as_deref())
+            .and_then(|mid| mid.leaves[m].as_deref())
+            .is_some_and(|leaf| leaf.words[w] & bit != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, block: usize) -> bool {
+        if block >= PAGE_RADIX_LIMIT {
+            let added = self.overflow.insert(block);
+            self.count += usize::from(added);
+            return added;
+        }
+        let (t, m, w, bit) = Self::indices(block);
+        if self.top.len() <= t {
+            self.top.resize_with(t + 1, || None);
+        }
+        let mid = self.top[t].get_or_insert_with(PageMid::new_boxed);
+        let leaf = mid.leaves[m].get_or_insert_with(|| {
+            mid.non_empty += 1;
+            PageLeaf::new_boxed()
+        });
+        let slot = &mut leaf.words[w];
+        if *slot & bit != 0 {
+            return false;
+        }
+        *slot |= bit;
+        leaf.count += 1;
+        self.count += 1;
+        true
+    }
+
+    #[inline]
+    fn remove(&mut self, block: &usize) -> bool {
+        let b = *block;
+        if b >= PAGE_RADIX_LIMIT {
+            let removed = self.overflow.remove(&b);
+            self.count -= usize::from(removed);
+            return removed;
+        }
+        let (t, m, w, bit) = Self::indices(b);
+        let Some(mid) = self.top.get_mut(t).and_then(|o| o.as_deref_mut()) else {
+            return false;
+        };
+        let Some(leaf) = mid.leaves[m].as_deref_mut() else {
+            return false;
+        };
+        let slot = &mut leaf.words[w];
+        if *slot & bit == 0 {
+            return false;
+        }
+        *slot &= !bit;
+        leaf.count -= 1;
+        self.count -= 1;
+        true
+    }
+
+    fn insert_range(&mut self, first: usize, last: usize) {
+        if first >= last {
+            return;
+        }
+        let radix_end = last.min(PAGE_RADIX_LIMIT);
+        let mut cur = first;
+        while cur < radix_end {
+            let (t, m, w, _) = Self::indices(cur);
+            if self.top.len() <= t {
+                self.top.resize_with(t + 1, || None);
+            }
+            let mid = self.top[t].get_or_insert_with(PageMid::new_boxed);
+            let leaf = mid.leaves[m].get_or_insert_with(|| {
+                mid.non_empty += 1;
+                PageLeaf::new_boxed()
+            });
+            let leaf_base = cur & !(PAGE_LEAF_PAGES - 1);
+            let leaf_end = (leaf_base + PAGE_LEAF_PAGES).min(radix_end);
+            let mut wi = w;
+            let mut bit_cur = cur;
+            while bit_cur < leaf_end {
+                let w_start = leaf_base + (wi << 6);
+                let lo = bit_cur - w_start;
+                let hi = (leaf_end - w_start).min(64);
+                let mask = (!0u64 << lo) & if hi < 64 { (1u64 << hi) - 1 } else { !0u64 };
+                let prev = leaf.words[wi];
+                let added = (mask & !prev).count_ones() as usize;
+                if added != 0 {
+                    leaf.words[wi] = prev | mask;
+                    leaf.count += added as u16;
+                    self.count += added;
+                }
+                bit_cur = w_start + hi;
+                wi += 1;
+            }
+            cur = leaf_end;
+        }
+        for b in cur..last {
+            if self.overflow.insert(b) {
+                self.count += 1;
+            }
+        }
+    }
+
+    fn remove_range(&mut self, first: usize, last: usize) {
+        if first >= last || self.count == 0 {
+            return;
+        }
+        let radix_end = last.min(PAGE_RADIX_LIMIT);
+        let mut cur = first;
+        while cur < radix_end {
+            let t = cur >> (PAGE_MID_BITS + PAGE_LEAF_BITS);
+            let top_end = ((t + 1) << (PAGE_MID_BITS + PAGE_LEAF_BITS)).min(radix_end);
+            let Some(mid_slot) = self.top.get_mut(t) else {
+                cur = top_end;
+                continue;
+            };
+            let Some(mid) = mid_slot.as_deref_mut() else {
+                cur = top_end;
+                continue;
+            };
+            while cur < top_end {
+                let m = (cur >> PAGE_LEAF_BITS) & (PAGE_MID_FANOUT - 1);
+                let leaf_base = cur & !(PAGE_LEAF_PAGES - 1);
+                let leaf_end = (leaf_base + PAGE_LEAF_PAGES).min(top_end);
+                if let Some(leaf) = mid.leaves[m].as_deref_mut() {
+                    if leaf.count != 0 {
+                        let mut wi = (cur >> 6) & (PAGE_LEAF_WORDS - 1);
+                        let mut bit_cur = cur;
+                        while bit_cur < leaf_end {
+                            let w_start = leaf_base + (wi << 6);
+                            let lo = bit_cur - w_start;
+                            let hi = (leaf_end - w_start).min(64);
+                            let mask = (!0u64 << lo) & if hi < 64 { (1u64 << hi) - 1 } else { !0u64 };
+                            let prev = leaf.words[wi];
+                            let removed = (prev & mask).count_ones() as usize;
+                            if removed != 0 {
+                                leaf.words[wi] = prev & !mask;
+                                leaf.count -= removed as u16;
+                                self.count -= removed;
+                            }
+                            bit_cur = w_start + hi;
+                            wi += 1;
+                        }
+                    }
+                    if leaf.count == 0 {
+                        mid.leaves[m] = None;
+                        mid.non_empty -= 1;
+                    }
+                }
+                cur = leaf_end;
+            }
+            if mid.non_empty == 0 {
+                *mid_slot = None;
+            }
+        }
+        if cur < last && !self.overflow.is_empty() {
+            let gone: Vec<usize> = self.overflow.range(cur..last).copied().collect();
+            for b in gone {
+                if self.overflow.remove(&b) {
+                    self.count -= 1;
+                }
+            }
+        }
+    }
+
+    fn any_in(&self, first: usize, last: usize) -> bool {
+        if first >= last || self.count == 0 {
+            return false;
+        }
+        let radix_end = last.min(PAGE_RADIX_LIMIT);
+        let mut cur = first;
+        while cur < radix_end {
+            let t = cur >> (PAGE_MID_BITS + PAGE_LEAF_BITS);
+            let top_end = ((t + 1) << (PAGE_MID_BITS + PAGE_LEAF_BITS)).min(radix_end);
+            let Some(mid) = self.top.get(t).and_then(|o| o.as_deref()) else {
+                cur = top_end;
+                continue;
+            };
+            while cur < top_end {
+                let m = (cur >> PAGE_LEAF_BITS) & (PAGE_MID_FANOUT - 1);
+                let leaf_base = cur & !(PAGE_LEAF_PAGES - 1);
+                let leaf_end = (leaf_base + PAGE_LEAF_PAGES).min(top_end);
+                if let Some(leaf) = mid.leaves[m].as_deref()
+                    && leaf.count != 0
+                {
+                    let mut wi = (cur >> 6) & (PAGE_LEAF_WORDS - 1);
+                    let mut bit_cur = cur;
+                    while bit_cur < leaf_end {
+                        let w_start = leaf_base + (wi << 6);
+                        let lo = bit_cur - w_start;
+                        let hi = (leaf_end - w_start).min(64);
+                        let mask = (!0u64 << lo) & if hi < 64 { (1u64 << hi) - 1 } else { !0u64 };
+                        if leaf.words[wi] & mask != 0 {
+                            return true;
+                        }
+                        bit_cur = w_start + hi;
+                        wi += 1;
+                    }
+                }
+                cur = leaf_end;
+            }
+        }
+        cur < last && self.overflow.range(cur..last).next().is_some()
+    }
+
+    fn all_in(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return true;
+        }
+        if self.count < last - first {
+            return false;
+        }
+        let radix_end = last.min(PAGE_RADIX_LIMIT);
+        let mut cur = first;
+        while cur < radix_end {
+            let t = cur >> (PAGE_MID_BITS + PAGE_LEAF_BITS);
+            let top_end = ((t + 1) << (PAGE_MID_BITS + PAGE_LEAF_BITS)).min(radix_end);
+            let Some(mid) = self.top.get(t).and_then(|o| o.as_deref()) else {
+                return false;
+            };
+            while cur < top_end {
+                let m = (cur >> PAGE_LEAF_BITS) & (PAGE_MID_FANOUT - 1);
+                let leaf_base = cur & !(PAGE_LEAF_PAGES - 1);
+                let leaf_end = (leaf_base + PAGE_LEAF_PAGES).min(top_end);
+                let Some(leaf) = mid.leaves[m].as_deref() else {
+                    return false;
+                };
+                if usize::from(leaf.count) < leaf_end - cur {
+                    return false;
+                }
+                let mut wi = (cur >> 6) & (PAGE_LEAF_WORDS - 1);
+                let mut bit_cur = cur;
+                while bit_cur < leaf_end {
+                    let w_start = leaf_base + (wi << 6);
+                    let lo = bit_cur - w_start;
+                    let hi = (leaf_end - w_start).min(64);
+                    let mask = (!0u64 << lo) & if hi < 64 { (1u64 << hi) - 1 } else { !0u64 };
+                    if (leaf.words[wi] & mask) != mask {
+                        return false;
+                    }
+                    bit_cur = w_start + hi;
+                    wi += 1;
+                }
+                cur = leaf_end;
+            }
+        }
+        for b in cur..last {
+            if !self.overflow.contains(&b) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn range(&self, r: std::ops::Range<usize>) -> PageBitsIter<'_> {
+        let overflow = if r.end > PAGE_RADIX_LIMIT && !self.overflow.is_empty() {
+            Some(self.overflow.range(r.start.max(PAGE_RADIX_LIMIT)..r.end))
+        } else {
+            None
+        };
+        PageBitsIter {
+            bits: self,
+            cur: r.start,
+            radix_end: r.end.min(PAGE_RADIX_LIMIT),
+            word: 0,
+            word_base: 0,
+            overflow,
+        }
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> PageBitsIter<'_> {
+        let max_radix = self.top.len() << (PAGE_MID_BITS + PAGE_LEAF_BITS);
+        let overflow = (!self.overflow.is_empty()).then(|| self.overflow.range(..));
+        PageBitsIter {
+            bits: self,
+            cur: 0,
+            radix_end: max_radix.min(PAGE_RADIX_LIMIT),
+            word: 0,
+            word_base: 0,
+            overflow,
+        }
+    }
+}
+
+impl PartialEq for PageBits {
+    fn eq(&self, other: &Self) -> bool {
+        if self.count != other.count || self.overflow != other.overflow {
+            return false;
+        }
+        let max_t = self.top.len().max(other.top.len());
+        for t in 0..max_t {
+            let a = self.top.get(t).and_then(|o| o.as_deref());
+            let b = other.top.get(t).and_then(|o| o.as_deref());
+            match (a, b) {
+                (None, None) => {}
+                (Some(m), None) | (None, Some(m)) => {
+                    if m.leaves.iter().any(|l| l.as_deref().is_some_and(|l| l.count != 0)) {
+                        return false;
+                    }
+                }
+                (Some(ma), Some(mb)) => {
+                    for m in 0..PAGE_MID_FANOUT {
+                        match (ma.leaves[m].as_deref(), mb.leaves[m].as_deref()) {
+                            (None, None) => {}
+                            (Some(l), None) | (None, Some(l)) => {
+                                if l.count != 0 {
+                                    return false;
+                                }
+                            }
+                            (Some(la), Some(lb)) => {
+                                if la.count != lb.count || la.words != lb.words {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Eq for PageBits {}
+
+impl std::fmt::Debug for PageBits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PageBits(count={})", self.count)
+    }
+}
+
+struct PageBitsIter<'a> {
+    bits: &'a PageBits,
+    cur: usize,
+    radix_end: usize,
+    word: u64,
+    word_base: usize,
+    overflow: Option<std::collections::btree_set::Range<'a, usize>>,
+}
+
+impl Iterator for PageBitsIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            if self.word != 0 {
+                let tz = self.word.trailing_zeros() as usize;
+                self.word &= self.word - 1;
+                return Some(self.word_base + tz);
+            }
+            if self.cur >= self.radix_end {
+                return self.overflow.as_mut().and_then(|it| it.next().copied());
+            }
+            let t = self.cur >> (PAGE_MID_BITS + PAGE_LEAF_BITS);
+            let Some(mid) = self.bits.top.get(t).and_then(|o| o.as_deref()) else {
+                self.cur = ((t + 1) << (PAGE_MID_BITS + PAGE_LEAF_BITS)).min(self.radix_end);
+                continue;
+            };
+            let m = (self.cur >> PAGE_LEAF_BITS) & (PAGE_MID_FANOUT - 1);
+            let leaf_base = self.cur & !(PAGE_LEAF_PAGES - 1);
+            let leaf_end = (leaf_base + PAGE_LEAF_PAGES).min(self.radix_end);
+            let Some(leaf) = mid.leaves[m].as_deref() else {
+                self.cur = leaf_end;
+                continue;
+            };
+            if leaf.count == 0 {
+                self.cur = leaf_end;
+                continue;
+            }
+            let mut wi = (self.cur >> 6) & (PAGE_LEAF_WORDS - 1);
+            while self.cur < leaf_end {
+                let w_start = leaf_base + (wi << 6);
+                let lo = self.cur - w_start;
+                let hi = (leaf_end - w_start).min(64);
+                let mask = (!0u64 << lo) & if hi < 64 { (1u64 << hi) - 1 } else { !0u64 };
+                let bits = leaf.words[wi] & mask;
+                self.cur = w_start + hi;
+                wi += 1;
+                if bits != 0 {
+                    self.word_base = w_start;
+                    self.word = bits;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 struct Guards {
     /// Blocks we made read-only.
-    protected: BTreeSet<usize>,
+    protected: PageBits,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: PageBits,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
-    absent: BTreeSet<usize>,
+    absent: PageBits,
     /// Disjoint `[lo, hi)` block intervals already covered by guards; cleared
     /// on remap by [`unguarded`].
     covered: BTreeMap<usize, usize>,
     /// Blocks in `covered` that are open/dirty (not in `clean` and not in `absent`),
     /// so covered fast paths walk only dirty blocks.
-    dirty: BTreeSet<usize>,
+    dirty: PageBits,
     /// Incremented whenever [`unguarded`] invalidates covered ranges.
     remap_epoch: u64,
     /// Other addresses of guarded blocks' bytes, made read-only with them:
@@ -1288,10 +1758,7 @@ impl Guards {
         if first >= last {
             return;
         }
-        let dirty: Vec<usize> = self.dirty.range(first..last).copied().collect();
-        for b in dirty {
-            self.dirty.remove(&b);
-        }
+        self.dirty.remove_range(first, last);
         let mut to_remove = Vec::new();
         let mut to_insert = Vec::new();
         if let Some((&k, &v)) = self.covered.range(..first).next_back()
@@ -1347,11 +1814,11 @@ fn hot() -> Option<std::time::Duration> {
 }
 
 static GUARDS: RwLock<Guards> = RwLock::new(Guards {
-    protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
-    absent: BTreeSet::new(),
+    protected: PageBits::new(),
+    clean: PageBits::new(),
+    absent: PageBits::new(),
     covered: BTreeMap::new(),
-    dirty: BTreeSet::new(),
+    dirty: PageBits::new(),
     remap_epoch: 0,
     alias: BTreeMap::new(),
     alias_of: BTreeMap::new(),
@@ -1567,8 +2034,8 @@ fn publish_clean(first: usize, last: usize) {
     }
     let g = guards_read();
     if !g.is_covered(first, last)
-        || g.dirty.range(first..last).next().is_some()
-        || (!g.absent.is_empty() && g.absent.range(first..last).next().is_some())
+        || g.dirty.any_in(first, last)
+        || g.absent.any_in(first, last)
     {
         return;
     }
@@ -1788,8 +2255,8 @@ fn guard(start: usize, end: usize) -> Option<(Vec<usize>, Option<PendingNote>)> 
     {
         let g = guards_read();
         if g.is_covered(first, end.div_ceil(BLOCK))
-            && g.dirty.range(first..end.div_ceil(BLOCK)).next().is_none()
-            && (g.absent.is_empty() || g.absent.range(first..end.div_ceil(BLOCK)).next().is_none())
+            && !g.dirty.any_in(first, end.div_ceil(BLOCK))
+            && !g.absent.any_in(first, end.div_ceil(BLOCK))
         {
             return Some((Vec::new(), None));
         }
@@ -1823,8 +2290,8 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     {
         let g = guards_read();
         if g.is_covered(first, last)
-            && g.dirty.range(first..last).next().is_none()
-            && (g.absent.is_empty() || g.absent.range(first..last).next().is_none())
+            && !g.dirty.any_in(first, last)
+            && !g.absent.any_in(first, last)
         {
             return (Vec::new(), None);
         }
@@ -1835,7 +2302,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
         if !g.absent.is_empty() {
             let mut newly_committed = Vec::new();
             let mut uncommitted_until = first;
-            for &block in g.absent.range(first..last) {
+            for block in g.absent.range(first..last) {
                 if block >= uncommitted_until {
                     uncommitted_until = uncommitted_end(block);
                 }
@@ -1857,7 +2324,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
         DIRTY_SCRATCH.with(|cell| {
             let mut dirty = cell.borrow_mut();
             dirty.clear();
-            dirty.extend(g.dirty.range(first..last).copied());
+            dirty.extend(g.dirty.range(first..last));
             for &block in dirty.iter() {
                 if g.absent.contains(&block) || g.clean.contains(&block) {
                     g.dirty.remove(&block);
@@ -1892,7 +2359,7 @@ fn guard_view(start: usize, end: usize) -> (Vec<usize>, Option<PendingNote>) {
     // First-time slow path: establish clean/protected/absent/dirty status for [first, last).
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
+    let clean: Vec<usize> = g.clean.range(first..last).collect();
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -2246,11 +2713,9 @@ fn protect_run(g: &mut Guards, from: usize, to: usize) {
     let set = |from: usize, to: usize| set_blocks(from, to, PAGE_READONLY);
     let now = hot().map(|_| std::time::Instant::now());
     let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.extend(from..to);
-        g.clean.extend(from..to);
-        for b in from..to {
-            g.dirty.remove(&b);
-        }
+        g.protected.insert_range(from, to);
+        g.clean.insert_range(from, to);
+        g.dirty.remove_range(from, to);
         if let Some(now) = now {
             g.guarded_at.extend((from..to).map(|b| (b, now)));
         }
@@ -2339,7 +2804,7 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
-    if g.protected.range(first..last).copied().eq(first..last) {
+    if g.protected.all_in(first, last) {
         return 0;
     }
     let known = |b: &usize| {
@@ -2532,7 +2997,7 @@ fn open_into(g: &mut Guards, start: usize, end: usize, to_open: &mut Vec<usize>)
         return false;
     }
     let range = first..last;
-    let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+    let blocks: Vec<usize> = g.protected.range(range.clone()).collect();
     // Aliases in the range: the guarded blocks whose bytes they show are
     // written as well.
     let shown: Vec<usize> = if g.alias.is_empty() {
@@ -2588,7 +3053,7 @@ fn open_off_lock(mut g: GuardsMut, start: usize, end: usize) {
         }
         return;
     }
-    let to_open: Vec<usize> = g.protected.range(first..last).copied().collect();
+    let to_open: Vec<usize> = g.protected.range(first..last).collect();
     if to_open.is_empty() {
         return;
     }
@@ -3219,10 +3684,7 @@ fn unguarded(at: usize, len: usize) {
         return;
     }
     if !g.absent.is_empty() {
-        let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
-        for block in absent {
-            g.absent.remove(&block);
-        }
+        g.absent.remove_range(first, last);
     }
     if !g.views.is_empty() {
         let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
@@ -3241,10 +3703,10 @@ fn unguarded(at: usize, len: usize) {
         }
     }
     if !g.protected.is_empty() {
-        let blocks: Vec<usize> = g.protected.range(range.clone()).copied().collect();
+        let blocks: Vec<usize> = g.protected.range(range.clone()).collect();
+        g.protected.remove_range(first, last);
+        g.clean.remove_range(first, last);
         for block in blocks {
-            g.protected.remove(&block);
-            g.clean.remove(&block);
             // Its aliases elsewhere still show the old pages, read-only by us.
             let _opened = release_aliases(&mut g, block);
             #[cfg(feature = "diagnostics")]
@@ -4155,11 +4617,11 @@ mod watch_tests {
             assert_eq!(pieces(first, first + 8), [(first, first + 4, Piece::View), (first + 4, first + 8, Piece::Other)]);
 
             let mut g = Guards {
-                protected: BTreeSet::new(),
-                clean: BTreeSet::new(),
-                absent: BTreeSet::new(),
+                protected: PageBits::new(),
+                clean: PageBits::new(),
+                absent: PageBits::new(),
                 covered: BTreeMap::new(),
-                dirty: BTreeSet::new(),
+                dirty: PageBits::new(),
                 remap_epoch: 0,
                 alias: BTreeMap::new(),
                 alias_of: BTreeMap::new(),
@@ -4168,7 +4630,7 @@ mod watch_tests {
                 hot: BTreeMap::new(),
             };
             protect_views(&mut g, first, first + 8);
-            assert_eq!(g.protected.iter().copied().collect::<Vec<_>>(), (first..first + 4).collect::<Vec<_>>());
+            assert_eq!(g.protected.iter().collect::<Vec<_>>(), (first..first + 4).collect::<Vec<_>>());
             assert_eq!(g.clean, g.protected);
             assert!(g.absent.is_empty());
             assert_eq!(protection(base), PAGE_READONLY);
@@ -4179,5 +4641,46 @@ mod watch_tests {
             VirtualFree((base + half) as *mut _, 0, MEM_RELEASE);
             CloseHandle(mapping);
         }
+    }
+
+    #[test]
+    fn page_bits_matches_btreeset_across_edges() {
+        let mut pb = PageBits::new();
+        let mut ref_set = BTreeSet::new();
+        let spans = [
+            (0usize, 5usize),
+            (63, 130),
+            (PAGE_LEAF_PAGES - 3, PAGE_LEAF_PAGES + 70),
+            (PAGE_LEAF_PAGES * PAGE_MID_FANOUT - 2, PAGE_LEAF_PAGES * PAGE_MID_FANOUT + 3),
+            (0x1_0000_0000 >> 16, (0x1_0000_0000 >> 16) + 257),
+        ];
+        for (a, b) in spans {
+            pb.insert_range(a, b);
+            ref_set.extend(a..b);
+            assert!(pb.all_in(a, b));
+            assert!(pb.any_in(a, b));
+            assert!(!pb.all_in(a, b + 1));
+        }
+        assert_eq!(pb.iter().collect::<Vec<_>>(), ref_set.iter().copied().collect::<Vec<_>>());
+        // Single-bit remove (VEH path) + range remove (unmap leaf reclaim).
+        assert!(pb.remove(&64));
+        ref_set.remove(&64);
+        assert!(!pb.contains(&64));
+        assert!(!pb.all_in(63, 130));
+        pb.remove_range(PAGE_LEAF_PAGES - 1, PAGE_LEAF_PAGES + 65);
+        for b in (PAGE_LEAF_PAGES - 1)..(PAGE_LEAF_PAGES + 65) {
+            ref_set.remove(&b);
+        }
+        assert_eq!(pb.iter().collect::<Vec<_>>(), ref_set.iter().copied().collect::<Vec<_>>());
+        assert_eq!(
+            pb.range(60..135).collect::<Vec<_>>(),
+            ref_set.range(60..135).copied().collect::<Vec<_>>()
+        );
+        // Clear everything and verify empty.
+        for (a, b) in spans {
+            pb.remove_range(a, b);
+        }
+        assert!(pb.is_empty());
+        assert!(pb.iter().next().is_none());
     }
 }

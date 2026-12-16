@@ -3521,11 +3521,27 @@ impl Drop for Remake {
     }
 }
 
+#[derive(Default)]
+struct HeapStructScratch {
+    entries: Vec<(u64, u64)>,
+    stale: Vec<u64>,
+    unmade: Vec<u64>,
+    titles: Vec<u64>,
+}
+
+thread_local! {
+    static HEAP_STRUCT_SCRATCH: std::cell::RefCell<HeapStructScratch> =
+        std::cell::RefCell::new(HeapStructScratch::default());
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
+///
+/// `W8C-4` (`16-darlinglucia 17d4d8f`): single `heap_slots()` acquisition on the steady path
+/// + TLS scratch vectors eliminating 4 per-dispatch heap allocations (without `ready_cached`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if made().is_none() || rt_held_back() {
         count(hash, P_DROPPED);
@@ -3533,57 +3549,91 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
-    // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
-        .as_ref()
-        .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
-        .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    let unmade: Vec<u64> = {
-        let mut s = heap_slots();
-        let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
-            }
-        }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
-    };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
-    }
-    let mut titles: Vec<u64> = Vec::new();
-    let mut shown = 0usize;
-    if let Some(s) = heap_slots().as_ref() {
-        for (title, now) in s.by_handle.values() {
-            if let Some(now) = now {
-                shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
-                }
-            }
-            if !titles.contains(title) {
-                titles.push(*title);
-            }
-        }
-    }
-    if let Some(m) = map_read().as_ref() {
-        for title in &titles {
-            if let Some(s) = m.get(title).filter(|s| s.top) {
-                list.keep(&s.resource);
-                keep_span(list, &s.span);
-                if let Some(holds) = &s.holds {
-                    keep_holds(list, holds);
+    let shown = HEAP_STRUCT_SCRATCH.with_borrow_mut(|sc| {
+        sc.entries.clear();
+        sc.stale.clear();
+        sc.unmade.clear();
+        sc.titles.clear();
+        let mut shown = 0usize;
+        {
+            let guard = heap_slots();
+            if let Some(s) = guard.as_ref() {
+                for (&h, &(t, ref now)) in &s.by_handle {
+                    sc.entries.push((h, t));
+                    if let Some(now) = now {
+                        shown += 1;
+                        list.keep(&now.resource);
+                        keep_span(list, &now.span);
+                        if let Some(holds) = &now.holds {
+                            keep_holds(list, holds);
+                        }
+                    } else {
+                        sc.unmade.push(h);
+                    }
+                    if !sc.titles.contains(&t) {
+                        sc.titles.push(t);
+                    }
                 }
             }
         }
-    }
+        // Validate descriptor-slot liveness outside `heap_slots()` to preserve lock order.
+        for &(h, t) in &sc.entries {
+            if crate::descriptor::structure_view_at(h) != Some(t) {
+                sc.stale.push(h);
+            }
+        }
+        if !sc.stale.is_empty() {
+            let mut guard = heap_slots();
+            if let Some(s) = guard.as_mut() {
+                for &h in &sc.stale {
+                    if let Some((_, Some(old))) = s.by_handle.remove(&h) {
+                        crate::host::retire(old);
+                    }
+                }
+            }
+            // Drop any stale handle from `unmade` so we don't remake it.
+            let stale_ref = &sc.stale;
+            sc.unmade.retain(|h| !stale_ref.contains(h));
+        }
+        if !sc.unmade.is_empty() {
+            for i in 0..sc.unmade.len() {
+                let handle = sc.unmade[i];
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+            }
+            // Re-keep newly created slots after `remake`.
+            sc.titles.clear();
+            shown = 0;
+            if let Some(s) = heap_slots().as_ref() {
+                for (title, now) in s.by_handle.values() {
+                    if let Some(now) = now {
+                        shown += 1;
+                        list.keep(&now.resource);
+                        keep_span(list, &now.span);
+                        if let Some(holds) = &now.holds {
+                            keep_holds(list, holds);
+                        }
+                    }
+                    if !sc.titles.contains(title) {
+                        sc.titles.push(*title);
+                    }
+                }
+            }
+        }
+        if !sc.titles.is_empty()
+            && let Some(m) = map_read().as_ref()
+        {
+            for &title in &sc.titles {
+                if let Some(s) = m.get(&title).filter(|s| s.top) {
+                    list.keep(&s.resource);
+                    keep_span(list, &s.span);
+                    if let Some(holds) = &s.holds {
+                        keep_holds(list, holds);
+                    }
+                }
+            }
+        }
+        shown
+    });
     if shown == 0 {
         H[H_NONE_SHOWN].fetch_add(1, Ordering::Relaxed);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3978,6 +4028,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // O(1) prior-dest lookup for batches > 8 entries (eliminates O(N^2) scans across 300+ item batches).
     let mut seen_dests: Option<crate::host::FastMap<u64, usize>> =
         (n > 8).then(|| crate::host::FastMap::with_capacity_and_hasher(n, Default::default()));
+    let built_caching = cache::built_cache_enabled();
+    let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let mut any_instances = false;
     for (i, w) in raw_descs.iter().enumerate() {
         let dest = u64_w(w, 0);
@@ -3990,6 +4042,28 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         };
         let posts = post_asks_from(w[12], u64_w(w, 14));
         let hdr_words = [w[2], w[3], w[4], w[5], w[6], w[7]];
+        // Clean-room immutable BLAS cache (`W8C-4` #19): static bottom-level builds
+        // (`kind != 0`, no `ALLOW_UPDATE`/`PERFORM_UPDATE`, no post-build queries, and
+        // no prior same-dest or TLAS job in this batch) consult `rt::cache` so
+        // identical static meshes re-bound at any `dest` alias straight into
+        // `StructureMap` for immediate TLAS `INSTANCES` forwarding with 0 GPU work.
+        let built_key = if built_caching
+            && prior_idx.is_none()
+            && !any_instances
+            && posts.is_empty()
+            && w[2] != 0
+            && (w[3] & 0x21) == 0
+        {
+            cache::key_from_header(hdr_words)
+        } else {
+            None
+        };
+        if let Some(k) = &built_key
+            && let Some(hit) = cache::look(k)
+        {
+            reuse(dest, hit, None);
+            continue;
+        }
         if let Some(mut job) = job_from_header(dest, hdr_words, Some(&mut shadow_cache)) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -4046,6 +4120,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             if job.instances.is_some() {
                 any_instances = true;
             }
+            if let Some(k) = built_key {
+                built_keyed.push((dest, k, need));
+            }
             let idx = jobs.len();
             jobs.push(job);
             if let Some(map) = seen_dests.as_mut() {
@@ -4065,7 +4142,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         P78_RT_PROF.built_prep_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         P78_RT_PROF.built_calls.fetch_add(1, Ordering::Relaxed);
     }
-    record_inner(list, jobs, false, true, |_| {});
+    record_inner(list, jobs, false, built_keyed);
 }
 
 /// The scratch the title gave the build: its address `at` in the
@@ -4247,21 +4324,22 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             refuse_build(&mut jobs, dest, clear_destination);
         }
     }
-    let allow_async = keyed.is_empty();
-    record_inner(list, jobs, true, allow_async, move |t| {
-        for (dest, k, bytes) in keyed {
-            cache::built(t, dest, k, bytes);
-        }
-    });
+    record_inner(list, jobs, true, keyed);
     if let Some(t0) = p78_t0 {
         P78_RT_PROF.rehyd_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         P78_RT_PROF.rehyd_calls.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Maps a cached rehydrated BLAS at `dest` without recording any GPU build work.
+/// Maps a cached immutable BLAS (rehydrated slab lease or placed built block)
+/// at `dest` without recording any GPU build work, forwarding `dest -> hit.gpu`
+/// straight into `StructureMap` for immediate TLAS `INSTANCES` resolution.
 fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>) {
-    let cache::Hit { lease, range, compacted, compactable } = hit;
+    let cache::Hit { backing, range, compacted, compactable } = hit;
+    let (resource, gpu, size, lease, span) = match backing {
+        cache::Backing::Lease(l) => (l.resource.clone(), l.gpu, l.len, Some(l), None),
+        cache::Backing::Placed { resource, gpu, size, span } => (resource, gpu, size, None, span),
+    };
     let old = {
         let mut m = map();
         let m = m.get_or_insert_with(StructureMap::new);
@@ -4269,11 +4347,11 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
             m,
             dest,
             Structure {
-                resource: lease.resource.clone(),
-                gpu: lease.gpu,
-                size: lease.len,
-                lease: Some(lease),
-                span: None,
+                resource,
+                gpu,
+                size,
+                lease,
+                span,
                 block_range: 0,
                 sparse_loc: None,
                 top: false,
@@ -4295,7 +4373,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
     };
     drop(old);
     #[cfg(feature = "diagnostics")]
-    with(&MADE, |m| m.insert(dest, Made { how: "rehydrated (cached)".to_owned(), geometries: Vec::new() }));
+    with(&MADE, |m| m.insert(dest, Made { how: "cached BLAS".to_owned(), geometries: Vec::new() }));
 }
 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
@@ -5889,6 +5967,7 @@ enum AsyncRecordPayload {
         jobs: Vec<Job>,
         rehydrate: bool,
         pre_post: Option<(Arc<PostBuild>, u32)>,
+        cache_after: Option<(Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>)>,
     },
     Copy {
         dest: u64,
@@ -5961,7 +6040,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                         let _zone = larp_tracy::zone!("rt::async_record_batch");
                         let AsyncRecordJob { seq, ready, pending, payload, dests, post_dests } = job;
                         match payload {
-                            AsyncRecordPayload::Builds { copies, mut jobs, rehydrate, pre_post } => {
+                            AsyncRecordPayload::Builds { copies, mut jobs, rehydrate, pre_post, cache_after } => {
                                 let recorded = buildq::with_list(&pending, |c| {
                                     if !copies.is_empty() {
                                         c.hold(Box::new(copies));
@@ -5983,7 +6062,13 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                         );
                                     }
                                 });
-                                if recorded.is_none() {
+                                if recorded.is_some() {
+                                    if let Some((keyed, sent)) = cache_after {
+                                        for (dest, k, bytes) in keyed {
+                                            let _ = cache::built_with_sent(Arc::clone(&sent), dest, k, bytes);
+                                        }
+                                    }
+                                } else {
                                     clear_refusals(&jobs);
                                 }
                             }
@@ -6043,6 +6128,7 @@ fn enqueue_async_record(
     copies: Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     mut jobs: Vec<Job>,
     rehydrate: bool,
+    cache_after: Option<(Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>)>,
 ) {
     let w = async_record_worker();
     let has_top = jobs.iter().any(|j| j.top);
@@ -6112,7 +6198,7 @@ fn enqueue_async_record(
         seq,
         ready,
         pending,
-        payload: AsyncRecordPayload::Builds { copies: held_copies, jobs, rehydrate, pre_post },
+        payload: AsyncRecordPayload::Builds { copies: held_copies, jobs, rehydrate, pre_post, cache_after },
         dests,
         post_dests,
     });
@@ -6264,8 +6350,7 @@ fn record_inner(
     list: usize,
     jobs: Vec<Job>,
     rehydrate: bool,
-    allow_async: bool,
-    after: impl FnOnce(&HostList),
+    keyed: Vec<(u64, cache::Keyed, u64)>,
 ) {
     let copies = COPIES.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if jobs.is_empty() {
@@ -6281,10 +6366,10 @@ fn record_inner(
         buildq::reader(list);
     }
     let mut jobs = Some(jobs);
-    let mut after = Some(after);
+    let mut keyed = Some(keyed);
     let mut copies_opt = Some(copies);
     if movable {
-        if allow_async && !slim::slim().compact && rt_async_record_enabled() {
+        if !slim::slim().compact && rt_async_record_enabled() {
             let t0 = p78_prof_enabled().then(std::time::Instant::now);
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
@@ -6294,7 +6379,13 @@ fn record_inner(
                     copy.refresh(t, *at, *len, Ask::sized(Who::RtRange, *len));
                 }
                 t.note_rt_write();
-                enqueue_async_record(ready, p, copies, jobs, rehydrate);
+                let cache_after = keyed.take().filter(|v| !v.is_empty()).map(|v| {
+                    let sent = Arc::new(AtomicBool::new(false));
+                    let mark = Arc::clone(&sent);
+                    t.defer_host(move || mark.store(true, Ordering::Release));
+                    (v, sent)
+                });
+                enqueue_async_record(ready, p, copies, jobs, rehydrate, cache_after);
                 true
             });
             if moved == Some(true) {
@@ -6322,8 +6413,10 @@ fn record_inner(
                     for run in build_runs(&mut jobs) {
                         record_jobs(ready, c, Some(t), run, rehydrate, Some(&p), &mut no_pre_post, &mut no_pre_slots);
                     }
-                    if let Some(f) = after.take() {
-                        f(t);
+                    if let Some(items) = keyed.take() {
+                        for (dest, k, bytes) in items {
+                            cache::built(t, dest, k, bytes);
+                        }
                     }
                     true
                 })
@@ -6358,8 +6451,10 @@ fn record_inner(
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
         }
-        if let Some(f) = after.take() {
-            f(l);
+        if let Some(items) = keyed.take() {
+            for (dest, k, bytes) in items {
+                cache::built(l, dest, k, bytes);
+            }
         }
     });
     if done.is_none() {

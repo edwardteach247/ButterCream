@@ -613,13 +613,13 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<super::Back> {
             return work;
         }
         for run in runs {
-            for (resource, copy) in run.wrote() {
+            run.visit_wrote(|resource, copy| {
                 if let Some(k) = kepts.by_resource.get(&resource)
                     && !work.iter().any(|super::Back(w, _, _, _)| Arc::ptr_eq(w, k))
                 {
-                    work.push(super::Back(k.clone(), copy, super::UNSENT, 0));
+                    work.push(super::Back(k.clone(), copy.clone(), super::UNSENT, 0));
                 }
-            }
+            });
         }
         !kepts.first.is_empty()
     };
