@@ -233,14 +233,26 @@ fn hash_ite(f: Bool, g: Bool, h: Bool) -> usize {
 
 impl Bools {
     fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// Pre-sized BDD table (`50-larp-nerr 54ea8fa`, W9D-13): avoids repeated vector
+    /// reallocations and rehashes across widening/retry passes on the same shader.
+    fn with_capacity(hint: usize) -> Self {
+        let cap = hint.clamp(2, MAX_NODES);
+        let buckets_len = (cap * 2).next_power_of_two().clamp(256, MAX_NODES * 2);
+        let ite_len = (cap * 2).next_power_of_two().clamp(ITE_INIT_LEN, ITE_MAX_LEN);
+        let mut nodes = Vec::with_capacity(cap);
+        nodes.push((TERMINAL, Bool::FALSE, Bool::FALSE));
+        nodes.push((TERMINAL, Bool::TRUE, Bool::TRUE));
+        let mut next = Vec::with_capacity(cap);
+        next.push(u32::MAX);
+        next.push(u32::MAX);
         Bools {
-            nodes: vec![
-                (TERMINAL, Bool::FALSE, Bool::FALSE),
-                (TERMINAL, Bool::TRUE, Bool::TRUE),
-            ],
-            next: vec![u32::MAX, u32::MAX],
-            buckets: vec![u32::MAX; 256],
-            ite_cache: vec![ITE_EMPTY; ITE_INIT_LEN],
+            nodes,
+            next,
+            buckets: vec![u32::MAX; buckets_len],
+            ite_cache: vec![ITE_EMPTY; ite_len],
             apart: vec![u64::MAX; APART_MIN],
             apart_stored: 0,
             atoms: Vec::new(),
@@ -399,6 +411,56 @@ impl Bools {
         self.next.push(self.buckets[b]);
         self.buckets[b] = idx;
         Bool(idx)
+    }
+
+    /// Looks up `(v, lo, hi)` in `buckets` without allocating a new node (`51-larp-battlemage` WD-4).
+    fn lookup_mk(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        if lo == hi {
+            return Some(lo);
+        }
+        let h = hash_node(v, lo, hi);
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.buckets[h & mask];
+        while cur != u32::MAX {
+            let entry = self.nodes[cur as usize];
+            if entry.0 == v && entry.1 == lo && entry.2 == hi {
+                return Some(Bool(cur));
+            }
+            cur = self.next[cur as usize];
+        }
+        None
+    }
+
+    /// Returns the existing node for `!b` if already present in this table, without mutating it.
+    pub(crate) fn lookup_not(&self, b: Bool) -> Option<Bool> {
+        fn go(
+            s: &Bools,
+            b: Bool,
+            memo: &mut Map<Bool, Bool>,
+            budget: &mut usize,
+        ) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&r) = memo.get(&b) {
+                return Some(r);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            let nlo = go(s, lo, memo, budget)?;
+            let nhi = go(s, hi, memo, budget)?;
+            let r = s.lookup_mk(v, nlo, nhi)?;
+            memo.insert(b, r);
+            Some(r)
+        }
+        let mut budget = 256usize;
+        go(self, b, &mut Map::default(), &mut budget)
     }
 
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
@@ -968,11 +1030,38 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
+            size_hint(program, Some(l.b.nodes.len()));
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
         l.reset();
+    }
+}
+
+thread_local! {
+    /// The last program structurised on this thread (its block and instruction counts) and
+    /// the nodes its table came to ([`size_hint`], `50-larp-nerr 54ea8fa`, W9D-13).
+    static LAST_SIZE: std::cell::Cell<((usize, usize), usize)> =
+        const { std::cell::Cell::new(((0, 0), 0)) };
+}
+
+/// The nodes the last structurisation of a program with the same `(blocks, insts)` shape made
+/// on this thread, for the next widening/retry pass to pre-size its BDD table at once.
+fn size_hint(program: &Program, made: Option<usize>) -> usize {
+    let shape = (
+        program.blocks.len(),
+        program.blocks.iter().map(|b| b.insts.len()).sum(),
+    );
+    match made {
+        Some(n) => {
+            LAST_SIZE.set((shape, n));
+            n
+        }
+        None => match LAST_SIZE.get() {
+            (s, n) if s == shape => n,
+            _ => 0,
+        },
     }
 }
 
@@ -1101,7 +1190,7 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
-            b: Bools::new(),
+            b: Bools::with_capacity(size_hint(p, None)),
             masks: Map::default(),
             other: Map::default(),
             seen: Vec::new(),

@@ -1013,6 +1013,113 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
     strip(p, which)
 }
 
+/// Reconverges a compute entry `s_cbranch_execz` early-out at a single straight-line
+/// `s_barrier` so every wave reaches the group barrier before exiting (`57-larp-more-better`, W9D+-5).
+pub(crate) fn reconverge_entry_barrier(program: &Program) -> Option<Program> {
+    let entry = program.blocks.first()?;
+    let Exit::Branch { taken, not_taken } = entry.exit else {
+        return None;
+    };
+    let guard = entry.insts.last()?;
+    if guard.name() != "s_cbranch_execz" || !entry.preds.is_empty() {
+        return None;
+    }
+    if program.blocks[taken]
+        .phis
+        .iter()
+        .any(|phi| phi.reg == Reg::Scc)
+    {
+        return None;
+    }
+    let mut barriers = program.blocks.iter().enumerate().flat_map(|(block, code)| {
+        code.insts
+            .iter()
+            .enumerate()
+            .filter(|(_, inst)| inst.name() == "s_barrier")
+            .map(move |(index, _)| (block, index))
+    });
+    let (site, index) = barriers.next()?;
+    if barriers.next().is_some() || site == 0 || site == taken {
+        return None;
+    }
+    let writes_exec = |inst: &Inst| {
+        inst.writes
+            .iter()
+            .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+    };
+    let mut prefix = vec![not_taken];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(block) = prefix.pop() {
+        if block == taken {
+            return None;
+        }
+        if !visited.insert(block) {
+            continue;
+        }
+        let code = &program.blocks[block];
+        let before_barrier = if block == site {
+            &code.insts[..index]
+        } else {
+            &code.insts[..]
+        };
+        if before_barrier.iter().any(writes_exec) {
+            return None;
+        }
+        if block != site {
+            let successors = code.exit.successors();
+            if successors.is_empty() || successors.iter().any(|&next| next <= block) {
+                return None;
+            }
+            prefix.extend(successors);
+        }
+    }
+    let entered_elsewhere = visited.iter().any(|&block| {
+        program.blocks[block]
+            .preds
+            .iter()
+            .any(|&pred| pred != 0 && (!visited.contains(&pred) || pred == site))
+    });
+    if !visited.contains(&site) || entered_elsewhere {
+        return None;
+    }
+    let mut blocks = program.blocks.clone();
+    let meeting = blocks.len();
+    let tail = blocks[site].insts.split_off(index + 1);
+    let barrier = blocks[site].insts.pop()?;
+    let tail_offset = tail
+        .first()
+        .map_or(barrier.machine.offset + 4, |inst| inst.machine.offset);
+    let old_exit = blocks[site].exit;
+    blocks[0].exit = Exit::Branch {
+        taken: meeting,
+        not_taken,
+    };
+    blocks[site].exit = Exit::Jump(meeting);
+    blocks.push(Block {
+        offset: barrier.machine.offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: vec![barrier, guard.clone()],
+        exit: Exit::Branch {
+            taken,
+            not_taken: meeting + 1,
+        },
+    });
+    blocks.push(Block {
+        offset: tail_offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts: tail,
+        exit: old_exit,
+    });
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    let order = split_irreducible(&mut blocks).ok()?;
+    Some(rename_with_order(blocks, program.wave64, program.vgprs, order))
+}
+
 /// `p` with the branches closing the blocks of `which` left out (each with the block it
 /// goes on to): an `s_cbranch_execz` keeps its instruction as the mark of where a wave would
 /// have left ([`left`]); the other branch (an `s_cbranch_execnz` over a far jump, see

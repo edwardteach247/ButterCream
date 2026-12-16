@@ -4,21 +4,31 @@
 //! Values are symbolic while the module is built ([`V`]) and numbered when
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) mod bases;
 mod d2;
+mod gates;
 mod group;
+mod groups;
+mod joins;
 mod latency;
 mod legacy;
 mod loops;
+mod mesh_fold;
 pub mod opt;
 mod pairs;
+pub(crate) mod pass;
 mod remat;
+mod reuse;
 mod sink;
 mod spec;
+mod uniform_analysis;
+mod uniformity;
+mod verify;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -142,7 +152,7 @@ enum Const {
 }
 
 /// LLVM binary opcodes (the same codes serve the float forms).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Bin {
     Add = 0,
     Sub = 1,
@@ -224,7 +234,32 @@ pub(crate) mod pred {
     pub const SLE: u8 = 41;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloatSign {
+    /// Never `-0.0` nor a negative denormal (which flushes to `-0.0`).
+    pub no_minus_zero: bool,
+    /// Always a finite number `>= +0.0` that is not `-0.0` nor a denormal.
+    pub finite_plus: bool,
+    /// Never `±0.0` nor a denormal (infinities and NaNs included): never compares equal to 0
+    /// under FTZ or IEEE, and magnitude bits are never all 0.
+    pub away: bool,
+    /// Never a NaN, and at least `f32::MIN_POSITIVE` (`+inf` included): implies `away` and `no_nan`.
+    pub pos: bool,
+    /// Never a NaN, whatever the inputs.
+    pub no_nan: bool,
+}
+
+impl FloatSign {
+    fn checked(self) -> Self {
+        debug_assert!(
+            !self.pos || (self.away && self.no_nan),
+            "pos without away and no_nan: {self:?}"
+        );
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
     Bin(Bin, V, V),
     Cast(Cast, V),
@@ -308,10 +343,15 @@ pub(crate) struct Module {
     funcs: Vec<Func>,
     func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
+    store_handles: FxHashMap<V, super::StoreProvenance>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Stage-scoped LLVM 3.7 FastMathFlags bitmask emitted on non-strict float
+    /// `fadd`/`fsub`/`fmul`/`fdiv` binary ops (`LARP_HOST_FLOAT` bits 4 & 7,
+    /// `53-vercetti`: `Cs: 0x1F`, `Ps: 0x19`/`0x18`, `Ms/Vs: 0x18`/`0`).
+    pub(crate) fast_math_flags: u64,
     /// Opt-in LLVM 3.7 `arcp` (`1 << 4`) flag on non-strict floating-point `fdiv`
     /// (`LARP_FMF_ARCP=1`, `04-jaxe 9d68a0d7`), allowing 1-inst `MUFU.RCP` while
     /// keeping NaN/Inf/signed-zero semantics and `strict_fp_insts()` exact.
@@ -336,9 +376,150 @@ pub(crate) struct Module {
     pub(crate) keep_first_lane: bool,
     /// Preserve `NonUniform` on `createHandleFromHeap` (`17-revive` `15e0e1b` / `iceboerg00/larp-amd`).
     pub(crate) keep_non_uniform: bool,
+    /// Cached cycle-aware uniformity analysis solutions (`uniform_analysis.rs`).
+    uniform_solutions: uniform_analysis::UniformityCache,
+    /// Select instructions inserted solely to preserve the sign of zero on
+    /// `v_max_f32`/`v_min_f32` (`55-larp-lite bf51c70f`, `opt::signs`).
+    zero_signs: BTreeSet<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for
+    /// `Module::strip_bounded_loop_guards` (`57-larp-more-better` W9D+-2).
+    loop_limit_guards: Vec<u32>,
+    /// Set only for an all-lane, exact count mesh plan with real count operands.
+    pub(crate) exact_mesh_counts: bool,
+    /// Allows bounded byte-loop elimination in exact mesh shaders (`LARP_W4_BYTE_LOOP`).
+    allow_byte_loop: bool,
+    /// Optional live-in dword budget for Blackwell register-cliff capping (`W9D+-5`).
+    cliff_cap: Option<usize>,
+    /// Whether this module is a pixel shader.
+    pixel: bool,
+    /// Whether `Rule::LanePairs` pairing was applied to this module.
+    pub(crate) lane_pairs: bool,
 }
 
 impl Module {
+    pub(super) fn note_store_handle(&mut self, handle: V, stores: super::StoreProvenance) {
+        let entry = self
+            .store_handles
+            .entry(handle)
+            .or_insert_with(super::StoreProvenance::no_stores);
+        if *entry != stores {
+            entry.merge(&stores);
+        }
+    }
+
+    /// Visit the assembled module, including host-injected and optimizer-generated writes.
+    /// A rewritten handle with no trace falls back to its annotated domain (`57-larp-more-better`, W9D+-5).
+    pub(super) fn store_provenance(&self) -> super::StoreProvenance {
+        use super::{StoreKind, StoreProvenance as Stores};
+        let mut out = Stores::no_stores();
+        for &i in self.blocks.iter().flat_map(|block| &block.body) {
+            let (handle, kind, atomic) = match &self.insts[i as usize].op {
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let base = name.strip_prefix("dx.op.").unwrap_or(name);
+                    let class = base.split('.').next().unwrap_or(base);
+                    let handle = args.get(1).copied();
+                    let (kind, atomic) = match class {
+                        "annotateHandle"
+                        | "createHandle"
+                        | "createHandleFromBinding"
+                        | "createHandleFromHeap"
+                        | "createHandleForLib" => {
+                            out.accesses_resources = true;
+                            continue;
+                        }
+                        "rawBufferStore"
+                        | "rawBufferVectorStore"
+                        | "bufferStore"
+                        | "bufferUpdateCounter" => {
+                            (Some(StoreKind::Buffer), class == "bufferUpdateCounter")
+                        }
+                        "textureStore" | "textureStoreSample" => (Some(StoreKind::Image), false),
+                        "atomicBinOp" | "atomicCompareExchange" => (None, true),
+                        class if super::store_provenance::known_no_store(class) => continue,
+                        _ => {
+                            out.merge(&Stores::unknown());
+                            continue;
+                        }
+                    };
+                    (handle, kind, atomic)
+                }
+                Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _)
+                    if !self.is_lds_ptr(*ptr) =>
+                {
+                    out.merge(&Stores::unknown());
+                    continue;
+                }
+                _ => continue,
+            };
+            out.accesses_resources = true;
+            if atomic {
+                out.store_flags |= Stores::HAS_ATOMICS;
+            }
+            if let Some(stores) = handle.and_then(|h| self.store_handles.get(&h)) {
+                out.merge(stores);
+                continue;
+            }
+            let kind = kind.or_else(|| {
+                let (props, _) = self.handle_annotation(handle?)?;
+                match props & 0xff {
+                    1..=9 | 17..=19 => Some(StoreKind::Image),
+                    10..=12 => Some(StoreKind::Buffer),
+                    _ => None,
+                }
+            });
+            if let Some(kind) = kind {
+                out.note_dynamic(kind);
+                // An untracked buffer handle could be a root or an address-based write.
+                if kind == StoreKind::Buffer {
+                    out.store_flags |= Stores::STORES_ROOT_UAV | Stores::STORES_RAW_MEMORY_ADDR;
+                }
+            } else {
+                out.merge(&Stores::unknown());
+            }
+        }
+        out.written_table_uavs.sort_unstable();
+        out.written_table_uavs.dedup();
+        out
+    }
+
+    pub(crate) fn note_zero_sign(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.zero_signs.insert(i);
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
+    }
+
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
+    }
+
+    pub fn f32_constant_bits(&self, v: V) -> Option<u32> {
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+            return None;
+        }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x)
+                    if matches!(self.types[self.type_of(x).0 as usize], TypeDef::Int(32)) =>
+                {
+                    self.int_value(x).map(|bits| bits as u32)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -508,6 +689,180 @@ impl Module {
                 },
                 _ => return None,
             }
+        }
+    }
+
+    /// An upper bound on the unsigned value of the `i32` value `v` (`26-mandy` `W9D+-3`):
+    /// constants, `and`, `lshr`/`shl`, non-wrapping `add`/`mul`/`or`, `select`, `UMin`/`UMax`.
+    pub fn u32_bound(&self, v: V) -> u32 {
+        self.bound_at(v, 8)
+    }
+
+    fn bound_at(&self, v: V, depth: u32) -> u32 {
+        const ANY: u32 = u32::MAX;
+        if let Some(x) = self.int_value(v) {
+            return x as u32;
+        }
+        let V::Inst(i) = v else { return ANY };
+        if depth == 0 {
+            return ANY;
+        }
+        let b = |x: V| self.bound_at(x, depth - 1);
+        let shift = |s: V| self.int_value(s).filter(|s| (0..32).contains(s));
+        let fit = |x: u64| u32::try_from(x).unwrap_or(ANY);
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::And, x, y) => b(*x).min(b(*y)),
+            Op::Bin(Bin::LShr, x, s) => shift(*s).map_or(ANY, |s| b(*x) >> s),
+            Op::Bin(Bin::Shl, x, s) => shift(*s).map_or(ANY, |s| fit(u64::from(b(*x)) << s)),
+            Op::Bin(Bin::Add, x, y) => fit(u64::from(b(*x)) + u64::from(b(*y))),
+            Op::Bin(Bin::Mul, x, y) => fit(u64::from(b(*x)) * u64::from(b(*y))),
+            Op::Bin(Bin::Or, x, y) => {
+                let m = b(*x) | b(*y);
+                if m == 0 { 0 } else { ANY >> m.leading_zeros() }
+            }
+            Op::Select(_, t, f) => b(*t).max(b(*f)),
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(40) =>
+            {
+                b(args[1]).min(b(args[2]))
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(39) =>
+            {
+                b(args[1]).max(b(args[2]))
+            }
+            _ => ANY,
+        }
+    }
+
+    fn bits_of(&self, mut v: V) -> V {
+        while let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, inner) => v = inner,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Exact sign/class facts proved by the instructions constructing f32 `v`
+    /// (`26-mandy 2dc01e7dc` by `underlight3d`, GPL-3.0-or-later, `W9D+-3`).
+    pub(crate) fn float_sign(&self, v: V) -> FloatSign {
+        self.float_sign_at(v, 4)
+    }
+
+    fn float_sign_at(&self, v: V, depth: u32) -> FloatSign {
+        self.float_sign_built(v, depth).checked()
+    }
+
+    fn float_sign_built(&self, v: V, depth: u32) -> FloatSign {
+        const NONE: FloatSign = FloatSign {
+            no_minus_zero: false,
+            finite_plus: false,
+            away: false,
+            pos: false,
+            no_nan: false,
+        };
+        if let Some(k) = self.float_k(v) {
+            let bits = k.to_bits();
+            let negative = bits >> 31 != 0;
+            let zero_or_denormal = bits & 0x7F80_0000 == 0;
+            return FloatSign {
+                no_minus_zero: !(negative && zero_or_denormal),
+                finite_plus: bits == 0 || (!negative && k.is_normal()),
+                away: !zero_or_denormal,
+                pos: k >= f32::MIN_POSITIVE,
+                no_nan: !k.is_nan(),
+            };
+        }
+        let V::Inst(i) = self.bits_of(v) else { return NONE };
+        match &self.insts[i as usize].op {
+            Op::Cast(Cast::UiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                finite_plus: true,
+                no_nan: true,
+                ..NONE
+            },
+            Op::Cast(Cast::SiToFp, _) => FloatSign {
+                no_minus_zero: true,
+                no_nan: true,
+                ..NONE
+            },
+            Op::Bin(Bin::Mul, a, b)
+                if matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
+                    && self.bits_of(*a) == self.bits_of(*b) =>
+            {
+                FloatSign {
+                    no_minus_zero: true,
+                    ..NONE
+                }
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(6) =>
+            {
+                FloatSign {
+                    no_minus_zero: true,
+                    ..NONE
+                }
+            }
+            Op::Select(_, t, f) if depth > 0 => {
+                let (t, f) = (
+                    self.float_sign_at(*t, depth - 1),
+                    self.float_sign_at(*f, depth - 1),
+                );
+                FloatSign {
+                    no_minus_zero: t.no_minus_zero && f.no_minus_zero,
+                    finite_plus: t.finite_plus && f.finite_plus,
+                    away: t.away && f.away,
+                    pos: t.pos && f.pos,
+                    no_nan: t.no_nan && f.no_nan,
+                }
+            }
+            Op::Bin(Bin::Add, a, b)
+                if depth > 0
+                    && matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float) =>
+            {
+                let (a, b) = (
+                    self.float_sign_at(*a, depth - 1),
+                    self.float_sign_at(*b, depth - 1),
+                );
+                let pos = (a.pos && (b.pos || b.finite_plus)) || (b.pos && a.finite_plus);
+                FloatSign {
+                    away: pos,
+                    pos,
+                    no_nan: pos,
+                    ..NONE
+                }
+            }
+            Op::Call(f, args)
+                if depth > 0
+                    && self.funcs[*f as usize].name == "dx.op.binary.f32"
+                    && args.len() == 3
+                    && matches!(self.int_value(args[0]), Some(35 | 36)) =>
+            {
+                let max = self.int_value(args[0]) == Some(35);
+                let (a, b) = (
+                    self.float_sign_at(args[1], depth - 1),
+                    self.float_sign_at(args[2], depth - 1),
+                );
+                if !(a.no_nan && b.no_nan) {
+                    return NONE;
+                }
+                let pos = if max { a.pos || b.pos } else { a.pos && b.pos };
+                FloatSign {
+                    away: pos || (a.away && b.away),
+                    pos,
+                    no_nan: true,
+                    ..NONE
+                }
+            }
+            _ => NONE,
         }
     }
 
@@ -1351,6 +1706,27 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Moves `block`'s instructions from `pos` onward and its terminator into a
+    /// fresh tail block, rewriting successor phis that referenced `block`.
+    #[allow(dead_code)]
+    fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
+    }
+
     /// How `block` ends, once it does.
     pub fn term(&self, block: usize) -> Option<Term> {
         self.blocks[block].term
@@ -2178,7 +2554,7 @@ impl Module {
         }
         w.exit();
 
-        let strict_fp = if self.fast_fp || self.allow_arcp {
+        let strict_fp = if self.fast_fp || self.allow_arcp || self.fast_math_flags != 0 {
             self.strict_fp_insts()
         } else {
             Vec::new()
@@ -2217,6 +2593,13 @@ impl Module {
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
                             w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                        } else if self.fast_math_flags != 0
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
                         } else if self.allow_arcp
                             && !strict_fp[i as usize]
                             && *op == Bin::SDiv

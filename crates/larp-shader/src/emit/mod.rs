@@ -108,10 +108,14 @@ pub mod sites;
 mod container;
 mod counted;
 pub(crate) mod dxc_opt;
+mod exchanges;
 mod f16native;
+pub mod hdr_join;
 #[cfg(feature = "host")]
 pub mod host;
+pub mod hpairs;
 mod interphigh;
+mod join;
 mod levers;
 mod lower;
 mod made;
@@ -123,10 +127,16 @@ mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_grid_enabled, postfx_strips_for, with_postfx_strips};
 mod rect;
+pub mod replay;
 mod sampler;
 mod shader;
+mod store_provenance;
+pub use store_provenance::{StoreKind, StoreProvenance};
 mod threading;
+pub(crate) mod tile_balance;
 mod tiles;
+mod unseen_old;
+pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
 mod wave;
 
@@ -134,12 +144,19 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
-pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as dxc_opt_stats};
+pub use by_hash::{
+    glass_rays, glass_rays_refused, reflection_program, reflection_quality,
+    reflection_quality_refused,
+};
+pub use dxc_opt::{
+    active as dxc_opt_active, dll_fingerprint as dxc_opt_fingerprint, enabled as dxc_opt_enabled,
+    stats as dxc_opt_stats,
+};
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
-    heap_nonuniform_programs, host_amd, host_float_bits, host_max_wave, host_native_16bit,
+    heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave, host_native_16bit,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
     host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
     host_work_graphs_tier, nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled,
@@ -153,11 +170,13 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DirectPlan, DirectSource,
-    GLOBAL_SAMPLER_SPACE, MAX_DIRECT_SLOTS, MEMORY_FAULTS, MEMORY_PAGES, PS_USER_DATA_REG,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT,
-    TABLE_SLOT_MASK, TABLE_STRUCTURE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
-    USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER,
+    GLOBAL_SAMPLER_SPACE, IN_HEAP_UNITS, MAX_DIRECT_SLOTS, MEMORY_FAULTS, MEMORY_PAGES,
+    PS_USER_DATA_REG, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_MASK, SHIFT_STRUCTURE,
+    SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
+    SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT, TABLE_SLOT_MASK, TABLE_STRUCTURE,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, REFLECTION_FRAME,
+    REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, VIEW_INTEGER,
     VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
     VIRTUAL_VIEWS_MAX, direct_plan, heap_view_slot, indirection_table_enabled,
     indirection_view_slot, is_direct_constant_slot, set_indirection_table, set_view_heap_limit,
@@ -240,10 +259,98 @@ pub fn on_wine() -> bool {
 
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
+/// Intel's PCI vendor id.
+const INTEL: u32 = 0x8086;
 
 /// The host GPU's PCI vendor id (`0x1002` AMD, `0x10DE` NVIDIA, `0x8086` Intel; `0` unknown),
 /// set by `larp-gpu` when the host device is created, before the first translation.
 static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_INTEL_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host is an Intel GPU on native Windows (not Wine/vkd3d-proton), gating
+/// `51-larp-battlemage` IGC workarounds & optimizations (WD-2/3/4/6) with 0 NVIDIA/AMD change.
+pub fn host_intel_windows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL_WINDOWS.get() {
+        return on;
+    }
+    host_vendor() == INTEL && !on_wine()
+}
+
+/// `LARP_SHADER_NONUNIFORM_HELPER` (`09-darner` `f5456b63`, `#1118`): whether a pixel
+/// program's heap handle whose descriptor address comes from a first-lane/lane read that
+/// helper lanes take their own value of (`lower::Lower::helper_reads_own`) is emitted with
+/// `NonUniformResourceIndex`. Defaults to ON on AMD GPUs (fixing RX 9070 XT `35dff737` TDR)
+/// and OFF on NVIDIA/Intel (0 NVIDIA DXIL change); `1`/`0` overrides explicitly.
+pub fn nonuniform_helper_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = lower::TEST_NONUNIFORM_HELPER.get() {
+        return on;
+    }
+    static EXPLICIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
+        std::env::var("LARP_SHADER_NONUNIFORM_HELPER")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| v != "0")
+    });
+    explicit.unwrap_or_else(host_amd)
+}
+
+/// `LARP_EARLY_DEPTH_RECOVER` (`12-funk-larp 0ea0850e`, W9D-9): strict DXIL
+/// `ForceEarlyDepthStencil` recovery for provably clean pixel shaders. Default ON; `=0` disables.
+pub fn early_depth_recover_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_EARLY_DEPTH_RECOVER").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// `LARP_SKIP_GATES` / `RAVANA_SKIP_GATES` (`46-ravana ce508937`, W9D-7a): hoist
+/// heavy pure select cones in non-pixel stages behind `if (WaveActiveAnyTrue(cond))`.
+/// Default ON; `=0` disables.
+pub fn skip_gates_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_SKIP_GATES")
+            .ok()
+            .or_else(|| std::env::var("RAVANA_SKIP_GATES").ok());
+        !matches!(v.as_deref().map(str::trim), Some("0" | "false" | "off" | "no"))
+    })
+}
+
+/// `LARP_LDS_WAVE_FENCE` / `RAVANA_LDS_WAVE_FENCE` (`46-ravana b39e2c89`, W9D-7b):
+/// emit non-syncing TGSM fences (`dx.op.barrier(80, 8)`) before intra-wave unordered
+/// LDS hazards on single-PC-wave compute shaders. Default ON; `=0` disables.
+pub fn lds_wave_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_LDS_WAVE_FENCE")
+            .ok()
+            .or_else(|| std::env::var("RAVANA_LDS_WAVE_FENCE").ok());
+        !matches!(v.as_deref().map(str::trim), Some("0" | "false" | "off" | "no"))
+    })
+}
+
+/// `LARP_SHADER_SIGNS` (`55-larp-lite bf51c70f`, W9D-10): exact backward-liveness
+/// elimination of unneeded `FMax`/`FMin` `±0.0` sign-fixup selects. Default ON; `=0` disables.
+pub fn shader_signs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SHADER_SIGNS").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
 
 /// Tells the translator the host GPU's PCI vendor id, for vendor-default switches.
 pub fn set_host_vendor(id: u32) {
@@ -889,6 +996,24 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+/// [`translate`] returning both the [`HostShader`] and its static/post-optimization
+/// [`StoreProvenance`] (`57-larp-more-better`, W9D+-5).
+pub fn translate_with_stores(
+    container: &[u8],
+) -> Result<(HostShader, StoreProvenance), ShaderError> {
+    LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = None);
+    let shader = translate(container)?;
+    let stores = LAST_STORE_PROVENANCE
+        .with(|s| s.borrow_mut().take())
+        .unwrap_or_else(StoreProvenance::unknown);
+    Ok((shader, stores))
+}
+
+thread_local! {
+    static LAST_STORE_PROVENANCE: std::cell::RefCell<Option<StoreProvenance>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
@@ -932,6 +1057,17 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 
 /// [`translate`] with all table views kept in [`SLOT_TABLES`] (no `direct_constants`),
 /// for shader replacements or multi-stage pipelines exceeding the 64-dword root budget.
+/// [`translate`] with 16-bit attribute pairs unpacked whatever `LARP_HALF_PAIRS` says
+/// (`hpairs`; for pipelines beside replaced shaders or non-triangle topologies).
+pub fn translate_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    hpairs::with_level(hpairs::Level::Off, || translate(container))
+}
+
+/// [`translate_quad_masked`] with 16-bit attribute pairs unpacked (`hpairs`).
+pub fn translate_quad_masked_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    hpairs::with_level(hpairs::Level::Off, || translate_quad_masked(container))
+}
+
 pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_lists(|| translate(container))
 }
@@ -959,6 +1095,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     position.interp = 4;
     position.usage = 0;
     let mut s = shader::Shader::new(true);
+    s.quad_mask = true;
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
@@ -997,7 +1134,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -1008,7 +1145,439 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
+        })?;
+    tile_balance::apply(c.raw, &mut native);
+    Ok(native)
+}
+
+/// Whether `LARP_SHADER_SINK_LCA` is enabled (default ON; used by `by_hash::tune_table`
+/// and `opt::sink_to_lca`).
+pub fn sink_lca() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SHADER_SINK_LCA")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+fn parse_bool_env_default(key: &str, default: bool) -> bool {
+    match std::env::var(key).ok().as_deref().map(str::trim) {
+        None | Some("") => default,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+fn with_opt_override<R>(
+    cell: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    on: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let prev = cell.replace(Some(on));
+    let _guard = Restore(cell, prev);
+    f()
+}
+
+thread_local! {
+    static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_NATIVE_F16_EXT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static F16_SSA_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W6_F16_INTRINSIC_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether provably bounded single-latch natural loop guard elimination is enabled
+/// (`LARP_BOUNDED_LOOPS`, default ON; `57-larp-more-better` / `Native-Runtime-AMD`, W9D+-2).
+pub(crate) fn bounded_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_BOUNDED_LOOPS", true))
+}
+
+/// `W14-MESH-WORKGROUP-FOLD` (`LARP_MESH_FOLD`, default ON on Wave32 hosts; W9D+-2).
+pub fn w14_mesh_workgroup_fold_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_FOLD", true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_w14_mesh_workgroup_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_MESH_FOLD_OVR, on, f)
+}
+
+/// `W14-MESH-WORKGROUP-FOLD-V2` uniform hoisting (`LARP_MESH_FOLD_V2`, default ON; W9D+-2).
+pub fn w14_mesh_workgroup_fold_v2_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_V2_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_FOLD_V2", true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_w14_mesh_workgroup_fold_v2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_MESH_FOLD_V2_OVR, on, f)
+}
+
+/// Dynamic trip-count mesh folding (`LARP_E3_MESH_FOLD_DYN`, default ON; W9D+-2).
+pub fn e3_mesh_fold_dyn_enabled() -> bool {
+    if let Some(v) = E3_MESH_FOLD_DYN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_MESH_FOLD_DYN", true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_e3_mesh_fold_dyn<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&E3_MESH_FOLD_DYN_OVR, on, f)
+}
+
+pub(crate) fn mesh_fold_dyn() -> bool {
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.mesh_fold) {
+        Some(
+            by_hash::tune_table::MeshFoldMode::V1DynTrip
+            | by_hash::tune_table::MeshFoldMode::V2UniformHoist,
+        ) => true,
+        Some(by_hash::tune_table::MeshFoldMode::Off | by_hash::tune_table::MeshFoldMode::V1) => {
+            false
+        }
+        None => e3_mesh_fold_dyn_enabled(),
+    }
+}
+
+/// Expanded native SM 6.2 `half` join retyping (`LARP_E3_NATIVE_F16_EXT`, default ON; W9D+-2).
+pub fn e3_native_f16_ext_enabled() -> bool {
+    if let Some(v) = E3_NATIVE_F16_EXT_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_NATIVE_F16_EXT", true))
+}
+
+pub(crate) fn native_f16_ext_on() -> bool {
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.native_f16) {
+        Some(by_hash::tune_table::NativeF16Mode::ExpandedFma) => true,
+        Some(
+            by_hash::tune_table::NativeF16Mode::Off | by_hash::tune_table::NativeF16Mode::Basic6,
+        ) => false,
+        None => e3_native_f16_ext_enabled(),
+    }
+}
+
+/// Packed `f16x2` SSA register join splitting (`LARP_F16_SSA`, opt-in default OFF; W9D+-2).
+pub fn f16_ssa_enabled() -> bool {
+    if let Some(v) = F16_SSA_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_F16_SSA", false))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_f16_ssa<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&F16_SSA_OVR, on, f)
+}
+
+/// W6 native `fptrunc` + 6-op exact RTZ narrowing (`LARP_W6_F16_INTRINSIC`, default ON; W9D+-2).
+pub fn w6_f16_intrinsic_enabled() -> bool {
+    if let Some(v) = W6_F16_INTRINSIC_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W6_F16_INTRINSIC", true))
+}
+
+/// Opt-in W4 mesh-shader switches (`LARP_W4_BYTE_LOOP`, `LARP_W4_EARLY_COUNTS`, `LARP_MESH_GUARD_MERGE`).
+pub(crate) fn w4_byte_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_BYTE_LOOP", false))
+}
+
+pub(crate) fn w4_byte_loop_for_current() -> bool {
+    by_hash::tune_table::current_tune()
+        .and_then(|tv| tv.byte_loop)
+        .unwrap_or_else(w4_byte_loop)
+}
+
+pub(crate) fn w4_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_EARLY_COUNTS", false))
+}
+
+pub(crate) fn w4_early_counts_for_current() -> bool {
+    by_hash::tune_table::current_tune()
+        .and_then(|tv| tv.early_counts)
+        .unwrap_or_else(w4_early_counts)
+}
+
+/// Whether adjacent 1-dword `rawBufferLoad` coalescing + host offset masks (`bitcode::groups`,
+/// `LARP_LOAD_GROUPS`, default ON; `26-mandy` W9D+-3) are enabled.
+pub(crate) fn load_groups_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_LOAD_GROUPS", true))
+}
+
+pub(crate) fn mesh_guard_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_GUARD_MERGE", false))
+}
+
+static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is NVIDIA Blackwell (`sm_120`, `57-larp-more-better`, W9D+-5).
+/// An unknown adapter must not opt into architecture-specific scheduling.
+pub fn set_host_blackwell(available: bool) {
+    HOST_BLACKWELL.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn w4_cliff_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_CLIFF", false))
+}
+
+pub(crate) fn w4_cliff() -> bool {
+    w4_cliff_requested()
+        && HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+        && !w32_cbv_remat_enabled()
+        && !demand_sink_explicitly_off()
+}
+
+pub(crate) fn w32_pressure_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_PRESSURE_HOIST", true))
+}
+
+pub(crate) fn w32_pressure_v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_PRESSURE_V2", true))
+}
+
+pub(crate) fn w32_cbv_remat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_CBV_REMAT", false))
+}
+
+pub(crate) fn e3_demand_sink_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_DEMAND_SINK", false))
+}
+
+pub(crate) fn demand_sink_explicitly_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_E3_DEMAND_SINK").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
         })
+    })
+}
+
+pub(crate) fn demand_sink_exit_loads_on() -> bool {
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.demand_sink) {
+        Some(by_hash::tune_table::DemandSinkMode::Off) => false,
+        Some(by_hash::tune_table::DemandSinkMode::ExitLoadsOnly) => !demand_sink_explicitly_off(),
+        None => e3_demand_sink_enabled(),
+    }
+}
+
+pub(crate) fn sink_lca_enabled() -> bool {
+    if !sink_lca() {
+        return false;
+    }
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.sink_lca) {
+        Some(by_hash::tune_table::SinkLcaMode::Off) => false,
+        Some(by_hash::tune_table::SinkLcaMode::Full | by_hash::tune_table::SinkLcaMode::CbvOnly) => {
+            true
+        }
+        None => std::env::var("LARP_SHADER_SINK_LCA").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        }),
+    }
+}
+
+pub(crate) fn e3_uniform_viewid_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_UNIFORM_VIEWID", false))
+}
+
+/// AMD-only native float forms (`LARP_AMD_NATIVE_FLOAT`, default ON on AMD; `44-lumegx-rdna1 6548792`, W9D+-4).
+pub fn amd_native_float() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_AMD_NATIVE_FLOAT", true))
+}
+
+/// Whether AMD-only native float forms are active on this host.
+pub fn host_native_float() -> bool {
+    lower::native_float()
+}
+
+/// Joins a branch's region shares with code outside it split (`bitcode::joins`, `LARP_STRUCTURED_EXITS`;
+/// `44-lumegx-rdna1 6548792`, W9D+-4). Unset defaults to the 5 proven `CS_Gather_Classified` hashes;
+/// `0` disables; `1` enables for all programs; comma-separated 16-hex list enables those programs.
+pub fn structured_exits() -> bool {
+    !structured_exits_programs().is_empty()
+}
+
+const STRUCTURED_EXITS_DEFAULT: &str =
+    "ce30cb330ef34306,776d835da5ffa646,8bbcbda6008eaa37,c7feccae4e01e454,0184869d6e47e5fa";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_STRUCTURED_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn structured_exits_programs() -> &'static [u64] {
+    #[cfg(test)]
+    if let Some(on) = TEST_STRUCTURED_EXITS.get() {
+        return if on { &[0] } else { &[] };
+    }
+    static ON: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| parse_structured_exits(&std::env::var("LARP_STRUCTURED_EXITS").unwrap_or_default()))
+}
+
+pub(crate) fn parse_structured_exits(value: &str) -> Vec<u64> {
+    match value.trim() {
+        "" => parse_structured_exits(STRUCTURED_EXITS_DEFAULT),
+        "0" | "off" | "false" | "no" => Vec::new(),
+        "1" | "on" | "true" | "yes" => vec![0],
+        list => {
+            let mut v: Vec<u64> = list
+                .split(',')
+                .filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+                .filter(|&h| h != 0)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+    }
+}
+
+pub(crate) fn structured_exits_here() -> bool {
+    let programs = structured_exits_programs();
+    programs == [0] || programs.contains(&by_hash::current_hash())
+}
+
+pub fn structured_exits_key() -> Option<String> {
+    let programs = structured_exits_programs();
+    match programs {
+        [] => None,
+        [0] => Some("1".to_owned()),
+        list => Some(
+            list.iter()
+                .map(|h| format!("{h:016x}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    }
+}
+
+/// Returning LDS counter/exchange/CAS/append/consume operations whose ordering across two
+/// 32-lane halves of one 64-lane console wave can interleave when executed more than once
+/// (`57-larp-more-better` W9D+-6, `CS_Visibility` `369cbe906ea72764`).
+pub(super) fn is_returning_lds_counter(name: &str) -> bool {
+    matches!(
+        name,
+        "ds_add_rtn_u32"
+            | "ds_sub_rtn_u32"
+            | "ds_rsub_rtn_u32"
+            | "ds_inc_rtn_u32"
+            | "ds_dec_rtn_u32"
+            | "ds_add_rtn_u64"
+            | "ds_sub_rtn_u64"
+            | "ds_rsub_rtn_u64"
+            | "ds_inc_rtn_u64"
+            | "ds_dec_rtn_u64"
+            | "ds_wrxchg_rtn_b32"
+            | "ds_wrxchg_rtn_b64"
+            | "ds_wrxchg2_rtn_b32"
+            | "ds_wrxchg2_rtn_b64"
+            | "ds_wrxchg2st64_rtn_b32"
+            | "ds_wrxchg2st64_rtn_b64"
+            | "ds_cmpst_rtn_b32"
+            | "ds_cmpst_rtn_b64"
+            | "ds_cmpst_rtn_f32"
+            | "ds_cmpst_rtn_f64"
+            | "ds_condxchg32_rtn_b64"
+            | "ds_append"
+            | "ds_consume"
+            | "ds_ordered_count"
+    )
+}
+
+fn block_in_loop(p: &ir::Program, start: usize) -> bool {
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = p.blocks[start].exit.successors().to_vec();
+    while let Some(b) = stack.pop() {
+        if b == start {
+            return true;
+        }
+        if !seen[b] {
+            seen[b] = true;
+            stack.extend(p.blocks[b].exit.successors());
+        }
+    }
+    false
+}
+
+/// Whether `p` can execute two or more returning LDS counter/exchange atomics dynamically
+/// (either >= 2 static ops, or a single op in a loop block).
+pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
+    let mut first_block = None;
+    let mut count = 0usize;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if is_returning_lds_counter(inst.name()) {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+                first_block = Some(b);
+            }
+        }
+    }
+    first_block.is_some_and(|b| block_in_loop(p, b))
+}
+
+fn pair_lds_counters(c: &Container, native: &NativeProgram, p: &ir::Program) -> bool {
+    host_uses_wave32()
+        && native.wave64
+        && matches!(
+            native.io,
+            crate::native::StageIo::Cs(cs)
+                if cs.threads.iter().product::<u32>() == 64
+                    && cs.lds_bytes().max(by_hash::lds_bytes(&native.code).unwrap_or(0)) > 0
+        )
+        && has_multi_returning_lds_counters(p)
+        && (by_hash::hash(c) == 0x369c_be90_6ea7_2764
+            || by_hash::rule(c).is_none())
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -1301,6 +1870,9 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
 
 /// [`translate_built`] of one structurisation.
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    if let Some(shader) = replay::try_emit(c, native, p) {
+        return Ok(shader);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -1379,13 +1951,22 @@ pub fn emit(
     let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
     let loops_open = by_hash::loops_open(c);
     let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+        ir::with_loops_open(loops_open, || {
+            let met = (native.stage == HwStage::Cs)
+                .then(|| met_at_entry_barrier(native, p, st))
+                .flatten();
+            let (p, st, io, res) = match &met {
+                Some((p, st, io, res)) => (p, st, io, res),
+                None => (p, st, io, res),
+            };
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
         })
     });
     if f16native::f16_native() != f16native::F16Native::Off
@@ -1394,6 +1975,47 @@ pub fn emit(
         f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
     }
     r
+}
+
+/// [`emit`] returning both the [`HostShader`] and its [`StoreProvenance`] (`W9D+-5`).
+pub fn emit_with_stores(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, StoreProvenance), ShaderError> {
+    LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = None);
+    let shader = emit(c, native, p, st, io, res)?;
+    let stores = LAST_STORE_PROVENANCE
+        .with(|s| s.borrow_mut().take())
+        .unwrap_or_else(StoreProvenance::unknown);
+    Ok((shader, stores))
+}
+
+fn met_at_entry_barrier(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Option<(
+    ir::Program,
+    structure::Structured,
+    io::Io,
+    resource::Resources,
+)> {
+    let met = ir::reconverge_entry_barrier(p)?;
+    let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+        let ir::Exit::Branch { taken: meeting, .. } = met.blocks[0].exit else {
+            return None;
+        };
+        structure::structure_wide(&met, &[0, meeting].into_iter().collect()).ok()?
+    } else {
+        structure::structure(&met).ok()?
+    };
+    let res = resource::track(&met, &native.layout, native.stage, Some(&structured)).ok()?;
+    let io = io::raise(&met, native).ok()?;
+    Some((met, structured, io, res))
 }
 
 /// V3-5.6: automatically attempt `lane_pairs` for low-pressure wave64 compute shaders
@@ -1465,6 +2087,21 @@ fn should_auto_lane_pairs(native: &NativeProgram, p: &ir::Program) -> bool {
     (cross_lane_ops >= 2 && lds <= 16 * 1024) || (cross_lane_ops >= 1 && lds == 0)
 }
 
+/// Per-program scoped state shared between replay and full search (`50-larp-nerr 54ea8fa`).
+fn with_rules<T>(c: &Container, f: impl FnOnce() -> T) -> T {
+    let _rules = by_hash::enter(by_hash::rules(c));
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
+    let loops_open = by_hash::loops_open(c);
+    ir::with_gone(gone, || ir::with_loops_open(loops_open, f))
+}
+
+fn reset_lowering() {
+    lower::take_needs();
+    lower::take_live_quads();
+}
+
 /// [`emit`]: the forms tried.
 fn emit_forms(
     c: &Container,
@@ -1474,9 +2111,9 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let known: Option<Known<'_>> = Some((st, io, res));
     // (what an earlier program's lowering on this thread left behind)
-    lower::take_needs();
-    lower::take_live_quads();
+    reset_lowering();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
@@ -1544,6 +2181,21 @@ fn emit_forms(
             if let Some(blk) = p.blocks.get(b) {
                 local_seed_offsets.insert(blk.offset);
             }
+        }
+    }
+    // `56-mothercore 045ace51` / `12-funk-larp 48cf4e3c` (W9D-11) & `CS_Visibility`
+    // (`57-larp-more-better` W9D+-6): try `Rule::LanePairs` (and multi returning LDS counters)
+    // BEFORE `emit_program` on Wave32 hosts so shaders whose half-wave form compiles but
+    // loops forever on inactive lanes or races across returning LDS counter atomics take
+    // exact 2-lanes-per-thread pairing immediately.
+    if (by_hash::rule(c) == Some(by_hash::Rule::LanePairs) || pair_lds_counters(c, native, p))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+    {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -1690,7 +2342,8 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false);
+            let wide: std::collections::HashSet<usize> = register_waterfalls(p).into_iter().collect();
+            let again = widen_with(c, native, p, false, wide, known);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1701,7 +2354,7 @@ fn emit_forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false));
+            let again = lower::with_made(|| widen(c, native, p, false, known));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1785,7 +2438,7 @@ fn emit_forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true));
+                    let again = lower::with_console_branches(|| widen(c, native, p, true, known));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -1849,15 +2502,15 @@ fn emit_forms(
             None
         };
         let deep = form(ir::without_skips(p, true));
-        let bases = [
-            sel_wide.as_ref().map(|f| &f.0),
-            deep.as_ref().map(|f| &f.0),
-            forms[1].as_ref().map(|f| &f.0),
-            forms[0].as_ref().map(|f| &f.0),
-            Some(p),
+        let bases: [Option<(&ir::Program, Option<Known<'_>>)>; 5] = [
+            sel_wide.as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            deep.as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            forms[1].as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            forms[0].as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            Some((p, known)),
         ];
-        for base in bases.into_iter().flatten() {
-            let again = widen(c, native, base, false);
+        for (base, base_known) in bases.into_iter().flatten() {
+            let again = widen(c, native, base, false, base_known);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -1934,12 +2587,14 @@ fn emit_forms(
         lower::take_needs();
         let attempt = emit_program(c, native, &tp, &tst, &tio, &tres);
         let tneeds = lower::take_needs();
+        let mut split_used = false;
+        let mut widen_used = false;
         let out = match attempt {
             // (a descriptor joined after a per-lane skip, as above: widened where possible in a
             // compute program, else each lane's own rather than no translation)
             Err(ShaderError::Unsupported { offset, what }) if what == lower::LANE_MASK => {
                 if native.stage == HwStage::Cs {
-                    widen_seeded(
+                    let widened = widen_seeded(
                         c,
                         native,
                         &tp,
@@ -1948,16 +2603,31 @@ fn emit_forms(
                         &tres,
                         Err(ShaderError::Unsupported { offset, what }),
                         &tneeds,
-                    )
-                    .or_else(|_| {
+                    );
+                    if widened.is_ok() {
+                        widen_used = true;
+                        widened
+                    } else {
+                        split_used = true;
                         lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
-                    })
+                    }
                 } else {
+                    split_used = true;
                     lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
                 }
             }
             r => r,
         };
+        if let Ok((shader, _)) = &out
+            && !widen_used
+        {
+            replay::record_if_active(
+                c,
+                native,
+                shader,
+                replay::Form::Threaded { split: split_used },
+            );
+        }
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
@@ -2212,28 +2882,72 @@ fn widen_seeded(
     widen_loop(c, native, p, io, None, wide)
 }
 
+/// A program's per-lane form, its I/O, and its resources tracked on that form ([`widen`],
+/// `50-larp-nerr 54ea8fa`, W9D-13).
+type Known<'a> = (&'a structure::Structured, &'a io::Io, &'a resource::Resources);
+
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
+    known: Option<Known<'_>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    widen_can_run(native)?;
-    let io = io::raise(p, native)?;
-    let per_lane = if per_lane_resources {
-        let st = structure::structure(p)?;
-        Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
-    } else {
-        None
-    };
-    widen_loop(
+    widen_with(
         c,
         native,
         p,
-        &io,
-        per_lane.as_ref(),
+        per_lane_resources,
         std::collections::HashSet::new(),
+        known,
     )
+}
+
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    seed: std::collections::HashSet<usize>,
+    known: Option<Known<'_>>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_can_run(native)?;
+    let raised;
+    let io = match known {
+        Some((_, io, _)) => io,
+        None => {
+            raised = io::raise(p, native)?;
+            &raised
+        }
+    };
+    let tracked_per_lane;
+    let per_lane = match (per_lane_resources, known) {
+        (false, _) => None,
+        (true, Some((_, _, res))) => Some(res),
+        (true, None) => {
+            let st = structure::structure(p)?;
+            tracked_per_lane = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            Some(&tracked_per_lane)
+        }
+    };
+    widen_loop_with_known(c, native, p, io, per_lane, seed, known)
+}
+
+/// Register-waterfall self-loops (`37-legend a3be0e2`, W9D-11): single-block
+/// `v_readfirstlane_b32` + `v_movrels_b32` + `s_cbranch_execnz` backedges must widen so
+/// both halves of a Wave64 console wave take retry iterations together on Wave32 hosts.
+fn register_waterfalls(p: &ir::Program) -> Vec<usize> {
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, block)| {
+            (matches!(block.exit, ir::Exit::Branch { taken, .. } if taken == b)
+                && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
+                && block.insts.iter().any(|i| i.name() == "v_readfirstlane_b32")
+                && block.insts.iter().any(|i| i.name() == "v_movrels_b32"))
+                .then_some(b)
+        })
+        .collect()
 }
 
 fn widen_loop(
@@ -2242,7 +2956,19 @@ fn widen_loop(
     p: &ir::Program,
     io: &io::Io,
     per_lane: Option<&resource::Resources>,
+    wide: std::collections::HashSet<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_loop_with_known(c, native, p, io, per_lane, wide, None)
+}
+
+fn widen_loop_with_known(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    per_lane: Option<&resource::Resources>,
     mut wide: std::collections::HashSet<usize>,
+    known: Option<Known<'_>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (a thread group of several console waves: see above)
     let several_waves = match native.io {
@@ -2258,20 +2984,28 @@ fn widen_loop(
         {
             passes += 1;
         }
-        let st = structure::structure_wide(p, &wide)?;
-        if several_waves && barrier_in_wide(p, &st, &wide) {
+        let first = known.filter(|_| wide.is_empty());
+        let made_st;
+        let st = match first {
+            Some((st, _, _)) => st,
+            None => {
+                made_st = structure::structure_wide(p, &wide)?;
+                &made_st
+            }
+        };
+        if several_waves && barrier_in_wide(p, st, &wide) {
             return Err(BARRIER_IN_WIDE);
         }
         let tracked;
-        let res = match per_lane {
-            Some(res) => res,
-            None => {
-                tracked = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let res = match (per_lane, first) {
+            (Some(res), _) | (None, Some((_, _, res))) => res,
+            (None, None) => {
+                tracked = resource::track(p, &native.layout, native.stage, Some(st))?;
                 &tracked
             }
         };
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, io, res);
+        let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -2285,13 +3019,23 @@ fn widen_loop(
             // others run too (a thread that skipped the writer would hold another value):
             // refused otherwise.
             if lower::made_on() && r.is_ok() {
-                let escapes = lower::scalar_escapes(p, &st);
+                let escapes = lower::scalar_escapes(p, st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a scalar written where some lanes run, read where the others run",
                     });
                 }
+            }
+            if let Ok((shader, _)) = &r
+                && !wide.is_empty()
+            {
+                replay::record_if_active(
+                    c,
+                    native,
+                    shader,
+                    replay::Form::Wide(st.wide.iter().copied().collect()),
+                );
             }
             #[cfg(test)]
             {
@@ -2300,7 +3044,7 @@ fn widen_loop(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -2352,7 +3096,10 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
-    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
+        Ok(res) => res,
+        Err(_) => resource::track(p, &native.layout, native.stage, Some(&per_lane))?,
+    };
     lower::take_needs();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
@@ -2510,8 +3257,11 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
+    })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
+    LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = Some(l.store_provenance));
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

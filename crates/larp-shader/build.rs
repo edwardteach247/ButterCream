@@ -9,7 +9,19 @@
 #[path = "src_hash.rs"]
 mod src_hash;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Scoped source files whose token-normalized digests are published in
+/// [`SCOPED_DIGESTS`] and fed only for the shaders they govern (so edits to
+/// HDR join do not invalidate SDR shader cache entries; `57-larp-more-better` `W9D+-6`).
+const SCOPED_SOURCES: &[&str] = &[
+    "emit/exchanges.rs",
+    "emit/hdr_join.rs",
+    "emit/join.rs",
+    "emit/bitcode/mesh_fold.rs",
+    "emit/bitcode/opt/mesh_fold_v2.rs",
+];
 
 /// The files `larp_shader::sources()` includes (its `include_str!`s, in
 /// order), as paths relative to the package root.
@@ -30,10 +42,33 @@ fn core_sources(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+fn hex_to_bytes32(hex: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex byte");
+    }
+    out
+}
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let files = core_sources(&root);
     let digest = src_hash::digest(&root, &files).expect("larp-shader sources read");
     println!("cargo:rustc-env=LARP_SHADER_SOURCES={digest}");
     println!("cargo:rustc-env=LARP_SHADER_SOURCE_FILES={}", files.len());
+
+    let mut out = String::from("pub const SCOPED_DIGESTS: &[(&str, [u8; 32])] = &[\n");
+    for &name in SCOPED_SOURCES {
+        let hex = src_hash::digest(&root, &[Path::new("src").join(name)])
+            .unwrap_or_else(|e| panic!("scoped source {name} read: {e}"));
+        let bytes = hex_to_bytes32(&hex);
+        write!(out, "    ({name:?}, [").unwrap();
+        for b in bytes {
+            write!(out, "{b:#04x},").unwrap();
+        }
+        out.push_str("]),\n");
+    }
+    out.push_str("];\n");
+    let dest = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR")).join("scoped_digests.rs");
+    std::fs::write(dest, out).expect("scoped_digests.rs");
 }

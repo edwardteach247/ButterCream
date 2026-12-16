@@ -33,6 +33,8 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
+pub(crate) mod tune_table;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -56,6 +58,170 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// + 333 PS `s_wqm_b64 -> s_mov_b64` waterfall fixes, gated strictly to `host_amd()`
 /// so NVIDIA/Intel retain full foliage volume occlusion and alpha-edge derivatives.
 const CODE_AMD: &[Code] = include!("by_hash/code_amd.rs");
+
+/// Linear shadow-atlas writers (`37-legend 29b7cee`, W9D-11): strips `v_sqrt_f32` and
+/// shifts `round(63 * v) << 2` in `eb9a057a81d18c42` and `e6ac855a4cddb16d` so the two
+/// translated writers match BC's seven linear shadow-atlas replacement shaders.
+const SHADOW_ATLAS_LINEAR: &[Code] = include!("by_hash/shadow_atlas_linear.rs");
+
+/// `LARP_GLASS_RAYS` (`Mangrove origin/vir ced2818`, W9D-12): a program changed by
+/// byte-exact GFX10 word patches (`all` or `spread`).
+pub(crate) struct Rays {
+    pub hash: &'static str,
+    pub len: usize,
+    pub fnv: u64,
+    pub forms: [&'static [Change]; 2],
+}
+
+/// Words of a program's code swapped for as many others when `was` matches verbatim.
+pub(crate) struct Change {
+    pub at: usize,
+    pub was: &'static [u32],
+    pub now: &'static [u32],
+}
+
+const S_CODE_END: u32 = 0xBF9F_0000;
+const MOST_RAYS: u32 = 1_500_000;
+
+const fn s_branch(at: usize, to: usize) -> u32 {
+    0xBF82_0000 | ((to as i64 - at as i64 - 4) / 4) as u16 as u32
+}
+
+pub(crate) const RAYS: [Rays; 2] = include!("by_hash/glass_rays.rs");
+const RAYS_MODES: [&str; 2] = ["all", "spread"];
+
+pub(crate) fn parse_rays(value: &str) -> Option<usize> {
+    RAYS_MODES.iter().position(|m| value.trim().eq_ignore_ascii_case(m))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_RAYS: std::cell::Cell<Option<Option<usize>>> = const { std::cell::Cell::new(None) };
+}
+
+fn rays_mode() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(mode) = TEST_RAYS.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_GLASS_RAYS") {
+        Ok(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            if matches!(s.as_str(), "0" | "off" | "false" | "no" | "") {
+                None
+            } else {
+                parse_rays(&s)
+            }
+        }
+        // Default `spread`: eliminates 4/8/12-frame contiguous glass reflection dropouts at 0 extra rays.
+        Err(_) => Some(1),
+    })
+}
+
+/// The mode of `LARP_GLASS_RAYS` in force (`Some("spread")` / `Some("all")` / `None`).
+pub fn glass_rays() -> Option<&'static str> {
+    rays_mode().map(|m| RAYS_MODES[m])
+}
+
+static RAYS_REFUSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `LARP_GLASS_RAYS` refused to patch `hash` because its words differed.
+pub fn glass_rays_refused(hash: &str) -> bool {
+    let refused = RAYS_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    RAYS.iter().position(|r| r.hash == hash).is_some_and(|i| refused >> i & 1 == 1)
+}
+
+pub(crate) fn holds(code: &[u8], changes: &[Change]) -> bool {
+    changes.iter().all(|c| {
+        let was = c.was.iter().flat_map(|w| w.to_le_bytes());
+        code.get(c.at..c.at + 4 * c.was.len()).is_some_and(|b| b.iter().copied().eq(was))
+            && c.was.len() == c.now.len()
+    })
+}
+
+/// What opt-in `LARP_REFLECTION_QUALITY` changes in a reflection program (`lower/reflections.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reflections {
+    Cull,
+    Masks { tests: [usize; 8] },
+    OpaqueRays { table: usize, frame: (usize, u8), numbers: bool },
+    WaterRays { numbers: [usize; 2] },
+    Resolve(Resolve),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Resolve {
+    pub samples: u32,
+    pub outputs: [u32; 2],
+    pub rays: u32,
+    pub shift: Option<u32>,
+    pub fills: bool,
+}
+
+pub(crate) struct Reflected {
+    pub hash: &'static str,
+    pub part: Reflections,
+    pub words: &'static [(usize, &'static [u32])],
+}
+
+pub(crate) const REFLECTED: [Reflected; 9] = include!("by_hash/reflections.rs");
+
+pub(crate) fn parse_reflection_quality(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => Some(false),
+        "1" | "on" | "menu" => Some(true),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_REFLECTIONS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether opt-in `LARP_REFLECTION_QUALITY` is enabled (default OFF).
+pub fn reflection_quality() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REFLECTIONS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_REFLECTION_QUALITY")
+            .ok()
+            .and_then(|v| parse_reflection_quality(&v))
+            == Some(true)
+    })
+}
+
+static REFLECTED_REFUSED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub fn reflection_quality_refused(hash: &str) -> bool {
+    let refused = REFLECTED_REFUSED.load(std::sync::atomic::Ordering::Relaxed);
+    REFLECTED.iter().position(|r| r.hash == hash).is_some_and(|i| refused >> i & 1 == 1)
+}
+
+pub(super) fn refuse_reflections(h: u64) {
+    if let Some(i) = reflected(h) {
+        REFLECTED_REFUSED.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn reflection_program(hash: &str) -> bool {
+    REFLECTED.iter().any(|r| r.hash == hash)
+}
+
+fn reflected(h: u64) -> Option<usize> {
+    REFLECTED.iter().position(|r| u64::from_str_radix(r.hash, 16) == Ok(h))
+}
+
+pub(crate) fn reflected_holds(code: &[u8], r: &Reflected) -> bool {
+    r.words.iter().all(|&(at, words)| {
+        let was = words.iter().flat_map(|w| w.to_le_bytes());
+        code.get(at..at + 4 * words.len()).is_some_and(|b| b.iter().copied().eq(was))
+    })
+}
 
 /// LDS a program takes that its console header does not give it: what a [`CODE`]
 /// entry of the same program needs beyond the console's allocation (`Nerr` 5.1/5.2).
@@ -371,6 +537,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let sun: &[Code] = if sun_tile_pack() { SUN_TILE_PACK } else { &[] };
     let ultra_gi = super::host_ultra_gi_reflections();
     CODE.iter()
+        .chain(SHADOW_ATLAS_LINEAR)
         .chain(fog)
         .chain(sun)
         .chain(amd)
@@ -391,6 +558,11 @@ pub(super) fn only_no_vignette(mut rules: impl Iterator<Item = &'static Code>) -
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    for change in program_changes(code) {
+        for (i, word) in change.now.iter().enumerate() {
+            code[change.at + 4 * i..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -398,6 +570,22 @@ pub(crate) fn replace_code(code: &mut [u8]) {
         }
     }
     let _ = super::tiles::patch_gfx10(code);
+}
+
+fn program_changes(code: &[u8]) -> &'static [Change] {
+    let Some(mode) = rays_mode() else { return &[] };
+    let Some(i) = RAYS.iter().position(|r| r.len == code.len() && r.fnv == code_key(code)) else {
+        return &[];
+    };
+    if reflection_quality() && REFLECTED.iter().any(|r| r.hash == RAYS[i].hash) {
+        return &[];
+    }
+    let changes = RAYS[i].forms[mode];
+    if !holds(code, changes) {
+        RAYS_REFUSED.fetch_or(1 << i, std::sync::atomic::Ordering::Relaxed);
+        return &[];
+    }
+    changes
 }
 
 /// The FNV-1a (64-bit) of a program's code as stored: with the code's length, the key of a
@@ -582,6 +770,70 @@ fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 
+/// Programs whose raw buffer loads stay inside the view in lanes outside EXEC
+/// (`57-larp-more-better` `W9D+-6`: `0xe07a678d8cc6929b`).
+const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
+
+/// Whether the program in `c` is one of [`IDLE_RAW_LOADS`].
+pub(super) fn idle_raw_loads(c: &Container) -> bool {
+    idle_raw_loads_of(hash(c))
+}
+
+fn idle_raw_loads_of(h: u64) -> bool {
+    IDLE_RAW_LOADS.contains(&h)
+}
+
+// CS_TemporalResolve2_Water (`9a33a94e28209a2f`, `57-larp-more-better` W9D+-6):
+// fallback searches omit the depth-guided taps' ray-ID check.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+const WATER_FALLBACK_TAG: u64 = 21;
+
+pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
+}
+
+fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(WATER_FALLBACK_TAG);
+    f.u32(WATER_REJECT_BIT);
+    for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
+}
+
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
 /// lowering asks [`super::alike`] what every lane of the console wave holds alike and which
 /// blocks the wave reaches together, instead of the plainer `lower::lane_uniform` and
@@ -651,6 +903,20 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// Programs whose dynamic-offset scalar buffer reads require a bounded slot view (`#3261`).
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// `Rule::WaveWide` compute programs whose shadow-mask sampling body `[from, to)` runs wave-local
+/// on Wave32 hosts while keeping exact 64-lane `WaveWide` for the epilogue (`20-tequila 6cd1ff5`,
+/// VODKA PR `#1850`, W9D-5). `LARP_LOCAL_WAVE_BODY=0` turns it off.
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+
+fn local_wave_body() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_LOCAL_WAVE_BODY").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+        })
+    })
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -674,6 +940,10 @@ pub(super) struct Lowering {
     pub rounded_point_samples: bool,
     /// [`BOUNDED_SCALAR_READS`] (`#3261`).
     pub bounded_scalar_reads: bool,
+    /// [`LOCAL_WAVE_BODY`]: byte-offset range `[from, to)` kept wave-local on Wave32 hosts.
+    pub local_wave_body: Option<(usize, usize)>,
+    /// [`REFLECTED`] (`LARP_REFLECTION_QUALITY`, opt-in).
+    pub reflections: Option<Reflections>,
     /// All 30 `R32_UINT` shadow-tile / tiled-cascade compute shaders (`08-victory-xmem` `0eb13b2`).
     pub cascade_tiles: Option<super::cascade_tiles::Kind>,
     /// Tiled shadow cascade compute shaders whose normal-reconstruction FMAs need strict
@@ -684,7 +954,16 @@ pub(super) struct Lowering {
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
-    lowering_for(hash(c), c.raw)
+    let h = hash(c);
+    let mut l = lowering_for(h, c.raw);
+    if l.reflections.is_some()
+        && let Some(i) = reflected(h)
+        && !super::translated_program(c).is_ok_and(|p| reflected_holds(&p.code, &REFLECTED[i]))
+    {
+        refuse_reflections(h);
+        l.reflections = None;
+    }
+    l
 }
 
 fn cascade_tiles_enabled() -> bool {
@@ -705,6 +984,15 @@ fn lowering_for(h: u64, raw: &[u8]) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_point_samples: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        local_wave_body: LOCAL_WAVE_BODY
+            .iter()
+            .find(|e| e.0 == h && local_wave_body())
+            .map(|e| (e.1, e.2)),
+        reflections: if reflection_quality() {
+            reflected(h).map(|i| REFLECTED[i].part)
+        } else {
+            None
+        },
         cascade_tiles: cascade_tiles_enabled().then_some(raw_cascade).flatten(),
         fma_split: raw_cascade == Some(super::cascade_tiles::Kind::Cascade),
     }
@@ -724,6 +1012,8 @@ thread_local! {
             exchanged_adds: false,
             rounded_point_samples: false,
             bounded_scalar_reads: false,
+            local_wave_body: None,
+            reflections: None,
             cascade_tiles: None,
             fma_split: false,
         }) };
@@ -808,6 +1098,9 @@ fn rule_of(h: u64) -> Option<Rule> {
 }
 
 fn rule_for_host(h: u64, nvidia: bool) -> Option<Rule> {
+    if let Some(wm) = tune_table::tune_for(h).and_then(|tv| tv.wave_mode) {
+        return wm.to_rule();
+    }
     // CS_ShadowRenderTiledCascadesAlphaCB chooses a filter for the whole console wave.
     // On NVIDIA keep both halves in that decision when targeting 32-lane waves (#5601).
     if h == 0x922e_1d0e_e1e1_9a85 && nvidia {
@@ -864,6 +1157,14 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         f.bool(*every_host);
         any = true;
     }
+    // [`RAYS`] (`LARP_GLASS_RAYS`, tag 18)
+    for Change { at, was, now } in program.iter().flat_map(|p| program_changes(&p.code)) {
+        f.u64(18);
+        f.usize(*at);
+        f.list(was, |f, &w| f.u32(w));
+        f.list(now, |f, &w| f.u32(w));
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(&c);
     if r != Rules::default() {
@@ -904,6 +1205,8 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
             exchanged_adds,
             rounded_point_samples,
             bounded_scalar_reads,
+            local_wave_body,
+            reflections,
             cascade_tiles,
             fma_split,
         } = l;
@@ -935,6 +1238,18 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         }
         if fma_split {
             f.u64(12);
+        }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(13);
+            f.usize(from);
+            f.usize(to);
+        }
+        if let Some(part) = reflections {
+            f.u64(14);
+            f.0.update(format!("{part:?}").as_bytes());
+            if let Some(i) = reflected(h) {
+                f.0.update(format!("{:x?}", REFLECTED[i].words).as_bytes());
+            }
         }
         any = true;
     }
@@ -1005,6 +1320,69 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         f.u64(15);
         f.bool(vb_join);
         any = true;
+    }
+    // (tag 21) `CS_TemporalResolve2_Water` fallback ray-ID check
+    any |= feed_water_fallback(&mut f, h);
+    // (tag 22) `IDLE_RAW_LOADS` (`e07a678d`)
+    if idle_raw_loads_of(h) {
+        f.u64(22);
+        any = true;
+    }
+    // (tag 23 / 24) `tune_table`: per-hash `ShaderTuneVec` (`Cache: PARTIAL`)
+    if let Some(tv) = tune_table::tune_for(h) {
+        f.u64(23);
+        tv.feed(&mut f);
+        any = true;
+    }
+    if let Some(ov) = tune_table::override_for(h) {
+        f.u64(24);
+        ov.feed(&mut f);
+        any = true;
+    }
+    // (tags 41..=43) `hdr_join`: HDR-keyed composite/blit/vignette (0 SDR cache impact)
+    if let Some(tag) = super::hdr_join::cache_tag(h) {
+        f.u64(tag);
+        if tag == 41 {
+            f.list(super::hdr_join::digest(), |f, &b| f.u64(u64::from(b)));
+        }
+        any = true;
+    }
+    // (tag 47) Scoped source digests: changes to `emit/hdr_join.rs` / `emit/join.rs`
+    // only invalidate the HDR shaders they govern, and `mesh_fold` files only invalidate
+    // mesh shaders, never SDR or non-mesh shaders.
+    {
+        let mut scoped_open = Vec::new();
+        if super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h) {
+            scoped_open.push("emit/hdr_join.rs");
+        }
+        if super::hdr_join::cache_tag(h) == Some(41) {
+            scoped_open.push("emit/join.rs");
+        }
+        if program
+            .as_ref()
+            .is_none_or(|p| p.stage == crate::HwStage::Cs && p.wave64)
+        {
+            scoped_open.push("emit/exchanges.rs");
+        }
+        if program
+            .as_ref()
+            .is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)))
+        {
+            scoped_open.push("emit/bitcode/mesh_fold.rs");
+            scoped_open.push("emit/bitcode/opt/mesh_fold_v2.rs");
+        }
+        if !scoped_open.is_empty() {
+            f.u64(47);
+            f.list(&scoped_open, |f, name| {
+                f.bytes(name.as_bytes());
+                let digest = crate::SCOPED_DIGESTS
+                    .iter()
+                    .find(|(n, _)| *n == *name)
+                    .map_or([0xff; 32], |(_, d)| *d);
+                f.bytes(&digest);
+            });
+            any = true;
+        }
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -1129,7 +1507,7 @@ pub(crate) fn view_bases_current() -> (bool, bool) {
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
-pub(super) struct Feed(blake3::Hasher);
+pub(super) struct Feed(pub(super) blake3::Hasher);
 
 impl Feed {
     pub(super) fn u64(&mut self, v: u64) {
@@ -1172,6 +1550,11 @@ impl Feed {
         for item in items {
             each(self, item);
         }
+    }
+
+    pub(super) fn bytes(&mut self, bytes: &[u8]) {
+        self.usize(bytes.len());
+        self.0.update(bytes);
     }
 }
 
@@ -1270,6 +1653,65 @@ mod tiled_shadow_tests {
                   0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod w9d_phase3a_by_hash_tests {
+    use super::*;
+
+    #[test]
+    fn local_wave_body_names_the_three_shadow_mask_programs_only() {
+        let expected = [
+            (0x0a5ecfee6b79e13b, 0x1138, 0x7040),
+            (0xbc76_c37f_9fa3_672b, 0x1108, 0x7010),
+            (0x12b0_005a_30bc_18a9, 0x12a0, 0x6fb0),
+        ];
+        assert_eq!(LOCAL_WAVE_BODY.len(), expected.len());
+        for (h, from, to) in expected {
+            assert!(from < to && from % 4 == 0 && to % 4 == 0, "{h:016x}");
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            assert_eq!(lowering_for(h, &[]).local_wave_body, Some((from, to)), "{h:016x}");
+        }
+        assert_eq!(lowering_for(0x0a5ecfee6b79e13c, &[]).local_wave_body, None);
+    }
+
+    #[test]
+    fn runaway_wave32_programs_take_lane_pairs() {
+        for h in [0xe4a9_f58e_3acf_cf7b, 0x1f1f_bd86_759b_3da2, 0x2561_af95_77c4_7289] {
+            assert_eq!(rule_of(h), Some(Rule::LanePairs), "{h:016x}");
+        }
+        assert!(stripped_gone_of(0x1f1f_bd86_759b_3da2));
+    }
+
+    #[test]
+    fn shadow_atlas_linear_words_decode_cleanly() {
+        assert_eq!(SHADOW_ATLAS_LINEAR.len(), 4);
+        for c in SHADOW_ATLAS_LINEAR {
+            assert_eq!(c.words.len() * 4, c.to - c.from);
+            assert!(c.every_host);
+        }
+    }
+
+    #[test]
+    fn glass_rays_changes_match_and_verify_lengths() {
+        assert_eq!(
+            [" all", "Spread", "1", "0", ""].map(parse_rays),
+            [Some(0), Some(1), None, None, None]
+        );
+        for r in &RAYS {
+            for (mode, changes) in r.forms.iter().enumerate() {
+                let mut code = vec![0u8; r.len];
+                for c in *changes {
+                    for (i, w) in c.was.iter().enumerate() {
+                        code[c.at + 4 * i..][..4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                assert!(holds(&code, changes), "{} {mode}", r.hash);
+                code[changes[0].at] ^= 1;
+                assert!(!holds(&code, changes), "{} {mode}", r.hash);
+            }
         }
     }
 }
