@@ -44,6 +44,7 @@ mod crash;
 mod crash_dump;
 pub mod detail;
 mod detour;
+mod fixup_miss;
 pub mod fwpool;
 mod hooks;
 mod parachute_guard;
@@ -68,6 +69,7 @@ pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     set_zrox_mode,
 };
+pub use fixup_miss::report_fixup_misses;
 pub use parachute_guard::enable_parachute_guard;
 pub use after::{after_routine_panics, after_unpaired, call_after};
 #[cfg(windows)]

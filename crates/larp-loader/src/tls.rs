@@ -686,6 +686,27 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
             if !p.is_null() {
                 return Ok(p.cast());
             }
+            // At the commit limit every other address fails the same way:
+            // said at once, not as a full search's "no free page" (`W9A-9`).
+            let error = std::io::Error::last_os_error();
+            if larp_core::commit::is_commitment_limit(&error) {
+                larp_core::commit::record_failure(
+                    larp_core::commit::Subsystem::TlsNear,
+                    hint,
+                    len,
+                    larp_core::commit::ERROR_COMMITMENT_LIMIT,
+                );
+                bail!(
+                    "{}",
+                    larp_core::commit::format_limit_message(
+                        "a code page near the title's image",
+                        len,
+                        &error,
+                        larp_core::commit::system_commit_mib(),
+                    )
+                    .trim_end()
+                );
+            }
         }
     }
     bail!("no free page near the image")

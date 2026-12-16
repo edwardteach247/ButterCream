@@ -792,6 +792,66 @@ fn describe_dxcache_cap(value: Option<u32>, is_global: bool) -> String {
     }
 }
 
+/// NVIDIA driver shader-heap profile classification read once at startup
+/// (`W9E-1` / `02-larpcity 390b460b` `#130`), matching `larp_gpu::host::NvHeapTarget`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeapTarget {
+    /// Executable is unassigned or in our own `"Larp (shader heap)"` profile;
+    /// carries the shell-quoted invocation path to display in removal advice.
+    Ours(Option<String>),
+    /// Executable belongs to another program's NVIDIA profile.
+    Existing(String),
+    /// Driver matched the executable via a full-path rule that differs from its basename.
+    ByPath,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupHeap {
+    pub mb: Option<u32>,
+    pub target: HeapTarget,
+}
+
+/// Formats `exe` for a PowerShell `nv-profile` command (quoted when it contains whitespace).
+#[allow(dead_code)]
+pub fn format_exe_command(exe: &std::path::Path) -> String {
+    let raw = exe.to_string_lossy();
+    if raw.chars().any(char::is_whitespace) {
+        format!("& \"{raw}\"")
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Silent read-only startup classification of the running executable's NVIDIA shader heap
+/// and profile ownership (`02-larpcity 390b460b` `#130`). Returns `None` on non-NVIDIA hosts
+/// or when NvAPI DRS cannot be opened.
+#[allow(dead_code)]
+pub fn startup_heap(own_exe: Option<&std::path::Path>) -> Option<StartupHeap> {
+    let exe_str = own_exe
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| own_path().ok())?;
+    let drs = Drs::open().ok()?;
+    let (app, same_profile) = effective_application(&exe_str, |key| drs.application(key)).ok()?;
+    let (mb, target) = match app {
+        Some(app) => {
+            let mb = drs.heap(app.profile).ok()?.map(heap_mib);
+            let name = drs.profile_name(app.profile).ok()?;
+            let target = if !same_profile {
+                HeapTarget::ByPath
+            } else if name == PROFILE {
+                HeapTarget::Ours(own_exe.map(format_exe_command))
+            } else {
+                HeapTarget::Existing(name)
+            };
+            (mb, target)
+        }
+        None => (None, HeapTarget::Ours(own_exe.map(format_exe_command))),
+    };
+    Some(StartupHeap { mb, target })
+}
+
 /// Silent read-only check for startup advisor / F10 menu: returns
 /// `None` if no NVIDIA driver is present (or lookup failed),
 /// `Some(None)` if `exe` has no shader heap override (driver default 512 MiB),
@@ -1130,5 +1190,14 @@ mod tests {
         encode_wstring(sample, &mut buf).unwrap();
         assert_eq!(decode_wstring(&buf).as_deref(), Some(sample));
         assert!(encode_wstring("a\0b", &mut buf).is_err());
+    }
+
+    #[test]
+    fn startup_heap_command_quotes_paths_with_spaces() {
+        assert_eq!(format_exe_command(std::path::Path::new(r"C:\larp\larp.exe")), r"C:\larp\larp.exe");
+        assert_eq!(
+            format_exe_command(std::path::Path::new(r"C:\My Games\ButterCreme\larp.exe")),
+            r#"& "C:\My Games\ButterCreme\larp.exe""#
+        );
     }
 }
