@@ -177,6 +177,33 @@ enum Command {
         /// Print machine-readable progress lines (`progress <done>/<total> ...`).
         #[arg(long)]
         progress: bool,
+        /// Number of parallel worker processes (default: RAM/CPU heuristic).
+        #[arg(long)]
+        procs: Option<usize>,
+        /// Compilation threads per worker process (default: RAM/CPU heuristic).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Optional cap on the number of recipes selected from the catalog.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Keep NVIDIA's shader disk cache enabled inside worker processes.
+        #[arg(long)]
+        keep_disk_cache: bool,
+        /// Per-recipe worker hang timeout in seconds (default: 180).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Internal worker mode: binary `LARPPCM1` manifest file.
+        #[arg(long, hide = true)]
+        worker_manifest: Option<PathBuf>,
+        /// Internal worker mode: marker shard tag.
+        #[arg(long, hide = true)]
+        worker_shard: Option<String>,
+        /// Internal worker mode: threads inside this worker process.
+        #[arg(long, hide = true)]
+        worker_threads: Option<usize>,
+        /// Internal worker mode: parent pipelines directory.
+        #[arg(long, hide = true)]
+        worker_pipelines: Option<PathBuf>,
     },
     /// Direct play shortcut: locates Game.exe via LARP_GAME_DIR (or cwd) and runs with --execute.
     Play {
@@ -380,30 +407,39 @@ fn main() -> Result<()> {
             used_only,
             if_needed,
             progress,
+            procs,
+            threads,
+            limit,
+            keep_disk_cache,
+            timeout,
+            worker_manifest,
+            worker_shard,
+            worker_threads,
+            worker_pipelines,
         } => {
-            let cfg = larp_core::Config::load()?;
-            let shader_dir = cfg.cache_subdir("shaders")?;
-            let stamp = shader_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
-            if if_needed && stamp.is_file() {
-                if progress {
-                    println!("progress 1/1 up-to-date 0");
-                }
-                println!("precompile: cache already warm for build {}", env!("BC_BUILD_ID"));
-                return Ok(());
+            if let Some(manifest) = worker_manifest {
+                let pipelines = worker_pipelines.ok_or_else(|| {
+                    anyhow::anyhow!("precompile worker: --worker-pipelines is required")
+                })?;
+                precompile::run_worker(precompile::WorkerOptions {
+                    manifest,
+                    shard: worker_shard.unwrap_or_else(|| "w0".to_owned()),
+                    threads: worker_threads.unwrap_or(1),
+                    pipelines,
+                    keep_disk_cache,
+                })
+            } else {
+                precompile::run(precompile::Options {
+                    used_only,
+                    if_needed,
+                    progress,
+                    procs,
+                    threads,
+                    limit,
+                    keep_disk_cache,
+                    timeout_secs: timeout,
+                })
             }
-            larp_hle::modules::d3d12x::use_shader_cache(shader_dir);
-            larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-            let started = std::time::Instant::now();
-            let completed = larp_hle::modules::d3d12x::precompile(used_only).map_err(anyhow::Error::msg)?;
-            let _ = std::fs::write(&stamp, format!("{completed}\n"));
-            if progress {
-                println!("progress {completed}/{completed} done 0");
-            }
-            println!(
-                "precompile: {completed} recorded pipelines processed in {:.1}s",
-                started.elapsed().as_secs_f64()
-            );
-            Ok(())
         }
         Command::Play {
             exe,
@@ -440,14 +476,16 @@ fn main() -> Result<()> {
             let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
             let (console, stream_budget, card_budget, marker) =
                 prepare_safe_mode(true, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             let own_exe = std::env::current_exe().ok();
+            let (stream_budget, card_budget) =
+                run::menu_choices(&exe, own_exe.as_deref(), stream_budget, card_budget);
             // Opt-in `LARP_RAM=count|trim` syscall hooks (default `off` = no-op).
             ramhooks::install();
             // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE driver DLLs/mods load
             // (`27-cnf-kittygasm d73298e`: `advisor::check` loads nvapi64/winmm and `mods::load_all` loads DLLs).
             larp_hle::modules::xmem::reserve_low_window();
             larp_hle::modules::xmem::low_room::hold();
+            texture_api::install();
             let host = host_name::apply();
             advisor::check(own_exe.as_deref());
             mods::load_all(host);
@@ -491,17 +529,19 @@ fn main() -> Result<()> {
             let card_budget = larp_core::sense::budget_mb("--card-budget", card_budget);
             let (console, stream_budget, card_budget, marker) =
                 prepare_safe_mode(execute, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
+            // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
+            let own_exe = std::env::current_exe().ok();
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let (stream_budget, card_budget) =
+                run::menu_choices(&exe, own_exe.as_deref(), stream_budget, card_budget);
             if execute {
-                // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
-                let own_exe = std::env::current_exe().ok();
                 // Opt-in `LARP_RAM=count|trim` syscall hooks (default `off` = no-op).
                 ramhooks::install();
                 // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE driver DLLs/mods load.
                 larp_hle::modules::xmem::reserve_low_window();
                 larp_hle::modules::xmem::low_room::hold();
+                texture_api::install();
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
                 advisor::check(own_exe.as_deref());

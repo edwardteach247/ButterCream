@@ -4,6 +4,18 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+static OWN_EXE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn is_bench_mode() -> bool {
+    ["LARP_BENCH", "LARP_BENCH_TOUR", "LARP_TOUR", "LARP_HEADLESS"]
+        .into_iter()
+        .any(|k| {
+            std::env::var(k)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+        })
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -31,6 +43,11 @@ pub fn run(
     larp_hle::modules::xmem::low_room::hold();
     println!("ButterCreme    a performance fork of larp (by EdwardTeach, build {})", env!("BC_BUILD_ID"));
     tracing::info!(build_id = env!("BC_BUILD_ID"), "ButterCreme: a performance fork of larp");
+    // Wire live texture-override C ABI (`W9E-2`) and bug-bundle diagnostics (`W9E+-1`).
+    crate::texture_api::install();
+    larp_hle::bug_bundle::set_commit(env!("BC_BUILD_ID"));
+    larp_hle::bug_bundle::set_bench_mode(is_bench_mode());
+    larp_hle::bug_bundle::set_summary_provider(larp_hle::settings::bug_bundle_summary);
     let cfg = larp_core::Config::load()?;
     if let Ok(shots) = cfg.data_subdir("screenshots") {
         larp_hle::screenshot::save_in(shots);
@@ -107,9 +124,14 @@ pub fn run(
 
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines_dir = resolve_pipelines_dir(&cfg, &shaders_dir);
+    crate::precompile::driver_blobs::log_startup_status(
+        &pipelines_dir,
+        OWN_EXE.get().map(std::path::PathBuf::as_path),
+    );
     larp_hle::modules::d3d12x::set_dred_mark_folder(pipelines_dir.clone());
-    larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
+    // Set `pipelines` BEFORE `use_shader_cache` so `OnceLock` honors `LARP_PIPELINE_CACHE_DIR`.
     larp_hle::modules::d3d12x::use_pipeline_cache(pipelines_dir);
+    larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -275,6 +297,7 @@ pub fn run(
     crate::thread_policy::start();
     // The settings file and pad remapping config before the hooks that read them.
     let settings_file = larp_hle::runtime::title().settings_file();
+    larp_hle::bug_bundle::set_settings_file(settings_file.clone());
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
     larp_hle::settings::load(settings_file);
     let mut original_cache: Option<Vec<u8>> = None;
@@ -571,7 +594,7 @@ pub fn run(
     Ok(())
 }
 
-fn resolve_pipelines_dir(cfg: &larp_core::Config, shaders_dir: &Path) -> std::path::PathBuf {
+pub(crate) fn resolve_pipelines_dir(cfg: &larp_core::Config, shaders_dir: &Path) -> std::path::PathBuf {
     let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
     if let Some((dir, _)) = larp_core::config::pipelines_override(env.as_deref(), None) {
         match larp_core::config::cache_dir_at(&dir) {
@@ -935,11 +958,28 @@ mod prompt_style_tests {
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Also reads NVIDIA's shader heap for the
 /// menu. Run before anything reads them (the advisor, the mods, the title).
-pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
+pub fn menu_choices(
+    exe: &Path,
+    own_exe: Option<&Path>,
+    stream: Option<u64>,
+    card: Option<u64>,
+) -> (Option<u64>, Option<u64>) {
+    if let Some(p) = own_exe {
+        let _ = OWN_EXE.set(p.to_path_buf());
+    }
     #[cfg(windows)]
     {
-        let key = crate::nvprofile::own_path().unwrap_or_else(|_| "larp.exe".to_owned());
-        larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&key));
+        if let Some(info) = crate::nvprofile::startup_heap(own_exe) {
+            larp_hle::settings::shader_heap_is(Some(info.mb));
+            tracing::debug!(
+                mb = ?info.mb,
+                target = ?info.target,
+                "nvprofile: startup shader heap classified (awaiting larp_gpu::note_nv_shader_heap re-export)"
+            );
+        } else {
+            let key = crate::nvprofile::own_path().unwrap_or_else(|_| "larp.exe".to_owned());
+            larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb(&key));
+        }
     }
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));

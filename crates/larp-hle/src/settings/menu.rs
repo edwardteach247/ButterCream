@@ -31,6 +31,75 @@ pub const RESET: u32 = 0x400;
 pub const RESET_ALL: u32 = 0x800;
 
 static OPEN_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BUG_BUNDLE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CTRL_F12_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn edge_pressed(held: &std::sync::atomic::AtomicBool, down: bool) -> bool {
+    held.swap(down, std::sync::atomic::Ordering::Relaxed) != down && down
+}
+
+#[cfg(windows)]
+fn ctrl_f12_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F12};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // SAFETY: plain Win32 foreground window & async key-state queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() || !larp_gpu::is_title_window(fg.cast()) {
+            return false;
+        }
+        GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 && GetAsyncKeyState(i32::from(VK_F12)) < 0
+    }
+}
+
+#[cfg(not(windows))]
+fn ctrl_f12_down() -> bool {
+    false
+}
+
+fn format_bug_bundle_notice(notice: &larp_gpu::bug_bundle::BundleNotice) -> (&'static str, String) {
+    match notice {
+        larp_gpu::bug_bundle::BundleNotice::Saved {
+            file,
+            default_dir,
+            with_screenshot,
+        } => {
+            let mut detail = file.clone();
+            if *default_dir {
+                detail.push_str(" (bug-reports/)");
+            }
+            if !*with_screenshot {
+                detail.push_str(" [no screenshot]");
+            }
+            ("Bug bundle saved", detail)
+        }
+        larp_gpu::bug_bundle::BundleNotice::Failed(why) => ("Bug bundle failed", why.clone()),
+    }
+}
+
+/// Triggers a diagnostic bug bundle (`Ctrl+F12` or F10 System > Session action).
+pub(super) fn trigger_bug_bundle(s: &mut State, from_menu: bool) {
+    if from_menu && s.menu.open && staged_count(s) == 0 {
+        finish_close(s);
+    }
+    if larp_gpu::bug_bundle::request() {
+        BUG_BUNDLE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        if s.menu.open {
+            s.menu.note = Some("Saving bug report bundle...".to_owned());
+            show(s);
+        }
+    } else if s.menu.open {
+        s.menu.note = Some("Bug bundle unavailable (cooldown, busy, or benchmark mode).".to_owned());
+        show(s);
+    } else {
+        larp_gpu::overlay::show_toast_at_top(
+            "Bug bundle",
+            "Unavailable (cooldown, busy, or benchmark mode)",
+            Duration::from_secs(3),
+        );
+    }
+}
 
 /// Schedules an open on the next input poll (used by native pause menu `<Settings> PC`).
 pub(super) fn request_open() {
@@ -182,6 +251,22 @@ pub fn input_with_keys(held: u32, anything: bool, _raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // Poll completed bug-bundle notice and display top toast / F10 status.
+    if BUG_BUNDLE_PENDING.load(std::sync::atomic::Ordering::Acquire)
+        && let Some(notice) = larp_gpu::bug_bundle::take_notice()
+    {
+        BUG_BUNDLE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+        let (title, detail) = format_bug_bundle_notice(&notice);
+        larp_gpu::overlay::show_toast_at_top(title, &detail, Duration::from_secs(5));
+        if s.menu.open {
+            s.menu.note = Some(format!("{title}: {detail}"));
+            show(s);
+        }
+    }
+    // Global Ctrl+F12 diagnostic bug-bundle hotkey (foreground title window only).
+    if edge_pressed(&CTRL_F12_HELD, ctrl_f12_down()) {
+        trigger_bug_bundle(s, false);
+    }
     // Sync native 1P/3P prompt toggles back into the menu state without rewriting settings.ini.
     if let Some(native_on) = crate::firstperson::take_native_sync()
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
@@ -559,6 +644,9 @@ mod tests {
             live: false,
             applied: false,
             sync: super::super::sync::SyncLog::new(&dir.join("settings.ini"), false),
+            heat_haze_wanted: None,
+            heat_haze_running: true,
+            heat_haze_env: None,
         };
         (dir, s)
     }
@@ -572,5 +660,36 @@ mod tests {
             larp_gpu::overlay::OverlayPalette::BUTTERCREME
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug_bundle_hotkey_edge_and_notice_formatting() {
+        use larp_gpu::bug_bundle::BundleNotice;
+        let held = std::sync::atomic::AtomicBool::new(false);
+        assert!(!edge_pressed(&held, false));
+        assert!(edge_pressed(&held, true));
+        assert!(!edge_pressed(&held, true));
+        assert!(!edge_pressed(&held, false));
+        assert!(edge_pressed(&held, true));
+
+        let (title, detail) = format_bug_bundle_notice(&BundleNotice::Saved {
+            file: "bug-repro-20261216.zip".to_owned(),
+            default_dir: true,
+            with_screenshot: true,
+        });
+        assert_eq!(title, "Bug bundle saved");
+        assert_eq!(detail, "bug-repro-20261216.zip (bug-reports/)");
+
+        let (title2, detail2) = format_bug_bundle_notice(&BundleNotice::Saved {
+            file: "bug.zip".to_owned(),
+            default_dir: false,
+            with_screenshot: false,
+        });
+        assert_eq!(title2, "Bug bundle saved");
+        assert_eq!(detail2, "bug.zip [no screenshot]");
+
+        let (title3, detail3) = format_bug_bundle_notice(&BundleNotice::Failed("disk full".to_owned()));
+        assert_eq!(title3, "Bug bundle failed");
+        assert_eq!(detail3, "disk full");
     }
 }
