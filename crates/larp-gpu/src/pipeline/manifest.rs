@@ -443,6 +443,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SPAWN_SPOT_FILE",
     "LARP_TOUR",
     "LARP_HEADLESS",
+    "LARP_RT_SER",
+    "LARP_WORK_GRAPHS",
+    "LARP_REFLECTION_RATES",
+    "LARP_FG_NOTICE",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -1105,6 +1109,10 @@ mod tests {
             "LARP_FRAME_WARP",
             "LARP_FRAME_WARP_STRENGTH",
             "LARP_COMMIT_PRESSURE",
+            "LARP_RT_SER",
+            "LARP_WORK_GRAPHS",
+            "LARP_REFLECTION_RATES",
+            "LARP_FG_NOTICE",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must be zero-cache runtime-only");
         }
