@@ -5859,11 +5859,11 @@ pub(crate) struct HostList {
     /// releases the resource first.
     named: FastMutex<GenIndexMap<usize, Named>>,
     has_named: std::sync::atomic::AtomicBool,
-    /// The layouts the list's title barriers leave their textures in, in
-    /// recorded order: host copy, subresource range, host layout. Applied
+    /// The layouts and `SyncAfter` scopes the list's title barriers leave their textures in,
+    /// in recorded order: host copy, subresource range, host layout, sync_after. Applied
     /// to the textures when the list is submitted
-    /// ([`HostList::layouts_submitted`]).
-    entries: FastMutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// ([`HostList::layouts_submitted`]) and queried by S3 fast-clear (`PriorInList`).
+    entries: FastMutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32, u32)>>,
     has_entries: std::sync::atomic::AtomicBool,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
@@ -13710,7 +13710,10 @@ impl Host {
                     let mut read = Vec::new();
                     // SAFETY: the title lists keep the source and scratch buffers alive through the submission.
                     unsafe {
-                        scoped_uav_barriers(list, fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer));
+                        crate::barriers::card_copy_buffers_before_on(
+                            list7,
+                            fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
+                        );
                         for (chunk, at, shadow, from, len) in fills {
                             list.CopyBufferRegion(&chunk, at, &shadow.buffer, from, len);
                             if chunks.insert(chunk.as_raw() as usize) {
@@ -14470,14 +14473,14 @@ impl Host {
             })
         });
         let record_owned = |list: &ID3D12GraphicsCommandList| unsafe {
-            scoped_uav_barriers(list, owned.iter().map(|send| &send.copy.buffer));
+            crate::barriers::card_copy_buffers_before_on_cmd(list, owned.iter().map(|send| &send.copy.buffer));
             let mut seen_copies = FastSet::default();
             let mut seen_dsts = FastSet::default();
             let mut back_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
             for send in &owned {
                 let copy_key = std::sync::Arc::as_ptr(&send.copy) as usize;
                 if !seen_copies.insert(copy_key) {
-                    scoped_uav_barriers(list, std::iter::once(&send.copy.buffer));
+                    crate::barriers::card_copy_buffers_before_on_cmd(list, std::iter::once(&send.copy.buffer));
                 }
                 list.CopyBufferRegion(
                     &send.copy.buffer,
@@ -14627,8 +14630,8 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first (scoped strictly to target buffers).
-                scoped_uav_barriers(&cmd.list, owned.iter().map(|send| &send.copy.buffer));
+                // What shaders of submissions before wrote, first (resource-scoped Enhanced Buffer Barriers).
+                crate::barriers::card_copy_buffers_before_on_cmd(&cmd.list, owned.iter().map(|send| &send.copy.buffer));
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     cmd.list.CopyBufferRegion(&send.copy.buffer, send.copy.base() + send.at, &send.upload, send.offset, send.len);
@@ -22304,7 +22307,7 @@ impl HostList {
             named.reuse();
         }
         if std::mem::replace(self.has_entries.get_mut(), false) {
-            for (tex, _, _) in self.entries.get_mut().drain(..) {
+            for (tex, _, _, _) in self.entries.get_mut().drain(..) {
                 if std::sync::Arc::strong_count(&tex) == 1 {
                     reap.push_texture(tex);
                 }
@@ -22960,14 +22963,23 @@ impl HostList {
     /// (`crate::barriers::title_groups`): single pass over `says`, lazily
     /// taking `self.named` at most once (skipped completely when every entry is
     /// read-only and already in `uses_read_lately`) and `self.entries` once.
+    ///
+    /// When `pushed_indices` is `Some(out)`, records the `entries` index for each
+    /// texture index (`u32::MAX` if skipped as same-layout) so post-clear/copy
+    /// `SyncAfter` widening can update the matching `entries` slot in O(1).
     pub(crate) fn stated_batch(
         &self,
         copies: &[std::sync::Arc<crate::resource::HostTexture>],
         textures: &[crate::barriers::Texture],
         says: &[(usize, bool)],
+        mut pushed_indices: Option<&mut Vec<u32>>,
     ) {
         if textures.is_empty() {
             return;
+        }
+        if let Some(ref mut out) = pushed_indices {
+            out.clear();
+            out.reserve(textures.len());
         }
         let mut named_guard = None;
         let epoch = self.lately_gen.load(Ordering::Relaxed);
@@ -23001,14 +23013,84 @@ impl HostList {
                 && texture.layout[0] != crate::barriers::LAYOUT_COMMON
                 && texture.layout[0] != crate::barriers::LAYOUT_UNDEFINED
             {
+                if let Some(ref mut out) = pushed_indices {
+                    out.push(u32::MAX);
+                }
                 continue;
             }
             let entries = entries_guard.get_or_insert_with(|| self.entries.lock());
-            entries.push((copies[at].clone(), texture.sub, texture.layout[1]));
+            if let Some(ref mut out) = pushed_indices {
+                out.push(entries.len() as u32);
+            }
+            entries.push((copies[at].clone(), texture.sub, texture.layout[1], texture.sync[1]));
         }
         if entries_guard.is_some() {
             drop(entries_guard);
             self.has_entries.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Updates `self.entries[entry_idx].3` (`sync_after`) when `post_zero_after`
+    /// widens a title `SYNC_NONE` discard tail after an injected clear or copy.
+    pub(crate) fn widen_stated_entry_sync(&self, entry_indices: &[u32], widened: &[(usize, u32)]) {
+        if widened.is_empty() {
+            return;
+        }
+        let mut entries = self.entries.lock();
+        for &(tex_idx, sync_after) in widened {
+            if let Some(&eidx) = entry_indices.get(tex_idx)
+                && eidx != u32::MAX
+                && let Some(entry) = entries.get_mut(eidx as usize)
+            {
+                entry.3 = sync_after;
+            }
+        }
+    }
+
+    /// Resolves each `aliased_clears` entry's prior tracked state on this open command
+    /// list BEFORE [`HostList::stated_batch`] appends the current barrier batch.
+    /// Pooled alias-heap textures always resolve to `PriorInList::Ambiguous` so sibling
+    /// writes on shared heap bytes are never missed (`W9A+-2`, `57-larp-more-better`).
+    pub(crate) fn prior_in_list_states(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        textures: &[crate::barriers::Texture],
+        aliased_clears: &[(usize, usize, [u32; 6])],
+        out: &mut Vec<(usize, crate::barriers::PriorInList)>,
+    ) {
+        use crate::barriers::{PriorInList, resolve_in_list_range_state_rev};
+        out.clear();
+        if aliased_clears.is_empty() {
+            return;
+        }
+        if !self.has_entries.load(Ordering::Relaxed) {
+            for &(tex_idx, at, _) in aliased_clears {
+                let prior = if copies[at].pooled() {
+                    PriorInList::Ambiguous
+                } else {
+                    PriorInList::Untouched
+                };
+                out.push((tex_idx, prior));
+            }
+            return;
+        }
+        let entries = self.entries.lock();
+        for &(tex_idx, at, _) in aliased_clears {
+            let copy = &copies[at];
+            if copy.pooled() {
+                out.push((tex_idx, PriorInList::Ambiguous));
+                continue;
+            }
+            let t = &textures[tex_idx];
+            let relevant_rev = entries.iter().rev().filter_map(|(held, sub, layout, sync_after)| {
+                std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *layout, *sync_after))
+            });
+            let prior = match resolve_in_list_range_state_rev(copy.shape(), relevant_rev, t.sub) {
+                Some(Some((layout, sync_after))) => PriorInList::Uniform(layout, sync_after),
+                Some(None) => PriorInList::Ambiguous,
+                None => PriorInList::Untouched,
+            };
+            out.push((tex_idx, prior));
         }
     }
 
@@ -23057,7 +23139,7 @@ impl HostList {
                 continue;
             }
             let entries = entries_guard.get_or_insert_with(|| self.entries.lock());
-            entries.push((copy, texture.sub, texture.layout[1]));
+            entries.push((copy, texture.sub, texture.layout[1], texture.sync[1]));
         }
         if entries_guard.is_some() {
             drop(entries_guard);
@@ -23077,7 +23159,7 @@ impl HostList {
         let entries = self.entries.lock();
         let n = entries.len();
         if n <= 1 {
-            if let Some((copy, sub, layout)) = entries.first() {
+            if let Some((copy, sub, layout, _)) = entries.first() {
                 copy.stated(*sub, *layout);
             }
             return;
@@ -23092,13 +23174,13 @@ impl HostList {
             seen_sub.clear();
             keep.clear();
             dedup_layout_entry_indices(
-                entries.iter().map(|(copy, sub, _)| (std::sync::Arc::as_ptr(copy) as usize, *sub)),
+                entries.iter().map(|(copy, sub, _, _)| (std::sync::Arc::as_ptr(copy) as usize, *sub)),
                 seen_whole,
                 seen_sub,
                 keep,
             );
             for &idx in keep.iter().rev() {
-                let (copy, sub, layout) = &entries[idx];
+                let (copy, sub, layout, _) = &entries[idx];
                 copy.stated(*sub, *layout);
             }
         });
@@ -23117,7 +23199,7 @@ impl HostList {
         if !self.has_entries.load(Ordering::Relaxed) {
             return Some(layout);
         }
-        for (held, _sub, stated) in self.entries.lock().iter() {
+        for (held, _sub, stated, _) in self.entries.lock().iter() {
             if std::sync::Arc::ptr_eq(held, copy) {
                 layout = *stated;
             }
@@ -23144,8 +23226,8 @@ impl HostList {
             initial,
             entries
                 .iter()
-                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
-                .map(|(_, sub, stated)| (*sub, *stated)),
+                .filter(|(held, _, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated, _)| (*sub, *stated)),
             subresource,
         )
     }
@@ -23172,8 +23254,8 @@ impl HostList {
             let entries = self.entries.lock();
             entries
                 .iter()
-                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
-                .map(|(_, sub, stated)| (*sub, *stated))
+                .filter(|(held, _, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
+                .map(|(_, sub, stated, _)| (*sub, *stated))
                 .collect()
         } else {
             Vec::new()
@@ -23194,7 +23276,7 @@ impl HostList {
             copy.shape(),
             entries
                 .iter()
-                .filter_map(|(held, sub, stated)| std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))),
+                .filter_map(|(held, sub, stated, _)| std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))),
         )
     }
 
