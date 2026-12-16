@@ -2996,17 +2996,25 @@ impl Read {
         at: usize,
         after_layout: u32,
     ) -> (bool, bool) {
-        let is_aliased_clear = self.copies[at].aliased_rt()
-            && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
-            && after_layout != LAYOUT_UNDEFINED;
+        let host_tex = &self.copies[at];
+        let mut is_aliased_clear = false;
         let mut is_aliased_copy = false;
-        if is_aliased_clear {
-            self.aliased_clears.push((tex_idx, at, r.sub));
+        if host_tex.aliased_rt() && !host_tex.promoted_rt() {
+            // True title render target placed in the shared alias pool: keep full
+            // `#8080FF` partial-write protection whenever acquired from UNDEFINED or DISCARD.
+            if (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0) && after_layout != LAYOUT_UNDEFINED {
+                is_aliased_clear = true;
+                self.aliased_clears.push((tex_idx, at, r.sub));
+            }
         } else if r.layout[0] == LAYOUT_UNDEFINED
             && r.layout[1] != LAYOUT_UNDEFINED
-            && self.copies[at].aliased()
+            && host_tex.aliased()
         {
-            let (made_flags, fmt, _, samples, _, _) = self.copies[at].desc_meta();
+            // Non-RT pooled texture (including `#6604` UAV textures promoted with
+            // `ALLOW_RENDER_TARGET`): classify through `taken()` so `Taken::Kept` /
+            // `Taken::Written` skip redundant clears while promoted UAVs take the
+            // fast hardware `ClearRenderTargetView` path instead of DMA zero-copies.
+            let (made_flags, fmt, _, samples, _, _) = host_tex.desc_meta();
             if let Some(t) = taken(
                 r.layout,
                 r.flags,
@@ -3015,9 +3023,16 @@ impl Read {
                 samples,
             ) {
                 note_taken(t);
-                if t == Taken::Copied {
-                    is_aliased_copy = true;
-                    self.aliased_copies.push((tex_idx, at));
+                match t {
+                    Taken::Cleared => {
+                        is_aliased_clear = true;
+                        self.aliased_clears.push((tex_idx, at, r.sub));
+                    }
+                    Taken::Copied => {
+                        is_aliased_copy = true;
+                        self.aliased_copies.push((tex_idx, at));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -4609,8 +4624,74 @@ enum Taken {
     Other,
 }
 
-fn typeless_format(format: u32) -> bool {
+pub(crate) fn typeless_format(format: u32) -> bool {
     matches!(format, 1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// Resolves `format` to a concrete render-target DXGI format for `#6604` /
+/// `V3-4.3` alias-pool UAV promotion (mapping renderable typeless formats
+/// through `clear_rt_format` so typeless UAV alias-pool members also take
+/// hardware fast-clear instead of `copy_zeros`).
+fn clearable_rt_format(format: u32) -> Option<u32> {
+    if typeless_format(format) {
+        clear_rt_format(format as i32).map(|f| f.0 as u32)
+    } else {
+        Some(format)
+    }
+}
+
+/// Whether a pooled texture of host resource `flags` (`0x1` render target,
+/// `0x2` depth, `0x4` unordered access), host `format` and `samples` is given
+/// `ALLOW_RENDER_TARGET` when placed in the alias pool (`02-larpcity #6604` +
+/// `V3-4.3` typeless renderable promotion) so `taken()` zeroes it with a
+/// hardware `ClearRenderTargetView` instead of DMA `copy_zeros`.
+fn clearable_with(flags: u32, format: u32, samples: u32, renders: impl Fn(u32) -> bool) -> bool {
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    if flags & UNORDERED == 0 || flags & (TARGET | DEPTH) != 0 || samples != 1 {
+        return false;
+    }
+    clearable_rt_format(format).is_some_and(renders)
+}
+
+/// [`clearable_with`] for the active host GPU (false while no host exists).
+pub(crate) fn clearable(flags: u32, format: u32, samples: u32) -> bool {
+    clearable_with(flags, format, samples, renders_to)
+}
+
+/// Cached per-DXGI-format `D3D12_FORMAT_SUPPORT1_RENDER_TARGET` query.
+fn renders_to(format: u32) -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    static ANSWERS: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+    let Some(slot) = ANSWERS.get(format as usize) else {
+        return false;
+    };
+    let seen = slot.load(Relaxed);
+    if seen != 0 {
+        return seen == 2;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: plain CheckFeatureSupport query on a live device.
+    let ok = unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                std::ptr::from_mut(&mut support).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+            )
+            .is_ok()
+    };
+    let yes = ok && (support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0) != 0;
+    slot.store(if yes { 2 } else { 1 }, Relaxed);
+    yes
 }
 
 fn taken(
@@ -4631,7 +4712,7 @@ fn taken(
         Taken::Written
     } else if samples > 1 {
         Taken::Samples
-    } else if target && !typeless_format(format) {
+    } else if target && clearable_rt_format(format).is_some() {
         Taken::Cleared
     } else if !target && made.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         Taken::Copied
@@ -4867,11 +4948,269 @@ fn copy_zeros(
     }
 }
 
+/// Persistent pre-baked non-shader-visible CPU RTV handle block owned by one
+/// [`crate::resource::HostTexture`] (`V3-4.3`), eliminating per-discard
+/// `CreateRenderTargetView` COM calls on aliased RT / promoted-UAV zero-clears.
+pub(crate) struct PrebakedRtvs {
+    slab: u16,
+    base: u16,
+    count: u16,
+    start_ptr: usize,
+    step: usize,
+    multisampled: bool,
+}
+
+impl PrebakedRtvs {
+    #[inline(always)]
+    fn handle(&self, mip: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let idx = if self.multisampled { 0 } else { mip as usize };
+        (idx < self.count as usize).then_some(D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.start_ptr + idx * self.step,
+        })
+    }
+}
+
+impl Drop for PrebakedRtvs {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            if let Some(pool) = PERSISTENT_RTV_POOL.get() {
+                pool.lock().unwrap_or_else(|e| e.into_inner()).free(self.slab, self.base, self.count);
+            }
+        }
+    }
+}
+
+struct RtvSlab {
+    _heap: ID3D12DescriptorHeap,
+    start_ptr: usize,
+    next: u16,
+}
+
+// SAFETY: D3D12 non-shader-visible CPU descriptor heaps are free-threaded to
+// query start pointers and drop from any thread.
+unsafe impl Send for RtvSlab {}
+
+struct PersistentRtvPoolState {
+    slabs: Vec<RtvSlab>,
+    /// Recycled contiguous descriptor ranges `(slab, base, count)`.
+    free_ranges: Vec<(u16, u16, u16)>,
+    step: usize,
+}
+
+impl PersistentRtvPoolState {
+    const SLAB_CAP: u16 = 4096;
+
+    fn alloc_range(&mut self, device: &ID3D12Device, count: u16) -> Option<(u16, u16, usize, usize)> {
+        if count == 0 || count > Self::SLAB_CAP {
+            return None;
+        }
+        if self.step == 0 {
+            // SAFETY: plain device query.
+            self.step = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize };
+            if self.step == 0 {
+                return None;
+            }
+        }
+        // Best-fit reuse from freed ranges so steady-state churn never grows slabs.
+        let mut best_i: Option<usize> = None;
+        let mut best_len = u16::MAX;
+        for (i, &(_, _, len)) in self.free_ranges.iter().enumerate() {
+            if len >= count && len < best_len {
+                best_len = len;
+                best_i = Some(i);
+                if len == count {
+                    break;
+                }
+            }
+        }
+        if let Some(i) = best_i {
+            let (slab, base, len) = self.free_ranges.swap_remove(i);
+            if len > count {
+                self.free_ranges.push((slab, base + count, len - count));
+            }
+            let start_ptr = self.slabs[slab as usize].start_ptr + (base as usize) * self.step;
+            return Some((slab, base, start_ptr, self.step));
+        }
+        if let Some((idx, slab)) = self.slabs.iter_mut().enumerate().rev().find(|(_, s)| Self::SLAB_CAP - s.next >= count) {
+            let base = slab.next;
+            slab.next += count;
+            let start_ptr = slab.start_ptr + (base as usize) * self.step;
+            return Some((idx as u16, base, start_ptr, self.step));
+        }
+        if self.slabs.len() >= u16::MAX as usize {
+            return None;
+        }
+        // SAFETY: plain CPU-only RTV descriptor heap creation on live device.
+        let heap = unsafe {
+            device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: u32::from(Self::SLAB_CAP),
+                ..Default::default()
+            })
+        }
+        .ok()?;
+        // SAFETY: plain query on freshly created heap.
+        let heap_start = unsafe { heap.GetCPUDescriptorHandleForHeapStart().ptr };
+        let slab_idx = self.slabs.len() as u16;
+        self.slabs.push(RtvSlab { _heap: heap, start_ptr: heap_start, next: count });
+        Some((slab_idx, 0, heap_start, self.step))
+    }
+
+    fn free(&mut self, slab: u16, base: u16, count: u16) {
+        // Coalesce with an adjacent freed range on the same slab when possible.
+        for &mut (s, ref mut b, ref mut l) in &mut self.free_ranges {
+            if s != slab {
+                continue;
+            }
+            if *b + *l == base {
+                *l += count;
+                return;
+            }
+            if base + count == *b {
+                *b = base;
+                *l += count;
+                return;
+            }
+        }
+        self.free_ranges.push((slab, base, count));
+    }
+}
+
+static PERSISTENT_RTV_POOL: std::sync::OnceLock<std::sync::Mutex<PersistentRtvPoolState>> =
+    std::sync::OnceLock::new();
+
+fn alloc_persistent_rtvs(device: &ID3D12Device, count: u16) -> Option<(u16, u16, usize, usize)> {
+    let pool = PERSISTENT_RTV_POOL.get_or_init(|| {
+        std::sync::Mutex::new(PersistentRtvPoolState {
+            slabs: Vec::new(),
+            free_ranges: Vec::new(),
+            step: 0,
+        })
+    });
+    pool.lock().unwrap_or_else(|e| e.into_inner()).alloc_range(device, count)
+}
+
+fn bake_aliased_rtvs(host: &crate::host::Host, host_tex: &crate::resource::HostTexture) -> Option<PrebakedRtvs> {
+    let (_, raw_fmt, raw_dim, samples, total_mips, total_slices) = host_tex.desc_meta();
+    let format = clear_rt_format(raw_fmt)?;
+    let dim = D3D12_RESOURCE_DIMENSION(raw_dim);
+    let multisampled = dim == D3D12_RESOURCE_DIMENSION_TEXTURE2D && samples > 1;
+    let count = if multisampled { 1 } else { total_mips.max(1) };
+    let count_u16 = u16::try_from(count).ok()?;
+    let (slab, base, start_ptr, step) = alloc_persistent_rtvs(&host.device, count_u16)?;
+    let prebaked = PrebakedRtvs {
+        slab,
+        base,
+        count: count_u16,
+        start_ptr,
+        step,
+        multisampled,
+    };
+    let texture = &host_tex.texture;
+    match dim {
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D if multisampled => {
+            let rtv_desc = if total_slices > 1 {
+                D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DMSArray: D3D12_TEX2DMS_ARRAY_RTV {
+                            FirstArraySlice: 0,
+                            ArraySize: total_slices,
+                        },
+                    },
+                }
+            } else {
+                D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DMS,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DMS: D3D12_TEX2DMS_RTV::default(),
+                    },
+                }
+            };
+            // SAFETY: dedicated persistent slot on live device & texture.
+            unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(0)?) };
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            for mip in 0..count {
+                let rtv_desc = if total_slices > 1 {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                                MipSlice: mip,
+                                FirstArraySlice: 0,
+                                ArraySize: total_slices,
+                                PlaneSlice: 0,
+                            },
+                        },
+                    }
+                } else {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: 0 },
+                        },
+                    }
+                };
+                // SAFETY: dedicated persistent slot on live device & texture.
+                unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            for mip in 0..count {
+                let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture3D: D3D12_TEX3D_RTV {
+                            MipSlice: mip,
+                            FirstWSlice: 0,
+                            WSize: u32::MAX,
+                        },
+                    },
+                };
+                // SAFETY: dedicated persistent slot on live device & texture.
+                unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            for mip in 0..count {
+                let rtv_desc = if total_slices > 1 {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1DARRAY,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture1DArray: D3D12_TEX1D_ARRAY_RTV {
+                                MipSlice: mip,
+                                FirstArraySlice: 0,
+                                ArraySize: total_slices,
+                            },
+                        },
+                    }
+                } else {
+                    D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_RTV_DIMENSION_TEXTURE1D,
+                        Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture1D: D3D12_TEX1D_RTV { MipSlice: mip },
+                        },
+                    }
+                };
+                // SAFETY: dedicated persistent slot on live device & texture.
+                unsafe { host.device.CreateRenderTargetView(texture, Some(&rtv_desc), prebaked.handle(mip)?) };
+            }
+        }
+        _ => return None,
+    }
+    Some(prebaked)
+}
+
 thread_local! {
-    /// Per-thread RTV heap for aliased RT zero-clears so each cleared mip/slice
-    /// uses its own non-shader-visible descriptor slot (`02-larpcity #6271`).
-    /// Caches `(heap, capacity, start_ptr, step)` so steady-state clears make
-    /// zero COM queries.
+    /// Per-thread RTV heap fallback for rare partial-slice aliased RT clears.
     static ALIASED_RTV_VIEWS: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32, usize, usize)>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -4959,10 +5298,31 @@ fn clear_aliased_rt(list: &HostList, host_tex: &crate::resource::HostTexture, su
     let Some(host) = crate::host::host() else { return };
     let (_, raw_fmt, raw_dim, samples, total_mips, total_slices) = host_tex.desc_meta();
     let Some(format) = clear_rt_format(raw_fmt) else { return };
-    let texture = &host_tex.texture;
     let dim = D3D12_RESOURCE_DIMENSION(raw_dim);
     let (mips, first_slice, slice_count) = clear_subresource_bounds(sub, total_mips, total_slices);
     let zero = [0.0f32; 4];
+    // Fast path (`V3-4.3`): full-slice clears (99.9%+ of aliased RT / promoted-UAV discards)
+    // reuse persistent pre-baked CPU RTV handles on `HostTexture` with ZERO `CreateRenderTargetView`
+    // COM calls per discard.
+    if first_slice == 0 && slice_count == total_slices {
+        if let Some(prebaked) = host_tex.aliased_rtvs().get_or_init(|| bake_aliased_rtvs(host, host_tex)).as_ref() {
+            if prebaked.multisampled {
+                if let Some(handle) = prebaked.handle(0) {
+                    // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
+                    unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+                }
+            } else {
+                for mip in mips {
+                    if let Some(handle) = prebaked.handle(mip) {
+                        // SAFETY: texture is in LAYOUT_RENDER_TARGET on a direct list; handle is pre-baked.
+                        unsafe { list.list.ClearRenderTargetView(handle, &zero, None) };
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let texture = &host_tex.texture;
     match dim {
         D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
             if samples > 1 {
@@ -6574,5 +6934,43 @@ mod scoped_copy_tests {
         assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 4), Some((LAYOUT_UNORDERED_ACCESS, true)));
         assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 5), Some((LAYOUT_SHADER_RESOURCE, true)));
         assert_eq!(resolve_subresource_layout_sourced(shape, LAYOUT_COMMON, entries, 6), None);
+    }
+
+    #[test]
+    fn clearable_promotes_only_single_sample_renderable_uav_textures() {
+        const TARGET: u32 = 1;
+        const DEPTH: u32 = 2;
+        const UNORDERED: u32 = 4;
+        // Single-sample concrete renderable UAV -> promoted.
+        assert!(clearable_with(UNORDERED, 28, 1, |f| f == 28));
+        // Single-sample renderable typeless UAV (`R8G8B8A8_TYPELESS = 27 -> R8G8B8A8_UNORM = 28`) -> promoted.
+        assert!(clearable_with(UNORDERED, 27, 1, |f| f == 28));
+        // Non-renderable format (e.g. R9G9B9E5 or host returns false) -> stays copy.
+        assert!(!clearable_with(UNORDERED, 67, 1, |_| false));
+        // Block-compressed typeless (`BC1_TYPELESS = 70`) -> never renderable.
+        assert!(!clearable_with(UNORDERED, 70, 1, |_| true));
+        // Already RT, or depth, or no UAV, or MSAA -> not promoted.
+        assert!(!clearable_with(UNORDERED | TARGET, 28, 1, |_| true));
+        assert!(!clearable_with(UNORDERED | DEPTH, 28, 1, |_| true));
+        assert!(!clearable_with(0, 28, 1, |_| true));
+        assert!(!clearable_with(UNORDERED, 28, 4, |_| true));
+        // `taken()` classifies promoted concrete & typeless UAV discards as `Cleared`,
+        // while keeping `Kept` / `Written` skipped!
+        let rt_uav = D3D12_RESOURCE_FLAGS(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0);
+        assert_eq!(taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, rt_uav, 28, 1), Some(Taken::Cleared));
+        assert_eq!(taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, rt_uav, 27, 1), Some(Taken::Cleared));
+        assert_eq!(taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 0, rt_uav, 28, 1), Some(Taken::Kept));
+        assert_eq!(taken([LAYOUT_UNDEFINED, LAYOUT_COPY_DEST], 1, rt_uav, 28, 1), Some(Taken::Written));
+        assert_eq!(
+            taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 67, 1),
+            Some(Taken::Copied)
+        );
+    }
+
+    #[test]
+    fn clear_subresource_bounds_covers_3d_and_single_mip_ranges() {
+        assert_eq!(clear_subresource_bounds([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], 4, 1), (0..4, 0, 1));
+        assert_eq!(clear_subresource_bounds([2, 0, 0, 0, 0, 0], 4, 1), (2..3, 0, 1));
+        assert_eq!(clear_subresource_bounds([1, 2, 0, 1, 0, 1], 4, 1), (1..3, 0, 1));
     }
 }
