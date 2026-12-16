@@ -1491,9 +1491,24 @@ pub(crate) struct HostTexture {
     /// Placed in the shared alias-pool heap (`crate::poolheap`): unwritten
     /// render-target pixels may inherit stale VRAM from aliased siblings unless
     /// cleared on `LAYOUT_UNDEFINED` / `DISCARD` acquisition (`crate::barriers`).
+    /// Whether this texture was placed inside the shared alias-pool heap
+    /// (`crate::poolheap`) or shared-depth heap.
     aliased: bool,
+    /// Whether this texture's guest address lies inside a title alias pool
+    /// (`crate::regions::pool_range_of`), whether placed in a shared pool heap
+    /// or committed with memory of its own (e.g., 16-32 GB GPUs with
+    /// `LARP_ALIAS_SHARE=0`).
+    in_alias_pool: bool,
+    /// Title-specified clear color (if non-depth & finite) for `LARP_DISCARD_ZERO=auto`
+    /// and hardware fast-clear matching (`W9A+-2`, `57-larp-more-better`).
+    clear_color: Option<[f32; 4]>,
+    /// True only while a freshly committed (`!aliased`) host texture is still
+    /// guaranteed WDDM/D3D12 zero-initialized at birth. Currently kept disabled
+    /// via `take_known_zero_at_birth()` returning `false` (soundness under
+    /// out-of-order submission & DISCARD compression invalidation).
+    known_zero_at_birth: std::sync::atomic::AtomicBool,
     /// True when this aliased UAV-only texture was promoted with
-    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3`) so
+    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3` / S3) so
     /// `barriers::texture_aliased` routes it through `taken()` (skipping
     /// `Kept`/`Written` while fast-clearing `Cleared`).
     promoted_rt: bool,
@@ -2098,7 +2113,21 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
     host.aliased = aliased;
-    host.promoted_rt = aliased && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
+    host.in_alias_pool = aliased || (at != 0 && crate::regions::pool_range_of(at).is_some());
+    if (r.desc.flags & 2) == 0
+        && let Some(cv) = r.host.clear
+    {
+        let c = [
+            f32::from_bits(cv[1]),
+            f32::from_bits(cv[2]),
+            f32::from_bits(cv[3]),
+            f32::from_bits(cv[4]),
+        ];
+        if c.iter().all(|v| v.is_finite()) {
+            host.clear_color = Some(c);
+        }
+    }
+    host.promoted_rt = host.in_alias_pool && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2453,6 +2482,9 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             aliased: false,
+            in_alias_pool: false,
+            clear_color: None,
+            known_zero_at_birth: std::sync::atomic::AtomicBool::new(false),
             promoted_rt: false,
             aliased_rtvs: std::sync::OnceLock::new(),
             vrs_watched: std::sync::atomic::AtomicBool::new(false),
@@ -2577,6 +2609,67 @@ impl HostTexture {
     #[inline]
     pub(crate) fn aliased(&self) -> bool {
         self.aliased
+    }
+
+    /// Alias for [`Self::aliased`] (shared pool-heap placement).
+    #[inline]
+    pub(crate) fn pooled(&self) -> bool {
+        self.aliased
+    }
+
+    /// Whether this texture's guest address lies inside a title alias pool
+    /// (`crate::regions::pool_range_of`), whether pooled or committed.
+    #[inline]
+    pub(crate) fn in_alias_pool(&self) -> bool {
+        self.in_alias_pool
+    }
+
+    /// Title-specified clear color, if any (non-depth & finite).
+    #[inline]
+    pub(crate) fn clear_color(&self) -> Option<[f32; 4]> {
+        self.clear_color
+    }
+
+    /// True when the texture's effective discard-clear value is all zero bits.
+    #[inline]
+    pub(crate) fn clear_color_is_zero(&self) -> bool {
+        self.clear_color
+            .is_none_or(|c| c.iter().all(|v| v.to_bits() == 0))
+    }
+
+    /// Consumes the birth-zero guarantee if active.
+    ///
+    /// Kept disabled (`false`) per `57-larp-more-better` v0.6.1 Opus P1-1:
+    /// recording-time elision is unsafe under out-of-order command list
+    /// submission, list re-execution, and DISCARD color-compression invalidation;
+    /// S3 ROP fast-clear handles the clear safely in hardware.
+    #[inline]
+    pub(crate) fn take_known_zero_at_birth(&self) -> bool {
+        let _ = self
+            .known_zero_at_birth
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        false
+    }
+
+    /// Invalidates any birth-zero guarantee once a write, bind, or barrier touches this texture.
+    #[inline]
+    pub(crate) fn clear_known_zero_at_birth(&self) {
+        if self.known_zero_at_birth.load(std::sync::atomic::Ordering::Relaxed) {
+            self.known_zero_at_birth
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_known_zero_at_birth(&self) -> bool {
+        self.known_zero_at_birth.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn s3_upgraded_rtv(&self) -> bool {
+        self.promoted_rt
     }
 
     /// Whether this host texture is a render target placed in the shared
@@ -3068,11 +3161,11 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let aliased_pool = std::cell::Cell::new(false);
-    // `#6604` / `V3-4.3`: promote clearable single-sample UAV alias-pool members with
-    // `ALLOW_RENDER_TARGET` matching `create_at_address` so discards use hardware
-    // `ClearRenderTargetView` instead of DMA `copy_zeros`. Non-pool/fallback textures
-    // keep the unmodified `plain` / `desc1` / `clear_value`.
-    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let in_alias_pool = at != 0 && crate::regions::pool_range_of(at).is_some();
+    // `#6604` / `V3-4.3` / `W9A+-2` S3: promote clearable single-sample UAV alias-pool
+    // members (pooled or committed when `s3_fast_clear_enabled()`) with `ALLOW_RENDER_TARGET`
+    // so discards use hardware `ClearRenderTargetView` instead of DMA `copy_zeros`.
+    let flagged = at != 0 && crate::barriers::s3_fast_clear_enabled() && clearable_desc(d).flags != d.flags;
     let pool_plain = if flagged {
         D3D12_RESOURCE_DESC {
             Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0),
@@ -3089,6 +3182,9 @@ fn host_texture(
     } else {
         clear_value
     };
+    let commit_s3_upgrade = flagged && in_alias_pool;
+    let commit_desc1 = if commit_s3_upgrade { pool_desc1 } else { desc1 };
+    let commit_clear = if commit_s3_upgrade { pool_clear } else { clear_value };
     let in_pool = if at != 0 {
         crate::poolheap::texture(at, &pool_plain)
             .or_else(|| crate::poolheap::shared_depth::texture(at, &plain))
@@ -3177,9 +3273,9 @@ fn host_texture(
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
-                &desc1,
+                &commit_desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
