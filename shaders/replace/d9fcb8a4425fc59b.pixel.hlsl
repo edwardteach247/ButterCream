@@ -119,7 +119,7 @@ PSOutput main(PSInput input)
     ByteAddressBuffer matBuf = open_raw_at(tabA4, 344u, matBase); // 2752 / 8
     uint3 texSlots = matBuf.Load3(raw_dyn_off(matBase, matOff));
 
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(texSlots.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[resolve_virt_slot(texSlots.x & 0x07ffffffu)];
     SamplerState samp82 = SamplerDescriptorHeap[82];
     float lod = albedoTex.CalculateLevelOfDetail(samp82, input.tc5);
     bool lodLeZero = (lod <= 0.0f);
@@ -135,8 +135,8 @@ PSOutput main(PSInput input)
     }
 
     // 3. Issue albedo, normal, and spec fetches in parallel to hide texture latency on surviving quads.
-    Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> specTex = ResourceDescriptorHeap[resolve_virt_slot(texSlots.y & 0x07ffffffu)];
+    Texture2D<float4> normTex = ResourceDescriptorHeap[resolve_virt_slot(texSlots.z & 0x07ffffffu)];
     SamplerState samp67 = SamplerDescriptorHeap[67];
 
     float4 albedo     = albedoTex.Sample(samp82, input.tc5);

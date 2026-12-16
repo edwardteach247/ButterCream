@@ -14,7 +14,7 @@
 // Tile and liveness as in b8f3 (the tiles in a row, k.z, is used as it stands, as on the console); the classes
 // are b8f3's block, kept identical (tests/shadow_tile_count.rs): the writer fills exactly the room counted here.
 // The tile words are an R32_UINT view, read as RWBuffer<uint> (shaders/replace/README.md), as b8f3 reads
-// and writes them. As on the console, a group whose thread 0 is not live writes nothing.
+// and writes them. A group starting in row padding can still contain live tiles after the row wraps.
 
 #include "view_heap_layout.hlsli"
 
@@ -49,7 +49,8 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     ByteAddressBuffer cv = ResourceDescriptorHeap[min(ce_heap ? HEAP_VIEW_SLOT : ce, NULL_SLOT)];
     uint4 k = cv.Load4(min(ce_heap ? (ce << 4u) : 0u, MAX_BYTE));
     uint count = k.y;
-    uint width = k.z;                           // as the console and b8f3: no clamp
+    uint width = k.z;
+    if (width == 0u || (group << 10u) >= count) return;
     RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     // Table 1 +0x0: the floats at bytes 68 and 72, the picture's size.
@@ -99,9 +100,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint gid0 = group << 10u;
-    bool live0 = edge_x > float((gid0 % width) << 4u) && edge_y > float((gid0 / width) << 4u) && gid0 < count;
-    if (live0 && t < 25u)
+    if (t < 25u)
     {
         uint be = list_word(table1, 64u);
         uint bs = view_shift(be);

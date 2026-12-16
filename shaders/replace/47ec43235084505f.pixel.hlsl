@@ -62,12 +62,12 @@ uint3 raw_load3(RawView v, uint off) { return v.buf.Load3(raw_addr(v.base, off))
 uint4 raw_load4(RawView v, uint off) { return v.buf.Load4(raw_addr(v.base, off)); }
 
 Texture2D<float4> heap_tex2d(uint idx) {
-    Texture2D<float4> r = ResourceDescriptorHeap[min(idx, TITLE_LIMIT)];
+    Texture2D<float4> r = ResourceDescriptorHeap[resolve_virt_slot(idx)];
     return r;
 }
 
 Texture2DArray<float4> heap_tex2darray(uint idx) {
-    Texture2DArray<float4> r = ResourceDescriptorHeap[min(idx, TITLE_LIMIT)];
+    Texture2DArray<float4> r = ResourceDescriptorHeap[resolve_virt_slot(idx)];
     return r;
 }
 

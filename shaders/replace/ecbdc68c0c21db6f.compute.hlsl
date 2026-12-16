@@ -117,7 +117,7 @@ uint cbv_slot(uint e) { return min((e >> 31u) != 0u ? HEAP_VIEW_SLOT : e, NULL_S
 uint cbv_byte(uint e) { return (e >> 31u) != 0u ? e << 4u : 0u; }
 
 // v_mul_legacy_f32: 0 times anything is +0.
-float legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float legacy(float a, float b) { return a * b; }
 // v_min_f32 / v_max_f32 with -0 below +0.
 float min0(float a, float b) { uint o = asuint(a) | asuint(b); return (o & 0x7FFFFFFFu) == 0u ? asfloat(o) : min(a, b); }
 float max0(float a, float b)

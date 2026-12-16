@@ -166,10 +166,10 @@ uint raw_ku(Raw r, uint off)
 }
 float raw_kf(Raw r, uint off) { return asfloat(raw_ku(r, off)); }
 
-uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
+uint heap_index(uint w) { return resolve_virt_slot((w << 5u) >> 5u); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
 // ---- the console's arithmetic ----
-float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
+float lmul(float a, float b) { return a * b; }   // v_mul_legacy_f32 (native IEEE)
 float fmin_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = min(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(o) : r; }
 float fmax_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = max(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(asuint(a) & asuint(b)) : r; }
 float med3(float a, float b, float c) { P float lo = min(a, b); P float r = isnan(a) ? min(lo, c) : max(lo, min(max(a, b), c)); return r; }

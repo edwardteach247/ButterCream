@@ -96,7 +96,7 @@ uint sun_leaf_off(uint shift, uint off)
 // A view heap slot from a record's word: its low 27 bits, kept inside the title's slots (TITLE_LIMIT < NULL_SLOT).
 uint sun_leaf_slot(uint word)
 {
-    return min(word & 0x07FFFFFFu, TITLE_LIMIT);
+    return resolve_virt_slot(word & 0x07FFFFFFu);
 }
 
 // One of the 16-bit vertex numbers of a cluster's list, at byte `at` of the already-bound geometry buffer.

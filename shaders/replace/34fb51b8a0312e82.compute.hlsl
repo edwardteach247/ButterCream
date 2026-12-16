@@ -288,6 +288,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 r2 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 448u, RAW_MAX_OFFSET)));
         float4 r3 = asfloat(cbPrevVP.Load4(min(cbPrevVPBase + 464u, RAW_MAX_OFFSET)));
 
+        // Issue the remaining independent constant-buffer reads now so their
+        // latency overlaps the view-projection reprojection math below.
+        float2 cbMain256 = asfloat(cbMain.Load2(min(cbMainBase + 264u, RAW_MAX_OFFSET))); // +256 .zw
+        float  depthRejSlow = asfloat(cbMain.Load(min(cbMainBase + 124u, RAW_MAX_OFFSET))); // +112 .w
+        uint3  cbMain128 = cbMain.Load3(min(cbMainBase + 132u, RAW_MAX_OFFSET)); // +128 .yzw
+
         float3 clipXYW = pos.x * r0.xyw + pos.y * r1.xyw + pos.z * r2.xyw + r3.xyw;
         float2 clipNdc = clipXYW.xy / clipXYW.z;
         float du = mad(-0.5f, clipNdc.x, prevUV.x - 0.5f);
@@ -299,12 +305,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float maxPrevDepth = max(max(gPrevDepth.w, gPrevDepth.z), max(gPrevDepth.x, gPrevDepth.y));
         negMaxPrevDepth = -maxPrevDepth;
 
-        float2 cbMain256 = asfloat(cbMain.Load2(min(cbMainBase + 264u, RAW_MAX_OFFSET))); // +256 .zw
-        float  depthRejSlow = asfloat(cbMain.Load(min(cbMainBase + 124u, RAW_MAX_OFFSET))); // +112 .w
         float  depthRejScale = select(motionFactor > 0.5f, cbMain256.x, depthRejSlow);
         float  depthBias = cbMain256.y;
 
-        uint3 cbMain128 = cbMain.Load3(min(cbMainBase + 132u, RAW_MAX_OFFSET)); // +128 .yzw
         int   maxHistA = asint(cbMain128.x);
         int   maxHistB = asint(cbMain128.y);
         float normalRejParam = asfloat(cbMain128.z);

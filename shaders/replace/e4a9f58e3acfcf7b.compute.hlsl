@@ -176,7 +176,7 @@ static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a ra
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
 uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLOT); }
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
-uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
+uint heap_slot(uint b) { return resolve_virt_slot(b >> 5u); }
 
 // A byte offset through the raw view at `slot`, moved by the view's shift (t253). at(): an offset the
 // console code does not bound: the sum's wrap past 2^32 tested and the offset bounded, as the translation
@@ -233,7 +233,7 @@ static const uint T1_CBV = 416u;
 static uint s_rec20, s_rec180, s_decals, s_cb2, s_mats, s_keyviews, s_views, s_instances, s_boxes, s_depth, s_objects;
 static uint s_consts, s_vis, s_tilemasks, s_tiles, s_gb_c0, s_gb_e0, s_gb_100, s_gb_120, s_gb_140, s_gb_160, s_cbv;
 
-float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 float f16lo(uint w) { return f16tof32(w & 0xffffu); }
 float f16hi(uint w) { return f16tof32(w >> 16u); }
 float ubyte(uint w, uint k) { return float((w >> (8u * k)) & 0xffu); }   // v_cvt_f32_ubyte<k>

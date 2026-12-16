@@ -172,7 +172,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 float _11805 = 1.0f - c.i;
                 float _11829 = _11805 - c.j;
                 uint2 _r12_16 = records.Load2(shadow_rays_shift_off(records_shift, (min((_11682 + 12u), 2147483584u) >> 2u) * 4));
-                uint _11832 = min(min(((_r12_16.x << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                uint _11832 = min(resolve_virt_slot(((_r12_16.x << 5u) >> 5u)), NULL_SLOT);
                 ByteAddressBuffer buf_11832 = ResourceDescriptorHeap[NonUniformResourceIndex(_11832)];
                 uint shift_11832 = shadow_rays_view_shift(_11832);
                 float2 _11842 = asfloat(buf_11832.Load2(shift_11832));
@@ -190,7 +190,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 uint _11923 = buf_11832.Load<uint>(shadow_rays_shift_off(shift_11832, (min((2147483644u & _11914), 2147483584u) >> 2u) * 4));
                 uint _11932 = (1u == (1u & (_11914 >> 1u))) ? (_11923 >> 16u) : (65535u & _11923);
                 bool _11933 = 1u == (1u & (records.Load<uint>(shadow_rays_shift_off(records_shift, (min((_11682 + 4u), 2147483584u) >> 2u) * 4)) >> 6u));
-                uint _11938 = min(min(((_r12_16.y << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+                uint _11938 = min(resolve_virt_slot(((_r12_16.y << 5u) >> 5u)), NULL_SLOT);
                 ByteAddressBuffer buf_11938 = ResourceDescriptorHeap[NonUniformResourceIndex(_11938)];
                 uint shift_11938 = shadow_rays_view_shift(_11938);
                 uint _11944 = buf_11938.Load<uint>(shadow_rays_shift_off(shift_11938, 12u));
@@ -339,7 +339,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 // The texture's size and levels (console 0x2D60-0x2E80, a waterfall loop over the lanes'
                 // descriptors): the lane's own texture, indexed per lane.
                 uint _12242;
-                uint2 _12192 = spvTextureSize(heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), TITLE_LIMIT), NULL_SLOT))), 0u, _12242);
+                uint2 _12192 = spvTextureSize(heap_tex2d(NonUniformResourceIndex(min(resolve_virt_slot((_12178 >> 5u)), NULL_SLOT))), 0u, _12242);
                 uint _12195 = _12192.x - 1u;
                 uint _12184 = ((_12195 << 30u) >> 30u) | ((((_12195 >> 2u) & 16383u) | ((_12192.y - 1u) << 14u)) << 2u);
                 uint _12229 = (((((_12192.x - 1u) >> 2u) & 16383u) | ((_12192.y - 1u) << 14u)) >> 14u) & 65535u;
@@ -356,7 +356,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                 float _12279 = ((asuint(_12274) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _12274);
                 uint _12282 = asuint(_12271) | asuint(_12279);
                 float _12286 = ((_12282 & 2147483647u) == 0u) ? asfloat(_12282) : min(_12271, _12279);
-                float4 _12294 = heap_tex2d(NonUniformResourceIndex(min(min((_12178 >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(s0, float2(_12177, _12180), _12286);
+                float4 _12294 = heap_tex2d(NonUniformResourceIndex(min(resolve_virt_slot((_12178 >> 5u)), NULL_SLOT))).SampleLevel(s0, float2(_12177, _12180), _12286);
                 float _12296 = _12294.w;
                 bool _12299 = _12296 >= _r84;
                 bool _12301 = 1u == (1u & (_11689 >> 18u));
@@ -520,7 +520,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
                     float _12585 = _12584 + _12581;
                     float _12586 = _12402.z + _12583;
                     float _12587 = _12386.z + _12585;
-                    _12602 = uint(_12299 && (_12301 && (0.125f <= heap_tex2d(NonUniformResourceIndex(min(min(((palette.Load<uint>(shadow_rays_shift_off(palette_shift, (min(((1936u + _12364) + _12371), 2147483584u) >> 2u) * 4)) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(s0, float2(_12586, _12587), _12286).w)));
+                    _12602 = uint(_12299 && (_12301 && (0.125f <= heap_tex2d(NonUniformResourceIndex(min(resolve_virt_slot(((palette.Load<uint>(shadow_rays_shift_off(palette_shift, (min(((1936u + _12364) + _12371), 2147483584u) >> 2u) * 4)) << 5u) >> 5u)), NULL_SLOT))).SampleLevel(s0, float2(_12586, _12587), _12286).w)));
                     _12603 = asuint(_12404);
                     _12604 = _12452;
                 }
@@ -679,4 +679,19 @@ ShadowRaysHit shadow_rays_trace(RaytracingAccelerationStructure scene, float3 or
                                 float tmax, ShadowRaysPass p, SamplerState s0)
 {
     return shadow_rays_trace_at(scene, origin, tmin, direction, tmax, p, s0, 0u, 0.0f);
+}
+
+// The tile entry a lane's active allocating lane wrote, broadcast across the
+// lanes that share that lane's tile. `entry` is the allocating lane's candidate
+// entry and `writer` the lane index of the allocating lane that owns the
+// caller's tile. An allocating lane writes 256 plus the allocated atlas index;
+// an inactive writer stores no atlas tile, so its fallback entry is a constant
+// below 256 and a tile whose allocating lane is inactive writes no atlas store.
+// The 32-thread programs broadcast from the lane that owns each tile: lane 0
+// for Half's and FullAdaptive's single tile, the Quarter's lane `_261 << 3` and
+// the Eighth's lane `_237 << 3` for their interleaved tiles. The 64-thread Full
+// keeps its barrier-synchronized groupshared slot instead.
+uint shadow_rays_tile_entry(uint entry, uint writer)
+{
+    return WaveReadLaneAt(entry, writer);
 }

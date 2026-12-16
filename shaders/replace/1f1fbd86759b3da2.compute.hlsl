@@ -130,7 +130,7 @@ static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a ra
 uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
 uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLOT); }
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
-uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
+uint heap_slot(uint b) { return resolve_virt_slot(b >> 5u); }
 
 // A view of the heap: its slot and the bytes its raw view begins before the console's.
 struct View { uint slot; uint shift; };
@@ -165,7 +165,7 @@ uint2 table_cbv2(uint e, uint row)
     return b.Load2(min((placed ? (e << 4u) : 0u) + (row << 4u), MAX_BYTE));
 }
 
-float mul_legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
+float mul_legacy(float a, float b) { return a * b; }
 
 // The three vertex indices of triangle `tri` of the object whose index descriptor is `w0`.
 uint3 triangle_indices(uint w0, uint tri)

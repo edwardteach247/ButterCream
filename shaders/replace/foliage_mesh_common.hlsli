@@ -94,7 +94,7 @@ uint table_tex_slot(uint tab, uint off)
 
 uint dynamic_slot(uint raw)
 {
-    return min(raw & 0x07ffffffu, TITLE_VIEW_LIMIT);
+    return resolve_virt_slot(raw & 0x07ffffffu);
 }
 
 float2 safe_normalize2(float2 v)

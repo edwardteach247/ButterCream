@@ -103,7 +103,7 @@ uint raw_add(Raw r, uint off)
 }
 
 // ---- the console's arithmetic ----
-float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
+float lmul(float a, float b) { return a * b; }   // v_mul_legacy_f32 (native IEEE)
 float rcp_c(float x) { P float r = 1.0f / x; return r; }
 float sat(float x) { P float r = saturate(x); return r; }
 
@@ -140,7 +140,7 @@ bool slice_lit(Buffer<float4> cells, uint first)
     if (bits == 0u) return false;
     for (uint i = 0u; i < 12u; i++) {
         uint w = ((bits >> i) & 1u) != 0u ? cell_word(cells, first + i + 1u) : 0u;
-        if (w == 0u) return true;
+        if (w != 0u) return true;
     }
     return ((bits >> 12u) & 1u) != 0u && cell_word(cells, first + 13u) != 0u;
 }

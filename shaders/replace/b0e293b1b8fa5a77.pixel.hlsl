@@ -116,10 +116,10 @@ PSOutput main(PSInput input)
     uint4 m0 = matBuf.Load4(raw_dyn_off(matBase, matOff));
     uint2 m1 = matBuf.Load2(raw_dyn_off(matBase, matOff + 16u));
 
-    Texture2D<float4> albedoTex = ResourceDescriptorHeap[min(m0.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> maskTex   = ResourceDescriptorHeap[min(m0.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> specTex   = ResourceDescriptorHeap[min(m1.x & 0x07ffffffu, VIEW_TITLE_LIMIT)];
-    Texture2D<float4> normTex   = ResourceDescriptorHeap[min(m1.y & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+    Texture2D<float4> albedoTex = ResourceDescriptorHeap[resolve_virt_slot(m0.x & 0x07ffffffu)];
+    Texture2D<float4> maskTex   = ResourceDescriptorHeap[resolve_virt_slot(m0.y & 0x07ffffffu)];
+    Texture2D<float4> specTex   = ResourceDescriptorHeap[resolve_virt_slot(m1.x & 0x07ffffffu)];
+    Texture2D<float4> normTex   = ResourceDescriptorHeap[resolve_virt_slot(m1.y & 0x07ffffffu)];
 
     SamplerState samp66 = SamplerDescriptorHeap[66];
     SamplerState samp67 = SamplerDescriptorHeap[67];
@@ -408,7 +408,7 @@ PSOutput main(PSInput input)
         float slice = round(trunc(sliceIdx));
         float2 duv = detUV * (cbC212.yz * input.tc9);
 
-        Texture2DArray<float4> detTex = ResourceDescriptorHeap[min(m0.w & 0x07ffffffu, VIEW_TITLE_LIMIT)];
+        Texture2DArray<float4> detTex = ResourceDescriptorHeap[resolve_virt_slot(m0.w & 0x07ffffffu)];
         float3 detS;
         if (cbC224.z != 0.0f)
         {
