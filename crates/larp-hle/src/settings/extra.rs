@@ -21,6 +21,8 @@ pub(super) enum Store {
     Controls,
     /// `dlssnr-amd.ini` beside `kgnr.dll` (`LARP_NR`, DLSS 5 Neural Rendering).
     NrIni,
+    /// `settings.ini` (`[picture]`), e.g. `heat_haze` (`W8E-3`).
+    SettingsIni,
 }
 
 /// A row the layer takes at its next start.
@@ -186,6 +188,12 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("0.65", "65% (Fastest)"), ("0.75", "75% (Balanced)"), ("0.85", "85% (Sharp)"), ("1.00", "100% (Full)")],
         first: None,
     },
+    Start {
+        key: "heat_haze",
+        store: Store::SettingsIni,
+        values: ON_OFF,
+        first: Some("LARP_HEAT_HAZE"),
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -257,10 +265,15 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     if o.key == "nr_enabled" {
         return usize::from(!larp_gpu::nr::live_enabled());
     }
+    if o.key == "heat_haze" {
+        let kept = s.heat_haze_env.or(s.heat_haze_wanted).unwrap_or(true);
+        return usize::from(!kept);
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
         Store::NrIni => nr_ini_value(o.key),
+        Store::SettingsIni => None,
     }
     .or_else(|| {
         if !super::sync::enabled() {
@@ -308,6 +321,13 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+/// Whether a `STARTS` row has a change waiting for the next start.
+pub(super) fn pending(s: &State, i: usize) -> bool {
+    STARTS[i].key == "heat_haze"
+        && !fixed(i)
+        && s.heat_haze_wanted.unwrap_or(true) != s.heat_haze_running
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
@@ -315,6 +335,24 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     if o.key == "nr_enabled" {
         larp_gpu::nr::set_live_enabled(value == "1");
         s.sync.record(o.key, value);
+        return;
+    }
+    if o.store == Store::SettingsIni && o.key == "heat_haze" {
+        let kept = value == "1";
+        let ini_val = if kept { "on" } else { "off" };
+        s.heat_haze_wanted = Some(kept);
+        s.file.set("heat_haze", ini_val, larp_game::settings::Page::Picture);
+        s.sync.record("heat_haze", ini_val);
+        larp_gpu::ask_heat_haze(kept);
+        let saved = if !s.writable {
+            format!("not written to {}: it did not read at the start", s.path.display())
+        } else {
+            match super::save(&s.path, &s.file.text()) {
+                Ok(()) => format!("written to {}", s.path.display()),
+                Err(e) => format!("not written to {} ({e})", s.path.display()),
+            }
+        };
+        println!("settings       menu: heat_haze at the next start -> {ini_val}; {saved}");
         return;
     }
     match o.store {
@@ -335,6 +373,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             s.sync.record(o.key, value);
             return;
         }
+        Store::SettingsIni => return,
     }
     s.sync.record(o.key, value);
     if o.key == "overlay_theme" {
