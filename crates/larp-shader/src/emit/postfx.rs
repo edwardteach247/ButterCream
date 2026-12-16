@@ -515,20 +515,31 @@ fn heat_haze_patch(native: &NativeProgram) -> Option<(usize, u32)> {
     early_composite_heat_haze_branch(native).or_else(|| scattering_heat_haze_guard(native))
 }
 
-/// Whether a code rule by hash applies to `native` on this host
-/// ([`super::by_hash`]): such a program is left as it is, as the rule is
-/// keyed by the code as stored, which a strip would change.
-fn ruled(native: &NativeProgram) -> bool {
-    super::by_hash::code_rules(&native.code).next().is_some()
+/// Both cache selection and translation must agree on which strips may
+/// change the stored code (`03-gimzzy 06f7042e`, `W8D-5`): the vignette rule
+/// touches a single comparison, disjoint from the six gradient multiplies in a
+/// composite pixel shader.
+fn allowed(native: &NativeProgram, asked: Strips) -> Strips {
+    let mut rules = super::by_hash::code_rules(&native.code).peekable();
+    if rules.peek().is_none() {
+        return asked;
+    }
+    Strips {
+        gradient: asked.gradient
+            && native.stage == HwStage::Ps
+            && super::by_hash::only_no_vignette(rules),
+        ..Strips::default()
+    }
 }
 
 /// Every word `strips` changes in `native`: byte offset and replacement.
 /// All are found in the program as it was.
 fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
     let mut out = Vec::new();
-    if !strips.any() || ruled(native) {
+    if !strips.any() {
         return out;
     }
+    let strips = allowed(native, strips);
     if strips.vignette && !super::by_hash::no_vignette_tint_only() {
         out.extend(vignette_branch(native));
     }
@@ -547,6 +558,13 @@ fn patches(native: &NativeProgram, strips: Strips) -> Vec<(usize, u32)> {
 /// Patches `native` with what [`with_postfx_strips`] asks.
 pub(super) fn apply(native: &mut NativeProgram) {
     let found = patches(native, STRIPS.get());
+    // A successful gradient match changes the hash. Apply the vignette
+    // comparison first, while the original code still identifies it.
+    if !found.is_empty()
+        && super::by_hash::only_no_vignette(super::by_hash::code_rules(&native.code))
+    {
+        super::by_hash::replace_code(&mut native.code);
+    }
     for &(at, word) in &found {
         native.code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
@@ -592,22 +610,20 @@ pub fn postfx_strips_for(container: &[u8], asked: Strips) -> Strips {
     let Ok(programs) = crate::native_programs(dxil.data) else {
         return none;
     };
-    // (a program a code rule applies to is left as it is: [`patches`])
-    let has =
-        |find: &dyn Fn(&NativeProgram) -> bool| programs.iter().filter(|p| !ruled(p)).any(find);
-    Strips {
-        vignette: asked.vignette
+    let mut found = none;
+    for p in &programs {
+        let can = allowed(p, asked);
+        found.vignette |= can.vignette
             && !super::by_hash::no_vignette_tint_only()
             && composite
-            && has(&|p| vignette_branch(p).is_some()),
-        gradient: asked.gradient
-            && has(&|p| {
-                composite && find_postfx_gradient_muls(p).is_some()
-                    || grid && find_grid_gradient_muls(p).is_some()
-            }),
-        dof: dof && has(&|p| !dof_clamps(p).is_empty()),
-        heat_haze: heat_haze && has(&|p| heat_haze_patch(p).is_some()),
+            && vignette_branch(p).is_some();
+        found.gradient |= can.gradient
+            && (composite && find_postfx_gradient_muls(p).is_some()
+                || grid && find_grid_gradient_muls(p).is_some());
+        found.dof |= can.dof && dof && !dof_clamps(p).is_empty();
+        found.heat_haze |= can.heat_haze && heat_haze && heat_haze_patch(p).is_some();
     }
+    found
 }
 
 #[cfg(test)]

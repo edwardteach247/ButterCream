@@ -323,7 +323,20 @@ pub(super) fn opt_passes_of(h: u64) -> Option<u32> {
 const S_NOP: u32 = 0xBF80_0000;
 
 /// `LARP_NO_VIGNETTE=1`: opt-in entries leaving out the title's vignette.
-const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+static NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+
+/// `LARP_GONE_ALL=1` (`Mangrove c9bf210`, `W8D-5`): opt-in per-program keyed switch
+/// applying `ir::with_gone(true)` to Wave64-on-Wave32 compute shaders (fixes hangs like
+/// `9662515112a3f961` without invalidating non-CS/Wave32 shader cache entries).
+pub(super) fn gone_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_GONE_ALL").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        )
+    })
+}
 
 /// `LARP_NO_VIGNETTE` mode (V9): `0` = off, `1` = full vignette strip,
 /// `2` (`"tint"`) = edge darkening only (preserves focus-mode radial color).
@@ -365,6 +378,13 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| ultra_gi || !is_ultra_gi_temporal_resolve(r.len, r.fnv))
         .filter(move |r| r.len == len && r.fnv == fnv)
+}
+
+/// The composite's vignette comparison can coexist with the screen gradient
+/// (`03-gimzzy 06f7042e`, `W8D-5`): require the exact table entry and no second rule.
+pub(super) fn only_no_vignette(mut rules: impl Iterator<Item = &'static Code>) -> bool {
+    matches!((rules.next(), rules.next()), (Some(rule), None)
+        if NO_VIGNETTE.iter().any(|entry| std::ptr::eq(entry, rule)))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -924,6 +944,12 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    } else if gone_all()
+        && super::host_uses_wave32()
+        && program.as_ref().is_none_or(|p| p.stage == crate::HwStage::Cs && p.wave64)
+    {
+        f.u64(10);
         any = true;
     }
     // (tag 7)

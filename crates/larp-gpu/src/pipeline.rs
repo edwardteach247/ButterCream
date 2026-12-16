@@ -325,6 +325,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Only standalone mesh translations exceeding the 32 KiB D3D12 mesh output budget
+    /// (`37-legend fc9bb4c`, `W8D-5`).
+    pub(crate) link_mesh: bool,
     /// Cached binding plan, computed once on demand when a host pipeline is actually kept.
     plan: OnceLock<Arc<host::Plan>>,
 }
@@ -720,6 +723,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        link_mesh: false,
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -798,6 +802,14 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
+    let link_mesh = host.stage == HwStage::Ms
+        && match larp_shader::emit::mesh_link::needs_link(&host.dxil) {
+            Ok(over) => over,
+            Err(error) => {
+                tracing::warn!(%error, "cannot inspect mesh declaration");
+                false
+            }
+        };
     Translated {
         host,
         dxil: crate::memman::Spillable::empty(),
@@ -807,6 +819,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         stores_images,
         threads,
         replaced: false,
+        link_mesh,
         plan: OnceLock::new(),
     }
 }

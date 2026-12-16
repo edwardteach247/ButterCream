@@ -389,6 +389,47 @@ pub(crate) fn host_shader_quad_unpromoted_cached(
     translation(container, "shader-quad-mask-lean.dxil", translate)
 }
 
+/// Mesh-linked pixel consumer variant (`37-legend fc9bb4c`, `W8D-5`): strips unused
+/// generic pixel inputs so an oversized mesh producer fits under 32 KiB.
+pub(crate) fn linked_pixel(container: &[u8], quad: bool) -> Result<HostShader, String> {
+    let name = if quad { "mesh-pixel-quad.dxil" } else { "mesh-pixel.dxil" };
+    translation(container, name, |c| {
+        larp_shader::emit::mesh_link::pixel(c, quad).map_err(|e| e.to_string())
+    })
+    .map(|(s, _)| s)
+}
+
+fn mesh_rules(rules: &[u8; 32], pixel: Option<&[u8]>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(rules);
+    hash.update(&[u8::from(pixel.is_some())]);
+    if let Some(ps) = pixel {
+        hash.update(ps);
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Mesh-linked producer variant (`37-legend fc9bb4c`, `W8D-5`): prunes unconsumed
+/// vertex outputs against the exact linked pixel consumer (or depth-only when `None`).
+pub(crate) fn linked_mesh(container: &[u8], pixel: Option<&[u8]>) -> Result<HostShader, String> {
+    let translate =
+        |c: &[u8]| larp_shader::emit::mesh_link::mesh(c, pixel).map_err(|e| e.to_string());
+    let Some(cache) = CACHE.get() else {
+        return translate(container);
+    };
+    cached(
+        cache,
+        "mesh-linked.dxil",
+        build(),
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::differs_by_diagnostics(container),
+        &mesh_rules(&larp_shader::emit::rules_for(container), pixel),
+        container,
+        translate,
+    )
+    .map(|(s, _)| s)
+}
+
 /// Uncached translation of a console shader container with assumed root-constant
 /// user-data dwords (`Whiskey` `LARP_SHADER_SPECIALIZE`), returning the host
 /// shader, number of assumed reads folded, and branch-gating flag reports.

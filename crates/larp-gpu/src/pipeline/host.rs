@@ -20,6 +20,56 @@ pub(crate) use fixed_list::FixedList;
 use super::{Shader, Translated};
 use crate::host::host;
 
+/// The root signature and stage plans use the original translations (`37-legend fc9bb4c`,
+/// `W8D-5`). A linked translation must agree on every host-visible field except DXIL.
+fn linked_code(
+    original: &Translated,
+    mut linked: larp_shader::emit::HostShader,
+) -> Result<Vec<u8>, String> {
+    let code = std::mem::replace(&mut linked.dxil, original.host.dxil.clone());
+    if linked != original.host {
+        return Err("linked stage changed its host contract".into());
+    }
+    Ok(code)
+}
+
+struct MeshCode {
+    mesh: Vec<u8>,
+    pixel: Option<Vec<u8>>,
+}
+
+fn mesh_code(
+    first: &Shader,
+    ms: &Translated,
+    pixel: Option<&Arc<Shader>>,
+    quad: bool,
+) -> Result<MeshCode, String> {
+    let pixel = if let Some(ps) = pixel {
+        let t = if quad {
+            ps.quad_translated()
+        } else {
+            ps.translated()
+        }
+        .ok_or("missing pixel translation")?;
+        if t.replaced {
+            return Err("pixel replacement has an independent interface".into());
+        }
+        let ps_container = ps.container.get(crate::memman::Kind::Container);
+        Some(linked_code(
+            t,
+            crate::shader_cache::linked_pixel(&ps_container, quad)?,
+        )?)
+    } else {
+        None
+    };
+    let ms_container = first.container.get(crate::memman::Kind::Container);
+    let linked = crate::shader_cache::linked_mesh(&ms_container, pixel.as_deref())?;
+    Ok(MeshCode {
+        mesh: linked_code(ms, linked)?,
+        pixel,
+    })
+}
+
 /// Interns an input-layout semantic name (`POSITION`, `TEXCOORD`, etc.) into a
 /// process-lifetime `&'static CStr`, avoiding ~450,000 duplicate `CString` heap
 /// allocations across the title's ~84,000 graphics pipelines.
@@ -1946,37 +1996,66 @@ impl HostPipeline {
         } else {
             D3D12_PIPELINE_STATE_FLAG_NONE
         };
-        if mesh.is_some() {
-            // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
-                super::blobs::name(
-                    "mesh triangles",
-                    &root_blob,
-                    &[code_bytes(&code(0)), code_bytes(&code(1))],
-                    state,
-                )
-            });
-            if !warming || !super::blobs::has_blob_on_disk(&name) {
-                super::blobs::label(format!("{shaders:?}"));
-            }
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let made = shadow_pipeline(&name, depth_bias.is_some(), || {
-                mesh_pipeline(
-                    &host.device,
-                    &root,
-                    code(0),
-                    code(1),
-                    g,
-                    raster,
-                    flags,
-                    sample_mask,
-                    depth_bounds,
-                    &name,
-                    cache,
-                )
-            });
+        if let Some(first) = mesh {
+            let ms = first.translated()?;
+            let linked = if ms.link_mesh && !ms.replaced {
+                match mesh_code(first, ms, find("pixel"), quad) {
+                    Ok(pair) => Some(pair),
+                    Err(error) => {
+                        tracing::warn!(%error, ?shaders, "mesh link failed, retaining original stages");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let create = |pair: Option<&MeshCode>| {
+                let mesh_bytes = pair.map_or_else(|| code_bytes(&code(0)), |p| &p.mesh[..]);
+                let pixel_bytes = pair
+                    .and_then(|p| p.pixel.as_deref())
+                    .unwrap_or_else(|| code_bytes(&code(1)));
+                // "triangles": the stream names its topology (`mesh_pipeline`).
+                let name = g.with_described_raster(raster, quad, depth_bias.is_some(), |state| {
+                    super::blobs::name("mesh triangles", &root_blob, &[mesh_bytes, pixel_bytes], state)
+                });
+                if !warming || !super::blobs::has_blob_on_disk(&name) {
+                    super::blobs::label(format!("{shaders:?}"));
+                }
+                let to_bc = |b: &[u8]| {
+                    if b.is_empty() {
+                        D3D12_SHADER_BYTECODE::default()
+                    } else {
+                        D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: b.as_ptr().cast(),
+                            BytecodeLength: b.len(),
+                        }
+                    }
+                };
+                tracing::trace!(?shaders, "host pipeline: creating");
+                shadow_pipeline(&name, depth_bias.is_some(), || {
+                    mesh_pipeline(
+                        &host.device,
+                        &root,
+                        to_bc(mesh_bytes),
+                        to_bc(pixel_bytes),
+                        g,
+                        raster,
+                        flags,
+                        sample_mask,
+                        depth_bounds,
+                        &name,
+                        cache,
+                    )
+                })
+            };
+            let made = match create(linked.as_ref()) {
+                Err(e) if linked.is_some() && !super::blobs::passed_over() => {
+                    tracing::warn!(error = %e, ?shaders, "linked mesh pipeline refused, retrying original stages");
+                    host.log_messages();
+                    create(None)
+                }
+                result => result,
+            };
             let (pso, shared) = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
