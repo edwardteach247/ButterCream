@@ -1839,7 +1839,22 @@ fn lower_with_ieee<'a>(
     } else {
         Vec::new()
     };
-    let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
+    // V3-5.5: cap direct root constants/views to the unified global root-signature
+    // capacity per stage so `LARP_DIRECT_CBV=1` / `LARP_DIRECT_ALONE=1` never kicks
+    // shaders off `GlobalCompute` (6 slots) or `GlobalGfx` (PS: 3 slots, VS/MS/GS: 0).
+    let stage_cap = if global_root_sig_enabled() {
+        match parts.native.stage {
+            HwStage::Cs => 6usize,
+            HwStage::Ps if global_gfx_rs_enabled() => 3usize,
+            _ if global_gfx_rs_enabled() => 0usize,
+            _ => usize::from(super::shader::MAX_DIRECT_SLOTS),
+        }
+    } else {
+        usize::from(super::shader::MAX_DIRECT_SLOTS)
+    };
+    let mut keep = candidates
+        .len()
+        .min(stage_cap.min(usize::from(super::shader::MAX_DIRECT_SLOTS)));
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
@@ -4930,22 +4945,114 @@ fn compute_in_loop_blocks(p: &Program) -> Vec<bool> {
 struct LinearTid {
     sx: u32,
     sy: u32,
+    sz: u32,
     off: u32,
+    /// Bitmask of proven bijective XOR bank-conflict swizzle bits on the low axis (`V3-5.6`).
+    xor_bijective_bits: u32,
+}
+
+/// Evaluates an upper bound on a small non-negative swizzle term derived ONLY from
+/// higher-dimension thread IDs (`tid_y`, `tid_z`) and constants (zero dependence on `tid_x`).
+fn eval_higher_dim_swizzle_bound(
+    v: Value,
+    tid_x: Value,
+    tid_y: Option<Value>,
+    tid_z: Option<Value>,
+    threads: [u32; 3],
+    defs: &HashMap<Value, &Inst>,
+    depth: u32,
+) -> Option<(u32, u32)> {
+    // Returns `(min_align_pow2, max_val)` where every possible value is a multiple of
+    // `min_align_pow2` (1 when unaligned) and `<= max_val`.
+    if v == tid_x {
+        return None;
+    }
+    if tid_y == Some(v) {
+        return Some((1, threads[1].saturating_sub(1)));
+    }
+    if tid_z == Some(v) {
+        return Some((1, threads[2].saturating_sub(1)));
+    }
+    if depth == 0 {
+        return None;
+    }
+    let inst = *defs.get(&v)?;
+    let Fields::Valu(val) = &inst.fields else {
+        return None;
+    };
+    if val.dpp.is_some() || val.sdwa.is_some() || val.clamp || val.omod != 0 {
+        return None;
+    }
+    let op_const = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(k) => Some(k),
+            _ => None,
+        }
+    };
+    let op_bound = |op: &Operand| -> Option<(u32, u32)> {
+        if let Some(k) = op_const(op) {
+            let align = if k == 0 { 1 << 16 } else { 1u32 << k.trailing_zeros().min(16) };
+            return Some((align, k));
+        }
+        if let Operand::Vector { reg, .. } = *op {
+            let src = inst.read(Reg::V(reg))?;
+            return eval_higher_dim_swizzle_bound(src, tid_x, tid_y, tid_z, threads, defs, depth - 1);
+        }
+        None
+    };
+    match (inst.name(), &val.src[..]) {
+        ("v_mov_b32", [a]) => op_bound(a),
+        ("v_and_b32", [a, b]) => {
+            if let Some(mask) = op_const(b) {
+                let (al, mx) = op_bound(a)?;
+                let al_m = if mask == 0 { 1 << 16 } else { 1u32 << mask.trailing_zeros().min(16) };
+                Some((al.max(al_m), mx.min(mask)))
+            } else if let Some(mask) = op_const(a) {
+                let (al, mx) = op_bound(b)?;
+                let al_m = if mask == 0 { 1 << 16 } else { 1u32 << mask.trailing_zeros().min(16) };
+                Some((al.max(al_m), mx.min(mask)))
+            } else {
+                None
+            }
+        }
+        ("v_lshrrev_b32", [sh, a]) => {
+            let s = op_const(sh)?;
+            if s >= 32 {
+                return None;
+            }
+            let (_, mx) = op_bound(a)?;
+            Some((1, mx >> s))
+        }
+        ("v_lshlrev_b32", [sh, a]) => {
+            let s = op_const(sh)?;
+            if s >= 16 {
+                return None;
+            }
+            let (al, mx) = op_bound(a)?;
+            Some((al.checked_shl(s)?, mx.checked_shl(s)?))
+        }
+        _ => None,
+    }
 }
 
 fn eval_tid_expr(
     v: Value,
     tid_x: Value,
     tid_y: Option<Value>,
+    tid_z: Option<Value>,
     threads: [u32; 3],
     defs: &HashMap<Value, &Inst>,
     depth: u32,
 ) -> Option<LinearTid> {
     if v == tid_x {
-        return Some(LinearTid { sx: 1, sy: 0, off: 0 });
+        return Some(LinearTid { sx: 1, sy: 0, sz: 0, off: 0, xor_bijective_bits: 0 });
     }
     if tid_y == Some(v) {
-        return Some(LinearTid { sx: 0, sy: 1, off: 0 });
+        return Some(LinearTid { sx: 0, sy: 1, sz: 0, off: 0, xor_bijective_bits: 0 });
+    }
+    if tid_z == Some(v) {
+        return Some(LinearTid { sx: 0, sy: 0, sz: 1, off: 0, xor_bijective_bits: 0 });
     }
     if depth == 0 {
         return None;
@@ -4959,52 +5066,97 @@ fn eval_tid_expr(
     }
     let eval_op = |op: &Operand| -> Option<LinearTid> {
         match *op {
-            Operand::Const(c) => crate::resource::inline(c).map(|off| LinearTid { sx: 0, sy: 0, off }),
-            Operand::Literal(off) => Some(LinearTid { sx: 0, sy: 0, off }),
+            Operand::Const(c) => crate::resource::inline(c).map(|off| LinearTid {
+                sx: 0,
+                sy: 0,
+                sz: 0,
+                off,
+                xor_bijective_bits: 0,
+            }),
+            Operand::Literal(off) => {
+                Some(LinearTid { sx: 0, sy: 0, sz: 0, off, xor_bijective_bits: 0 })
+            }
             Operand::Vector { reg, .. } => {
                 let src = inst.read(Reg::V(reg))?;
-                eval_tid_expr(src, tid_x, tid_y, threads, defs, depth - 1)
+                eval_tid_expr(src, tid_x, tid_y, tid_z, threads, defs, depth - 1)
             }
             _ => None,
         }
     };
+    let is_const = |x: LinearTid| x.sx == 0 && x.sy == 0 && x.sz == 0;
     let add_lin = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+        // Bijective XOR on `tid_x` composes cleanly with higher-dimension or constant offsets.
+        if (a.xor_bijective_bits != 0 && b.sx != 0) || (b.xor_bijective_bits != 0 && a.sx != 0) {
+            return None;
+        }
         Some(LinearTid {
             sx: a.sx.checked_add(b.sx)?,
             sy: a.sy.checked_add(b.sy)?,
+            sz: a.sz.checked_add(b.sz)?,
             off: a.off.checked_add(b.off)?,
+            xor_bijective_bits: a.xor_bijective_bits | b.xor_bijective_bits,
         })
     };
     let sub_lin = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
+        if a.xor_bijective_bits != 0 || b.xor_bijective_bits != 0 {
+            return None;
+        }
         Some(LinearTid {
             sx: a.sx.checked_sub(b.sx)?,
             sy: a.sy.checked_sub(b.sy)?,
+            sz: a.sz.checked_sub(b.sz)?,
             off: a.off.checked_sub(b.off)?,
+            xor_bijective_bits: 0,
         })
     };
     let scale_lin = |a: LinearTid, k: u32| -> Option<LinearTid> {
+        let xor_bits = if a.xor_bijective_bits == 0 {
+            0
+        } else if k.is_power_of_two() {
+            a.xor_bijective_bits.checked_mul(k)?
+        } else {
+            return None;
+        };
         Some(LinearTid {
             sx: a.sx.checked_mul(k)?,
             sy: a.sy.checked_mul(k)?,
+            sz: a.sz.checked_mul(k)?,
             off: a.off.checked_mul(k)?,
+            xor_bijective_bits: xor_bits,
         })
     };
     let or_disjoint = |a: LinearTid, b: LinearTid| -> Option<LinearTid> {
-        let is_const = |x: LinearTid| x.sx == 0 && x.sy == 0;
         let (var, cst) = if is_const(b) {
             (a, b.off)
         } else if is_const(a) {
             (b, a.off)
         } else {
-            if a.sy == 0 && b.sx == 0 && a.off == 0 && b.off == 0 && b.sy.is_power_of_two() {
-                let max_a = threads[0].checked_mul(a.sx)?;
-                if max_a <= b.sy {
+            // Pairwise bit-disjoint axis packing (2D/3D padded-row bit-split).
+            let max_span = |x: LinearTid| -> Option<u32> {
+                let mx = threads[0].saturating_sub(1).checked_mul(x.sx)?;
+                let my = threads[1].saturating_sub(1).checked_mul(x.sy)?;
+                let mz = threads[2].saturating_sub(1).checked_mul(x.sz)?;
+                mx.checked_add(my)?.checked_add(mz)?.checked_add(x.off)
+            };
+            let min_nonzero_stride = |x: LinearTid| -> Option<u32> {
+                [x.sx, x.sy, x.sz].into_iter().filter(|&s| s > 0).min()
+            };
+            if a.off == 0
+                && b.off == 0
+                && (a.sx == 0 || b.sx == 0)
+                && (a.sy == 0 || b.sy == 0)
+                && (a.sz == 0 || b.sz == 0)
+            {
+                if let Some(sb) = min_nonzero_stride(b)
+                    && sb.is_power_of_two()
+                    && max_span(a)? < sb
+                {
                     return add_lin(a, b);
                 }
-            }
-            if b.sy == 0 && a.sx == 0 && a.off == 0 && b.off == 0 && a.sy.is_power_of_two() {
-                let max_b = threads[0].checked_mul(b.sx)?;
-                if max_b <= a.sy {
+                if let Some(sa) = min_nonzero_stride(a)
+                    && sa.is_power_of_two()
+                    && max_span(b)? < sa
+                {
                     return add_lin(a, b);
                 }
             }
@@ -5014,11 +5166,61 @@ fn eval_tid_expr(
             return Some(var);
         }
         let align = cst.checked_add(1)?.next_power_of_two();
-        if var.sx % align == 0 && var.sy % align == 0 && var.off % align == 0 {
-            add_lin(var, LinearTid { sx: 0, sy: 0, off: cst })
+        if var.sx % align == 0
+            && var.sy % align == 0
+            && var.sz % align == 0
+            && var.off % align == 0
+            && var.xor_bijective_bits % align == 0
+        {
+            add_lin(
+                var,
+                LinearTid { sx: 0, sy: 0, sz: 0, off: cst, xor_bijective_bits: 0 },
+            )
         } else {
             None
         }
+    };
+    let xor_bijective = |a_op: &Operand, b_op: &Operand| -> Option<LinearTid> {
+        // Prove `((tid_x * sx) ^ swizzle)` is a bijection on `[0, threads[0] * sx)`
+        // for every fixed `(tid_y, tid_z)` when `threads[0]` and `sx` are powers of two.
+        let try_dir = |lin_op: &Operand, swiz_op: &Operand| -> Option<LinearTid> {
+            let lin = eval_op(lin_op)?;
+            if lin.sy != 0
+                || lin.sz != 0
+                || lin.off != 0
+                || lin.sx == 0
+                || !lin.sx.is_power_of_two()
+                || !threads[0].is_power_of_two()
+            {
+                return None;
+            }
+            let span = threads[0].checked_mul(lin.sx)?;
+            let (al, mx) = match *swiz_op {
+                Operand::Const(c) => {
+                    let k = crate::resource::inline(c)?;
+                    let a = if k == 0 { 1 << 16 } else { 1u32 << k.trailing_zeros().min(16) };
+                    (a, k)
+                }
+                Operand::Literal(k) => {
+                    let a = if k == 0 { 1 << 16 } else { 1u32 << k.trailing_zeros().min(16) };
+                    (a, k)
+                }
+                Operand::Vector { reg, .. } => {
+                    let src = inst.read(Reg::V(reg))?;
+                    eval_higher_dim_swizzle_bound(src, tid_x, tid_y, tid_z, threads, defs, depth - 1)?
+                }
+                _ => return None,
+            };
+            if al < lin.sx || mx >= span {
+                return None;
+            }
+            let mask_bits = span.saturating_sub(lin.sx);
+            Some(LinearTid {
+                xor_bijective_bits: lin.xor_bijective_bits | mask_bits,
+                ..lin
+            })
+        };
+        try_dir(a_op, b_op).or_else(|| try_dir(b_op, a_op))
     };
     match (inst.name(), &val.src[..]) {
         ("v_mov_b32", [a]) => eval_op(a),
@@ -5027,16 +5229,16 @@ fn eval_tid_expr(
         ("v_subrev_nc_u32" | "v_subrev_u32", [a, b]) => sub_lin(eval_op(b)?, eval_op(a)?),
         ("v_lshlrev_b32", [sh, a]) => {
             let s = eval_op(sh)?;
-            if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+            if !is_const(s) || s.off >= 16 {
                 return None;
             }
             scale_lin(eval_op(a)?, 1u32 << s.off)
         }
         ("v_mul_lo_u32" | "v_mul_u32_u24", [a, b]) => {
             let (la, lb) = (eval_op(a)?, eval_op(b)?);
-            if la.sx == 0 && la.sy == 0 {
+            if is_const(la) {
                 scale_lin(lb, la.off)
-            } else if lb.sx == 0 && lb.sy == 0 {
+            } else if is_const(lb) {
                 scale_lin(la, lb.off)
             } else {
                 None
@@ -5044,23 +5246,23 @@ fn eval_tid_expr(
         }
         ("v_lshl_add_u32", [a, sh, b]) => {
             let s = eval_op(sh)?;
-            if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+            if !is_const(s) || s.off >= 16 {
                 return None;
             }
             add_lin(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
         }
         ("v_lshl_or_b32", [a, sh, b]) => {
             let s = eval_op(sh)?;
-            if s.sx != 0 || s.sy != 0 || s.off >= 16 {
+            if !is_const(s) || s.off >= 16 {
                 return None;
             }
             or_disjoint(scale_lin(eval_op(a)?, 1u32 << s.off)?, eval_op(b)?)
         }
         ("v_mad_u32_u24", [a, b, c]) => {
             let (la, lb, lc) = (eval_op(a)?, eval_op(b)?, eval_op(c)?);
-            let prod = if la.sx == 0 && la.sy == 0 {
+            let prod = if is_const(la) {
                 scale_lin(lb, la.off)?
-            } else if lb.sx == 0 && lb.sy == 0 {
+            } else if is_const(lb) {
                 scale_lin(la, lb.off)?
             } else {
                 return None;
@@ -5068,8 +5270,54 @@ fn eval_tid_expr(
             add_lin(prod, lc)
         }
         ("v_or_b32", [a, b]) => or_disjoint(eval_op(a)?, eval_op(b)?),
+        ("v_xor_b32", [a, b]) => xor_bijective(a, b),
         _ => None,
     }
+}
+
+/// Proves 1D/2D/3D strict thread-index injectivity in `[0, 32768)` LDS bytes,
+/// returning `(block_bytes, slot_width, max_tid_off, partition_key)`.
+fn prove_nd_tid_disjoint(lin: LinearTid, threads: [u32; 3]) -> Option<(u32, u32, u32, u64)> {
+    let mut axes: [(u32, u32); 3] = [(0, 0); 3];
+    let mut n_axes = 0usize;
+    let dims = [(threads[0], lin.sx), (threads[1], lin.sy), (threads[2], lin.sz)];
+    for (dim, stride) in dims {
+        if dim > 1 {
+            if stride == 0 {
+                return None;
+            }
+            axes[n_axes] = (stride, dim);
+            n_axes += 1;
+        } else if stride != 0 {
+            // Dimension is 1 so `tid == 0` always, ignore non-zero stride cleanly.
+        }
+    }
+    if n_axes == 0 {
+        return None;
+    }
+    axes[..n_axes].sort_unstable_by_key(|&(stride, _)| stride);
+    let slot_width = axes[0].0;
+    let mut max_tid_off = 0u32;
+    for k in 0..n_axes {
+        let (stride, dim) = axes[k];
+        if k > 0 {
+            let prev_span = axes[k - 1].1.checked_mul(axes[k - 1].0)?;
+            if stride < prev_span {
+                return None;
+            }
+        }
+        max_tid_off = max_tid_off.checked_add((dim - 1).checked_mul(stride)?)?;
+    }
+    let block_bytes = axes[n_axes - 1].1.checked_mul(axes[n_axes - 1].0)?;
+    if block_bytes == 0 || block_bytes > 32_768 {
+        return None;
+    }
+    // Fold `(sx, sy, sz, xor_bijective_bits)` into a collision-free partition key.
+    let key = (u64::from(lin.sx) & 0xFFFF)
+        | ((u64::from(lin.sy) & 0xFFFF) << 16)
+        | ((u64::from(lin.sz) & 0xFFFF) << 32)
+        | ((u64::from(lin.xor_bijective_bits) & 0xFFFF) << 48);
+    Some((block_bytes, slot_width, max_tid_off, key))
 }
 
 fn ds_write_offset_spans(inst: &Inst) -> Option<[(u32, u32); 2]> {
@@ -5153,12 +5401,13 @@ pub(super) fn auto_own_barriers(
         return false;
     }
 
-    // Build Value -> &Inst map for lane-private `ds_write*` address proofs (1D or 2D groups).
-    let tid_x = (threads[2] == 1)
-        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1))
-        .flatten();
-    let tid_y = (threads[2] == 1 && threads[1] > 1)
+    // Build Value -> &Inst map for lane-private `ds_write*` address proofs (1D/2D/3D + XOR swizzle).
+    let tid_x = p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1);
+    let tid_y = (threads[1] > 1)
         .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(1)).map(|i| i.1))
+        .flatten();
+    let tid_z = (threads[2] > 1)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(2)).map(|i| i.1))
         .flatten();
     let mut defs: HashMap<Value, &Inst> = HashMap::new();
     if tid_x.is_some() {
@@ -5182,35 +5431,9 @@ pub(super) fn auto_own_barriers(
             return None;
         };
         let addr_val = inst.read(Reg::V(reg))?;
-        let lin = eval_tid_expr(addr_val, tx, tid_y, threads, &defs, 10)?;
+        let lin = eval_tid_expr(addr_val, tx, tid_y, tid_z, threads, &defs, 10)?;
         let spans = ds_write_offset_spans(inst)?;
-        // Prove strict disjointness across all `(tid_x, tid_y)` in the threadgroup within 32 KiB
-        // LDS (no 16-bit address wrap), keyed by `(sx, sy)` so every write in the same phase
-        // shares one universal partition of `[0, 32768)`.
-        let (block_bytes, slot_width, max_tid_off) = if threads[1] == 1 {
-            if lin.sy != 0 || lin.sx == 0 {
-                return None;
-            }
-            let bb = threads[0].checked_mul(lin.sx)?;
-            let mt = (threads[0] - 1).checked_mul(lin.sx)?;
-            (bb, lin.sx, mt)
-        } else {
-            let (w, h) = (threads[0], threads[1]);
-            if lin.sx > 0 && lin.sy >= w.checked_mul(lin.sx)? {
-                let bb = h.checked_mul(lin.sy)?;
-                let mt = (h - 1).checked_mul(lin.sy)?.checked_add((w - 1).checked_mul(lin.sx)?)?;
-                (bb, lin.sx, mt)
-            } else if lin.sy > 0 && lin.sx >= h.checked_mul(lin.sy)? {
-                let bb = w.checked_mul(lin.sx)?;
-                let mt = (w - 1).checked_mul(lin.sx)?.checked_add((h - 1).checked_mul(lin.sy)?)?;
-                (bb, lin.sy, mt)
-            } else {
-                return None;
-            }
-        };
-        if block_bytes == 0 || block_bytes > 32_768 {
-            return None;
-        }
+        let (block_bytes, slot_width, max_tid_off, key) = prove_nd_tid_disjoint(lin, threads)?;
         for (extra, width) in spans {
             if width == 0 {
                 continue;
@@ -5224,7 +5447,7 @@ pub(super) fn auto_own_barriers(
                 return None;
             }
         }
-        Some((u64::from(lin.sx) << 32) | u64::from(lin.sy))
+        Some(key)
     };
 
     let succ = |b: usize| -> Vec<usize> {
@@ -5774,13 +5997,17 @@ fn lds_left_out(
                 .collect()
         })
         .collect();
-    // Precompute proven cross-thread disjoint write/atomic footprints for write-burst batching.
+    // Precompute proven cross-thread disjoint write/atomic footprints for write-burst batching
+    // (1D/2D/3D + proven bijective XOR bank-conflict swizzle, `V3-5.6`).
     let group = threads.iter().product::<u32>();
-    let tid_x = (smart_writes && threads[2] == 1 && group > 0)
+    let tid_x = (smart_writes && group > 0)
         .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(0)).map(|i| i.1))
         .flatten();
-    let tid_y = (smart_writes && threads[2] == 1 && threads[1] > 1)
+    let tid_y = (smart_writes && threads[1] > 1)
         .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(1)).map(|i| i.1))
+        .flatten();
+    let tid_z = (smart_writes && threads[2] > 1)
+        .then(|| p.inputs.iter().find(|i| i.0 == Reg::V(2)).map(|i| i.1))
         .flatten();
     let mut vdefs: HashMap<Value, &Inst> = HashMap::new();
     if smart_writes && group > 0 {
@@ -5803,7 +6030,7 @@ fn lds_left_out(
             return None;
         };
         let addr_val = inst.read(Reg::V(reg))?;
-        let lin = eval_tid_expr(addr_val, tx, tid_y, threads, &vdefs, 10)?;
+        let lin = eval_tid_expr(addr_val, tx, tid_y, tid_z, threads, &vdefs, 10)?;
         let spans = ds_write_offset_spans(inst)?;
         let mut out = [WriteSlice {
             origin: SliceOrigin::Const,
@@ -5814,8 +6041,8 @@ fn lds_left_out(
             key_2d: 0,
         }; 2];
         let mut cnt = 0usize;
-        if threads[1] == 1 {
-            if lin.sy != 0 || lin.sx == 0 {
+        if threads[1] == 1 && threads[2] == 1 && lin.xor_bijective_bits == 0 {
+            if lin.sy != 0 || lin.sz != 0 || lin.sx == 0 {
                 return None;
             }
             let max_tid_off = (threads[0] - 1).checked_mul(lin.sx)?;
@@ -5839,22 +6066,8 @@ fn lds_left_out(
                 cnt += 1;
             }
         } else {
-            let (w, h) = (threads[0], threads[1]);
-            let (block_bytes, slot_width, max_tid_off) = if lin.sx > 0 && lin.sy >= w.checked_mul(lin.sx)? {
-                let bb = h.checked_mul(lin.sy)?;
-                let mt = (h - 1).checked_mul(lin.sy)?.checked_add((w - 1).checked_mul(lin.sx)?)?;
-                (bb, lin.sx, mt)
-            } else if lin.sy > 0 && lin.sx >= h.checked_mul(lin.sy)? {
-                let bb = w.checked_mul(lin.sx)?;
-                let mt = (w - 1).checked_mul(lin.sx)?.checked_add((h - 1).checked_mul(lin.sy)?)?;
-                (bb, lin.sy, mt)
-            } else {
-                return None;
-            };
-            if block_bytes == 0 || block_bytes > 32_768 {
-                return None;
-            }
-            let key_2d = (u64::from(lin.sx) << 32) | u64::from(lin.sy);
+            let (block_bytes, slot_width, max_tid_off, key_nd) =
+                prove_nd_tid_disjoint(lin, threads)?;
             for (extra, width) in spans {
                 if width == 0 {
                     continue;
@@ -5870,7 +6083,7 @@ fn lds_left_out(
                     hi,
                     stride: 0,
                     width,
-                    key_2d,
+                    key_2d: key_nd,
                 };
                 cnt += 1;
             }
@@ -5888,8 +6101,8 @@ fn lds_left_out(
             return None;
         };
         let addr_val = inst.read(Reg::V(reg))?;
-        let lin = eval_tid_expr(addr_val, rtn_val, None, [max_slots, 1, 1], &vdefs, 10)?;
-        if lin.sy != 0 || lin.sx == 0 {
+        let lin = eval_tid_expr(addr_val, rtn_val, None, None, [max_slots, 1, 1], &vdefs, 10)?;
+        if lin.sy != 0 || lin.sz != 0 || lin.sx == 0 || lin.xor_bijective_bits != 0 {
             return None;
         }
         let spans = ds_write_offset_spans(inst)?;
@@ -9095,6 +9308,9 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if self.mesh_plan.is_some_and(|plan| plan.block == b && plan.at_entry) {
+                self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
+            }
             let mut i = 0;
             self.float_mode = self.float_modes[b];
             while i < p.blocks[b].insts.len() {
@@ -9138,7 +9354,7 @@ impl<'a> Lower<'a> {
             }
             self.flush_active_exchanges();
             self.close_span();
-            if self.mesh_plan.is_some_and(|plan| plan.block == b) {
+            if self.mesh_plan.is_some_and(|plan| plan.block == b && !plan.at_entry) {
                 self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;

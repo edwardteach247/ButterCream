@@ -110,8 +110,11 @@ pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
 /// Where the counts are and where the call goes.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Plan {
-    /// IR block D: the request block's immediate dominator; the call goes at its exit.
+    /// IR block D where `SetMeshOutputCounts` is emitted.
     pub block: usize,
+    /// When `false` (default): emit at the exit of `block`; when `true`: emit at
+    /// the entry of `block` (post-loop exit dominating all exports, `V3-5.6`).
+    pub at_entry: bool,
     pub vertices: Value,
     pub primitives: Value,
 }
@@ -171,20 +174,60 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         v
     };
     let m0 = inst_at((a, ri)).read(Reg::S(M0)).ok_or(SHAPE)?;
-    let or = def.get(&moves(m0)).map(|&s| inst_at(s)).ok_or(SHAPE)?;
-    if or.name() != "s_or_b32" {
-        return Err(SHAPE);
-    }
-    let sides = [scalar_src(or, 0).ok_or(SHAPE)?, scalar_src(or, 1).ok_or(SHAPE)?].map(|w| moves(w));
+    let pack = def.get(&moves(m0)).map(|&s| inst_at(s)).ok_or(SHAPE)?;
+    let is_shift12 = |op: Option<&Operand>| {
+        matches!(op, Some(Operand::Const(140)) | Some(Operand::Literal(12)))
+    };
     let shifted = |v: Value| -> Option<Value> {
         let inst = def.get(&v).map(|&s| inst_at(s))?;
         let Fields::Sop { src, .. } = &inst.fields else { return None };
-        let by_12 = matches!(src.get(1), Some(Operand::Const(140)) | Some(Operand::Literal(12)));
-        (inst.name() == "s_lshl_b32" && by_12).then(|| scalar_src(inst, 0)).flatten().map(|w| moves(w))
+        (inst.name() == "s_lshl_b32" && is_shift12(src.get(1)))
+            .then(|| scalar_src(inst, 0))
+            .flatten()
+            .map(|w| moves(w))
     };
-    let (vertices, primitives) = match (shifted(sides[0]), shifted(sides[1])) {
-        (None, Some(pr)) => (sides[0], pr),
-        (Some(pr), None) => (sides[1], pr),
+    let unwrap_low12 = |v: Value| -> Value {
+        if let Some(inst) = def.get(&v).map(|&s| inst_at(s))
+            && inst.name() == "s_and_b32"
+            && let Fields::Sop { src, .. } = &inst.fields
+        {
+            let is_mask = |op: Option<&Operand>| {
+                matches!(op, Some(Operand::Literal(0xFFF | 0x3FF | 0x7FF | 0xFF)))
+            };
+            if is_mask(src.get(1))
+                && let Some(inner) = scalar_src(inst, 0)
+            {
+                return moves(inner);
+            }
+            if is_mask(src.get(0))
+                && let Some(inner) = scalar_src(inst, 1)
+            {
+                return moves(inner);
+            }
+        }
+        v
+    };
+    let (vertices, primitives) = match pack.name() {
+        "s_or_b32" | "s_add_u32" | "s_add_i32" => {
+            let sides = [scalar_src(pack, 0).ok_or(SHAPE)?, scalar_src(pack, 1).ok_or(SHAPE)?]
+                .map(|w| moves(w));
+            match (shifted(sides[0]), shifted(sides[1])) {
+                (None, Some(pr)) => (unwrap_low12(sides[0]), pr),
+                (Some(pr), None) => (unwrap_low12(sides[1]), pr),
+                _ => return Err(SHAPE),
+            }
+        }
+        "s_lshl_or_b32" | "s_lshl_add_u32" => {
+            let Fields::Sop { src, .. } = &pack.fields else {
+                return Err(SHAPE);
+            };
+            if !is_shift12(src.get(1)) {
+                return Err(SHAPE);
+            }
+            let pr = moves(scalar_src(pack, 0).ok_or(SHAPE)?);
+            let vr = unwrap_low12(moves(scalar_src(pack, 2).ok_or(SHAPE)?));
+            (vr, pr)
+        }
         _ => return Err(SHAPE),
     };
     // V and P: made outside the request block (not by its instructions, not by its joins)
@@ -227,41 +270,75 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
         }
         false
     };
+    let ends = |b: usize| matches!(p.blocks[b].exit, Exit::End | Exit::Indirect);
     let mut d = idom[a];
     if d == usize::MAX || d == a {
         return Err("request in the entry");
     }
-    // Wave E.1: if `idom[a]` lies inside a loop (455 dynamic mesh shaders), walk
-    // up the dominator tree to the lowest non-loop ancestor where both `vertices`
-    // and `primitives` are already computed (`def_block` dominates `d`) and every
-    // export/exit still lies behind `d`.
+    // Wave E.1 + V3-5.6: if `idom[a]` lies inside a loop, first try walking up the
+    // dominator tree to the lowest non-loop ancestor where `vertices` and `primitives`
+    // are already defined. If the counts are computed inside the loop, fall back to
+    // the earliest post-loop non-loop exit `e` dominating all export blocks (`at_entry = true`).
+    let mut escaped_up = true;
     while in_loop(d) {
         if d == 0 {
-            return Err("in a loop");
+            escaped_up = false;
+            break;
         }
         let parent = idom[d];
         if parent == usize::MAX || parent == d {
-            return Err("in a loop");
+            escaped_up = false;
+            break;
         }
         d = parent;
         for v in [vertices, primitives] {
             if let Some(db) = def_block_of(v)
                 && !dominates(db, d)
             {
-                return Err("in a loop");
+                escaped_up = false;
+                break;
             }
         }
+        if !escaped_up {
+            break;
+        }
     }
-    // every block reached from the entry without passing D
-    let without_d = reached(p, 0, d);
-    if export_blocks.contains(&d) || export_blocks.iter().any(|&e| without_d[e]) {
-        return Err("export not behind");
+    if escaped_up {
+        // every block reached from the entry without passing D
+        let without_d = reached(p, 0, d);
+        if export_blocks.contains(&d) || export_blocks.iter().any(|&e| without_d[e]) {
+            return Err("export not behind");
+        }
+        if d != 0 && (0..p.blocks.len()).any(|b| without_d[b] && ends(b)) {
+            return Err("not every lane");
+        }
+        return Ok(Plan { block: d, at_entry: false, vertices, primitives });
     }
-    let ends = |b: usize| matches!(p.blocks[b].exit, Exit::End | Exit::Indirect);
-    if d != 0 && (0..p.blocks.len()).any(|b| without_d[b] && ends(b)) {
-        return Err("not every lane");
+    // V3-5.6 post-loop exit placement: find the earliest non-loop block `e` in RPO
+    // where `vertices` & `primitives` dominate `e`, every export block lies at or
+    // after `e` (`!without_e[eb]`), and no thread can exit before reaching `e`.
+    if !export_blocks.is_empty() {
+        for &e in &order {
+            if in_loop(e) {
+                continue;
+            }
+            let counts_dom = [vertices, primitives]
+                .into_iter()
+                .all(|v| def_block_of(v).is_none_or(|db| dominates(db, e)));
+            if !counts_dom {
+                continue;
+            }
+            let without_e = reached(p, 0, e);
+            if export_blocks.iter().any(|&eb| without_e[eb]) {
+                continue;
+            }
+            if e != 0 && (0..p.blocks.len()).any(|b| without_e[b] && ends(b)) {
+                continue;
+            }
+            return Ok(Plan { block: e, at_entry: true, vertices, primitives });
+        }
     }
-    Ok(Plan { block: d, vertices, primitives })
+    Err("in a loop")
 }
 
 /// The blocks reached from `from` without entering `avoid` (`from` itself

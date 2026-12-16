@@ -1396,6 +1396,75 @@ pub fn emit(
     r
 }
 
+/// V3-5.6: automatically attempt `lane_pairs` for low-pressure wave64 compute shaders
+/// on wave32 hosts (NVIDIA/RDNA) when `threads[0] >= 64`, `total % 64 == 0`,
+/// `vgprs <= 48`, and cross-lane ops justify pairing (`LARP_AUTO_LANE_PAIRS`, default ON).
+pub fn auto_lane_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_AUTO_LANE_PAIRS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
+fn should_auto_lane_pairs(native: &NativeProgram, p: &ir::Program) -> bool {
+    if !auto_lane_pairs() {
+        return false;
+    }
+    let crate::native::StageIo::Cs(cs) = &native.io else {
+        return false;
+    };
+    let total = cs.threads.iter().copied().fold(1u32, u32::saturating_mul);
+    if cs.threads[0] < 64 || total == 0 || !total.is_multiple_of(64) {
+        return false;
+    }
+    let lds = cs.lds_bytes();
+    if lds > 16 * 1024 {
+        return false;
+    }
+    let mut max_vgpr = 0u16;
+    for &(r, _) in &p.inputs {
+        if let crate::ir::Reg::V(v) = r {
+            max_vgpr = max_vgpr.max(u16::from(v) + 1);
+        }
+    }
+    let mut cross_lane_ops = 0u32;
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            for &(r, _) in &inst.writes {
+                if let crate::ir::Reg::V(v) = r {
+                    max_vgpr = max_vgpr.max(u16::from(v) + 1);
+                }
+            }
+            let name = inst.name();
+            let is_dpp = matches!(&inst.fields, crate::gfx10::Fields::Valu(v) if v.dpp.is_some());
+            if is_dpp
+                || matches!(
+                    name,
+                    "ds_bpermute_b32"
+                        | "ds_permute_b32"
+                        | "ds_swizzle_b32"
+                        | "v_readlane_b32"
+                        | "v_readfirstlane_b32"
+                        | "v_writelane_b32"
+                        | "v_mbcnt_lo_u32_b32"
+                        | "v_mbcnt_hi_u32_b32"
+                        | "s_bcnt1_i32_b64"
+                        | "s_ff1_i32_b64"
+                        | "s_flbit_i32_b64"
+                )
+            {
+                cross_lane_ops = cross_lane_ops.saturating_add(1);
+            }
+        }
+    }
+    if max_vgpr > 48 {
+        return false;
+    }
+    (cross_lane_ops >= 2 && lds <= 16 * 1024) || (cross_lane_ops >= 1 && lds == 0)
+}
+
 /// [`emit`]: the forms tried.
 fn emit_forms(
     c: &Container,
@@ -1576,10 +1645,13 @@ fn emit_forms(
         || wave_whole == Some(by_hash::WaveWhole::Exchange);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // A program named in [`by_hash`] (or `LARP_WAVE_WHOLE=listed`): as the console runs it,
-        // two console lanes to a host thread ([`lane_pairs`]).
+        // A program named in [`by_hash`], `LARP_WAVE_WHOLE=listed`, or eligible under
+        // `V3-5.6` `LARP_AUTO_LANE_PAIRS`: two console lanes to a host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs)
             || wave_whole == Some(by_hash::WaveWhole::LanePairs)
+            || (by_hash::rule(c).is_none()
+                && wave_whole.is_none()
+                && should_auto_lane_pairs(native, p))
         {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {

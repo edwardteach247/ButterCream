@@ -998,11 +998,223 @@ impl Module {
             }
         }
 
+        // Step 3b (`V3-5.6`): DXIL Symbolic LDS Alias Proof.
+        // For any remaining pure-TGSM barrier (`mode & !(BARRIER_SYNC | BARRIER_TGSM) == 0`)
+        // inside a uniform block whose prior boundary is either entry/covered-by-barrier
+        // and whose trailing boundary is either a subsequent barrier or `Term::Ret`, strip
+        // the barrier when EVERY LDS access in the before/after slices is proven either
+        // disjoint `ConstRange` or same-`(global, tid_axis, stride)` `TidPrivate` (zero
+        // cross-thread RAW/WAR/WAW hazards).
+        let threads = ctx.threads.unwrap_or([1, 1, 1]);
+        for &b in &tree.order {
+            if unif.block_div_group[b] {
+                continue;
+            }
+            let body = self.blocks[b].body.clone();
+            let bar_positions: Vec<usize> = body
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, &id)| {
+                    (!removed[id as usize] && self.barrier_mode(id).is_some()).then_some(pos)
+                })
+                .collect();
+            if bar_positions.is_empty() {
+                continue;
+            }
+            let entry_covered =
+                b == 0 || (avail_in[b] & (BARRIER_SYNC | BARRIER_TGSM)) == (BARRIER_SYNC | BARRIER_TGSM);
+            let exit_ret = matches!(self.blocks[b].term, Some(Term::Ret));
+            for (bi, &pos) in bar_positions.iter().enumerate() {
+                let bar_id = body[pos];
+                let Some(mode) = self.barrier_mode(bar_id) else {
+                    continue;
+                };
+                if mode & !(BARRIER_SYNC | BARRIER_TGSM) != 0 {
+                    continue;
+                }
+                let start = if bi == 0 {
+                    if !entry_covered {
+                        continue;
+                    }
+                    0
+                } else {
+                    bar_positions[bi - 1] + 1
+                };
+                let end = if bi + 1 < bar_positions.len() {
+                    bar_positions[bi + 1]
+                } else if exit_ret {
+                    body.len()
+                } else {
+                    continue;
+                };
+                let collect_slice = |slice: &[u32]| -> Option<Vec<(bool, LdsSymSlice)>> {
+                    let mut out = Vec::new();
+                    for &id in slice {
+                        if removed[id as usize] {
+                            continue;
+                        }
+                        let eff = self.inst_mem_effect(id, &effects);
+                        if eff.atomic || eff.rov || eff.other_write || eff.uav_read || eff.uav_write {
+                            return None;
+                        }
+                        if eff.lds_read || eff.lds_write {
+                            let (is_write, sym) = self.classify_lds_access(id, threads)?;
+                            if matches!(sym, LdsSymSlice::Unknown) {
+                                return None;
+                            }
+                            out.push((is_write, sym));
+                        }
+                    }
+                    Some(out)
+                };
+                let (Some(before), Some(after)) =
+                    (collect_slice(&body[start..pos]), collect_slice(&body[pos + 1..end]))
+                else {
+                    continue;
+                };
+                let has_hazard = before.iter().any(|&(bw, ba)| {
+                    after.iter().any(|&(aw, aa)| {
+                        (bw || aw) && lds_slices_may_conflict_cross_thread(ba, aa, threads)
+                    })
+                });
+                if !has_hazard {
+                    removed[bar_id as usize] = true;
+                    changed = true;
+                }
+            }
+        }
+
         if changed {
             let repl = vec![None; self.insts.len()];
             self.apply_rewrites(&repl, &removed);
         }
         changed
+    }
+
+    /// Classifies an LDS `Load`/`Store` into a symbolic cross-thread slice (`V3-5.6`).
+    fn classify_lds_access(&self, inst_id: u32, threads: [u32; 3]) -> Option<(bool, LdsSymSlice)> {
+        let (is_write, ptr) = match self.insts[inst_id as usize].op {
+            Op::Load(p) => (false, p),
+            Op::Store(p, _) => (true, p),
+            _ => return None,
+        };
+        let V::Inst(gep_id) = ptr else {
+            return Some((is_write, LdsSymSlice::Unknown));
+        };
+        let Op::Gep(_, base, ref indices) = self.insts[gep_id as usize].op else {
+            return Some((is_write, LdsSymSlice::Unknown));
+        };
+        let Some(global) = self.base_global(base) else {
+            return Some((is_write, LdsSymSlice::Unknown));
+        };
+        let Some(&idx) = indices.last() else {
+            return Some((is_write, LdsSymSlice::Unknown));
+        };
+        if let Some((_, k)) = self.int_k(idx) {
+            return Some((
+                is_write,
+                LdsSymSlice::ConstRange { global, base: k as u32, len: 1 },
+            ));
+        }
+        if let Some((tid_axis, stride, off)) = self.eval_dxil_tid_affine(idx, threads, 6)
+            && stride >= 1
+        {
+            return Some((
+                is_write,
+                LdsSymSlice::TidPrivate { global, tid_axis, stride, off },
+            ));
+        }
+        Some((is_write, LdsSymSlice::Unknown))
+    }
+
+    /// Matches affine thread-private DXIL indices `tid * stride + off` (`stride >= 1`,
+    /// `0 <= off < stride`), supporting `threadIdInGroup.i32(0/1/2)` and
+    /// `flattenedThreadIdInGroup.i32()`.
+    fn eval_dxil_tid_affine(
+        &self,
+        v: V,
+        threads: [u32; 3],
+        depth: u32,
+    ) -> Option<(u8, u32, u32)> {
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(id) = v else {
+            return None;
+        };
+        match &self.insts[id as usize].op {
+            Op::Call(f, args) => {
+                let name = self.dx_name(*f);
+                if name == "flattenedThreadIdInGroup.i32" {
+                    return Some((3, 1, 0));
+                }
+                if name == "threadIdInGroup.i32"
+                    && let Some((_, axis)) = args.get(1).and_then(|&a| self.int_k(a))
+                    && axis <= 2
+                {
+                    let a = axis as u8;
+                    let group: u32 = threads.iter().product();
+                    // Only injective across the whole group if this single axis identifies
+                    // every thread (other axes == 1).
+                    if threads[a as usize] == group {
+                        return Some((a, 1, 0));
+                    }
+                }
+                None
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                if let Some((_, k)) = self.int_k(*b) {
+                    let (ax, st, off) = self.eval_dxil_tid_affine(*a, threads, depth - 1)?;
+                    let noff = off.checked_add(k as u32)?;
+                    (noff < st).then_some((ax, st, noff))
+                } else if let Some((_, k)) = self.int_k(*a) {
+                    let (ax, st, off) = self.eval_dxil_tid_affine(*b, threads, depth - 1)?;
+                    let noff = off.checked_add(k as u32)?;
+                    (noff < st).then_some((ax, st, noff))
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                let (var, k) = if let Some((_, k)) = self.int_k(*b) {
+                    (*a, k as u32)
+                } else if let Some((_, k)) = self.int_k(*a) {
+                    (*b, k as u32)
+                } else {
+                    return None;
+                };
+                let (ax, st, off) = self.eval_dxil_tid_affine(var, threads, depth - 1)?;
+                let align = k.checked_add(1)?.next_power_of_two();
+                if st % align == 0 && off % align == 0 && off + k < st {
+                    Some((ax, st, off + k))
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Shl, a, sh) => {
+                let (_, s) = self.int_k(*sh)?;
+                if s >= 16 {
+                    return None;
+                }
+                let (ax, st, off) = self.eval_dxil_tid_affine(*a, threads, depth - 1)?;
+                Some((ax, st.checked_shl(s as u32)?, off.checked_shl(s as u32)?))
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (var, k) = if let Some((_, k)) = self.int_k(*b) {
+                    (*a, k as u32)
+                } else if let Some((_, k)) = self.int_k(*a) {
+                    (*b, k as u32)
+                } else {
+                    return None;
+                };
+                if k == 0 {
+                    return None;
+                }
+                let (ax, st, off) = self.eval_dxil_tid_affine(var, threads, depth - 1)?;
+                Some((ax, st.checked_mul(k)?, off.checked_mul(k)?))
+            }
+            _ => None,
+        }
     }
 
     // =========================================================================
@@ -2753,6 +2965,66 @@ impl Module {
 
 // ---- Data structures ----
 
+/// Symbolic LDS access slice for `V3-5.6` cross-thread alias proof inside `pass_barrier`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LdsSymSlice {
+    ConstRange { global: u32, base: u32, len: u32 },
+    TidPrivate { global: u32, tid_axis: u8, stride: u32, off: u32 },
+    Unknown,
+}
+
+/// Returns `true` iff two symbolic LDS accesses can alias across DIFFERENT threads
+/// in the same threadgroup (`t1 != t2`).
+fn lds_slices_may_conflict_cross_thread(a: LdsSymSlice, b: LdsSymSlice, threads: [u32; 3]) -> bool {
+    let group = threads.iter().copied().fold(1u32, u32::saturating_mul);
+    let tid_span = |stride: u32, off: u32| -> (u32, u32) {
+        let hi = off
+            .saturating_add(group.saturating_sub(1).saturating_mul(stride))
+            .saturating_add(1);
+        (off, hi)
+    };
+    match (a, b) {
+        (LdsSymSlice::Unknown, _) | (_, LdsSymSlice::Unknown) => true,
+        (
+            LdsSymSlice::ConstRange { global: g1, base: b1, len: l1 },
+            LdsSymSlice::ConstRange { global: g2, base: b2, len: l2 },
+        ) => {
+            if g1 != g2 {
+                return false;
+            }
+            let e1 = b1.saturating_add(l1);
+            let e2 = b2.saturating_add(l2);
+            b1 < e2 && b2 < e1
+        }
+        (
+            LdsSymSlice::TidPrivate { global: g1, tid_axis: a1, stride: s1, .. },
+            LdsSymSlice::TidPrivate { global: g2, tid_axis: a2, stride: s2, .. },
+        ) => {
+            if g1 != g2 {
+                return false;
+            }
+            // Same global + same injective thread axis + same stride => for `t1 != t2`,
+            // `t1 * stride + off1 != t2 * stride + off2` because `0 <= off1, off2 < stride`.
+            // Zero cross-thread aliasing!
+            !(a1 == a2 && s1 == s2)
+        }
+        (
+            LdsSymSlice::ConstRange { global: g1, base, len },
+            LdsSymSlice::TidPrivate { global: g2, stride, off, .. },
+        )
+        | (
+            LdsSymSlice::TidPrivate { global: g2, stride, off, .. },
+            LdsSymSlice::ConstRange { global: g1, base, len },
+        ) => {
+            if g1 != g2 {
+                return false;
+            }
+            let (t_lo, t_hi) = tid_span(stride, off);
+            base < t_hi && t_lo < base.saturating_add(len)
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct MemSummary {
     has_lds_read: bool,
@@ -3622,5 +3894,92 @@ mod tests {
         assert!(load_pos < x1_pos, "hoisted wide load must dominate its earlier extract");
         assert!(matches!(m.insts[x1_i as usize].op, Op::Extract(V::Inst(src), 1) if src == loads[0]));
         m.write();
+    }
+
+    #[test]
+    fn d2_1_symbolic_lds_alias_strips_private_and_keeps_cross_thread() {
+        // Case 1: Thread-private `lds[tid * 2 + 0]` write -> barrier -> `lds[tid * 2 + 1]` read:
+        // ZERO cross-thread hazard -> barrier stripped!
+        {
+            let (mut m, b) = base_module();
+            let i32t = m.int(32);
+            let voidt = m.void();
+            let lds_arr = m.array(256, i32t);
+            let lds = m.global("lds", lds_arr, 3);
+            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(tid_ty);
+            let tid_fn = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+            let bar_ty = m.func_ty(voidt, vec![i32t, i32t]);
+            m.ptr(bar_ty);
+            let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+
+            let (k95, k80, zero, one, two, mode) = (
+                m.i32(95),
+                m.i32(80),
+                m.i32(0),
+                m.i32(1),
+                m.i32(2),
+                m.i32(BARRIER_SYNC | BARRIER_TGSM),
+            );
+            let tid = m.call(b, tid_fn, vec![k95, zero]);
+            let base = m.bin(b, Bin::Mul, tid, two);
+            let p0 = m.element(b, lds, base);
+            m.store(b, p0, tid);
+            m.call(b, bar_fn, vec![k80, mode]);
+            let idx1 = m.bin(b, Bin::Add, base, one);
+            let p1 = m.element(b, lds, idx1);
+            let _v = m.load(b, p1);
+            m.terminate(b, Term::Ret);
+
+            let ctx = compute_ctx([64, 1, 1], Some(32), 256);
+            assert!(m.pass_barrier(&ctx));
+            let bars = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| m.barrier_mode(i).is_some())
+                .count();
+            assert_eq!(bars, 0, "thread-private barrier with zero cross-thread hazard must be stripped");
+        }
+
+        // Case 2: Cross-thread `lds[tid]` write -> barrier -> `lds[tid + 1]` read:
+        // `tid + 1` has `off = 1 >= stride = 1` -> Unknown -> barrier MUST be preserved!
+        {
+            let (mut m, b) = base_module();
+            let i32t = m.int(32);
+            let voidt = m.void();
+            let lds_arr = m.array(256, i32t);
+            let lds = m.global("lds", lds_arr, 3);
+            let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(tid_ty);
+            let tid_fn = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+            let bar_ty = m.func_ty(voidt, vec![i32t, i32t]);
+            m.ptr(bar_ty);
+            let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+
+            let (k95, k80, zero, one, mode) = (
+                m.i32(95),
+                m.i32(80),
+                m.i32(0),
+                m.i32(1),
+                m.i32(BARRIER_SYNC | BARRIER_TGSM),
+            );
+            let tid = m.call(b, tid_fn, vec![k95, zero]);
+            let p0 = m.element(b, lds, tid);
+            m.store(b, p0, tid);
+            m.call(b, bar_fn, vec![k80, mode]);
+            let next = m.bin(b, Bin::Add, tid, one);
+            let p1 = m.element(b, lds, next);
+            let _v = m.load(b, p1);
+            m.terminate(b, Term::Ret);
+
+            let ctx = compute_ctx([64, 1, 1], Some(32), 256);
+            m.pass_barrier(&ctx);
+            let bars = m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| m.barrier_mode(i).is_some())
+                .count();
+            assert_eq!(bars, 1, "cross-thread LDS barrier must be preserved");
+        }
     }
 }

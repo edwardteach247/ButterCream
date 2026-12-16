@@ -9900,19 +9900,21 @@ impl State {
             Constants::Owned(_buf, offset, g, w) => (w, g, offset, DirectSource::Copied),
         };
         let end = u64::from(d.end);
+        // V3-5.5: Root CBVs require 256-byte hardware bounds alignment for tail reads.
+        let alloc = if cbv { end.next_multiple_of(256) } else { end };
         let plan = direct_plan(source, width.saturating_sub(offset), size, d.end);
         match aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), cbv) {
             DirectPlan::InPlace => Some((gpu + offset, false)),
             DirectPlan::Padded { copy, on_card: false } => {
-                let (gpu, to) = list.scratch(end)?;
-                // SAFETY: `end` bytes of list scratch memory held until list reset.
-                unsafe { std::ptr::write_bytes(to, 0, end as usize) };
+                let (gpu, to) = list.scratch(alloc)?;
+                // SAFETY: `alloc` bytes of list scratch memory held until list reset.
+                unsafe { std::ptr::write_bytes(to, 0, alloc as usize) };
                 list.defer_fill(to, address as *const u8, copy as usize, crate::host::StepFrom::FillTable);
                 Some((gpu, false))
             }
             DirectPlan::Padded { copy, on_card: true } => {
                 let shadow = self.memo.find_ref(address, u64::from(size), Asker::Constants)?;
-                list.card_constants_padded(shadow, address, copy, end).map(|gpu| (gpu, true))
+                list.card_constants_padded(shadow, address, copy, alloc).map(|gpu| (gpu, true))
             }
         }
     }
