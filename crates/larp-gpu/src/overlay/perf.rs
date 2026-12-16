@@ -19,7 +19,129 @@
 //! queries; no lock of the submission path is taken.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// Latency telemetry source reported to the F9 Full panel (`02-larpcity #6897`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LatencySource {
+    None = 0,
+    PresentQueue = 1,
+    Reflex = 2,
+    Streamline = 3,
+}
+
+impl LatencySource {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::PresentQueue,
+            2 => Self::Reflex,
+            3 => Self::Streamline,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Lock-free sampled latency snapshot (`#6897`):
+/// - `LATENCY_META`: bits 0..2 = `LatencySource`, bits 2..32 = OS queue time in 0.1 ms units,
+///   bits 32..64 = total PC/display latency in 0.1 ms units.
+static LATENCY_META: AtomicU64 = AtomicU64::new(0);
+
+/// Publishes sampled Reflex NVAPI, Streamline, or OS-queue frame latency (milliseconds)
+/// for the F9 Full overlay (`02-larpcity 330871d2` `#6897`). Lock-free relaxed store.
+pub fn record_latency(source: LatencySource, total_ms: f32, os_queue_ms: f32) {
+    if source == LatencySource::None || !total_ms.is_finite() || total_ms <= 0.0 {
+        return;
+    }
+    let tot10 = (total_ms.clamp(0.0, 9999.9) * 10.0).round() as u64;
+    let q10 = if os_queue_ms.is_finite() && os_queue_ms >= 0.0 {
+        (os_queue_ms.clamp(0.0, 9999.9) * 10.0).round() as u64
+    } else {
+        0
+    };
+    let packed = (tot10 << 32) | ((q10 & 0x3fff_ffff) << 2) | u64::from(source as u8);
+    LATENCY_META.store(packed, Ordering::Relaxed);
+}
+
+/// Fallback present-queue timing sample from `host.rs` when neither Reflex NVAPI nor
+/// Streamline has published a newer hardware latency sample.
+pub(crate) fn record_present_queue_ms(queue_ms: f32) {
+    let cur = LATENCY_META.load(Ordering::Relaxed);
+    let src = LatencySource::from_u8((cur & 3) as u8);
+    if matches!(src, LatencySource::Reflex | LatencySource::Streamline) {
+        return;
+    }
+    if queue_ms.is_finite() && queue_ms > 0.0 {
+        record_latency(LatencySource::PresentQueue, queue_ms, queue_ms);
+    }
+}
+
+fn latency_snapshot() -> Option<(LatencySource, f32, f32)> {
+    let packed = LATENCY_META.load(Ordering::Relaxed);
+    let src = LatencySource::from_u8((packed & 3) as u8);
+    if src == LatencySource::None {
+        return None;
+    }
+    let total_ms = (packed >> 32) as f32 / 10.0;
+    let queue_ms = ((packed >> 2) & 0x3fff_ffff) as f32 / 10.0;
+    Some((src, total_ms, queue_ms))
+}
+
+/// DXGI swap-chain presentation composition state (`-1` unknown, `0` desktop composed,
+/// `1` hardware overlay, `2` hardware independent flip, `3` composition failure).
+static FLIP_DXGI: AtomicIsize = AtomicIsize::new(-1);
+/// Streamline RSYNC `fullscreen iFlip is <0|1>` report (`45-larp-frontier ae94d13`):
+/// `1` independent flip, `0` desktop composed, `-1` unset. Wins over DXGI when Streamline
+/// proxies the swap chain (DXGI `GetFrameStatisticsMedia` does not answer through Streamline).
+static FLIP_SL: AtomicIsize = AtomicIsize::new(-1);
+
+/// Records Streamline's RSYNC independent-flip state (`45-larp-frontier ae94d13`).
+pub fn flip_from_streamline(independent: bool) {
+    let v = isize::from(independent);
+    if FLIP_SL.swap(v, Ordering::Relaxed) != v {
+        tracing::info!(independent, "swap chain: presentation flip mode (Streamline RSYNC)");
+    }
+}
+
+/// Parses Streamline's RSYNC log line (`"... fullscreen iFlip is 1"` / `"0"`).
+pub fn parse_streamline_iflip_line(text: &str) -> Option<bool> {
+    let at = text.find("fullscreen iFlip is ")?;
+    match text[at + 20..].trim_start().as_bytes().first() {
+        Some(b'1') => Some(true),
+        Some(b'0') => Some(false),
+        _ => None,
+    }
+}
+
+/// Samples DXGI `IDXGISwapChainMedia::GetFrameStatisticsMedia` at most once per second
+/// when the F9 Full panel is visible (zero cost while hidden).
+pub(crate) fn sample_dxgi_flip(swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3) {
+    if !full_visible() {
+        return;
+    }
+    static LAST_NS: AtomicU64 = AtomicU64::new(0);
+    let now_ns = crate::host::now_us().saturating_mul(1000);
+    let prev = LAST_NS.load(Ordering::Relaxed);
+    if now_ns.saturating_sub(prev) < 1_000_000_000 {
+        return;
+    }
+    if LAST_NS
+        .compare_exchange(prev, now_ns, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS_MEDIA, IDXGISwapChainMedia};
+    use windows::core::Interface;
+    let Ok(media) = swap_chain.cast::<IDXGISwapChainMedia>() else {
+        return;
+    };
+    let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
+    // SAFETY: valid swap-chain media interface and properly sized output struct.
+    if unsafe { media.GetFrameStatisticsMedia(&mut stats) }.is_ok() {
+        FLIP_DXGI.store(stats.ApprovedPresentDuration as isize * 0 + stats.CompositionMode.0 as isize, Ordering::Relaxed);
+    }
+}
 
 /// World position, heading (degrees), and game time of day (`HH:MM`) for the Full F9 panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -467,6 +589,62 @@ mod sampler {
         }
     }
 
+    /// Integrity row directly under pipelines (`37-legend 4357d25`): session draws/dispatches/
+    /// indirect drops and shader cache misses. Uses ButterCreme `OverlayPalette` tokens:
+    /// `Tone::Value` (`#F4C97A` gold) when `0 / 0`, `Tone::Fixed` (`#F06E9C` berry) otherwise.
+    fn integrity_row(drops: u64, misses: u64) -> Row {
+        let tone = if drops == 0 && misses == 0 { Tone::Value } else { Tone::Fixed };
+        line("drops / misses", format!("{drops} / {misses}"), tone)
+    }
+
+    /// Sampled latency row (`02-larpcity #6897`) formatted strictly within `COLUMNS` (30 cols)
+    /// using ButterCreme `OverlayPalette` tones (`Tone::Now` / `Tone::Value` / `Tone::Fixed`).
+    fn latency_row(src: super::LatencySource, total_ms: f32, queue_ms: f32) -> Row {
+        let text = match src {
+            super::LatencySource::Reflex => {
+                if queue_ms > 0.05 {
+                    format!("{total_ms:.1} ms (Q {queue_ms:.1})")
+                } else {
+                    format!("{total_ms:.1} ms (RFX)")
+                }
+            }
+            super::LatencySource::Streamline => {
+                if queue_ms > 0.05 {
+                    format!("{total_ms:.1} ms (SL {queue_ms:.1})")
+                } else {
+                    format!("{total_ms:.1} ms (SL)")
+                }
+            }
+            super::LatencySource::PresentQueue => format!("{queue_ms:.1} ms (OS Q)"),
+            super::LatencySource::None => "-".to_owned(),
+        };
+        let tone = if total_ms <= 20.0 {
+            Tone::Now
+        } else if total_ms <= 45.0 {
+            Tone::Value
+        } else {
+            Tone::Fixed
+        };
+        line("Latency", text, tone)
+    }
+
+    /// Swap-chain composition / Streamline RSYNC iFlip row (`45-larp-frontier ae94d13`),
+    /// styled strictly with ButterCreme `OverlayPalette` tones.
+    fn shown_row(sl: isize, dxgi: isize) -> Option<Row> {
+        let (text, tone) = match sl {
+            1 => ("iFlip (SL)", Tone::Now),
+            0 => ("composed (SL)", Tone::Fixed),
+            _ => match dxgi {
+                2 => ("iFlip", Tone::Now),
+                1 => ("overlay", Tone::Value),
+                0 => ("composed", Tone::Fixed),
+                3 => ("comp fail", Tone::Fixed),
+                _ => return None,
+            },
+        };
+        Some(line("Shown", text, tone))
+    }
+
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
@@ -779,6 +957,18 @@ mod sampler {
             if !prep.is_nan() {
                 rows.push(line("CPU prep", format!("{prep:.1} ms"), Tone::Value));
             }
+            if let Some((src, total_ms, queue_ms)) = super::latency_snapshot() {
+                rows.push(latency_row(src, total_ms, queue_ms));
+            }
+            if let Some(shown) = shown_row(
+                super::FLIP_SL.load(Ordering::Relaxed),
+                super::FLIP_DXGI.load(Ordering::Relaxed),
+            ) {
+                rows.push(shown);
+            }
+            if let Some((fw_text, fw_active)) = super::super::framewarp::f9_row() {
+                rows.push(line("Frame Warp", fw_text, if fw_active { Tone::Value } else { Tone::Dim }));
+            }
             if let Some(cpu) = super::super::threads::figures(full_visible) {
                 rows.push(line("CPU proc", format!("{:.0}%", cpu.process), Tone::Value));
                 for t in cpu.top.iter().take(2) {
@@ -863,6 +1053,10 @@ mod sampler {
                 }
             }
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+            rows.push(integrity_row(
+                crate::draw::dropped_total() + crate::list::indirect_dropped_total(),
+                crate::shader_cache::counts().1,
+            ));
             if waiting > 0 {
                 let queued = waiting.saturating_sub(making);
                 rows.push(line(
@@ -889,6 +1083,57 @@ mod sampler {
                 advisor_rows(&mut rows, avg_fps, avg_ms, busy, making, vram);
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn integrity_row_formats_clean_and_warn_within_columns() {
+            let clean = integrity_row(0, 0);
+            assert_eq!(clean.spans[0].text, "drops / misses");
+            assert_eq!(clean.spans[0].tone, Tone::Dim);
+            assert_eq!(clean.spans[1].text, "0 / 0");
+            assert_eq!(clean.spans[1].tone, Tone::Value);
+            assert_eq!(clean.spans[1].column + 5, COLUMNS);
+
+            for (drops, misses, text) in [(3, 0, "3 / 0"), (0, 12, "0 / 12"), (999_999, 99_999, "999999 / 99999")] {
+                let row = integrity_row(drops, misses);
+                assert_eq!(row.spans[1].text, text);
+                assert_eq!(row.spans[1].tone, Tone::Fixed);
+                assert!(row.spans[1].column >= 16);
+                assert_eq!(row.spans[1].column + text.len() as u16, COLUMNS);
+            }
+        }
+
+        #[test]
+        fn latency_and_shown_rows_use_palette_tones_and_fit_columns() {
+            let rfx = latency_row(super::super::LatencySource::Reflex, 14.2, 1.8);
+            assert_eq!(rfx.spans[0].text, "Latency");
+            assert_eq!(rfx.spans[1].text, "14.2 ms (Q 1.8)");
+            assert_eq!(rfx.spans[1].tone, Tone::Now);
+            assert_eq!(rfx.spans[1].column + rfx.spans[1].text.len() as u16, COLUMNS);
+
+            let sl = latency_row(super::super::LatencySource::Streamline, 32.5, 2.1);
+            assert_eq!(sl.spans[1].text, "32.5 ms (SL 2.1)");
+            assert_eq!(sl.spans[1].tone, Tone::Value);
+
+            let slow = latency_row(super::super::LatencySource::PresentQueue, 55.0, 55.0);
+            assert_eq!(slow.spans[1].tone, Tone::Fixed);
+
+            assert_eq!(super::super::parse_streamline_iflip_line("[sl.reflex] RSYNC fullscreen iFlip is 1"), Some(true));
+            assert_eq!(super::super::parse_streamline_iflip_line("[sl.reflex] RSYNC fullscreen iFlip is 0"), Some(false));
+            assert_eq!(super::super::parse_streamline_iflip_line("unrelated log line"), None);
+
+            assert_eq!(shown_row(-1, -1), None);
+            let iflip_sl = shown_row(1, 0).expect("SL overrides DXGI");
+            assert_eq!(iflip_sl.spans[1].text, "iFlip (SL)");
+            assert_eq!(iflip_sl.spans[1].tone, Tone::Now);
+            let composed = shown_row(-1, 0).expect("DXGI composed");
+            assert_eq!(composed.spans[1].text, "composed");
+            assert_eq!(composed.spans[1].tone, Tone::Fixed);
         }
     }
 }

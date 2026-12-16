@@ -380,12 +380,33 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
+/// `LARP_PIX=1` (`49-sousa-larp bf612ec`): PIX GPU Capturer rejects reserved/sparse
+/// acceleration structure buffers; fall back to committed whole buffers when enabled.
+fn pix_capture_mode_for(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn pix_capture_mode() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pix_capture_mode_for(std::env::var("LARP_PIX").ok().as_deref());
+        if on {
+            tracing::info!("LARP_PIX=1: disabling reserved/sparse RTAS buffers for PIX GPU capture compatibility");
+        }
+        on
+    })
+}
+
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let sparse = if pix_capture_mode() {
+        None
+    } else {
+        Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions)
+    };
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);
@@ -3318,6 +3339,8 @@ const ASIDE_MOST: usize = 16;
 /// met the range.
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
+    // PIX GPU Capturer rejects reserved acceleration structure resources; fall back to whole buffers under `LARP_PIX=1`.
+    let reserved = reserved && !pix_capture_mode();
     let mut aside = Vec::new();
     loop {
         let sparse = if reserved { Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures) } else { None };
@@ -11913,5 +11936,14 @@ mod live_parts_tests {
         for t in threads {
             t.join().expect("stress thread panicked");
         }
+    }
+
+    #[test]
+    fn pix_capture_mode_parses_reserved_rtas_fallback() {
+        assert!(!super::pix_capture_mode_for(None));
+        assert!(!super::pix_capture_mode_for(Some("0")));
+        assert!(!super::pix_capture_mode_for(Some("off")));
+        assert!(super::pix_capture_mode_for(Some("1")));
+        assert!(super::pix_capture_mode_for(Some("true")));
     }
 }
