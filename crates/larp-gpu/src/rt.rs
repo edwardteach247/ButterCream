@@ -104,6 +104,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod buildq;
 mod cache;
+pub(crate) mod omm;
 mod scratch;
 mod slim;
 
@@ -1256,6 +1257,8 @@ struct Structure {
     /// built in a persistent layer `Lease` mapped at the title's destination
     /// when the title's compacted range could not hold a full rebuild.
     refit_lease: bool,
+    /// `W8C-1` (DXR 1.2 Hardware OMM): linked OMM array GPU VAs per geometry (0 = unlinked).
+    omm_arrays: Vec<u64>,
 }
 
 #[inline]
@@ -1700,6 +1703,14 @@ fn gone(m: &mut StructureMap, at: u64) -> Option<Structure> {
         } else {
             mark_bottom_dirty(at);
             BOTTOMS.fetch_add(1, Ordering::Release);
+            if !s.omm_arrays.is_empty() || omm::device_ok() {
+                let mut retired = Vec::new();
+                omm::take_blas_omms(at, &mut retired);
+                if !retired.is_empty() {
+                    crate::host::retire(retired);
+                }
+                omm::clear_blas_sources(at);
+            }
         }
     }
     old
@@ -3816,6 +3827,8 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Bottom level: `(geometry_index, title_vb, is_quantised, title_stride)` for DXR 1.2 OMM matching (`W8C-1`).
+    omm_geoms: Vec<(usize, u64, bool, u32)>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
     /// Snapshot of an update source's cached decoded indices; installed only after revalidating under `MAP` (`#6887`).
@@ -4689,6 +4702,7 @@ fn reuse(dest: u64, hit: cache::Hit, rehydrate_fp: Option<RehydrateFingerprint>)
                 ready_fence: None,
                 abandoned: Arc::new(AtomicBool::new(false)),
                 refit_lease: false,
+                omm_arrays: Vec::new(),
             },
         )
     };
@@ -4844,6 +4858,7 @@ fn record_copy(
     };
     let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
     let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
+    let omm_arrays = from.omm_arrays.clone();
     // A compacted structure takes updates as its source did (D3D12 keeps in it what an
     // update needs while ALLOW_UPDATE is set, and an update's output needs its input's
     // bytes: the title updates it in place, in the range of the compacted size) and is not
@@ -5077,10 +5092,15 @@ fn record_copy(
             ready_fence,
             abandoned: Arc::clone(&abandoned),
             refit_lease: false,
+            omm_arrays,
         },
     );
     drop(map_guard);
     drop(old);
+    if !top && omm::device_ok() {
+        omm::move_blas_omms(source, dest);
+        omm::move_blas_sources(source, dest);
+    }
     if let Some(p) = compute_pending {
         buildq::note_writes(p, !top, copy_positions);
     } else {
@@ -5231,6 +5251,7 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
         // SAFETY: plain `[u32; 14]` array of `n * 56` bytes.
         let bytes = unsafe { std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56) };
         let bulk_ok = at != 0 && crate::host::read_title_known(at as *const u8, bytes);
+        let omm_bake = omm::bake_enabled();
         for i in 0..n {
             let res = if bulk_ok {
                 geometry_from_words(raw_geoms[i], &mut copies, shadow_cache.as_deref_mut())
@@ -5238,7 +5259,7 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
                 geometry(at + i as u64 * 56, &mut copies, shadow_cache.as_deref_mut())
             };
             match res {
-                Ok((g, decode, positions, transform, seen)) => {
+                Ok((g, decode, positions, transform, omm_geom, seen)) => {
                     if let Some((source, triangles, swap, src_bytes)) = decode {
                         job.decodes.push((job.geometries.len(), source, triangles, swap, src_bytes));
                     }
@@ -5249,6 +5270,9 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
                     }
                     if let Some((at, bytes)) = transform {
                         job.transforms.push((job.geometries.len(), at, bytes));
+                    }
+                    if omm_bake {
+                        job.omm_geoms.push((job.geometries.len(), omm_geom.0, omm_geom.1, omm_geom.2));
                     }
                     job.geometries.push(g);
                     #[cfg(feature = "diagnostics")]
@@ -5958,6 +5982,7 @@ fn geometry(
         Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
+        (u64, bool, u32),
         Seen,
     ),
     Refusal,
@@ -5976,6 +6001,7 @@ fn geometry_from_words(
         Option<((u64, u64), u32, bool, u32)>,
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
+        (u64, bool, u32),
         Seen,
     ),
     Refusal,
@@ -6099,7 +6125,7 @@ fn geometry_from_words(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, seen))
+    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32), seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -7542,6 +7568,12 @@ fn record_jobs(
     } else {
         Vec::new()
     };
+    // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
+    // (`omm::linkable()` is true as soon as device supports Tier 1.2 and D3D12
+    // has not refused `0x80` on a pipeline). Keep `omm_pins` alive until after
+    // `BuildRaytracingAccelerationStructure` finishes!
+    let omm_enabled = omm::linkable() && omm::tier_1_2_supported(&ready.device);
+    let mut omm_pins: Vec<OmmBuildPin> = Vec::new();
     {
         // Keep `MAP` locked across contiguous title-allocated jobs in steady state,
         // releasing cleanly whenever sparse-span growth, lazy `post_build`, rehydrate
@@ -7585,6 +7617,103 @@ fn record_jobs(
             }
             // SAFETY: a live buffer.
             let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            // `W8C-1` (DXR 1.2 OMM): prepare/link 4-state opacity micromap arrays outside `MAP`.
+            let mut job_prepared_omm: Option<omm::PreparedBake> = None;
+            let mut omm_links: Vec<Option<omm::OmmLink>> = Vec::new();
+            let mut chosen_omm: Option<(
+                OmmBuildPin,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+                u64,
+                Vec<u64>,
+            )> = None;
+            if !job.top && omm_enabled && !job.omm_geoms.is_empty() {
+                batch_map = None;
+                let mut bake_inputs: Vec<omm::BakeGeometryInput> = Vec::new();
+                for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
+                    if title_vb == 0 {
+                        continue;
+                    }
+                    let hdr = if quantised { HEADER } else { 0 };
+                    let Some(src) = omm::source_for_vertex_with_header(title_vb, hdr, title_stride) else {
+                        continue;
+                    };
+                    omm::register_alpha_source(job.dest, g as u32, src);
+                    let d = &job.geometries[g];
+                    // SAFETY: `d` is `TRIANGLES`.
+                    let t = unsafe { d.Anonymous.Triangles };
+                    let tri_count = triangles_of(d);
+                    let index_width = match t.IndexFormat {
+                        DXGI_FORMAT_R16_UINT => 2,
+                        DXGI_FORMAT_R32_UINT => 4,
+                        _ => 0,
+                    };
+                    bake_inputs.push(omm::BakeGeometryInput {
+                        geometry_index: g as u32,
+                        tri_count,
+                        vertex_count: t.VertexCount,
+                        index_gpu_va: t.IndexBuffer,
+                        index_width,
+                        decoded_first: None,
+                    });
+                }
+                if !bake_inputs.is_empty() {
+                    job_prepared_omm = omm::prepare_pending(&ready.device, job.dest, &bake_inputs);
+                }
+                omm_links = (0..job.geometries.len() as u32)
+                    .map(|g| {
+                        job_prepared_omm
+                            .as_ref()
+                            .and_then(|p| p.link_for(g).map(|(link, _)| link))
+                            .or_else(|| omm::omm_of(job.dest, g))
+                    })
+                    .collect();
+                if omm_links.iter().any(Option::is_some) {
+                    let pin = build_omm_pin(&job.geometries, &omm_links);
+                    let omm_arrays: Vec<u64> = omm_links
+                        .iter()
+                        .map(|l| l.as_ref().map_or(0, |o| o.linkage.array))
+                        .collect();
+                    let omm_sig = geom_signature_with_omms(
+                        job.top,
+                        job.count,
+                        &job.geometries,
+                        &job.transforms,
+                        &omm_arrays,
+                    );
+                    let mut omm_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                    let prebuild_inputs = host_inputs(false, job.flags & !0x20, job.count, &pin.descs, 0);
+                    // SAFETY: `pin.descs` and its boxed triangle/linkage slices live through this call.
+                    unsafe {
+                        ready
+                            .device
+                            .GetRaytracingAccelerationStructurePrebuildInfo(&prebuild_inputs, &mut omm_info);
+                    }
+                    let full = omm_info.ResultDataMaxSizeInBytes;
+                    let fits_block = job.block.as_ref().is_none_or(|b| full <= b.range);
+                    let fits_scratch = job
+                        .scratch
+                        .is_none_or(|(_, range)| omm_info.ScratchDataSizeInBytes <= range || refit_lease());
+                    if full > 0 && fits_block && fits_scratch {
+                        chosen_omm = Some((pin, omm_info, omm_sig, omm_arrays));
+                    } else if let Some(ref p) = job_prepared_omm {
+                        p.note_aborted();
+                        job_prepared_omm = None;
+                    }
+                }
+            }
+            if let Some((_, omm_info, omm_sig, _)) = &chosen_omm {
+                job.info = *omm_info;
+                job.geom_sig = *omm_sig;
+                if let Some(ref prepared) = job_prepared_omm {
+                    if omm::record_prepared_on_host(l, prepared) {
+                        passes = true;
+                        omm::commit_prepared(prepared);
+                    } else {
+                        prepared.note_aborted();
+                        chosen_omm = None;
+                    }
+                }
+            }
             let info = job.info;
             let do_rehydrate_staging = rehydrate
                 && compact_rehydrates
@@ -7711,7 +7840,21 @@ fn record_jobs(
             if updating && !sizes && flags & ALLOW_COMPACTION != 0 {
                 C[C_UPDATE_UNSIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let mut inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
+            let omm_arrays = if let Some((pin, _, _, arrays)) = chosen_omm {
+                for link in omm_links.iter().flatten() {
+                    l.keep(&link.array);
+                    omm::note_linked();
+                }
+                l.hold(Box::new(omm_links));
+                if !job.top {
+                    inputs.Anonymous.pGeometryDescs = pin.descs.as_ptr();
+                }
+                omm_pins.push(pin);
+                arrays
+            } else {
+                Vec::new()
+            };
             // Check destination range capacity for BOTH sparse spans and non-sparse blocks (`#6887`).
             let room = match &lease {
                 Some(l) => l.len,
@@ -7911,6 +8054,7 @@ fn record_jobs(
                     ready_fence,
                     abandoned,
                     refit_lease: job.leased,
+                    omm_arrays,
                 },
             ) {
                 sc.dropped_structures.push(old);
@@ -8330,6 +8474,7 @@ fn record_jobs(
         l.keep(&scratch_res);
         l.hold(Box::new(recycle));
     }
+    drop(omm_pins);
     passes
 }
 
@@ -9133,6 +9278,84 @@ fn lock_for_span<G>(
         return grow(plan.bytes).then(select);
     }
     Some((guard, plan))
+}
+
+fn geom_signature_with_omms(
+    top: bool,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    transforms: &[(usize, u64, [u32; 12])],
+    omm_arrays: &[u64],
+) -> u64 {
+    let base = geom_signature_with_transforms(top, count, geometries, transforms);
+    if omm_arrays.is_empty() || !omm_arrays.iter().any(|&a| a != 0) {
+        return base;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    base.hash(&mut h);
+    omm_arrays.hash(&mut h);
+    h.finish()
+}
+
+/// Keeps `D3D12_RAYTRACING_GEOMETRY_DESC` + boxed triangle/linkage sub-structs pinned
+/// in memory through `BuildRaytracingAccelerationStructure` (`W8C-1` DXR 1.2 OMM).
+struct OmmBuildPin {
+    descs: Box<[D3D12_RAYTRACING_GEOMETRY_DESC]>,
+    _tris: Box<[D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC]>,
+    _links: Box<[omm::d3d12::Linkage]>,
+}
+
+fn link_desc(
+    desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC,
+    triangles: *const D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
+    linkage: *const omm::d3d12::Linkage,
+) {
+    use omm::d3d12 as ommd;
+    desc.Type = D3D12_RAYTRACING_GEOMETRY_TYPE(ommd::GEOMETRY_TYPE_OMM_TRIANGLES);
+    // SAFETY: `desc.Anonymous` is at least two pointers wide (`ommd::OmmTriangles`);
+    // `triangles` and `linkage` live in `OmmBuildPin` through every use of `desc`.
+    unsafe {
+        std::ptr::write(
+            (&raw mut desc.Anonymous).cast::<ommd::OmmTriangles>(),
+            ommd::OmmTriangles { triangles: triangles.cast(), linkage },
+        );
+    }
+}
+
+fn build_omm_pin(
+    base: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    links: &[Option<omm::OmmLink>],
+) -> OmmBuildPin {
+    let linked_count = links.iter().filter(|l| l.is_some()).count();
+    let mut tris_vec = Vec::with_capacity(linked_count);
+    let mut links_vec = Vec::with_capacity(linked_count);
+    let mut indices = Vec::with_capacity(base.len());
+    for (g, link) in base.iter().zip(links) {
+        if let Some(link) = link {
+            // SAFETY: base geometries are `TRIANGLES`.
+            tris_vec.push(unsafe { g.Anonymous.Triangles });
+            links_vec.push(link.linkage);
+            indices.push(Some(tris_vec.len() - 1));
+        } else {
+            indices.push(None);
+        }
+    }
+    let tris_box = tris_vec.into_boxed_slice();
+    let links_box = links_vec.into_boxed_slice();
+    let mut descs = base.to_vec();
+    for (g, slot) in descs.iter_mut().zip(indices) {
+        if let Some(i) = slot {
+            let t = std::ptr::from_ref(&tris_box[i]);
+            let l = std::ptr::from_ref(&links_box[i]);
+            link_desc(g, t, l);
+        }
+    }
+    OmmBuildPin {
+        descs: descs.into_boxed_slice(),
+        _tris: tris_box,
+        _links: links_box,
+    }
 }
 
 #[cfg(test)]
@@ -10346,6 +10569,13 @@ static FAILURES_SEEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn second() {
     slim::second();
     refit_line();
+    if omm::device_ok() && omm::linked() > 0 {
+        static LAST_LINKED: AtomicU64 = AtomicU64::new(0);
+        let cur = omm::linked();
+        if LAST_LINKED.swap(cur, Ordering::Relaxed) != cur {
+            tracing::debug!("rt::omm: {}", omm::summary());
+        }
+    }
 }
 
 /// The report's lines (diagnostics): what the hooks built, refused and bound, and the counts
