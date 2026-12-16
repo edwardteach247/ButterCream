@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use super::super::{Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand, pred};
+use super::super::{Bin, Cast, Module, Op, Term, TypeDef, V, for_each_operand};
 
 impl Module {
     /// Drops `FMax`/`FMin` `±0.0` sign-fixup selects ([`Module::zero_signs`])
@@ -192,7 +192,7 @@ mod tests {
         let p1 = m.element(b, lds, one);
         let a = m.load(b, p0);
         let bb = m.load(b, p1);
-        let cond = m.cmp(b, pred::OEQ, a, bb);
+        let cond = m.cmp(b, super::super::pred::OEQ, a, bb);
 
         // Fixup 1: consumed only by `FAbs` (hides sign of zero) -> MUST be stripped!
         let fzero = m.f32(0);
