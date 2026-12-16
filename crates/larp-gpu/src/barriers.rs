@@ -5042,6 +5042,7 @@ fn apply_side_effects_after(
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    list.leave_mesh_pipeline();
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -6414,9 +6415,32 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
     recorded(list, stats::SITE_SYNC);
 }
 
+/// W4A (`crate::cullfirst::cull_wait_chain`): inserts a full global barrier
+/// before/after culling compute shaders when `LARP_CULL_WAIT_CHAIN=1` (diagnostic
+/// mode verifying whether a culling chain races with downstream mesh/draw work).
+pub(crate) fn cull_chain_wait(list: &HostList, after: bool) {
+    if !crate::cullfirst::cull_wait_chain() {
+        return;
+    }
+    loom::dispatch(list);
+    list.note_barriers(&[FULL], &[], &[]);
+    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), FULL));
+    #[cfg(feature = "diagnostics")]
+    {
+        let when = if after { "after" } else { "before" };
+        list.note_op(|| format!("wait (ours, {when} cull-chain dispatch): global {}", FULL.text()));
+        crate::passes::by(stats::SITE_SYNC);
+    }
+    let _ = after;
+    record(&list.list7, &[FULL], &[], &[]);
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_SYNC);
+}
+
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    list.leave_mesh_pipeline();
     loom::work(list);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
