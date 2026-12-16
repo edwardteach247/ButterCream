@@ -76,7 +76,13 @@
     // (s62) and each round of the decal loop (0x1c98) compares it with the count of lanes
     // still there (0x1ca8-0x1ccc) for the same two masks as the vectorized program. The
     // upper half-wave's first lane is lane 32, another pixel with other data.
-    (0xe4a9f58e3acfcf7b, Rule::ConsoleBranches),
+    // Lane pairs keep the whole 64-lane console wave in one host wave (`56-mothercore a53273c9`
+    // + `12-funk-larp 48cf4e3c`, W9D-11): avoids runaway Wave32 loops at 0x9e0 / 0x1598.
+    (0xe4a9f58e3acfcf7b, Rule::LanePairs),
+    // CS_ProjDecalReduceClassification_Scalarized (64 x 1 x 1): lane pairs tried before
+    // plain/stripped form (`56-mothercore a53273c9` + `12-funk-larp 48cf4e3c`); keeps
+    // `STRIPPED_GONE` as fallback if lane pairs refuse it.
+    (0x1f1fbd86759b3da2, Rule::LanePairs),
     // CS_GatherDensityAreaForReadBack (4 x 4 x 4). Each step of the march (0x5e8-0x13e4, left
     // when no lane is still marching: SCC of `s_andn2_b64 s[78:79]`) ORs the two words of
     // light bits the lanes loaded for their own cells over the wave (0xe20, 0x10d4: DPP ORs,
@@ -112,7 +118,8 @@
     // in EXEC. The other first-lane reads are of values made of scalars (light records read
     // with `s_buffer_load`, squared, normalised and converted in VGPRs: 0x35b8, 0x3824-0x3854,
     // 0x38a0, 0x3960, 0x3980, 0x3ab0-0x3b00, 0x401c, 0x414c, 0x4168).
-    (0x2561_af95_77c4_7289, Rule::WaveWideMade),
+    // Lane pairs avoid runaway Wave32 loop at 0x3978 (`56-mothercore a53273c9` + `12-funk-larp 48cf4e3c`).
+    (0x2561_af95_77c4_7289, Rule::LanePairs),
     // CS_DeferredFallbacksAlpha_SkyProbe (8 x 8 x 1). Wave-wide values: the OR over the wave of
     // the lanes' probe-mask words (0x1ff0 and 0x2d38: `WaveActiveBitOr` expanded, over the word
     // loop s59 = 0, 1), whose set bits the wave walks (0x2068-0x2324, 0x2db0-0x3054) with every
@@ -266,4 +273,8 @@
     (0xbad0_1f53_f532_48e5, Rule::LanePairs),
     (0x5dc3_b259_8662_2949, Rule::LanePairs),
     (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // CS_Visibility (`57-larp-more-better` W9D+-6): multiple returning LDS counter
+    // atomics must stay in a single paired host wave so two 32-lane halves cannot
+    // interleave emitter sort-key prefixes and base offsets.
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
 ]

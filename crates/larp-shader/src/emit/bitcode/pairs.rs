@@ -306,7 +306,16 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER if head[b].is_some() => return Err(BARRIER_IN_REGION),
+                    BARRIER if head[b].is_some() => {
+                        let Op::Call(_, args) = &inst.op else { unreachable!() };
+                        let waits = args
+                            .get(1)
+                            .and_then(|&m| self.int_value(m))
+                            .is_none_or(|m| m & 1 != 0);
+                        if waits {
+                            return Err(BARRIER_IN_REGION);
+                        }
+                    }
                     BARRIER => {}
                     THREAD_ID | THREAD_ID_IN_GROUP | WAVE_IS_FIRST_LANE | WAVE_LANE_COUNT | WAVE_ALL_EQUAL | QUAD_READ_AT
                     | QUAD_OP | WAVE_ALL_BIT_COUNT | WAVE_PREFIX_BIT_COUNT => return Err(NOT_KNOWN),
@@ -603,7 +612,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(super) fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {
