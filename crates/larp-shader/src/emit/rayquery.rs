@@ -631,9 +631,12 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Checks that the ray is ordered (no NaN) and its non-negative lower bound fits inside TMax.
 /// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
-/// even when floating-point comparisons flush subnormals (`larpcity/larp#4550`).
+/// even when floating-point comparisons flush subnormals (`larpcity/larp#4550`), and uses
+/// bit-exact integer NaN detection (`umax(bitcast(v) & 0x7FFF_FFFF) <= 0x7F80_0000`) instead
+/// of `fcmp ord` so `Module::strict_fp_insts()` does not poison the entire ray-gen backward
+/// cone across translated RayQuery shaders (`W8D-2` / `41-allan 5b3fdee`).
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -643,32 +646,47 @@ fn emit_ray_valid(
     origin: [V; 3],
     direction: [V; 3],
 ) -> (V, V) {
+    let i32t = s.t.i32;
     let inf = s.m.i32(f32::INFINITY.to_bits());
-    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, s.t.i32);
+    let abs_mask = s.m.i32(0x7FFF_FFFF);
+    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, i32t);
     let neg_zero = s.m.i32((-0.0_f32).to_bits());
     let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
-    let (mut valid, clamped_tmin) = if !clamp_tmin && s.m.float_k(tmin).is_some_and(|v| v.to_bits() == 0) {
-        // Most sites start at literal +0. Allowed TMax encodings are +0..=+inf, plus -0.
-        let non_negative = s.m.cmp(c, pred::IULE, max_bits, inf);
-        (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin)
-    } else {
-        let zero = s.m.i32(0);
-        let min_bits = s.m.cast(c, Cast::Bitcast, tmin, s.t.i32);
-        let (bits, clamped) = if clamp_tmin {
-            let non_negative = s.m.cmp(c, pred::IULE, min_bits, inf);
-            let bits = s.m.select(c, non_negative, min_bits, zero);
-            (bits, s.m.cast(c, Cast::Bitcast, bits, s.t.f32))
+    let (mut valid, clamped_tmin, mut max_abs): (V, V, Option<V>) =
+        if !clamp_tmin && s.m.float_k(tmin).is_some_and(|v| v.to_bits() == 0) {
+            // Most sites start at literal +0. Allowed TMax encodings are +0..=+inf, plus -0
+            // (both positive and negative NaN encodings are > +inf and != -0, so rejected here).
+            let non_negative = s.m.cmp(c, pred::IULE, max_bits, inf);
+            (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin, None)
         } else {
-            (min_bits, tmin)
+            let zero = s.m.i32(0);
+            let min_bits = s.m.cast(c, Cast::Bitcast, tmin, i32t);
+            let (bits, clamped) = if clamp_tmin {
+                let non_negative = s.m.cmp(c, pred::IULE, min_bits, inf);
+                let bits = s.m.select(c, non_negative, min_bits, zero);
+                (bits, s.m.cast(c, Cast::Bitcast, bits, s.t.f32))
+            } else {
+                (min_bits, tmin)
+            };
+            // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
+            let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
+            let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
+            // Bit-exact non-NaN check on original `tmin` & `tmax` folded into `max_abs`.
+            let min_mag = s.m.bin(c, Bin::And, min_bits, abs_mask);
+            let max_mag = s.m.bin(c, Bin::And, max_bits, abs_mask);
+            let endpoints_mag = s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[min_mag, max_mag]);
+            (in_order, clamped, Some(endpoints_mag))
         };
-        // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
-        let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
-        let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
-        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
-        (s.m.bin(c, Bin::And, ordered, in_order), clamped)
-    };
     for &v in origin.iter().chain(&direction) {
-        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        let bits = s.m.cast(c, Cast::Bitcast, v, i32t);
+        let mag = s.m.bin(c, Bin::And, bits, abs_mask);
+        max_abs = Some(match max_abs {
+            None => mag,
+            Some(acc) => s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[acc, mag]),
+        });
+    }
+    if let Some(acc) = max_abs {
+        let ordered = s.m.cmp(c, pred::IULE, acc, inf);
         valid = s.m.bin(c, Bin::And, valid, ordered);
     }
     (valid, clamped_tmin)

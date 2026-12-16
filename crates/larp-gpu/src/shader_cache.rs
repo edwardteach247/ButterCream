@@ -274,6 +274,7 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
     hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::host_amd())]);
+    hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
     hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
     if larp_shader::emit::ps_keep_waterfall_enabled() {
@@ -286,6 +287,11 @@ fn build_hash_of(omit_rv_switches: bool) -> [u8; 32] {
     if let Some(key) = larp_shader::emit::kills_go_on_key() {
         hash.update(b"kills_go_on=");
         hash.update(key.as_bytes());
+    }
+    let heap_nu = larp_shader::emit::heap_nonuniform_programs();
+    hash.update(&(heap_nu.len() as u64).to_le_bytes());
+    for h in heap_nu {
+        hash.update(&h.to_le_bytes());
     }
     hash.update(&[
         u8::from(larp_shader::emit::heap_first_lane()),

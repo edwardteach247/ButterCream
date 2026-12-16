@@ -183,6 +183,10 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 
+/// Bits 28–29 of a [`BYTES_IN_HEAP`] dword carry the 4-byte offset (`0/4/8/12`)
+/// inside the 16-byte unit named by bits 0..27 (`W8D-3` / `#6846`).
+pub const BYTES_PLACE: u32 = 0x3000_0000;
+
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
 /// translation keeps the byte offset of every raw load below 2^31 - 64.
@@ -934,14 +938,21 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        self.heap_handle_as(block, index, sampler, nonuniform, props, super::heap_first_lane())
+        self.heap_handle_with_amd(
+            block,
+            index,
+            sampler,
+            nonuniform,
+            props,
+            super::heap_first_lane(),
+            super::lower::heap_nonuniform_here(),
+        )
     }
 
-    /// [`Self::heap_handle`], with `first_lane` for `LARP_HEAP_FIRST_LANE`
-    /// (`05-larp-dilih`, default ON on AMD Windows only): wraps non-constant
-    /// uniform pixel heap indices in `waveReadLaneFirst.i32` (op 118) before
-    /// the clamp so `amdxc64` sees a scalar index.
-    fn heap_handle_as(
+    /// [`Self::heap_handle`], with `first_lane` (`LARP_HEAP_FIRST_LANE`, default ON
+    /// on native Windows AMD) and `force_nonuniform` (`LARP_HEAP_NONUNIFORM`, default
+    /// RDNA 2 list `[0x3e28ebd6128bd351]` on native Windows AMD RDNA 2).
+    fn heap_handle_with_amd(
         &mut self,
         block: usize,
         index: V,
@@ -949,7 +960,9 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
         first_lane: bool,
+        force_nonuniform: bool,
     ) -> V {
+        let nonuniform = nonuniform || (!matches!(index, V::Const(_)) && force_nonuniform);
         let index = if first_lane
             && self.pixel
             && !nonuniform

@@ -136,19 +136,20 @@ pub use dxc_opt::{active as dxc_opt_active, enabled as dxc_opt_enabled, stats as
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
     direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, f16_carry_free,
-    flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on, host_amd,
-    host_float_bits, host_max_wave, host_native_16bit, host_native_amd, host_nvidia,
-    host_rt_tier, host_shader_model, host_supports_dxr12, host_supports_sm610,
-    host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32, host_work_graphs_tier,
-    nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled, ps_keep_waterfall_enabled,
-    raw_store_i16_enabled, root_views, rv_free_begin, rv_free_end, rv_note_lowered, set_host_amd,
-    set_host_max_wave, set_host_native_16bit, set_host_nvidia, set_host_rt_tier,
-    set_host_shader_model, set_host_ultra_gi_reflections, set_host_work_graphs_tier,
-    set_ps_keep_waterfall_default, shader_specialize, with_space0_samplers,
+    flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
+    heap_nonuniform_programs, host_amd, host_float_bits, host_max_wave, host_native_16bit,
+    host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
+    host_supports_sm610, host_supports_work_graphs, host_ultra_gi_reflections, host_uses_wave32,
+    host_work_graphs_tier, nan_guard_on, packed_t252_enabled, pingpong_exchange_enabled,
+    ps_keep_waterfall_enabled, raw_store_i16_enabled, root_views, rv_free_begin, rv_free_end,
+    rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_nvidia,
+    set_host_rdna2, set_host_rt_tier, set_host_shader_model, set_host_ultra_gi_reflections,
+    set_host_work_graphs_tier, set_ps_keep_waterfall_default, shader_specialize,
+    with_space0_samplers,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DirectPlan, DirectSource,
+    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DirectPlan, DirectSource,
     GLOBAL_SAMPLER_SPACE, MAX_DIRECT_SLOTS, MEMORY_FAULTS, MEMORY_PAGES, PS_USER_DATA_REG,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT,
@@ -1176,18 +1177,31 @@ const AMD_UNSAFE_KILLS_GO_ON: [u64; 5] = [
     0xc10e_7d95_d826_6d2a,
 ];
 
-fn kills_go_on_takes(asked: &NoLiveQuads, host: bool, hash: u64) -> bool {
+fn kills_go_on_takes_on(asked: &NoLiveQuads, host: bool, rdna2: bool, hash: u64) -> bool {
     if !host {
         return false;
     }
-    if matches!(asked, NoLiveQuads::ByHost) && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok() {
-        return false;
+    if matches!(asked, NoLiveQuads::ByHost) {
+        if rdna2 || AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_ok() {
+            return false;
+        }
     }
     asked.takes(host, hash)
 }
 
+fn kills_go_on_takes(asked: &NoLiveQuads, host: bool, hash: u64) -> bool {
+    kills_go_on_takes_on(asked, host, lower::host_rdna2(), hash)
+}
+
+fn kills_go_on_key_of(asked: &NoLiveQuads, host: bool, rdna2: bool) -> Option<String> {
+    if !host || (rdna2 && matches!(asked, NoLiveQuads::ByHost)) {
+        return None;
+    }
+    asked.key(true)
+}
+
 pub fn kills_go_on_key() -> Option<String> {
-    live_quads_host().then(|| kills_go_on().key(true)).flatten()
+    kills_go_on_key_of(kills_go_on(), live_quads_host(), lower::host_rdna2())
 }
 
 pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1473,14 +1487,26 @@ fn emit_forms(
     {
         seed_offsets.insert(*offset);
     }
-    // `#5459` / `12-funk-larp` + `14-minixs` `LARP_SELECTIVE_SKIPS`: a console wave64
-    // compute program on a 64-lane host (AMD) refused where not every lane runs tries
-    // selective skip stripping first, then falls back to full early-out / skip stripping.
+    // `#5459` / `12-funk-larp` + `14-minixs` `LARP_SELECTIVE_SKIPS` + `37-legend 3328ebf`:
+    // a console wave64 compute program on a 64-lane host (AMD) refused where not every lane
+    // runs tries native Wave64 widening first (preserving skips), then selective skip
+    // stripping, then full early-out / skip stripping (with widening fallback).
     if !host_uses_wave32()
         && native.stage == HwStage::Cs
         && native.wave64
         && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
     {
+        let initial_wide: std::collections::HashSet<usize> = if original_needs.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            lower::branches_around_of(p, st, res, &original_needs)
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        };
+        if !initial_wide.is_empty() && let Ok((shader, _)) = widen_loop(c, native, p, io, None, initial_wide) {
+            return Ok(shader);
+        }
         if selective_skips_enabled() {
             for deep in [false, true] {
                 if let Some(shader) = try_selective_skips(c, native, p, deep, false, &seed_offsets, |r| r.is_ok()) {
@@ -1489,13 +1515,28 @@ fn emit_forms(
             }
         }
         for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
-            let Some(p) = form else { continue };
-            let Ok(st) = structure::structure(&p) else { continue };
-            let Ok(io) = io::raise(&p, native) else { continue };
-            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
-            let again = emit_program(c, native, &p, &st, &io, &res);
+            let Some(sp) = form else { continue };
+            let Ok(sst) = structure::structure(&sp) else { continue };
+            let Ok(sio) = io::raise(&sp, native) else { continue };
+            let Ok(sres) = resource::track(&sp, &native.layout, native.stage, Some(&sst)) else { continue };
+            lower::take_needs();
+            let again = emit_program(c, native, &sp, &sst, &sio, &sres);
             if again.is_ok() {
                 return again.map(|(shader, _)| shader);
+            }
+            if matches!(&again, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what)) {
+                let needs = lower::take_needs();
+                let init_w: std::collections::HashSet<usize> = if needs.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    lower::branches_around_of(&sp, &sst, &sres, &needs)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect()
+                };
+                if !init_w.is_empty() && let Ok((shader, _)) = widen_loop(c, native, &sp, &sio, None, init_w) {
+                    return Ok(shader);
+                }
             }
         }
     }

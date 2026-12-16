@@ -1790,6 +1790,16 @@ mod tests {
                         idx + 1,
                     );
                 }
+                if (line.contains("t_shifts.Load") || line.contains("view_shift(") || line.contains("open_raw"))
+                    && line.contains("<< 4")
+                {
+                    assert!(
+                        line.contains(">> 26"),
+                        "{}:{} unpacks BYTES_IN_HEAP raw SRV without W8D-3 bits 28..29 (`>> 26`):\n{line}",
+                        path.display(),
+                        idx + 1,
+                    );
+                }
             }
         }
     }

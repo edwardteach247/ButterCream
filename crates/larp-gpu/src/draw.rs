@@ -13932,6 +13932,7 @@ impl State {
                 stage_ctx.placed_active,
                 &mut self.fed_held_list,
                 r,
+                entry_kind(old),
             )
         } else {
             None
@@ -14164,6 +14165,7 @@ impl State {
                     stage_ctx.placed_active,
                     &mut self.fed_held_list,
                     r,
+                    entry_kind(e),
                 )
             } else {
                 None
@@ -15056,7 +15058,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, entry_kind(old))
         } else {
             let stage_ctx = crate::descriptor::stage::StageLookupCtx::capture(crate::descriptor::stage::moved_domains());
             let ctx = ListEntryCtx { list, host, heap_key, staged_here, stores: true };
@@ -19217,7 +19219,12 @@ fn hold_fed_list(
 }
 
 #[cfg(feature = "diagnostics")]
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let mut dummy = 0u64;
     let ctx = crate::descriptor::stage::StageLookupCtx::capture([0; 3]);
@@ -19229,6 +19236,7 @@ fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle:
         ctx.placed_active,
         &mut dummy,
         &r,
+        kind,
     )
 }
 
@@ -19255,17 +19263,28 @@ fn bytes_word_from_range_ctx(
     placed_active: bool,
     fed_held_list: &mut u64,
     r: &crate::descriptor::Record,
+    kind: ResourceType,
 ) -> Option<u32> {
     if !crate::descriptor::stage::is_carried_bytes(&r.carried) {
         return None;
     }
     let (at, len) = crate::descriptor::stage::carried_bytes_with_placed(r, placed_active)?;
+    let srv = kind == ResourceType::Srv;
     let units = if let Some((start, end)) = hv_range {
-        if at >= start && at + u64::from(len) <= end && (at - start).is_multiple_of(16) {
-            ((at - start) / 16) as u32
+        if at >= start && at + u64::from(len) <= end {
+            let rel = at - start;
+            if srv {
+                crate::descriptor::host::HostHeap::placed_units(rel)?
+            } else if rel.is_multiple_of(16) {
+                (rel / 16) as u32
+            } else {
+                return None;
+            }
         } else {
             return None;
         }
+    } else if srv {
+        host.heap_bytes(at, len)?
     } else {
         host.heap_view(at, len)?
     };

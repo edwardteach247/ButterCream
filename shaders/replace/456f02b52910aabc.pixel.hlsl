@@ -61,7 +61,7 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 {
     uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : ((w >> 26u) & 12u);
+    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : ((w >> 26u) & 12u);
     uint slot = min(hi ? HEAP_VIEW_SLOT : (w & TABLE_SLOT_MASK), NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;

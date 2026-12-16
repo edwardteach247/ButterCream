@@ -99,7 +99,7 @@ pub(crate) fn is_intel_windows() -> bool {
 }
 
 /// AMD RDNA 2 device IDs (RX 6000): Navi 21/22/23 (`0x73A0..=0x73FF`) and Navi 24 (`0x7420..=0x743F`).
-pub(crate) fn is_rdna2_device(id: u32) -> bool {
+pub fn is_rdna2_device(id: u32) -> bool {
     crate::amdgen::generation(id) == Some(crate::amdgen::AmdGen::Rdna2)
 }
 
@@ -4701,6 +4701,11 @@ fn create() -> windows::core::Result<Host> {
         let device = host_device()?;
         // The card's maker, capabilities, and wave size, before any translation.
         crate::vendor::at_device(&device);
+        larp_shader::emit::set_host_rdna2(
+            crate::vendor::vendor() == crate::vendor::AMD
+                && !on_wine()
+                && is_rdna2_device(crate::vendor::device()),
+        );
         // Switch off D3D12's background shader re-compilation threads unless opted in.
         crate::background::at_device(&device);
         // Shader Model 6.10 triangle position fetch probe (preview or GA).

@@ -50,7 +50,7 @@ uint2 table_word2(uint table_base, uint byte_off)
 ByteAddressBuffer open_raw_word(uint w, out uint base_off)
 {
     bool hi = (w >> 31u) != 0u;
-    base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
+    base_off = hi ? ((w << 4u) | ((w >> 26u) & 12u)) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
     return ResourceDescriptorHeap[slot];
 }
