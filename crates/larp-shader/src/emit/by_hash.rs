@@ -1348,7 +1348,8 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // (tag 47) Scoped source digests: changes to `emit/hdr_join.rs` / `emit/join.rs`
-    // only invalidate the HDR shaders they govern, never SDR shaders.
+    // only invalidate the HDR shaders they govern, and `mesh_fold` files only invalidate
+    // mesh shaders, never SDR or non-mesh shaders.
     {
         let mut scoped_open = Vec::new();
         if super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h) {
@@ -1356,6 +1357,13 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         }
         if super::hdr_join::cache_tag(h) == Some(41) {
             scoped_open.push("emit/join.rs");
+        }
+        if program
+            .as_ref()
+            .is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)))
+        {
+            scoped_open.push("emit/bitcode/mesh_fold.rs");
+            scoped_open.push("emit/bitcode/opt/mesh_fold_v2.rs");
         }
         if !scoped_open.is_empty() {
             f.u64(47);

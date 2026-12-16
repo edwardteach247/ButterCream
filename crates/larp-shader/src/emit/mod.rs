@@ -1131,11 +1131,183 @@ pub fn sink_lca() -> bool {
 /// Whether W4 Blackwell register-cliff capping (`LARP_W4_CLIFF`) is enabled.
 pub(crate) fn w4_cliff() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_W4_CLIFF")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_W4_CLIFF")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        })
+}
+
+fn parse_bool_env_default(key: &str, default: bool) -> bool {
+    match std::env::var(key).ok().as_deref().map(str::trim) {
+        None | Some("") => default,
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"),
+    }
+}
+
+fn with_opt_override<R>(
+    cell: &'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>,
+    on: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(&'static std::thread::LocalKey<std::cell::Cell<Option<bool>>>, Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+    let prev = cell.replace(Some(on));
+    let _guard = Restore(cell, prev);
+    f()
+}
+
+thread_local! {
+    static W14_MESH_FOLD_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W14_MESH_FOLD_V2_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_MESH_FOLD_DYN_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static E3_NATIVE_F16_EXT_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static F16_SSA_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static W6_F16_INTRINSIC_OVR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether provably bounded single-latch natural loop guard elimination is enabled
+/// (`LARP_BOUNDED_LOOPS`, default ON; `57-larp-more-better` / `Native-Runtime-AMD`, W9D+-2).
+pub(crate) fn bounded_loops_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_BOUNDED_LOOPS", true))
+}
+
+/// `W14-MESH-WORKGROUP-FOLD` (`LARP_MESH_FOLD`, default ON on Wave32 hosts; W9D+-2).
+pub fn w14_mesh_workgroup_fold_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_FOLD", true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_w14_mesh_workgroup_fold<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_MESH_FOLD_OVR, on, f)
+}
+
+/// `W14-MESH-WORKGROUP-FOLD-V2` uniform hoisting (`LARP_MESH_FOLD_V2`, default ON; W9D+-2).
+pub fn w14_mesh_workgroup_fold_v2_enabled() -> bool {
+    if let Some(v) = W14_MESH_FOLD_V2_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_FOLD_V2", true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_w14_mesh_workgroup_fold_v2<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&W14_MESH_FOLD_V2_OVR, on, f)
+}
+
+/// Dynamic trip-count mesh folding (`LARP_E3_MESH_FOLD_DYN`, default ON; W9D+-2).
+pub fn e3_mesh_fold_dyn_enabled() -> bool {
+    if let Some(v) = E3_MESH_FOLD_DYN_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_MESH_FOLD_DYN", true))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_e3_mesh_fold_dyn<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&E3_MESH_FOLD_DYN_OVR, on, f)
+}
+
+pub(crate) fn mesh_fold_dyn() -> bool {
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.mesh_fold) {
+        Some(
+            by_hash::tune_table::MeshFoldMode::V1DynTrip
+            | by_hash::tune_table::MeshFoldMode::V2UniformHoist,
+        ) => true,
+        Some(by_hash::tune_table::MeshFoldMode::Off | by_hash::tune_table::MeshFoldMode::V1) => {
+            false
+        }
+        None => e3_mesh_fold_dyn_enabled(),
+    }
+}
+
+/// Expanded native SM 6.2 `half` join retyping (`LARP_E3_NATIVE_F16_EXT`, default ON; W9D+-2).
+pub fn e3_native_f16_ext_enabled() -> bool {
+    if let Some(v) = E3_NATIVE_F16_EXT_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_NATIVE_F16_EXT", true))
+}
+
+pub(crate) fn native_f16_ext_on() -> bool {
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.native_f16) {
+        Some(by_hash::tune_table::NativeF16Mode::ExpandedFma) => true,
+        Some(
+            by_hash::tune_table::NativeF16Mode::Off | by_hash::tune_table::NativeF16Mode::Basic6,
+        ) => false,
+        None => e3_native_f16_ext_enabled(),
+    }
+}
+
+/// Packed `f16x2` SSA register join splitting (`LARP_F16_SSA`, opt-in default OFF; W9D+-2).
+pub fn f16_ssa_enabled() -> bool {
+    if let Some(v) = F16_SSA_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_F16_SSA", false))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn with_f16_ssa<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    with_opt_override(&F16_SSA_OVR, on, f)
+}
+
+/// W6 native `fptrunc` + 6-op exact RTZ narrowing (`LARP_W6_F16_INTRINSIC`, default ON; W9D+-2).
+pub fn w6_f16_intrinsic_enabled() -> bool {
+    if let Some(v) = W6_F16_INTRINSIC_OVR.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W6_F16_INTRINSIC", true))
+}
+
+/// Opt-in W4 mesh-shader switches (`LARP_W4_BYTE_LOOP`, `LARP_W4_EARLY_COUNTS`, `LARP_MESH_GUARD_MERGE`).
+pub(crate) fn w4_byte_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_BYTE_LOOP", false))
+}
+
+pub(crate) fn w4_byte_loop_for_current() -> bool {
+    by_hash::tune_table::current_tune()
+        .and_then(|tv| tv.byte_loop)
+        .unwrap_or_else(w4_byte_loop)
+}
+
+pub(crate) fn w4_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_EARLY_COUNTS", false))
+}
+
+pub(crate) fn w4_early_counts_for_current() -> bool {
+    by_hash::tune_table::current_tune()
+        .and_then(|tv| tv.early_counts)
+        .unwrap_or_else(w4_early_counts)
+}
+
+pub(crate) fn mesh_guard_merge() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_GUARD_MERGE", false))
 }
 
 /// Returning LDS counter/exchange/CAS/append/consume operations whose ordering across two

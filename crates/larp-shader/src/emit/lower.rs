@@ -7370,7 +7370,7 @@ pub(crate) fn host_float_bit6_active(stage: HwStage) -> bool {
 thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
-    pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -11307,10 +11307,49 @@ impl<'a> Lower<'a> {
         if rtz && !exact && super::host_intel_windows() {
             return self.f16_bits_rtz_split(f);
         }
+        // W6-MESH-F16-INTRINSIC-SRAM (`57-larp-more-better` W9D+-2, 0-ULP Bitwuzla-proven):
+        // Constant-fold f32->f16 when possible, and on native 16-bit non-AMD hosts where
+        // DXIL `fptrunc` rounds RNE, lower RTZ narrowing via `fptrunc` + 6-op exact 1-ULP
+        // magnitude correction (`|fpext(h)| > |f| => bits - 1`).
+        let tune_narrow = super::by_hash::tune_table::current_tune().and_then(|tv| tv.f16_narrow);
+        let use_w6 = match tune_narrow {
+            Some(super::by_hash::tune_table::F16NarrowMode::W6Intrinsic) => {
+                host_native_16bit() && !host_amd()
+            }
+            Some(super::by_hash::tune_table::F16NarrowMode::ShortExact) => false,
+            None => super::w6_f16_intrinsic_enabled() && host_native_16bit() && !host_amd(),
+        };
+        if use_w6 && !exact && !self.free_on && !self.unguarded {
+            if let Some(bits) = self.s.m.f32_constant_bits(f) {
+                return self.s.m.i32(half_bits(bits, rtz));
+            }
+            let f16t = self.s.m.half();
+            let i16t = self.s.m.int(16);
+            let i32t = self.s.t.i32;
+            self.s.flags |= flags::NATIVE_16BIT;
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+            let bits16 = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+            let bits32 = self.s.m.cast(c, Cast::ZExt, bits16, i32t);
+            if !rtz {
+                return bits32;
+            }
+            let f32t = self.s.t.f32;
+            let back = self.s.m.cast(c, Cast::FpExt, h, f32t);
+            let abs_f = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[f]);
+            let abs_back = self.s.op(c, "unary.f32", Attr::ReadNone, f32t, 6, &[back]);
+            let over = self.s.m.cmp(c, pred::OGT, abs_back, abs_f);
+            let adj = self.s.m.cast(c, Cast::ZExt, over, i32t);
+            return self.s.m.bin(c, Bin::Sub, bits32, adj);
+        }
         // Native SM 6.2/6.6 `fptrunc` (`G5`, JAXE `OPT_NATIVE_F16` + `OPT_F16_RNE`):
         // exact RNE directly on NVIDIA/Intel; on AMD RDNA (where DXIL `fptrunc` rounds
         // toward zero), apply JAXE's exact RNE tie-break correction when `OPT_F16_RNE` is set.
-        if !rtz && super::f16_native_opt() && !self.free_on && !self.unguarded {
+        if !rtz
+            && tune_narrow != Some(super::by_hash::tune_table::F16NarrowMode::ShortExact)
+            && super::f16_native_opt()
+            && !self.free_on
+            && !self.unguarded
+        {
             if super::f16_rne_opt() && host_amd() && !exact {
                 let (half, i16t, i32t, f32t) =
                     (self.s.m.half(), self.s.m.int(16), self.s.t.i32, self.s.t.f32);
@@ -19347,6 +19386,11 @@ impl<'a> Lower<'a> {
     /// `OPT_F16_OPS` or `FAST_FP` is enabled, and not inside a scalar-made
     /// `free_on`/`unguarded` pass).
     fn use_native_half(&self) -> bool {
+        if super::by_hash::tune_table::current_tune().and_then(|tv| tv.native_f16)
+            == Some(super::by_hash::tune_table::NativeF16Mode::Off)
+        {
+            return false;
+        }
         native_half_enabled()
             && (self.fast_fp() || super::f16_ops())
             && self.float_mode.round16 != Some(3)
@@ -23771,6 +23815,8 @@ impl<'a> Lower<'a> {
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
+        } else {
+            self.s.m.mark_loop_limit_guard(over);
         }
         self.counters
             .get_mut(&to)
@@ -24722,6 +24768,43 @@ mod rcp_tests {
             assert_eq!(rcp_rounded_bits(a.to_bits(), r), r);
         }
     }
+}
+
+/// Constant-folding exact f32 -> f16 bits (RNE or RTZ, matching RDNA2 NaN payload
+/// preservation and f32 subnormal FTZ; `57-larp-more-better` W9D+-2).
+pub(crate) fn half_bits(bits: u32, rtz: bool) -> u32 {
+    let sign = (bits >> 16) & 0x8000;
+    let magnitude = bits & 0x7fff_ffff;
+    let value = match magnitude {
+        0x7f80_0000 => 0x7c00,
+        0x7f80_0001.. => 0x7e00 | ((magnitude >> 13) & 0x3ff),
+        0x3880_0000.. => {
+            let rebased = magnitude - 0x3800_0000;
+            if rtz {
+                (rebased >> 13).min(0x7bff)
+            } else {
+                let tie = (rebased >> 13) & 1;
+                ((rebased + 0xfff + tie) >> 13).min(0x7c00)
+            }
+        }
+        _ => {
+            let exp = magnitude >> 23;
+            let shift = (126 - exp).min(31);
+            let mant = if exp == 0 {
+                0
+            } else {
+                (magnitude & 0x7f_ffff) | 0x80_0000
+            };
+            if rtz {
+                mant >> shift
+            } else {
+                let bias = (1 << (shift - 1)) - 1;
+                let tie = (mant >> shift) & 1;
+                (mant + bias + tie) >> shift
+            }
+        }
+    };
+    sign | value
 }
 
 #[cfg(test)]

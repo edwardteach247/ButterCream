@@ -16,6 +16,7 @@ mod group;
 mod latency;
 mod legacy;
 mod loops;
+mod mesh_fold;
 pub mod opt;
 mod pairs;
 pub(crate) mod pass;
@@ -350,12 +351,57 @@ pub(crate) struct Module {
     /// Select instructions inserted solely to preserve the sign of zero on
     /// `v_max_f32`/`v_min_f32` (`55-larp-lite bf51c70f`, `opt::signs`).
     zero_signs: BTreeSet<u32>,
+    /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for
+    /// `Module::strip_bounded_loop_guards` (`57-larp-more-better` W9D+-2).
+    loop_limit_guards: Vec<u32>,
+    /// Set only for an all-lane, exact count mesh plan with real count operands.
+    pub(crate) exact_mesh_counts: bool,
+    /// Allows bounded byte-loop elimination in exact mesh shaders (`LARP_W4_BYTE_LOOP`).
+    allow_byte_loop: bool,
+    /// Optional live-in dword budget for Blackwell register-cliff capping (`W9D+-5`).
+    #[allow(dead_code)]
+    cliff_cap: Option<usize>,
+    /// Whether this module is a pixel shader.
+    pixel: bool,
+    /// Whether `Rule::LanePairs` pairing was applied to this module.
+    pub(crate) lane_pairs: bool,
 }
 
 impl Module {
     pub(crate) fn note_zero_sign(&mut self, v: V) {
         if let V::Inst(i) = v {
             self.zero_signs.insert(i);
+        }
+    }
+
+    pub(crate) fn mark_loop_limit_guard(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.loop_limit_guards.push(i);
+        }
+    }
+
+    pub(crate) fn set_pixel(&mut self, pixel: bool) {
+        self.pixel = pixel;
+    }
+
+    pub fn f32_constant_bits(&self, v: V) -> Option<u32> {
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+            return None;
+        }
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(bits),
+                _ => None,
+            },
+            V::Inst(i) => match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x)
+                    if matches!(self.types[self.type_of(x).0 as usize], TypeDef::Int(32)) =>
+                {
+                    self.int_value(x).map(|bits| bits as u32)
+                }
+                _ => None,
+            },
+            _ => None,
         }
     }
 
@@ -1369,6 +1415,26 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Moves `block`'s instructions from `pos` onward and its terminator into a
+    /// fresh tail block, rewriting successor phis that referenced `block`.
+    fn split_tail(&mut self, block: usize, pos: usize) -> usize {
+        let tail = self.new_block();
+        self.blocks[tail].body = self.blocks[block].body.split_off(pos);
+        self.blocks[tail].term = self.blocks[block].term.take();
+        for &s in successors(self.blocks[tail].term).iter() {
+            for &id in &self.blocks[s].phis {
+                if let Op::Phi(inc) = &mut self.insts[id as usize].op {
+                    for (_, p) in inc {
+                        if *p == block {
+                            *p = tail;
+                        }
+                    }
+                }
+            }
+        }
+        tail
     }
 
     /// How `block` ends, once it does.

@@ -346,6 +346,14 @@ impl Module {
                 return Err(fault(place[i as usize].map(|p| p.0), Some(i), "stale zero_signs entry"));
             }
         }
+        for &i in &self.loop_limit_guards {
+            if i as usize >= self.insts.len() {
+                return Err(fault(None, Some(i), "stale loop_limit_guards entry"));
+            }
+            if live(i) && !matches!(self.insts[i as usize].op, Op::Cmp(..)) {
+                return Err(fault(place[i as usize].map(|p| p.0), Some(i), "stale loop_limit_guards entry"));
+            }
+        }
         let n = self.blocks.len();
         let mut quads: Vec<usize> = self.whole_quad.iter().copied().collect();
         quads.sort_unstable();
