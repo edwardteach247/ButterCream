@@ -1305,50 +1305,195 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         }
 
         // Phase 1+2: When multiple jobs were popped and Win11 IoRing is active,
-        // issue ALL archive file reads concurrently in ONE batched `SubmitIoRing`!
-        let mut preread_bufs: Vec<Option<Vec<u8>>> = Vec::new();
-        let mut preread_res: Vec<Option<Result<usize, HRESULT>>> = Vec::new();
+        // issue ALL archive reads, zero-copy plain `Destination::Buffer` reads, AND
+        // BCPack store cache-hit reads concurrently in ONE batched `SubmitIoRing` (`V3-2.9`)!
+        enum BatchSlot {
+            Archive(Vec<u8>, usize),
+            PlainDirect(usize),
+            StoreDirect {
+                loc: store::Loc,
+                head: Vec<u8>,
+                head_op: usize,
+                body_op: usize,
+            },
+            StoreRecord {
+                loc: store::Loc,
+                buf: Vec<u8>,
+                op: usize,
+            },
+        }
+        let mut batch_slots: Vec<Option<BatchSlot>> = Vec::new();
+        let mut batch_op_results: Vec<Result<usize, HRESULT>> = Vec::new();
         if batch.len() > 1 && use_ioring {
-            preread_bufs.resize_with(batch.len(), || None);
-            preread_res.resize_with(batch.len(), || None);
-            let mut read_indices: Vec<usize> = Vec::with_capacity(batch.len());
+            batch_slots.resize_with(batch.len(), || None);
+            let store_handles = store::batch_read_handles();
+            let store_direct_ok = store::direct() && !store::check();
+            let mut planned_ops = 0usize;
+
             for (idx, job) in batch.iter().enumerate() {
-                if batch_needs_archive_read(&job.request, job.into.as_ref()) {
-                    let sz = job.request.source_size as usize;
-                    preread_bufs[idx] = Some(scratch.take(sz));
-                    read_indices.push(idx);
+                let req = &job.request;
+                let opts = req.options;
+                if opts & (PAGE_DESTINATION | MEMORY_SOURCE) != 0
+                    || opts & !(ZLIB | BCPACK | MEMORY_SOURCE) != 0
+                    || req.source.is_null()
+                    || req.destination.is_null()
+                    || req.source_size == 0
+                {
+                    continue;
+                }
+                let bc = ((opts & BCPACK) >> 1) as u8;
+                if opts & (ZLIB | BCPACK) == 0 {
+                    if req.source_size <= req.destination_size && check_file_range(req).is_ok() {
+                        match job.into.as_ref() {
+                            Some(Destination::Buffer(_)) => {
+                                batch_slots[idx] = Some(BatchSlot::PlainDirect(planned_ops));
+                                planned_ops += 1;
+                            }
+                            Some(Destination::Title) => {
+                                let buf = scratch.take(req.source_size as usize);
+                                batch_slots[idx] = Some(BatchSlot::Archive(buf, planned_ops));
+                                planned_ops += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                if bc != 0 {
+                    if let (Some(_), Some(wanted)) = (store_handles, store::wanted(req, file_id(req)))
+                        && let Some(loc) = stats::timed(Phase::Store, || wanted.find())
+                    {
+                        if store_direct_ok
+                            && loc.decoded_len() <= req.destination_size as usize
+                            && matches!(job.into.as_ref(), Some(Destination::Buffer(_)))
+                        {
+                            let head = scratch.take(loc.head_len());
+                            let head_op = planned_ops;
+                            let body_op = planned_ops + 1;
+                            batch_slots[idx] = Some(BatchSlot::StoreDirect {
+                                loc,
+                                head,
+                                head_op,
+                                body_op,
+                            });
+                            planned_ops += 2;
+                        } else if !store::check() {
+                            let buf = scratch.take(loc.record_len_usize());
+                            batch_slots[idx] = Some(BatchSlot::StoreRecord {
+                                loc,
+                                buf,
+                                op: planned_ops,
+                            });
+                            planned_ops += 1;
+                        }
+                        continue;
+                    }
+                }
+                if batch_needs_archive_read(req, job.into.as_ref()) {
+                    let buf = scratch.take(req.source_size as usize);
+                    batch_slots[idx] = Some(BatchSlot::Archive(buf, planned_ops));
+                    planned_ops += 1;
                 }
             }
-            if read_indices.len() >= 2 {
+
+            if planned_ops >= 2 {
                 let _zone = larp_tracy::zone!("dstorage: read");
                 stats::timed(Phase::Read, || {
-                    // SAFETY: every job in `batch` holds a `QueuedRequest` ref on its `File`
-                    // and `preread_bufs[idx]` owns a distinct heap allocation per `idx`.
-                    let mut ops: Vec<ioring::BatchReadOp<'_>> = Vec::with_capacity(read_indices.len());
-                    for &idx in &read_indices {
+                    let mut ops: Vec<ioring::BatchReadOp<'_>> = Vec::with_capacity(planned_ops);
+                    for (idx, slot) in batch_slots.iter_mut().enumerate() {
                         let req = &batch[idx].request;
-                        let entry = unsafe { &*req.source.cast::<Instance<File>>() };
-                        let sync_file = &entry.state.file;
-                        let ioring_file = entry.state.overlapped.as_ref().unwrap_or(sync_file);
-                        let buf = preread_bufs[idx].as_mut().unwrap();
-                        // SAFETY: disjoint `Vec<u8>` allocations per distinct `idx` in `read_indices`.
-                        let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
-                        ops.push(ioring::BatchReadOp {
-                            ioring_file,
-                            fallback_file: sync_file,
-                            offset: req.offset,
-                            out,
-                            done: 0,
-                            err: None,
-                        });
+                        match slot {
+                            Some(BatchSlot::Archive(buf, _)) => {
+                                // SAFETY: job holds `QueuedRequest` ref on `File`; `buf` is unique to `idx`.
+                                let entry = unsafe { &*req.source.cast::<Instance<File>>() };
+                                let sync_file = &entry.state.file;
+                                let ioring_file = entry.state.overlapped.as_ref().unwrap_or(sync_file);
+                                let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file,
+                                    fallback_file: sync_file,
+                                    offset: req.offset,
+                                    zero_copy: out.len() > 64 * 1024,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
+                            Some(BatchSlot::PlainDirect(_)) => {
+                                // SAFETY: owned transient `Destination::Buffer` holds `destination_size >= source_size`
+                                // bytes uniquely for this `job` until Phase 3/4 releases `job.into`.
+                                let entry = unsafe { &*req.source.cast::<Instance<File>>() };
+                                let sync_file = &entry.state.file;
+                                let ioring_file = entry.state.overlapped.as_ref().unwrap_or(sync_file);
+                                let out = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        req.destination.cast::<u8>(),
+                                        req.source_size as usize,
+                                    )
+                                };
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file,
+                                    fallback_file: sync_file,
+                                    offset: req.offset,
+                                    zero_copy: true,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
+                            Some(BatchSlot::StoreDirect { loc, head, .. }) => {
+                                let (ov, sync) = store_handles.unwrap();
+                                // SAFETY: `head` is unique to `idx`, `req.destination` is an owned transient buffer.
+                                let head_out =
+                                    unsafe { std::slice::from_raw_parts_mut(head.as_mut_ptr(), head.len()) };
+                                let body_out = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        req.destination.cast::<u8>(),
+                                        loc.decoded_len(),
+                                    )
+                                };
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file: ov,
+                                    fallback_file: sync,
+                                    offset: loc.offset(),
+                                    zero_copy: false,
+                                    out: head_out,
+                                    done: 0,
+                                    err: None,
+                                });
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file: ov,
+                                    fallback_file: sync,
+                                    offset: loc.offset() + loc.head_len() as u64,
+                                    zero_copy: true,
+                                    out: body_out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
+                            Some(BatchSlot::StoreRecord { loc, buf, .. }) => {
+                                let (ov, sync) = store_handles.unwrap();
+                                // SAFETY: `buf` is unique to `idx`.
+                                let out = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr(), buf.len()) };
+                                ops.push(ioring::BatchReadOp {
+                                    ioring_file: ov,
+                                    fallback_file: sync,
+                                    offset: loc.offset(),
+                                    zero_copy: out.len() > 64 * 1024,
+                                    out,
+                                    done: 0,
+                                    err: None,
+                                });
+                            }
+                            None => {}
+                        }
                     }
                     ioring::read_batch(&mut ops);
-                    for (op_i, &idx) in read_indices.iter().enumerate() {
-                        let op = &ops[op_i];
-                        let want = batch[idx].request.source_size as usize;
-                        preread_res[idx] = Some(if let Some(ref e) = op.err {
+                    batch_op_results.reserve(ops.len());
+                    for op in &ops {
+                        batch_op_results.push(if let Some(ref e) = op.err {
                             Err(from_win32(e))
-                        } else if op.done < want {
+                        } else if op.done < op.out.len() {
                             Err(END_OF_FILE)
                         } else {
                             Ok(op.done)
@@ -1356,10 +1501,16 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                     }
                 });
             } else {
-                // Only 0 or 1 archive miss in this batch; return scratch and let single path run.
-                for slot in &mut preread_bufs {
-                    if let Some(v) = slot.take() {
-                        scratch.give(v);
+                // Only 0 or 1 batchable read; return scratch and run normal single-request path.
+                for slot in &mut batch_slots {
+                    match slot.take() {
+                        Some(BatchSlot::Archive(v, _)) | Some(BatchSlot::StoreRecord { buf: v, .. }) => {
+                            scratch.give(v);
+                        }
+                        Some(BatchSlot::StoreDirect { head, .. }) => {
+                            scratch.give(head);
+                        }
+                        Some(BatchSlot::PlainDirect(_)) | None => {}
                     }
                 }
             }
@@ -1370,16 +1521,77 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         to_detile.clear();
         for (idx, mut job) in batch.drain(..).enumerate() {
             stats::started(job.queued);
-            let pre_buf = preread_bufs.get_mut(idx).and_then(Option::take);
-            let pre_res = preread_res.get_mut(idx).and_then(Option::take);
-            let result = caught(&job.request, || match (pre_buf.as_deref(), pre_res) {
-                (Some(bytes), Some(Ok(_))) => {
-                    execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), Some(bytes))
+            let slot = batch_slots.get_mut(idx).and_then(Option::take);
+            let mut give_back: Option<Vec<u8>> = None;
+            let result = caught(&job.request, || match slot {
+                Some(BatchSlot::PlainDirect(op_i)) => match batch_op_results[op_i] {
+                    Ok(_) => Ok(Served::Plain),
+                    Err(hr) => Err(fail(&job.request, hr, "reading the plain source")),
+                },
+                Some(BatchSlot::StoreDirect { loc, head, head_op, body_op }) => {
+                    let ok = batch_op_results[head_op].is_ok()
+                        && batch_op_results[body_op].is_ok()
+                        && store::wanted(&job.request, file_id(&job.request)).is_some_and(|w| {
+                            // SAFETY: body was just read into `Destination::Buffer` of length `>= loc.decoded_len()`.
+                            let body = unsafe {
+                                std::slice::from_raw_parts(
+                                    job.request.destination.cast::<u8>(),
+                                    loc.decoded_len(),
+                                )
+                            };
+                            w.verify_and_count_batch(loc, &head, body)
+                        });
+                    give_back = Some(head);
+                    if ok {
+                        Ok(Served::Stored)
+                    } else {
+                        execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None)
+                    }
                 }
-                (_, Some(Err(hr))) => Err(fail(&job.request, hr, "reading the source")),
-                _ => execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None),
+                Some(BatchSlot::StoreRecord { loc, buf, op }) => {
+                    let head_len = loc.head_len();
+                    let ok = batch_op_results[op].is_ok()
+                        && buf.len() >= head_len + loc.decoded_len()
+                        && store::wanted(&job.request, file_id(&job.request)).is_some_and(|w| {
+                            w.verify_and_count_batch(
+                                loc,
+                                &buf[..head_len],
+                                &buf[head_len..head_len + loc.decoded_len()],
+                            )
+                        });
+                    let out = if ok {
+                        let size = job.request.destination_size as usize;
+                        let n = loc.decoded_len().min(size);
+                        let body = &buf[head_len..head_len + n];
+                        stats::timed(Phase::Write, || {
+                            into_destination(&job.request, job.into.as_ref(), size, |dst| {
+                                dst[..n].copy_from_slice(body);
+                                Ok(n)
+                            })
+                        })
+                        .map(|()| Served::Stored)
+                    } else {
+                        execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None)
+                    };
+                    give_back = Some(buf);
+                    out
+                }
+                Some(BatchSlot::Archive(buf, op_i)) => {
+                    let res = match batch_op_results[op_i] {
+                        Ok(_) => execute_with_preread(
+                            &job.request,
+                            job.into.as_ref(),
+                            next.as_ref(),
+                            Some(&buf),
+                        ),
+                        Err(hr) => Err(fail(&job.request, hr, "reading the source")),
+                    };
+                    give_back = Some(buf);
+                    res
+                }
+                None => execute_with_preread(&job.request, job.into.as_ref(), next.as_ref(), None),
             });
-            if let Some(v) = pre_buf {
+            if let Some(v) = give_back {
                 scratch.give(v);
             }
             if matches!(job.into, Some(Destination::Buffer(_))) {
@@ -1909,9 +2121,45 @@ impl Request {
 /// releasing an `IDStorageFile` after enqueueing cannot free it while the
 /// request is still queued or running.
 /// Live count of `QueuedRequest`s whose destination is a title memory address
-/// (`address_destination().is_some()`). Maintained via RAII (`new`/`Drop`) so
-/// `destination_in_flight()` returns `false` lock-free when zero are active.
+/// (`address_destination().is_some()`). Maintained via RAII (`new`/`Drop`) alongside a
+/// refcounted 256-bucket 64 KiB page-range Bloom filter (`V3-2.9`) so
+/// `destination_in_flight()` returns `false` lock-free even during streaming bursts!
 static ACTIVE_ADDR_REQUESTS: AtomicUsize = AtomicUsize::new(0);
+const DEST_BLOOM_BUCKETS: usize = 256;
+const DEST_BLOOM_SHIFT: u32 = 16; // 64 KiB pages
+const DEST_BLOOM_MAX_PAGES: usize = 64; // spans > 4 MiB use overflow counter
+static DEST_BLOOM: [std::sync::atomic::AtomicU32; DEST_BLOOM_BUCKETS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; DEST_BLOOM_BUCKETS];
+static DEST_BLOOM_OVERFLOW: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+fn dest_bloom_bucket(page: usize) -> usize {
+    (page.wrapping_mul(0x9E37_79B9_7F4A_7C15usize) >> 56) & (DEST_BLOOM_BUCKETS - 1)
+}
+
+#[inline]
+fn dest_bloom_adjust(at: usize, len: usize, add: bool) {
+    if len == 0 {
+        return;
+    }
+    let first = at >> DEST_BLOOM_SHIFT;
+    let last = at.saturating_add(len - 1) >> DEST_BLOOM_SHIFT;
+    let pages = last.saturating_sub(first) + 1;
+    if pages <= DEST_BLOOM_MAX_PAGES {
+        for p in first..=last {
+            let slot = &DEST_BLOOM[dest_bloom_bucket(p)];
+            if add {
+                slot.fetch_add(1, Ordering::Release);
+            } else {
+                slot.fetch_sub(1, Ordering::Release);
+            }
+        }
+    } else if add {
+        DEST_BLOOM_OVERFLOW.fetch_add(1, Ordering::Release);
+    } else {
+        DEST_BLOOM_OVERFLOW.fetch_sub(1, Ordering::Release);
+    }
+}
 
 struct QueuedRequest {
     request: Request,
@@ -1922,7 +2170,8 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        if request.address_destination().is_some() {
+        if let Some((at, len)) = request.address_destination() {
+            dest_bloom_adjust(at, len, true);
             ACTIVE_ADDR_REQUESTS.fetch_add(1, Ordering::Release);
         }
         Self { request }
@@ -1941,8 +2190,9 @@ impl QueuedRequest {
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
         self.release_file();
-        if self.request.address_destination().is_some() {
+        if let Some((at, len)) = self.request.address_destination() {
             ACTIVE_ADDR_REQUESTS.fetch_sub(1, Ordering::Release);
+            dest_bloom_adjust(at, len, false);
         }
     }
 }
@@ -1960,8 +2210,24 @@ impl std::ops::Deref for QueuedRequest {
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
-    if ACTIVE_ADDR_REQUESTS.load(Ordering::Acquire) == 0 {
+    if len == 0 || ACTIVE_ADDR_REQUESTS.load(Ordering::Acquire) == 0 {
         return false;
+    }
+    if DEST_BLOOM_OVERFLOW.load(Ordering::Acquire) == 0 {
+        let first = at >> DEST_BLOOM_SHIFT;
+        let last = at.saturating_add(len - 1) >> DEST_BLOOM_SHIFT;
+        if last.saturating_sub(first) + 1 <= DEST_BLOOM_MAX_PAGES {
+            let mut hit = false;
+            for p in first..=last {
+                if DEST_BLOOM[dest_bloom_bucket(p)].load(Ordering::Acquire) != 0 {
+                    hit = true;
+                    break;
+                }
+            }
+            if !hit {
+                return false;
+            }
+        }
     }
     let Some(scheduler) = scheduler() else {
         return false;

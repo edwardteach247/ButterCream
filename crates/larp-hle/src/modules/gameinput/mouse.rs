@@ -1872,9 +1872,86 @@ pub fn look_invert_y() -> bool {
 }
 
 #[cfg(windows)]
+static RAW_KB_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// Lock-free 256-bit keyboard state bitmap maintained from `WM_INPUT` (`RIM_TYPEKEYBOARD`)
+/// so `gameinput::host::keys()` performs 0 `GetAsyncKeyState` Win32 syscalls/sec (`V3-2.9`,
+/// down from ~122,000/s at 500 Hz!). Cleared on `WM_KILLFOCUS` / focus loss.
+#[cfg(windows)]
+static RAW_KB_BITS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(windows)]
+pub(super) fn raw_keyboard_active() -> bool {
+    RAW_KB_REGISTERED.load(Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub(super) fn clear_raw_keyboard() {
+    for w in &RAW_KB_BITS {
+        w.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn snapshot_raw_keyboard() -> [u64; 4] {
+    [
+        RAW_KB_BITS[0].load(Ordering::Acquire),
+        RAW_KB_BITS[1].load(Ordering::Acquire),
+        RAW_KB_BITS[2].load(Ordering::Acquire),
+        RAW_KB_BITS[3].load(Ordering::Acquire),
+    ]
+}
+
+#[cfg(windows)]
+fn register_raw_keyboard(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    if RAW_KB_REGISTERED.load(Ordering::Acquire) {
+        return;
+    }
+    let rid = RAWINPUTDEVICE {
+        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+        usUsage: 0x06,     // HID_USAGE_GENERIC_KEYBOARD
+        dwFlags: 0,
+        hwndTarget: hwnd,
+    };
+    let ok = unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
+    if ok != 0 {
+        RAW_KB_REGISTERED.store(true, Ordering::Release);
+        tracing::info!("keyboard: Raw Input (RIM_TYPEKEYBOARD) registered for zero-syscall 500 Hz polling");
+    }
+}
+
+#[cfg(windows)]
+fn handle_raw_keyboard_event(vkey: u16, make_code: u16, flags: u16) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VSC_TO_VK_EX, MapVirtualKeyW};
+    const RI_KEY_BREAK: u16 = 0x01;
+    const RI_KEY_E0: u16 = 0x02;
+    if vkey == 0xFF || vkey == 0 || vkey > 0xFE {
+        return;
+    }
+    let vk: u8 = match vkey as u8 {
+        0x10 => {
+            let mapped = unsafe { MapVirtualKeyW(u32::from(make_code), MAPVK_VSC_TO_VK_EX) } as u8;
+            if mapped == 0xA0 || mapped == 0xA1 { mapped } else { 0xA0 }
+        }
+        0x11 => if (flags & RI_KEY_E0) != 0 { 0xA3 } else { 0xA2 },
+        0x12 => if (flags & RI_KEY_E0) != 0 { 0xA5 } else { 0xA4 },
+        other => other,
+    };
+    let word = usize::from(vk >> 6);
+    let bit = 1u64 << (vk & 63);
+    if (flags & RI_KEY_BREAK) != 0 {
+        RAW_KB_BITS[word].fetch_and(!bit, Ordering::Release);
+    } else {
+        RAW_KB_BITS[word].fetch_or(bit, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
     RAW_INPUT_HWND.store(hwnd as usize, Ordering::Relaxed);
+    register_raw_keyboard(hwnd);
     if !mnk_enabled() || REGISTERED.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -1975,9 +2052,84 @@ pub fn handle_window_message(
     lparam: isize,
 ) -> bool {
     use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+        RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    // V3-2.9: Always register & process Raw Input keyboard packets + focus loss
+    // BEFORE `mnk_enabled()` / `CAPTURED` checks so `gameinput::host::keys()` runs
+    // lock-free with zero `GetAsyncKeyState` syscalls even when KB+M look is off.
+    if !RAW_KB_REGISTERED.load(Ordering::Relaxed) {
+        register_raw_keyboard(hwnd);
+    }
+    if message == wm::WM_KILLFOCUS || (message == wm::WM_ACTIVATE && (wparam & 0xFFFF) == 0) {
+        clear_raw_keyboard();
+    } else if message == wm::WM_INPUT {
+        let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let got = unsafe {
+            GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                raw.as_mut_ptr().cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if got != u32::MAX {
+            let raw = unsafe { raw.assume_init() };
+            if raw.header.dwType == RIM_TYPEKEYBOARD as u32 {
+                let kb = unsafe { raw.data.keyboard };
+                handle_raw_keyboard_event(kb.VKey, kb.MakeCode, kb.Flags);
+                return false;
+            }
+            if raw.header.dwType == RIM_TYPEMOUSE as u32 {
+                if mnk_enabled() {
+                    RAW_INPUT_HWND.store(hwnd as usize, Ordering::Relaxed);
+                    if !REGISTERED.load(Ordering::Relaxed) {
+                        register_raw_mouse(hwnd);
+                    }
+                    let hint_fresh = {
+                        let last = LAST_MAP_POLL_US.load(Ordering::Acquire);
+                        last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
+                    };
+                    let on_map = if CAPTURED.load(Ordering::Relaxed)
+                        && !MAP_RELEASED.load(Ordering::Relaxed)
+                        && hint_fresh
+                        && !MAP_OPEN_HINT.load(Ordering::Relaxed)
+                    {
+                        false
+                    } else {
+                        crate::mapmouse::is_map_active()
+                    };
+                    if on_map {
+                        if CAPTURED.load(Ordering::Relaxed) {
+                            set_capture(hwnd, false);
+                            MAP_RELEASED.store(true, Ordering::Relaxed);
+                        }
+                    } else if MAP_RELEASED.load(Ordering::Relaxed) && !crate::settings::is_open() {
+                        MAP_RELEASED.store(false, Ordering::Relaxed);
+                        set_capture(hwnd, true);
+                    } else if !REBIND_CAPTURING.load(Ordering::Relaxed)
+                        && MENU_RELEASED.load(Ordering::Relaxed)
+                        && super::menumouse::current_mode() != super::menumouse::UiMode::Menu
+                        && !crate::settings::is_open()
+                    {
+                        MENU_RELEASED.store(false, Ordering::Relaxed);
+                        set_capture(hwnd, true);
+                    }
+                    if CAPTURED.load(Ordering::Relaxed) {
+                        let m = unsafe { raw.data.mouse };
+                        if (m.usFlags & 1) == 0 {
+                            handle_relative_motion(m.lLastX, m.lLastY);
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+    }
 
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {

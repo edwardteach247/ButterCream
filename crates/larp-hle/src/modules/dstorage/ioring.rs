@@ -576,10 +576,11 @@ fn read_on_ring(
     let raw_handle = file.as_raw_handle().cast::<c_void>();
     let (file_ref, used_reg) = ring.handle_ref(raw_handle, use_reg);
 
-    // Stage 3.5: Use pre-registered 2 MiB kernel bounce buffer (`IORING_REF_REGISTERED`,
-    // BufferIndex=0) when the read fits (95%+ of archive reads) to eliminate per-SQE
-    // kernel `MmProbeAndLockPages` / MDL allocation & teardown!
-    let use_reg_buf = ring.reg_bounce.is_some() && out.len() <= REG_BOUNCE_BYTES;
+    // V3-2.9: Only bounce small reads (`<= 64 KiB`) through `reg_bounce` where skipping
+    // kernel MDL lock/unlock wins over a memcpy; larger reads DMA directly into `out` via
+    // `IORING_REF_RAW` with zero intermediate copy!
+    const REG_BOUNCE_SMALL_MAX: usize = 64 * 1024;
+    let use_reg_buf = ring.reg_bounce.is_some() && out.len() <= REG_BOUNCE_SMALL_MAX;
 
     // Submit up to MAX_BATCH_SQES pipelined chunks per SubmitIoRing syscall.
     let mut done = 0usize;
@@ -718,6 +719,9 @@ pub(super) struct BatchReadOp<'a> {
     pub(super) fallback_file: &'a File,
     pub(super) offset: u64,
     pub(super) out: &'a mut [u8],
+    /// When `true`, bypass `reg_bounce` and DMA straight into `out` via `IORING_REF_RAW`
+    /// (`V3-2.9` zero-copy transient mip buffers & large reads).
+    pub(super) zero_copy: bool,
     pub(super) done: usize,
     pub(super) err: Option<io::Error>,
 }
@@ -831,7 +835,12 @@ fn read_batch_on_ring(ring: &mut ThreadRing, ops: &mut [BatchReadOp<'_>], use_re
                     break 'pack;
                 }
                 let chunk_len = (op.out.len() - cursor).min(PIPELINE_CHUNK);
-                let bounce_off = if has_reg_bounce && reg_cursor + chunk_len <= REG_BOUNCE_BYTES {
+                const REG_BOUNCE_SMALL_MAX: usize = 64 * 1024;
+                let bounce_off = if !op.zero_copy
+                    && has_reg_bounce
+                    && chunk_len <= REG_BOUNCE_SMALL_MAX
+                    && reg_cursor + chunk_len <= REG_BOUNCE_BYTES
+                {
                     let off = reg_cursor;
                     reg_cursor += chunk_len;
                     used_reg_buf_round = true;
@@ -1134,6 +1143,7 @@ mod tests {
                     ioring_file: if use_f1 { &f1 } else { &f2 },
                     fallback_file: if use_f1 { &f1 } else { &f2 },
                     offset: off as u64,
+                    zero_copy: buf.len() > 64 * 1024,
                     out: buf.as_mut_slice(),
                     done: 0,
                     err: None,

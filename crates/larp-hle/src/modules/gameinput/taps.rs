@@ -29,13 +29,28 @@ pub(super) struct Taps {
     expires: [u64; 16],
 }
 
-fn bits(p: PadState) -> u16 {
+pub(super) fn bits(p: PadState) -> u16 {
     (p.buttons & 0x3fff) as u16
         | (u16::from(p.left_trigger > 0.5) << 14)
         | (u16::from(p.right_trigger > 0.5) << 15)
 }
 
 impl Taps {
+    /// Applies a pre-encoded button bitmask captured lock-free by `current_reading()` (`V3-2.9`).
+    pub(super) fn read_bits(&mut self, seen: u16) {
+        let mut held = seen & self.lifted;
+        while held != 0 {
+            self.unread[held.trailing_zeros() as usize] = 0;
+            held &= held - 1;
+        }
+        let mut read = seen & !self.shown;
+        while read != 0 {
+            let i = read.trailing_zeros() as usize;
+            read &= read - 1;
+            self.unread[i] = self.unread[i].saturating_sub(1);
+        }
+        self.shown = seen;
+    }
     pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
         if !active {
             *self = Taps::default();
@@ -82,6 +97,7 @@ impl Taps {
     /// was a press read. One seen down while the keys lifted it for a press
     /// is held by another device (a physical pad): the press went into that
     /// hold, and kept it would come after the hold ends, as a press of its own.
+    #[cfg(test)]
     pub(super) fn read(&mut self, pad: PadState) {
         let seen = bits(pad);
         let mut held = seen & self.lifted;

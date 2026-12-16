@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -1737,6 +1737,10 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// 2-epoch RCU deferred retirement queues so lock-free `current_reading()`
+    /// never races with `history.pop_front()` drops (`V3-2.9`).
+    retired_prev: Vec<Ref>,
+    retired_cur: Vec<Ref>,
 }
 
 pub struct Hub {
@@ -1755,6 +1759,16 @@ pub struct Hub {
     /// Event-driven wakeup for the rumble thread so it sleeps completely when idle.
     rumble_pending: Mutex<bool>,
     rumble_wake: Condvar,
+    /// Lock-free published latest reading snapshot per slot (`V3-2.9`), protected
+    /// from premature drop by the 2-epoch RCU `latest_epoch` / `retire_guard`.
+    latest: [AtomicPtr<Reading>; DEVICES],
+    latest_connected: [AtomicBool; DEVICES],
+    latest_seq: [AtomicU64; DEVICES],
+    latest_epoch: AtomicU64,
+    retire_guard: [AtomicU32; 2],
+    /// Lock-free tap read acknowledgements (`0x8000_0000 | seen_bits`) written by
+    /// `current_reading()` and drained by the poll thread prior to `taps[slot].poll()`.
+    tap_reads: [AtomicU32; FALLBACK + 1],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1790,6 +1804,12 @@ impl Hub {
             rumble_dirty: std::sync::atomic::AtomicU8::new(0),
             rumble_pending: Mutex::new(false),
             rumble_wake: Condvar::new(),
+            latest: [const { AtomicPtr::new(std::ptr::null_mut()) }; DEVICES],
+            latest_connected: [const { AtomicBool::new(false) }; DEVICES],
+            latest_seq: [const { AtomicU64::new(0) }; DEVICES],
+            latest_epoch: AtomicU64::new(0),
+            retire_guard: [const { AtomicU32::new(0) }; 2],
+            tap_reads: [const { AtomicU32::new(0) }; FALLBACK + 1],
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1798,6 +1818,8 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                retired_prev: Vec::new(),
+                retired_cur: Vec::new(),
             }),
             returned: Condvar::new(),
         }));
@@ -1959,7 +1981,7 @@ impl Hub {
             pad.buttons &= TITLE_BUTTONS;
         }
         let blocked = menu_taken || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let events = self.state().poll(self, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -2002,11 +2024,19 @@ impl Hub {
 impl State {
     fn poll(
         &mut self,
-        devices: &[Device; DEVICES],
+        hub: &Hub,
         mut pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
         blocked: bool,
     ) -> Vec<Event> {
+        let devices = &hub.devices;
+        // Drain lock-free tap read acknowledgements recorded by `current_reading()` (`V3-2.9`).
+        for (slot, pending) in hub.tap_reads.iter().enumerate() {
+            let v = pending.swap(0, Ordering::AcqRel);
+            if (v & 0x8000_0000) != 0 {
+                self.taps[slot].read_bits((v & 0xFFFF) as u16);
+            }
+        }
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
@@ -2024,9 +2054,9 @@ impl State {
         if merge_pads() {
             let keys_pad = self.taps[0].poll(typed, capture, now);
             let pad = with_keys(merged(&pads), &keys_pad);
-            self.update(devices, 0, Some(Value::Pad(pad)), now, &mut events);
+            self.update(hub, devices, 0, Some(Value::Pad(pad)), now, &mut events);
             for slot in 1..=FALLBACK {
-                self.update(devices, slot, None, now, &mut events);
+                self.update(hub, devices, slot, None, now, &mut events);
             }
         } else {
             let any_pad = pads.iter().any(Option::is_some);
@@ -2039,10 +2069,20 @@ impl State {
                 // start screen) never heard the keyboard.
                 let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
                 let pad = pad.map(|p| with_keys(p, &keys));
-                self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+                self.update(hub, devices, slot, pad.map(Value::Pad), now, &mut events);
             }
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(hub, devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        // Advance 2-epoch RCU retirement when the previous epoch has zero active readers.
+        let cur_ep = (hub.latest_epoch.load(Ordering::Relaxed) & 1) as usize;
+        let prev_ep = cur_ep ^ 1;
+        if !self.retired_prev.is_empty() && hub.retire_guard[prev_ep].load(Ordering::Acquire) == 0 {
+            self.retired_prev.clear();
+        }
+        if self.retired_prev.is_empty() && !self.retired_cur.is_empty() {
+            std::mem::swap(&mut self.retired_prev, &mut self.retired_cur);
+            hub.latest_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         events
     }
 
@@ -2050,6 +2090,7 @@ impl State {
     /// the device came or went.
     fn update(
         &mut self,
+        hub: &Hub,
         devices: &[Device; DEVICES],
         index: usize,
         value: Option<Value>,
@@ -2067,17 +2108,23 @@ impl State {
                 stats::changed(index, slot.sequence, now, pad);
             }
             if slot.history.len() == HISTORY {
-                slot.history.pop_front();
+                if let Some(old) = slot.history.pop_front() {
+                    self.retired_cur.push(old);
+                }
             }
-            slot.history.push_back(Ref::new(Reading {
+            let r = Ref::new(Reading {
                 vtable: &READING,
                 refs: AtomicU32::new(1),
                 device: &devices[index],
                 sequence: slot.sequence,
                 timestamp: now,
                 value,
-            }));
+            });
+            hub.latest[index].store(r.0.as_ptr(), Ordering::Release);
+            hub.latest_seq[index].store(slot.sequence, Ordering::Release);
+            slot.history.push_back(r);
         }
+        hub.latest_connected[index].store(slot.connected, Ordering::Release);
         if was != slot.connected {
             tracing::debug!(device = index, connected = !was, "input device: connection changed");
             let (current, previous) = if was {
@@ -2173,40 +2220,98 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    stats::call(stats::Call::Current, hub.index(device));
-    let mut state = hub.state();
-    let newest = |i: usize| {
-        state.slots[i]
-            .history
-            .back()
-            .filter(|r| r.kind() & kind != 0)
-    };
-    let found = if device.is_null() {
-        (0..DEVICES)
-            .filter(|&i| state.slots[i].connected)
-            .filter_map(newest)
-            .max_by_key(|r| r.timestamp)
-    } else {
-        match hub.index(device) {
-            None => return fail(out, E_INVALIDARG),
-            Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => newest(i),
+    let dev_idx = hub.index(device);
+    stats::call(stats::Call::Current, dev_idx);
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // V3-2.9: 100% lock-free 2-epoch RCU read of the latest published reading
+    // snapshot (zero `hub.state()` mutex contention with the 500 Hz poll thread!).
+    let ep = (hub.latest_epoch.load(Ordering::Acquire) & 1) as usize;
+    hub.retire_guard[ep].fetch_add(1, Ordering::AcqRel);
+    let mut disconnected = false;
+    let mut invalid_arg = false;
+    let mut picked_ptr: *const Reading = std::ptr::null();
+    let mut picked_seq: u64 = 0;
+    let mut picked_ts: u64 = 0;
+    let mut picked_slot: usize = 0;
+    let mut picked_pad: Option<PadState> = None;
+
+    if device.is_null() {
+        let mut best_ts: u64 = 0;
+        for i in 0..DEVICES {
+            if !hub.latest_connected[i].load(Ordering::Acquire) {
+                continue;
+            }
+            let ptr = hub.latest[i].load(Ordering::Acquire);
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: pinned in active RCU epoch `ep` until `retire_guard[ep]` decrements.
+            let r = unsafe { &*ptr };
+            if r.kind() & kind != 0 && (picked_ptr.is_null() || r.timestamp >= best_ts) {
+                picked_ptr = ptr;
+                best_ts = r.timestamp;
+                picked_slot = i;
+            }
         }
-    };
+    } else {
+        match dev_idx {
+            None => invalid_arg = true,
+            Some(i) if !hub.latest_connected[i].load(Ordering::Acquire) => disconnected = true,
+            Some(i) => {
+                let ptr = hub.latest[i].load(Ordering::Acquire);
+                if !ptr.is_null() {
+                    let r = unsafe { &*ptr };
+                    if r.kind() & kind != 0 {
+                        picked_ptr = ptr;
+                        picked_slot = i;
+                    }
+                }
+            }
+        }
+    }
+
+    if !picked_ptr.is_null() {
+        // SAFETY: pinned in active RCU epoch; `reading_add_ref` grants the caller its own ref.
+        reading_add_ref(picked_ptr);
+        let r = unsafe { &*picked_ptr };
+        picked_seq = r.sequence;
+        picked_ts = r.timestamp;
+        if let Value::Pad(p) = r.value {
+            picked_pad = Some(p);
+        }
+    }
+    hub.retire_guard[ep].fetch_sub(1, Ordering::Release);
+
+    if invalid_arg {
+        return fail(out, E_INVALIDARG);
+    }
+    if disconnected {
+        return fail(out, DEVICE_DISCONNECTED);
+    }
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
-        device = ?hub.index(device),
-        sequence = found.map(|r| r.sequence),
+        device = ?dev_idx,
+        sequence = (!picked_ptr.is_null()).then_some(picked_seq),
         "input: current reading"
     );
-    counted(&state, hub.index(device), found, true);
-    let seen = found.and_then(|r| match r.value {
-        Value::Pad(p) => Some((hub.index(r.device)?, p)),
-        _ => None,
-    });
-    let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
-    result
+    if !picked_ptr.is_null() {
+        if let Some(pad) = picked_pad {
+            let newest = hub.latest_seq[picked_slot].load(Ordering::Relaxed);
+            stats::pad_reading(picked_slot, picked_seq, picked_ts, newest, true);
+            if picked_slot <= FALLBACK {
+                hub.tap_reads[picked_slot]
+                    .store(0x8000_0000 | u32::from(taps::bits(pad)), Ordering::Release);
+            }
+        }
+        // SAFETY: `out` checked non-null; caller owns the `reading_add_ref` added above.
+        unsafe { out.write(picked_ptr.cast()) };
+        S_OK
+    } else {
+        stats::failed(dev_idx, false);
+        fail(out, READING_NOT_FOUND)
+    }
 }
 
 /// Counts what a reading call on `device` answers (`stats`).
@@ -2957,6 +3062,9 @@ mod host {
     }
 
     /// Keys held down while our process has focus, none without it.
+    /// V3-2.9: Reads the lock-free 256-bit `WM_INPUT` (`RIM_TYPEKEYBOARD`) bitmap
+    /// (`0` Win32 syscalls/sec vs `122,000/s` `GetAsyncKeyState`!), falling back to
+    /// `GetAsyncKeyState` only before the game window registers Raw Input.
     pub(super) fn keys() -> Vec<KeyState> {
         static SCAN_CODES: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
         let scan_codes = SCAN_CODES.get_or_init(|| {
@@ -2964,23 +3072,41 @@ mod host {
             std::array::from_fn(|vk| unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) })
         });
         let mut out = Vec::new();
-        if focused() {
-            // Left/right modifier keys only, as devices report them; no
-            // mouse buttons (below 0x08).
-            for vk in 0x08..=0xFE_u8 {
-                if (0x10..=0x12).contains(&vk) {
-                    continue;
-                }
-                // SAFETY: plain query.
-                if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+        if !focused() {
+            super::mouse::clear_raw_keyboard();
+            return out;
+        }
+        if super::mouse::raw_keyboard_active() {
+            let words = super::mouse::snapshot_raw_keyboard();
+            for (wi, mut bits) in words.into_iter().enumerate() {
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let vk = (wi * 64 + bit) as u8;
+                    if vk < 0x08 || vk == 0xFF || (0x10..=0x12).contains(&vk) {
+                        continue;
+                    }
                     out.push(KeyState {
                         scan_code: scan_codes[usize::from(vk)],
                         virtual_key: vk,
-                        // shortcut: no characters (code point 0);
-                        // the title reads scan codes and virtual keys only.
                         ..Default::default()
                     });
                 }
+            }
+            return out;
+        }
+        // Pre-window fallback before `RIM_TYPEKEYBOARD` is registered.
+        for vk in 0x08..=0xFE_u8 {
+            if (0x10..=0x12).contains(&vk) {
+                continue;
+            }
+            // SAFETY: plain query.
+            if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+                out.push(KeyState {
+                    scan_code: scan_codes[usize::from(vk)],
+                    virtual_key: vk,
+                    ..Default::default()
+                });
             }
         }
         out
