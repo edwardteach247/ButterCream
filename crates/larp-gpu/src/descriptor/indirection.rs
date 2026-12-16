@@ -1,0 +1,758 @@
+//! `V3-4.1`: Virtualized Bindless `IndirectionTable` (`4.75 MiB` ReBAR `GPU_UPLOAD`,
+//! 16-shard ABA-safe lock-free physical slot freelist + GPU frame quarantine) AND
+//! Unified `32 MiB` ReBAR `SlotTableRing` (`4 × 8 MiB` quadrants for `SLOT_TABLES`,
+//! eliminating per-list `Scratch` chunk churn & MDEI `FALLBACK_TABLE` breaks).
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::core::Interface;
+
+/// Maximum virtual title view slots supported by the `4.75 MiB` ReBAR
+/// `IndirectionTable` (`1,245,184 × 4 B = 4,980,736 B`; strictly `<= SLOT_STRIDES_COUNT`).
+pub(crate) const VIRTUAL_VIEWS_MAX: u32 = 1_245_184;
+
+/// Sentinel for an unmapped virtual or physical slot in CPU shadow tables.
+pub(crate) const UNMAPPED: u32 = u32::MAX;
+
+/// Empty sentinel for the 16-shard lock-free Treiber freelist.
+const FREE_EMPTY: u32 = u32::MAX;
+
+/// Number of cache-line-padded freelist shards (`virt & 15`).
+const FREELIST_SHARDS: usize = 16;
+
+/// `LARP_INDIRECTION_TABLE` (default OFF in Wave 4 so zero shader/PSO cache
+/// bump while shaders still index `ResourceDescriptorHeap[virt]` directly;
+/// enabled together with the 3-line `lower.rs:16669` shader hook in Wave 5).
+#[inline(always)]
+pub(crate) fn indirection_table_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_INDIRECTION_TABLE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            });
+            if on {
+                tracing::info!(
+                    virtual_max = VIRTUAL_VIEWS_MAX,
+                    "views: 4.75 MiB ReBAR IndirectionTable enabled (LARP_INDIRECTION_TABLE=1)"
+                );
+            }
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[repr(align(64))]
+struct FreelistShard {
+    /// Packed `(aba_gen << 32) | head_phys` (`FREE_EMPTY` when empty).
+    head: AtomicU64,
+}
+
+impl FreelistShard {
+    const fn new() -> Self {
+        Self {
+            head: AtomicU64::new(FREE_EMPTY as u64),
+        }
+    }
+}
+
+/// Lock-free virtual-to-physical bindless descriptor indirection table backed
+/// by a `4.75 MiB` ReBAR `GPU_UPLOAD` buffer (`IndirectionTable[virt] = phys`).
+pub(crate) struct IndirectionTable {
+    /// Backing GPU buffer (`None` only in headless unit-test mocks).
+    buffer: Option<ID3D12Resource>,
+    #[allow(dead_code)] // Wave 5 Option A root-SRV GPU VA accessor
+    gpu: u64,
+    /// Persistent write-combined (or mock) pointer to `virtual_count` `u32` slots.
+    data: *mut u32,
+    /// Owned backing store in unit-test mock mode (`None` in live GPU mode).
+    #[cfg(test)]
+    _mock_store: Option<Box<[u32]>>,
+    virtual_count: u32,
+    phys_cap: u32,
+    title_null: u32,
+    /// Authoritative CPU shadow `virt -> phys` (`UNMAPPED` when unmapped).
+    virt_to_phys: Box<[AtomicU32]>,
+    /// Reverse CPU shadow `phys -> virt` (`UNMAPPED` when free/quarantined).
+    phys_to_virt: Box<[AtomicU32]>,
+    /// Wait-free cold bump allocator `0..phys_cap` before freelist activates.
+    phys_next: AtomicU32,
+    /// 16-shard ABA-safe tagged Treiber freelist of retired physical slots.
+    shards: [FreelistShard; FREELIST_SHARDS],
+    /// Intrusive next-free links indexed by physical slot (`0..phys_cap`).
+    next_free: Box<[AtomicU32]>,
+    /// Mandatory GPU frame quarantine: `(phys, retire_frame)` cannot enter the
+    /// freelist until `host::last_landed_frame() >= retire_frame`.
+    quarantine: Mutex<VecDeque<(u32, u64)>>,
+    quarantine_len: AtomicU32,
+    live_phys: AtomicU32,
+    overflows: AtomicU64,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `data` points to a persistently
+// mapped buffer valid for the lifetime of `IndirectionTable` where each dword
+// `data[virt]` is written atomically/volatile under `made_locks[virt & 63]`
+// and read concurrently by GPU waves; all CPU shadows are atomic or mutex-guarded.
+unsafe impl Send for IndirectionTable {}
+unsafe impl Sync for IndirectionTable {}
+
+impl IndirectionTable {
+    /// Creates a live GPU-backed `IndirectionTable` initialized to `title_null`.
+    pub(crate) fn new(
+        host: &crate::host::Host,
+        virtual_count: u32,
+        phys_cap: u32,
+        title_null: u32,
+    ) -> Option<Self> {
+        let virtual_count = virtual_count.min(VIRTUAL_VIEWS_MAX);
+        if virtual_count == 0 || phys_cap == 0 {
+            return None;
+        }
+        let bytes = u64::from(virtual_count) * 4;
+        let (buffer, raw_ptr) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
+            Some(made) => made,
+            None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
+        };
+        // SAFETY: `raw_ptr` spans `virtual_count` `u32` elements; `buffer` is live.
+        let gpu = unsafe {
+            let dst = raw_ptr.cast::<u32>();
+            for i in 0..virtual_count as usize {
+                dst.add(i).write(title_null);
+            }
+            buffer.GetGPUVirtualAddress()
+        };
+        crate::host::name(&buffer, || format!("bindless IndirectionTable ({virtual_count} -> {phys_cap})"));
+        Some(Self {
+            buffer: Some(buffer),
+            gpu,
+            data: raw_ptr.cast::<u32>(),
+            #[cfg(test)]
+            _mock_store: None,
+            virtual_count,
+            phys_cap,
+            title_null,
+            virt_to_phys: (0..virtual_count as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
+            phys_to_virt: (0..phys_cap as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
+            phys_next: AtomicU32::new(0),
+            shards: [const { FreelistShard::new() }; FREELIST_SHARDS],
+            next_free: (0..phys_cap as usize).map(|_| AtomicU32::new(FREE_EMPTY)).collect(),
+            quarantine: Mutex::new(VecDeque::new()),
+            quarantine_len: AtomicU32::new(0),
+            live_phys: AtomicU32::new(0),
+            overflows: AtomicU64::new(0),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_mock(virtual_count: u32, phys_cap: u32, title_null: u32) -> Self {
+        let mut store: Box<[u32]> = vec![title_null; virtual_count as usize].into_boxed_slice();
+        let data = store.as_mut_ptr();
+        Self {
+            buffer: None,
+            gpu: 0,
+            data,
+            _mock_store: Some(store),
+            virtual_count,
+            phys_cap,
+            title_null,
+            virt_to_phys: (0..virtual_count as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
+            phys_to_virt: (0..phys_cap as usize).map(|_| AtomicU32::new(UNMAPPED)).collect(),
+            phys_next: AtomicU32::new(0),
+            shards: [const { FreelistShard::new() }; FREELIST_SHARDS],
+            next_free: (0..phys_cap as usize).map(|_| AtomicU32::new(FREE_EMPTY)).collect(),
+            quarantine: Mutex::new(VecDeque::new()),
+            quarantine_len: AtomicU32::new(0),
+            live_phys: AtomicU32::new(0),
+            overflows: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn buffer(&self) -> Option<&ID3D12Resource> {
+        self.buffer.as_ref()
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn gpu(&self) -> u64 {
+        self.gpu
+    }
+
+    #[inline(always)]
+    pub(crate) fn byte_width(&self) -> u64 {
+        u64::from(self.virtual_count) * 4
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn virtual_count(&self) -> u32 {
+        self.virtual_count
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn phys_cap(&self) -> u32 {
+        self.phys_cap
+    }
+
+    #[inline(always)]
+    pub(crate) fn live_phys(&self) -> u32 {
+        self.live_phys.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup(&self, virt: u32) -> Option<u32> {
+        let p = self.virt_to_phys.get(virt as usize)?.load(Ordering::Acquire);
+        (p != UNMAPPED).then_some(p)
+    }
+
+    #[inline(always)]
+    pub(crate) fn reverse(&self, phys: u32) -> Option<u32> {
+        let v = self.phys_to_virt.get(phys as usize)?.load(Ordering::Acquire);
+        (v != UNMAPPED).then_some(v)
+    }
+
+    /// Returns the existing physical slot for `virt` or allocates a fresh one
+    /// (cold bump first, then 16-shard ABA-safe lock-free Treiber pop).
+    /// Does NOT publish `IndirectionTable[virt]` yet: callers MUST finish
+    /// writing the D3D12 descriptor, shift, stride, and `kept` ref first, then
+    /// call [`Self::publish`] so GPU waves never see a half-initialized slot!
+    pub(crate) fn alloc_phys(&self, virt: u32) -> Option<(u32, bool)> {
+        if virt >= self.virtual_count {
+            return None;
+        }
+        let existing = self.virt_to_phys[virt as usize].load(Ordering::Acquire);
+        if existing != UNMAPPED {
+            return Some((existing, false));
+        }
+        // Wait-free cold bump while physical heap has never-used slots.
+        let mut next = self.phys_next.load(Ordering::Relaxed);
+        while next < self.phys_cap {
+            match self.phys_next.compare_exchange_weak(
+                next,
+                next + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(phys) => {
+                    self.live_phys.fetch_add(1, Ordering::Relaxed);
+                    return Some((phys, true));
+                }
+                Err(actual) => next = actual,
+            }
+        }
+        // Pop from preferred shard `virt & 15`, stealing across remaining shards.
+        let start = (virt as usize) & (FREELIST_SHARDS - 1);
+        for probe in 0..FREELIST_SHARDS {
+            let shard = &self.shards[(start + probe) & (FREELIST_SHARDS - 1)];
+            if let Some(phys) = self.pop_shard(shard) {
+                self.live_phys.fetch_add(1, Ordering::Relaxed);
+                return Some((phys, true));
+            }
+        }
+        let n = self.overflows.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n.is_power_of_two() {
+            tracing::warn!(
+                virt,
+                phys_cap = self.phys_cap,
+                live = self.live_phys.load(Ordering::Relaxed),
+                quarantined = self.quarantine_len.load(Ordering::Relaxed),
+                overflows = n,
+                "views: IndirectionTable physical heap saturated; slot left mapped to title_null"
+            );
+        }
+        None
+    }
+
+    /// Publishes `IndirectionTable[virt] = phys` AFTER the physical descriptor,
+    /// stride, shift, and `kept` reference are fully initialized.
+    #[inline]
+    pub(crate) fn publish(&self, virt: u32, phys: u32) {
+        debug_assert!(virt < self.virtual_count && phys < self.phys_cap);
+        self.phys_to_virt[phys as usize].store(virt, Ordering::Release);
+        self.virt_to_phys[virt as usize].store(phys, Ordering::Release);
+        // SAFETY: `virt < virtual_count`, write-combined/mapped single dword write.
+        unsafe { self.data.add(virt as usize).write_volatile(phys) };
+    }
+
+    /// Unmaps `virt` back to `title_null` immediately and places its physical
+    /// slot into the GPU frame quarantine until `cur_frame + 1` has landed.
+    pub(crate) fn retire(&self, virt: u32, cur_frame: u64) -> Option<u32> {
+        let slot = self.virt_to_phys.get(virt as usize)?;
+        let phys = slot.swap(UNMAPPED, Ordering::AcqRel);
+        if phys == UNMAPPED {
+            return None;
+        }
+        // SAFETY: `virt < virtual_count`; point GPU waves at `title_null` immediately.
+        unsafe { self.data.add(virt as usize).write_volatile(self.title_null) };
+        self.phys_to_virt[phys as usize].store(UNMAPPED, Ordering::Release);
+        let retire_frame = cur_frame.saturating_add(1);
+        let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back((phys, retire_frame));
+        self.quarantine_len.fetch_add(1, Ordering::Relaxed);
+        Some(phys)
+    }
+
+    /// Drains all quarantined physical slots whose `retire_frame <= landed_frame`,
+    /// invokes `on_reclaim(phys)` to retire COM refs/null descriptors/strides/shifts,
+    /// and pushes each reclaimed physical slot onto the 16-shard lock-free freelist.
+    pub(crate) fn drain_quarantine(&self, landed_frame: u64, mut on_reclaim: impl FnMut(u32)) -> u32 {
+        if self.quarantine_len.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        let mut ready = Vec::new();
+        {
+            let mut q = self.quarantine.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(&(_, retire)) = q.front() {
+                if landed_frame < retire {
+                    break;
+                }
+                if let Some((phys, _)) = q.pop_front() {
+                    ready.push(phys);
+                }
+            }
+            if !ready.is_empty() {
+                self.quarantine_len.fetch_sub(ready.len() as u32, Ordering::Relaxed);
+            }
+        }
+        let count = ready.len() as u32;
+        for phys in ready {
+            on_reclaim(phys);
+            self.live_phys.fetch_sub(1, Ordering::Relaxed);
+            self.push_shard(&self.shards[(phys as usize) & (FREELIST_SHARDS - 1)], phys);
+        }
+        count
+    }
+
+    #[inline]
+    fn pop_shard(&self, shard: &FreelistShard) -> Option<u32> {
+        let mut cur = shard.head.load(Ordering::Acquire);
+        loop {
+            let head = cur as u32;
+            if head == FREE_EMPTY {
+                return None;
+            }
+            let next = self.next_free[head as usize].load(Ordering::Acquire);
+            let aba_gen = (cur >> 32).wrapping_add(1);
+            let desired = (aba_gen << 32) | u64::from(next);
+            match shard.head.compare_exchange_weak(
+                cur,
+                desired,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.next_free[head as usize].store(FREE_EMPTY, Ordering::Relaxed);
+                    return Some(head);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn push_shard(&self, shard: &FreelistShard, phys: u32) {
+        let mut cur = shard.head.load(Ordering::Acquire);
+        loop {
+            let head = cur as u32;
+            self.next_free[phys as usize].store(head, Ordering::Release);
+            let aba_gen = (cur >> 32).wrapping_add(1);
+            let desired = (aba_gen << 32) | u64::from(phys);
+            match shard.head.compare_exchange_weak(
+                cur,
+                desired,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn read_gpu_entry(&self, virt: u32) -> u32 {
+        // SAFETY: `virt < virtual_count` inside test mock buffer.
+        unsafe { self.data.add(virt as usize).read_volatile() }
+    }
+}
+
+// ============================================================================
+// Unified Persistent 32 MiB ReBAR `SLOT_TABLES` Ring (`V3-4.1` + `V3-4.2(d)`)
+// ============================================================================
+
+/// Total capacity of the unified persistent `SLOT_TABLES` ring (`32 MiB` = `4 × 8 MiB`).
+/// Strictly satisfies `p.offset * 8 < 2^28` (`lower.rs:16614`) for every byte offset!
+pub(crate) const SLOT_TABLE_RING_BYTES: u64 = 32 << 20;
+const SLOT_RING_QUADRANTS: usize = 4;
+
+/// `LARP_SLOT_TABLE_RING` (default ON; `=0` disables and falls back to per-list `Scratch`).
+#[inline(always)]
+pub(crate) fn slot_table_ring_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    fn init() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = !std::env::var("LARP_SLOT_TABLE_RING").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            });
+            tracing::info!(
+                on,
+                mb = SLOT_TABLE_RING_BYTES >> 20,
+                "views: unified persistent 32 MiB ReBAR SLOT_TABLES ring (LARP_SLOT_TABLE_RING)"
+            );
+            on
+        })
+    }
+    let on = init();
+    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[repr(align(64))]
+struct RingGuard {
+    cursor: AtomicU64,
+    quad_retire_frame: [AtomicU64; SLOT_RING_QUADRANTS],
+}
+
+impl RingGuard {
+    const fn new() -> Self {
+        Self {
+            cursor: AtomicU64::new(0),
+            quad_retire_frame: [const { AtomicU64::new(0) }; SLOT_RING_QUADRANTS],
+        }
+    }
+
+    #[inline(always)]
+    fn current_quad_abs(&self, cap: u64) -> u64 {
+        let quad_size = cap / SLOT_RING_QUADRANTS as u64;
+        self.cursor.load(Ordering::Relaxed) / quad_size
+    }
+
+    /// Lock-free aligned sub-allocation returning `(byte_offset, quad_abs)`.
+    #[inline]
+    fn alloc_with(
+        &self,
+        cap: u64,
+        size: u64,
+        align: u64,
+        cur_frame: u64,
+        landed_frame: u64,
+    ) -> Option<(u64, u64)> {
+        debug_assert!(align.is_power_of_two());
+        let quad_size = cap / SLOT_RING_QUADRANTS as u64;
+        if size == 0 || size > quad_size / 2 {
+            return None;
+        }
+        let mask = align - 1;
+        let mut pos = self.cursor.load(Ordering::Relaxed);
+        loop {
+            let cur_quad_abs = pos / quad_size;
+            let cur_quad = (cur_quad_abs as usize) & (SLOT_RING_QUADRANTS - 1);
+            let cur_off = pos % cap;
+            let quad_end = (cur_quad as u64 + 1) * quad_size;
+            let aligned = (cur_off + mask) & !mask;
+            let (start, target_quad, target_quad_abs, next_pos) = if aligned + size <= quad_end {
+                let delta = (aligned - cur_off) + size;
+                (aligned, cur_quad, cur_quad_abs, pos + delta)
+            } else {
+                let next_quad = (cur_quad + 1) & (SLOT_RING_QUADRANTS - 1);
+                let next_quad_start = next_quad as u64 * quad_size;
+                let next_abs_quad = cur_quad_abs + 1;
+                let next_abs = next_abs_quad * quad_size + size;
+                (next_quad_start, next_quad, next_abs_quad, next_abs)
+            };
+            // Check target quadrant's GPU fence whenever handing out byte 0 of a quadrant.
+            if start == target_quad as u64 * quad_size {
+                let retire = self.quad_retire_frame[target_quad].load(Ordering::Acquire);
+                if retire != 0 && landed_frame < retire {
+                    return None;
+                }
+            }
+            let exited_cur_quad = (next_pos / quad_size) > cur_quad_abs;
+            match self.cursor.compare_exchange_weak(
+                pos,
+                next_pos,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    if exited_cur_quad {
+                        self.quad_retire_frame[cur_quad]
+                            .store(cur_frame.saturating_add(1), Ordering::Release);
+                    }
+                    return Some((start, target_quad_abs));
+                }
+                Err(actual) => pos = actual,
+            }
+        }
+    }
+}
+
+struct SlotTableRing {
+    buffer: ID3D12Resource,
+    chunk_raw: usize,
+    gpu: u64,
+    data: *mut u8,
+    cap: u64,
+    guard: RingGuard,
+}
+
+// SAFETY: `ID3D12Resource` is free-threaded; `data` is a persistent write-combined
+// CPU mapping handing out disjoint 16-byte-aligned slabs guarded by GPU landed-frame
+// quadrant fences.
+unsafe impl Send for SlotTableRing {}
+unsafe impl Sync for SlotTableRing {}
+
+static SLOT_TABLE_RING: OnceLock<Option<SlotTableRing>> = OnceLock::new();
+static SLOT_TABLE_RING_CHUNK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn slot_table_ring() -> Option<&'static SlotTableRing> {
+    if !slot_table_ring_enabled() {
+        return None;
+    }
+    SLOT_TABLE_RING
+        .get_or_init(|| {
+            let host = crate::host::host()?;
+            let (buffer, data) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, SLOT_TABLE_RING_BYTES) {
+                Some(made) => made,
+                None => host.upload_buffer(crate::hostmem::Pool::Bind, SLOT_TABLE_RING_BYTES)?,
+            };
+            // SAFETY: live resource.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let chunk_raw = buffer.as_raw() as usize;
+            crate::host::name(&buffer, || "unified ReBAR SLOT_TABLES ring (32 MiB)".to_owned());
+            SLOT_TABLE_RING_CHUNK.store(chunk_raw, Ordering::Release);
+            Some(SlotTableRing {
+                buffer,
+                chunk_raw,
+                gpu,
+                data,
+                cap: SLOT_TABLE_RING_BYTES,
+                guard: RingGuard::new(),
+            })
+        })
+        .as_ref()
+}
+
+/// Returns the permanent `ID3D12Resource`, raw chunk identity, GPU base VA, and
+/// byte width of the unified 32 MiB ReBAR `SLOT_TABLES` ring.
+#[inline]
+pub(crate) fn slot_table_ring_resource() -> Option<(&'static ID3D12Resource, usize, u64, u64)> {
+    let r = slot_table_ring()?;
+    Some((&r.buffer, r.chunk_raw, r.gpu, r.cap))
+}
+
+/// Fast lock-free raw chunk pointer (`0` if uninitialized or disabled).
+#[inline(always)]
+pub(crate) fn slot_table_ring_chunk() -> usize {
+    SLOT_TABLE_RING_CHUNK.load(Ordering::Acquire)
+}
+
+/// Fast lock-free current monotonic quadrant index of the unified `SLOT_TABLES` ring.
+#[inline(always)]
+pub(crate) fn slot_table_ring_current_quad() -> u64 {
+    SLOT_TABLE_RING
+        .get()
+        .and_then(Option::as_ref)
+        .map_or(0, |r| r.guard.current_quad_abs(r.cap))
+}
+
+/// Extends `quad_abs`'s GPU retirement fence to `frame::current() + 1` so an
+/// older quadrant (`cur_quad - quad_abs <= 1`) can be reused zero-copy across
+/// command list resets without wrap-around overwrite while this frame is in flight.
+/// Returns `true` iff `quad_abs` is still safe (`cur_quad - quad_abs <= 1` AFTER
+/// publishing the bumped retire frame).
+#[inline]
+pub(crate) fn slot_table_ring_touch_quad(quad_abs: u64) -> bool {
+    let Some(r) = SLOT_TABLE_RING.get().and_then(Option::as_ref) else {
+        return false;
+    };
+    let cur = r.guard.current_quad_abs(r.cap);
+    if cur == quad_abs {
+        // Active quadrant has not exited yet; it will stamp `>= cur_frame + 1` on exit.
+        return true;
+    }
+    if cur.saturating_sub(quad_abs) > 1 {
+        return false;
+    }
+    let idx = (quad_abs as usize) & (SLOT_RING_QUADRANTS - 1);
+    let retire = crate::frame::current().saturating_add(1);
+    r.guard.quad_retire_frame[idx].fetch_max(retire, Ordering::SeqCst);
+    // Re-verify cursor did not wrap past `quad_abs + 2` concurrently.
+    let quad_size = r.cap / SLOT_RING_QUADRANTS as u64;
+    let cur_after = r.guard.cursor.load(Ordering::SeqCst) / quad_size;
+    cur_after.saturating_sub(quad_abs) <= 1
+}
+
+/// Lock-free aligned slab allocation from the unified 32 MiB ReBAR `SLOT_TABLES` ring.
+/// Returns `(chunk_raw, byte_offset, cpu_ptr, quad_abs)`.
+#[inline]
+pub(crate) fn slot_table_ring_alloc(bytes: u64, align: u64) -> Option<(usize, u64, *mut u8, u64)> {
+    let r = slot_table_ring()?;
+    let (offset, quad_abs) = r.guard.alloc_with(
+        r.cap,
+        bytes,
+        align,
+        crate::frame::current(),
+        crate::host::last_landed_frame(),
+    )?;
+    // SAFETY: `offset + bytes <= r.cap` inside the persistently mapped ring.
+    let ptr = unsafe { r.data.add(offset as usize) };
+    Some((r.chunk_raw, offset, ptr, quad_abs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn indirection_remaps_above_phys_cap_and_lazy_stays_null() {
+        let tbl = IndirectionTable::new_mock(1_245_184, 64, 770_622);
+        // Unmapped virtual slots read `title_null` with zero physical slots consumed.
+        assert_eq!(tbl.read_gpu_entry(0), 770_622);
+        assert_eq!(tbl.read_gpu_entry(1_245_183), 770_622);
+        assert_eq!(tbl.live_phys(), 0);
+        assert_eq!(tbl.lookup(1_100_000), None);
+
+        // Allocate virtual slots far above physical cap `64`.
+        for k in 0..64u32 {
+            let virt = 1_000_000 + k * 7;
+            let (phys, fresh) = tbl.alloc_phys(virt).expect("phys slot");
+            assert!(fresh);
+            assert!(phys < 64);
+            // Not yet published until `publish()` runs!
+            assert_eq!(tbl.read_gpu_entry(virt), 770_622);
+            tbl.publish(virt, phys);
+            assert_eq!(tbl.read_gpu_entry(virt), phys);
+            assert_eq!(tbl.lookup(virt), Some(phys));
+            assert_eq!(tbl.reverse(phys), Some(virt));
+            // Re-allocating the same virtual slot returns the same physical slot.
+            assert_eq!(tbl.alloc_phys(virt), Some((phys, false)));
+        }
+        assert_eq!(tbl.live_phys(), 64);
+        // Physical heap full -> clean `None`, virtual slot stays `title_null`.
+        assert_eq!(tbl.alloc_phys(1_245_183), None);
+        assert_eq!(tbl.read_gpu_entry(1_245_183), 770_622);
+    }
+
+    #[test]
+    fn indirection_quarantine_prevents_uaf_until_frame_lands() {
+        let tbl = IndirectionTable::new_mock(256, 2, 770_622);
+        let (p0, _) = tbl.alloc_phys(10).unwrap();
+        tbl.publish(10, p0);
+        let (p1, _) = tbl.alloc_phys(200).unwrap();
+        tbl.publish(200, p1);
+        assert_eq!(tbl.alloc_phys(201), None);
+
+        // Retire virtual slot 10 at frame 5 -> immediately points at `title_null`,
+        // but physical slot `p0` is quarantined until frame 6 lands!
+        assert_eq!(tbl.retire(10, 5), Some(p0));
+        assert_eq!(tbl.read_gpu_entry(10), 770_622);
+        assert_eq!(tbl.lookup(10), None);
+        assert_eq!(tbl.reverse(p0), None);
+
+        let mut reclaimed = Vec::new();
+        assert_eq!(tbl.drain_quarantine(5, |p| reclaimed.push(p)), 0);
+        assert!(reclaimed.is_empty());
+        assert_eq!(tbl.alloc_phys(201), None);
+
+        // Once frame 6 lands, `p0` is reclaimed and reused for virtual slot 201!
+        assert_eq!(tbl.drain_quarantine(6, |p| reclaimed.push(p)), 1);
+        assert_eq!(reclaimed, vec![p0]);
+        let (reused, fresh) = tbl.alloc_phys(201).unwrap();
+        assert!(fresh);
+        assert_eq!(reused, p0);
+        tbl.publish(201, reused);
+        assert_eq!(tbl.read_gpu_entry(201), p0);
+    }
+
+    #[test]
+    fn indirection_16_shard_freelist_concurrent_stress() {
+        let tbl = Arc::new(IndirectionTable::new_mock(4096, 512, 770_622));
+        let mut handles = Vec::new();
+        for tid in 0..8u32 {
+            let t = Arc::clone(&tbl);
+            handles.push(std::thread::spawn(move || {
+                for round in 0..250u32 {
+                    let base = tid * 64;
+                    let mut owned = Vec::with_capacity(16);
+                    for j in 0..16u32 {
+                        let virt = base + j;
+                        if let Some((phys, _)) = t.alloc_phys(virt) {
+                            t.publish(virt, phys);
+                            owned.push((virt, phys));
+                        }
+                    }
+                    for (virt, phys) in owned {
+                        assert_eq!(t.lookup(virt), Some(phys));
+                        assert_eq!(t.retire(virt, u64::from(round)), Some(phys));
+                    }
+                    t.drain_quarantine(u64::from(round) + 1, |_| {});
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        tbl.drain_quarantine(u64::MAX, |_| {});
+        assert_eq!(tbl.live_phys(), 0);
+
+        // Verify all 512 physical slots can be freshly allocated with zero duplicates.
+        let mut seen = HashSet::new();
+        for v in 0..512u32 {
+            let (p, _) = tbl.alloc_phys(v).expect("no lost physical slots");
+            assert!(seen.insert(p), "duplicate physical slot {p}");
+        }
+        assert_eq!(seen.len(), 512);
+    }
+
+    #[test]
+    fn slot_ring_guard_enforces_quadrant_fences_and_alignment() {
+        let g = RingGuard::new();
+        let cap = 4 * 4096; // 4 quadrants × 4 KiB
+        // Fill quadrants 0, 1, 2, 3 at frames 10..13 (with landed = 9).
+        let (o0, q0) = g.alloc_with(cap, 2048, 16, 10, 9).unwrap();
+        assert_eq!((o0, q0), (0, 0));
+        let (o1, q1) = g.alloc_with(cap, 2048, 16, 10, 9).unwrap();
+        assert_eq!((o1, q1), (2048, 0));
+        // Next alloc rolls into quadrant 1 -> stamps quad 0 retire = 11.
+        let (o2, q2) = g.alloc_with(cap, 2048, 16, 10, 9).unwrap();
+        assert_eq!((o2, q2), (4096, 1));
+        assert_eq!(g.current_quad_abs(cap), 1);
+        let (_, q3) = g.alloc_with(cap, 2048, 16, 11, 9).unwrap();
+        assert_eq!(q3, 1);
+        let (_, q4) = g.alloc_with(cap, 2048, 16, 11, 9).unwrap();
+        assert_eq!(q4, 2);
+        let (_, q5) = g.alloc_with(cap, 2048, 16, 11, 9).unwrap();
+        assert_eq!(q5, 2);
+        let (_, q6) = g.alloc_with(cap, 2048, 16, 12, 9).unwrap();
+        assert_eq!(q6, 3);
+        let (_, q7) = g.alloc_with(cap, 2048, 16, 12, 9).unwrap();
+        assert_eq!(q7, 3);
+        // Wrapping back to quadrant 0 while landed=10 < retire=11 must fail cleanly!
+        assert!(g.alloc_with(cap, 2048, 16, 13, 10).is_none());
+        // Once landed=11 >= retire=11, quadrant 0 opens at quad_abs=4!
+        let (o8, q8) = g.alloc_with(cap, 2048, 16, 13, 11).unwrap();
+        assert_eq!((o8, q8), (0, 4));
+    }
+}

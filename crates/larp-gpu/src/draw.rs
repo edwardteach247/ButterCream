@@ -105,6 +105,9 @@ struct TableSlab {
     used: u64,
     cap: u64,
     data: *mut u8,
+    /// `quad_abs + 1` when carved from the unified 32 MiB ReBAR `SlotTableRing`
+    /// (`0` when backed by a per-`HostList` `Scratch` chunk).
+    ring_quad_abs: u64,
 }
 
 impl Default for TableSlab {
@@ -117,6 +120,7 @@ impl Default for TableSlab {
             used: 0,
             cap: 0,
             data: std::ptr::null_mut(),
+            ring_quad_abs: 0,
         }
     }
 }
@@ -136,6 +140,7 @@ impl TableSlab {
         self.used = 0;
         self.cap = 0;
         self.data = std::ptr::null_mut();
+        self.ring_quad_abs = 0;
     }
 }
 
@@ -2195,6 +2200,16 @@ struct Built {
     /// the byte offset there.
     chunk: usize,
     offset: u64,
+    /// `V3-4.1`: `quad_abs + 1` when `(chunk, offset)` lies inside the unified
+    /// 32 MiB ReBAR `SlotTableRing` (`0` when in a per-`HostList` `Scratch` chunk).
+    ring_quad_abs: u64,
+    /// True iff any entry in `entries` owns a per-list `SINGLES` descriptor slot
+    /// (`Own::View`, `Own::Refused`, or single-slot `Own::Place` constant), which
+    /// forbids reusing `Built` across `HostList` resets.
+    has_list_owned: bool,
+    /// True iff any entry in `words` references the permanent fed-heap via
+    /// `CONSTANTS_IN_HEAP` or `BYTES_IN_HEAP` (requires one `hold_fed_list` on a new `HostList`).
+    has_fed_heap_ref: bool,
     /// Cached materialized copy of `words` with `bytes[0..64]` entries marked in
     /// `slot_mask` replaced by single-slot SRVs for `every_slot`/`slot_bits` binds
     /// and/or packed shift bits `28..30` stripped when `slot_stripped` is true.
@@ -2406,9 +2421,24 @@ impl PersistentBuilt {
         if b.last_used_gen != self.epoch {
             b.last_used_gen = self.epoch;
             let was_made = b.made;
-            b.made = false;
+            // `V3-4.1`: preserve cross-reset persistent `Built` lists placed in the
+            // unified 32 MiB ReBAR `SlotTableRing` when no entry owns a per-list
+            // `SINGLES` slot; `State::stand()` validates `writes`, `moved_stale`,
+            // quadrant safety, and re-owes `readable()` on the new `HostList`.
+            let keep_rebar = !cfg!(feature = "diagnostics")
+                && was_made
+                && !b.has_list_owned
+                && b.ring_quad_abs != 0
+                && b.chunk != 0
+                && b.chunk == crate::descriptor::indirection::slot_table_ring_chunk();
+            if !keep_rebar {
+                b.made = false;
+            }
             if was_made {
                 b.trim_oversized();
+                if keep_rebar && (b.words.is_empty() || b.at.is_empty()) {
+                    b.made = false;
+                }
                 let new_sz = std::mem::size_of::<Built>() + b.retained_bytes();
                 self.active_bytes = self.active_bytes.saturating_sub(b.cached_bytes) + new_sz;
                 b.cached_bytes = new_sz;
@@ -2463,8 +2493,18 @@ impl PersistentBuilt {
                 let age = epoch.wrapping_sub(b.last_used_gen);
                 if age <= u32::from(IDLE_RESETS) {
                     if b.made {
-                        b.made = false;
+                        let keep_rebar = !cfg!(feature = "diagnostics")
+                            && !b.has_list_owned
+                            && b.ring_quad_abs != 0
+                            && b.chunk != 0
+                            && b.chunk == crate::descriptor::indirection::slot_table_ring_chunk();
+                        if !keep_rebar {
+                            b.made = false;
+                        }
                         b.trim_oversized();
+                        if keep_rebar && (b.words.is_empty() || b.at.is_empty()) {
+                            b.made = false;
+                        }
                         let new_sz = std::mem::size_of::<Built>() + b.retained_bytes();
                         *active_bytes = active_bytes.saturating_sub(b.cached_bytes) + new_sz;
                         b.cached_bytes = new_sz;
@@ -2651,6 +2691,9 @@ impl Built {
         self.slot_chunk = 0;
         self.slot_offset = 0;
         self.slot_mask = 0;
+        self.ring_quad_abs = 0;
+        self.has_list_owned = false;
+        self.has_fed_heap_ref = false;
         self.word_len = 0;
         self.stage_domains = 0;
         if self.owed > 0 {
@@ -13034,7 +13077,7 @@ impl State {
                 crate::frameword::WATCH.placed(index.is_some());
             }
             if !had_frame_word && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
-                let (chunk, offset) = self.put(list, heap_key, host, &words[start..start + len])?;
+                let (chunk, offset, _) = self.put(list, heap_key, host, &words[start..start + len])?;
                 let b = self.built_existing_mut(compute, at);
                 b.slot_words.clear();
                 crate::tablefill::extend_u32_fast(&mut b.slot_words, &words[start..start + len]);
@@ -13068,7 +13111,7 @@ impl State {
         let StageListsPackReq { list, host, heap_key, compute } = *req;
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset, _) = self.put(list, heap_key, host, words)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -13087,7 +13130,7 @@ impl State {
             if away == 0 {
                 break;
             }
-            let (chunk, offset, to) = self.place(list, heap_key, host, away)?;
+            let (chunk, offset, to, ring_quad) = self.place(list, heap_key, host, away)?;
             let mut at = 0;
             for p in starts.iter_mut().filter(|p| p.chunk != target) {
                 {
@@ -13105,7 +13148,7 @@ impl State {
                 match p.source {
                     Source::Table(table) => {
                         let built = self.built_existing_mut(compute, table);
-                        (built.chunk, built.offset) = (p.chunk, p.offset);
+                        (built.chunk, built.offset, built.ring_quad_abs) = (p.chunk, p.offset, ring_quad);
                         crate::tablefill::add(crate::tablefill::N::Copied, 1);
                     }
                     Source::SlotTable(table) => {
@@ -13138,9 +13181,14 @@ impl State {
             Source::Own(start) => &words[start..start + p.len],
         };
         let padded = span.padded(from, host.title_null());
-        let (chunk, at) = self.put(list, heap_key, host, &padded)?;
+        let (chunk, at, _) = self.put(list, heap_key, host, &padded)?;
         let lv = if self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk {
             self.last_list_view.2
+        } else if chunk != 0 && chunk == crate::descriptor::indirection::slot_table_ring_chunk() {
+            let (_, slot, base, width) = host.slot_table_ring_view()?;
+            let v = ListView { slot, base, width };
+            self.last_list_view = (heap_key, chunk, v);
+            v
         } else {
             self.list_views.iter().find(|&&(h, c, _)| h == heap_key && c == chunk)?.2
         };
@@ -13465,6 +13513,12 @@ impl State {
         }
         let view = if target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
             Some(self.last_list_view.2)
+        } else if target != 0 && target == crate::descriptor::indirection::slot_table_ring_chunk() {
+            host.slot_table_ring_view().map(|(_, slot, base, width)| {
+                let v = ListView { slot, base, width };
+                self.last_list_view = (heap_key, target, v);
+                v
+            })
         } else if let Some(&(_, _, view)) = self.list_views.iter().find(|&&(h, c, _)| h == heap_key && c == target) {
             if target != 0 {
                 self.last_list_view = (heap_key, target, view);
@@ -13964,6 +14018,9 @@ impl State {
             built.entries[i] = walked(e, &entry, is_bytes, entry_packed_shift);
         }
         built.has_packed_shift = has_packed_shift;
+        built.has_list_owned = built.entries.iter().any(|&e| (e & (ENTRY_CARRIABLE | UNBUILT)) == 0);
+        built.has_fed_heap_ref = !built.bytes.is_empty()
+            || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
         built.lasts_mask = lasts_mask;
         if built.owed == 0 {
             built.owing_lo = 0;
@@ -13972,7 +14029,8 @@ impl State {
             built.owing_lo = owing_lo;
             built.owing_hi = owing_hi;
         }
-        (built.chunk, built.offset) = self.put(ctx.list, ctx.heap_key, ctx.host, built.word_slice())?;
+        (built.chunk, built.offset, built.ring_quad_abs) =
+            self.put(ctx.list, ctx.heap_key, ctx.host, built.word_slice())?;
         (built.part, built.list, built.live, built.heap, built.writes) =
             (self.part, req.list_id, self.live.serial(), ctx.heap_key, req.writes);
         (built.counts, built.count, built.layout, built.layout_hdr, built.made) =
@@ -14099,6 +14157,9 @@ impl State {
             }
         }
         built.has_packed_shift = has_packed_shift;
+        built.has_list_owned = built.entries.iter().any(|&e| (e & (ENTRY_CARRIABLE | UNBUILT)) == 0);
+        built.has_fed_heap_ref = !built.bytes.is_empty()
+            || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
         built.stage_domains = new_domains;
         built.lasts_mask = lasts_mask;
         if built.owed == 0 {
@@ -14115,7 +14176,7 @@ impl State {
                 built.made = false;
                 return None;
             };
-            (built.chunk, built.offset) = place;
+            (built.chunk, built.offset, built.ring_quad_abs) = place;
         }
         built.counts = req.now;
         built.found.clear();
@@ -14192,6 +14253,44 @@ impl State {
         built.counts = now;
     }
 
+    /// Marks every entry in a cross-list reused persistent `Built` as `OWED` so
+    /// the new `HostList` calls `read_entry -> readable()` (`hold_copy` / `shadow.refresh` /
+    /// `list.uses`) on every entry its stages actually read while skipping `list_entry`
+    /// and ReBAR upload completely (`V3-4.1`).
+    fn stand_reowe_all(built: &mut Built, now: Counts) {
+        let owing_words = built.word_len.div_ceil(64);
+        if built.owing.len() != owing_words {
+            built.owing.clear();
+            built.owing.resize(owing_words, 0);
+        } else if built.owed > 0 {
+            let hi = built.owing_hi.min(owing_words);
+            let lo = built.owing_lo.min(hi);
+            built.owing[lo..hi].fill(0);
+        }
+        let mut owed = 0u32;
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        for e in &mut built.entries {
+            *e |= OWED;
+            let k = (*e & crate::tablefill::INDEX) as usize;
+            let w = k / 64;
+            built.owing[w] |= 1u64 << (k & 63);
+            owed += 1;
+            lo = lo.min(w);
+            hi = hi.max(w + 1);
+        }
+        built.owed = owed;
+        built.lasts_mask = 0;
+        if owed == 0 {
+            built.owing_lo = 0;
+            built.owing_hi = 0;
+        } else {
+            built.owing_lo = lo;
+            built.owing_hi = hi;
+        }
+        built.counts = now;
+    }
+
     /// Makes `built` the list of the view table at `table`, descriptor
     /// `first` of `heap`, as `described` lays it out, for a bind by a stage
     /// that reads the entries `reads`, under the counts `now` ([`Built`]).
@@ -14243,6 +14342,64 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
+            // `V3-4.1`: epoch-keyed cross-list persistent `Built` reuse in the unified
+            // 32 MiB ReBAR `SlotTableRing`. Skips 100% of `list_entry` / `read_record`
+            // and (when within 1 quadrant with Dekker retire-frame touch) skips ReBAR
+            // upload too, while re-owing `readable()` on the new `HostList`.
+            let reused_persistent = if !cfg!(feature = "diagnostics")
+                && matches!(described, Described::Persistent(_))
+                && built.made
+                && !built.has_list_owned
+                && built.heap == heap_key
+                && built.writes == writes
+                && built.ring_quad_abs != 0
+                && built.chunk != 0
+                && built.chunk == crate::descriptor::indirection::slot_table_ring_chunk()
+                && !built.moved_stale(now.moved)
+                && sized_for(built.count, built.word_len, built.word_len)
+                && built.word_len <= built.words.len()
+                && built.word_len <= built.at.len()
+            {
+                let fed_ok = if !built.has_fed_heap_ref || self.fed_held_list == list_id {
+                    true
+                } else if let Some((start, _)) = host.heap_view_range()
+                    && let Some(copy) = crate::heapfeed::copy_holding(start, 16)
+                {
+                    hold_fed_list(list, &mut self.fed_held_list, copy, start, 16, Who::TableCbv);
+                    true
+                } else {
+                    false
+                };
+                if fed_ok {
+                    let quad_ok = if crate::descriptor::indirection::slot_table_ring_touch_quad(
+                        built.ring_quad_abs - 1,
+                    ) {
+                        true
+                    } else if let Some(place) = self.put(list, heap_key, host, built.word_slice()) {
+                        (built.chunk, built.offset, built.ring_quad_abs) = place;
+                        true
+                    } else {
+                        false
+                    };
+                    if quad_ok {
+                        built.slot_chunk = 0;
+                        built.slot_mask = 0;
+                        built.found.clear();
+                        Self::stand_reowe_all(built, now);
+                        (built.part, built.list, built.live) =
+                            (self.part, list_id, self.live.serial());
+                        tablefill::add(N::Found, 1);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !reused_persistent {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
             // fill: it stood when this fill was bound, in the same part of
@@ -14409,7 +14566,11 @@ impl State {
                 if changed {
                     built.slot_chunk = 0;
                     built.slot_mask = 0;
-                    (built.chunk, built.offset) = self.put(list, heap_key, host, built.word_slice())?;
+                    built.has_list_owned = built.entries.iter().any(|&e| (e & (ENTRY_CARRIABLE | UNBUILT)) == 0);
+                    built.has_fed_heap_ref = !built.bytes.is_empty()
+                        || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
+                    (built.chunk, built.offset, built.ring_quad_abs) =
+                        self.put(list, heap_key, host, built.word_slice())?;
                 }
                 (built.part, built.list, built.live, built.heap, built.writes) =
                     (self.part, list_id, self.live.serial(), heap_key, writes);
@@ -14440,6 +14601,7 @@ impl State {
                     pack_t252,
                 };
                 return self.stand_build_fresh(&ctx, &mut req, built);
+            }
             }
         }
         if built.moved_stale(now.moved) {
@@ -14522,6 +14684,12 @@ impl State {
                     built.stage_domains |= entry.domain;
                     let next_e = walked(e, &entry, false, entry_packed_shift);
                     built.entries[i] = next_e;
+                    if (next_e & ENTRY_CARRIABLE) == 0 {
+                        built.has_list_owned = true;
+                    }
+                    if (packed & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
+                        built.has_fed_heap_ref = true;
+                    }
                     if (next_e & OWED) == 0 {
                         built.lasts_mask |= Lasts::mask_bit_of(next_e);
                         built.owed -= 1;
@@ -14577,6 +14745,12 @@ impl State {
                     built.stage_domains |= entry.domain;
                     let next_e = walked(e, &entry, false, entry_packed_shift);
                     built.entries[i] = next_e;
+                    if (next_e & ENTRY_CARRIABLE) == 0 {
+                        built.has_list_owned = true;
+                    }
+                    if (packed & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
+                        built.has_fed_heap_ref = true;
+                    }
                     if (next_e & OWED) == 0 {
                         built.lasts_mask |= Lasts::mask_bit_of(next_e);
                         built.owed -= 1;
@@ -14597,7 +14771,7 @@ impl State {
                 built.made = false;
                 return None;
             };
-            (built.chunk, built.offset) = place;
+            (built.chunk, built.offset, built.ring_quad_abs) = place;
         }
         if has_found {
             built.found.clear();
@@ -14850,24 +15024,33 @@ impl State {
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         n: usize,
-    ) -> Option<(usize, u64, *mut u32)> {
+    ) -> Option<(usize, u64, *mut u32, u64)> {
         let bytes = ((n as u64 * 4).max(1) + 15) & !15;
         let list_id = list.id();
-        // Fast path: bump-allocate out of this `State`'s 64 KiB lock-free `TableSlab`
-        // without touching `HostList::scratch` Mutex or `list_views` (the slab's
-        // `(heap_key, chunk)` was already registered in `list_views` on lease).
-        if self.table_slab.list_id == list_id
-            && self.table_slab.heap_key == heap_key
-            && self.table_slab.chunk != 0
-            && self.table_slab.used.saturating_add(bytes) <= self.table_slab.cap
-        {
+        // Fast path: bump-allocate out of this `State`'s 64 KiB lock-free `TableSlab`.
+        // When backed by the unified 32 MiB ReBAR `SlotTableRing`, slabs stay valid
+        // within the same active quadrant even across `HostList` resets (`ring_quad_abs != 0`).
+        let slab_valid = if self.table_slab.ring_quad_abs != 0 {
+            self.table_slab.heap_key == heap_key
+                && self.table_slab.chunk != 0
+                && self.table_slab.used.saturating_add(bytes) <= self.table_slab.cap
+                && crate::descriptor::indirection::slot_table_ring_current_quad()
+                    == self.table_slab.ring_quad_abs - 1
+        } else {
+            self.table_slab.list_id == list_id
+                && self.table_slab.heap_key == heap_key
+                && self.table_slab.chunk != 0
+                && self.table_slab.used.saturating_add(bytes) <= self.table_slab.cap
+        };
+        if slab_valid {
             let at = self.table_slab.used;
             self.table_slab.used = at + bytes;
             let chunk = self.table_slab.chunk;
             let offset = self.table_slab.base_offset + at;
-            // SAFETY: `at < cap` inside a live scratch chunk held by `list`.
+            let ring_quad = self.table_slab.ring_quad_abs;
+            // SAFETY: `at < cap` inside a live ring/scratch slab.
             let to = unsafe { self.table_slab.data.add(at as usize) };
-            return Some((chunk, offset, to.cast()));
+            return Some((chunk, offset, to.cast(), ring_quad));
         }
         self.place_slow(list, list_id, heap_key, host, bytes)
     }
@@ -14881,12 +15064,32 @@ impl State {
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         bytes: u64,
-    ) -> Option<(usize, u64, *mut u32)> {
-        // Slow path: lease a fresh 64 KiB slab (or exact size if > 64 KiB) from
-        // `HostList::scratch_view_aligned` once every ~250 table lists.
+    ) -> Option<(usize, u64, *mut u32, u64)> {
         let ask = bytes.max(TABLE_SLAB_BYTES);
+        // `V3-4.1` / `V3-4.2(d)`: primary path — carve a 64 KiB slab from the unified
+        // persistent 32 MiB ReBAR `SlotTableRing` (ONE permanent raw SRV slot on `HostHeap`,
+        // keeping `all_same_chunk = true` & eliminating `FALLBACK_TABLE` breaks in MDEI!).
+        if let Some((_, slot, base, width)) = host.slot_table_ring_view()
+            && let Some((chunk, offset, to, quad_abs)) =
+                crate::descriptor::indirection::slot_table_ring_alloc(ask, 16)
+        {
+            let view = ListView { slot, base, width };
+            self.last_list_view = (heap_key, chunk, view);
+            let ring_quad = quad_abs + 1;
+            self.table_slab = TableSlab {
+                list_id,
+                heap_key,
+                chunk,
+                base_offset: offset,
+                used: bytes,
+                cap: ask,
+                data: to,
+                ring_quad_abs: ring_quad,
+            };
+            return Some((chunk, offset, to.cast(), ring_quad));
+        }
+        // Fallback: lease a 64 KiB slab (or exact `bytes`) from per-list `Scratch`.
         let Some((buffer, offset, gpu, to)) = list.scratch_view_aligned(ask, 16) else {
-            // Fall back to exact `bytes` if 64 KiB didn't fit.
             let Some((buffer, offset, gpu, to)) = list.scratch_view_aligned(bytes, 16) else {
                 once!("draw: dropped, no scratch memory for a stage's table lists");
                 return None;
@@ -14908,7 +15111,7 @@ impl State {
                     self.last_list_view = (heap_key, chunk, view);
                 }
             }
-            return Some((chunk, offset, to.cast()));
+            return Some((chunk, offset, to.cast(), 0));
         };
         let chunk = buffer.as_raw() as usize;
         if self.last_list_view.0 != heap_key || self.last_list_view.1 != chunk {
@@ -14935,12 +15138,13 @@ impl State {
             used: bytes,
             cap: ask,
             data: to,
+            ring_quad_abs: 0,
         };
-        Some((chunk, offset, to.cast()))
+        Some((chunk, offset, to.cast(), 0))
     }
 
-    /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
+    /// `words` written into the unified ReBAR ring or `list`'s scratch memory ([`State::place`]):
+    /// their chunk, byte offset, and `ring_quad_abs` tag.
     #[inline(always)]
     fn put(
         &mut self,
@@ -14948,12 +15152,12 @@ impl State {
         heap_key: usize,
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
-    ) -> Option<(usize, u64)> {
-        let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
-        // SAFETY: room for these words of the list's scratch memory, which
+    ) -> Option<(usize, u64, u64)> {
+        let (chunk, offset, to, ring_quad) = self.place(list, heap_key, host, words.len())?;
+        // SAFETY: room for these words of the ring/scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
-        Some((chunk, offset))
+        Some((chunk, offset, ring_quad))
     }
 
     /// The word a table's list holds for the record at `handle`, an entry
