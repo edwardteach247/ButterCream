@@ -498,14 +498,15 @@ fn resolve_pending_parts(list: &mut List) {
     list.has_pending_chunks = false;
 }
 
-/// Phase 19B: promotes an eligible heavy `DIRECT` list into split-list parallel
-/// encoding once it reaches `LARP_PARALLEL_ENCODE_THRESHOLD` draws.
+/// Phase 19B + Wave 3 (`V3-3.2`): promotes an eligible heavy `DIRECT` or `COMPUTE`
+/// list into split-list parallel encoding once it reaches `LARP_PARALLEL_ENCODE_THRESHOLD` ops.
 #[cold]
 #[inline(never)]
 fn enter_split_mode(list: &mut List, this: This) {
+    let alloc_kind = crate::queues::title_allocator_kind(list.kind);
     if list.split_active
         || !crate::encode::enabled()
-        || crate::queues::title_allocator_kind(list.kind) != crate::allocators::DIRECT
+        || !matches!(alloc_kind, crate::allocators::DIRECT | crate::allocators::COMPUTE)
         || list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
     {
         return;
@@ -533,7 +534,7 @@ fn enter_split_mode(list: &mut List, this: This) {
     list.earlier.push(Part { waits, host: PartHost::Ready(done, None) });
     let state = list.state.borrow_mut();
     let enc = list.encoder.get_or_insert_with(crate::encode::ListEncoder::new);
-    enc.start(this as usize, &state, own_rt_launches);
+    enc.start(this as usize, alloc_kind, &state, own_rt_launches);
     drop(state);
     list.split_active = true;
 }
@@ -586,7 +587,35 @@ fn try_split_state(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) 
         return false;
     }
     if let Some(enc) = list.encoder.as_deref_mut() {
+        let prev = enc.cur.ops.len();
         f(enc);
+        enc.account_pushed_ops(prev);
+    }
+    true
+}
+
+/// Like [`try_split_state`], but prefers to seal the current chunk RIGHT BEFORE
+/// a pass/pipeline/barrier boundary once the weighted op budget is reached so
+/// MDEI batches stay intact inside one chunk.
+#[inline(always)]
+fn try_split_state_boundary(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.split_active {
+        return false;
+    }
+    if let Some(enc) = list.encoder.as_deref_mut() {
+        if let Some(handle) = enc.maybe_seal_before_boundary() {
+            let waits = std::mem::take(&mut list.gate);
+            list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
+            list.has_pending_chunks = true;
+        }
+        let prev = enc.cur.ops.len();
+        f(enc);
+        enc.account_pushed_ops(prev);
     }
     true
 }
@@ -602,7 +631,9 @@ fn try_split_draw(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) -
         return false;
     }
     if let Some(enc) = list.encoder.as_deref_mut() {
+        let prev = enc.cur.ops.len();
         f(enc);
+        enc.account_pushed_ops(prev);
         enc.draws_in_chunk += 1;
         if let Some(handle) = enc.maybe_seal() {
             let waits = std::mem::take(&mut list.gate);
@@ -2841,7 +2872,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     // SAFETY: the title passes `count` barriers.
     let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-    if try_split_state(this, |enc| enc.push_legacy_barriers(slice)) {
+    if try_split_state_boundary(this, |enc| enc.push_legacy_barriers(slice)) {
         return 0;
     }
     if let Some(list) = ensure_host(this) {
@@ -3937,7 +3968,7 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
-    if try_split_state(this, |enc| enc.push_clear_rtv(record, color, rects)) {
+    if try_split_state_boundary(this, |enc| enc.push_clear_rtv(record, color, rects)) {
         return;
     }
     let Some(list) = ensure_host(this) else {
@@ -4069,7 +4100,7 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
-    if try_split_state(this, |enc| enc.push_clear_dsv(record, flags, depth, stencil, rects)) {
+    if try_split_state_boundary(this, |enc| enc.push_clear_dsv(record, flags, depth, stencil, rects)) {
         return;
     }
     let Some(list) = ensure_host(this) else {
@@ -4312,7 +4343,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
-    if try_split_state(this, |enc| enc.push_pipeline(pipeline)) {
+    if try_split_state_boundary(this, |enc| enc.push_pipeline(pipeline)) {
         return;
     }
     with_state_only(this, |state| {
@@ -4410,7 +4441,8 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
     use super::{
-        This, after_direct_draw, try_split_draw, try_split_state, with_state, with_state_only,
+        This, after_direct_draw, try_split_draw, try_split_state, try_split_state_boundary,
+        with_state, with_state_only,
     };
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
@@ -4730,7 +4762,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        if try_split_state(this, |enc| {
+        if try_split_state_boundary(this, |enc| {
             let mut views = [crate::descriptor::RtvRecord::default_zeroed(); 8];
             let mut views_vec: Option<Vec<crate::descriptor::RtvRecord>> = None;
             let mut n = 0usize;
@@ -5364,7 +5396,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
     }
     if count > 0 {
-        if try_split_state(this, |enc| enc.push_barrier_groups(count, groups)) {
+        if try_split_state_boundary(this, |enc| enc.push_barrier_groups(count, groups)) {
             return;
         }
         if let Some(list) = ensure_host(this) {
