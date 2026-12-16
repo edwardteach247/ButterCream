@@ -36,6 +36,7 @@ mod neutral;
 pub(crate) mod presentq;
 mod retirebuckets;
 pub(crate) mod sendprep;
+pub(crate) mod shader_ab;
 pub(crate) use neutral::make_neutral_texture;
 
 /// Reads a D3D12 fence's completed value, returning `0` when the device is removed
@@ -3914,6 +3915,87 @@ pub(crate) fn removal_context() -> String {
     text
 }
 
+/// `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`) and `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`)
+/// are the only removal reasons a GPU timeout (TDR) leaves (`02-larpcity 390b460b` `#130`).
+const DXGI_DEVICE_HUNG: u32 = 0x887A_0006;
+const DXGI_DEVICE_RESET: u32 = 0x887A_0007;
+
+fn may_be_timeout(reason: Option<u32>) -> bool {
+    reason.is_none_or(|r| matches!(r, DXGI_DEVICE_HUNG | DXGI_DEVICE_RESET))
+}
+
+/// NVIDIA Windows driver shader-heap profile classification (`02-larpcity 390b460b` `#130`),
+/// reported once by the launcher/app at startup so device removals surface actionable advice
+/// without misdirecting users to `TdrDelay` on `0x887A0005`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NvHeapTarget {
+    Ours(Option<String>),
+    Existing(String),
+    ByPath,
+}
+
+static NV_SHADER_HEAP: OnceLock<(Option<u32>, NvHeapTarget)> = OnceLock::new();
+
+/// Records the NVIDIA shader heap size (MiB; `None` = driver default 512 MiB) and profile
+/// ownership read at startup (`#130`).
+#[allow(dead_code)]
+pub fn note_nv_shader_heap(mb: Option<u32>, target: NvHeapTarget) {
+    let _ = NV_SHADER_HEAP.set((mb, target));
+}
+
+fn nv_heap_removal_note(heap: Option<&(Option<u32>, NvHeapTarget)>, card_mb: u64) -> Option<String> {
+    const ROOMY_MB: u32 = 1024;
+    const LARGE_CARD_MB: u64 = 11_000;
+    let (mb, target) = heap?;
+    if mb.is_some_and(|m| m >= ROOMY_MB) {
+        return None;
+    }
+    let is = mb.map_or_else(|| "the driver's default 512 MiB".to_owned(), |m| format!("{m} MiB"));
+    let advised = if card_mb < LARGE_CARD_MB { 1024 } else { 2048 };
+    let fix = match target {
+        NvHeapTarget::Ours(Some(run)) => format!(
+            "`{run} nv-profile --mb {advised}` from an Administrator PowerShell raises it (takes effect at the next start)"
+        ),
+        NvHeapTarget::Ours(None) => format!(
+            "`nv-profile --mb {advised}`, run as Administrator with the executable larp was started from (not another copy or name), raises it (takes effect at the next start)"
+        ),
+        NvHeapTarget::Existing(name) => format!(
+            "larp's executable is in the NVIDIA profile \"{name}\" of other programs, where larp nv-profile changes nothing unless asked to; the [advisor] lines at the start give the choices"
+        ),
+        NvHeapTarget::ByPath => "the driver matches larp's executable by its full path to a profile larp nv-profile does not write; change that profile's shader heap in NVIDIA Profile Inspector".to_owned(),
+    };
+    Some(format!(
+        "device removal with NVIDIA's shader heap at {is}: a known cause of 0x887A0005 minutes into play; {fix}"
+    ))
+}
+
+/// Runtime heat-haze shimmer preference (`W8E-3` / `12-funk-larp 34b2a113`): `true` keeps
+/// shimmer (default), `false` requests the zero-heat-haze skip path (`LARP_HEAT_HAZE=0`
+/// overrides; consumed by `postfx.rs` once wired cross-lane).
+static KEEP_HEAT_HAZE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+#[allow(dead_code)]
+pub fn ask_heat_haze(kept: bool) {
+    KEEP_HEAT_HAZE.store(kept, Ordering::Relaxed);
+}
+
+fn parse_heat_haze_stripped(raw: Option<&str>, keep_setting: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => true,
+        Some("1" | "on" | "true" | "yes") => false,
+        _ => !keep_setting,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn heat_haze_stripped() -> bool {
+    parse_heat_haze_stripped(
+        std::env::var("LARP_HEAT_HAZE").ok().as_deref(),
+        KEEP_HEAT_HAZE.load(Ordering::Relaxed),
+    )
+}
+
 /// Says [`removal_context`] in the log, once: called by whoever finds the
 /// host device removed. Then the flights still in the line, with their
 /// lists' pipelines (those the relay took out of it to land are said
@@ -3925,6 +4007,35 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    // Accurate device-removal advice (`02-larpcity 390b460b` `#130`):
+    // 1. Report NVIDIA Windows shader-heap suspicion when unset or < 1024 MiB.
+    // 2. Offer `TdrDelay` advice ONLY for timeout reasons (`0x887A0006`/`0x887A0007`/unknown).
+    let reason = host_if_initialized()
+        .and_then(|h| {
+            // SAFETY: read-only device state query on live static host device.
+            unsafe { h.device.GetDeviceRemovedReason() }.err()
+        })
+        .map(|e| e.code().0 as u32);
+    if let Some(h) = host_if_initialized()
+        && h.is_discrete_nvidia()
+        && !on_wine()
+        && let Some(line) = nv_heap_removal_note(NV_SHADER_HEAP.get(), h.adapter_memory() >> 20)
+    {
+        tracing::error!("{line}");
+    }
+    if may_be_timeout(reason) {
+        crate::tdr::note_removal();
+    } else {
+        let delay = crate::tdr::read_values()[1]
+            .map_or_else(|| "default".to_owned(), |v| v.to_string());
+        tracing::error!(
+            reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
+            delay = %delay,
+            "device removal with a reason a GPU timeout does not leave (that is \
+             {DXGI_DEVICE_HUNG:#010X} or {DXGI_DEVICE_RESET:#010X}, with a display driver event 4101 in \
+             Windows' System log): a longer TdrDelay is not expected to help this one"
+        );
+    }
     QUEUE_RINGS[0].with_flights_diag(|gfx| {
         QUEUE_RINGS[1].with_flights_diag(|cmp| {
             let mut flights: Vec<&Flight> = Vec::with_capacity(gfx.len() + cmp.len());
@@ -7004,6 +7115,13 @@ fn record_twin_copy(
 /// without it ([`DRED_MARK`] in the pipeline cache folder, taken at the
 /// start): the next removal is then reported with the card's breadcrumbs.
 /// `0` keeps it off.
+/// Cross-thread DRED marker retention (`52-larp-on-arc 2230423`): keeps each command list's
+/// `(marker, range)` list keyed by `ID3D12GraphicsCommandList` raw pointer from its first
+/// marker until `HostList::reset`, so device removals observed on another thread or for
+/// already-submitted flights still name the exact shaders in the DRED breadcrumb dump.
+static SENT_NOTES: std::sync::LazyLock<Mutex<FastMap<usize, Vec<(String, Option<(u64, u64)>)>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 static DRED_ON_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cold]
@@ -22328,8 +22446,26 @@ impl Host {
                     ));
                     let list = p.pCommandList.as_ref().map(|l| l.as_raw());
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+                    // The k-th marker command is the k-th note. When the removal is observed
+                    // by another thread or for a flight already sent, fall back to `SENT_NOTES`
+                    // (`52-larp-on-arc 2230423`).
+                    let sent_fallback = || -> Vec<(u32, String)> {
+                        let all = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(notes) = list.and_then(|l| all.get(&(l as usize))) else {
+                            return Vec::new();
+                        };
+                        history
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+                            .zip(notes.iter())
+                            .map(|((at, _), (note, range))| {
+                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
+                            })
+                            .collect()
+                    };
+                    let markers: Vec<(u32, String)> = run.map_or_else(sent_fallback, |r| {
                         let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
                         history
                             .iter()
@@ -23109,6 +23245,12 @@ impl HostList {
             if (cold & COLD_NOTES) != 0 && self.has_notes.load(Ordering::Relaxed) {
                 self.has_notes.store(false, Ordering::Relaxed);
                 self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                if dred_on() {
+                    SENT_NOTES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(self.list.as_raw() as usize));
+                }
             }
             if (cold & COLD_CARD_DECLARED) != 0 && self.has_card_declared.load(Ordering::Relaxed) {
                 self.has_card_declared.store(false, Ordering::Relaxed);
@@ -24345,6 +24487,14 @@ impl HostList {
         unsafe {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
+        if dred_on() {
+            SENT_NOTES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(self.list.as_raw() as usize)
+                .or_default()
+                .push((what.clone(), range));
+        }
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -28162,21 +28312,80 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     present_flags_for(TEARING.load(Ordering::Relaxed))
 }
 
-/// Swap-chain `(SyncInterval, Flags)` for presentation (`30-port-gellhorn 9786974` +
-/// `W9A-11` per-presenter tearing): defaults VSync ON (`interval=1, flags=0`) during
-/// active FSR/MVFG frame generation to prevent torn generated/real frame boundaries
-/// (`LARP_FG_VSYNC=0` disables).
-fn present_args_for(tearing: bool) -> (u32, DXGI_PRESENT) {
+/// Presentation VSync policy (`03-gimzzy 4bc2dbc` + BC `LARP_FG_VSYNC`):
+/// - `Off`: immediate present (tearing if allowed), except BC's default-ON `LARP_FG_VSYNC`
+///   for FSR/MVFG/Ditto frame generation (`generated_each() != 0`).
+/// - `Native` (`LARP_VSYNC=1`): VSync for native frames; stands aside for frame generators.
+/// - `NativeAndDlss` (`LARP_PRESENT_VSYNC=1|on|true`): VSync for both native AND DLSS-G
+///   (Streamline needs `SyncInterval = 1` even when tearing capability stays on the swap chain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentSync {
+    Off,
+    Native,
+    NativeAndDlss,
+}
+
+fn parse_present_sync(present_vsync: Option<&str>, vsync: Option<&str>) -> PresentSync {
+    if present_vsync
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    {
+        PresentSync::NativeAndDlss
+    } else if vsync.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")) {
+        PresentSync::Native
+    } else {
+        PresentSync::Off
+    }
+}
+
+fn present_sync() -> PresentSync {
+    static MODE: OnceLock<PresentSync> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_present_sync(
+            std::env::var("LARP_PRESENT_VSYNC").ok().as_deref(),
+            std::env::var("LARP_VSYNC").ok().as_deref(),
+        );
+        if mode == PresentSync::NativeAndDlss {
+            tracing::info!("LARP_PRESENT_VSYNC: requesting V-Sync for native and DLSS-G presents");
+        }
+        mode
+    })
+}
+
+fn fg_vsync_enabled() -> bool {
     static FG_VSYNC: OnceLock<bool> = OnceLock::new();
-    let fg_vsync = *FG_VSYNC.get_or_init(|| {
+    *FG_VSYNC.get_or_init(|| {
         !std::env::var("LARP_FG_VSYNC")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    });
-    if fg_vsync && crate::dlssfg::generated_each() != 0 {
+    })
+}
+
+fn present_options(
+    mode: PresentSync,
+    running: Option<crate::dlssfg::Generator>,
+    tearing: bool,
+    fg_vsync_non_dlss: bool,
+) -> (u32, DXGI_PRESENT) {
+    let sync = fg_vsync_non_dlss
+        || match mode {
+            PresentSync::Off => false,
+            PresentSync::Native => running.is_none(),
+            PresentSync::NativeAndDlss => matches!(running, None | Some(crate::dlssfg::Generator::Dlss)),
+        };
+    if sync {
         (1, DXGI_PRESENT(0))
     } else {
         (0, present_flags_for(tearing))
     }
+}
+
+/// Swap-chain `(SyncInterval, Flags)` for presentation (`30-port-gellhorn 9786974` +
+/// `W9A-11` per-presenter tearing + `03-gimzzy 4bc2dbc` `LARP_PRESENT_VSYNC`).
+fn present_args_for(tearing: bool) -> (u32, DXGI_PRESENT) {
+    let running = crate::dlssfg::running();
+    let fg_vsync = fg_vsync_enabled()
+        && crate::dlssfg::generated_each() != 0
+        && !matches!(running, Some(crate::dlssfg::Generator::Dlss));
+    present_options(present_sync(), running, tearing, fg_vsync)
 }
 
 pub(crate) fn present_args() -> (u32, DXGI_PRESENT) {
@@ -29902,7 +30111,14 @@ impl Host {
                 let result = if crate::draw::is_null_exec() {
                     windows::core::HRESULT(0)
                 } else {
-                    let (interval, flags) = if streamline || xefg_live {
+                    let (interval, flags) = if streamline {
+                        present_options(
+                            present_sync(),
+                            Some(crate::dlssfg::Generator::Dlss),
+                            p.tearing,
+                            false,
+                        )
+                    } else if xefg_live {
                         (0, present_flags_for(p.tearing))
                     } else {
                         present_args_for(p.tearing)
@@ -29910,6 +30126,7 @@ impl Host {
                     self.present_swap_chain_args(&p.swap_chain, interval, flags, Some(&mut reflex))
                 };
                 presented(result);
+                crate::overlay::perf::sample_dxgi_flip(&p.swap_chain);
                 crate::pacing::sample(&p.swap_chain);
                 if xefg_live {
                     crate::xefg::after_present();
@@ -29923,6 +30140,7 @@ impl Host {
                 crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                 crate::watchdog::presented(frame);
                 let call_elapsed = called.elapsed();
+                crate::overlay::perf::record_present_queue_ms(call_elapsed.as_secs_f32() * 1000.0);
                 crate::hitch::record_extra(
                     crate::hitch::Extra::PresentCall,
                     call_elapsed.as_micros() as u64,
@@ -33822,5 +34040,73 @@ mod pending_write_tests {
         assert!(should_feed_card_wait_watchdog(std::time::Duration::from_secs(30)));
         assert!(should_feed_card_wait_watchdog(std::time::Duration::from_secs(60)));
         assert!(!should_feed_card_wait_watchdog(std::time::Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn device_removal_advice_gates_tdr_to_timeouts_and_names_nv_heap_exe() {
+        assert!(may_be_timeout(None));
+        assert!(may_be_timeout(Some(DXGI_DEVICE_HUNG)));
+        assert!(may_be_timeout(Some(DXGI_DEVICE_RESET)));
+        for non_timeout in [0x887A_0005, 0x887A_0020, 0x887A_0001, 0x8007_000E] {
+            assert!(!may_be_timeout(Some(non_timeout)), "{non_timeout:#010X}");
+        }
+
+        assert_eq!(nv_heap_removal_note(None, 8192), None);
+        let roomy = (Some(1024), NvHeapTarget::Ours(Some(r"C:\larp.exe".to_owned())));
+        assert_eq!(nv_heap_removal_note(Some(&roomy), 8192), None);
+        let default_small = (None, NvHeapTarget::Ours(Some(r"D:\Games\copy.exe".to_owned())));
+        let line = nv_heap_removal_note(Some(&default_small), 8192).unwrap();
+        assert!(line.contains("default 512 MiB") && line.contains(r"`D:\Games\copy.exe nv-profile --mb 1024`"));
+        let default_large = (Some(768), NvHeapTarget::Ours(None));
+        let line2 = nv_heap_removal_note(Some(&default_large), 24_576).unwrap();
+        assert!(line2.contains("768 MiB") && line2.contains("--mb 2048") && !line2.contains("larp.exe"));
+        let existing = (None, NvHeapTarget::Existing("Other Game".to_owned()));
+        let line3 = nv_heap_removal_note(Some(&existing), 8192).unwrap();
+        assert!(line3.contains("\"Other Game\"") && !line3.contains("--mb"));
+    }
+
+    #[test]
+    fn sent_notes_retains_cross_thread_dred_markers_until_removed() {
+        let key = 0xDEAD_BEEF_1234usize;
+        {
+            let mut m = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            m.entry(key).or_default().push(("dispatch: cs_test".to_owned(), Some((0x1000, 64))));
+        }
+        {
+            let m = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = m.get(&key).expect("retained marker present");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].0, "dispatch: cs_test");
+        }
+        SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        assert!(!SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key));
+    }
+
+    #[test]
+    fn present_vsync_synchronizes_native_and_dlss_only_when_requested() {
+        use crate::dlssfg::Generator::*;
+        let sync = (1, DXGI_PRESENT(0));
+        assert_eq!(parse_present_sync(None, None), PresentSync::Off);
+        assert_eq!(parse_present_sync(None, Some("1")), PresentSync::Native);
+        assert_eq!(parse_present_sync(Some("1"), None), PresentSync::NativeAndDlss);
+        for tearing in [false, true] {
+            let imm = (0, present_flags_for(tearing));
+            assert_eq!(present_options(PresentSync::Off, None, tearing, false), imm);
+            assert_eq!(present_options(PresentSync::Native, None, tearing, false), sync);
+            assert_eq!(present_options(PresentSync::NativeAndDlss, None, tearing, false), sync);
+            assert_eq!(present_options(PresentSync::Native, Some(Dlss), tearing, false), imm);
+            assert_eq!(present_options(PresentSync::NativeAndDlss, Some(Dlss), tearing, false), sync);
+            assert_eq!(present_options(PresentSync::NativeAndDlss, Some(Fsr), tearing, false), imm);
+            assert_eq!(present_options(PresentSync::Off, Some(Fsr), tearing, true), sync);
+        }
+    }
+
+    #[test]
+    fn heat_haze_env_overrides_runtime_preference() {
+        assert!(!parse_heat_haze_stripped(None, true));
+        assert!(parse_heat_haze_stripped(None, false));
+        assert!(parse_heat_haze_stripped(Some("0"), true));
+        assert!(parse_heat_haze_stripped(Some("off"), true));
+        assert!(!parse_heat_haze_stripped(Some("1"), false));
     }
 }

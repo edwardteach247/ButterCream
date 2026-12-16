@@ -1102,8 +1102,40 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // `LARP_CARD_TIMES=all` (`09-darner 55c7bf6c`): per-queue sums by kind (draws,
+    // compute, layer, other, between lists) plus top 60 passes per queue.
+    let card_times_all = card_times_all_mode();
+    if card_times_all {
+        for (queue, tag) in ["graphics", "compute"].into_iter().enumerate() {
+            let (kinds, between_ms) = queue_kind_sums(&all, queue == 1);
+            let [d, c, l, o] = kinds;
+            tracing::info!(
+                "card times: {tag} queue sums, ms/frame (stretches/frame, kinds): draws {:.2} ({:.0}, {}), compute {:.2} ({:.0}, {}), \
+                 the layer's {:.2} ({:.0}, {}), other {:.2} ({:.0}, {}); all {:.2}; between lists {:.2}",
+                d.0, d.1, d.2, c.0, c.1, c.2, l.0, l.1, l.2, o.0, o.1, o.2,
+                d.0 + c.0 + l.0 + o.0,
+                between_ms,
+            );
+            let mut rank = 0usize;
+            for (ms, stretches, peak, name) in &all {
+                if name.starts_with(BETWEEN) || name.ends_with(" (compute queue)") != (queue == 1) {
+                    continue;
+                }
+                rank += 1;
+                tracing::info!(
+                    "card times: {tag} queue #{rank}: {ms:.3} ms/frame, {stretches:.1} stretches/frame, peak {peak:.3} ms | {name}"
+                );
+                if rank == 60 {
+                    break;
+                }
+            }
+        }
+    }
+    // With alternating-frame `shader-ab/` (`42-yotikz 3785751`), expand to 400 kinds
+    // so both `A` and `~b` pipeline variants stay visible side by side.
+    let shown = if crate::host::shader_ab::on() { 400 } else { 40 };
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(shown).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
@@ -1143,6 +1175,46 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// True when `LARP_CARD_TIMES=all` (`09-darner 55c7bf6c`).
+fn card_times_all_mode() -> bool {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    *ALL.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))
+    })
+}
+
+/// Aggregates `(ms, stretches, kind_count)` for `[draws, compute, layer, other]` plus
+/// total `BETWEEN` gap ms on a single queue (`compute == true` selects compute queue).
+fn queue_kind_sums(all: &[(f64, f64, f64, String)], compute: bool) -> ([(f64, f64, u32); 4], f64) {
+    let mut kinds: [(f64, f64, u32); 4] = [(0.0, 0.0, 0); 4];
+    let mut between = 0.0;
+    for (ms, stretches, _, name) in all {
+        if name.ends_with(" (compute queue)") != compute {
+            continue;
+        }
+        if name.starts_with(BETWEEN) {
+            if name.strip_suffix(" (compute queue)").unwrap_or(name) == BETWEEN {
+                between += *ms;
+            }
+            continue;
+        }
+        let kind = if name.starts_with("draws") {
+            0
+        } else if name.starts_with("compute") {
+            1
+        } else if name.starts_with("layer") {
+            2
+        } else {
+            3
+        };
+        kinds[kind].0 += *ms;
+        kinds[kind].1 += *stretches;
+        kinds[kind].2 += 1;
+    }
+    (kinds, between)
 }
 
 /// One kind of work's time over a profile capture ([`capture_end`]).
@@ -1480,5 +1552,30 @@ mod tests {
         drain_once();
         assert_eq!(total_mark_ticks, ITERS * (530 - 100));
         assert_eq!(total_phase_ticks, ITERS * (530 - 100));
+    }
+
+    #[test]
+    fn card_times_all_sums_passes_by_kind_per_queue() {
+        use super::{BETWEEN, queue_kind_sums};
+        let entries = vec![
+            (3.0, 20.0, 0.5, "draws: vs a + ps b".to_owned()),
+            (1.5, 5.0, 0.4, "compute: cs c".to_owned()),
+            (0.5, 2.0, 0.2, "layer: present copy".to_owned()),
+            (0.25, 1.0, 0.1, "list start, before a draw or dispatch".to_owned()),
+            (0.75, 4.0, 0.3, BETWEEN.to_owned()),
+            (0.4, 2.0, 0.2, format!("{BETWEEN}: lists of one submission")),
+            (2.0, 8.0, 0.6, "compute: async rt (compute queue)".to_owned()),
+            (0.6, 3.0, 0.2, format!("{BETWEEN} (compute queue)")),
+        ];
+        let (gfx, gfx_between) = queue_kind_sums(&entries, false);
+        assert!((gfx[0].0 - 3.0).abs() < 1e-6 && gfx[0].2 == 1);
+        assert!((gfx[1].0 - 1.5).abs() < 1e-6 && gfx[1].2 == 1);
+        assert!((gfx[2].0 - 0.5).abs() < 1e-6 && gfx[2].2 == 1);
+        assert!((gfx[3].0 - 0.25).abs() < 1e-6 && gfx[3].2 == 1);
+        assert!((gfx_between - 0.75).abs() < 1e-6);
+
+        let (cmp, cmp_between) = queue_kind_sums(&entries, true);
+        assert!((cmp[1].0 - 2.0).abs() < 1e-6 && cmp[1].2 == 1);
+        assert!((cmp_between - 0.6).abs() < 1e-6);
     }
 }
