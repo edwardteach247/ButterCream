@@ -74,6 +74,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/gates.rs"),
         include_str!("emit/bitcode/group.rs"),
         include_str!("emit/bitcode/groups.rs"),
+        include_str!("emit/bitcode/joins.rs"),
         include_str!("emit/bitcode/latency.rs"),
         include_str!("emit/bitcode/legacy.rs"),
         include_str!("emit/bitcode/loops.rs"),
@@ -126,6 +127,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/threading.rs"),
         include_str!("emit/tile_balance.rs"),
         include_str!("emit/tiles.rs"),
+        include_str!("emit/unseen_old.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("fold.rs"),
@@ -152,6 +154,7 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "LARP_AMD_NATIVE_FLOAT",
     "LARP_AUTO_LANE_PAIRS",
     "LARP_BOUNDED_LOOPS",
     "LARP_BUFFER_BOUND_CLAMP",
@@ -221,6 +224,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_REPEATED_TESTS",
     "LARP_ROOT_VIEWS",
     "LARP_RQ_PROCEED_CAP",
+    "LARP_SAME_LOADS",
     "LARP_SELECTIVE_SKIPS",
     "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
@@ -236,9 +240,11 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SMEM_PACK",
     "LARP_SMEM_RANGE",
     "LARP_SMEM_VEC",
+    "LARP_STRUCTURED_EXITS",
     "LARP_TARGET_SM",
     "LARP_TILE_ALLOC_PATCH",
     "LARP_TILE_BALANCE_CLAMP",
+    "LARP_TRIM_GUARDS",
     "LARP_ULTRAWIDE_TILES",
     "LARP_USER_ZERO",
     "LARP_W32_BARRIER_OPT",

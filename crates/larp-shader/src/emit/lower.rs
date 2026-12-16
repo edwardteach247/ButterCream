@@ -2562,6 +2562,8 @@ struct Lower<'a> {
     sections: HashMap<usize, HashMap<usize, super::wave::Section>>,
     /// Values written in a section that code outside it reads.
     section_out: HashSet<Value>,
+    /// Guarded VGPR writes whose old value no lane reads (`unseen_old.rs`, `LARP_TRIM_GUARDS`, W9D+-4).
+    unseen_old: HashSet<Value>,
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
@@ -6832,6 +6834,12 @@ pub fn host_amd() -> bool {
     HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// AMD-only native float forms (`LARP_AMD_NATIVE_FLOAT`, `44-lumegx-rdna1 6548792`, W9D+-4).
+/// Strictly gated on `host_amd()` so NVIDIA/Intel DXIL is never altered.
+pub(super) fn native_float() -> bool {
+    host_amd() && super::amd_native_float()
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: [`host_amd_windows`] as given, whatever
@@ -8674,6 +8682,7 @@ impl<'a> Lower<'a> {
             free_bits: HashSet::new(),
             sections: HashMap::new(),
             section_out: HashSet::new(),
+            unseen_old: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
             div_scale_args: HashMap::new(),
@@ -9602,6 +9611,14 @@ impl<'a> Lower<'a> {
                 }
             }
             self.ways = crate::ir::ways(p);
+        }
+        if super::unseen_old::trim_guards()
+            && self.exchange.is_none()
+            && !self.split_lds
+            && self.halves.is_none()
+        {
+            let gone: Vec<bool> = self.inner.iter().map(Option::is_some).collect();
+            self.unseen_old = super::unseen_old::unseen_old(p, self.x.st, &self.x.res, &gone);
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -11020,6 +11037,11 @@ impl<'a> Lower<'a> {
     }
 
     fn as_float(&mut self, x: V) -> V {
+        // Keep constants as float constants so downstream passes & `FloatSign` see them directly
+        // (`44-lumegx-rdna1 6548792`, W9D+-4).
+        if let Some(bits) = self.s.m.int_value(x) {
+            return self.s.m.f32(bits as u32);
+        }
         self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32)
     }
 
@@ -11158,6 +11180,17 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let mut f = self.unmodified_fsrc(inst, k)?;
+        // Apply `abs`/`neg` modifiers directly to float constants (`44-lumegx-rdna1 6548792`, W9D+-4).
+        if let Some(c) = self.s.m.f32_value(f) {
+            let mut bits = c.to_bits();
+            if v.abs >> k & 1 != 0 {
+                bits &= 0x7fff_ffff;
+            }
+            if v.neg >> k & 1 != 0 {
+                bits ^= 0x8000_0000;
+            }
+            return Ok(self.s.m.f32(bits));
+        }
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -11265,7 +11298,7 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if self.fast_fp() {
+        if self.fast_fp() || native_float() {
             return r;
         }
         // Skip the -0/+0 ordering fixup whenever (-0, +0) is impossible:
@@ -11879,8 +11912,8 @@ impl<'a> Lower<'a> {
             let lo = self.binary(36, a, b);
             return self.median_with_pair_min(a, b, third, lo);
         }
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
+        // Native clamp for med3(x, lo_const, hi_const) (`host_float_bits() & 4` or AMD-only `LARP_AMD_NATIVE_FLOAT`).
+        if host_float_bits() & 4 != 0 || native_float() {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -11891,6 +11924,7 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                && (host_float_bits() & 4 != 0 || x != y)
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);
@@ -12130,7 +12164,9 @@ impl<'a> Lower<'a> {
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let r = self.unary(22, a);
-        if host_float_bit6_active(self.x.native.stage) {
+        if host_float_bit6_active(self.x.native.stage)
+            || (native_float() && below_one == f32::from_bits(0x3F7F_FFFF))
+        {
             return r;
         }
         let c = self.cur;
@@ -12202,6 +12238,10 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) || self.s.m.same_magnitude_source(a, b) {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
+        // Exact 0-constant shortcut: `0 * anything = +0.0` (`44-lumegx-rdna1 6548792`, W9D+-4).
+        if self.s.m.f32_value(a) == Some(0.0) || self.s.m.f32_value(b) == Some(0.0) {
+            return self.s.m.f32(0);
+        }
         // Sound `0 * Inf` / `0 * NaN` elision (`G6` VIctory-xmem `finite_nonzero` +
         // `G5` ReVIctory `Frisvad` + `bounded`): when neither factor can trigger
         // `0 * non-finite`, plain `fmul` is exact without `FAST_MUL_LEGACY`!
@@ -12215,6 +12255,31 @@ impl<'a> Lower<'a> {
                 && !self.has_class_check
                 && !self.s.m.may_be_non_finite(a, 3)
                 && !self.s.m.may_be_non_finite(b, 3));
+        if !fast {
+            // Exact 1-op `fmad(x, k, +0.0)` for finite normal constant `k` when `FloatSign`
+            // does not already give 1-op plain `fmul` (`44-lumegx-rdna1 6548792`, W9D+-4).
+            let (sa, sb) = (self.s.m.float_sign(a), self.s.m.float_sign(b));
+            let plus_normal = |x: V| {
+                self.s
+                    .m
+                    .float_k(x)
+                    .is_some_and(|k| k.is_sign_positive() && k.is_normal())
+            };
+            let plain_by_sign = (sa.away && sb.away)
+                || (plus_normal(a) && sb.no_minus_zero)
+                || (plus_normal(b) && sa.no_minus_zero)
+                || (sa.finite_plus && sb.finite_plus);
+            if !plain_by_sign {
+                for (x, k) in [(a, b), (b, a)] {
+                    if let Some(f) = self.s.m.f32_value(k)
+                        && f.is_normal()
+                    {
+                        let zero = self.s.m.f32(0);
+                        return self.fmad(x, k, zero);
+                    }
+                }
+            }
+        }
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
@@ -13265,7 +13330,7 @@ impl<'a> Lower<'a> {
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
         }
-        let keep = !self.keep_free.contains(&new)
+        let keep = (!self.keep_free.contains(&new) && !self.unseen_old.contains(&new))
             || self.inner.get(self.cur_ir).copied().flatten().is_some();
         let x = match (guard, reg) {
             (Some(g), Reg::V(_)) if keep => {
@@ -13365,6 +13430,11 @@ impl<'a> Lower<'a> {
             return Err("a float result outside a VGPR");
         };
         let reg = Reg::V(reg);
+        let guard = guard.filter(|_| {
+            inst.write(reg)
+                .is_none_or(|new| !self.unseen_old.contains(&new))
+                || self.inner.get(self.cur_ir).copied().flatten().is_some()
+        });
         match (guard, Self::sdwa_dst(inst), inst.write(reg)) {
             // The register's new value as a float too, which its float reads take as it is.
             (None, None, Some(new)) => {
@@ -16822,6 +16892,10 @@ impl<'a> Lower<'a> {
         if let Some(&cached) = self.joined_alike_memo.borrow().get(&key) {
             return cached;
         }
+        if super::unseen_old::same_loads() && self.same_address(src) {
+            self.joined_alike_memo.borrow_mut().insert(key, true);
+            return true;
+        }
         let ans = match src {
             Source::Phi { block, args } => {
                 let whole = self.whole_blocks();
@@ -16852,6 +16926,22 @@ impl<'a> Lower<'a> {
         };
         self.joined_alike_memo.borrow_mut().insert(key, ans);
         ans
+    }
+
+    /// Whether every path feeding `src` loads the exact same descriptor dwords at one fixed
+    /// (non-dynamic, non-waterfall, non-divergent) scalar address (`LARP_SAME_LOADS`,
+    /// `44-lumegx-rdna1 6548792`, W9D+-4).
+    ///
+    /// **MANDATORY BC soundness guard:** walks `Source` directly rather than `Source::leaves()`
+    /// so ANY `None` arm in `Source::LanePhi` (an untracked path) returns `false` instead of
+    /// being silently flattened out, and preserves `waterfall.loads` / `divergent_desc_loads`.
+    fn same_address(&self, src: &Source) -> bool {
+        same_address_in(
+            src,
+            self.scalar,
+            &self.x.res.waterfall.loads,
+            &self.shared.divergent_desc_loads,
+        )
     }
 
     fn leaves_wave_uniform(&self, src: &Source, uj: &UniformJoins) -> bool {
@@ -24988,6 +25078,136 @@ mod rcp_tests {
     }
 }
 
+/// Pure recursive checker backing [`Lower::same_address`] (exposed for unit tests).
+fn same_address_in(
+    src: &Source,
+    scalar: &HashMap<Site, Address>,
+    waterfall_loads: &[Site],
+    divergent_desc_loads: &HashSet<Site>,
+) -> bool {
+    fn walk(
+        src: &Source,
+        scalar: &HashMap<Site, Address>,
+        waterfall_loads: &[Site],
+        divergent_desc_loads: &HashSet<Site>,
+        seen: &mut Option<(Address, u8)>,
+    ) -> bool {
+        match src {
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                !args.is_empty()
+                    && args
+                        .iter()
+                        .all(|a| walk(a, scalar, waterfall_loads, divergent_desc_loads, seen))
+            }
+            Source::LanePhi { args, .. } => {
+                !args.is_empty()
+                    && args.iter().all(|a| {
+                        a.as_ref().is_some_and(|a| {
+                            walk(a, scalar, waterfall_loads, divergent_desc_loads, seen)
+                        })
+                    })
+            }
+            Source::Loaded { load, first } => {
+                if waterfall_loads.contains(load) || divergent_desc_loads.contains(load) {
+                    return false;
+                }
+                match scalar.get(load) {
+                    Some(a) if a.dynamic.is_none() && a.param != crate::resource::MEMORY => {
+                        *seen.get_or_insert((*a, *first)) == (*a, *first)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    let mut seen = None;
+    walk(src, scalar, waterfall_loads, divergent_desc_loads, &mut seen) && seen.is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn same_address_rejects_none_lane_phi_arm_and_divergent_loads() {
+    let fixed = Address {
+        param: 0,
+        offset: 32,
+        dynamic: None,
+    };
+    let other = Address { offset: 64, ..fixed };
+    let mut scalar = HashMap::new();
+    scalar.insert((1, 0), fixed);
+    scalar.insert((2, 0), fixed);
+    scalar.insert((3, 0), other);
+    let empty_vec: Vec<Site> = Vec::new();
+    let empty_set = HashSet::new();
+    let l1 = Source::Loaded { load: (1, 0), first: 0 };
+    let l2 = Source::Loaded { load: (2, 0), first: 0 };
+    let l3 = Source::Loaded { load: (3, 0), first: 0 };
+    // Matching fixed loads across Phi / LanePhi -> accepted.
+    assert!(same_address_in(
+        &Source::Phi { block: 4, args: vec![l1.clone(), l2.clone()] },
+        &scalar,
+        &empty_vec,
+        &empty_set
+    ));
+    assert!(same_address_in(
+        &Source::LanePhi { block: 4, args: vec![Some(l1.clone()), Some(l2.clone())] },
+        &scalar,
+        &empty_vec,
+        &empty_set
+    ));
+    // MANDATORY soundness guard: ANY `None` arm in `Source::LanePhi` MUST be rejected!
+    assert!(!same_address_in(
+        &Source::LanePhi { block: 4, args: vec![Some(l1.clone()), None] },
+        &scalar,
+        &empty_vec,
+        &empty_set
+    ));
+    // Different fixed offsets -> rejected.
+    assert!(!same_address_in(
+        &Source::Phi { block: 4, args: vec![l1.clone(), l3] },
+        &scalar,
+        &empty_vec,
+        &empty_set
+    ));
+    // Waterfall or divergent descriptor load -> rejected.
+    let wf_vec = vec![(2, 0)];
+    let mut wf_set = HashSet::new();
+    wf_set.insert((2, 0));
+    assert!(!same_address_in(
+        &Source::Phi { block: 4, args: vec![l1.clone(), l2.clone()] },
+        &scalar,
+        &wf_vec,
+        &empty_set
+    ));
+    assert!(!same_address_in(
+        &Source::Phi { block: 4, args: vec![l1, l2] },
+        &scalar,
+        &empty_vec,
+        &wf_set
+    ));
+    // Raw title memory (`MEMORY`) ignores offset/dynamic -> must never collapse.
+    let mem = Address {
+        param: crate::resource::MEMORY,
+        offset: 0,
+        dynamic: None,
+    };
+    scalar.insert((4, 0), mem);
+    scalar.insert((5, 0), mem);
+    assert!(!same_address_in(
+        &Source::Phi {
+            block: 4,
+            args: vec![
+                Source::Loaded { load: (4, 0), first: 0 },
+                Source::Loaded { load: (5, 0), first: 0 },
+            ],
+        },
+        &scalar,
+        &empty_vec,
+        &empty_set
+    ));
+}
+
 /// Constant-folding exact f32 -> f16 bits (RNE or RTZ, matching RDNA2 NaN payload
 /// preservation and f32 subnormal FTZ; `57-larp-more-better` W9D+-2).
 pub(crate) fn half_bits(bits: u32, rtz: bool) -> u32 {
@@ -25039,9 +25259,13 @@ pub(super) mod int_image_load_tests {
     }
 
     const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        s_load_dwordx4_off(dst, base, 0)
+    }
+
+    const fn s_load_dwordx4_off(dst: u8, base: u8, off: u32) -> [u32; 2] {
         [
             0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
-            125 << 25,
+            (125 << 25) | (off & 0x1F_FFFF),
         ]
     }
 
@@ -26710,9 +26934,13 @@ mod w9d_phase1_tests {
     }
 
     const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        s_load_dwordx4_off(dst, base, 0)
+    }
+
+    const fn s_load_dwordx4_off(dst: u8, base: u8, off: u32) -> [u32; 2] {
         [
             0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
-            125 << 25,
+            (125 << 25) | (off & 0x1F_FFFF),
         ]
     }
 
@@ -26880,7 +27108,7 @@ mod w9d_phase1_tests {
             s_and_saveexec_vcc(20)
         });
         words.push(s_cbranch_execz(2));
-        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx4_off(8, 4, 16));
         words.push(if wave64 { s_or_exec64(20) } else { s_or_exec(20) });
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -26897,16 +27125,28 @@ mod w9d_phase1_tests {
                 user_data: 4,
                 slot: 0,
             }],
-            used: vec![UsedResource {
-                kind: ResourceType::Uav,
-                root: RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 0,
-                dwords: 4,
-                user_data: 4,
-                slot: 0,
-            }],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 4,
+                    lower_bound: 1,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 0,
+                },
+            ],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
                 threads: [threads, 1, 1],

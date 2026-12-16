@@ -1410,6 +1410,17 @@ impl Shader {
                 total_lds_dwords: self.lds_dwords,
             };
             self.m.set_pixel(self.pixel);
+            // `LARP_STRUCTURED_EXITS` (`44-lumegx-rdna1 6548792`, W9D+-4): split SESE
+            // regions whose joins share tails with outside code on the cleaned module,
+            // then run the main optimization pass on the structured CFG.
+            if super::structured_exits_here() {
+                if passes != 0 {
+                    let _ = self.m.optimise_with(passes, &ctx);
+                }
+                if self.m.split_joins() > 0 {
+                    self.m.verify_after("split_joins");
+                }
+            }
             opt_summary = self.m.optimise_with(passes, &ctx);
             self.m.verify_after("optimise");
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
