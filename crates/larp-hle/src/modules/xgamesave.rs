@@ -102,6 +102,11 @@ fn saves_lock() -> order::Turn<'static> {
     SAVES.enter()
 }
 
+pub(crate) fn with_save_guard(f: &mut dyn FnMut()) {
+    let _turn = SAVES.enter();
+    f();
+}
+
 pub(super) fn flush_on_console_event() {
     if !SAVES.flush(std::time::Duration::from_secs(3)) {
         tracing::warn!("game save: console close timed out waiting for pending updates");

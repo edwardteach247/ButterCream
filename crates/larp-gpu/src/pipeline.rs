@@ -2134,6 +2134,10 @@ static FUNCTIONS: Table<24> = {
 
 pub(crate) mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub use blobs::{
+    WarmDriverBlobsMode, parse_warm_driver_blobs_mode, warm_driver_blobs_mark,
+    warm_driver_blobs_mode,
+};
 mod catalog;
 mod created;
 mod drivercomp;

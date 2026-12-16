@@ -1321,6 +1321,9 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     const F9: u8 = 0x78;
     const F11: u8 = 0x7A;
     const F12: u8 = 0x7B;
+    const CTRL: u8 = 0x11;
+    const LCTRL: u8 = 0xA2;
+    const RCTRL: u8 = 0xA3;
     const SHIFT: u8 = 0x10;
     const LSHIFT: u8 = 0xA0;
     const RSHIFT: u8 = 0xA1;
@@ -1361,8 +1364,9 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         larp_gpu::nr::toggle_live();
     }
 
-    // F12 file screenshot (.png + HDR .jxr)
-    let f12 = has(F12);
+    // F12 file screenshot (.png + HDR .jxr); skip Ctrl+F12 (reserved for bug_bundle)
+    let ctrl = has(CTRL) || has(LCTRL) || has(RCTRL);
+    let f12 = has(F12) && !ctrl;
     if F12_HELD.swap(f12, Ordering::Relaxed) != f12 && f12 {
         larp_gpu::screenshot::ask();
     }
