@@ -1282,13 +1282,13 @@ public static class LarpWinShowBg {
             $ngfxArgs = @(
                 "--verbose",
                 "--activity", "GPU Trace Profiler",
-                "--platform", "Windows (x86_64)",
                 "--exe", $exePath,
                 "--dir", $binDir,
                 "--args", $ngfxLarpArgs,
                 "--env", $ngfxEnvStr,
                 "--output-dir", $runDir,
                 "--limit-to-frames", "1",
+                "--allocated-event-buffer-memory-kb", "65536",
                 "--set-gpu-clocks", "unaltered",
                 "--disable-collect-shader-pipelines",
                 "--auto-export"
