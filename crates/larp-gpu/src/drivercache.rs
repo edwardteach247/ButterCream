@@ -111,6 +111,11 @@ fn every() -> u64 {
         .unwrap_or(DEFAULT_EVERY)
 }
 
+/// Whether `drivercache` trimming is enabled (`LARP_DRIVER_CACHE_TRIM != 0`).
+pub(crate) fn active() -> bool {
+    every() != 0
+}
+
 /// Whether a mapped file is the driver's shader cache, by its path as the
 /// system gives it (`\Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\x.nvph`).
 fn is_driver_cache(path: &str) -> bool {

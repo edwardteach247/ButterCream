@@ -573,7 +573,7 @@ pub(crate) fn frame_reset() {
         if need == 0 {
             return 0;
         }
-        m.store.drop_for(need, frame)
+        m.store.drop_for(need, frame, crate::cardmem::KeptDrop::Target)
     });
     if freed > 0 {
         tracing::info!(
@@ -2366,7 +2366,7 @@ impl Store {
         const OVER_STEP: u64 = 64 << 20;
         let over = f.used.saturating_sub(f.target());
         if over > 0 && kept_over_drop_on() {
-            self.drop_for(over.min(OVER_STEP), frame);
+            self.drop_for(over.min(OVER_STEP), frame, crate::cardmem::KeptDrop::Target);
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
@@ -2381,15 +2381,15 @@ impl Store {
             }
         }
         if free < asked {
-            self.drop_for(asked - free, frame);
+            self.drop_for(asked - free, frame, crate::cardmem::KeptDrop::Target);
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
         if self.limit == 0 {
-            while self.drop_oldest(frame).is_some() {}
+            while self.drop_oldest(frame, crate::cardmem::KeptDrop::Ceiling).is_some() {}
         } else if self.kept_bytes > self.limit {
-            self.drop_for(self.kept_bytes - self.limit, frame);
+            self.drop_for(self.kept_bytes - self.limit, frame, crate::cardmem::KeptDrop::Ceiling);
         }
     }
 
@@ -2425,7 +2425,7 @@ impl Store {
     /// Drops kept textures until `need` bytes are freed: evicts from `kept_probation`
     /// first (in `LARP_KEPT_ORDER` priority order, falling back to FIFO) and only
     /// taps `kept_protected` once probation is empty — zero O(N²) `pass_over` churn.
-    fn drop_for(&mut self, need: u64, frame: u64) -> u64 {
+    fn drop_for(&mut self, need: u64, frame: u64, why: crate::cardmem::KeptDrop) -> u64 {
         let mut freed = 0u64;
         let protect = keptagain::on();
         let now = if protect { keptagain::now_ms() } else { 0 };
@@ -2451,7 +2451,7 @@ impl Store {
                     if freed >= need {
                         break;
                     }
-                    if let Some(bytes) = self.drop_at_seg(since, false, frame, protect, now) {
+                    if let Some(bytes) = self.drop_at_seg(since, false, frame, protect, now, why) {
                         freed += bytes;
                     }
                 }
@@ -2459,7 +2459,7 @@ impl Store {
             }
             while freed < need {
                 let Some((_, name)) = self.kept_probation.pop_first() else { break };
-                let Some(bytes) = self.drop_removed(name, frame, protect, now) else { break };
+                let Some(bytes) = self.drop_removed(name, frame, protect, now, why) else { break };
                 freed += bytes;
             }
         }
@@ -2482,7 +2482,7 @@ impl Store {
                     if freed >= need {
                         break;
                     }
-                    if let Some(bytes) = self.drop_at_seg(since, true, frame, protect, now) {
+                    if let Some(bytes) = self.drop_at_seg(since, true, frame, protect, now, why) {
                         freed += bytes;
                     }
                 }
@@ -2490,19 +2490,34 @@ impl Store {
             }
             while freed < need {
                 let Some((_, name)) = self.kept_protected.pop_first() else { break };
-                let Some(bytes) = self.drop_removed(name, frame, protect, now) else { break };
+                let Some(bytes) = self.drop_removed(name, frame, protect, now, why) else { break };
                 freed += bytes;
             }
         }
         freed
     }
 
-    fn drop_at_seg(&mut self, since: u64, protected_seg: bool, frame: u64, record_again: bool, now: u64) -> Option<u64> {
+    fn drop_at_seg(
+        &mut self,
+        since: u64,
+        protected_seg: bool,
+        frame: u64,
+        record_again: bool,
+        now: u64,
+        why: crate::cardmem::KeptDrop,
+    ) -> Option<u64> {
         let name = self.remove_kept(since, protected_seg)?;
-        self.drop_removed(name, frame, record_again, now)
+        self.drop_removed(name, frame, record_again, now, why)
     }
 
-    fn drop_removed(&mut self, name: Name, frame: u64, record_again: bool, now: u64) -> Option<u64> {
+    fn drop_removed(
+        &mut self,
+        name: Name,
+        frame: u64,
+        record_again: bool,
+        now: u64,
+        why: crate::cardmem::KeptDrop,
+    ) -> Option<u64> {
         KEPT_COUNT.store(self.kept_len() as u64, Relaxed);
         let s = self.by_name.remove(&name)?;
         let bytes = s.bytes;
@@ -2514,8 +2529,7 @@ impl Store {
         self.evicted.push(s);
         add(DROPPED, 1);
         add(DROPPED_BYTES, bytes);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        crate::cardmem::kept_dropped(why, bytes);
         Some(bytes)
     }
 
@@ -2536,7 +2550,10 @@ impl Store {
         }
         let mut dropped = 0u64;
         for (since, protected_seg) in picked {
-            if self.drop_at_seg(since, protected_seg, frame, protect, now).is_some() {
+            if self
+                .drop_at_seg(since, protected_seg, frame, protect, now, crate::cardmem::KeptDrop::Target)
+                .is_some()
+            {
                 dropped += 1;
             }
         }
@@ -2545,11 +2562,11 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept. Drains probation before protected.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, why: crate::cardmem::KeptDrop) -> Option<u64> {
         let (_, name) = self.kept_probation.pop_first().or_else(|| self.kept_protected.pop_first())?;
         let protect = keptagain::on();
         let now = if protect { keptagain::now_ms() } else { 0 };
-        self.drop_removed(name, frame, protect, now)
+        self.drop_removed(name, frame, protect, now, why)
     }
 }
 
@@ -2614,6 +2631,30 @@ pub fn set_kept_mips_cap(mb: Option<u64>) {
     ASKED_KEPT_CAP.store(encoded, Relaxed);
 }
 
+/// Effective auto kept-mip cap for UMA & small discrete GPUs (`38-neon-tequila a7a6b1f/1fcbf04`).
+fn effective_kept_cap_for(is_uma: bool, uma_auto: bool, dedicated: u64, os_total: u64) -> Option<u64> {
+    if is_uma {
+        let total_uma = dedicated.saturating_add(os_total);
+        if dedicated >= (14 << 30) {
+            Some(2048 << 20)
+        } else if uma_auto && total_uma >= (28 << 30) {
+            Some(1536 << 20)
+        } else if total_uma > 0 && total_uma < (14 << 30) {
+            Some(128 << 20)
+        } else if total_uma > 0 && total_uma < (20 << 30) {
+            Some(256 << 20)
+        } else {
+            Some(512 << 20)
+        }
+    } else if dedicated > 0 && dedicated < (5 << 30) {
+        Some(128 << 20)
+    } else if dedicated > 0 && dedicated < (7 << 30) {
+        Some(256 << 20)
+    } else {
+        None
+    }
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>` (or alias `LARP_KEPT_MAX_MB`), or live F10 override.
 fn kept_cap() -> Option<u64> {
     static ENV_CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2635,7 +2676,12 @@ fn kept_cap() -> Option<u64> {
         return env_cap;
     }
     match ASKED_KEPT_CAP.load(Relaxed) {
-        CAP_AUTO => (crate::host::uma_opt() || crate::host::is_uma_if_ready()).then_some(512 << 20),
+        CAP_AUTO => {
+            let is_uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
+            let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+            let os_total = crate::host::total_physical_ram().unwrap_or(0);
+            effective_kept_cap_for(is_uma, crate::cardmem::uma_mode(), dedicated, os_total)
+        }
         CAP_UNLIMITED => Some(u64::MAX),
         bytes => Some(bytes),
     }
@@ -2739,7 +2785,7 @@ mod kept_cap_tests {
         store.again.asked((p1.path, p1.index, p1.first), now, 10);
 
         // Request 1024 bytes: MUST evict probation u0 without touching protected p0/p1.
-        let freed = store.drop_for(1024, 1);
+        let freed = store.drop_for(1024, 1, crate::cardmem::KeptDrop::Target);
         assert_eq!(freed, 1024);
         assert!(!store.by_name.contains_key(&u0));
         assert!(store.by_name.contains_key(&p0));
@@ -2748,7 +2794,7 @@ mod kept_cap_tests {
         assert_eq!(store.kept_protected.len(), 2);
 
         // Request 2048 bytes: drains remaining probation u1, then falls back to oldest protected p0.
-        let freed2 = store.drop_for(2048, 2);
+        let freed2 = store.drop_for(2048, 2, crate::cardmem::KeptDrop::Ceiling);
         assert_eq!(freed2, 2048);
         assert!(!store.by_name.contains_key(&u1));
         assert!(!store.by_name.contains_key(&p0));
@@ -2757,10 +2803,10 @@ mod kept_cap_tests {
         assert_eq!(store.kept_bytes, 1024);
 
         // drop_oldest drains remaining protected entry cleanly.
-        assert_eq!(store.drop_oldest(3), Some(1024));
+        assert_eq!(store.drop_oldest(3, crate::cardmem::KeptDrop::Target), Some(1024));
         assert!(store.kept_is_empty());
         assert_eq!(store.kept_bytes, 0);
-        assert_eq!(store.drop_oldest(3), None);
+        assert_eq!(store.drop_oldest(3, crate::cardmem::KeptDrop::Target), None);
     }
 
     #[test]

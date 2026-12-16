@@ -107,8 +107,10 @@ struct Pooled {
     recording: AtomicBool,
     /// Packed `(taken << 31) | active_leases` — zero mutexes on open/close/drop!
     leases_and_taken: std::sync::atomic::AtomicU32,
-    /// Last frame a list was opened on it, for diagnostics/debug counts.
+    /// Last frame a list was opened on it (`LARP_RAM_ALLOC_IDLE` and diagnostics/debug).
     last_frame: AtomicU64,
+    /// Frame this allocator was created in (`LARP_RAM_ALLOC_RENEW`).
+    born: u64,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every recording use is
@@ -157,6 +159,81 @@ impl Drop for Lease {
         {
             free(self.pooled.clone());
         }
+    }
+}
+
+/// Opt-in command-allocator RAM lifecycle (`Mangrove VIr 5765dd7`, default `0` = off):
+/// - `LARP_RAM_ALLOC_IDLE=<frames>`: release reset allocators unused for `<frames>` frames.
+/// - `LARP_RAM_ALLOC_RENEW=<frames>`: drop allocators older than `<frames>` frames on reset
+///   instead of returning them, shedding one-off load high-water marks.
+fn frames_of(v: Option<&str>) -> u64 {
+    v.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn idle_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| frames_of(std::env::var("LARP_RAM_ALLOC_IDLE").ok().as_deref()))
+}
+
+fn renew_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| frames_of(std::env::var("LARP_RAM_ALLOC_RENEW").ok().as_deref()))
+}
+
+fn goes(now: u64, last: u64, born: u64, idle: u64, renew: u64) -> (bool, bool) {
+    (
+        idle != 0 && now.saturating_sub(last) >= idle,
+        renew != 0 && now.saturating_sub(born) >= renew,
+    )
+}
+
+/// Allocators released by `LARP_RAM_ALLOC_IDLE` (`[0]`) and `LARP_RAM_ALLOC_RENEW` (`[1]`).
+static RAM_GONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Snapshot `[alive, reset_and_free, released_idle, released_renewed]` for RAM reporting.
+#[allow(dead_code)]
+pub(crate) fn ram_counts() -> [u64; 4] {
+    [
+        COUNTS[ALIVE].load(Relaxed),
+        FREE_COUNT.load(Relaxed) as u64,
+        RAM_GONE[0].load(Relaxed),
+        RAM_GONE[1].load(Relaxed),
+    ]
+}
+
+fn release_idle(home: &Home<Arc<Pooled>>, now: u64, idle: u64) {
+    let gone: Vec<Arc<Pooled>> = {
+        let mut by_kind = home.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let mut old = Vec::new();
+        for q in by_kind.iter_mut() {
+            let (out, kept): (Vec<_>, Vec<_>) = q
+                .drain(..)
+                .partition(|p| goes(now, p.last_frame.load(Relaxed), p.born, idle, 0).0);
+            *q = kept;
+            old.extend(out);
+        }
+        old
+    };
+    if !gone.is_empty() {
+        FREE_COUNT.fetch_sub(gone.len(), Relaxed);
+        RAM_GONE[0].fetch_add(gone.len() as u64, Relaxed);
+        crate::host::reap_now(0, gone);
+    }
+}
+
+fn release_idle_everywhere() {
+    let idle = idle_frames();
+    if idle == 0 {
+        return;
+    }
+    let now = crate::queue::presented();
+    let homes: Vec<Arc<Home<Arc<Pooled>>>> = {
+        let Ok(mut h) = HOMES.try_lock() else { return };
+        h.retain(|w| w.strong_count() != 0);
+        h.iter().filter_map(Weak::upgrade).collect()
+    };
+    for home in homes {
+        release_idle(&home, now, idle);
     }
 }
 
@@ -230,6 +307,11 @@ fn resetter() -> Option<&'static Arc<Resetter>> {
                                 // Owning thread exited: drop allocator directly without resetting.
                                 continue;
                             };
+                            let renew = renew_frames();
+                            if renew != 0 && goes(crate::queue::presented(), 0, next.born, 0, renew).1 {
+                                RAM_GONE[1].fetch_add(1, Relaxed);
+                                continue;
+                            }
                             reset_now(&next);
                             let kind = next.kind;
                             home.push(kind, next, &FREE_COUNT);
@@ -307,10 +389,16 @@ fn free_batch(mut batch: Vec<Arc<Pooled>>) {
         }
         return;
     }
+    let renew = renew_frames();
+    let now = if renew != 0 { crate::queue::presented() } else { 0 };
     for pooled in batch {
         let Some(home) = pooled.home.upgrade() else {
             continue;
         };
+        if renew != 0 && goes(now, now, pooled.born, 0, renew).1 {
+            RAM_GONE[1].fetch_add(1, Relaxed);
+            continue;
+        }
         reset_now(&pooled);
         let kind = pooled.kind;
         home.push(kind, pooled, &FREE_COUNT);
@@ -466,10 +554,12 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
         return false;
     }
     pooled.leases_and_taken.fetch_add(1, Relaxed);
-    if (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
-        && pooled.last_frame.swap(frame, Relaxed) != frame
-    {
-        COUNTS[USED].fetch_add(1, Relaxed);
+    if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
+        if pooled.last_frame.swap(frame, Relaxed) != frame {
+            COUNTS[USED].fetch_add(1, Relaxed);
+        }
+    } else if idle_frames() != 0 {
+        pooled.last_frame.store(frame, Relaxed);
     }
     true
 }
@@ -510,13 +600,15 @@ fn take(
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
+            let born = crate::queue::presented();
             Arc::new(Pooled {
                 allocator,
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
                 recording: AtomicBool::new(false),
                 leases_and_taken: std::sync::atomic::AtomicU32::new(0),
-                last_frame: AtomicU64::new(0),
+                last_frame: AtomicU64::new(born),
+                born,
             })
         }
     };
@@ -584,6 +676,7 @@ pub(crate) fn sent_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
+    release_idle_everywhere();
     let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]
@@ -671,5 +764,17 @@ mod tests {
         word2.fetch_add(1, Relaxed);
         assert_ne!(word2.fetch_and(!TAKEN_BIT, AcqRel) & !TAKEN_BIT, 0); // lease still out
         assert_eq!(word2.fetch_sub(1, AcqRel), 1); // freed here!
+    }
+
+    #[test]
+    fn idle_and_renew_release_only_when_set() {
+        assert_eq!(frames_of(None), 0);
+        assert_eq!(frames_of(Some("x")), 0);
+        assert_eq!(frames_of(Some("600")), 600);
+        assert_eq!(goes(10_000, 0, 0, 0, 0), (false, false));
+        assert_eq!(goes(1000, 700, 0, 300, 0), (true, false));
+        assert_eq!(goes(1000, 999, 0, 300, 0), (false, false));
+        assert_eq!(goes(1000, 1000, 400, 0, 600), (false, true));
+        assert_eq!(goes(1000, 1000, 990, 0, 600), (false, false));
     }
 }

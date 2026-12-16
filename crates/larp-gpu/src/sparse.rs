@@ -78,23 +78,38 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Sub-7 GiB discrete cards (`< 7 GiB` dedicated): trim idle chunks after 1 s instead of
+/// 500 ms so 8 GB cards with >=128 MiB headroom don't churn tile mappings (`12-funk-larp 485522a7`).
+const IDLE_TINY_CARD_US: u64 = 1_000_000;
 const IDLE_PRESSURE_US: u64 = 500_000;
-/// Critical VRAM pressure (>=95%, clears below 90%): unmap idle chunks after 250 ms.
+/// Critical VRAM pressure (>=95% or <128 MiB room under target): unmap idle chunks after 250 ms.
 const IDLE_CRITICAL_US: u64 = 250_000;
+const TIGHT_MARGIN: u64 = 128 << 20;
+const TINY_CARD: u64 = 7 << 30;
 
 static CRITICAL_PRESSURE: AtomicBool = AtomicBool::new(false);
 
-fn idle_us_for(pct: Option<u64>, over_target: bool, low_vram: bool, was_critical: bool) -> (u64, bool) {
+fn idle_us_for(
+    pct: Option<u64>,
+    over_target: bool,
+    room_under_target: Option<u64>,
+    dedicated: u64,
+    was_critical: bool,
+) -> (u64, bool) {
     let critical = match pct {
         Some(p) if p >= 95 => true,
         Some(p) if p < 90 => false,
         Some(_) => was_critical,
         None => false,
     };
-    let us = if critical {
+    let tight = room_under_target.is_some_and(|r| r < TIGHT_MARGIN);
+    let tiny = dedicated != 0 && dedicated < TINY_CARD;
+    let us = if critical || tight {
         IDLE_CRITICAL_US
-    } else if over_target || low_vram || pct.is_some_and(|p| p >= 90) {
+    } else if over_target || pct.is_some_and(|p| p >= 90) {
         IDLE_PRESSURE_US
+    } else if tiny {
+        IDLE_TINY_CARD_US
     } else {
         IDLE_US
     };
@@ -103,10 +118,12 @@ fn idle_us_for(pct: Option<u64>, over_target: bool, low_vram: bool, was_critical
 
 fn current_idle_us() -> u64 {
     let was = CRITICAL_PRESSURE.load(Ordering::Relaxed);
+    let dedicated = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
     let (us, critical) = idle_us_for(
         crate::cardmem::used_target_percent().map(u64::from),
         crate::cardmem::over_target(),
-        crate::cardmem::low_vram(),
+        crate::cardmem::room().1,
+        dedicated,
         was,
     );
     if critical != was {
@@ -315,12 +332,22 @@ pub(crate) fn whole(class: Class) {
 /// 16 GB cards typically report ~15.7–15.95 GiB after OS reserve, whereas
 /// 12 GB cards report <=12 GiB and stay safely on sparse tiled geometry.
 const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
+/// Minimum physical RAM (bytes) required alongside `>=14 GiB` VRAM to commit
+/// streamed geometry buffers whole (`02-larpcity #6792`). Systems with 16 GB
+/// RAM keep tile-mapped sparse geometry so DXGI backing commit doesn't spike.
+const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
+/// Minimum combined UMA pool (`dedicated + physical RAM`) to allow whole
+/// geometry on AMD APU UMA Auto Mode (`38-neon-tequila 1fcbf04`).
+const GEOMETRY_WHOLE_UMA_TOTAL: u64 = 28 << 30;
 
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_whole_fits(vram: u64, physical_ram: u64, is_uma: bool, uma_auto: bool) -> bool {
+    if vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM {
+        return true;
+    }
+    is_uma && uma_auto && vram.saturating_add(physical_ram) >= GEOMETRY_WHOLE_UMA_TOTAL
 }
 
-fn geometry_whole(dedicated_vram: u64) -> bool {
+fn geometry_whole(vram: u64, physical_ram: u64, is_uma: bool, uma_auto: bool) -> bool {
     static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *OVERRIDE.get_or_init(|| {
         std::env::var("LARP_GEOMETRY_WHOLE")
@@ -331,7 +358,7 @@ fn geometry_whole(dedicated_vram: u64) -> bool {
                 _ => None,
             })
     });
-    ov.unwrap_or_else(|| geometry_whole_fits(dedicated_vram))
+    ov.unwrap_or_else(|| geometry_whole_fits(vram, physical_ram, is_uma, uma_auto))
 }
 
 impl Sparse {
@@ -341,12 +368,19 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if class == Class::Geometry && geometry_whole(host.adapter_memory()) {
+        let raw_vram = host.adapter_memory();
+        let vram = crate::cardmem::asked_budget().map_or(raw_vram, |b| raw_vram.min(b));
+        let physical_ram = crate::host::total_physical_ram().unwrap_or(0);
+        let is_uma = crate::host::is_uma_if_ready() || crate::host::uma_opt();
+        let uma_auto = crate::cardmem::uma_mode() && !crate::cardmem::has_explicit_budget();
+        if class == Class::Geometry && geometry_whole(vram, physical_ram, is_uma, uma_auto) {
             static WHOLE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !WHOLE_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!(
-                    vram_mib = host.adapter_memory() >> 20,
-                    "sparse: committing streamed geometry whole (>=14 GiB GPU; LARP_GEOMETRY_WHOLE=0 forces sparse)"
+                    vram_mib = vram >> 20,
+                    ram_mib = physical_ram >> 20,
+                    uma_auto,
+                    "sparse: committing streamed geometry whole (LARP_GEOMETRY_WHOLE=0 forces sparse)"
                 );
             }
             return None;
@@ -379,6 +413,19 @@ impl Sparse {
             });
             return None;
         };
+        if class == Class::Geometry
+            && vram >= GEOMETRY_WHOLE_VRAM
+            && !geometry_whole_fits(vram, physical_ram, is_uma, uma_auto)
+        {
+            static RAM_GATE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !RAM_GATE_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    vram_mib = vram >> 20,
+                    ram_mib = physical_ram >> 20,
+                    "sparse: keeping streamed geometry tile-mapped (<20 GiB physical RAM; LARP_GEOMETRY_WHOLE=1 forces whole)"
+                );
+            }
+        }
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -397,6 +444,17 @@ impl Sparse {
     /// The buffer (its width the size asked for, on its chunk).
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.resource
+    }
+
+    /// The first of `ranges` `(at, len)` whose every chunk already has memory
+    /// allocated in the registry (zero new heap tiles needed; `#5692`).
+    pub(crate) fn first_held(&self, ranges: &[(u64, u64)]) -> Option<usize> {
+        let r = registry();
+        let entry = r.buffers.get(&self.id)?;
+        ranges.iter().position(|&(at, len)| {
+            span_chunks(self.width, self.chunk, at, len)
+                .is_some_and(|(first, last)| (first..=last).all(|c| entry.chunks.contains_key(&c)))
+        })
     }
 
     /// Fast path for [`Self::span`]: succeeds only when every chunk touched by
@@ -752,6 +810,223 @@ pub(crate) fn update_ops(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
     update(queue, ops);
 }
 
+fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> {
+    if chunk == 0 || at >= width {
+        return None;
+    }
+    let end = at.saturating_add(len.max(1)).min(width);
+    if end <= at {
+        return None;
+    }
+    Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
+}
+
+/// Opt-in sparse geometry chunk heap compaction (`LARP_CHUNK_COMPACT=1`, `#5692`).
+const MOVE_MOST: u64 = 16 << 20;
+const MOVE_SLACK: u64 = 48 << 20;
+const MOVE_SPARSE_MILLI: u64 = 750;
+const MOVE_EVERY: u64 = 2;
+const MOVE_MOST_REFUSED: usize = 16;
+const MOVE_REST_US: u64 = 5_000_000;
+
+static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(crate) fn moved() -> [u64; 2] {
+    [MOVED[0].load(Ordering::Relaxed), MOVED[1].load(Ordering::Relaxed)]
+}
+
+fn move_from(heaps: &[(usize, u64, u64)], card_over: bool) -> Option<Vec<(usize, u64)>> {
+    let (free, size) = heaps
+        .iter()
+        .fold((0u64, 0u64), |(f, s), &(_, free, size)| (f + free, s + size));
+    if free < MOVE_SLACK || (!card_over && free * 4 < size) {
+        return None;
+    }
+    let from: Vec<(usize, u64)> = heaps
+        .iter()
+        .filter(|&&(_, free, size)| free < size && (size - free) * 1000 <= size * MOVE_SPARSE_MILLI)
+        .map(|&(i, free, _)| (i, free))
+        .collect();
+    (!from.is_empty()).then_some(from)
+}
+
+struct Scratch(Option<ID3D12Resource>);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Scratch {}
+// SAFETY: as above.
+unsafe impl Sync for Scratch {}
+
+fn scratch() -> Option<ID3D12Resource> {
+    static SCRATCH: std::sync::OnceLock<Scratch> = std::sync::OnceLock::new();
+    SCRATCH
+        .get_or_init(|| {
+            let made = (|| {
+                let host = crate::host::host()?;
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: MOVE_MOST,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                };
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: plain creation of a reserved scratch buffer.
+                unsafe {
+                    host.device
+                        .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
+                }
+                .ok()?;
+                made
+            })();
+            Scratch(made)
+        })
+        .0
+        .clone()
+}
+
+pub(crate) struct Moves {
+    moves: Vec<Op>,
+    pub(crate) old: Vec<crate::heaps::Tiles>,
+    scratch: ID3D12Resource,
+}
+
+impl Moves {
+    /// Records `CopyBufferRegion` + global aliasing barrier for all moves onto `list`.
+    ///
+    /// # Safety
+    /// `list` is open; all move resources are live.
+    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let mut at = 0u64;
+        for m in &self.moves {
+            let bytes = u64::from(m.tiles) * TILE;
+            // SAFETY: caller contract; both ranges lie within their buffers.
+            unsafe {
+                list.CopyBufferRegion(&self.scratch, at, &m.resource, u64::from(m.tile) * TILE, bytes);
+            }
+            at += bytes;
+        }
+        let barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            ..Default::default()
+        };
+        // SAFETY: open list; NULL before/after means global aliasing barrier.
+        unsafe { list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// Maps `scratch` to new tiles, executes copy `list`, remaps geometry chunks
+    /// to the new tiles, then unmaps `scratch`.
+    pub(crate) fn send(&self, queue: &ID3D12CommandQueue, list: &ID3D12CommandList) {
+        let mut scratch_maps = Vec::with_capacity(self.moves.len());
+        let mut at = 0u32;
+        for m in &self.moves {
+            scratch_maps.push(Op {
+                resource: self.scratch.clone(),
+                tile: at,
+                tiles: m.tiles,
+                heap: m.heap.clone(),
+            });
+            at += m.tiles;
+        }
+        update(queue, &mut scratch_maps);
+        // SAFETY: closed copy command list of ours.
+        unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) };
+        let mut chunks: Vec<Op> = self
+            .moves
+            .iter()
+            .map(|m| Op {
+                resource: m.resource.clone(),
+                tile: m.tile,
+                tiles: m.tiles,
+                heap: m.heap.clone(),
+            })
+            .collect();
+        update(queue, &mut chunks);
+        update(
+            queue,
+            &mut [Op {
+                resource: self.scratch.clone(),
+                tile: 0,
+                tiles: at,
+                heap: None,
+            }],
+        );
+    }
+}
+
+/// Picks up to [`MOVE_MOST`] of mapped `Class::Geometry` chunks from fragmented
+/// heaps into strictly fuller existing `Kind::CardGeometry` heaps (`#5692`).
+pub(crate) fn moves() -> Option<Moves> {
+    if !crate::compact::chunks() {
+        return None;
+    }
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    if !LOOKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(MOVE_EVERY) {
+        return None;
+    }
+    let card_over = crate::cardmem::cached_figures()
+        .is_some_and(|f| f.used.saturating_add(f.reserve() / 2) > f.target());
+    static RESUME_US: AtomicU64 = AtomicU64::new(0);
+    if crate::host::now_us() < RESUME_US.load(Ordering::Relaxed) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let from = move_from(&crate::heaps::tile_heaps(), card_over);
+    let picked = from.and_then(pick);
+    crate::compact::CHUNKS.looked(started, picked.is_some());
+    if matches!(picked, Some(None)) {
+        RESUME_US.store(crate::host::now_us().saturating_add(MOVE_REST_US), Ordering::Relaxed);
+    }
+    picked.flatten()
+}
+
+fn pick(from: Vec<(usize, u64)>) -> Option<Option<Moves>> {
+    let scratch = scratch()?;
+    let mut r = registry();
+    let (mut moves, mut old, mut bytes) = (Vec::new(), Vec::new(), 0u64);
+    let mut refused: Vec<usize> = Vec::new();
+    'buffers: for e in r.buffers.values_mut().filter(|e| e.class == Class::Geometry && !e.dead) {
+        let tiles = (e.chunk / TILE) as u32;
+        for (&c, k) in &mut e.chunks {
+            if bytes + e.chunk > MOVE_MOST {
+                break 'buffers;
+            }
+            if !k.mapped || k.users == 0 {
+                continue;
+            }
+            let number = k.tiles.number();
+            let Some(&(_, free)) = from.iter().find(|&&(i, _)| i == number) else { continue };
+            if refused.contains(&number) {
+                continue;
+            }
+            let Some(new) = crate::heaps::tiles_fuller(e.class.pool(), e.chunk, (number, free)) else {
+                refused.push(number);
+                if refused.len() >= MOVE_MOST_REFUSED {
+                    break 'buffers;
+                }
+                continue;
+            };
+            moves.push(Op {
+                resource: e.resource.clone(),
+                tile: c * tiles,
+                tiles,
+                heap: Some((new.heap().clone(), (new.at() / TILE) as u32)),
+            });
+            old.push(std::mem::replace(&mut k.tiles, new));
+            bytes += e.chunk;
+        }
+    }
+    drop(r);
+    if moves.is_empty() {
+        return Some(None);
+    }
+    MOVED[0].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    MOVED[1].fetch_add(bytes, Ordering::Relaxed);
+    Some(Some(Moves { moves, old, scratch }))
+}
+
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer),
 /// coalescing adjacent resource/heap tile runs to cut driver call overhead.
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
@@ -849,25 +1124,64 @@ mod tests {
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
-        assert!(!geometry_whole_fits(0));
-        assert!(!geometry_whole_fits(8 << 30));
-        assert!(!geometry_whole_fits(12 << 30));
-        assert!(!geometry_whole_fits(GEOMETRY_WHOLE_VRAM - 1));
-        assert!(geometry_whole_fits(GEOMETRY_WHOLE_VRAM));
-        assert!(geometry_whole_fits(16_064 << 20));
-        assert!(geometry_whole_fits(16_338 << 20));
-        assert!(geometry_whole_fits(24 << 30));
+        let ram32 = 32 << 30;
+        let ram16 = 16 << 30;
+        assert!(!geometry_whole_fits(0, ram32, false, false));
+        assert!(!geometry_whole_fits(8 << 30, ram32, false, false));
+        assert!(!geometry_whole_fits(12 << 30, ram32, false, false));
+        assert!(!geometry_whole_fits(GEOMETRY_WHOLE_VRAM - 1, ram32, false, false));
+        // `#6792`: 16 GB VRAM on a 16 GB RAM host stays sparse tile-mapped.
+        assert!(!geometry_whole_fits(16 << 30, ram16, false, false));
+        assert!(geometry_whole_fits(GEOMETRY_WHOLE_VRAM, GEOMETRY_WHOLE_RAM, false, false));
+        assert!(geometry_whole_fits(16_064 << 20, ram32, false, false));
+        assert!(geometry_whole_fits(16_338 << 20, ram32, false, false));
+        assert!(geometry_whole_fits(24 << 30, ram32, false, false));
+        // `38-neon-tequila`: 32 GB UMA Auto Mode commits geometry whole; 16 GB UMA stays sparse.
+        assert!(geometry_whole_fits(4 << 30, 28 << 30, true, true));
+        assert!(!geometry_whole_fits(4 << 30, 28 << 30, true, false));
+        assert!(!geometry_whole_fits(4 << 30, 12 << 30, true, true));
     }
 
     #[test]
     fn critical_vram_pressure_uses_250ms_with_95_90_hysteresis() {
-        assert_eq!(idle_us_for(Some(80), false, false, false), (IDLE_US, false));
-        assert_eq!(idle_us_for(Some(92), false, false, false), (IDLE_PRESSURE_US, false));
-        assert_eq!(idle_us_for(Some(95), false, false, false), (IDLE_CRITICAL_US, true));
+        let gpu12 = 12 << 30;
+        let gpu8 = 8 << 30;
+        let gpu6 = 6 << 30;
+        let ample = Some(512 << 20);
+        assert_eq!(idle_us_for(Some(80), false, ample, gpu12, false), (IDLE_US, false));
+        // 8 GB card with >=128 MiB room stays at 2 s (no 500 ms churn).
+        assert_eq!(idle_us_for(Some(80), false, ample, gpu8, false), (IDLE_US, false));
+        // Sub-7 GiB tiny card uses 1 s idle window.
+        assert_eq!(idle_us_for(Some(80), false, ample, gpu6, false), (IDLE_TINY_CARD_US, false));
+        // Tight room (<128 MiB under target) drops straight to 250 ms.
+        assert_eq!(idle_us_for(Some(80), false, Some(64 << 20), gpu8, false), (IDLE_CRITICAL_US, false));
+        assert_eq!(idle_us_for(Some(92), false, ample, gpu12, false), (IDLE_PRESSURE_US, false));
+        assert_eq!(idle_us_for(Some(95), false, ample, gpu12, false), (IDLE_CRITICAL_US, true));
         // Stays critical inside the 90..95% hysteresis band.
-        assert_eq!(idle_us_for(Some(92), false, false, true), (IDLE_CRITICAL_US, true));
-        assert_eq!(idle_us_for(Some(90), false, false, true), (IDLE_CRITICAL_US, true));
+        assert_eq!(idle_us_for(Some(92), false, ample, gpu12, true), (IDLE_CRITICAL_US, true));
+        assert_eq!(idle_us_for(Some(90), false, ample, gpu12, true), (IDLE_CRITICAL_US, true));
         // Exits critical below 90%.
-        assert_eq!(idle_us_for(Some(89), false, false, true), (IDLE_US, false));
+        assert_eq!(idle_us_for(Some(89), false, ample, gpu12, true), (IDLE_US, false));
+    }
+
+    #[test]
+    fn chunks_move_only_out_of_emptier_heaps_while_the_chunk_heaps_hold_much_free() {
+        const M: u64 = 1 << 20;
+        assert_eq!(move_from(&[(0, 8 * M, 16 * M), (1, 2 * M, 16 * M)], false), None);
+        let heaps = [
+            (0, 14 * M, 16 * M),
+            (1, 2 * M, 16 * M),
+            (2, 16 * M, 16 * M),
+            (3, 8 * M, 16 * M),
+            (4, 12 * M, 16 * M),
+        ];
+        assert_eq!(move_from(&heaps, false), Some(vec![(0, 14 * M), (3, 8 * M), (4, 12 * M)]));
+        let full: Vec<_> = (0..40).map(|i| (i, M, 16 * M)).chain([(40, 12 * M, 16 * M)]).collect();
+        assert_eq!(move_from(&full, false), None);
+        let near: Vec<_> = (0..32)
+            .map(|i| (i, if i < 8 { 9 * M } else { M + M / 32 }, 16 * M))
+            .collect();
+        assert_eq!(move_from(&near, false), None);
+        assert_eq!(move_from(&near, true).map(|from| from.len()), Some(8));
     }
 }

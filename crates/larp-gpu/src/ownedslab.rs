@@ -25,9 +25,9 @@ const HEAP_UMA: u64 = 4 << 20;
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive (discrete: 64 MiB; UMA: 16 MiB).
+/// What the heaps kept may hold past twice the copies alive (discrete: 64 MiB; tight/UMA: 16 MiB).
 const SLACK: u64 = 64 << 20;
-const SLACK_UMA: u64 = 16 << 20;
+const TIGHT_SLACK: u64 = 16 << 20;
 
 #[inline]
 fn heap_bytes() -> u64 {
@@ -36,7 +36,7 @@ fn heap_bytes() -> u64 {
 
 #[inline]
 fn slack_bytes() -> u64 {
-    if crate::host::uma_opt() { SLACK_UMA } else { SLACK }
+    if crate::host::uma_opt() || crate::cardmem::tight_budget() { TIGHT_SLACK } else { SLACK }
 }
 
 fn enabled() -> bool {
@@ -163,7 +163,10 @@ impl<H: Clone> Slabs<H> {
         }
         // Hand back the outgoing heap to be dropped outside the lock (#6276).
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz) {
+        let tight_over = crate::cardmem::tight_budget() && crate::cardmem::over_target();
+        if tight_over
+            || !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz)
+        {
             return out;
         }
         let Some(heap) = make() else { return out };
@@ -217,7 +220,10 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
             };
             return Some((n.heap.clone(), at, placed));
         }
-        if !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz) {
+        let tight_over = crate::cardmem::tight_budget() && crate::cardmem::over_target();
+        if tight_over
+            || !may_grow_in(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, heap_sz, slack_sz)
+        {
             let gone = slabs.now.take().map(|n| n.heap);
             drop(slabs);
             drop(gone);

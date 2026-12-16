@@ -13,6 +13,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 mod bound;
 pub(crate) mod host;
 pub(crate) mod indirection;
+pub(crate) mod keptsweep;
 #[cfg(test)]
 mod read_tests;
 mod setnames;

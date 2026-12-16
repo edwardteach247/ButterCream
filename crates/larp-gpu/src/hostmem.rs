@@ -161,7 +161,8 @@ pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
         D3D12_HEAP_TYPE_CUSTOM
             if heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
                 && heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0
-                && crate::host::uma_opt() =>
+                && crate::host::uma_opt()
+                && crate::cardmem::uma_mode() =>
         {
             Place::Card
         }

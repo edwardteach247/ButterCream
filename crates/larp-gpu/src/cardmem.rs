@@ -95,6 +95,61 @@ pub(crate) fn class(pool: Pool) -> Class {
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 
+/// True iff an explicit `--card-budget` was requested at launch (`38-neon-tequila`).
+#[inline]
+pub(crate) fn has_explicit_budget() -> bool {
+    ASKED.load(Relaxed) > 0
+}
+
+/// The explicit `--card-budget` requested at launch in bytes, if any.
+#[inline]
+pub(crate) fn asked_budget() -> Option<u64> {
+    let asked = ASKED.load(Relaxed);
+    (asked > 0).then_some(asked)
+}
+
+/// Optional system-RAM budget override (`LARP_RAM_BUDGET_MB`) for low-RAM testing/tuning.
+#[allow(dead_code)]
+pub(crate) fn ram_budget_bytes() -> Option<u64> {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("LARP_RAM_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&mb| mb >= 1024)
+            .map(|mb| mb << 20)
+    })
+}
+
+/// AMD APU UMA Auto Mode (`38-neon-tequila a7a6b1f/1fcbf04`, `LARP_UMA_MODE=1|on|true|auto|0|off|false`):
+/// active by default on UMA adapters when no explicit `--card-budget` is set, disabled on discrete GPUs.
+pub fn uma_mode() -> bool {
+    static MODE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *MODE.get_or_init(|| {
+        match std::env::var("LARP_UMA_MODE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            Some("0" | "off" | "false" | "no") => Some(false),
+            _ => None,
+        }
+    });
+    if let Some(v) = forced {
+        return v && (crate::host::uma_opt() || crate::host::is_uma_if_ready());
+    }
+    (crate::host::uma_opt() || crate::host::is_uma_if_ready()) && !has_explicit_budget()
+}
+
+/// True when the active card budget is tight (`< 12,800 MiB`, `27-cnf-kittygasm d73298e`).
+#[inline]
+pub(crate) fn tight_budget() -> bool {
+    cached_figures().is_some_and(|f| f.budget > 0 && f.budget < (12_800 << 20))
+}
+
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
@@ -150,15 +205,56 @@ fn reserve_for(budget: u64, uma: bool) -> u64 {
     }
 }
 
-/// Effective DXGI budget cap for AMD APU UMA (`17-revive` `53ba261`, GPL-3.0):
-/// returns `0` if `shared == 0` (Windows already accounts all memory in LOCAL,
-/// preventing double-counting), else `dedicated.max(12 GiB).min(dedicated + shared / 2)`.
+/// Effective DXGI budget cap for AMD APU UMA (`17-revive 53ba261` + `38-neon-tequila a7a6b1f`,
+/// GPL-3.0): returns `0` if `shared == 0` (Windows already accounts all memory in LOCAL,
+/// preventing double-counting); handles BIOS `Auto` (`dedicated < 2 GiB`) by scaling from
+/// `shared` (`<= 12 GiB`).
 #[inline]
 fn uma_budget_cap(dedicated: u64, shared: u64) -> u64 {
     if shared == 0 {
-        0
+        return 0;
+    }
+    if dedicated < (2 << 30) {
+        return dedicated.saturating_add(shared.saturating_mul(3) / 4).min(12 << 30);
+    }
+    dedicated.max(12 << 30).min(dedicated.saturating_add(shared / 2))
+}
+
+/// Unified UMA budget cap across BIOS `Auto` (512 MB L1) & fixed-carveout APUs
+/// (`38-neon-tequila a7a6b1f/1fcbf04`): when `full_uma_mode` is active, sizes the
+/// GPU budget from `dedicated + os_total` RAM (`32+ GB -> 15 GiB`, `24 GB -> 10.5 GiB`,
+/// `16 GB -> 6.5 GiB`, `<= 12 GB -> 4 GiB`).
+#[inline]
+fn uma_budget_cap_for(dedicated: u64, shared: u64, os_total: u64, full_uma_mode: bool) -> u64 {
+    if !full_uma_mode {
+        return uma_budget_cap(dedicated, shared);
+    }
+    if shared == 0 {
+        return 0;
+    }
+    let total_uma = dedicated.saturating_add(os_total);
+    if total_uma >= (28 << 30) {
+        dedicated.max(15 << 30)
+    } else if total_uma >= (20 << 30) {
+        10_752 << 20
+    } else if total_uma >= (13_500 << 20) {
+        6_656 << 20
+    } else if total_uma > 0 {
+        4_096 << 20
     } else {
-        dedicated.max(12 << 30).min(dedicated.saturating_add(shared / 2))
+        uma_budget_cap(dedicated, shared)
+    }
+}
+
+/// Prevents UMA L0 `Place::Pc` double-counting when Windows reports `shared_budget == 0`
+/// under fixed presets (`38-neon-tequila 1fcbf04`).
+#[inline]
+fn effective_vram_used(own_used: u64, shared_budget: u64) -> u64 {
+    if crate::host::is_uma_if_ready() && shared_budget == 0 && !uma_mode() {
+        let pc = crate::hostmem::now().total(crate::hostmem::Place::Pc);
+        own_used.saturating_sub(pc)
+    } else {
+        own_used
     }
 }
 
@@ -281,13 +377,22 @@ fn look() -> (Option<Figures>, u64) {
     };
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
-        let uma = crate::host::uma_opt();
+        let uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
+        let full_uma = uma_mode();
         let uma_cap = if uma {
-            uma_budget_cap(h.adapter_memory(), h.adapter_shared_memory())
+            let os_total = ram_budget_bytes()
+                .or_else(crate::host::total_physical_ram)
+                .unwrap_or(0);
+            uma_budget_cap_for(h.adapter_memory(), h.adapter_shared_memory(), os_total, full_uma)
         } else {
             0
         };
-        let (system, used) = uma_figures(uma, own_budget, own_used, shared_budget, shared_used, uma_cap);
+        let eff_own_used = effective_vram_used(own_used, shared_budget);
+        let (system, used) = if uma && asked > 0 && !full_uma && shared_budget > 0 {
+            (own_budget.saturating_add(shared_budget / 2), eff_own_used.saturating_add(shared_used))
+        } else {
+            uma_figures(uma, own_budget, eff_own_used, shared_budget, shared_used, uma_cap)
+        };
         Some(Figures {
             budget: cap.map_or(system, |c| system.min(c)),
             system,
@@ -376,40 +481,154 @@ fn thin_far() -> bool {
 const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+const LOWER_EMERGENCY_FRAMES: u32 = 120;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
 static PRESSURE_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+#[derive(Clone, Copy, Debug)]
+struct PressureSampleInput {
+    refused: u64,
+    card_over: bool,
+    card_over_budget: bool,
+    protect_near: bool,
+}
+
 struct Pressure {
     level: u32,
     hot: u32,
     calm: u32,
-    last_refused: u64,
+    last_frame: u64,
     last_lower_frame: u64,
     bounces: u32,
-    floor: u32,
 }
 
-static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure {
-    level: 0,
-    hot: 0,
-    calm: 0,
-    last_refused: 0,
-    last_lower_frame: 0,
-    bounces: 0,
-    floor: 0,
-});
+impl Pressure {
+    const fn new() -> Self {
+        Self {
+            level: 0,
+            hot: 0,
+            calm: 0,
+            last_frame: 0,
+            last_lower_frame: 0,
+            bounces: 0,
+        }
+    }
+
+    fn step(&mut self, s: PressureSampleInput, frame: u64) -> Option<(u32, bool)> {
+        let elapsed = if self.last_frame == 0 {
+            1u32
+        } else {
+            frame.saturating_sub(self.last_frame).clamp(1, 16) as u32
+        };
+        self.last_frame = frame;
+        let card_cap = if s.card_over_budget { MOST_PRESSURE } else { CARD_OVER_MOST };
+        let card_pressed = (s.card_over || s.card_over_budget) && self.level < card_cap;
+        let can_thin = self.level < CARD_OVER_MOST || !s.protect_near;
+        let want_raise = card_pressed || (s.refused > 0 && can_thin);
+        if want_raise && self.level < MOST_PRESSURE {
+            self.calm = 0;
+            self.hot = self.hot.saturating_add(elapsed);
+            if self.hot >= RAISE_FRAMES {
+                if self.last_lower_frame != 0 && frame.saturating_sub(self.last_lower_frame) < u64::from(BOUNCE_FRAMES) {
+                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                }
+                let max_target = if s.refused > 0 && can_thin { MOST_PRESSURE } else { card_cap };
+                self.level = (self.level + 1).min(max_target);
+                self.hot = 0;
+                return Some((self.level, true));
+            }
+            return None;
+        }
+        self.hot = 0;
+        if self.level == 0 {
+            self.calm = 0;
+            return None;
+        }
+        // Above `CARD_OVER_MOST` (emergency L3/L4): recover quickly (120 frames) once
+        // card is under budget and refusals stopped or near-band protection holds (`12-funk-larp 485522a7`).
+        if self.level > CARD_OVER_MOST {
+            if !s.card_over_budget && (s.refused == 0 || s.protect_near) {
+                self.calm = self.calm.saturating_add(elapsed);
+                if self.calm >= LOWER_EMERGENCY_FRAMES {
+                    self.level -= 1;
+                    self.calm = 0;
+                    self.last_lower_frame = frame;
+                    return Some((self.level, false));
+                }
+            } else {
+                self.calm = 0;
+            }
+            return None;
+        }
+        // Levels 1..=2 (`#6865`): drop full-pool hold — hold only while refusals or card pressure persist.
+        let hold = s.refused > 0 || ((s.card_over || s.card_over_budget) && self.level <= card_cap);
+        if hold {
+            self.calm = 0;
+            return None;
+        }
+        let need_calm = LOWER_FRAMES << self.bounces;
+        self.calm = self.calm.saturating_add(elapsed);
+        if self.calm >= need_calm {
+            self.level -= 1;
+            self.calm = 0;
+            self.last_lower_frame = frame;
+            return Some((self.level, false));
+        }
+        None
+    }
+}
+
+static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure::new());
+
+/// Post-spill card heap residency repromotion (`12-funk-larp 485522a7`): once VRAM
+/// crosses `f.budget` and later settles `>= 128 MiB` below budget, re-apply `Critical`
+/// residency priority to all live card heaps so WDDM promotes them back out of system RAM.
+const SPILL_CLEAR: u64 = 128 << 20;
+static SPILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn repromote_after_spill(f: Figures) {
+    if f.used > f.budget {
+        SPILLED.store(true, Relaxed);
+    } else if SPILLED.load(Relaxed)
+        && f.used.saturating_add(SPILL_CLEAR) <= f.budget
+        && SPILLED.swap(false, Relaxed)
+        && let Some(host) = crate::host::host()
+    {
+        crate::heaps::repromote_card_heaps(&host.device);
+        tracing::info!(
+            used_mib = f.used >> 20,
+            budget_mib = f.budget >> 20,
+            "vram: settled below budget after spill; re-promoted card heaps to high residency"
+        );
+    }
+}
+
+/// Near-band protection (`37-legend 14b6b39`): auto-capped pools with zero arena-room
+/// refusals and `>= reserve()` card headroom stay at `<= CARD_OVER_MOST` (never thin near bands).
+#[inline]
+fn protect_near(automatic: bool, room_refusals: u64, card: Option<Figures>) -> bool {
+    automatic
+        && room_refusals == 0
+        && card.is_some_and(|f| f.used.saturating_add(f.reserve()) <= f.target())
+}
 
 #[inline]
 fn adaptive_drop(level: u32, band: u32) -> u32 {
+    // `12-funk-larp 485522a7`: preserve band 3 (closest surfaces) at L3 (`0` drop) and
+    // cap L4 band 3 at `1` instead of dropping all bands by 2!
     match level {
         0 => 0,
         1 => u32::from(band <= 1),
         2 => u32::from(band <= 2),
-        3 => 1 + u32::from(band <= 1),
-        _ => MOST_TEXTURE_DROP,
+        3 => match band {
+            0 | 1 => 2,
+            2 => 1,
+            _ => 0,
+        },
+        _ => if band <= 2 { MOST_TEXTURE_DROP } else { 1 },
     }
 }
 
@@ -426,56 +645,39 @@ pub fn band_drop(band: u32) -> u32 {
     }
 }
 
-/// Per-frame update of opt-in `LARP_THIN_FAR=1` pressure thinning (`03-gimzzy` `70206f3`).
+/// Periodic housekeeping tick: always runs post-spill heap repromotion & elastic
+/// stream budget (`12-funk-larp 485522a7`), plus opt-in `LARP_THIN_FAR=1` pressure thinning.
 pub(crate) fn pressure_tick() {
+    let fig = cached_figures();
+    if let Some(f) = fig {
+        repromote_after_spill(f);
+        let _ = crate::pager::elastic_tick(f.used, f.target());
+    }
     if !thin_far() {
         return;
     }
-    let Some((refused, used, budget)) = crate::pager::pressure_sample() else {
+    let Some(ps) = crate::pager::pressure_sample() else {
         return;
     };
-    let card_over = cached_figures().is_some_and(|f| f.used > f.target());
-    let mut p = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
-    let new_refusals = refused > p.last_refused;
-    p.last_refused = refused;
-    let stream_tight = budget > 0 && used.saturating_mul(100) >= budget.saturating_mul(92);
-    let stream_calm = budget > 0 && used.saturating_mul(100) < budget.saturating_mul(80) && !card_over && !new_refusals;
-    let max_level = if new_refusals || stream_tight {
-        MOST_PRESSURE
-    } else if card_over {
-        CARD_OVER_MOST
-    } else {
-        0
+    let card_over = fig.is_some_and(|f| f.used > f.target());
+    let card_over_budget = fig.is_some_and(|f| f.used > f.budget);
+    let sample = PressureSampleInput {
+        refused: ps.budget_refusals.saturating_add(ps.room_refusals),
+        card_over,
+        card_over_budget,
+        protect_near: protect_near(ps.automatic, ps.room_refusals, fig),
     };
     let frame = crate::frame::current();
-    if max_level > p.level {
-        p.calm = 0;
-        p.hot += 1;
-        if p.hot >= RAISE_FRAMES {
-            if frame.saturating_sub(p.last_lower_frame) < u64::from(BOUNCE_FRAMES) {
-                p.bounces = p.bounces.saturating_add(1);
-                if p.bounces >= MOST_BOUNCES {
-                    p.floor = p.floor.max(p.level + 1).min(MOST_PRESSURE);
-                }
-            }
-            p.level = (p.level + 1).min(max_level);
-            p.hot = 0;
-            PRESSURE_LEVEL.store(p.level, Relaxed);
-            tracing::info!(level = p.level, floor = p.floor, "LARP_THIN_FAR: raised far-texture thinning level");
-        }
-    } else if stream_calm && p.level > p.floor {
-        p.hot = 0;
-        p.calm += 1;
-        if p.calm >= LOWER_FRAMES {
-            p.level = p.level.saturating_sub(1).max(p.floor);
-            p.calm = 0;
-            p.last_lower_frame = frame;
-            PRESSURE_LEVEL.store(p.level, Relaxed);
-            tracing::info!(level = p.level, "LARP_THIN_FAR: lowered far-texture thinning level");
-        }
-    } else {
-        p.hot = 0;
-        p.calm = 0;
+    let Ok(mut p) = PRESSURE.try_lock() else { return };
+    if let Some((lvl, raised)) = p.step(sample, frame) {
+        PRESSURE_LEVEL.store(lvl, Relaxed);
+        tracing::info!(
+            level = lvl,
+            bounces = p.bounces,
+            raised,
+            "LARP_THIN_FAR: {} far-texture thinning level",
+            if raised { "raised" } else { "lowered" }
+        );
     }
 }
 
@@ -728,18 +930,18 @@ const SHARE_UNDER: u64 = HIGH_VRAM_FROM;
 const SHARE_UNDER_WINE: u64 = 16 << 30;
 /// Budget ceiling for need-based alias pool sharing (`02-larpcity #6272`, `<16 GiB` DXGI budget).
 const SHARE_NEED_UNDER: u64 = 16 << 30;
-/// Percentage of DXGI budget past which a pool triggers need-based sharing (`02-larpcity #6272`).
-const SHARE_OVER: u64 = 25;
+/// Percentage of DXGI budget past which a pool triggers need-based sharing (`02-larpcity #6849`: 25 -> 20).
+const SHARE_OVER: u64 = 20;
 
 fn budget_triggers_low_vram(budget: u64) -> bool {
     budget < LOW_VRAM_UNDER
 }
 
 fn budget_triggers_share(budget: u64) -> bool {
-    if crate::host::uma_opt() {
+    if crate::host::uma_opt() && !has_explicit_budget() {
         // On AMD APU UMA (e.g., Strix Halo RDNA 3.5 with >= 10 GiB effective GPU memory),
         // avoid unnecessary alias-pool sharing to prevent edge halos while still sharing on
-        // constrained < 10 GiB APUs (`17-revive 53ba261`).
+        // constrained < 10 GiB APUs (`17-revive 53ba261`; explicit `--card-budget` honored per `38-neon-tequila`).
         return crate::host::host().is_some_and(|h| h.effective_gpu_memory() < LOW_VRAM_UNDER);
     }
     let limit = if crate::host::on_wine() { SHARE_UNDER_WINE } else { SHARE_UNDER };
@@ -881,9 +1083,32 @@ pub(crate) const OWN_HEAP: usize = 5;
 pub(crate) const PLACED: usize = 6;
 pub(crate) const PLACED_SMALL: usize = 7;
 pub(crate) const PLACED_SMALL_SAVED: usize = 8;
-const COUNTS: usize = 9;
+/// Kept textures dropped for the kept side's own ceiling (`#6865`), and their bytes.
+const KEPT_CEILING: usize = 9;
+const KEPT_CEILING_BYTES: usize = 10;
+const COUNTS: usize = 11;
 
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// Why a kept mip texture was dropped (`#6865`): over card target vs kept-side ceiling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptDrop {
+    Target,
+    Ceiling,
+}
+
+pub(crate) fn kept_dropped(why: KeptDrop, bytes: u64) {
+    match why {
+        KeptDrop::Target => {
+            add(KEPT_DROPPED, 1);
+            add(KEPT_DROPPED_BYTES, bytes);
+        }
+        KeptDrop::Ceiling => {
+            add(KEPT_CEILING, 1);
+            add(KEPT_CEILING_BYTES, bytes);
+        }
+    }
+}
 
 /// Counts `n` of `what` (one of the constants above).
 pub(crate) fn add(what: usize, n: u64) {
@@ -933,7 +1158,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}{compact_str}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
-         it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
+         it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
@@ -944,6 +1169,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[LOOKS],
         c[KEPT_DROPPED],
         mb(c[KEPT_DROPPED_BYTES]),
+        c[KEPT_CEILING],
+        mb(c[KEPT_CEILING_BYTES]),
         c[PAST_TARGET],
         c[OWN_HEAP],
         c[PLACED],
@@ -1051,5 +1278,77 @@ mod tests {
         );
         // Discrete GPU ignores shared budget completely.
         assert_eq!(uma_figures(false, 12 << 30, 5 << 30, 16 << 30, 1 << 30, cap), (12 << 30, 5 << 30));
+    }
+
+    #[test]
+    fn uma_auto_mode_and_bios_auto_512mb_budget_cap_scale_by_system_ram() {
+        use super::uma_budget_cap_for;
+        // 32 GB Strix Halo / UMA Auto Mode -> 15 GiB cap.
+        assert_eq!(uma_budget_cap_for(4 << 30, 16 << 30, 28 << 30, true), 15 << 30);
+        // 24 GB Ally X UMA Auto Mode -> 10.5 GiB cap.
+        assert_eq!(uma_budget_cap_for(4 << 30, 12 << 30, 20 << 30, true), 10_752 << 20);
+        // 16 GB Ally Z1E UMA Auto Mode -> 6.5 GiB cap.
+        assert_eq!(uma_budget_cap_for(512 << 20, 8 << 30, 15_500 << 20, true), 6_656 << 20);
+        // Non-Auto BIOS 512 MB carve-out (dedicated < 2 GiB): 512M + 3/4 shared capped at 12 GiB.
+        assert_eq!(uma_budget_cap_for(512 << 20, 8 << 30, 16 << 30, false), (512 << 20) + (6 << 30));
+        // `#6849`: SHARE_OVER lowered from 25 -> 20 so 12 GB 1440p DLSS RT (24.7%) shares.
+        assert_eq!(super::SHARE_OVER, 20);
+    }
+
+    #[test]
+    fn protect_near_blocks_l3_l4_and_allows_recovery_while_over_budget_reaches_l4() {
+        use super::{
+            CARD_OVER_MOST, Figures, MOST_PRESSURE, Pressure, PressureSampleInput, adaptive_drop,
+            protect_near,
+        };
+        assert_eq!(adaptive_drop(3, 3), 0);
+        assert_eq!(adaptive_drop(4, 3), 1);
+        let healthy = Figures { budget: 8 << 30, system: 8 << 30, used: 6 << 30 };
+        assert!(protect_near(true, 0, Some(healthy)));
+        assert!(!protect_near(true, 1, Some(healthy)));
+        assert!(!protect_near(false, 0, Some(healthy)));
+        // With `protect_near == true`, automatic budget refusals stay capped at L2 (CARD_OVER_MOST).
+        let mut p = Pressure::new();
+        let mut frame = 1u64;
+        for _ in 0..40 {
+            p.step(
+                PressureSampleInput {
+                    refused: 1,
+                    card_over: false,
+                    card_over_budget: false,
+                    protect_near: true,
+                },
+                frame,
+            );
+            frame += 1;
+        }
+        assert_eq!(p.level, CARD_OVER_MOST);
+        // True DXGI over-budget reaches L4 (MOST_PRESSURE), then steps back cleanly when calm.
+        for _ in 0..40 {
+            p.step(
+                PressureSampleInput {
+                    refused: 0,
+                    card_over: true,
+                    card_over_budget: true,
+                    protect_near: false,
+                },
+                frame,
+            );
+            frame += 1;
+        }
+        assert_eq!(p.level, MOST_PRESSURE);
+        for _ in 0..120 {
+            p.step(
+                PressureSampleInput {
+                    refused: 0,
+                    card_over: false,
+                    card_over_budget: false,
+                    protect_near: true,
+                },
+                frame,
+            );
+            frame += 1;
+        }
+        assert_eq!(p.level, MOST_PRESSURE - 1);
     }
 }

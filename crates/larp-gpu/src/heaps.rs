@@ -303,6 +303,8 @@ const UPLOAD_GROW_LIMIT: Duration = Duration::from_secs(2);
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Heaps released per `Kind` since startup (for `compact::tick` & RAM stats).
+static GONE_BY_KIND: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 fn pool(kind: usize) -> std::sync::MutexGuard<'static, Pool> {
     POOLS[kind].lock().unwrap_or_else(|e| e.into_inner())
@@ -921,6 +923,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped off the critical path on `larp-heap-warm`: DestroyHeap never stalls
     // Host::retire or HostList::reset.
     if let Some(h) = released {
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         retire_heap(h.heap, place_idx(kind), hs);
     }
 }
@@ -929,7 +932,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
 /// above `spare_cap` that have sat idle for at least [`IDLE_MS`] (or immediately
 /// for card heaps under VRAM pressure), offloaded to `larp-heap-warm`.
 pub(crate) fn trim_idle(now: u64) {
-    let mut to_retire: Vec<(ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
+    let mut to_retire: Vec<(usize, ID3D12Heap, crate::hostmem::Place, u64)> = Vec::new();
     for kind in 0..KINDS {
         let hs = heap_size_idx(kind);
         let card_pressure = is_card_idx(kind)
@@ -953,11 +956,12 @@ pub(crate) fn trim_idle(now: u64) {
             {
                 p.total_free -= hs;
                 p.empty_count -= 1;
-                to_retire.push((h.heap, place_idx(kind), hs));
+                to_retire.push((kind, h.heap, place_idx(kind), hs));
             }
         }
     }
-    for (heap, place, hs) in to_retire {
+    for (kind, heap, place, hs) in to_retire {
+        GONE_BY_KIND[kind].fetch_add(1, Ordering::Relaxed);
         retire_heap(heap, place, hs);
     }
 }
@@ -969,6 +973,30 @@ fn residency_priority(kind: Kind) -> crate::residency::Priority {
         }
         Kind::CardUpload => crate::residency::Priority::Elevated,
         Kind::Upload | Kind::ReadBack | Kind::Shared => crate::residency::Priority::Low,
+    }
+}
+
+/// Re-applies high residency priority to all live card heaps after a VRAM spill
+/// settles back below budget (`12-funk-larp 485522a7`), prompting WDDM to migrate
+/// evicted heaps back into local VRAM. Clones handles under lock, then calls
+/// `SetResidencyPriority` strictly outside pool locks.
+pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
+    let kinds = [
+        Kind::Card,
+        Kind::CardGeometry,
+        Kind::CardTransient,
+        Kind::CardPinned,
+        Kind::CardUpload,
+    ];
+    for kind in kinds {
+        let prio = residency_priority(kind);
+        let heaps: Vec<ID3D12Heap> = {
+            let guard = pool(kind as usize);
+            guard.heaps.iter().filter_map(|s| s.as_ref().map(|h| h.heap.clone())).collect()
+        };
+        for heap in heaps {
+            crate::residency::set_heap(device, &heap, prio);
+        }
     }
 }
 
@@ -1278,6 +1306,88 @@ impl Tiles {
     pub(crate) fn at(&self) -> u64 {
         self.at
     }
+
+    /// The number of the heap it lies in, among its kind's.
+    pub(crate) fn number(&self) -> usize {
+        self.number
+    }
+}
+
+/// The card's movable geometry chunk heaps (`Kind::CardGeometry`): each one's
+/// `(heap_number, free_bytes, size_bytes)`.
+pub(crate) fn tile_heaps() -> Vec<(usize, u64, u64)> {
+    let hs = heap_size(Kind::CardGeometry);
+    pool(Kind::CardGeometry as usize)
+        .heaps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| h.as_ref().map(|h| (i, h.free_bytes, hs)))
+        .collect()
+}
+
+/// Strict total order on `(heap_number, free_bytes)`: fewer free bytes is fuller;
+/// lower heap number breaks ties so equally full heaps still consolidate (`#5692`).
+fn fuller(a: (usize, u64), b: (usize, u64)) -> bool {
+    (a.1, a.0) < (b.1, b.0)
+}
+
+/// Allocates a `len`-byte tile range from an existing `Kind::CardGeometry` heap
+/// strictly fuller than `than = (heap_number, free_bytes)`. Never calls `CreateHeap`.
+pub(crate) fn tiles_fuller(pool_kind: crate::hostmem::Pool, len: u64, than: (usize, u64)) -> Option<Tiles> {
+    if len == 0 || !len.is_multiple_of(STEP) {
+        return None;
+    }
+    let kind = Kind::CardGeometry;
+    let hs = heap_size(kind);
+    let (heap, number, at) = {
+        let mut p = pool(kind as usize);
+        let (_, i, at, n) = p
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref().filter(|h| fuller((i, h.free_bytes), than))?;
+                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
+                Some((h.free_bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free)?;
+        let h = p.heaps[i].as_mut()?;
+        let was_empty = h.empty(hs);
+        h.free.remove(&at);
+        if n > len {
+            h.free.insert(at + len, n - len);
+        }
+        h.free_bytes -= len;
+        h.empty_since = None;
+        let out = (h.heap.clone(), i, at);
+        p.total_free -= len;
+        if was_empty {
+            p.empty_count = p.empty_count.saturating_sub(1);
+        }
+        out
+    };
+    crate::hostmem::piece(pool_kind, kind.place(), len);
+    Some(Tiles { heap, number, at, len, kind, pool: pool_kind })
+}
+
+/// Count of `Kind::CardGeometry` chunk heaps returned to D3D12 since startup.
+pub(crate) fn tile_heaps_gone() -> u64 {
+    GONE_BY_KIND[Kind::CardGeometry as usize].load(Ordering::Relaxed)
+}
+
+/// Census of `[placed_pinned, movable_geometry_tiles, fixed_rt_tiles]`, each as
+/// `[heap_count, free_bytes, largest_free_piece]` (`#5692`).
+pub(crate) fn card_census() -> [[u64; 3]; 3] {
+    [Kind::CardPinned, Kind::CardGeometry, Kind::Card].map(|kind| {
+        let p = pool(kind as usize);
+        let mut out = [0u64; 3];
+        for h in p.heaps.iter().flatten() {
+            out[0] += 1;
+            out[1] += h.free_bytes;
+            out[2] = out[2].max(h.free.values().copied().max().unwrap_or(0));
+        }
+        out
+    })
 }
 
 impl Drop for Tiles {
@@ -1412,5 +1522,16 @@ mod tests {
             Some(CreationNotice::Refused)
         );
         assert!(!creation.can_grow(|| next_due + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn of_two_heaps_one_is_the_fuller_and_never_both() {
+        let heaps = [(0, 12), (1, 12), (2, 4), (3, 16)];
+        for a in heaps {
+            for b in heaps {
+                assert_eq!(fuller(a, b) ^ fuller(b, a), a != b, "{a:?} {b:?}");
+            }
+        }
+        assert!(fuller((2, 4), (0, 12)) && fuller((0, 12), (1, 12)));
     }
 }

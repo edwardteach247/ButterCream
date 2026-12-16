@@ -134,13 +134,17 @@ const OWN: u64 = LARGE / 2;
 /// Override with `LARP_GEOMETRY_CHUNK_MB` (`1`, `2`, `4`, or `8` MiB).
 const SMALL_CARD_THRESHOLD: u64 = 10 << 30;
 
-fn parse_chunk_bytes(raw: Option<&str>, vram_bytes: u64) -> u64 {
+/// Free runs of a large buffer checked for room inside already-mapped sparse
+/// chunks before falling back to best-fit (`LARP_CHUNK_COMPACT`, `#5692`).
+const FIT_LOOK: usize = 128;
+
+fn parse_chunk_bytes(raw: Option<&str>, vram_bytes: u64, compact_chunks: bool) -> u64 {
     if let Some(mb) = raw.and_then(|v| v.trim().parse::<u64>().ok())
         && matches!(mb, 1 | 2 | 4 | 8)
     {
         return mb << 20;
     }
-    if vram_bytes > 0 && vram_bytes < SMALL_CARD_THRESHOLD {
+    if compact_chunks || (vram_bytes > 0 && vram_bytes < SMALL_CARD_THRESHOLD) {
         1 << 20
     } else {
         4 << 20
@@ -151,8 +155,9 @@ fn chunk_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let bytes = parse_chunk_bytes(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(), vram);
-        tracing::info!(chunk_mb = bytes >> 20, vram_mb = vram >> 20, "pieces: sparse geometry chunk size");
+        let compact = crate::compact::chunks();
+        let bytes = parse_chunk_bytes(std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().as_deref(), vram, compact);
+        tracing::info!(chunk_mb = bytes >> 20, vram_mb = vram >> 20, compact, "pieces: sparse geometry chunk size");
         bytes
     })
 }
@@ -989,12 +994,14 @@ impl State {
             return Some(RoomReservation::NeedNewBuffer { slot, slots, size, large: false, n: 0 });
         }
         let n = (len / UNIT) as u32;
-        let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        let mut found = if crate::compact::chunks() { self.held_fit(n) } else { None };
+        if found.is_none() {
+            for (&slot, b) in &mut self.buffers {
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
             }
         }
         let (slot, first) = match found {
@@ -1013,6 +1020,27 @@ impl State {
             },
             None => Some(RoomReservation::Ready { slot, offset, span: None }),
         }
+    }
+
+    /// Prefers room for `n` units inside sparse chunks that already have backing
+    /// tiles mapped (`LARP_CHUNK_COMPACT`, `#5692`), testing start and end of up
+    /// to [`FIT_LOOK`] candidate free runs per large buffer.
+    fn held_fit(&mut self, n: u32) -> Option<(u32, u32)> {
+        let len = u64::from(n) * UNIT;
+        for (&slot, b) in &mut self.buffers {
+            let (Some(free), Some(sparse)) = (b.free.as_mut(), b.sparse.as_ref()) else { continue };
+            let tries = fit_tries(free, n, FIT_LOOK);
+            if tries.is_empty() {
+                continue;
+            }
+            let ranges: Vec<(u64, u64)> = tries.iter().map(|&(_, at)| (u64::from(at) * UNIT, len)).collect();
+            if let Some(i) = sparse.first_held(&ranges) {
+                let (run, at) = tries[i];
+                take_at(free, run, at, n);
+                return Some((slot, at));
+            }
+        }
+        None
     }
 
     /// Detaches the piece at `address` from `State` under `STATE.write()`,
@@ -1167,6 +1195,38 @@ fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
         free.by_size.insert((rem_len, rem_first));
     }
     Some(first)
+}
+
+/// Candidate `(run_start, take_at)` placements from the first `most` free runs
+/// large enough for `n` units, probing both ends of each run (`#5692`).
+fn fit_tries(free: &FreeRuns, n: u32, most: usize) -> Vec<(u32, u32)> {
+    let mut tries = Vec::new();
+    for &(len, run) in free.by_size.range((n, 0)..).take(most) {
+        tries.push((run, run));
+        if len > n {
+            tries.push((run, run + len - n));
+        }
+    }
+    tries
+}
+
+/// Cuts `[at, at + n)` out of the free run starting at `run`, keeping any
+/// prefix/suffix free in both `by_offset` and `by_size` indices.
+fn take_at(free: &mut FreeRuns, run: u32, at: u32, n: u32) {
+    let Some(len) = free.by_offset.remove(&run) else { return };
+    free.by_size.remove(&(len, run));
+    debug_assert!(run <= at && at + n <= run + len);
+    if at > run {
+        let left = at - run;
+        free.by_offset.insert(run, left);
+        free.by_size.insert((left, run));
+    }
+    if run + len > at + n {
+        let right_at = at + n;
+        let right_len = run + len - right_at;
+        free.by_offset.insert(right_at, right_len);
+        free.by_size.insert((right_len, right_at));
+    }
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
@@ -2764,14 +2824,37 @@ mod tests {
 
     #[test]
     fn geometry_chunk_scales_by_vram_and_honors_override() {
-        assert_eq!(parse_chunk_bytes(None, 8 << 30), 1 << 20);
-        assert_eq!(parse_chunk_bytes(None, 12 << 30), 4 << 20);
-        assert_eq!(parse_chunk_bytes(None, 0), 4 << 20);
-        assert_eq!(parse_chunk_bytes(Some("1"), 12 << 30), 1 << 20);
-        assert_eq!(parse_chunk_bytes(Some("2"), 8 << 30), 2 << 20);
-        assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30), 4 << 20);
-        assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30), 8 << 20);
-        assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30), 1 << 20);
+        assert_eq!(parse_chunk_bytes(None, 8 << 30, false), 1 << 20);
+        assert_eq!(parse_chunk_bytes(None, 12 << 30, false), 4 << 20);
+        assert_eq!(parse_chunk_bytes(None, 12 << 30, true), 1 << 20);
+        assert_eq!(parse_chunk_bytes(None, 0, false), 4 << 20);
+        assert_eq!(parse_chunk_bytes(Some("1"), 12 << 30, false), 1 << 20);
+        assert_eq!(parse_chunk_bytes(Some("2"), 8 << 30, false), 2 << 20);
+        assert_eq!(parse_chunk_bytes(Some("4"), 8 << 30, true), 4 << 20);
+        assert_eq!(parse_chunk_bytes(Some("8"), 12 << 30, false), 8 << 20);
+        assert_eq!(parse_chunk_bytes(Some("3"), 8 << 30, false), 1 << 20);
+    }
+
+    #[test]
+    fn held_fit_tries_both_ends_and_take_at_preserves_free_runs_invariants() {
+        let mut free = FreeRuns {
+            by_offset: BTreeMap::new(),
+            by_size: std::collections::BTreeSet::new(),
+        };
+        give(&mut free, 0, 4);
+        give(&mut free, 10, 20);
+        give(&mut free, 40, 2);
+        let tries = fit_tries(&free, 3, 8);
+        assert_eq!(tries, vec![(0, 0), (0, 1), (10, 10), (10, 27)]);
+        take_at(&mut free, 10, 27, 3);
+        assert_eq!(free.by_offset.get(&10), Some(&17));
+        take_at(&mut free, 10, 12, 3);
+        assert_eq!(free.by_offset.get(&10), Some(&2));
+        assert_eq!(free.by_offset.get(&15), Some(&12));
+        give(&mut free, 12, 3);
+        give(&mut free, 27, 3);
+        assert_eq!(free.by_offset.get(&10), Some(&20));
+        assert_eq!(take_units(&mut free, 5), Some(10));
     }
 
     #[test]
