@@ -8,20 +8,440 @@
 //! each suspect ordinal one-at-a-time before permanently marking it faulty (or
 //! leaving a hung ordinal abandoned for the next run).
 //!
-//! Note: Worker-side D3D12 compilation (`larp_gpu::pipeline::precompile`) lives
-//! in unowned `crates/larp-gpu`; once merged by the Coordinator, `Command::Precompile`
-//! delegates directly into this scheduler.
-
-#![allow(dead_code)]
+//! Connects directly to `larp_hle::precompile` (`larp_gpu::pipeline::precompile`)
+//! for parent planning/translation/scope locking/merging and worker D3D12
+//! compilation.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 pub(crate) const STARTUP_FAILURES: u32 = 3;
-pub(crate) const MANIFEST_MAGIC: &[u8; 8] = b"LARPPCM1";
 pub(crate) const LINE_PREFIX: &str = "@pc ";
+const DEFAULT_RECIPE_TIMEOUT_SECS: u64 = 180;
+
+/// Parent-side `larp precompile` options.
+#[derive(Clone, Debug)]
+pub(crate) struct Options {
+    pub(crate) used_only: bool,
+    pub(crate) if_needed: bool,
+    pub(crate) progress: bool,
+    pub(crate) procs: Option<usize>,
+    pub(crate) threads: Option<usize>,
+    pub(crate) limit: Option<usize>,
+    pub(crate) keep_disk_cache: bool,
+    pub(crate) timeout_secs: Option<u64>,
+}
+
+/// Hidden child-worker `larp precompile --worker-manifest ...` options.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerOptions {
+    pub(crate) manifest: PathBuf,
+    pub(crate) shard: String,
+    pub(crate) threads: usize,
+    pub(crate) pipelines: PathBuf,
+    pub(crate) keep_disk_cache: bool,
+}
+
+#[cfg(windows)]
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: zeroed struct with `dwLength` initialized.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(mem.ullTotalPhys.div_ceil(1 << 30))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn total_ram_gib() -> Option<u64> {
+    None
+}
+
+/// Runs a single precompile worker child process, compiling the ordinals from
+/// `opts.manifest` and emitting `@pc ` line-protocol events to stdout.
+pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    // Configure `pipelines` BEFORE `use_shader_cache` so `OnceLock` keeps `opts.pipelines`.
+    larp_hle::modules::d3d12x::use_pipeline_cache(opts.pipelines.clone());
+    larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+
+    let bytes = std::fs::read(&opts.manifest)
+        .with_context(|| format!("reading worker manifest {}", opts.manifest.display()))?;
+    let ordinals = decode_manifest(&bytes)
+        .ok_or_else(|| anyhow::anyhow!("damaged precompile manifest {}", opts.manifest.display()))?;
+
+    let worker = larp_hle::precompile::Worker {
+        pipelines: &opts.pipelines,
+        shard: &opts.shard,
+        threads: opts.threads.max(1),
+        disable_disk_cache: !opts.keep_disk_cache,
+    };
+    let summary = larp_hle::precompile::work(&worker, &ordinals, &|event| {
+        let line = larp_hle::precompile::format_event(&event);
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+    })
+    .map_err(anyhow::Error::msg)?;
+
+    if summary.failed_writes > 0 {
+        bail!(
+            "precompile worker shard {} failed to publish {} marker write(s)",
+            opts.shard,
+            summary.failed_writes
+        );
+    }
+
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "@pc end ok")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Runs the parent multiprocess LPT precompile orchestrator (`Command::Precompile`).
+pub(crate) fn run(opts: Options) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    let pipelines_dir = crate::run::resolve_pipelines_dir(&cfg, &shaders_dir);
+    let stamp = shaders_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
+    if opts.if_needed && stamp.is_file() {
+        if opts.progress {
+            println!("progress 1/1 up-to-date 0");
+        }
+        println!("precompile: cache already warm for build {}", env!("BC_BUILD_ID"));
+        return Ok(());
+    }
+
+    // Configure `pipelines` BEFORE `use_shader_cache` so `OnceLock` keeps `LARP_PIPELINE_CACHE_DIR`.
+    larp_hle::modules::d3d12x::use_pipeline_cache(pipelines_dir.clone());
+    larp_hle::modules::d3d12x::use_shader_cache(shaders_dir);
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
+
+    let started = Instant::now();
+    let scope = larp_hle::precompile::probe_scope(&pipelines_dir).ok_or_else(|| {
+        anyhow::anyhow!("precompile: no hardware D3D12 adapter and driver identity found")
+    })?;
+    let hold = larp_hle::precompile::hold_scope(&scope).map_err(anyhow::Error::msg)?;
+    let plan = larp_hle::precompile::plan(opts.used_only, opts.limit).map_err(anyhow::Error::msg)?;
+    if plan.listed == 0 {
+        bail!("no recorded pipeline catalog; launch the title once to collect its pipeline recipes");
+    }
+
+    let compiled = hold.compiled(&plan).map_err(anyhow::Error::msg)?;
+    let todo_indices: Vec<usize> = compiled
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &done)| (!done).then_some(i))
+        .collect();
+    let total = plan.records.len();
+    let already = total.saturating_sub(todo_indices.len());
+    println!(
+        "precompile     {} listed, {} selected ({} cached, {} to compile, {} unresolved)",
+        plan.listed,
+        total,
+        already,
+        todo_indices.len(),
+        plan.unresolved
+    );
+
+    let own_exe = std::env::current_exe().ok();
+    if todo_indices.is_empty() {
+        let merged = hold.merge().map_err(anyhow::Error::msg)?;
+        verdict(&[], &[], merged.unmerged_shards)?;
+        let _ = std::fs::write(&stamp, format!("{total}\n"));
+        driver_blobs::record_outcome(&pipelines_dir, own_exe.as_deref(), opts.used_only, Ok(()));
+        if opts.progress {
+            println!("progress {total}/{total} done 0");
+        }
+        println!(
+            "precompile: all {total} pipelines already cached ({:.1}s)",
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+
+    let logical = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
+    let ram_gib = total_ram_gib();
+    let t_threads = translate_threads(logical, ram_gib);
+    let tr = plan
+        .translate(&todo_indices, t_threads)
+        .map_err(anyhow::Error::msg)?;
+    println!(
+        "precompile     translated {}/{} unique shaders ({} quad variants, {} failed) on {t_threads} threads in {:.1}s",
+        tr.translated,
+        tr.shaders,
+        tr.quad_variants,
+        tr.failed,
+        started.elapsed().as_secs_f64()
+    );
+
+    let (def_procs, def_threads) = default_split(logical, ram_gib);
+    let procs = opts.procs.unwrap_or(def_procs).clamp(1, todo_indices.len().max(1));
+    let worker_threads = opts.threads.unwrap_or(def_threads).max(1);
+    let recipe_timeout = Duration::from_secs(opts.timeout_secs.unwrap_or(DEFAULT_RECIPE_TIMEOUT_SECS).max(5));
+
+    let by_ordinal: HashMap<u32, usize> = plan
+        .records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.ordinal, i))
+        .collect();
+    let groups = group_by_primary(todo_indices.iter().map(|&i| {
+        let r = &plan.records[i];
+        (r.ordinal, r.primary.as_str(), r.weight)
+    }));
+    let packed: Vec<Vec<u32>> = lpt_pack(groups, procs)
+        .into_iter()
+        .map(|(_, ordinals)| ordinals)
+        .filter(|o| !o.is_empty())
+        .collect();
+    println!(
+        "precompile     dispatching {} recipes across {} worker process(es) x {} thread(s)",
+        todo_indices.len(),
+        packed.len(),
+        worker_threads
+    );
+
+    let exe = own_exe
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("precompile: current executable path unavailable"))?;
+    let pid = std::process::id();
+    let done_count = AtomicUsize::new(already);
+    let made_count = AtomicUsize::new(0);
+    let faulty_count = AtomicUsize::new(0);
+    let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let abandoned: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let progress_lock: Mutex<()> = Mutex::new(());
+
+    let emit_progress = |done: usize| {
+        if !opts.progress {
+            return;
+        }
+        let _g = progress_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pct = if total > 0 { (done * 100) / total } else { 100 };
+        println!("progress {done}/{total} compiling {pct}");
+    };
+    emit_progress(already);
+
+    std::thread::scope(|s| {
+        for (bin, ordinals) in packed.iter().enumerate() {
+            let plan = &plan;
+            let by_ordinal = &by_ordinal;
+            let scope = &scope;
+            let pipelines_dir = &pipelines_dir;
+            let done_count = &done_count;
+            let made_count = &made_count;
+            let faulty_count = &faulty_count;
+            let failures = &failures;
+            let abandoned = &abandoned;
+            let emit_progress = &emit_progress;
+
+            s.spawn(move || {
+                let mut shard_run = ShardRun::new(ordinals.clone());
+                let mut attempt = 0u32;
+                loop {
+                    let (batch, threads, tag) = match shard_run.next() {
+                        Next::Finished => break,
+                        Next::GaveUp => {
+                            failures.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
+                                "worker shard {bin} gave up after {STARTUP_FAILURES} startup failures"
+                            ));
+                            break;
+                        }
+                        Next::Normal(batch) => {
+                            (batch, worker_threads, format!("w{bin}-{pid}-{attempt}"))
+                        }
+                        Next::Isolated(ordinal) => {
+                            (vec![ordinal], 1, format!("w{bin}-iso-{pid}-{attempt}"))
+                        }
+                    };
+                    attempt = attempt.wrapping_add(1);
+
+                    let manifest_path = scope.join(format!("precompile-manifest-{tag}.bin"));
+                    if let Err(e) = std::fs::write(&manifest_path, encode_manifest(&batch)) {
+                        failures.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
+                            "worker shard {bin} could not write manifest: {e}"
+                        ));
+                        break;
+                    }
+
+                    let mut cmd = Command::new(exe);
+                    cmd.arg("precompile")
+                        .arg("--worker-manifest")
+                        .arg(&manifest_path)
+                        .arg("--worker-shard")
+                        .arg(&tag)
+                        .arg("--worker-threads")
+                        .arg(threads.to_string())
+                        .arg("--worker-pipelines")
+                        .arg(pipelines_dir)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::inherit());
+                    if opts.keep_disk_cache {
+                        cmd.arg("--keep-disk-cache");
+                    }
+
+                    let mut saw_end = false;
+                    let mut hung = false;
+                    let success = match cmd.spawn() {
+                        Ok(mut child) => {
+                            let (tx, rx) = mpsc::channel::<String>();
+                            let reader = child.stdout.take().map(|stdout| {
+                                std::thread::spawn(move || {
+                                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                                        if tx.send(line).is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                            });
+                            loop {
+                                match rx.recv_timeout(recipe_timeout) {
+                                    Ok(line) => match parse_line(&line) {
+                                        Some(Line::Start(ordinal)) => shard_run.started(ordinal),
+                                        Some(Line::Done(ordinal, made)) => {
+                                            shard_run.finished(ordinal, made);
+                                            if made {
+                                                made_count.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                                            if opts.progress && (done % 16 == 0 || done == total) {
+                                                emit_progress(done);
+                                            }
+                                        }
+                                        Some(Line::End) => saw_end = true,
+                                        Some(Line::DiskCache(info)) => {
+                                            tracing::debug!(shard = %tag, %info, "precompile worker dxcache");
+                                        }
+                                        Some(Line::Scope(path)) => {
+                                            tracing::debug!(shard = %tag, scope = %path.display(), "precompile worker scope");
+                                        }
+                                        Some(Line::Shaders(found, translated)) => {
+                                            tracing::debug!(shard = %tag, found, translated, "precompile worker shaders");
+                                        }
+                                        None => {}
+                                    },
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                                        hung = true;
+                                        tracing::warn!(
+                                            shard = %tag,
+                                            timeout_s = recipe_timeout.as_secs(),
+                                            "precompile worker timed out; terminating"
+                                        );
+                                        let _ = child.kill();
+                                        break;
+                                    }
+                                }
+                            }
+                            let ok = child.wait().is_ok_and(|st| st.success());
+                            if let Some(handle) = reader {
+                                let _ = handle.join();
+                            }
+                            ok
+                        }
+                        Err(e) => {
+                            tracing::warn!(shard = %tag, error = %e, "precompile worker failed to spawn");
+                            false
+                        }
+                    };
+                    let _ = std::fs::remove_file(&manifest_path);
+
+                    let exit = exit_of(success, saw_end, hung, shard_run.in_flight());
+                    let exited = shard_run.exited(exit);
+                    if !exited.requeued.is_empty() {
+                        let req_made = exited.requeued.iter().filter(|(_, m)| *m).count();
+                        done_count.fetch_sub(exited.requeued.len(), Ordering::Relaxed);
+                        made_count.fetch_sub(req_made, Ordering::Relaxed);
+                    }
+                    if !exited.faulty.is_empty() {
+                        let faulty_records: Vec<&larp_hle::precompile::Planned> = exited
+                            .faulty
+                            .iter()
+                            .filter_map(|o| by_ordinal.get(o).and_then(|&idx| plan.records.get(idx)))
+                            .collect();
+                        if !faulty_records.is_empty() {
+                            let faulty_tag = format!("faulty-{tag}");
+                            if let Err(e) =
+                                larp_hle::precompile::mark_faulty(scope, &faulty_tag, &faulty_records)
+                            {
+                                failures.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
+                                    "could not mark faulty ordinals {:?}: {e}",
+                                    exited.faulty
+                                ));
+                            } else {
+                                faulty_count.fetch_add(faulty_records.len(), Ordering::Relaxed);
+                                done_count.fetch_add(faulty_records.len(), Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                if !shard_run.faulty().is_empty() {
+                    tracing::warn!(
+                        bin,
+                        faulty = ?shard_run.faulty(),
+                        "precompile shard isolated and skipped faulty recipe(s)"
+                    );
+                }
+                if !shard_run.abandoned().is_empty() {
+                    abandoned
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend_from_slice(shard_run.abandoned());
+                }
+            });
+        }
+    });
+
+    let merged = hold.merge().map_err(anyhow::Error::msg)?;
+    let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
+    let abandoned = abandoned.into_inner().unwrap_or_else(|e| e.into_inner());
+    let outcome = verdict(&failures, &abandoned, merged.unmerged_shards);
+    driver_blobs::record_outcome(
+        &pipelines_dir,
+        own_exe.as_deref(),
+        opts.used_only,
+        outcome.as_ref().map(|()| ()).map_err(|e| format!("{e:#}")),
+    );
+    outcome?;
+
+    let made = made_count.into_inner();
+    let faulty = faulty_count.into_inner();
+    let _ = std::fs::write(&stamp, format!("{total}\n"));
+    if opts.progress {
+        println!("progress {total}/{total} done 0");
+    }
+    println!(
+        "precompile: {made} newly compiled, {already} cached, {faulty} faulty-skipped ({} markers merged) in {:.1}s",
+        merged.entries,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// Merges a worker's private `root-signatures.bin` into `main` atomically.
+#[allow(dead_code)]
+pub(crate) fn merge_worker_roots(private: &Path, main: &Path) -> Result<usize> {
+    larp_hle::precompile::merge_roots(private, main).with_context(|| {
+        format!(
+            "merging root signatures from {} into {}",
+            private.display(),
+            main.display()
+        )
+    })
+}
 
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
     match ram_gib {
@@ -271,27 +691,11 @@ pub(crate) fn verdict(failures: &[String], abandoned: &[u32], unmerged_shards: u
 }
 
 pub(crate) fn encode_manifest(ordinals: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + ordinals.len() * 4);
-    out.extend_from_slice(MANIFEST_MAGIC);
-    out.extend_from_slice(&(ordinals.len() as u32).to_le_bytes());
-    for ordinal in ordinals {
-        out.extend_from_slice(&ordinal.to_le_bytes());
-    }
-    out
+    larp_hle::precompile::encode_manifest(ordinals)
 }
 
 pub(crate) fn decode_manifest(bytes: &[u8]) -> Option<Vec<u32>> {
-    let rest = bytes.strip_prefix(MANIFEST_MAGIC)?;
-    let (count, rest) = rest.split_first_chunk::<4>()?;
-    let count = u32::from_le_bytes(*count) as usize;
-    if rest.len() != count.checked_mul(4)? {
-        return None;
-    }
-    Some(
-        rest.chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-    )
+    larp_hle::precompile::decode_manifest(bytes)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -512,15 +916,53 @@ mod tests {
 /// Tracks `warm-driver-blobs.txt` completion marks per `(exe, driver blobs folder)`,
 /// abandons a mark after two non-interrupt failures, and orders kept blobs as
 /// `early -> slow (longest first) -> rest`, skipping `warm-bad.txt` exclusions.
-/// Ready to bridge with `larp_gpu::pipeline::blobs::{warm_driver_blobs_mode, warm_driver_blobs_mark}`
-/// once re-exported through `larp-hle`.
-#[allow(dead_code)]
+///
+/// Note: `WarmDriverBlobsMode` / `parse_mode` / `mark` match
+/// `larp_gpu::pipeline::blobs::{WarmDriverBlobsMode, parse_warm_driver_blobs_mode, warm_driver_blobs_mark}`
+/// byte-for-byte until `crates/larp-gpu/src/pipeline.rs` re-exports `blobs::*`.
 pub(crate) mod driver_blobs {
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
 
     pub(crate) const MARK_FILE: &str = "warm-driver-blobs.txt";
     const INTERRUPT_STATUS: &str = "0xc000013a";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Mode {
+        Off,
+        Early,
+        All,
+    }
+
+    pub(crate) fn parse_mode(raw: Option<&str>) -> Mode {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => Mode::Off,
+            Some("all" | "full") => Mode::All,
+            _ => Mode::Early,
+        }
+    }
+
+    pub(crate) fn mode() -> Mode {
+        parse_mode(
+            std::env::var("LARP_WARM_DRIVER_BLOBS")
+                .or_else(|_| std::env::var("LEONIDA_WARM_DRIVER_BLOBS"))
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    /// Computes the deterministic 16-hex mark written to `warm-driver-blobs.txt`
+    /// (matches `larp_gpu::pipeline::blobs::warm_driver_blobs_mark`).
+    pub(crate) fn mark(exe_path: &Path, exe_len: u64, exe_mtime_secs: u64, blobs_folder: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(exe_path.to_string_lossy().as_bytes());
+        h.update(&[0]);
+        h.update(&exe_len.to_le_bytes());
+        h.update(&exe_mtime_secs.to_le_bytes());
+        h.update(blobs_folder.as_bytes());
+        h.finalize().to_hex()[..16].to_owned()
+    }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Scope {
@@ -535,8 +977,7 @@ pub(crate) mod driver_blobs {
         GaveUp,
     }
 
-    /// Reads `(canonical_lowercase_path, len, mtime_secs)` for `exe` to feed into
-    /// `blobs::warm_driver_blobs_mark`.
+    /// Reads `(canonical_lowercase_path, len, mtime_secs)` for `exe`.
     pub(crate) fn exe_identity(exe: &Path) -> Option<(PathBuf, u64, u64)> {
         let meta = std::fs::metadata(exe).ok()?;
         let mtime = meta
@@ -546,6 +987,69 @@ pub(crate) mod driver_blobs {
             .map_or(0, |d| d.as_secs());
         let norm = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
         Some((PathBuf::from(norm.to_string_lossy().to_ascii_lowercase()), meta.len(), mtime))
+    }
+
+    /// Evaluates the current `warm-driver-blobs.txt` mark status for `exe` and the
+    /// active hardware adapter scope under `pipelines_dir`.
+    pub(crate) fn check_due(pipelines_dir: &Path, exe: Option<&Path>) -> Option<(String, Scope, Due)> {
+        let scope = match mode() {
+            Mode::Off => return None,
+            Mode::Early => Scope::Listed,
+            Mode::All => Scope::All,
+        };
+        let exe = exe?;
+        let (norm_exe, len, mtime) = exe_identity(exe)?;
+        let scope_dir = larp_hle::precompile::probe_scope(pipelines_dir)?;
+        let folder = scope_dir.file_name()?.to_string_lossy();
+        let m = mark(&norm_exe, len, mtime, &folder);
+        let text = std::fs::read_to_string(pipelines_dir.join(MARK_FILE)).unwrap_or_default();
+        let status = due(&text, &m, scope);
+        Some((m, scope, status))
+    }
+
+    /// Logs lightweight read-only `LARP_WARM_DRIVER_BLOBS` mark status at startup.
+    pub(crate) fn log_startup_status(pipelines_dir: &Path, exe: Option<&Path>) {
+        if let Some((mark, scope, status)) = check_due(pipelines_dir, exe) {
+            tracing::debug!(
+                %mark,
+                ?scope,
+                ?status,
+                "driver blobs: startup warm-driver-blobs.txt mark status"
+            );
+        }
+    }
+
+    /// Appends a completion or failure entry to `<pipelines_dir>/warm-driver-blobs.txt`.
+    pub(crate) fn append_mark(pipelines_dir: &Path, mark: &str, entry: &str) -> std::io::Result<()> {
+        std::fs::create_dir_all(pipelines_dir)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(pipelines_dir.join(MARK_FILE))?;
+        writeln!(f, "{mark} {entry}")
+    }
+
+    /// Records the result of an offline `precompile` run into `warm-driver-blobs.txt`.
+    pub(crate) fn record_outcome(
+        pipelines_dir: &Path,
+        exe: Option<&Path>,
+        used_only: bool,
+        outcome: std::result::Result<(), String>,
+    ) {
+        let Some(exe) = exe else { return };
+        let Some((norm_exe, len, mtime)) = exe_identity(exe) else { return };
+        let Some(scope_dir) = larp_hle::precompile::probe_scope(pipelines_dir) else { return };
+        let Some(folder) = scope_dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let m = mark(&norm_exe, len, mtime, &folder);
+        let entry = match outcome {
+            Ok(()) => if used_only { "early".to_owned() } else { "all".to_owned() },
+            Err(why) => format!("failed {}", why.replace(['\r', '\n'], " ")),
+        };
+        if let Err(e) = append_mark(pipelines_dir, &m, &entry) {
+            tracing::debug!(error = %e, "driver blobs: could not append warm-driver-blobs.txt mark");
+        }
     }
 
     /// Evaluates whether the driver-blobs warm step is due for `mark` under `scope`
@@ -581,6 +1085,7 @@ pub(crate) mod driver_blobs {
     /// Orders pipeline book indices as: early (longest slow time first, then key),
     /// slow (longest first, then key), then optionally the remaining entries (`all`),
     /// skipping excluded/suspect keys and deduplicating duplicate keys.
+    #[allow(dead_code)]
     pub(crate) fn order(
         keys: &[String],
         early: &HashSet<&str>,
@@ -624,14 +1129,23 @@ pub(crate) mod driver_blobs {
         (out, counts)
     }
 
-    use std::path::PathBuf;
-
     #[cfg(test)]
     mod tests {
         use super::*;
 
         #[test]
-        fn driver_blobs_mark_due_and_ordering() {
+        fn driver_blobs_mode_mark_due_and_ordering() {
+            assert_eq!(parse_mode(None), Mode::Early);
+            assert_eq!(parse_mode(Some("all")), Mode::All);
+            assert_eq!(parse_mode(Some("full")), Mode::All);
+            assert_eq!(parse_mode(Some("0")), Mode::Off);
+            assert_eq!(parse_mode(Some("off")), Mode::Off);
+
+            let m1 = mark(Path::new("larp.exe"), 1024, 100, "blobs-a");
+            let m2 = mark(Path::new("larp.exe"), 1024, 101, "blobs-a");
+            assert_eq!(m1.len(), 16);
+            assert_ne!(m1, m2);
+
             let (a, b) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
             assert_eq!(due("", a, Scope::Listed), Due::Due);
             assert_eq!(due(&format!("{b} all # other\n"), b, Scope::All), Due::Done("all"));
@@ -644,6 +1158,18 @@ pub(crate) mod driver_blobs {
                 due(&format!("{once}{a} failed exit code: 0xc000013a\n"), a, Scope::Listed),
                 Due::Due
             );
+
+            let dir = std::env::temp_dir().join(format!(
+                "larp-driver-blobs-test-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            append_mark(&dir, &m1, "early").unwrap();
+            let ledger = std::fs::read_to_string(dir.join(MARK_FILE)).unwrap();
+            assert_eq!(due(&ledger, &m1, Scope::Listed), Due::Done("early"));
+            assert_eq!(due(&ledger, &m1, Scope::All), Due::Due);
+            let _ = std::fs::remove_dir_all(&dir);
 
             let keys: Vec<String> = ["r2", "s1", "e2", "x", "e1", "s2", "r1", "e3", "q", "e1"]
                 .iter()

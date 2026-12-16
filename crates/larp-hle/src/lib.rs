@@ -112,6 +112,12 @@ pub use larp_gpu::ramcut;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;
+pub use larp_gpu::ask_heat_haze;
+pub use larp_gpu::bug_bundle;
+pub use larp_gpu::hdr;
+pub use larp_gpu::pipeline::precompile;
+pub use larp_gpu::postfx;
+pub use larp_gpu::texture_override;
 pub use larp_gpu::wcheap;
 
 use larp_loader::{ImportResolver, Provenance, Resolution};

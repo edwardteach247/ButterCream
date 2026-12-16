@@ -49,6 +49,8 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Captures a diagnostic bug report ZIP (`bug_bundle::request`, `Ctrl+F12`).
+    BugBundle,
     /// Starts the game again (two presses).
     Restart,
     /// Closes the game cleanly (two presses).
@@ -83,7 +85,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "Display",
         &[
             ("Window & Output", &["*console", "+display_mode", "monitor", "resolution", "+stretch"]),
-            ("Image & HDR", &["gamma", "exposure", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_tonemap_peak", "hdr_tonemap_exposure", "hdr_tonemap_highlights", "hdr_tonemap_shadows", "hdr_tonemap_contrast", "hdr_tonemap_saturation", "hdr_tonemap_flare"]),
+            ("Image & HDR", &["gamma", "exposure", "+heat_haze", "hdr", "hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "hdr_max_nits", "hdr_full_frame_nits", "hdr_min_nits", "hdr_tonemap", "hdr_tonemap_peak", "hdr_tonemap_exposure", "hdr_tonemap_highlights", "hdr_tonemap_shadows", "hdr_tonemap_contrast", "hdr_tonemap_saturation", "hdr_tonemap_flare"]),
             ("Camera & Motion", &["first_person", "fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle", "motion_blur", "motion_blur_limit", "motion_blur_scale"]),
             ("HUD", &["hud_scale", "hud_placement"]),
         ],
@@ -100,7 +102,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
             ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
-            ("Session", &["exit_game", "*restart", "*quit"]),
+            ("Session", &["exit_game", "*bug_bundle", "*restart", "*quit"]),
         ],
     ),
 ];
@@ -212,6 +214,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*heap" {
                                 return Some(Item::Heap);
                             }
+                            if k == "*bug_bundle" {
+                                return Some(Item::BugBundle);
+                            }
                             if k == "*restart" {
                                 return Some(Item::Restart);
                             }
@@ -294,6 +299,7 @@ fn start_label(key: &str) -> String {
         "nr_color" => "NR color strength",
         "nr_scale" => "NR working scale",
         "mouse_linear_look" => "No stick acceleration for mouse",
+        "heat_haze" => "Heat haze shimmer",
         _ => key,
     }
     .to_owned()
@@ -321,6 +327,7 @@ fn start_about(key: &str) -> String {
         "nr_color" => "Adjusts color strength in dlssnr-amd.ini.",
         "nr_scale" => "Adjusts the neural network working resolution scale in dlssnr-amd.ini.",
         "mouse_linear_look" => "Removes console stick turn-speed ramp while mouse and keyboard are active; controllers keep the title's ramp. Works immediately.",
+        "heat_haze" => "Atmospheric heat-haze shimmer distortion. Turning off strips heat-haze shaders to remove shimmer and save GPU work (LARP_HEAT_HAZE). Takes effect at the next start.",
         _ => "",
     }
     .to_owned()
@@ -432,7 +439,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart | Item::Quit => {}
+        Item::BugBundle | Item::Restart | Item::Quit => {}
     }
 }
 
@@ -538,6 +545,11 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::BugBundle) => {
+                if act & CONFIRM != 0 {
+                    menu::trigger_bug_bundle(s, true);
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed_restart {
@@ -756,6 +768,22 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
+                Item::BugBundle => Line::Row {
+                    label: larp_core::i18n::lookup("look.bug_bundle.label")
+                        .unwrap_or("Save bug report bundle")
+                        .to_owned(),
+                    value: larp_core::i18n::lookup("look.bug_bundle.value")
+                        .unwrap_or("Create ZIP")
+                        .to_owned(),
+                    values: vec![
+                        larp_core::i18n::lookup("look.bug_bundle.value")
+                            .unwrap_or("Create ZIP")
+                            .to_owned(),
+                    ],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -798,6 +826,8 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
+                    let pending = super::extra::pending(s, i);
+                    pending_any |= pending;
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
@@ -806,7 +836,7 @@ fn view(s: &State) -> View {
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {
@@ -864,6 +894,18 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
+        Some(Item::BugBundle) => (
+            larp_core::i18n::lookup("look.bug_bundle.label")
+                .unwrap_or("Save bug report bundle")
+                .to_owned(),
+            larp_core::i18n::lookup("look.bug_bundle.about")
+                .unwrap_or(
+                    "Captures a privacy-scrubbed diagnostic ZIP (screenshot, logs, settings, latest save) under bug-reports/. Shortcut: Ctrl+F12. Disabled in benchmarks.",
+                )
+                .to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
