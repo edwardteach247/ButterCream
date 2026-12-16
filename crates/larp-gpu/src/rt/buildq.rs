@@ -283,12 +283,20 @@ struct Queue {
     fence: ID3D12Fence,
     value: Mutex<u64>,
     signaled: AtomicU64,
-    /// Highest RT-compute fence value that built/updated/rehydrated/copied any
-    /// BLAS (`writes_any_blas == true`). Updated under `value` lock BEFORE
-    /// `signaled`; every TLAS trace wait covers at least `last_blas_fence` so
-    /// BLASes referenced by a TLAS's instance descriptors are always ready
-    /// (`id=1047` BLAS-under-TLAS immunity).
-    last_blas_fence: AtomicU64,
+    /// Highest RT-compute fence value that built/updated/copied any per-frame dynamic
+    /// BLAS (`writes_frame_blas == true`, including in-place rehydrates overwriting an
+    /// existing GPU VA). Updated under `value` lock BEFORE `signaled`; every targeted
+    /// TLAS trace wait covers at least `frame_blas_fence` so in-place BLAS updates
+    /// referenced by a TLAS's instance descriptors are always ready (`id=1047`
+    /// BLAS-under-TLAS immunity).
+    frame_blas_fence: AtomicU64,
+    /// Highest RT-compute fence value that built a fresh background streaming rehydrate
+    /// BLAS or compaction copy (`writes_stream_blas == true`). New streaming BLASes
+    /// occupy fresh GPU VAs that earlier TLASes cannot reference, so targeted per-frame
+    /// TLAS waits do NOT stall behind `stream_blas_fence` (`V3-6.2` dual-lane BLAS fences);
+    /// any TLAS built after them transitively covers them via `tlas.ready_fence`, and
+    /// conservative `wait_all` waits cover `full_value` (`>= max(frame, stream)`).
+    stream_blas_fence: AtomicU64,
     /// Highest RT-compute fence value that wrote to the positions pool.
     #[allow(dead_code)]
     last_positions_fence: AtomicU64,
@@ -343,7 +351,8 @@ fn queue() -> Option<&'static Queue> {
                         fence,
                         value: Mutex::new(0),
                         signaled: AtomicU64::new(0),
-                        last_blas_fence: AtomicU64::new(0),
+                        frame_blas_fence: AtomicU64::new(0),
+                        stream_blas_fence: AtomicU64::new(0),
                         last_positions_fence: AtomicU64::new(0),
                         waited: [AtomicU64::new(0), AtomicU64::new(0)],
                         waited_src: [AtomicU64::new(0), AtomicU64::new(0)],
@@ -370,7 +379,7 @@ pub(crate) struct Pending {
     /// queued by `larp-rt-record` and executed inside `launch()` right before `queue_execute`.
     on_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// Deferred post-launch callbacks (e.g. `rt::cache` `sent = true` publication)
-    /// executed inside `launch()` ONLY AFTER `queue_execute`, `q.last_blas_fence`, and
+    /// executed inside `launch()` ONLY AFTER `queue_execute`, dual-lane BLAS fences, and
     /// `q.signaled` have all published so any cache hit is strictly GPU-ordered behind `p`.
     after_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
@@ -384,7 +393,8 @@ pub(crate) struct Pending {
     /// ever launching on the compute queue.
     abandoned: Arc<AtomicBool>,
     writes_positions: AtomicBool,
-    writes_any_blas: AtomicBool,
+    writes_frame_blas: AtomicBool,
+    writes_stream_blas: AtomicBool,
 }
 
 impl Pending {
@@ -445,16 +455,28 @@ pub(super) fn handles(p: &Pending) -> (Arc<AtomicU64>, Arc<AtomicBool>) {
     (Arc::clone(&p.ready_fence), Arc::clone(&p.abandoned))
 }
 
-/// Records batch-level BLAS/positions write flags on `p` (lock-free; safe while `with_list`
-/// holds `p.list`).
+/// Records batch-level dual-lane BLAS (`frame` vs `stream`) and positions write flags on `p`
+/// (lock-free; safe while `with_list` holds `p.list`).
 #[inline]
-pub(super) fn note_writes(p: &Pending, is_blas: bool, writes_positions: bool) {
-    if is_blas && !p.writes_any_blas.load(Ordering::Relaxed) {
-        p.writes_any_blas.store(true, Ordering::Release);
+pub(super) fn note_writes(p: &Pending, is_frame_blas: bool, is_stream_blas: bool, writes_positions: bool) {
+    if is_frame_blas && !p.writes_frame_blas.load(Ordering::Relaxed) {
+        p.writes_frame_blas.store(true, Ordering::Release);
+    }
+    if is_stream_blas && !p.writes_stream_blas.load(Ordering::Relaxed) {
+        p.writes_stream_blas.store(true, Ordering::Release);
     }
     if writes_positions && !p.writes_positions.load(Ordering::Relaxed) {
         p.writes_positions.store(true, Ordering::Release);
     }
+}
+
+/// Returns `(frame_blas_fence, stream_blas_fence)` for diagnostics/telemetry.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn blas_fences() -> (u64, u64) {
+    QUEUE.get().and_then(|q| q.as_ref()).map_or((0, 0), |q| {
+        (q.frame_blas_fence.load(Ordering::Acquire), q.stream_blas_fence.load(Ordering::Acquire))
+    })
 }
 
 /// Shared fence handle for a pending async-compute RT list (no ownership cycle with `Pending`).
@@ -616,7 +638,8 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
         abandoned: Arc::new(AtomicBool::new(false)),
         writes_positions: AtomicBool::new(false),
-        writes_any_blas: AtomicBool::new(false),
+        writes_frame_blas: AtomicBool::new(false),
+        writes_stream_blas: AtomicBool::new(false),
     });
     after.rt_launch_before(p.clone());
     Some(p)
@@ -658,14 +681,15 @@ fn rt_tiles_wait_target(rt_tiles_val: Option<u64>, waited_rt_tiles: u64) -> Opti
 ///   `SLOT_RT_COUNTS`, or any unlaunched `b.own`), `known_tlas` is empty (e.g.
 ///   parallel recording unknown TLAS), or any TLAS in `known_tlas` is absent from
 ///   `TOP_CACHE` or still `READY_PENDING`.
-/// - Otherwise returns `max(last_blas_fence, max(tlas.ready_fence for tlas in known_tlas))`.
-///   Including `last_blas_fence` guarantees every BLAS referenced by a TLAS's
-///   instance descriptors is complete (100% immune to `id=1047` BLAS-under-TLAS
-///   races) while still allowing unrelated streaming TLAS rebuilds to overlap.
+/// - Otherwise returns `max(frame_blas_fence, max(tlas.ready_fence for tlas in known_tlas))`.
+///   Including `frame_blas_fence` guarantees every per-frame dynamic BLAS or in-place
+///   rehydrate referenced by a TLAS's instance descriptors is complete (100% immune to
+///   `id=1047` BLAS-under-TLAS races), while fresh background streaming rehydrates &
+///   compactions on `stream_blas_fence` never stall earlier per-frame TLAS traces (`V3-6.2`).
 fn compute_wait_target(
     targeted: bool,
     full_value: u64,
-    last_blas_fence: u64,
+    frame_blas_fence: u64,
     wait_all: bool,
     known_tlas: &[u64],
     mut lookup_tlas_fence: impl FnMut(u64) -> Option<u64>,
@@ -676,7 +700,7 @@ fn compute_wait_target(
     if !targeted || wait_all || known_tlas.is_empty() {
         return full_value;
     }
-    let mut target = last_blas_fence;
+    let mut target = frame_blas_fence;
     for &tlas in known_tlas {
         match lookup_tlas_fence(tlas) {
             None | Some(READY_PENDING) => return full_value,
@@ -721,14 +745,14 @@ pub(crate) fn boundary(
         if own_unlaunched {
             guard(TRACE_EARLY);
         }
-        let (full_value, last_blas) = {
+        let (full_value, frame_blas) = {
             let val = *q.value.lock().unwrap_or_else(|e| e.into_inner());
-            (val, q.last_blas_fence.load(Ordering::Acquire))
+            (val, q.frame_blas_fence.load(Ordering::Acquire))
         };
         let target = compute_wait_target(
             targeted_fences_enabled(),
             full_value,
-            last_blas,
+            frame_blas,
             b.wait_all || own_unlaunched,
             &b.known_tlas,
             super::tlas_ready_fence,
@@ -811,11 +835,14 @@ fn launch(
     }
     *value += 1;
     let sig = *value;
-    // Stamp shared batch `ready_fence` and BLAS/positions watermarks BEFORE
+    // Stamp shared batch `ready_fence` and dual-lane BLAS/positions watermarks BEFORE
     // publishing `q.signaled` so readers observe a consistent snapshot.
     p.ready_fence.store(sig, Ordering::Release);
-    if p.writes_any_blas.load(Ordering::Acquire) {
-        q.last_blas_fence.fetch_max(sig, Ordering::AcqRel);
+    if p.writes_frame_blas.load(Ordering::Acquire) {
+        q.frame_blas_fence.fetch_max(sig, Ordering::AcqRel);
+    }
+    if p.writes_stream_blas.load(Ordering::Acquire) {
+        q.stream_blas_fence.fetch_max(sig, Ordering::AcqRel);
     }
     if p.writes_positions.load(Ordering::Acquire) {
         q.last_positions_fence.fetch_max(sig, Ordering::AcqRel);
@@ -1004,5 +1031,35 @@ mod tests {
         assert!(b.is_empty());
         assert!(!b.wait_all);
         assert!(b.known_tlas.is_empty());
+    }
+
+    #[test]
+    fn dual_lane_blas_fences_keep_stream_rehydrates_off_frame_tlas_wait() {
+        // Timeline:
+        //   sig 10: dynamic per-frame BLASes (`frame_blas_fence = 10`)
+        //   sig 11: Frame N TLAS (`tlas_n.ready_fence = 11`)
+        //   sig 18: fresh background streaming world BLAS rehydrates/compactions
+        //           (`stream_blas_fence = 18`, `full_value = 18`, `frame_blas_fence` stays 10!)
+        //   sig 20: Frame N+1 TLAS (`tlas_next.ready_fence = 20`)
+        let lookup = |addr: u64| match addr {
+            0x1000 => Some(11),
+            0x2000 => Some(20),
+            _ => None,
+        };
+        let full_value = 20;
+        let frame_blas_fence = 10;
+
+        // Targeted Frame N trace does NOT stall on sig 18 streaming BLASes or sig 20 next TLAS!
+        assert_eq!(compute_wait_target(true, full_value, frame_blas_fence, false, &[0x1000], lookup), 11);
+
+        // Targeted Frame N+1 trace waits on 20 (transitively covering streaming BLASes at sig 18).
+        assert_eq!(compute_wait_target(true, full_value, frame_blas_fence, false, &[0x2000], lookup), 20);
+
+        // Conservative `wait_all` (e.g. `reader()` / heap RTAS / positions) covers full_value (both lanes).
+        assert_eq!(compute_wait_target(true, full_value, frame_blas_fence, true, &[0x1000], lookup), 20);
+
+        // If a dynamic per-frame BLAS updates in-place at sig 19 (`frame_blas_fence = 19`),
+        // even Frame N's TLAS trace waits for 19 (preserving `id=1047` BLAS-under-TLAS immunity).
+        assert_eq!(compute_wait_target(true, full_value, 19, false, &[0x1000], lookup), 19);
     }
 }
