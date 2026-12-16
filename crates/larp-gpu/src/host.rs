@@ -4783,6 +4783,8 @@ fn create() -> windows::core::Result<Host> {
         crate::background::at_device(&device);
         // Shader Model 6.10 triangle position fetch probe (preview or GA).
         crate::posfetch::after_device(&device);
+        // DXR 1.2 Hardware Opacity Micromap (OMM) capability probe (`W8C-1`).
+        crate::rt::omm::note_device(&device, None);
         // Before Streamline, built-in passes, or title pipelines create static samplers.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
@@ -24171,6 +24173,12 @@ impl HostList {
 
     /// Before a draw or dispatch sets anything on the list: returns what state
     /// a plane pass (`HostList::twin_out`) left on the list (`PASS_STATE_NONE`,
+    /// Marks the list's descriptor heaps and compute root/PSO state as clobbered
+    /// by an inline layer compute pass (e.g. `rt::omm::record_prepared_on_host`).
+    pub(crate) fn mark_heaps_and_compute_lost(&self) {
+        self.pass_state.store(PASS_STATE_FULL, Ordering::Relaxed);
+    }
+
     /// `PASS_STATE_FULL`, or `PASS_STATE_KEEP_HEAPS`) and clears the flag.
     #[inline]
     pub(crate) fn take_pass_state(&self) -> u8 {

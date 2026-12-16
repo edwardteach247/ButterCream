@@ -9396,6 +9396,16 @@ impl State {
         self.bump_draw_state();
     }
 
+    /// Work of the layer's recorded on the host list bound its own descriptor
+    /// heaps and compute pipeline (`crate::rt::omm::record_prepared_on_host`).
+    #[allow(dead_code)]
+    pub(crate) fn host_heaps_and_compute_lost(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        self.host_heaps = [0; 2];
+        self.bump_draw_state();
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
