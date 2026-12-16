@@ -740,6 +740,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     crate::descriptor::host::probe_view_limit();
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::indirection_table_enabled())]);
+    hash.update(&larp_shader::emit::target_shader_model().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
     hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
     hash.update(&float_bits.to_le_bytes());

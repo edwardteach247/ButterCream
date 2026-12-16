@@ -147,6 +147,7 @@ pub use lower::{
     rv_note_lowered, set_host_amd, set_host_max_wave, set_host_native_16bit, set_host_nvidia,
     set_host_rdna2, set_host_rt_tier, set_host_shader_model, set_host_ultra_gi_reflections,
     set_host_work_graphs_tier, set_ps_keep_waterfall_default, shader_specialize,
+    target_shader_model,
     with_space0_samplers,
 };
 pub use rect::rect_list_gs;
@@ -157,9 +158,10 @@ pub use shader::{
     SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT,
     TABLE_SLOT_MASK, TABLE_STRUCTURE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
     USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER,
-    VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE, direct_plan,
-    heap_view_slot, is_direct_constant_slot, set_view_heap_limit, set_view_title_limit,
-    view_heap_limit, view_title_limit,
+    VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
+    VIRTUAL_VIEWS_MAX, direct_plan, heap_view_slot, indirection_table_enabled,
+    indirection_view_slot, is_direct_constant_slot, set_indirection_table, set_view_heap_limit,
+    set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};

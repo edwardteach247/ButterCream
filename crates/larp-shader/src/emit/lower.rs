@@ -6731,6 +6731,31 @@ static HOST_RT_TIER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32
 /// D3D12 work graphs tier reported by the host GPU (`0` = unsupported, `10` = 1.0).
 static HOST_WORK_GRAPHS_TIER: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Target DXIL shader model (`V3-5.3`): `0x66`..=`0x6a`.
+/// `LARP_TARGET_SM=6.6|6.7|6.8|6.9|6.10|auto` (default `6.6` so existing PSV0 v2
+/// containers remain 100% `dxil.dll`-valid; `auto` clamps `host_shader_model()` to
+/// `0x66..=0x69` matching bundled `dxil.dll 1.9`).
+pub fn target_shader_model() -> u32 {
+    static OVERRIDE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let ov = *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("LARP_TARGET_SM").ok()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "6.6" | "66" => Some(0x66),
+            "6.7" | "67" => Some(0x67),
+            "6.8" | "68" => Some(0x68),
+            "6.9" | "69" => Some(0x69),
+            "6.10" | "6a" => Some(0x6a),
+            "auto" => Some(0),
+            _ => None,
+        }
+    });
+    match ov {
+        Some(0) => (host_shader_model() as u32).clamp(0x66, 0x69),
+        Some(sm) => sm,
+        None => 0x66,
+    }
+}
+
 /// Records the host GPU's highest supported D3D shader model (`0x66`..`0x6a`).
 pub fn set_host_shader_model(sm: i32) {
     HOST_SHADER_MODEL.store(sm, std::sync::atomic::Ordering::Relaxed);
@@ -16977,14 +17002,47 @@ impl<'a> Lower<'a> {
                 let tables_slot = self.s.tables_slot();
                 self.host_table_dword(tables_slot, byte)
             }
-            RootType::ResourceHeap => match super::shader::view_title_limit() {
-                0 => index,
-                limit => {
-                    // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                    let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+            RootType::ResourceHeap => {
+                if super::shader::indirection_table_enabled() {
+                    // `V3-5.1` Option B: virtual title slot -> physical heap slot via
+                    // permanent `IndirectionTable` raw SRV at `indirection_view_slot()`.
+                    // Clamping to `VIRTUAL_VIEWS_MAX` hits the `title_null` sentinel on OOB.
+                    let vmax = self.s.m.i32(super::shader::VIRTUAL_VIEWS_MAX);
+                    let virt = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, vmax]);
+                    let two = self.s.m.i32(2);
+                    let byte = self.s.m.bin(c, Bin::Shl, virt, two);
+                    let h = self.s.indirection_table_handle();
+                    let iu = self.s.m.undef(i32t);
+                    let mask = self.s.m.i8(1);
+                    let align = self.s.m.i32(4);
+                    let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.i32",
+                        Attr::ReadOnly,
+                        ret,
+                        139,
+                        &[h, byte, iu, mask, align],
+                    );
+                    let phys = self.s.m.extract(c, r, 0);
+                    match super::shader::view_title_limit() {
+                        0 => phys,
+                        limit => {
+                            let end = self.s.m.i32(limit);
+                            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, end])
+                        }
+                    }
+                } else {
+                    match super::shader::view_title_limit() {
+                        0 => index,
+                        limit => {
+                            // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+                            let end = self.s.m.i32(limit);
+                            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                        }
+                    }
                 }
-            },
+            }
             _ => index,
         }
     }

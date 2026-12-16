@@ -935,6 +935,7 @@ pub(crate) fn probe_view_limit() {
              slots and {STAGED} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
+        larp_shader::emit::set_indirection_table(super::indirection::indirection_table_enabled());
     });
 }
 
@@ -1164,7 +1165,8 @@ impl HostHeap {
         //   +1: `loop_report` (when diagnostics + loop_report)
         //   +2: `slot_table_ring` (permanent 32 MiB ReBAR `SLOT_TABLES` raw SRV)
         //   +3: `indirection_view` (permanent 4.75 MiB ReBAR `IndirectionTable` raw SRV)
-        let fixed = if sampler { 0 } else { 4 };
+        //   +4: `mesh_report` (when diagnostics + `LARP_MESH_EXACT=report`)
+        let fixed = if sampler { 0 } else { 5 };
         let h = HostHeap {
             heap,
             directory_life: std::sync::Arc::new(()),
@@ -2966,6 +2968,24 @@ impl HostHeap {
                 fallback.push(handle);
                 continue;
             }
+            if self.indirection.is_some() {
+                let reg_word = (index as usize) >> 6;
+                let reg_bit = 1u64 << (index & 63);
+                let was_reg_tex = self
+                    .is_registry_tex
+                    .get(reg_word)
+                    .is_some_and(|w| w.load(std::sync::atomic::Ordering::Relaxed) & reg_bit != 0);
+                self.store_made(index, 0);
+                self.retire_phys_slot(index);
+                self.note_buffer(index, None, true);
+                if was_reg_tex {
+                    if let Some(w) = self.is_registry_tex.get(reg_word) {
+                        w.fetch_and(!reg_bit, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    crate::texevents::not_shown(handle);
+                }
+                continue;
+            }
             if prev_made == 0
                 && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == NULL_KIND_DEFAULT_SRV
                 && !self.keeps(index)
@@ -3454,20 +3474,24 @@ impl HostHeap {
                 if prev_made != 0 {
                     self.store_made(index, 0);
                 }
-                if crate::perf_flags::opt_view_mirror()
+                if self.indirection.is_some() {
+                    self.retire_phys_slot(index);
+                } else if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && wanted != NULL_KIND_OTHER
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     self.set_shift(index, 0);
+                    #[cfg(feature = "diagnostics")]
+                    self.set_null_why(index, 0);
                 } else {
                     null_for(view, self.cpu(index));
                     self.set_shift(index, 0);
                     self.keep(index, None);
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+                    #[cfg(feature = "diagnostics")]
+                    self.set_null_why(index, 0);
                 }
-                #[cfg(feature = "diagnostics")]
-                self.set_null_why(index, 0);
                 drop(guard);
                 if let Some((address, len)) = ahead {
                     crate::bufahead::written(address, len);
@@ -3565,19 +3589,23 @@ impl HostHeap {
                 if prev_made != 0 {
                     self.store_made(index, 0);
                 }
-                if crate::perf_flags::opt_view_mirror()
+                if self.indirection.is_some() {
+                    self.retire_phys_slot(index);
+                } else if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     self.set_shift(index, 0);
+                    #[cfg(feature = "diagnostics")]
+                    self.set_null_why(index, 0);
                 } else {
                     null_for(&view, self.cpu(index));
                     self.set_shift(index, 0);
                     self.keep(index, None);
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+                    #[cfg(feature = "diagnostics")]
+                    self.set_null_why(index, 0);
                 }
-                #[cfg(feature = "diagnostics")]
-                self.set_null_why(index, 0);
                 drop(guard);
                 if let Some((addr, len)) = ahead {
                     crate::bufahead::written(addr, len);
@@ -3893,6 +3921,7 @@ impl HostHeap {
             {
                 #[cfg(feature = "diagnostics")]
                 {
+                    let diag_phys = self.phys_slot(index);
                     let word = (index as usize) >> 6;
                     let bit = 1u64 << (index & 63);
                     let buffer = self
@@ -3922,7 +3951,7 @@ impl HostHeap {
                         None => "a view that has ended".to_string(),
                     };
                     let showed = crate::slotfree::nulled(handle, buffer, what, || {
-                        let kept = self.kept.is_some(index as usize);
+                        let kept = diag_phys.is_some_and(|p| self.kept.is_some(p as usize));
                         let from = match view_at(was as u32, (was >> 32) as u32) {
                             _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                             Some(View::Placed(buffer, resource, desc)) => {
@@ -3944,12 +3973,12 @@ impl HostHeap {
                         format!(
                             "by {by:?}{}, made from {from}; a host resource kept {kept}; its null reason before {}",
                             if again { " (made again)" } else { "" },
-                            self.null_why(index)
+                            diag_phys.map_or(0, |p| self.null_why(p))
                         )
                     });
                     // The texture the slot lets go of with this null
                     // (`crate::host::let_go_at_null`).
-                    let kept = self.kept.clone_at(index as usize);
+                    let kept = diag_phys.and_then(|p| self.kept.clone_at(p as usize));
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
@@ -3957,7 +3986,7 @@ impl HostHeap {
                             let mut n = 0;
                             let raw = texture.as_raw();
                             for i in 0..self.kept.len() {
-                                if i != index as usize && self.kept.has_raw(i, raw) {
+                                if diag_phys.map(|p| p as usize) != Some(i) && self.kept.has_raw(i, raw) {
                                     n += 1;
                                     if first.len() < 8 {
                                         first.push(i as u32);
