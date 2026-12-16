@@ -411,6 +411,18 @@ impl DxcOptMode {
     }
 }
 
+/// Opt-in `LARP_DXC_POST_REMAT=1` (default OFF: Wave 5E `CardTimes` proved omitting
+/// `-early-cse` on `AggressiveSinkRematWide` shaders left un-CSE'd post-`-instcombine`
+/// expressions, regressing `c7feccae` +83%, `940c2635` +41%, `f8f50ab8` +21%).
+pub(crate) fn post_remat_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DXC_POST_REMAT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 const PASS_NAMES: &[&str] = &[
     "-opt-mod-passes",
     "-hlsl-dxilload",

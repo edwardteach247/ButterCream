@@ -933,15 +933,15 @@ impl Module {
     pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) -> OptSummary {
         let profile = crate::emit::by_hash::current_opt_profile();
         let pressure = if passes & DEAD != 0 && !self.blocks.is_empty() {
-            // V3-5.2: run one pre-measure non-hoisting cleanup pass so `compute_pressure_profile()`
-            // measures post-DCE / post-fold VGPR pressure rather than raw uncleaned SSA noise.
-            // Use `drop_dead_insts()` (NOT `drop_dead()`) so `self.funcs` stays uncompacted
-            // until the end of `optimise_with`.
+            // V3-5.2 (triaged in Wave 5E): run `drop_dead_insts()` + local `FOLD`-only
+            // (NO `REUSE`, NO cross-block CSE!) before measuring VGPR pressure so
+            // `OptProfile::Aggressive` (`AllBlockLocal`) and `Balanced` (`LocalPressureOps`)
+            // never have their pressure-relief CSE scope defeated by a pre-measure pass.
             self.drop_dead_insts();
-            let pre_passes = passes & (FOLD | REUSE | FACTS | FIXED | LOADS);
+            let pre_passes = passes & FOLD;
             if pre_passes != 0 {
                 let pre_cfg = OptConfig {
-                    cse: CseScope::AllCrossBlock,
+                    cse: CseScope::AllBlockLocal,
                     dom_loads: false,
                     hoist_heap_handles: false,
                     licm: LicmMode::None,
@@ -2268,48 +2268,39 @@ impl Module {
         if profile != OptProfile::Auto {
             return self.opt_config_of(profile);
         }
-        // V3-5.2 NVIDIA SM Occupancy Cost Model for `OptProfile::Auto`
-        // (Ampere/Ada/Blackwell register file cliffs: 32 / 40 / 48 / 64 / 80 / 96 / 128 VGPRs):
-        // - Excludes `i1` SSA predicates from VGPR pressure (pre-DXC SSA `i1` counts
-        //   collapse inside `-instcombine`).
-        // - Counts 64-bit scalars (`i64`/`f64`) as 2 VGPRs, tracks loop-backedge VGPRs,
-        //   and factors high-LDS occupancy ceilings (`>= 24 KiB` LDS + `> 56` VGPRs).
-        // - Pairs `sink_and_rematerialize()` with `DxcOptMode::PostRemat` (no `-early-cse`)
-        //   so `IDxcOptimizer` preserves occupancy-saving rematerialization.
-        const AGGRESSIVE_VGPRS: usize = 80;
-        const AGGRESSIVE_LOOP_BACKEDGE_VGPRS: usize = 64;
-        const BALANCED_VGPRS: usize = 64;
-        const MODERATE_VGPRS: usize = 48;
-        const MODERATE_INV_HANDLES: usize = 8;
+        // V3-5.2 NVIDIA SM Occupancy Cost Model for `OptProfile::Auto` (Wave 5E CardTimes-calibrated):
+        // - Keeps `WideLoads` (full LICM + `dom_loads` + descriptor hoisting) for shaders under
+        //   the real spilling cliff (`< 84` VGPRs), avoiding the `+21%..+88%` loop-recomputation
+        //   penalty measured on 49..80 VGPR light-gather shaders (`c7feccae`, `f8f50ab8`, `84eafa50`,
+        //   `bc6ca78d`, `6697dff1`, `8a7b6807`) when `NoHoist` disabled LICM too aggressively.
+        // - Triggers `Aggressive` + intra-block remat only on extreme loop-backedge pressure (`> 80`
+        //   backedge VGPRs) and `Balanced` + `CrossBlockAndRemat` on `>= 84` VGPRs / high-LDS /
+        //   `>= 64` VGPRs with `>= 10` invariant handles.
+        const EXTREME_LOOP_BACKEDGE_VGPRS: usize = 80;
+        const VERY_HIGH_PRESSURE_VGPRS: usize = 84;
+        const HIGH_PRESSURE_VGPRS: usize = 64;
+        const HIGH_PRESSURE_INV_HANDLES: usize = 10;
         const HIGH_LDS_BYTES: u32 = 24 * 1024;
-        const HIGH_LDS_VGPR_CLIFF: usize = 56;
+        const HIGH_LDS_VGPR_CLIFF: usize = 72;
         if passes & DEAD != 0 && !self.blocks.is_empty() {
             let vgprs = pressure.est_vgprs;
             let inv = self.count_invariant_heap_handles();
             let lds_bytes = ctx.total_lds_dwords.saturating_mul(4);
-            if vgprs > AGGRESSIVE_VGPRS
-                || pressure.loop_backedge_vgprs > AGGRESSIVE_LOOP_BACKEDGE_VGPRS
-            {
+            if pressure.loop_backedge_vgprs > EXTREME_LOOP_BACKEDGE_VGPRS {
                 return OptConfig {
                     sink_remat: SinkRematMode::CrossBlockRematAndIntraBlock,
                     wide_shifted_loads: true,
                     ..self.opt_config_of(OptProfile::Aggressive)
                 };
             }
-            if vgprs > BALANCED_VGPRS
-                || (lds_bytes >= HIGH_LDS_BYTES && vgprs > HIGH_LDS_VGPR_CLIFF)
-                || (vgprs > MODERATE_VGPRS && inv >= MODERATE_INV_HANDLES)
-            {
+            let high_pressure = vgprs >= VERY_HIGH_PRESSURE_VGPRS
+                || (vgprs >= HIGH_PRESSURE_VGPRS && inv >= HIGH_PRESSURE_INV_HANDLES)
+                || (lds_bytes >= HIGH_LDS_BYTES && vgprs >= HIGH_LDS_VGPR_CLIFF);
+            if high_pressure {
                 return OptConfig {
                     sink_remat: SinkRematMode::CrossBlockAndRemat,
                     wide_shifted_loads: true,
                     ..self.opt_config_of(OptProfile::Balanced)
-                };
-            }
-            if vgprs > MODERATE_VGPRS {
-                return OptConfig {
-                    wide_shifted_loads: true,
-                    ..self.opt_config_of(OptProfile::NoHoist)
                 };
             }
             return self.opt_config_of(OptProfile::WideLoads);
