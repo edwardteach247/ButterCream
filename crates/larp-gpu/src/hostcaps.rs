@@ -16,15 +16,21 @@
 //! cannot imitate the card's speed, or a driver that refuses something this card's accepts.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// `D3D12_FEATURE_D3D12_OPTIONS22` (Agility SDK 1.620+).
 const FEATURE_OPTIONS22: D3D12_FEATURE = D3D12_FEATURE(65);
+/// `D3D12_WORK_GRAPHS_TIER_1_0` (`10`) and Agility SDK 1.620+ `D3D12_WORK_GRAPHS_TIER_1_1` (`11`, Mesh Nodes).
+#[allow(dead_code)]
+pub(crate) const WORK_GRAPHS_TIER_1_0: i32 = D3D12_WORK_GRAPHS_TIER_1_0.0;
+pub(crate) const WORK_GRAPHS_TIER_1_1: i32 = 11;
 static MAX_1D_DISPATCH_SIZE: AtomicU32 = AtomicU32::new(65_535);
 static MAX_1D_DISPATCH_MESH_SIZE: AtomicU32 = AtomicU32::new(65_535);
 static SER_ACTUALLY_REORDERS: AtomicBool = AtomicBool::new(false);
+static WORK_GRAPHS_TIER: AtomicI32 = AtomicI32::new(0);
+static SHADER_MODEL: AtomicI32 = AtomicI32::new(0);
 
 /// Hardware `D3D12_OPTIONS22.Max1DDispatchSize` (default 65,535; up to 16,777,215+
 /// on Agility 1.620 + modern GPUs when `LARP_MAX_1D_DISPATCH != 0`).
@@ -43,6 +49,25 @@ pub(crate) fn max_1d_dispatch_mesh_size() -> u32 {
 #[inline]
 pub(crate) fn ser_actually_reorders() -> bool {
     SER_ACTUALLY_REORDERS.load(Ordering::Relaxed)
+}
+
+/// Hardware `D3D12_OPTIONS21.WorkGraphsTier` (`0` = unsupported, `10` = Tier 1.0,
+/// `11` = Tier 1.1 with Mesh Nodes on Agility 1.620+).
+#[inline]
+pub(crate) fn work_graphs_tier() -> i32 {
+    WORK_GRAPHS_TIER.load(Ordering::Relaxed)
+}
+
+/// Whether the device supports Work Graphs 1.1 Mesh Nodes (`WorkGraphsTier >= 11`).
+#[inline]
+pub(crate) fn work_graphs_mesh_nodes() -> bool {
+    work_graphs_tier() >= WORK_GRAPHS_TIER_1_1
+}
+
+/// Highest supported D3D shader model (`0x66` = 6.6, `0x69` = 6.9, `0x6a` = 6.10).
+#[inline]
+pub(crate) fn shader_model() -> i32 {
+    SHADER_MODEL.load(Ordering::Relaxed)
 }
 
 /// The budget the system gives an 11 GB card (the share a 16 GB card shows, 93 %).
@@ -166,6 +191,7 @@ impl Caps {
     /// The same with what a GTX 1080 Ti lacks taken away.
     fn into_pascal(self) -> Caps {
         Caps {
+            shader_model: self.shader_model.min(D3D_SHADER_MODEL_6_8.0),
             mesh: false,
             rt_tier: self.rt_tier.min(D3D12_RAYTRACING_TIER_1_0.0),
             barycentrics: false,
@@ -173,6 +199,7 @@ impl Caps {
             upload_heaps: false,
             heap_tier: 1,
             native_16bit: false,
+            work_graphs_tier: 0,
             max_1d_dispatch_size: 65_535,
             max_1d_dispatch_mesh_size: 65_535,
             ser_actually_reorders: false,
@@ -379,12 +406,17 @@ pub(crate) fn of(device: &ID3D12Device) -> &'static Caps {
         MAX_1D_DISPATCH_SIZE.store(eff_1d, Ordering::Relaxed);
         MAX_1D_DISPATCH_MESH_SIZE.store(eff_mesh_1d, Ordering::Relaxed);
         SER_ACTUALLY_REORDERS.store(caps.ser_actually_reorders, Ordering::Relaxed);
+        WORK_GRAPHS_TIER.store(caps.work_graphs_tier, Ordering::Relaxed);
+        SHADER_MODEL.store(caps.shader_model, Ordering::Relaxed);
+        larp_shader::emit::set_host_work_graphs_tier(caps.work_graphs_tier);
         tracing::info!(
             max_1d_dispatch_size = eff_1d,
             max_1d_dispatch_mesh_size = eff_mesh_1d,
             ser_actually_reorders = caps.ser_actually_reorders,
             work_graphs_tier = caps.work_graphs_tier,
-            "hostcaps: D3D12_OPTIONS22 wired (LARP_MAX_1D_DISPATCH=0 disables extended 1D dispatch)"
+            work_graphs_mesh_nodes = caps.work_graphs_tier >= WORK_GRAPHS_TIER_1_1,
+            shader_model = format_args!("{:#x}", caps.shader_model),
+            "hostcaps: D3D12_OPTIONS21/22 wired (LARP_MAX_1D_DISPATCH=0 disables extended 1D dispatch)"
         );
         caps
     })
@@ -424,10 +456,17 @@ mod tests {
 
     #[test]
     fn pascal_lacks_what_it_should() {
-        let p = Caps::full().into_pascal();
+        let p = Caps {
+            shader_model: 0x69,
+            work_graphs_tier: WORK_GRAPHS_TIER_1_1,
+            ..Caps::full()
+        }
+        .into_pascal();
         assert!(!p.mesh && !p.barycentrics && !p.stencil_ref && !p.upload_heaps);
         assert_eq!(p.rt_tier, D3D12_RAYTRACING_TIER_1_0.0);
         assert_eq!(p.heap_tier, 1);
+        assert_eq!(p.work_graphs_tier, 0);
+        assert_eq!(p.shader_model, D3D_SHADER_MODEL_6_8.0);
         // A card without ray tracing keeps none.
         let none = Caps {
             rt_tier: 0,
