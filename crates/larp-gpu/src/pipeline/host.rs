@@ -2832,6 +2832,7 @@ fn try_global_root_signature<'a>(
     const GLOBAL_CS_DIRECT_SRVS: u8 = 6;
     const GLOBAL_GFX_PS_DIRECT_SRVS: u8 = 3;
     let direct_srv_global = larp_shader::emit::direct_views() && !larp_shader::emit::direct_cbv();
+    let direct_cbv_global = larp_shader::emit::direct_views() && larp_shader::emit::direct_cbv();
     let use_global_gfx = !compute && larp_shader::emit::global_gfx_rs_enabled();
 
     let mut bindings = Vec::with_capacity(stages.len());
@@ -2841,13 +2842,26 @@ fn try_global_root_signature<'a>(
             return None;
         }
         let t = &translation(shader, quad, fallback, lean)?.host;
-        if !t.static_samplers.is_empty() || !t.root_cbvs.is_empty() {
+        if !t.static_samplers.is_empty() || (!direct_cbv_global && !t.root_cbvs.is_empty()) {
             return None;
         }
         let dwords = t.user_data_dwords();
         if compute {
             if dwords > CS_MAX_UD || (dwords > 0 && t.user_data_reg != 0) {
                 return None;
+            }
+            let mut root_cbvs = Vec::with_capacity(t.root_cbvs.len());
+            for &slot in &t.root_cbvs {
+                let param = match slot {
+                    s if direct_cbv_global
+                        && s >= larp_shader::emit::SLOT_DIRECT_BASE
+                        && s < larp_shader::emit::SLOT_DIRECT_BASE + GLOBAL_CS_DIRECT_SRVS =>
+                    {
+                        15 + u32::from(s - larp_shader::emit::SLOT_DIRECT_BASE)
+                    }
+                    _ => return None,
+                };
+                root_cbvs.push((slot, param));
             }
             let mut root_srvs = Vec::with_capacity(t.root_srvs.len());
             for &slot in &t.root_srvs {
@@ -2884,7 +2898,7 @@ fn try_global_root_signature<'a>(
                 root_uavs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((14, dwords));
-            bindings.push((user_data, None, Vec::new(), root_srvs, root_uavs));
+            bindings.push((user_data, None, root_cbvs, root_srvs, root_uavs));
         } else if use_global_gfx {
             if !t.root_uavs.is_empty() {
                 return None;
@@ -2901,6 +2915,20 @@ fn try_global_root_signature<'a>(
             let expected_reg = if is_pixel { larp_shader::emit::PS_USER_DATA_REG } else { 0 };
             if dwords > VS_MAX_UD || (dwords > 0 && u32::from(t.user_data_reg) != expected_reg) {
                 return None;
+            }
+            let mut root_cbvs = Vec::with_capacity(t.root_cbvs.len());
+            for &slot in &t.root_cbvs {
+                let param = match slot {
+                    s if direct_cbv_global
+                        && is_pixel
+                        && s >= larp_shader::emit::SLOT_DIRECT_BASE
+                        && s < larp_shader::emit::SLOT_DIRECT_BASE + GLOBAL_GFX_PS_DIRECT_SRVS =>
+                    {
+                        8 + u32::from(s - larp_shader::emit::SLOT_DIRECT_BASE)
+                    }
+                    _ => return None,
+                };
+                root_cbvs.push((slot, param));
             }
             let mut root_srvs = Vec::with_capacity(t.root_srvs.len());
             for &slot in &t.root_srvs {
@@ -2923,9 +2951,9 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 6 } else { 7 }, dwords));
-            bindings.push((user_data, None, Vec::new(), root_srvs, Vec::new()));
+            bindings.push((user_data, None, root_cbvs, root_srvs, Vec::new()));
         } else {
-            if !t.root_uavs.is_empty() {
+            if !t.root_uavs.is_empty() || !t.root_cbvs.is_empty() {
                 return None;
             }
             let is_primary = if mesh {
@@ -3035,11 +3063,12 @@ fn try_global_root_signature<'a>(
         let all = D3D12_SHADER_VISIBILITY_ALL;
         let vol = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
         let stat = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+        let cbv = D3D12_ROOT_PARAMETER_TYPE_CBV;
         let srv = D3D12_ROOT_PARAMETER_TYPE_SRV;
         let uav = D3D12_ROOT_PARAMETER_TYPE_UAV;
 
         let rs_flags = match kind {
-            // 0 = GlobalCompute (51 dwords <= 64, keeps `t253` for HLSL compute replacements)
+            // 0 = GlobalCompute (51 dwords + up to 6×2 direct SRV/CBV = 63 dwords <= 64)
             0 => {
                 push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_SHIFTS, vol, all);
                 push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
@@ -3056,12 +3085,13 @@ fn try_global_root_signature<'a>(
                 push_desc(&mut params, &mut param_keys, uav, crate::rt::SLOT_INSTANCES + 1, vol, all);
                 push_desc(&mut params, &mut param_keys, uav, larp_shader::emit::sites::SLOT_RT_COUNTS, vol, all);
                 push_user_data(&mut params, &mut param_keys, CS_MAX_UD, 0, all);
-                if direct_srv_global {
+                if direct_srv_global || direct_cbv_global {
+                    let direct_pt = if direct_cbv_global { cbv } else { srv };
                     for k in 0..GLOBAL_CS_DIRECT_SRVS {
                         push_desc(
                             &mut params,
                             &mut param_keys,
-                            srv,
+                            direct_pt,
                             larp_shader::emit::SLOT_DIRECT_BASE + k,
                             vol,
                             all,
@@ -3071,7 +3101,7 @@ fn try_global_root_signature<'a>(
                 D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
                     | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
             }
-            // 3 = GlobalGfx (Phase 20A unified VS+PS and MS+PS, 58 dwords <= 64, drops `t253`)
+            // 3 = GlobalGfx (Phase 20A unified VS+PS and MS+PS, 58 + 3×2 direct SRV/CBV = 64 dwords)
             3 => {
                 let pvis = D3D12_SHADER_VISIBILITY_PIXEL;
                 push_desc(&mut params, &mut param_keys, srv, larp_shader::emit::SLOT_STRIDES, vol, all);
@@ -3088,12 +3118,13 @@ fn try_global_root_signature<'a>(
                     u32::from(larp_shader::emit::PS_USER_DATA_REG),
                     pvis,
                 );
-                if direct_srv_global {
+                if direct_srv_global || direct_cbv_global {
+                    let direct_pt = if direct_cbv_global { cbv } else { srv };
                     for k in 0..GLOBAL_GFX_PS_DIRECT_SRVS {
                         push_desc(
                             &mut params,
                             &mut param_keys,
-                            srv,
+                            direct_pt,
                             larp_shader::emit::SLOT_DIRECT_BASE + k,
                             vol,
                             pvis,

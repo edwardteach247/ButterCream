@@ -156,6 +156,12 @@ fn is_snan_f32(bits: u32) -> bool {
     bits & 0x7fc0_0000 == 0x7f80_0000 && bits & 0x003f_ffff != 0
 }
 
+/// True if `bits` encodes an IEEE-754 binary16 signaling NaN (`V3-5.4`).
+#[inline]
+fn is_snan_f16(bits: u16) -> bool {
+    bits & 0x7e00 == 0x7c00 && bits & 0x01ff != 0
+}
+
 /// Evaluates an LLVM/DXIL float comparison predicate `p` on `x` and `y`,
 /// optionally flushing IEEE subnormals to signed zero (`17-revive` `c443420`).
 #[inline]
@@ -4598,8 +4604,18 @@ impl Module {
             {
                 Some(self.f32(bits as u32))
             }
+            Const::Int(bits)
+                if self.types[to.0 as usize] == TypeDef::Half
+                    && self.int_bits(from) == Some(16)
+                    && !is_snan_f16(bits as u16) =>
+            {
+                Some(self.f16(bits as u16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
             }
             _ => None,
         }
@@ -5030,11 +5046,27 @@ impl Module {
         }
     }
 
-    /// VGPRs carry float bits through chains of selects and phis, including
-    /// back edges. Retype a connected set of joins together when all of its
-    /// inputs are float bits and its only external uses cast back to float.
+    /// VGPRs carry float / half / packed-half2 bits through chains of selects and phis,
+    /// including back edges. Retype a connected set of joins together when all of its
+    /// inputs are floating-point bits and its only external uses cast back to float/half
+    /// (`V3-5.4` extends this to `i16 <-> half` and packed `half2` in `i32` joins).
     fn retype_float_joins(&mut self) -> bool {
         let (float, i32t) = (self.float(), self.int(32));
+        let mut changed = self.retype_scalar_fp_joins(float, i32t, false);
+        // Guard on `TypeDef::Half` ALREADY existing in `self.types` so we never
+        // introduce `half` into a shader without `SFI0_NATIVE_16BIT`.
+        if let Some(half_idx) = self.types.iter().position(|t| *t == TypeDef::Half) {
+            let half = super::Ty(half_idx as u32);
+            if let Some(i16_idx) = self.types.iter().position(|t| *t == TypeDef::Int(16)) {
+                let i16t = super::Ty(i16_idx as u32);
+                changed |= self.retype_scalar_fp_joins(half, i16t, true);
+                changed |= self.retype_packed_half_joins(half, i16t, i32t);
+            }
+        }
+        changed
+    }
+
+    fn retype_scalar_fp_joins(&mut self, fp_ty: Ty, int_ty: Ty, is_half: bool) -> bool {
         let instructions = || {
             self.blocks
                 .iter()
@@ -5043,7 +5075,7 @@ impl Module {
         let joins: Vec<_> = instructions()
             .filter(|&i| {
                 let inst = &self.insts[i as usize];
-                inst.ty == i32t && matches!(inst.op, Op::Phi(_) | Op::Select(..))
+                inst.ty == int_ty && matches!(inst.op, Op::Phi(_) | Op::Select(..))
             })
             .collect();
         if joins.is_empty() {
@@ -5067,13 +5099,18 @@ impl Module {
                         neighbors[m].push(n);
                     }
                 } else if let V::Const(c) = v {
-                    // Reject sNaN integer constants (`17-revive` `c443420` + `d50cb59`):
+                    // Reject sNaN integer constants (`17-revive` `c443420` + `V3-5.4`):
                     // `fold_bitcast` refuses sNaN so retyping must block the join component.
-                    if matches!(self.consts[c as usize].1, Const::Int(bits) if is_snan_f32(bits as u32)) {
+                    let snan = match self.consts[c as usize].1 {
+                        Const::Int(bits) if is_half => is_snan_f16(bits as u16),
+                        Const::Int(bits) => is_snan_f32(bits as u32),
+                        _ => false,
+                    };
+                    if snan {
                         blocked[n] = true;
                     }
                 } else if !matches!(self.op_of(v), Some(&Op::Cast(Cast::Bitcast, f))
-                    if self.type_of(f) == float)
+                    if self.type_of(f) == fp_ty)
                 {
                     blocked[n] = true;
                 }
@@ -5096,7 +5133,7 @@ impl Module {
         for i in instructions() {
             let inst = &self.insts[i as usize];
             if let Op::Cast(Cast::Bitcast, v) = inst.op
-                && inst.ty == float
+                && inst.ty == fp_ty
                 && let Some(n) = join_index(v)
             {
                 casts.push((i, n));
@@ -5147,9 +5184,9 @@ impl Module {
                 if join_index(v).is_some() {
                     v
                 } else if self.undef_value(v) {
-                    self.undef(float)
+                    self.undef(fp_ty)
                 } else {
-                    self.fold_bitcast(v, float).expect("proved float bits")
+                    self.fold_bitcast(v, fp_ty).expect("proved fp bits")
                 }
             };
             match &mut op {
@@ -5160,12 +5197,429 @@ impl Module {
                 }
                 _ => unreachable!(),
             }
-            self.insts[i as usize] = super::Inst { ty: float, op };
+            self.insts[i as usize] = super::Inst { ty: fp_ty, op };
         }
         if converted {
             self.rewrite_values(&repl);
         }
         converted
+    }
+
+    /// `V3-5.4` Part B: retypes packed `half2` (or single `half` zero-extended to `i32`)
+    /// `Phi` and `Select` components carried in `i32` VGPRs into native `half` (or twin
+    /// `(lo, hi)` `half`) `Phi`/`Select` instructions so `v_pk_*_f16` loops emit native
+    /// `HFMA2`/`HADD2` without `PRMT`/`BFI`/`SHF` pack-unpack round trips.
+    fn retype_packed_half_joins(&mut self, half: Ty, i16t: Ty, i32t: Ty) -> bool {
+        let mut joins: Vec<(usize, bool, u32)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &i in &blk.phis {
+                if self.insts[i as usize].ty == i32t && matches!(self.insts[i as usize].op, Op::Phi(_)) {
+                    joins.push((b, true, i));
+                }
+            }
+            for &i in &blk.body {
+                if self.insts[i as usize].ty == i32t
+                    && matches!(self.insts[i as usize].op, Op::Select(..))
+                {
+                    joins.push((b, false, i));
+                }
+            }
+        }
+        if joins.is_empty() {
+            return false;
+        }
+        let n_insts = self.insts.len();
+        let mut index = vec![None; n_insts];
+        for (n, &(_, _, i)) in joins.iter().enumerate() {
+            index[i as usize] = Some(n);
+        }
+        let join_index = |v: V| match v {
+            V::Inst(i) => index[i as usize],
+            _ => None,
+        };
+        // Unwrap `zext(bitcast(h: half -> i16) -> i32)` -> `Some(h)`.
+        let unwrap_zext_half = |v: V| -> Option<V> {
+            let Op::Cast(Cast::ZExt, zsrc) = *self.op_of(v)? else {
+                return None;
+            };
+            if self.type_of(zsrc) != i16t {
+                return None;
+            }
+            let Op::Cast(Cast::Bitcast, h) = *self.op_of(zsrc)? else {
+                return None;
+            };
+            (self.type_of(h) == half).then_some(h)
+        };
+        // Unwrap `shl(zext(bitcast(h: half -> i16) -> i32), 16)` -> `Some(h)`.
+        let unwrap_hi_half = |v: V| -> Option<V> {
+            let Op::Bin(Bin::Shl, x, sh) = *self.op_of(v)? else {
+                return None;
+            };
+            if self.int_k(sh) != Some((32, 16)) {
+                return None;
+            }
+            unwrap_zext_half(x)
+        };
+        #[derive(Clone, Copy)]
+        enum HalfVal {
+            Join(usize),
+            Half(V),
+            Const(u16),
+            Undef,
+        }
+        // Parse an `i32` input as `(lo: HalfVal, hi: HalfVal)`.
+        let parse_packed = |v: V| -> Option<(HalfVal, HalfVal)> {
+            if let Some(m) = join_index(v) {
+                return Some((HalfVal::Join(m), HalfVal::Join(m)));
+            }
+            if self.undef_value(v) {
+                return Some((HalfVal::Undef, HalfVal::Undef));
+            }
+            if let V::Const(c) = v
+                && let Const::Int(bits) = self.consts[c as usize].1
+            {
+                let lo = bits as u16;
+                let hi = ((bits as u32) >> 16) as u16;
+                if is_snan_f16(lo) || is_snan_f16(hi) {
+                    return None;
+                }
+                return Some((HalfVal::Const(lo), HalfVal::Const(hi)));
+            }
+            if let Some(h) = unwrap_zext_half(v) {
+                return Some((HalfVal::Half(h), HalfVal::Const(0)));
+            }
+            if let Some(h) = unwrap_hi_half(v) {
+                return Some((HalfVal::Const(0), HalfVal::Half(h)));
+            }
+            if let Some(&Op::Bin(Bin::Or, a, b)) = self.op_of(v) {
+                let parse_side = |x: V| -> Option<(Option<HalfVal>, Option<HalfVal>)> {
+                    if let Some(h) = unwrap_zext_half(x) {
+                        return Some((Some(HalfVal::Half(h)), None));
+                    }
+                    if let Some(h) = unwrap_hi_half(x) {
+                        return Some((None, Some(HalfVal::Half(h))));
+                    }
+                    if let V::Const(c) = x
+                        && let Const::Int(bits) = self.consts[c as usize].1
+                    {
+                        let u = bits as u32;
+                        let lo = u as u16;
+                        let hi = (u >> 16) as u16;
+                        if hi == 0 && !is_snan_f16(lo) {
+                            return Some((Some(HalfVal::Const(lo)), None));
+                        }
+                        if lo == 0 && !is_snan_f16(hi) {
+                            return Some((None, Some(HalfVal::Const(hi))));
+                        }
+                    }
+                    None
+                };
+                if let (Some(sa), Some(sb)) = (parse_side(a), parse_side(b)) {
+                    match (sa, sb) {
+                        ((Some(lo), None), (None, Some(hi)))
+                        | ((None, Some(hi)), (Some(lo), None)) => return Some((lo, hi)),
+                        _ => {}
+                    }
+                }
+            }
+            None
+        };
+
+        let mut neighbors = vec![Vec::new(); joins.len()];
+        let mut blocked = vec![false; joins.len()];
+        for (n, &(_, _, i)) in joins.iter().enumerate() {
+            let mut check_in = |v: V| match parse_packed(v) {
+                Some((HalfVal::Join(m), _)) => {
+                    if n != m {
+                        neighbors[n].push(m);
+                        neighbors[m].push(n);
+                    }
+                }
+                Some(_) => {}
+                None => blocked[n] = true,
+            };
+            match &self.insts[i as usize].op {
+                Op::Phi(inc) => inc.iter().for_each(|&(v, _)| check_in(v)),
+                &Op::Select(_, a, b) => {
+                    check_in(a);
+                    check_in(b);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // Count external uses of every instruction so we can verify intermediate
+        // `and(j, 0xFFFF)`, `lshr(j, 16)`, and `trunc(x -> i16)` have NO other consumers.
+        let mut use_count = vec![0u32; n_insts];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        use_count[u as usize] = use_count[u as usize].saturating_add(1);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                use_count[u as usize] = use_count[u as usize].saturating_add(1);
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(u)) = *md {
+                use_count[u as usize] = use_count[u as usize].saturating_add(1);
+            }
+        }
+
+        // Map intermediate `and/lshr/trunc` nodes fed solely by a join to `(join_idx, is_hi)`.
+        let mut lane_pipe: Vec<Option<(usize, bool)>> = vec![None; n_insts];
+        let mut hi_needed = vec![false; joins.len()];
+        let mut half_casts: Vec<(u32, usize, bool)> = Vec::new();
+
+        // Pass 1: recognize `and(j, 0xFFFF)` (lo) and `lshr(j, 16)` (hi).
+        let mut mask_or_shift: Vec<Option<(usize, bool)>> = vec![None; n_insts];
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                match self.insts[i as usize].op {
+                    Op::Bin(Bin::And, a, b) => {
+                        if let Some(n) = join_index(a)
+                            && self.int_k(b) == Some((32, 0xFFFF))
+                        {
+                            mask_or_shift[i as usize] = Some((n, false));
+                        } else if let Some(n) = join_index(b)
+                            && self.int_k(a) == Some((32, 0xFFFF))
+                        {
+                            mask_or_shift[i as usize] = Some((n, false));
+                        }
+                    }
+                    Op::Bin(Bin::LShr, a, sh) => {
+                        if let Some(n) = join_index(a)
+                            && self.int_k(sh) == Some((32, 16))
+                        {
+                            mask_or_shift[i as usize] = Some((n, true));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Pass 2: recognize `trunc(j | mask_or_shift -> i16)`.
+        let mut mask_or_shift_consumed = vec![0u32; n_insts];
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Op::Cast(Cast::Trunc, src) = self.insts[i as usize].op
+                    && self.insts[i as usize].ty == i16t
+                {
+                    if let Some(n) = join_index(src) {
+                        lane_pipe[i as usize] = Some((n, false));
+                    } else if let V::Inst(ms) = src
+                        && let Some((n, is_hi)) = mask_or_shift[ms as usize]
+                    {
+                        lane_pipe[i as usize] = Some((n, is_hi));
+                        mask_or_shift_consumed[ms as usize] += 1;
+                    }
+                }
+            }
+        }
+        // Any `and/lshr` with an unexplained consumer blocks its join.
+        for (ms, opt) in mask_or_shift.iter().enumerate() {
+            if let Some((n, _)) = *opt
+                && mask_or_shift_consumed[ms] != use_count[ms]
+            {
+                blocked[n] = true;
+            }
+        }
+        // Pass 3: recognize `bitcast(trunc -> half)`.
+        let mut trunc_consumed = vec![0u32; n_insts];
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Op::Cast(Cast::Bitcast, V::Inst(tr)) = self.insts[i as usize].op
+                    && self.insts[i as usize].ty == half
+                    && let Some((n, is_hi)) = lane_pipe[tr as usize]
+                {
+                    trunc_consumed[tr as usize] += 1;
+                    if is_hi {
+                        hi_needed[n] = true;
+                    }
+                    half_casts.push((i, n, is_hi));
+                }
+            }
+        }
+        for (tr, opt) in lane_pipe.iter().enumerate() {
+            if let Some((n, _)) = *opt
+                && trunc_consumed[tr] != use_count[tr]
+            {
+                blocked[n] = true;
+            }
+        }
+        // Pass 4: verify every direct use of every join `j` is ONLY another join,
+        // a recognized `mask_or_shift`, or a recognized `trunc`.
+        let mut block_direct = |v: V| {
+            if let Some(n) = join_index(v) {
+                blocked[n] = true;
+            }
+        };
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if index[i as usize].is_some()
+                    || mask_or_shift[i as usize].is_some()
+                    || lane_pipe[i as usize].is_some()
+                {
+                    continue;
+                }
+                for_each_operand(&self.insts[i as usize].op, &mut block_direct);
+            }
+            if let Some(Term::CondBr(c, _, _)) = blk.term {
+                block_direct(c);
+            }
+        }
+        for md in &self.mds {
+            if let MdDef::Value(_, v) = *md {
+                block_direct(v);
+            }
+        }
+        if half_casts.is_empty() {
+            return false;
+        }
+
+        // Partition into connected components; convert unblocked components.
+        let mut seen = vec![false; joins.len()];
+        let mut convert = vec![false; joins.len()];
+        let mut comp_hi = vec![false; joins.len()];
+        for &(_, n, _) in &half_casts {
+            if !seen[n] {
+                let mut component = vec![n];
+                seen[n] = true;
+                let mut cursor = 0;
+                while let Some(&m) = component.get(cursor) {
+                    cursor += 1;
+                    for &next in &neighbors[m] {
+                        if !seen[next] {
+                            seen[next] = true;
+                            component.push(next);
+                        }
+                    }
+                }
+                if component.iter().all(|&m| !blocked[m]) {
+                    let needs_hi = component.iter().any(|&m| hi_needed[m]);
+                    for m in component {
+                        convert[m] = true;
+                        comp_hi[m] = needs_hi;
+                    }
+                }
+            }
+        }
+        if !convert.iter().any(|&c| c) {
+            return false;
+        }
+
+        // Pre-parse every converted join's `(lo, hi)` inputs while `&self` is immutable,
+        // then drop `parse_packed` before mutating `self.insts` / `self.consts`.
+        enum ParsedJoin {
+            Phi(Vec<((HalfVal, HalfVal), usize)>),
+            Select(V, (HalfVal, HalfVal), (HalfVal, HalfVal)),
+        }
+        let mut parsed_joins: Vec<Option<ParsedJoin>> = Vec::with_capacity(joins.len());
+        for (n, &(_, _, orig_id)) in joins.iter().enumerate() {
+            if !convert[n] {
+                parsed_joins.push(None);
+                continue;
+            }
+            let pj = match &self.insts[orig_id as usize].op {
+                Op::Phi(inc) => ParsedJoin::Phi(
+                    inc.iter()
+                        .map(|&(v, from)| (parse_packed(v).expect("proved packed half input"), from))
+                        .collect(),
+                ),
+                &Op::Select(cond, a, b) => ParsedJoin::Select(
+                    cond,
+                    parse_packed(a).expect("proved packed half input"),
+                    parse_packed(b).expect("proved packed half input"),
+                ),
+                _ => unreachable!(),
+            };
+            parsed_joins.push(Some(pj));
+        }
+
+        // Pre-allocate new `half` join IDs (lo, and optionally hi) so cyclic Phis can reference them.
+        let mut lo_ids = vec![u32::MAX; joins.len()];
+        let mut hi_ids = vec![u32::MAX; joins.len()];
+        let zero_h = self.f16(0);
+        let placeholder_op = Op::Select(self.bool(false), zero_h, zero_h);
+        for (n, &(b, is_phi, orig_id)) in joins.iter().enumerate() {
+            if !convert[n] {
+                continue;
+            }
+            let lo_id = self.insts.len() as u32;
+            self.insts.push(super::Inst { ty: half, op: placeholder_op.clone() });
+            lo_ids[n] = lo_id;
+            let hi_id = if comp_hi[n] {
+                let id = self.insts.len() as u32;
+                self.insts.push(super::Inst { ty: half, op: placeholder_op.clone() });
+                hi_ids[n] = id;
+                Some(id)
+            } else {
+                None
+            };
+            if is_phi {
+                self.blocks[b].phis.push(lo_id);
+                if let Some(hid) = hi_id {
+                    self.blocks[b].phis.push(hid);
+                }
+            } else if let Some(pos) = self.blocks[b].body.iter().position(|&x| x == orig_id) {
+                self.blocks[b].body.insert(pos, lo_id);
+                if let Some(hid) = hi_id {
+                    self.blocks[b].body.insert(pos + 1, hid);
+                }
+            }
+        }
+
+        // Populate every new `half` Phi/Select from the parsed inputs of its original `i32` join.
+        for (n, pj) in parsed_joins.into_iter().enumerate() {
+            let Some(pj) = pj else {
+                continue;
+            };
+            let mut resolve_lane = |hv: HalfVal, is_hi: bool| -> V {
+                match hv {
+                    HalfVal::Join(m) => V::Inst(if is_hi { hi_ids[m] } else { lo_ids[m] }),
+                    HalfVal::Half(h) => h,
+                    HalfVal::Const(bits) => self.f16(bits),
+                    HalfVal::Undef => self.undef(half),
+                }
+            };
+            match pj {
+                ParsedJoin::Phi(inc) => {
+                    let mut lo_inc = Vec::with_capacity(inc.len());
+                    let mut hi_inc = Vec::with_capacity(if comp_hi[n] { inc.len() } else { 0 });
+                    for ((lv, hv), from) in inc {
+                        lo_inc.push((resolve_lane(lv, false), from));
+                        if comp_hi[n] {
+                            hi_inc.push((resolve_lane(hv, true), from));
+                        }
+                    }
+                    self.insts[lo_ids[n] as usize].op = Op::Phi(lo_inc);
+                    if comp_hi[n] {
+                        self.insts[hi_ids[n] as usize].op = Op::Phi(hi_inc);
+                    }
+                }
+                ParsedJoin::Select(cond, (la, ha), (lb, hb)) => {
+                    let (la_v, lb_v) = (resolve_lane(la, false), resolve_lane(lb, false));
+                    let hi_pair = comp_hi[n].then(|| (resolve_lane(ha, true), resolve_lane(hb, true)));
+                    self.insts[lo_ids[n] as usize].op = Op::Select(cond, la_v, lb_v);
+                    if let Some((ha_v, hb_v)) = hi_pair {
+                        self.insts[hi_ids[n] as usize].op = Op::Select(cond, ha_v, hb_v);
+                    }
+                }
+            }
+        }
+
+        let mut repl = vec![None; self.insts.len()];
+        for (cast_id, n, is_hi) in half_casts {
+            if convert[n] {
+                let target = if is_hi { hi_ids[n] } else { lo_ids[n] };
+                repl[cast_id as usize] = Some(V::Inst(target));
+            }
+        }
+        self.rewrite_values(&repl);
+        true
     }
 
     /// A conservative bound for integer address expressions. Stop at unknown
@@ -20014,5 +20468,86 @@ mod pr3145_tests {
                 "constant-global Op::Load must hoist out of multi-entry loop header"
             );
         }
+    }
+
+    #[test]
+    fn v3_5_4_retypes_packed_half2_loop_phi_and_select_into_native_half() {
+        let mut m = Module::default();
+        let voidt = m.void();
+        let i16t = m.int(16);
+        let i32t = m.int(32);
+        let f16t = m.half();
+        let main_ty = m.func_ty(voidt, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let g_in = m.global("in", f16t, 3);
+        let g_n = m.global("n", i32t, 3);
+        let g_out = m.global("out", f16t, 3);
+        let entry = m.new_block();
+        let hdr = m.new_block();
+        let exit = m.new_block();
+
+        let h_init = m.load(entry, g_in);
+        let n = m.load(entry, g_n);
+        let z0 = m.i32(0);
+        let z1 = m.i32(1);
+        let k16 = m.i32(16);
+        // Pack `(h_init, 1.0h)` into one `i32` VGPR entering the loop.
+        let h_init_i16 = m.cast(entry, Cast::Bitcast, h_init, i16t);
+        let h_init_i32 = m.cast(entry, Cast::ZExt, h_init_i16, i32t);
+        let h_one = m.f16(0x3C00);
+        let h_one_i16 = m.cast(entry, Cast::Bitcast, h_one, i16t);
+        let h_one_i32 = m.cast(entry, Cast::ZExt, h_one_i16, i32t);
+        let h_one_hi = m.bin(entry, Bin::Shl, h_one_i32, k16);
+        let init_packed = m.bin(entry, Bin::Or, h_init_i32, h_one_hi);
+        m.terminate(entry, Term::Br(hdr));
+
+        let phi_i = m.phi(hdr, i32t);
+        let phi_pk = m.phi(hdr, i32t);
+        // Unpack lo & hi halves, do native half adds, repack into `i32` for back-edge.
+        let lo_i16 = m.cast(hdr, Cast::Trunc, phi_pk, i16t);
+        let lo_h = m.cast(hdr, Cast::Bitcast, lo_i16, f16t);
+        let hi_shr = m.bin(hdr, Bin::LShr, phi_pk, k16);
+        let hi_i16 = m.cast(hdr, Cast::Trunc, hi_shr, i16t);
+        let hi_h = m.cast(hdr, Cast::Bitcast, hi_i16, f16t);
+        let sum_lo = m.bin(hdr, Bin::Add, lo_h, hi_h);
+        let sum_hi = m.bin(hdr, Bin::Add, hi_h, h_init);
+        let sum_lo_i16 = m.cast(hdr, Cast::Bitcast, sum_lo, i16t);
+        let p_lo = m.cast(hdr, Cast::ZExt, sum_lo_i16, i32t);
+        let sum_hi_i16 = m.cast(hdr, Cast::Bitcast, sum_hi, i16t);
+        let p_hi_z = m.cast(hdr, Cast::ZExt, sum_hi_i16, i32t);
+        let p_hi = m.bin(hdr, Bin::Shl, p_hi_z, k16);
+        let next_pk = m.bin(hdr, Bin::Or, p_lo, p_hi);
+        let next_i = m.bin(hdr, Bin::Add, phi_i, z1);
+        let keep = m.cmp(hdr, pred::IULT, next_i, n);
+        m.terminate(hdr, Term::CondBr(keep, hdr, exit));
+        m.set_phi(phi_i, vec![(z0, entry), (next_i, hdr)]);
+        m.set_phi(phi_pk, vec![(init_packed, entry), (next_pk, hdr)]);
+
+        let final_h = m.bin(exit, Bin::Add, sum_lo, sum_hi);
+        m.store(exit, g_out, final_h);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let half_phis = m.blocks[hdr]
+            .phis
+            .iter()
+            .filter(|&&id| m.types[m.insts[id as usize].ty.0 as usize] == TypeDef::Half)
+            .count();
+        assert_eq!(
+            half_phis, 2,
+            "packed half2 i32 loop phi must split into twin native half phis"
+        );
+        let pack_or_unpack_left = m.blocks[hdr].body.iter().any(|&id| {
+            matches!(
+                m.insts[id as usize].op,
+                Op::Cast(Cast::Bitcast | Cast::ZExt | Cast::Trunc, _)
+                    | Op::Bin(Bin::Shl | Bin::LShr | Bin::Or, _, _)
+            )
+        });
+        assert!(
+            !pack_or_unpack_left,
+            "native half2 loop must eliminate all i32 pack/unpack bitcasts and shifts"
+        );
     }
 }
