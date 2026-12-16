@@ -236,13 +236,27 @@ fn run_probe_bounded() -> &'static str {
     }
 }
 
-/// Startup NVIDIA DXCache warm-map (`01-vodka a40d8cf`): if no `>= 1 GiB`
-/// `DXCache\*.nvph` mapping exists yet on native Windows NVIDIA, compiles a
-/// unique never-dispatched probe PSO (bounded 15 s) so the driver maps its
-/// cache now instead of freezing mid-gameplay, then trims newly mapped views
-/// out of the working set.
+/// Startup NVIDIA DXCache warm-map (`01-vodka a40d8cf`): if cold pipeline
+/// compilation actually occurred (`blobs::MADE > 0`, or explicit `LARP_DXCACHE_WARM=1`)
+/// and no `>= 1 GiB` `DXCache\*.nvph` mapping exists yet on native Windows NVIDIA,
+/// compiles a unique never-dispatched probe PSO (bounded 15 s) so the driver maps its
+/// cache now instead of freezing mid-gameplay, then lets [`drivercache`] trim newly
+/// mapped views out of the working set without starving `WorkingSetMutex`.
+/// When all boot pipelines loaded warm from `ID3D12PipelineLibrary1` (`MADE == 0`),
+/// forcing a dummy compile would gratuitously map multi-GiB `*.nvph` into RAM (+3-4 GB)
+/// and contend on `WorkingSetMutex` for zero benefit (`auto` skips it cleanly).
 pub(crate) fn warm_at_startup() {
     if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
+        return;
+    }
+    let env_warm = std::env::var("LARP_DXCACHE_WARM").ok();
+    let mode = env_warm.as_deref().map(str::trim);
+    if matches!(mode, Some("0" | "off" | "false" | "no")) {
+        return;
+    }
+    let force_on = matches!(mode, Some("1" | "on" | "true" | "yes"));
+    if !force_on && crate::pipeline::blobs::MADE.load(Ordering::Relaxed) == 0 {
+        tracing::info!("driver shader cache: startup warm-map skipped (all boot pipelines warm in ID3D12PipelineLibrary1)");
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -270,7 +284,7 @@ pub(crate) fn warm_at_startup() {
         if active() {
             let large: Vec<(usize, usize)> = views.iter().copied().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
             for &(base, len) in &large {
-                take_out(base, len, Duration::ZERO);
+                take_out(base, len, Duration::from_millis(2));
             }
             let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
             for &(base, _) in &large {
