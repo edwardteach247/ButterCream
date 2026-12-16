@@ -173,10 +173,27 @@ static CHAIN_PRESENTS: AtomicBool = AtomicBool::new(false);
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 
-#[allow(dead_code)]
 pub(crate) fn status() -> Option<(String, u32)> {
     let each = SHOWN_EACH.load(Relaxed);
     (each > 1).then(|| (VERSION.get().cloned().unwrap_or_default(), each))
+}
+
+/// Checks whether Intel XeSS Frame Generation (`libxess_fg.dll` + `libxell.dll`)
+/// is installed in `LARP_XESS_PATH` / `xess\`.
+pub(crate) fn available() -> Result<(), String> {
+    if let Some(res) = API.get() {
+        return res.as_ref().map(|_| ()).map_err(Clone::clone);
+    }
+    let dir = crate::xess::xess_dir().ok_or_else(|| {
+        "LARP_XESS_PATH unset and no xess\\ folder found beside larp.exe".to_owned()
+    })?;
+    let root = std::path::Path::new(&dir);
+    for dll in ["libxess_fg.dll", "libxell.dll"] {
+        if !root.join(dll).is_file() {
+            return Err(format!("no {dll} in {}", root.display()));
+        }
+    }
+    Ok(())
 }
 
 fn load() -> Result<Api, String> {

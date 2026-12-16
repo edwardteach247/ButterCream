@@ -85,6 +85,14 @@ const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
+/// `CEntity` forward vector (`float4` at `+0x50`) and packed position (`+0x70`).
+const ENTITY_FORWARD_OFF: usize = 0x50;
+const ENTITY_POSITION_OFF: usize = 0x70;
+const ENTITY_POSITION_CELL: f32 = 32.0;
+/// `GAME_CLOCK` (`0x0AB5_CDC0`): `u32` hour at `+0x10`, `u32` minute at `+0x14`.
+const GAME_CLOCK: usize = 0x0ab5_cdc0;
+const CLOCK_HOUR_OFF: usize = 0x10;
+const CLOCK_MINUTE_OFF: usize = 0x14;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -208,6 +216,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         return;
     }
     BASE.store(base, Ordering::Release);
+    larp_gpu::overlay::perf::set_world_reader(world_telemetry);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if !driving && !hook_auto_center {
         return;
@@ -364,6 +373,7 @@ fn in_play(base: usize) -> bool {
 /// `base` is the mapped build 1.0.2.1 image.
 pub unsafe fn know_image(base: usize) {
     BASE.store(base, Ordering::Release);
+    larp_gpu::overlay::perf::set_world_reader(world_telemetry);
 }
 
 /// Returns the mapped build 1.0.2.1 base address, or `0` if unknown.
@@ -734,6 +744,71 @@ pub fn is_unarmed() -> Option<bool> {
     unarmed
 }
 
+/// Reads the local player's world position, heading (degrees), and game clock
+/// from build 1.0.2.1 memory when in-world (`None` on loading/title screens).
+///
+/// # Safety
+/// `base` must point to the validated build 1.0.2.1 image (or test arena).
+unsafe fn read_world_telemetry_in(
+    base: usize,
+) -> Option<larp_gpu::overlay::perf::WorldTelemetry> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `.data` globals of the 1.0.2.1 image, pointer-checked before dereferencing.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 {
+            return None;
+        }
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let pos_ptr = (player + ENTITY_POSITION_OFF as u64) as *const u8;
+        let x_rem = pos_ptr.cast::<f32>().read_unaligned();
+        let y_rem = pos_ptr.add(4).cast::<f32>().read_unaligned();
+        let z = pos_ptr.add(8).cast::<f32>().read_unaligned();
+        let cx = pos_ptr.add(12).cast::<i16>().read_unaligned();
+        let cy = pos_ptr.add(14).cast::<i16>().read_unaligned();
+        let x = x_rem + ENTITY_POSITION_CELL * f32::from(cx);
+        let y = y_rem + ENTITY_POSITION_CELL * f32::from(cy);
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let fwd_ptr = (player + ENTITY_FORWARD_OFF as u64) as *const u8;
+        let fx = fwd_ptr.cast::<f32>().read_unaligned();
+        let fy = fwd_ptr.add(4).cast::<f32>().read_unaligned();
+        let heading_deg = if fx.is_finite() && fy.is_finite() && (fx != 0.0 || fy != 0.0) {
+            (-fx).atan2(fy).to_degrees().rem_euclid(360.0)
+        } else {
+            0.0
+        };
+        let hour = ((base + GAME_CLOCK + CLOCK_HOUR_OFF) as *const u32).read_unaligned();
+        let minute = ((base + GAME_CLOCK + CLOCK_MINUTE_OFF) as *const u32).read_unaligned();
+        if hour >= 24 || minute >= 60 {
+            return None;
+        }
+        Some(larp_gpu::overlay::perf::WorldTelemetry {
+            x,
+            y,
+            z,
+            heading_deg,
+            hour,
+            minute,
+        })
+    }
+}
+
+/// Current in-world coordinates, heading (degrees), and game time of day for Full F9.
+pub fn world_telemetry() -> Option<larp_gpu::overlay::perf::WorldTelemetry> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for the validated build 1.0.2.1 image.
+    unsafe { read_world_telemetry_in(base) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -895,5 +970,39 @@ mod tests {
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
+    }
+
+    #[test]
+    fn world_telemetry_decodes_packed_pos_heading_and_clock() {
+        let mut arena = vec![0u8; GAME_CLOCK + CLOCK_MINUTE_OFF + 8];
+        let mut player = vec![0u8; 0x100];
+        player[0x30] = ENTITY_TYPE_PED;
+        // x = -12.0 * 32.0 - 12.0 = -396.0, y = -9.0 * 32.0 - 2.0 = -290.0, z = 3.5
+        let pos_off = ENTITY_POSITION_OFF;
+        write_u32(&mut player, pos_off, (-12.0f32).to_bits());
+        write_u32(&mut player, pos_off + 4, (-2.0f32).to_bits());
+        write_u32(&mut player, pos_off + 8, (3.5f32).to_bits());
+        player[pos_off + 12..pos_off + 14].copy_from_slice(&(-12i16).to_ne_bytes());
+        player[pos_off + 14..pos_off + 16].copy_from_slice(&(-9i16).to_ne_bytes());
+        // Heading 90 deg -> forward = (-sin 90, cos 90) = (-1.0, 0.0)
+        write_u32(&mut player, ENTITY_FORWARD_OFF, (-1.0f32).to_bits());
+        write_u32(&mut player, ENTITY_FORWARD_OFF + 4, (0.0f32).to_bits());
+
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u32(&mut arena, GAME_CLOCK + CLOCK_HOUR_OFF, 17);
+        write_u32(&mut arena, GAME_CLOCK + CLOCK_MINUTE_OFF, 30);
+
+        let base = arena.as_ptr() as usize;
+        // SAFETY: `arena` covers all globals read by `read_world_telemetry_in`.
+        let wt = unsafe { read_world_telemetry_in(base) }.expect("telemetry");
+        assert!((wt.x - (-396.0)).abs() < 1e-4);
+        assert!((wt.y - (-290.0)).abs() < 1e-4);
+        assert!((wt.z - 3.5).abs() < 1e-4);
+        assert!((wt.heading_deg - 90.0).abs() < 1e-3);
+        assert_eq!((wt.hour, wt.minute), (17, 30));
+
+        arena[UI_FRONTEND_ACTIVE] = 1;
+        // SAFETY: as above.
+        assert!(unsafe { read_world_telemetry_in(base) }.is_none());
     }
 }

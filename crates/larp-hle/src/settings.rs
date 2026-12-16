@@ -1404,17 +1404,7 @@ pub unsafe fn applying(block: *mut u8) {
     let keep_taa = keep_game_taa();
     let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
-    let mut frame_rate_over_30 = false;
-    let mut sync_interval_written = false;
-    let mut sync_interval_target = None;
     for o in &mut s.opts {
-        if o.def.key == "sync_interval" {
-            sync_interval_target = Some(o.def.target);
-            sync_interval_written = o.written().is_some();
-        }
-        if o.def.key == "frame_rate" {
-            frame_rate_over_30 = o.written().is_some_and(|v| v.round() as u32 > 30);
-        }
         if o.def.key == "scaling_mode" {
             larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
@@ -1479,17 +1469,25 @@ pub unsafe fn applying(block: *mut u8) {
     // (half-refresh 30 FPS). When the user raises frame_rate above 30 without explicitly pinning
     // sync_interval, drop sync_interval to 1 so the title does not quantize frames to 30 FPS /
     // 15 FPS base with 2x FG (16-darlinglucia ea217f1).
-    if frame_rate_over_30 && !sync_interval_written {
-        if let Some(target) = sync_interval_target {
-            // SAFETY: caller's writable settings block; target offset is verified in the table.
-            let was = unsafe { get(block, target) };
-            if was.is_some_and(|w| w > 1.0) {
-                // SAFETY: as above.
-                unsafe { put(block, target, 1.0) };
-                if first {
-                    ours.push(format!("sync_interval 1 (the title's {})", was.unwrap_or(2.0) as u32));
-                }
-            }
+    let frame_rate_over_30 = s
+        .opts
+        .iter()
+        .find(|o| o.def.key == "frame_rate")
+        .and_then(Opt::written)
+        .is_some_and(|v| v.round() as u32 > 30);
+    if let Some(sync_opt) = s.opts.iter().find(|o| o.def.key == "sync_interval") {
+        // SAFETY: caller guarantees `block` is a writable `BLOCK_SIZE` settings block.
+        if let SyncIntervalChange::Dropped { was } = unsafe {
+            sync_interval_for_frame_rate(
+                block,
+                sync_opt.def.target,
+                frame_rate_over_30,
+                sync_opt.written().is_some(),
+                sync_opt.title,
+            )
+        } && first
+        {
+            ours.push(format!("sync_interval 1 (the title's {})", was as u32));
         }
     }
     if let Some(scale) = draw_scale {
@@ -1578,11 +1576,15 @@ pub unsafe fn asking(manager: usize) {
     let external_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
     let mut recalc_draw_scale = false;
+    let mut frame_rate_queued = false;
+    let mut sync_interval_queued = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
+        frame_rate_queued |= o.def.key == "frame_rate";
+        sync_interval_queued |= o.def.key == "sync_interval";
         if o.def.key == "scaling_mode" {
             larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
@@ -1634,6 +1636,34 @@ pub unsafe fn asking(manager: usize) {
             }
         }
     }
+    if !sync_interval_queued {
+        let frame_rate_over_30 = s
+            .opts
+            .iter()
+            .find(|o| o.def.key == "frame_rate")
+            .and_then(Opt::written)
+            .is_some_and(|v| v.round() as u32 > 30);
+        if (frame_rate_over_30 || frame_rate_queued)
+            && let Some(sync_opt) = s.opts.iter().find(|o| o.def.key == "sync_interval")
+        {
+            // SAFETY: `copy` is our writable `BLOCK_SIZE` buffer.
+            match unsafe {
+                sync_interval_for_frame_rate(
+                    block,
+                    sync_opt.def.target,
+                    frame_rate_over_30,
+                    sync_opt.written().is_some(),
+                    sync_opt.title,
+                )
+            } {
+                SyncIntervalChange::Dropped { .. } => given.push("sync_interval=1".to_owned()),
+                SyncIntervalChange::Restored { to } => {
+                    given.push(format!("sync_interval={}", sync_opt.number(to)));
+                }
+                SyncIntervalChange::Unchanged => {}
+            }
+        }
+    }
     if !given.is_empty() {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_motion_blur_floor(block) };
@@ -1672,6 +1702,48 @@ fn thread() -> String {
     // SAFETY: a plain query.
     let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     format!("thread {id}")
+}
+
+/// Outcome of adjusting `sync_interval` (`+0x664`) alongside `frame_rate`.
+#[derive(Debug, PartialEq)]
+enum SyncIntervalChange {
+    Unchanged,
+    Dropped { was: f64 },
+    Restored { to: f64 },
+}
+
+/// Drops Xbox Series profiles' default `sync_interval = 2` (30 FPS) to `1`
+/// whenever `frame_rate` is raised above `30` without `sync_interval` being
+/// explicitly pinned, and restores `title_sync` if `frame_rate` returns to `<= 30`.
+unsafe fn sync_interval_for_frame_rate(
+    block: *mut u8,
+    target: Target,
+    frame_rate_over_30: bool,
+    sync_interval_pinned: bool,
+    title_sync: Option<f64>,
+) -> SyncIntervalChange {
+    if sync_interval_pinned {
+        return SyncIntervalChange::Unchanged;
+    }
+    // SAFETY: caller guarantees `block` is a writable `BLOCK_SIZE` settings block.
+    let Some(cur) = (unsafe { get(block, target) }) else {
+        return SyncIntervalChange::Unchanged;
+    };
+    if frame_rate_over_30 {
+        if cur > 1.0 {
+            // SAFETY: as above.
+            unsafe { put(block, target, 1.0) };
+            return SyncIntervalChange::Dropped { was: cur };
+        }
+    } else if let Some(orig) = title_sync
+        && orig > 1.0
+        && cur < orig
+    {
+        // SAFETY: as above.
+        unsafe { put(block, target, orig) };
+        return SyncIntervalChange::Restored { to: orig };
+    }
+    SyncIntervalChange::Unchanged
 }
 
 /// Zero-motion-blur workaround: the title's own motion-blur pass breaks when
@@ -1835,5 +1907,38 @@ mod floor_tests {
         // Must reduce RT without disabling it.
         assert_eq!(ultra_high_fps_test_choice("ray_tracing"), Some("reduced"));
         assert_eq!(ultra_high_fps_test_choice("frame_rate"), Some("uncapped"));
+    }
+
+    #[test]
+    fn sync_interval_follows_frame_rate_when_unpinned() {
+        let target = SETTINGS
+            .iter()
+            .find(|s| s.key == "sync_interval")
+            .expect("sync_interval setting")
+            .target;
+        let mut block = vec![0u8; 0x700];
+        let ptr = block.as_mut_ptr();
+
+        // Series S default: sync_interval = 2 (30 FPS half-refresh).
+        unsafe { put(ptr, target, 2.0) };
+        assert_eq!(
+            unsafe { sync_interval_for_frame_rate(ptr, target, true, false, Some(2.0)) },
+            SyncIntervalChange::Dropped { was: 2.0 }
+        );
+        assert_eq!(unsafe { get(ptr, target) }, Some(1.0));
+
+        // Lowering frame_rate back to <= 30 restores title's sync_interval = 2.
+        assert_eq!(
+            unsafe { sync_interval_for_frame_rate(ptr, target, false, false, Some(2.0)) },
+            SyncIntervalChange::Restored { to: 2.0 }
+        );
+        assert_eq!(unsafe { get(ptr, target) }, Some(2.0));
+
+        // User-pinned sync_interval is never overridden.
+        assert_eq!(
+            unsafe { sync_interval_for_frame_rate(ptr, target, true, true, Some(2.0)) },
+            SyncIntervalChange::Unchanged
+        );
+        assert_eq!(unsafe { get(ptr, target) }, Some(2.0));
     }
 }

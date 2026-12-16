@@ -69,6 +69,30 @@ fn folder() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("streamline"))
 }
 
+/// Checks whether Streamline + `nvngx_dlssg.dll` are present on disk so F10 can
+/// report installation status even when Skodar was not enabled at startup.
+pub(crate) fn files_present() -> Result<(), String> {
+    let dir = folder();
+    for dll in [
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss_g.dll",
+        "sl.reflex.dll",
+        "sl.pcl.dll",
+    ] {
+        if !dir.join(dll).is_file() {
+            return Err(format!("missing {dll} in {} (LARP_STREAMLINE_DIR)", dir.display()));
+        }
+    }
+    let has_dlssg = dir.join("nvngx_dlssg.dll").is_file()
+        || crate::dlss::model_folder()
+            .is_some_and(|m| Path::new(&m).join("nvngx_dlssg.dll").is_file());
+    if !has_dlssg {
+        return Err("missing nvngx_dlssg.dll in streamline\\ or LARP_DLSS_PATH".to_owned());
+    }
+    Ok(())
+}
+
 /// The library's exports.
 struct Sl {
     init: abi::SlInit,
