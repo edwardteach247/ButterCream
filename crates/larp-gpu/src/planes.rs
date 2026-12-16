@@ -761,7 +761,8 @@ fn record_draw(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        // Compute exp2 in f64 rounded once to f32 to avoid CRT exp2f ULP drift (`18-larpcity-neo #479`).
+        let exposure_mul = if blend { 1.0f32 } else { f64::from(exposure_ev()).exp2() as f32 };
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = u32::from(output_pq)
             | (u32::from(output_scrgb) << 1)

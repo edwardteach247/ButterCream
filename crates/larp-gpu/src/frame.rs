@@ -276,6 +276,65 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     )
 }
 
+/// `LARP_BACKGROUND_FPS=<5..60>` (`04-jaxe a3f6f5c`): while another window has
+/// OS focus, limits frame cadence to this FPS so GPU/CPU rest without pausing
+/// simulation or audio. Off unless set.
+fn parse_background_fps(raw: Option<&str>) -> Option<Duration> {
+    let n: u32 = raw?.trim().parse().ok()?;
+    (5..=60)
+        .contains(&n)
+        .then(|| Duration::from_secs_f64(1.0 / f64::from(n)))
+}
+
+fn background_fps() -> Option<Duration> {
+    static GAP: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        let gap = parse_background_fps(std::env::var("LARP_BACKGROUND_FPS").ok().as_deref());
+        if let Some(d) = gap {
+            tracing::info!(
+                fps = (1.0 / d.as_secs_f64()).round() as u32,
+                "frame rate while unfocused capped (LARP_BACKGROUND_FPS)"
+            );
+        }
+        gap
+    })
+}
+
+fn process_focused() -> bool {
+    use std::sync::atomic::AtomicBool;
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    static FOCUSED: AtomicBool = AtomicBool::new(true);
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now = T0.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    if now.saturating_sub(AT_MS.load(Ordering::Relaxed)) >= 250 {
+        AT_MS.store(now, Ordering::Relaxed);
+        // SAFETY: plain queries of the desktop foreground window and its owning PID.
+        let mine = unsafe {
+            let w = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+            let mut pid = 0u32;
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(w, Some(&mut pid));
+            pid == std::process::id()
+        };
+        FOCUSED.store(mine, Ordering::Relaxed);
+    }
+    FOCUSED.load(Ordering::Relaxed)
+}
+
+fn background_hold() {
+    static PREV: Mutex<Option<Instant>> = Mutex::new(None);
+    let Some(gap) = background_fps() else { return };
+    let mut prev = PREV.lock().unwrap_or_else(|e| e.into_inner());
+    if !process_focused()
+        && let Some(p) = *prev
+    {
+        let left = (p + gap).saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            std::thread::sleep(left.min(Duration::from_millis(250)));
+        }
+    }
+    *prev = Some(Instant::now());
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -355,6 +414,9 @@ pub(crate) extern "system" fn wait(
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
+    if origin && hr == S_OK {
+        background_hold();
+    }
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
@@ -418,5 +480,17 @@ mod tests {
         assert_eq!(effective_interval(33_333, 144), Duration::from_micros(6_944));
         assert_eq!(effective_interval(33_333, 1000), Duration::from_micros(1_000));
         assert_eq!(effective_interval(16_667, 1000), Duration::from_micros(1_000));
+    }
+
+    #[test]
+    fn background_fps_parses_only_5_to_60_hz() {
+        assert_eq!(parse_background_fps(None), None);
+        assert_eq!(parse_background_fps(Some("0")), None);
+        assert_eq!(parse_background_fps(Some("4")), None);
+        assert_eq!(parse_background_fps(Some("61")), None);
+        let d15 = parse_background_fps(Some(" 15 ")).unwrap();
+        assert!((d15.as_secs_f64() - (1.0 / 15.0)).abs() < 1e-6);
+        let d60 = parse_background_fps(Some("60")).unwrap();
+        assert!((d60.as_secs_f64() - (1.0 / 60.0)).abs() < 1e-6);
     }
 }

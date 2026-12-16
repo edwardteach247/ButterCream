@@ -849,6 +849,9 @@ fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i3
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
+    /// Monotonic input-copy generation (`50-larp-nerr 0e8c2d3`): rejects stale FG
+    /// history across same-size upscaler context replacements.
+    generation: u64,
     copies: Arc<InputCopies>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
@@ -864,6 +867,12 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
+/// Ownership lease keeping depth/motion-vector input copies alive on a host
+/// command list until execution retires (`48-amer b6fe0ca`).
+pub(crate) struct CopyLease {
+    _copies: Arc<InputCopies>,
+}
+
 const COPY_SETS: usize = 4;
 /// Upper bound for frame-generation input copy pairs when every pair is still
 /// held by in-flight submissions/presents (`LARP_FG_COPIES_FREE_ONLY`, `05-larp-dilih`).
@@ -872,9 +881,10 @@ const COPY_SETS_MOST: usize = 6;
 struct CopySets {
     sets: Vec<Arc<InputCopies>>,
     next: usize,
+    generation: u64,
 }
 
-static COPIES: Mutex<CopySets> = Mutex::new(CopySets { sets: Vec::new(), next: 0 });
+static COPIES: Mutex<CopySets> = Mutex::new(CopySets { sets: Vec::new(), next: 0, generation: 1 });
 
 struct TaggedInputs {
     _copies: Arc<InputCopies>,
@@ -1003,8 +1013,8 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 }
 
 /// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+/// ones there are if they fit, else new ones, tagged with their generation.
+fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<(u64, Arc<InputCopies>)> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let key = [depth_key, vectors_key];
@@ -1012,11 +1022,13 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     if slot.sets.first().is_some_and(|c| c.made_for != key) {
         slot.sets.clear();
         slot.next = 0;
+        slot.generation = slot.generation.wrapping_add(1).max(1);
     }
+    let generation = slot.generation;
     // W8C-3: rotate `COPY_SETS` free-only input copies whenever async-compute FG
-    // (`GELLHORN_FG_BESIDE` or `LARP_FG_COMPUTE`) is active too so Frame N+1's
+    // (`GELLHORN_FG_BESIDE` or `LARP_FG_COMPUTE`) or XeFG is active so Frame N+1's
     // graphics `CopyResource` never overwrites Frame N's depth/MVs mid-flight!
-    let want = if skodar_asked() || crate::slfg::live() || beside_on() || ngx_compute_asked() {
+    let want = if skodar_asked() || crate::slfg::live() || crate::xefg::presents() || beside_on() || ngx_compute_asked() {
         COPY_SETS
     } else {
         1
@@ -1031,7 +1043,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         let i = (slot.next + step) % count;
         if Arc::strong_count(&slot.sets[i]) == 1 || want == 1 {
             slot.next = (i + 1) % count;
-            return Some(slot.sets[i].clone());
+            return Some((generation, slot.sets[i].clone()));
         }
     }
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -1054,7 +1066,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         slot.sets.push(made.clone());
     }
     slot.next = slot.sets.len().max(1) % cap.max(1);
-    Some(made)
+    Some((generation, made))
 }
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
@@ -1073,7 +1085,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some((generation, copies)) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -1103,6 +1115,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
+        generation,
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
@@ -1169,6 +1182,8 @@ pub(crate) fn submitted(lists: &[This]) {
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
+    pub(crate) lease: CopyLease,
+    pub(crate) render: [u32; 2],
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) jitter: [f32; 2],
@@ -1187,9 +1202,12 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         .as_ref()
         .and_then(|c| View::of(c, &i))
         .map(|v| (single(&v.from_world), single(&v.to_clip)));
+    let lease = CopyLease { _copies: i.copies.clone() };
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
         vectors: i.copies.vectors.clone(),
+        lease,
+        render: i.render,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,
@@ -1629,6 +1647,8 @@ struct Presenting {
     interval: Duration,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
+    /// Input-copy generation of `earlier`, so same-size context replacements force reset (`50-larp-nerr 0e8c2d3`).
+    earlier_gen: Option<u64>,
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
@@ -1831,6 +1851,7 @@ impl Presenting {
             last: None,
             interval: Duration::from_micros(33_333),
             earlier: None,
+            earlier_gen: None,
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
@@ -2381,6 +2402,17 @@ fn hudless_fit<'a>(hudless: Option<&'a ID3D12Resource>, kept: &ID3D12Resource) -
     })
 }
 
+/// FFX multiplies stored motion vectors into pixels. Both DLSS-G APIs
+/// (`nvsdk_ngx_params_dlssg.h` and `sl_consts.h`) expect displacement normalized
+/// by the active motion-vector subrect (`50-larp-nerr c0b6d5c`).
+fn normalized_mv_scale(pixels: [f32; 2], extent: [u32; 2]) -> [f32; 2] {
+    std::array::from_fn(|i| {
+        let scale = pixels[i];
+        let s = if scale == 0.0 || !scale.is_finite() { 1.0 } else { scale };
+        s / extent[i].max(1) as f32
+    })
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -2394,7 +2426,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let (width, height) = (inputs.render[0].max(1) as f32, inputs.render[1].max(1) as f32);
     let picture = [e.pictures.made_for.0, e.pictures.made_for.1];
     let hudless_size = if e.hudless.is_some() { picture } else { [0, 0] };
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    let scale = normalized_mv_scale(inputs.vectors_scale, inputs.vectors_size);
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -2421,8 +2453,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // gives it to its shaders: twice it, with y down, over the size.
     map.set_f32(c"DLSSG.JitterOffsetX", 2.0 * inputs.jitter[0] / width);
     map.set_f32(c"DLSSG.JitterOffsetY", -2.0 * inputs.jitter[1] / height);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    map.set_f32(c"DLSSG.MvecScaleX", scale[0]);
+    map.set_f32(c"DLSSG.MvecScaleY", scale[1]);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
@@ -2515,16 +2547,26 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
     }
 }
 
-/// Inputs gathered so far are let go: no present takes them.
-fn forget_inputs() {
+/// Inputs gathered so far are let go: no present takes them, and the input-copy
+/// generation advances so even same-size replacement upscaler contexts reset FG
+/// history (`50-larp-nerr 0e8c2d3`).
+pub(crate) fn forget_inputs() {
     held(&PENDING).clear();
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
+    *held(&SL_EARLIER) = None;
     {
         let mut copies = held(&COPIES);
         copies.sets.clear();
         copies.next = 0;
+        copies.generation = copies.generation.wrapping_add(1).max(1);
     }
+}
+
+/// Whether larp's own NGX/FSR frame-generation path can take over if Streamline
+/// stalls/gives up (`26-mandy 8c0474df7` / `2d66bb665`).
+pub(crate) fn takes_over() -> bool {
+    can(Generator::Dlss) || can(Generator::Fsr)
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2558,6 +2600,7 @@ fn switch(
         Some(p) => {
             p.anew = true;
             p.earlier = None;
+            p.earlier_gen = None;
             p.failures = 0;
         }
         None => {
@@ -2652,6 +2695,7 @@ pub(crate) fn present(
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
+        p.earlier_gen = None;
         false
     };
     if plain {
@@ -2711,7 +2755,7 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.earlier_gen != Some(inputs.generation);
     let earlier = p.earlier.unwrap_or(view);
     // FSR, DittoSR, and MVFG treat `render` as `max_render`, so dynamic-res
     // steps below the created ceiling reuse the existing context without
@@ -3181,13 +3225,22 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.earlier_gen = None;
         p.show(host, Shown::Kept, Some(reflex));
         return true;
     }
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.earlier_gen = Some(inputs.generation);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    // A reset (camera cut, skipped frame, title reset, or upscaler replacement):
+    // the generator was told to start over and may leave generated buffers holding
+    // an older picture (`09-darner 3ff5305d`). Show the title's own picture.
+    if reset && reset_shows_kept() {
+        p.show(host, Shown::Kept, Some(reflex));
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // Show the first generated frame immediately unless catch-up just
     // presented the previous real frame. Queue the rest in either case.
@@ -3507,6 +3560,7 @@ pub(crate) fn before_resize() {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
+    p.earlier_gen = None;
     if !p.unsettled.is_empty()
         && let Some(host) = crate::host::host()
     {
@@ -3520,6 +3574,14 @@ pub(crate) fn before_resize() {
         p.retire(Box::new(pending));
     }
     p.wait();
+}
+
+/// `LARP_FG_RESET_KEPT` (on by default; `0` disables): on a reset frame show
+/// the title's own picture instead of generated buffers that may still hold an
+/// older picture (`09-darner 3ff5305d`).
+fn reset_shows_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_RESET_KEPT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -3721,9 +3783,9 @@ pub(crate) struct ForStreamline {
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
-/// The view of the last frame given to Streamline, and whether it was the
-/// title's camera.
-static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
+/// The view of the last frame given to Streamline, whether it was the title's
+/// camera, and its input-copy generation.
+static SL_EARLIER: Mutex<Option<(View, bool, u64)>> = Mutex::new(None);
 
 impl View {
     /// No camera record: the camera at the origin looking down its negative
@@ -3787,9 +3849,12 @@ fn streamline_frame(inputs: Inputs) -> Option<ForStreamline> {
         return None;
     };
     let mut earlier_slot = held(&SL_EARLIER);
-    // A change between the title's camera and none starts anew.
-    let earlier = earlier_slot.filter(|(_, was)| *was == camera).map(|(v, _)| v);
-    *earlier_slot = Some((view, camera));
+    // A change between the title's camera and none, or a replacement upscaler
+    // context (generation bump), starts anew (`50-larp-nerr 0e8c2d3`).
+    let earlier = earlier_slot
+        .filter(|(_, was, prev_gen)| *was == camera && *prev_gen == inputs.generation)
+        .map(|(v, _, _)| v);
+    *earlier_slot = Some((view, camera, inputs.generation));
     drop(earlier_slot);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
@@ -3855,7 +3920,6 @@ impl ForStreamline {
     pub(crate) fn constants(&self) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let [right, up, forward, at] = self.view.axes();
-        let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
         let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
         let [cam_ov, dil_ov, jit_ov] = Self::slfg_flag_overrides();
         let mut c = abi::Constants {
@@ -3866,7 +3930,7 @@ impl ForStreamline {
             clip_to_prev_clip: single(&self.view.clip_to_clip_of(&self.earlier)),
             prev_clip_to_clip: single(&self.earlier.clip_to_clip_of(&self.view)),
             jitter_offset: self.jitter,
-            mvec_scale: [0, 1].map(|i| scale(self.vectors_scale[i]) / self.vectors_size[i].max(1) as f32),
+            mvec_scale: normalized_mv_scale(self.vectors_scale, self.vectors_size),
             camera_pinhole_offset: [0.0, 0.0],
             camera_pos: at,
             camera_up: up,
@@ -4386,5 +4450,71 @@ fn choice_status_with_vendor(
             badge: "Ready",
             reason: String::new(),
         },
+    }
+}
+
+/// Camera and input layout sample carrying the input-copy generation across
+/// frames (`50-larp-nerr 0e8c2d3`) so even same-size upscaler replacements
+/// trigger `CameraReset::InputLayout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CameraReset {
+    Title,
+    FirstFrame,
+    InputLayout,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CameraSample {
+    pub(crate) generation: u64,
+    pub(crate) extents: [[u32; 2]; 3],
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+}
+
+impl CameraSample {
+    #[allow(dead_code)]
+    pub(crate) fn reset(self, previous: Option<Self>, title_reset: bool) -> Option<CameraReset> {
+        if title_reset {
+            return Some(CameraReset::Title);
+        }
+        let Some(old) = previous else {
+            return Some(CameraReset::FirstFrame);
+        };
+        if self.generation != old.generation
+            || self.extents != old.extents
+            || self.depth_inverted != old.depth_inverted
+            || self.vectors_jittered != old.vectors_jittered
+        {
+            return Some(CameraReset::InputLayout);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod fg_mv_and_generation_tests {
+    use super::{CameraReset, CameraSample, normalized_mv_scale};
+
+    #[test]
+    fn fg_normalizes_signed_pixel_motion_in_the_vector_grid() {
+        let render = [2560, 1440];
+        let display = [3840, 2160];
+        let scale = normalized_mv_scale([1.0, -1.0], render);
+        assert_eq!([scale[0] * 640.0, scale[1] * 360.0], [0.25, -0.25]);
+        assert_eq!(normalized_mv_scale([3840.0, -2160.0], display), [1.0, -1.0]);
+        assert_eq!(normalized_mv_scale([0.0; 2], display), [1.0 / 3840.0, 1.0 / 2160.0]);
+        assert_eq!(normalized_mv_scale([f32::NAN, f32::INFINITY], display), [1.0 / 3840.0, 1.0 / 2160.0]);
+    }
+
+    #[test]
+    fn camera_sample_generation_resets_same_size_replacement() {
+        let extents = [[1920, 1080], [1920, 1080], [2560, 1440]];
+        let a = CameraSample { generation: 7, extents, depth_inverted: true, vectors_jittered: false };
+        assert_eq!(a.reset(None, false), Some(CameraReset::FirstFrame));
+        assert_eq!(a.reset(Some(a), false), None);
+        assert_eq!(a.reset(Some(a), true), Some(CameraReset::Title));
+        let recreated = CameraSample { generation: 8, ..a };
+        assert_eq!(recreated.reset(Some(a), false), Some(CameraReset::InputLayout));
+        assert_eq!(recreated.reset(Some(recreated), false), None);
     }
 }

@@ -78,6 +78,173 @@ pub(crate) fn turing_or_ampere(vendor: u32, device: u32) -> bool {
     vendor == NVIDIA && rtx(device) && device < 0x2680
 }
 
+/// NVIDIA RTX architecture family (`26-mandy 2d66bb665`: name-first with PCI
+/// device-ID fallback so spoofed/scrambled adapter descriptions still classify).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvidiaArch {
+    Blackwell,
+    Ada,
+    AmpereTuring,
+    Other,
+}
+
+/// Classify an NVIDIA GPU strictly by its PCI device ID range (excluding non-RTX GTX 16 chips).
+pub fn classify_nvidia_device(id: u32) -> NvidiaArch {
+    match id {
+        // GB202 to GB207.
+        0x2B80..=0x2DFF | 0x2F00..=0x2F7F => NvidiaArch::Blackwell,
+        // AD102 to AD107.
+        0x2680..=0x28FF => NvidiaArch::Ada,
+        // TU102, TU104, TU106; GA102 to GA107 (excluding GTX 1660/1650).
+        0x1E00..=0x1F7F | 0x2200..=0x227F | 0x2400..=0x25FF if rtx(id) => NvidiaArch::AmpereTuring,
+        _ => NvidiaArch::Other,
+    }
+}
+
+/// Workstation RTX family classifier (`03-gimzzy 9cde189`): recognizes RTX A-series,
+/// RTX Ada Generation, and RTX PRO Blackwell Generation descriptions (even without
+/// a leading `"NVIDIA"` prefix, rejecting ambiguous/non-NVIDIA strings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkstationRtx {
+    Ampere,
+    Ada,
+    Blackwell,
+}
+
+pub fn classify_workstation_rtx(name: &str) -> Option<WorkstationRtx> {
+    let cleaned = name.split('\0').next().unwrap_or("").trim();
+    let tokens: Vec<String> = cleaned.split_whitespace().map(|t| t.to_ascii_lowercase()).collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let slice = if tokens[0] == "nvidia" { &tokens[1..] } else { &tokens[..] };
+    if slice.first().map(String::as_str) != Some("rtx") || slice.len() < 2 {
+        return None;
+    }
+    let allowed_suffix = |rest: &[String]| -> bool {
+        let joined = rest.join(" ");
+        matches!(
+            joined.as_str(),
+            "" | "laptop"
+                | "laptop gpu"
+                | "mobile"
+                | "mobile gpu"
+                | "sff"
+                | "sff edition"
+                | "workstation edition"
+                | "max-q workstation edition"
+                | "generation"
+                | "generation laptop"
+                | "generation laptop gpu"
+                | "generation mobile"
+                | "generation mobile gpu"
+                | "generation sff"
+                | "generation workstation edition"
+                | "6gb laptop gpu"
+                | "8gb"
+                | "12gb"
+                | "12gb mobile gpu"
+                | "16gb"
+                | "16gb laptop gpu"
+                | "20gb"
+                | "24gb"
+                | "32gb"
+                | "48gb"
+        )
+    };
+    // RTX PRO <500|1000|2000|3000|4000|4500|5000|6000> Blackwell ...
+    if slice[1] == "pro" {
+        let model = slice.get(2)?.as_str();
+        if !matches!(model, "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "6000") {
+            return None;
+        }
+        if slice.get(3).map(String::as_str) != Some("blackwell") {
+            return None;
+        }
+        return allowed_suffix(&slice[4..]).then_some(WorkstationRtx::Blackwell);
+    }
+    // RTX A400..A6000
+    if let Some(digits) = slice[1].strip_prefix('a') {
+        if !matches!(digits, "400" | "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "5500" | "6000") {
+            return None;
+        }
+        if digits == "2000" && slice.get(2).map(String::as_str) == Some("6gb") {
+            return None;
+        }
+        return allowed_suffix(&slice[2..]).then_some(WorkstationRtx::Ampere);
+    }
+    // RTX <2000|3000|3500|4000|4500|5000|6000> [SFF] Ada [Generation ...]
+    let model = slice[1].as_str();
+    if matches!(model, "2000" | "3000" | "3500" | "4000" | "4500" | "5000" | "6000") {
+        let mut idx = 2;
+        if slice.get(idx).map(String::as_str) == Some("sff") {
+            if model != "4000" {
+                return None;
+            }
+            idx += 1;
+        }
+        if slice.get(idx).map(String::as_str) == Some("ada") && allowed_suffix(&slice[idx + 1..]) {
+            return Some(WorkstationRtx::Ada);
+        }
+    }
+    None
+}
+
+/// Classify an NVIDIA adapter by description first, falling back to PCI device ID
+/// (`26-mandy 2d66bb665` + `03-gimzzy 9cde189`).
+pub fn classify_nvidia(name: &str, device_id: u32) -> NvidiaArch {
+    let lower = name.to_ascii_lowercase();
+    if let Some(ws) = classify_workstation_rtx(name) {
+        return match ws {
+            WorkstationRtx::Blackwell => NvidiaArch::Blackwell,
+            WorkstationRtx::Ada => NvidiaArch::Ada,
+            WorkstationRtx::Ampere => NvidiaArch::AmpereTuring,
+        };
+    }
+    if lower.contains("rtx 50") || lower.contains("rtx pro") && lower.contains("blackwell") {
+        return NvidiaArch::Blackwell;
+    }
+    if lower.contains("rtx 40") || lower.contains("ada") || lower.contains("l40") {
+        return NvidiaArch::Ada;
+    }
+    if lower.contains("rtx 30") || lower.contains("rtx 20") || lower.contains("rtx a") {
+        return NvidiaArch::AmpereTuring;
+    }
+    classify_nvidia_device(device_id)
+}
+
+/// Intel Arc discrete generation split (`51-larp-battlemage` / `52-larp-on-arc` W9C-9):
+/// Alchemist (`0x56xx` DG2) vs Battlemage (`0xE2xx` BMG).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntelGen {
+    Alchemist,
+    Battlemage,
+    Other,
+}
+
+pub fn intel_gen_of(vendor: u32, device: u32) -> IntelGen {
+    if vendor != INTEL {
+        return IntelGen::Other;
+    }
+    match device & 0xFF00 {
+        0x5600 => IntelGen::Alchemist,
+        0xE200 => IntelGen::Battlemage,
+        _ => IntelGen::Other,
+    }
+}
+
+/// Active Intel Arc generation for the host device.
+pub(crate) fn intel_gen() -> IntelGen {
+    intel_gen_of(vendor(), device())
+}
+
+/// True ONLY on native Windows with an Intel GPU (`is_intel() && !on_wine()`),
+/// ensuring zero overhead or behavior change on NVIDIA/AMD/Wine (`W9C-9`).
+#[inline]
+pub(crate) fn is_intel_native() -> bool {
+    vendor() == INTEL && !crate::host::on_wine()
+}
+
 /// Ok where NVIDIA's features may be tried: an NVIDIA card, a card not
 /// known, or any card under Wine (module comment); else why not.
 pub(crate) fn nvidia_only() -> Result<(), String> {
@@ -301,5 +468,36 @@ mod tests {
         assert!(amd.contains("FSR") && amd.contains("at wave64"));
         let intel = plan(INTEL, false);
         assert!(intel.contains("NVIDIA only"));
+    }
+
+    #[test]
+    fn nvidia_pci_fallback_and_workstation_rtx_and_intel_gen_classify_accurately() {
+        // Scrambled name falls back to PCI device ranges (`26-mandy 2d66bb665`).
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x2489), NvidiaArch::AmpereTuring);
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x1E07), NvidiaArch::AmpereTuring);
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x2820), NvidiaArch::Ada);
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x2B85), NvidiaArch::Blackwell);
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x2F04), NvidiaArch::Blackwell);
+        // GTX 1660 / 1650 stay Other.
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x2184), NvidiaArch::Other);
+        assert_eq!(classify_nvidia("1wtIRo5E UdiDAR", 0x1F82), NvidiaArch::Other);
+        // Name takes precedence over bogus ID.
+        assert_eq!(classify_nvidia("NVIDIA GeForce RTX 4090", 0x2489), NvidiaArch::Ada);
+
+        // Workstation RTX classifier (`03-gimzzy 9cde189`).
+        assert_eq!(classify_workstation_rtx("RTX A4500 Laptop GPU"), Some(WorkstationRtx::Ampere));
+        assert_eq!(classify_workstation_rtx("RTX 4000 SFF Ada Generation"), Some(WorkstationRtx::Ada));
+        assert_eq!(
+            classify_workstation_rtx("NVIDIA RTX PRO 6000 Blackwell Workstation Edition"),
+            Some(WorkstationRtx::Blackwell)
+        );
+        assert_eq!(classify_workstation_rtx("AMD RTX A4500"), None);
+        assert_eq!(classify_workstation_rtx("RTX 5000"), None);
+        assert_eq!(classify_workstation_rtx("RTX PRO 6000 Ada Generation"), None);
+
+        // Intel Arc generation split (`W9C-9`).
+        assert_eq!(intel_gen_of(INTEL, 0x56A0), IntelGen::Alchemist);
+        assert_eq!(intel_gen_of(INTEL, 0xE20B), IntelGen::Battlemage);
+        assert_eq!(intel_gen_of(NVIDIA, 0xE20B), IntelGen::Other);
     }
 }

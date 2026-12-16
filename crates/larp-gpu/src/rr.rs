@@ -949,3 +949,139 @@ mod tests {
         }
     }
 }
+
+/// Experimental DLSS Ray Reconstruction reflection-denoiser bypass (`LARP_RR_REFLECTION_BYPASS=auto|on|off`)
+/// and aliased reflection-tile double-free guard (`50-larp-nerr c2a97eb`, `2d931a1`).
+///
+/// The retail guest binary hook itself lives in `apps/larp` (see Cross-Lane Coordinator Integration Notes);
+/// this module exposes the shared mode parser, state-transition logic, and aliased-tile cleaner.
+pub mod reflection_bypass {
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Auto,
+        On,
+        Off,
+    }
+
+    impl Mode {
+        pub fn parse(value: Option<&str>) -> Self {
+            match value.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+                "auto" => Self::Auto,
+                "on" | "1" | "true" | "yes" => Self::On,
+                "off" | "0" | "false" | "no" => Self::Off,
+                other => {
+                    tracing::warn!(other, "LARP_RR_REFLECTION_BYPASS: unrecognized mode, leaving native filtering on");
+                    Self::Off
+                }
+            }
+        }
+
+        pub fn current() -> Self {
+            static MODE: OnceLock<Mode> = OnceLock::new();
+            *MODE.get_or_init(|| Self::parse(std::env::var("LARP_RR_REFLECTION_BYPASS").ok().as_deref()))
+        }
+
+        pub fn active(self) -> bool {
+            match self {
+                Self::Auto => crate::dlss::ray_reconstruction_has_history(),
+                Self::On => crate::dlss::ray_reconstruction_active(),
+                Self::Off => false,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Settings {
+        pub denoise: u8,
+        pub counts: [i32; 3],
+    }
+
+    pub const RAW: Settings = Settings { denoise: 0, counts: [1, 1, 0] };
+
+    /// Updates saved native reflection settings across bypass enter/exit while preserving
+    /// any live quality changes written by the title while bypass was active (`50-larp-nerr c2a97eb`).
+    pub fn update(saved: &mut Option<Settings>, live: Settings, active: bool) -> Settings {
+        if let Some(previous) = saved {
+            if live.denoise != RAW.denoise {
+                previous.denoise = live.denoise;
+            }
+            for (i, value) in live.counts.into_iter().enumerate() {
+                if value != RAW.counts[i] {
+                    previous.counts[i] = value;
+                }
+            }
+        }
+        if active {
+            saved.get_or_insert(live);
+            RAW
+        } else {
+            saved.take().unwrap_or(live)
+        }
+    }
+
+    /// Retail reflection-tile handle pair offsets (`50-larp-nerr 2d931a1`):
+    /// both slot pairs are released unconditionally on teardown, so identical non-zero
+    /// aliased handles in pair A must be zeroed before teardown even if `Auto` never armed.
+    pub const TILE_PAIRS: [(usize, usize); 2] = [(0x0876_E640, 0x0876_E680), (0x0876_E660, 0x0876_E6A0)];
+
+    /// Zeroes the first slot of each matching non-zero aliased handle pair (`50-larp-nerr 2d931a1`).
+    ///
+    /// # Safety
+    /// `base + offset` for each pair in [`TILE_PAIRS`] must point to three aligned writable `u64` slots.
+    pub unsafe fn clear_tile_aliases(base: usize) {
+        for (a, b) in TILE_PAIRS {
+            for i in 0..3 {
+                let slot = |offset: usize| (base + offset + i * size_of::<u64>()) as *mut u64;
+                // SAFETY: caller guarantees mapped retail arrays at teardown entry.
+                unsafe {
+                    let handle = slot(a).read_volatile();
+                    if handle != 0 && handle == slot(b).read_volatile() {
+                        slot(a).write_volatile(0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const STOCK: Settings = Settings { denoise: 1, counts: [8, 16, 2] };
+
+        #[test]
+        fn mode_parsing_and_fallback_settings_update() {
+            assert_eq!(Mode::parse(None), Mode::Auto);
+            assert_eq!(Mode::parse(Some(" Auto ")), Mode::Auto);
+            assert_eq!(Mode::parse(Some("on")), Mode::On);
+            assert_eq!(Mode::parse(Some("1")), Mode::On);
+            assert_eq!(Mode::parse(Some("off")), Mode::Off);
+            assert_eq!(Mode::parse(Some("bogus")), Mode::Off);
+
+            let mut saved = None;
+            assert_eq!(update(&mut saved, STOCK, false), STOCK);
+            assert_eq!(update(&mut saved, STOCK, true), RAW);
+            // Title changes quality tier while bypass active.
+            let changed = Settings { counts: [4, 1, 0], ..RAW };
+            assert_eq!(update(&mut saved, changed, true), RAW);
+            let live = Settings { counts: [1, 1, 3], ..RAW };
+            assert_eq!(update(&mut saved, live, false), Settings { counts: [4, 16, 3], ..STOCK });
+            assert_eq!(saved, None);
+        }
+
+        #[test]
+        fn clear_tile_aliases_only_zeroes_duplicate_handles() {
+            let mut memory = [0u64; 16];
+            let base = memory.as_mut_ptr() as usize - TILE_PAIRS[0].0;
+            memory.copy_from_slice(&[1, 2, 3, 9, 4, 5, 6, 9, 1, 0, 2, 9, 0, 5, 6, 9]);
+            // SAFETY: `memory` covers all 4 three-slot arrays relative to `base`.
+            unsafe {
+                clear_tile_aliases(base);
+                clear_tile_aliases(base);
+            }
+            assert_eq!(memory, [0, 2, 3, 9, 4, 0, 0, 9, 1, 0, 2, 9, 0, 5, 6, 9]);
+        }
+    }
+}

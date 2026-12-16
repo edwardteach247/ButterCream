@@ -13,9 +13,9 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -322,9 +322,233 @@ fn start_module(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buf[..n]))
 }
 
+// ---------------------------------------------------------------------------
+// Driver PSO admission gate (`12-funk-larp 8dfb38d4`, `drivercomp::admit`):
+// demanded PSOs (asked for by a draw/dispatch) never queue behind bulk prewarm
+// compiles, and native non-RDNA4 AMD enforces an 8-slot ceiling reserving 1
+// slot for foreground demand.
+
+/// Whether a draw or dispatch has asked for the pipeline being created: its
+/// `Pending::asked` (`u64::MAX`: not yet), whose address also names the
+/// creation to [`promote`] and [`abandon`].
+#[derive(Clone, Copy)]
+pub(crate) struct Demand<'a>(pub(super) &'a AtomicU64);
+
+impl Demand<'_> {
+    fn key(self) -> usize {
+        std::ptr::from_ref(self.0) as usize
+    }
+
+    fn asked(self) -> bool {
+        self.0.load(Ordering::Relaxed) != u64::MAX
+    }
+}
+
+/// How many creations may be in the driver at once: of bulk ones, and of all.
+/// What `total` has over `bulk` is reserved for demanded creations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Budget {
+    bulk: usize,
+    total: usize,
+}
+
+impl Budget {
+    const UNLIMITED: Budget = Budget { bulk: usize::MAX, total: usize::MAX };
+
+    fn new(workers: usize, cap: Option<usize>, asked: Option<usize>) -> Budget {
+        let ceiling = match (asked, cap) {
+            (Some(asked), Some(cap)) => Some(asked.min(cap)),
+            (asked, cap) => asked.or(cap),
+        };
+        let Some(total) = ceiling.map(|n| n.max(1)) else {
+            return Budget { bulk: workers.max(1), total: usize::MAX };
+        };
+        let reserved = if total == 1 { 0 } else { total.div_ceil(8) };
+        Budget { bulk: workers.clamp(1, total - reserved), total }
+    }
+}
+
+fn parse_concurrency(value: Option<&str>) -> Option<usize> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    match value.parse::<usize>() {
+        Ok(n @ 1..=64) => Some(n),
+        _ => {
+            tracing::warn!(
+                value,
+                "LARP_DRIVER_CONCURRENCY: expected a number from 1 to 64, using the default"
+            );
+            None
+        }
+    }
+}
+
+static BUDGET: OnceLock<Budget> = OnceLock::new();
+
+/// Configures the admission gate for `workers` pipeline workers and optional
+/// hardware ceiling `cap` (8 on native non-RDNA4 AMD; RAM-scaled on Intel Arc).
+pub(super) fn configure(workers: usize, cap: Option<usize>) {
+    let asked = parse_concurrency(std::env::var("LARP_DRIVER_CONCURRENCY").ok().as_deref());
+    let budget = *BUDGET.get_or_init(|| Budget::new(workers, cap, asked));
+    tracing::info!(
+        bulk = budget.bulk,
+        total = (budget.total != usize::MAX).then_some(budget.total),
+        "pipelines: creations in the driver at once (LARP_DRIVER_CONCURRENCY)"
+    );
+}
+
+struct Entry {
+    ticket: u64,
+    key: usize,
+    demanded: bool,
+    admitted: bool,
+}
+
+struct Entries {
+    next: u64,
+    list: Vec<Entry>,
+}
+
+impl Entries {
+    fn admissible(&self, ticket: u64, budget: Budget, yields: bool) -> bool {
+        let count = |f: fn(&Entry) -> bool| self.list.iter().filter(|e| f(e)).count();
+        if count(|e| e.admitted) >= budget.total {
+            return false;
+        }
+        if self.list.iter().any(|e| e.ticket == ticket && e.demanded) {
+            return true;
+        }
+        count(|e| e.admitted && !e.demanded) < budget.bulk
+            && count(|e| !e.admitted && e.demanded) == 0
+            && !(yields && count(|e| e.admitted && e.demanded) > 0)
+    }
+}
+
+struct Gate {
+    entries: Mutex<Entries>,
+    changed: Condvar,
+}
+
+impl Gate {
+    const fn new() -> Gate {
+        Gate {
+            entries: Mutex::new(Entries { next: 0, list: Vec::new() }),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Entries> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn admit(&self, demand: Demand, budget: Budget, yields: impl Fn() -> bool) -> Admitted<'_> {
+        let mut entries = self.lock();
+        let ticket = entries.next;
+        entries.next += 1;
+        entries.list.push(Entry {
+            ticket,
+            key: demand.key(),
+            demanded: demand.asked(),
+            admitted: false,
+        });
+        let mut began = None;
+        while !entries.admissible(ticket, budget, yields()) {
+            began.get_or_insert_with(Instant::now);
+            entries = self.changed.wait(entries).unwrap_or_else(|e| e.into_inner());
+        }
+        let mut demanded = false;
+        if let Some(entry) = entries.list.iter_mut().find(|e| e.ticket == ticket) {
+            entry.admitted = true;
+            demanded = entry.demanded;
+        }
+        drop(entries);
+        if let Some(began) = began {
+            if demanded {
+                self.changed.notify_all();
+            }
+            let [waits, us] = &WAITS[usize::from(demanded)];
+            waits.fetch_add(1, Ordering::Relaxed);
+            us.fetch_add(u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        }
+        Admitted { gate: self, ticket }
+    }
+
+    fn promote(&self, key: usize) {
+        let mut changed = false;
+        for entry in self.lock().list.iter_mut().filter(|e| e.key == key && !e.demanded) {
+            entry.demanded = true;
+            changed = true;
+        }
+        if changed {
+            self.changed.notify_all();
+        }
+    }
+
+    fn remove(&self, gone: impl Fn(&Entry) -> bool) {
+        self.lock().list.retain(|e| !gone(e));
+        self.changed.notify_all();
+    }
+}
+
+#[must_use]
+pub(crate) struct Admitted<'a> {
+    gate: &'a Gate,
+    ticket: u64,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        self.gate.remove(|e| e.ticket == self.ticket);
+    }
+}
+
+static GATE: Gate = Gate::new();
+static WAITS: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
+
+/// Count and total ms of gate waits (`demanded = false` for bulk, `true` for foreground).
+#[allow(dead_code)]
+pub(super) fn gate_waits(demanded: bool) -> (u64, u64) {
+    let [waits, us] = &WAITS[usize::from(demanded)];
+    (waits.load(Ordering::Relaxed), us.load(Ordering::Relaxed) / 1_000)
+}
+
+/// Waits for a driver compilation slot; drop immediately after `Create*PipelineState`.
+pub(crate) fn admit(demand: Demand) -> Admitted<'static> {
+    let budget = BUDGET.get().copied().unwrap_or(Budget::UNLIMITED);
+    GATE.admit(demand, budget, || !super::make::bulk_building())
+}
+
+/// Promotes a waiting/in-flight bulk creation to demanded when a draw asks for it.
+pub(super) fn promote(demand: Demand) {
+    GATE.promote(demand.key());
+}
+
+/// Releases a slot whose worker thread crashed inside the driver compiler (`make::lost`).
+pub(super) fn abandon(demand: Demand) {
+    GATE.remove(|e| e.key == demand.key());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NO_ASK: u64 = u64::MAX;
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(20), "timed out: {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    fn counts(gate: &Gate) -> (usize, usize) {
+        let entries = gate.lock();
+        let admitted = entries.list.iter().filter(|e| e.admitted).count();
+        (admitted, entries.list.len() - admitted)
+    }
 
     #[test]
     fn policy_and_module_matching_respect_vendor_and_env() {
@@ -338,5 +562,44 @@ mod tests {
         assert!(is_target_module(r"C:\Windows\System32\amdxc64.dll", Policy::All));
         assert!(is_named_d3d_bg("D3D Background Thread"));
         assert!(!is_named_d3d_bg("larp-d3d-bg-idle"));
+    }
+
+    #[test]
+    fn admission_budget_reserves_demand_slot_under_amd_cap_and_override() {
+        let b = |bulk, total| Budget { bulk, total };
+        assert_eq!(Budget::new(14, None, None), b(14, usize::MAX));
+        assert_eq!(Budget::new(8, Some(8), None), b(7, 8));
+        assert_eq!(Budget::new(4, Some(8), None), b(4, 8));
+        assert_eq!(Budget::new(14, None, Some(12)), b(10, 12));
+        assert_eq!(Budget::new(16, Some(8), Some(32)), b(7, 8));
+        assert_eq!(Budget::new(8, None, Some(1)), b(1, 1));
+        assert_eq!(parse_concurrency(None), None);
+        assert_eq!(parse_concurrency(Some("0")), None);
+        assert_eq!(parse_concurrency(Some("65")), None);
+        assert_eq!(parse_concurrency(Some("12")), Some(12));
+    }
+
+    #[test]
+    fn demanded_creation_preempts_bulk_promotes_and_releases_on_abandon() {
+        let gate = Gate::new();
+        let budget = Budget { bulk: 1, total: 2 };
+        let [held, waiting] = [const { AtomicU64::new(NO_ASK) }; 2];
+        std::thread::scope(|s| {
+            let _slot = gate.admit(Demand(&held), budget, || false);
+            let made = s.spawn(|| drop(gate.admit(Demand(&waiting), budget, || false)));
+            wait_until("bulk waits", || counts(&gate) == (1, 1));
+            waiting.store(3, Ordering::Relaxed);
+            gate.promote(Demand(&waiting).key());
+            made.join().unwrap();
+        });
+        assert_eq!(counts(&gate), (0, 0));
+
+        // Crashed thread releases slot on abandon.
+        let crashed = AtomicU64::new(NO_ASK);
+        let next = AtomicU64::new(NO_ASK);
+        std::mem::forget(gate.admit(Demand(&crashed), Budget { bulk: 1, total: 1 }, || false));
+        gate.remove(|e| e.key == Demand(&crashed).key());
+        drop(gate.admit(Demand(&next), Budget { bulk: 1, total: 1 }, || false));
+        assert_eq!(counts(&gate), (0, 0));
     }
 }
