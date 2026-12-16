@@ -1,6 +1,9 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
+//! Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+//! (Native pixel replacement quad-mask variant loading and dispatch: `native_quad`, `quad_variant`.)
+//!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
@@ -47,7 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
 use larp_shader::emit::{
     HostShader, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, SLOT_TABLES_PS,
-    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, UserData,
+    StaticSampler, USER_DATA_SPACE, USER_GROUP_BASE, USER_QUAD_MASK, UserData,
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
@@ -185,6 +188,18 @@ struct File {
     /// W8B-6 (`02-larpcity #6591`): compiled with `LARP_COMMITTED_GUARD` (`intel/`),
     /// selected on native Windows Intel Arc (or `LARP_COMMITTED_GUARD=1`).
     intel: Option<Box<File>>,
+    /// W9B-7 (`52-larp-on-arc`): Intel Arc-only low-scratch compute shader from `intel/`
+    /// with no NVIDIA/AMD base file; never selected when `!is_intel()`.
+    intel_only: bool,
+    /// W9B-7 (`52-larp-on-arc`): Intel Arc Battlemage 32-lane guarded RT copy (`battlemage/`),
+    /// strictly gated to Intel Battlemage (`0` NVIDIA/AMD change).
+    battlemage: Option<Box<File>>,
+    /// V3-5.1: compiled with `-DLARP_INDIRECTION_TABLE=1` (`indirection/`), resolving
+    /// virtual title view slots through `ResourceDescriptorHeap[INDIRECTION_SLOT]`.
+    indirection: Option<Box<File>>,
+    /// W9B-6 (Larp-Lite `bf51c70f`): pixel replacement quad-mask variant (`.quad.dxil`),
+    /// its PSV0 bindings, and the `USER_QUAD_MASK` user-data dword index.
+    quad: Option<Box<(Vec<u8>, Vec<Binding>, u32)>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in distant shadow history (`LARP_SHADOW_HISTORY`).
     shadow_history: Option<Box<File>>,
     /// W8B-4 (Mangrove `origin/vir`): opt-in blue-noise shuffle (`LARP_RT_NOISE_SHUFFLE=1`).
@@ -197,8 +212,12 @@ struct File {
 const AT_6_9: &str = "6_9";
 /// The folder of containers compiled at shader model 6.10.
 const AT_6_10: &str = "6_10";
-/// W8B-6: Intel Arc Windows guarded ray-query + unshared/arcvi variants.
+/// W8B-6 / W9B-7: Intel Arc Windows guarded ray-query & Intel-only low-scratch compute variants.
 const INTEL_DIR: &str = "intel";
+/// W9B-7: Intel Arc Battlemage 32-lane guarded RT variants (`52-larp-on-arc`).
+const BATTLEMAGE_DIR: &str = "battlemage";
+/// V3-5.1: `IndirectionTable`-enabled replacement variants (`LARP_INDIRECTION_TABLE=1`).
+const INDIRECTION_DIR: &str = "indirection";
 /// W8B-4: opt-in blue-noise decorrelation (`LARP_RT_NOISE_SHUFFLE=1`).
 const NOISE_SHUFFLE_DIR: &str = "noise-shuffle";
 /// W8B-4: opt-in exact Wave64 XOR-tree tile reduction (`LARP_TILE_64=1`).
@@ -266,6 +285,129 @@ fn committed_guard() -> bool {
     committed_guard_for(env.as_deref(), crate::host::is_intel_windows())
 }
 
+/// W9B-7 (`52-larp-on-arc`): Intel Arc architecture family used strictly to dispatch
+/// Intel-only low-scratch compute (`intel/`) and Battlemage 32-lane guarded RT (`battlemage/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntelFamily {
+    Alchemist,
+    Battlemage,
+}
+
+fn intel_family_for(
+    override_val: Option<&str>,
+    is_intel: bool,
+    barycentrics: Option<bool>,
+    device_id: u32,
+) -> Option<IntelFamily> {
+    if !is_intel {
+        return None;
+    }
+    match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("alchemist" | "a") => return Some(IntelFamily::Alchemist),
+        Some("battlemage" | "b") => return Some(IntelFamily::Battlemage),
+        _ => {}
+    }
+    if let Some(bary) = barycentrics {
+        return Some(if bary { IntelFamily::Battlemage } else { IntelFamily::Alchemist });
+    }
+    Some(if (0xE200..=0xE2FF).contains(&device_id) {
+        IntelFamily::Battlemage
+    } else {
+        IntelFamily::Alchemist
+    })
+}
+
+fn intel_vendor() -> bool {
+    !NO_HOST.load(Relaxed) && crate::host::is_intel_vendor()
+}
+
+fn intel_family() -> Option<IntelFamily> {
+    if !intel_vendor() {
+        return None;
+    }
+    let override_val = std::env::var("LARP_INTEL_FAMILY").ok();
+    let bary = crate::host::initialized(crate::host::host_cell())
+        .and_then(|h| crate::host::barycentrics_supported(&h.device));
+    intel_family_for(override_val.as_deref(), true, bary, crate::vendor::device())
+}
+
+fn intel_low_scratch_for(override_val: Option<&str>, is_intel: bool) -> bool {
+    if !is_intel {
+        return false;
+    }
+    !override_val
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// W9B-7: strictly gated to Intel GPUs (`0` NVIDIA/AMD change); `LARP_INTEL_LOW_SCRATCH=0` opts out.
+fn intel_low_scratch() -> bool {
+    let env = std::env::var("LARP_INTEL_LOW_SCRATCH").ok();
+    intel_low_scratch_for(env.as_deref(), intel_vendor())
+}
+
+fn battlemage_copies_for(override_val: Option<&str>, family: Option<IntelFamily>) -> bool {
+    if family != Some(IntelFamily::Battlemage) {
+        return false;
+    }
+    !override_val
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// W9B-7: Battlemage 32-lane guarded RT copies (`battlemage/`), strictly gated to Intel Battlemage.
+fn battlemage_copies() -> bool {
+    let env = std::env::var("LARP_BATTLEMAGE_RT_COPIES").ok();
+    battlemage_copies_for(env.as_deref(), intel_family())
+}
+
+/// W9B-5 (`37-legend d3822531`, G20): extended local-shadow tile classifier (`2620618869072a85`),
+/// default ON; `LARP_SHADOW_CLASSIFIER_EXT=0` falls back to the translated two-pass classifier.
+const LOCAL_CLASSIFIER: &str = "2620618869072a85";
+
+fn extended_classifier_for(val: Option<&str>) -> bool {
+    !val.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn extended_classifier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| extended_classifier_for(std::env::var("LARP_SHADOW_CLASSIFIER_EXT").ok().as_deref()))
+}
+
+fn skip_shadow_classifier_for(hash: &str, stage: &str, extended: bool) -> bool {
+    stage == "compute" && hash.eq_ignore_ascii_case(LOCAL_CLASSIFIER) && !extended
+}
+
+fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
+    skip_shadow_classifier_for(hash, stage, extended_classifier())
+}
+
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+/// W9B-6: `LARP_NATIVE_QUAD` (default ON; `=0`: drawn whole), read once: replaced pixel
+/// programs' draws with a quad sample mask run their `.quad.dxil` variant ([`quad_variant`]).
+fn native_quad_for(val: Option<&str>) -> bool {
+    !val.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+pub(crate) fn native_quad() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = native_quad_for(std::env::var("LARP_NATIVE_QUAD").ok().as_deref());
+        let variants = FOLDER
+            .get()
+            .and_then(|f| f.as_ref().ok())
+            .map_or(0, |f| f.values().filter(|f| f.quad.is_some()).count());
+        tracing::info!(
+            on,
+            variants,
+            "shader replacements: replaced pixel programs' draws with a quad sample mask run their quad mask variant (LARP_NATIVE_QUAD)"
+        );
+        on
+    })
+}
+
 /// W8B-4: `LARP_SHADOW_HISTORY` (`careful`/`1` -> `shadow-history`, `strong`/`2` -> `shadow-history-strong`).
 fn shadow_history_folder_of(val: Option<&str>) -> Option<&'static str> {
     let word = val?.trim().trim_matches('"').trim().to_ascii_lowercase();
@@ -305,12 +447,36 @@ fn tile64_enabled() -> bool {
     *ON.get_or_init(|| tile64_enabled_for(std::env::var("LARP_TILE_64").ok().as_deref()))
 }
 
-/// Selects the active variant of `file`: Intel Arc Windows (`intel/`), or active opt-in
-/// W8B-4 variant (`shadow-history*`, `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`)
-/// on 2M-slot heaps, then SM 6.10 (`6_10/` Triangle Position Fetch), then SM 6.9 (`6_9/`), else base (SM 6.6).
+/// Selects the active variant of `file`: rejects `intel_only` files on non-Intel GPUs
+/// (`0` NVIDIA/AMD change), selects Battlemage (`battlemage/`) or Intel (`intel/`) on Intel,
+/// V3-5.1 `indirection/` when `LARP_INDIRECTION_TABLE=1`, or active opt-in W8B-4 variants
+/// (`shadow-history*`, `noise-shuffle`, `tile64`), then wide-heap (`heap-2097152/`) on
+/// 2M-slot heaps, then SM 6.10 (`6_10/`), then SM 6.9 (`6_9/`), else base (SM 6.6).
 fn select_variant(file: &File) -> Option<&File> {
-    let overlay = if committed_guard() {
-        file.intel.as_deref().unwrap_or(file)
+    if file.intel_only && !intel_low_scratch() {
+        return None;
+    }
+    let indirection_on = larp_shader::emit::indirection_table_enabled();
+    let overlay = if battlemage_copies()
+        && let Some(bmg) = file.battlemage.as_deref()
+    {
+        if indirection_on && let Some(ind) = bmg.indirection.as_deref() {
+            ind
+        } else {
+            bmg
+        }
+    } else if committed_guard()
+        && let Some(intel) = file.intel.as_deref()
+    {
+        if indirection_on && let Some(ind) = intel.indirection.as_deref() {
+            ind
+        } else {
+            intel
+        }
+    } else if indirection_on
+        && let Some(ind) = file.indirection.as_deref()
+    {
+        ind
     } else if shadow_history_folder().is_some()
         && let Some(sh) = file.shadow_history.as_deref()
     {
@@ -356,7 +522,11 @@ fn file(hash: ReplacementHash, stage: &str) -> Option<&'static File> {
 /// `space0` samplers during translation so `shader_replace::apply` accepts them
 /// (and fall back cleanly to a bespoke root signature).
 pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
-    if FOLDER.get().and_then(|f| f.as_ref().ok()).is_none() {
+    if FOLDER.get().and_then(|f| f.as_ref().ok()).is_none()
+        || skipped_by_filter(hash)
+        || skip_gated_mesh_foliage(hash, stage)
+        || skip_shadow_classifier(hash, stage)
+    {
         return false;
     }
     ReplacementHash::parse(hash)
@@ -423,7 +593,12 @@ pub(crate) fn dxr12_ser_supported() -> bool {
 /// (`dxil` bytes + `.views` + `.interface`) so editing one replacement shader
 /// invalidates only the pipelines that actually reference it.
 pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
-    if switched_off() || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none() {
+    if switched_off()
+        || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none()
+        || skipped_by_filter(hash)
+        || skip_gated_mesh_foliage(hash, stage)
+        || skip_shadow_classifier(hash, stage)
+    {
         return *blake3::hash(b"entry-replace:none").as_bytes();
     }
     let Some(f) = ReplacementHash::parse(hash).and_then(|h| file(h, stage)) else {
@@ -452,6 +627,14 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
     } else {
         h.update(&[0]);
     }
+    if let Some(q) = f.quad.as_deref().filter(|_| native_quad()) {
+        h.update(&[1]);
+        h.update(&q.2.to_le_bytes());
+        h.update(&(q.0.len() as u64).to_le_bytes());
+        h.update(&q.0);
+    } else {
+        h.update(&[0]);
+    }
     *h.finalize().as_bytes()
 }
 
@@ -471,7 +654,14 @@ pub(crate) fn identity() -> [u8; 32] {
 
 fn folder_identity(dir: &Path) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"shader-replace-v1");
+    hash.update(b"shader-replace-v2");
+    hash.update(&[
+        u8::from(extended_classifier()),
+        u8::from(native_quad()),
+        u8::from(larp_shader::emit::indirection_table_enabled()),
+        u8::from(intel_low_scratch()),
+        u8::from(battlemage_copies()),
+    ]);
     let mut subdirs: Vec<String> = vec![
         String::new(),
         AT_6_9.to_owned(),
@@ -479,8 +669,18 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "heap-2097152".to_owned(),
         "heap-2097152/6_9".to_owned(),
         "heap-2097152/6_10".to_owned(),
+        INDIRECTION_DIR.to_owned(),
+        format!("{INDIRECTION_DIR}/heap-2097152"),
+        format!("{INDIRECTION_DIR}/{AT_6_10}"),
+        format!("{INDIRECTION_DIR}/heap-2097152/{AT_6_10}"),
         INTEL_DIR.to_owned(),
         format!("{INTEL_DIR}/heap-2097152"),
+        format!("{INTEL_DIR}/{INDIRECTION_DIR}"),
+        format!("{INTEL_DIR}/{INDIRECTION_DIR}/heap-2097152"),
+        BATTLEMAGE_DIR.to_owned(),
+        format!("{BATTLEMAGE_DIR}/heap-2097152"),
+        format!("{BATTLEMAGE_DIR}/{INDIRECTION_DIR}"),
+        format!("{BATTLEMAGE_DIR}/{INDIRECTION_DIR}/heap-2097152"),
     ];
     if let Some(sh) = shadow_history_folder() {
         subdirs.push(sh.to_owned());
@@ -561,10 +761,16 @@ fn files() -> &'static Replacements {
 
 /// Active replacements that cannot be used with the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
+    let intel_on = intel_low_scratch();
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+        .map_or(0, |files| {
+            files
+                .values()
+                .filter(|file| (!file.intel_only || intel_on) && file.wide.is_none())
+                .count()
+        })
 }
 
 /// Candidate default `shader-replace` folders for an executable living in `at`.
@@ -637,6 +843,27 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    // W9B-6 (Larp-Lite bf51c70f): generated quad-mask sidecars (`.quad`, `.quad.hlsl`, `.quad.dxil`)
+    // are attached to their parent pixel replacement below rather than loaded as standalone entries.
+    let mut quad_dwords: HashMap<ReplacementKey, u32> = HashMap::new();
+    let paths: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.ends_with(".quad.hlsl") || name.ends_with(".quad.dxil") {
+                return false;
+            }
+            if let Some((hash, stage, _)) = key(name, ".quad") {
+                if let Ok(text) = std::fs::read_to_string(p)
+                    && let Ok(dword) = text.trim().parse::<u32>()
+                {
+                    quad_dwords.insert((hash, stage), dword);
+                }
+                return false;
+            }
+            true
+        })
+        .collect();
     // `<hash>.<stage>.hdr.dxil`: native HDR tone-mapping replacement (`crate::tonemap`),
     // superseding the plain `.dxil` only when HDR tone mapping is asked for at startup.
     let tonemap = crate::tonemap::wanted();
@@ -782,18 +1009,47 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             }
         }
     };
+    let attach_quad = |target: &mut File, quad_dir: &Path, key: ReplacementKey, refused: &mut u64| {
+        let Some(&dword) = quad_dwords.get(&key) else {
+            return;
+        };
+        let qpath = quad_dir.join(format!("{}.{}.quad.dxil", key.0, key.1));
+        if !qpath.is_file() {
+            return;
+        }
+        match load(&qpath) {
+            Ok((_, q)) => {
+                target.quad = Some(Box::new((q.bytes, q.bindings, dword)));
+            }
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(
+                    file = %qpath.display(),
+                    "shader replacement's quad mask variant refused: {why}; its draws with a quad sample mask are drawn whole"
+                );
+            }
+        }
+    };
     let dir_6_9 = dir.join(AT_6_9);
     let dir_6_10 = dir.join(AT_6_10);
     let wide_dir = dir.join("heap-2097152");
     let wide_6_9 = wide_dir.join(AT_6_9);
     let wide_6_10 = wide_dir.join(AT_6_10);
+    let ind_dir = dir.join(INDIRECTION_DIR);
+    let ind_wide_dir = ind_dir.join("heap-2097152");
+    let ind_6_10 = ind_dir.join(AT_6_10);
+    let ind_wide_6_10 = ind_wide_dir.join(AT_6_10);
     let intel_dir = dir.join(INTEL_DIR);
+    let intel_ind_dir = intel_dir.join(INDIRECTION_DIR);
+    let bmg_dir = dir.join(BATTLEMAGE_DIR);
+    let bmg_ind_dir = bmg_dir.join(INDIRECTION_DIR);
     let sh_dir = shadow_history_folder().map(|s| dir.join(s));
     let ns_dir = noise_shuffle_enabled().then(|| dir.join(NOISE_SHUFFLE_DIR));
     let t64_dir = tile64_enabled().then(|| dir.join(TILE64_DIR));
-    for file in files.values_mut() {
+    for (&k, file) in &mut files {
         attach_model(file, &dir_6_9, "6.9", false, &mut refused);
         attach_model(file, &dir_6_10, "6.10", true, &mut refused);
+        attach_quad(file, dir, k, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
         if path.is_file() {
             match load(&path) {
@@ -804,6 +1060,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     wide.keep_translation_views = file.keep_translation_views;
                     attach_model(&mut wide, &wide_6_9, "6.9", false, &mut refused);
                     attach_model(&mut wide, &wide_6_10, "6.10", true, &mut refused);
+                    attach_quad(&mut wide, &wide_dir, k, &mut refused);
                     file.wide = Some(Box::new(wide));
                 }
                 Err(why) => {
@@ -812,7 +1069,24 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 }
             }
         }
-        file.intel = load_overlay(file, &intel_dir, "Intel", &mut refused);
+        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.10, and quad sub-variants.
+        if let Some(mut ind) = load_overlay(file, &ind_dir, "indirection", &mut refused) {
+            attach_model(&mut ind, &ind_6_10, "6.10 indirection", true, &mut refused);
+            attach_quad(&mut ind, &ind_dir, k, &mut refused);
+            if let Some(w) = ind.wide.as_deref_mut() {
+                attach_model(w, &ind_wide_6_10, "6.10 indirection wide", true, &mut refused);
+                attach_quad(w, &ind_wide_dir, k, &mut refused);
+            }
+            file.indirection = Some(ind);
+        }
+        if let Some(mut intel) = load_overlay(file, &intel_dir, "Intel", &mut refused) {
+            intel.indirection = load_overlay(&intel, &intel_ind_dir, "Intel indirection", &mut refused);
+            file.intel = Some(intel);
+        }
+        if let Some(mut bmg) = load_overlay(file, &bmg_dir, "Battlemage", &mut refused) {
+            bmg.indirection = load_overlay(&bmg, &bmg_ind_dir, "Battlemage indirection", &mut refused);
+            file.battlemage = Some(bmg);
+        }
         if let Some(ref d) = sh_dir {
             file.shadow_history = load_overlay(file, d, "shadow-history", &mut refused);
         }
@@ -821,6 +1095,51 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         }
         if let Some(ref d) = t64_dir {
             file.tile64 = load_overlay(file, d, "tile64", &mut refused);
+        }
+    }
+    // W9B-7 (`52-larp-on-arc`): Intel Arc-only low-scratch compute shaders under `intel/`
+    // (no NVIDIA/AMD base file). Loaded with `intel_only = true` so `select_variant()`
+    // strictly ignores them on NVIDIA/AMD (`0` NVIDIA/AMD change).
+    if let Ok(intel_entries) = std::fs::read_dir(&intel_dir) {
+        let mut intel_paths: Vec<PathBuf> = intel_entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dxil")))
+            .collect();
+        intel_paths.sort();
+        let intel_wide_dir = intel_dir.join("heap-2097152");
+        for ipath in intel_paths {
+            let name = ipath.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            let Some((h, stage, _)) = key(name, ".dxil") else {
+                continue;
+            };
+            let k = (h, stage);
+            if files.contains_key(&k) {
+                continue;
+            }
+            match load(&ipath) {
+                Ok((_, mut f)) => {
+                    f.intel_only = true;
+                    let wpath = intel_wide_dir.join(name);
+                    if wpath.is_file() {
+                        match load(&wpath) {
+                            Ok((_, mut w)) => {
+                                w.intel_only = true;
+                                f.wide = Some(Box::new(w));
+                            }
+                            Err(why) => {
+                                refused += 1;
+                                tracing::warn!(file = %wpath.display(), "Intel wide shader replacement refused: {why}");
+                            }
+                        }
+                    }
+                    files.insert(k, f);
+                }
+                Err(why) => {
+                    refused += 1;
+                    tracing::warn!(file = %ipath.display(), "Intel-only shader replacement refused: {why}");
+                }
+            }
         }
     }
     REFUSED.fetch_add(refused, Relaxed);
@@ -965,7 +1284,10 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
 /// refused.
 fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let Some((hash, stage, kind)) = key(name, ".hdr.dxil").or_else(|| key(name, ".dxil")) else {
+    let Some((hash, stage, kind)) = key(name, ".hdr.dxil")
+        .or_else(|| key(name, ".quad.dxil"))
+        .or_else(|| key(name, ".dxil"))
+    else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
@@ -1002,6 +1324,10 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         at_6_9: None,
         at_6_10: None,
         intel: None,
+        intel_only: false,
+        battlemage: None,
+        indirection: None,
+        quad: None,
         shadow_history: None,
         noise_shuffle: None,
         tile64: None,
@@ -1285,28 +1611,12 @@ fn skip_gated_mesh_foliage(hash: &str, stage: &str) -> bool {
         && !mesh_foliage_enabled()
 }
 
-/// V3-5.1 Gotcha 3: these 5 RT compute replacements index `ResourceDescriptorHeap[virt]`
-/// directly without passing through `IndirectionTable`; when `LARP_INDIRECTION_TABLE=1`
-/// is active, skip them so the translated shaders use `indirection_table_handle()`.
-fn skip_for_indirection(hash: &str, stage: &str) -> bool {
-    stage == "compute"
-        && larp_shader::emit::indirection_table_enabled()
-        && matches!(
-            hash,
-            "002e93a6cc2aa355"
-                | "07c93bfb77fecebb"
-                | "0e64f14fae060d04"
-                | "96ccb14ef981fd85"
-                | "dbdbf36298727135"
-        )
-}
-
 /// Whether `hash` of `stage` has an active replacement file (so `Shader::translated`
 /// translates with `SLOT_TABLES` lists instead of `DirectConstant` root views).
 pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
     if skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
-        || skip_for_indirection(hash, stage)
+        || skip_shadow_classifier(hash, stage)
     {
         return false;
     }
@@ -1321,7 +1631,7 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     if skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
-        || skip_for_indirection(hash, stage)
+        || skip_shadow_classifier(hash, stage)
     {
         return None;
     }
@@ -1503,6 +1813,50 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     Some(&file.path)
 }
 
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+/// W9B-6: The quad mask variant of replaced pixel program `hash` (`host`: its interface as
+/// [`apply`] made it): the variant's code (`apps/larp/build.rs` `quad_variant`, killing pixels
+/// whose bit of `USER_QUAD_MASK` is clear, with no early depth test) in that interface with
+/// `USER_QUAD_MASK` added. Returns `Err(reason)` if `LARP_NATIVE_QUAD=0`, no replacement or
+/// `.quad.dxil` variant exists, or the variant does not fit `host`'s interface.
+pub fn quad_variant(hash: &str, stage: &str, host: &HostShader) -> Result<HostShader, String> {
+    if !native_quad() {
+        return Err("LARP_NATIVE_QUAD=0".to_owned());
+    }
+    if stage != "pixel" {
+        return Err(format!("stage {stage} has no quad mask variant"));
+    }
+    let replacement_hash = ReplacementHash::parse(hash).ok_or_else(|| "invalid program hash".to_owned())?;
+    let file = file(replacement_hash, stage).ok_or_else(|| "no replacement in use".to_owned())?;
+    let Some((bytes, bindings, dword)) = file.quad.as_deref() else {
+        return Err(format!("{} has no quad mask variant", file.path.display()));
+    };
+    if let Some(u) = host
+        .user_data
+        .iter()
+        .find(|u| u.index == *dword || u.root == RootType::Other(USER_QUAD_MASK))
+    {
+        return Err(format!(
+            "user-data dword {} is the interface's already ({:?})",
+            u.index, u.root
+        ));
+    }
+    let mut with = host.clone();
+    with.user_data
+        .push(UserData { index: *dword, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 });
+    if let Some(b) = bindings.iter().find(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))
+    }) {
+        return Err(format!(
+            "it binds {b}, which the host does not declare for it (it declares: {})",
+            interface(&with)
+        ));
+    }
+    with.dxil = bytes.clone();
+    Ok(with)
+}
+
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
@@ -1653,14 +2007,19 @@ fn bytes_in_heap_replace_enabled() -> bool {
 /// `ByteAddressBuffer` SRV loaded from `t252`.
 const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     // Hand-written high-draw-count pixel / mesh / vertex replacements:
+    0x1cd9_bc63_4417_a981, // TL_PS_PBR_MATERIAL_STANDARD (tl_pbr_lighting.hlsli, W9B+-1)
+    0x1d4d_2029_c33a_d76f, // tile bitmask overlay pixel (W9B-4)
+    0x21e7_1a82_55a2_3fba, // TL_PS_NoDir_PBR_MATERIAL_SHEEN (tl_pbr_lighting.hlsli, W9B+-1)
     0x2d0c_ace6_5bc0_5bb2, // hair pixel
     0x43e2_4028_d4a1_faef, // prop/foliage g-buffer pixel
     0x43fc_2af1_f709_20f1, // prop/foliage g-buffer pixel
     0x456f_02b5_2910_aabc, // DoF bokeh pixel
+    0x48e7_4d16_cbfa_45e3, // TL_PS_NoDir_PBR_MATERIAL_STANDARD (tl_pbr_lighting.hlsli, W9B+-1)
     0x5bd9_5fde_c765_c0d6, // ped mesh (ped_mesh_common.hlsli)
     0x6318_f669_e4f1_7d65, // pixel
     0x64ea_0f34_28db_6a24, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
     0x6539_386a_badf_88c7, // prop/foliage g-buffer pixel (prop_foliage_gbuffer.hlsli)
+    0x78a7_a69c_077e_cfdc, // TL_PS_PBR_MATERIAL_SHEEN (tl_pbr_lighting.hlsli, W9B+-1)
     0x89a6_2261_7919_c92a, // foliage mesh (foliage_mesh_common.hlsli)
     0xa6a6_702e_5c2a_8ba9, // grass mesh
     0xadc5_c689_b055_2cc2, // foliage mesh (foliage_mesh_common.hlsli)
@@ -1671,11 +2030,19 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0xe732_a8b4_bea4_c0dd, // DoF vertex
     0xf841_ad74_ec6e_7367, // ped mesh (ped_mesh_common.hlsli)
     // Verified compute replacements (`bc_table_abi.hlsli` + hand-written `open_raw`):
+    0x2620_6188_6907_2a85, // extended local-shadow tile classifier (W9B-5)
     0x27ed_a70a_9b51_b1b7, // DDGI probe octahedral filter
     0x2809_db6c_31de_483d, // wave-coalesced atomic compute
     0x488b_12f5_81b3_7bfc, // disocclusion depth dilation
+    0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
+    0x6697_dff1_5287_e544, // volumetric froxel march A (volumetric_froxel_march.hlsli, W9B-5)
+    0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
     0x8dd8_d739_047f_e557, // wave-coalesced atomic compute
     0xa25e_d0e3_d4d5_21ba, // compute
+    0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (W9B-3)
+    0xdf11_dcd0_12cd_7382, // TAA resolve (W9B-4)
+    0xe71c_92f2_a86c_8760, // volumetric froxel march B (volumetric_froxel_march.hlsli, W9B-5)
+    0xe9f0_44cc_2135_ac16, // volumetric fog upsample B (volumetric_fog_upsample.hlsli, W9B-4)
     0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts
     0xfd46_5200_3220_8bed, // auto-exposure histogram
 ];
@@ -1794,35 +2161,173 @@ mod tests {
                         .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".hlsl"))
                 })
                 .unwrap_or_else(|| panic!("missing HLSL source for allowlisted {raw:016x}"));
-            let src = std::fs::read_to_string(path).expect("read HLSL");
-            let lines: Vec<&str> = src.lines().collect();
-            for (idx, line) in lines.iter().enumerate() {
-                if line.contains("ByteAddressBuffer")
-                    && !line.contains("RWByteAddressBuffer")
-                    && line.contains("ResourceDescriptorHeap[")
-                    && !line.contains("heap_bab(")
+            let mut to_check = vec![path.clone()];
+            let root_src = std::fs::read_to_string(path).expect("read HLSL");
+            for line in root_src.lines() {
+                if let Some(rest) = line.trim().strip_prefix("#include")
+                    && let Some(inc) = rest.trim().strip_prefix('"').and_then(|r| r.split('"').next())
+                    && inc != "view_heap_layout.hlsli"
                 {
-                    let start = idx.saturating_sub(5);
-                    let window = lines[start..=idx].join("\n");
-                    assert!(
-                        window.contains("HEAP_VIEW_SLOT")
-                            && (window.contains(">> 31") || window.contains("0x80000000")),
-                        "{}:{} binds ByteAddressBuffer from ResourceDescriptorHeap without unpacking bit-31 BYTES_IN_HEAP:\n{window}",
-                        path.display(),
-                        idx + 1,
-                    );
+                    let inc_path = dir.join(inc);
+                    if inc_path.is_file() {
+                        to_check.push(inc_path);
+                    }
                 }
-                if (line.contains("t_shifts.Load") || line.contains("view_shift(") || line.contains("open_raw"))
-                    && line.contains("<< 4")
-                {
-                    assert!(
-                        line.contains(">> 26"),
-                        "{}:{} unpacks BYTES_IN_HEAP raw SRV without W8D-3 bits 28..29 (`>> 26`):\n{line}",
-                        path.display(),
-                        idx + 1,
-                    );
+            }
+            for check_path in to_check {
+                let src = std::fs::read_to_string(&check_path).expect("read HLSL");
+                let lines: Vec<&str> = src.lines().collect();
+                for (idx, line) in lines.iter().enumerate() {
+                    if line.contains("ByteAddressBuffer")
+                        && !line.contains("RWByteAddressBuffer")
+                        && line.contains("ResourceDescriptorHeap[")
+                        && !line.contains("heap_bab(")
+                    {
+                        let start = idx.saturating_sub(12);
+                        let window = lines[start..=idx].join("\n");
+                        let unpacks_bit31 = window.contains("HEAP_VIEW_SLOT")
+                            && (window.contains(">> 31")
+                                || window.contains("0x80000000")
+                                || window.contains("asint(")
+                                || window.contains("< 0"));
+                        assert!(
+                            unpacks_bit31,
+                            "{}:{} binds ByteAddressBuffer from ResourceDescriptorHeap without unpacking bit-31 BYTES_IN_HEAP:\n{window}",
+                            check_path.display(),
+                            idx + 1,
+                        );
+                    }
+                    if (line.contains("t_shifts.Load")
+                        || line.contains("view_shifts.Load")
+                        || line.contains("view_shift(")
+                        || line.contains("viewShift(")
+                        || line.contains("open_raw"))
+                        && line.contains("<< 4")
+                    {
+                        assert!(
+                            line.contains(">> 26"),
+                            "{}:{} unpacks BYTES_IN_HEAP raw SRV without W8D-3 bits 28..29 (`>> 26`):\n{line}",
+                            check_path.display(),
+                            idx + 1,
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn w9b_switches_and_intel_gating_work() {
+        // W9B-5: LARP_SHADOW_CLASSIFIER_EXT defaults ON and only bypasses 2620618869072a85 compute.
+        assert!(extended_classifier_for(None));
+        assert!(extended_classifier_for(Some("1")));
+        assert!(!extended_classifier_for(Some("0")));
+        assert!(skip_shadow_classifier_for(LOCAL_CLASSIFIER, "compute", false));
+        assert!(!skip_shadow_classifier_for(LOCAL_CLASSIFIER, "compute", true));
+        assert!(!skip_shadow_classifier_for(LOCAL_CLASSIFIER, "pixel", false));
+        assert!(!skip_shadow_classifier_for("96ccb14ef981fd85", "compute", false));
+
+        // W9B-6: LARP_NATIVE_QUAD defaults ON.
+        assert!(native_quad_for(None));
+        assert!(native_quad_for(Some("1")));
+        assert!(!native_quad_for(Some("0")));
+
+        // W9B-7: Intel low-scratch and Battlemage RT copies are strictly Intel-gated (0 NVIDIA/AMD impact).
+        assert_eq!(intel_family_for(None, false, Some(true), 0xE20B), None);
+        assert_eq!(intel_family_for(Some("battlemage"), false, Some(true), 0xE20B), None);
+        assert_eq!(intel_family_for(None, true, Some(true), 0x56A0), Some(IntelFamily::Battlemage));
+        assert_eq!(intel_family_for(None, true, Some(false), 0x56A0), Some(IntelFamily::Alchemist));
+        assert_eq!(intel_family_for(Some("alchemist"), true, Some(true), 0xE20B), Some(IntelFamily::Alchemist));
+        assert_eq!(intel_family_for(None, true, None, 0xE20B), Some(IntelFamily::Battlemage));
+        assert!(!intel_low_scratch_for(None, false));
+        assert!(intel_low_scratch_for(None, true));
+        assert!(!intel_low_scratch_for(Some("0"), true));
+        assert!(!battlemage_copies_for(None, None));
+        assert!(!battlemage_copies_for(None, Some(IntelFamily::Alchemist)));
+        assert!(battlemage_copies_for(None, Some(IntelFamily::Battlemage)));
+        assert!(!battlemage_copies_for(Some("0"), Some(IntelFamily::Battlemage)));
+    }
+
+    #[test]
+    fn v351_replacements_use_resolve_virt_slot_not_raw_title_limit() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("shaders")
+            .join("replace");
+        let mut stack = vec![dir];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).expect("read shaders/replace").flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                let ext = p.extension().and_then(|e| e.to_str());
+                if !matches!(ext, Some("hlsl" | "hlsli")) {
+                    continue;
+                }
+                if p.file_name().and_then(|n| n.to_str()) == Some("view_heap_layout.hlsli") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&p).expect("read HLSL");
+                for (idx, line) in src.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or("");
+                    if code.contains("static const uint") && code.contains("= TITLE_LIMIT") {
+                        continue;
+                    }
+                    if p.file_name().and_then(|n| n.to_str()) == Some("trace_shadow_rays.hlsli")
+                        && code.contains("slot < TITLE_LIMIT")
+                    {
+                        continue;
+                    }
+                    for forbidden in ["TITLE_LIMIT", "TITLE_SLOTS_END", "VIEW_TITLE_LIMIT", "TITLE_VIEW_LIMIT"] {
+                        assert!(
+                            !code.contains(forbidden),
+                            "{}:{} still clamps virtual slot directly against {forbidden} instead of calling resolve_virt_slot():\n{line}",
+                            p.display(),
+                            idx + 1,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_shader_replace_folder_loads_with_zero_refusals() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("shader-replace");
+        if !dir.is_dir() {
+            return;
+        }
+        let before = REFUSED.load(Relaxed);
+        let loaded = read(&dir).expect("read compiled target/shader-replace");
+        let after = REFUSED.load(Relaxed);
+        assert_eq!(after - before, 0, "compiled target/shader-replace had refused files");
+        let quad_count = loaded.values().filter(|f| f.quad.is_some()).count();
+        assert_eq!(quad_count, 20, "expected all 20 pixel replacements to attach .quad.dxil");
+        let ind_count = loaded.values().filter(|f| f.indirection.is_some()).count();
+        assert!(ind_count >= 70, "expected >= 70 indirection variants, got {ind_count}");
+        let intel_only_count = loaded.values().filter(|f| f.intel_only).count();
+        assert_eq!(intel_only_count, 11, "expected 11 Intel Arc-only low-scratch compute shaders");
+        let bmg_count = loaded.values().filter(|f| f.battlemage.is_some()).count();
+        assert_eq!(bmg_count, 17, "expected 17 Battlemage guarded RT shader copies");
+        for pbr in ["48e74d16cbfa45e3", "1cd9bc634417a981", "21e71a8255a23fba", "78a7a69c077ecfdc"] {
+            let h = ReplacementHash::parse(pbr).unwrap();
+            let f = loaded.get(&(h, "pixel")).unwrap_or_else(|| panic!("missing PBR shader {pbr}"));
+            assert!(f.quad.is_some(), "PBR shader {pbr} missing .quad.dxil");
+            assert!(f.indirection.is_some(), "PBR shader {pbr} missing indirection variant");
+            assert!(
+                f.indirection.as_deref().and_then(|i| i.quad.as_ref()).is_some(),
+                "PBR shader {pbr} missing indirection .quad.dxil"
+            );
+        }
+        let cls_h = ReplacementHash::parse("2620618869072a85").unwrap();
+        let cls = loaded.get(&(cls_h, "compute")).expect("missing W9B-5 2620618869072a85");
+        assert!(cls.indirection.is_some(), "2620618869072a85 missing indirection variant");
     }
 }

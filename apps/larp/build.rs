@@ -1,6 +1,10 @@
 //! Exports the two data symbols the D3D12 loader reads to pick the Agility
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
+//! Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+//! (Native pixel replacement quad-mask variant synthesis: `quad_variant`, `expand`,
+//! `strip_comments`, and `tokens`.)
+//!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
 //! by the layer from `target/shader-replace/`, compiled. They are compiled
 //! here so that no build of the program leaves them out or behind their
@@ -125,8 +129,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
+#[allow(clippy::too_many_arguments)]
 fn compile(
     dxc: &Path,
+    include_dir: &Path,
     from: &Path,
     to: &Path,
     profile: &str,
@@ -154,6 +160,7 @@ fn compile(
         "-Qstrip_reflect",
         "-Qstrip_debug",
     ]);
+    command.arg("-I").arg(include_dir);
     if ieee_strict {
         command.arg("-Gis");
     }
@@ -186,11 +193,22 @@ fn needs_ieee_strict(profile: &str, source: &str) -> bool {
     }
     source.lines().any(|line| {
         let code = line.split("//").next().unwrap_or("");
-        code.contains("isnan(") || code.contains("precise ") || code.contains("mul_legacy")
+        code.contains("isnan(")
+            || code.contains("precise ")
+            || (code.contains("mul_legacy") && code.contains("== 0.0f"))
     })
 }
 
-fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<PathBuf>) -> bool {
+fn resolve_include(from: &Path, inc: &str, root: &Path) -> Option<PathBuf> {
+    let local = from.parent().unwrap_or_else(|| Path::new(".")).join(inc);
+    if local.is_file() {
+        return Some(local);
+    }
+    let shared = root.join(inc);
+    shared.is_file().then_some(shared)
+}
+
+fn uses_view_heap_layout(path: &Path, root: &Path, visited: &mut std::collections::HashSet<PathBuf>) -> bool {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if !visited.insert(canonical) {
         return false;
@@ -198,7 +216,6 @@ fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<Pa
     let Ok(source) = std::fs::read_to_string(path) else {
         return false;
     };
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     for line in source.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix("#include") else {
@@ -211,11 +228,52 @@ fn uses_view_heap_layout(path: &Path, visited: &mut std::collections::HashSet<Pa
         let Some((inc, _)) = rest.split_once('"') else {
             continue;
         };
-        if inc == "view_heap_layout.hlsli" || inc.ends_with("/view_heap_layout.hlsli") || inc.ends_with("\\view_heap_layout.hlsli") {
+        if inc == "view_heap_layout.hlsli"
+            || inc.ends_with("/view_heap_layout.hlsli")
+            || inc.ends_with("\\view_heap_layout.hlsli")
+        {
             return true;
         }
-        let child = parent.join(inc);
-        if child.is_file() && uses_view_heap_layout(&child, visited) {
+        if let Some(child) = resolve_include(path, inc, root)
+            && uses_view_heap_layout(&child, root, visited)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// V3-5.1: True when `path` or any recursively included header (other than
+/// `view_heap_layout.hlsli` itself) calls `resolve_virt_slot(`.
+fn uses_resolve_virt_slot(path: &Path, root: &Path, visited: &mut std::collections::HashSet<PathBuf>) -> bool {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return false;
+    }
+    if path.file_name().and_then(|n| n.to_str()) == Some("view_heap_layout.hlsli") {
+        return false;
+    }
+    let Ok(source) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    if source.contains("resolve_virt_slot(") {
+        return true;
+    }
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("#include") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some((inc, _)) = rest.split_once('"') else {
+            continue;
+        };
+        if let Some(child) = resolve_include(path, inc, root)
+            && uses_resolve_virt_slot(&child, root, visited)
+        {
             return true;
         }
     }
@@ -257,10 +315,307 @@ fn dxc_6_10(primary: &Path) -> Option<PathBuf> {
     supports_cs_6_10(primary).then(|| primary.to_path_buf())
 }
 
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+/// `RootType::Other` code of the user-data dword the host sets to 0 (`larp_shader::emit::USER_ZERO`),
+/// as a `.interface` file writes it.
+const USER_ZERO: &str = "other:266";
+
+/// A pixel replacement's quad mask variant ([`quad_variant`]).
+struct QuadVariant {
+    /// Its source, compiled into `<name>.quad.dxil`.
+    text: String,
+    /// The user-data dword it reads the quad sample mask from (`USER_QUAD_MASK`).
+    mask_dword: u32,
+}
+
+/// The quad mask variant of the pixel replacement at `path`, as the translation's
+/// (`larp_shader::emit::translate_quad_masked`): the program as it is, its includes put in and
+/// comments left out, its `main` renamed `larp_native_main` without its early depth test, and
+/// a `main` of the same signature that first kills every pixel whose bit of the mask is clear
+/// (`quad_mask.hlsli`) and then runs it. The mask is a user-data dword in a row of its own
+/// after every row the program declares or its `.interface` names; the program's user-data
+/// array is made one row longer for it, and the row read adds the dword the host sets to 0
+/// where the interface has one, as the translation's reads do. Why not, for a program that is
+/// not of that form.
+fn quad_variant(path: &Path, sources: &Path) -> Result<QuadVariant, String> {
+    let text = strip_comments(&expand(path, 0, sources)?);
+    let toks = tokens(&text);
+    let t = |i: usize| toks.get(i).map_or("", |&(a, b)| &text[a..b]);
+    // The user data: `cbuffer X : register(b0[, space0]) { <float4|uint4|int4> NAME[N] [: packoffset(c0)]; }`.
+    let cb = (0..toks.len())
+        .find(|&i| {
+            t(i) == "cbuffer"
+                && t(i + 2) == ":"
+                && t(i + 3) == "register"
+                && t(i + 4) == "("
+                && t(i + 5) == "b0"
+                && (t(i + 6) == ")" || (t(i + 6) == "," && t(i + 7) == "space0" && t(i + 8) == ")"))
+        })
+        .ok_or("no user-data constant buffer at b0 space0")?;
+    let body = (cb..toks.len()).find(|&i| t(i) == "{").ok_or("a constant buffer without a body")?;
+    let (ty, array, count_at) = (t(body + 1), t(body + 2), body + 4);
+    if !matches!(ty, "float4" | "uint4" | "int4") || t(body + 3) != "[" || t(body + 5) != "]" {
+        return Err("its user data is not one array of 4-vectors".to_owned());
+    }
+    let rows: u32 = t(count_at).trim_end_matches(['u', 'U']).parse().map_err(|_| "an array of no constant size")?;
+    let mut end = body + 6;
+    if t(end) == ":" {
+        if [t(end + 1), t(end + 2), t(end + 3), t(end + 4)] != ["packoffset", "(", "c0", ")"] {
+            return Err("its user-data array is not at c0".to_owned());
+        }
+        end += 5;
+    }
+    if t(end) != ";" || t(end + 1) != "}" {
+        return Err("its user data has more than one member".to_owned());
+    }
+    // The dwords its interface names, and the one the host sets to 0.
+    let (mut named, mut zero) = (0u32, None);
+    if let Ok(interface) = std::fs::read_to_string(path.with_extension("interface")) {
+        for line in interface.lines() {
+            let words: Vec<&str> = line.split('#').next().unwrap_or_default().split_whitespace().collect();
+            if words.first() == Some(&"user") {
+                let index: u32 = words
+                    .get(1)
+                    .and_then(|w| w.parse().ok())
+                    .ok_or("a .interface user line without an index")?;
+                named = named.max(index + 1);
+                if words.get(3) == Some(&USER_ZERO) {
+                    zero = Some(index);
+                }
+            }
+        }
+    }
+    let row = rows.max(named.div_ceil(4));
+    // `main`: its attributes, return type, parameters and return semantic.
+    let mains: Vec<usize> = (1..toks.len()).filter(|&i| t(i) == "main" && t(i + 1) == "(").collect();
+    let &[main] = mains.as_slice() else {
+        return Err(format!("{} functions named main", mains.len()));
+    };
+    let ret = t(main - 1);
+    let mut attrs = Vec::new();
+    let mut first = main - 1;
+    while first >= 1 && t(first - 1) == "]" {
+        let mut depth = 0;
+        let mut open = first - 1;
+        loop {
+            match t(open) {
+                "]" => depth += 1,
+                "[" => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 || open == 0 {
+                break;
+            }
+            open -= 1;
+        }
+        attrs.push((toks[open].0, toks[first - 1].1));
+        first = open;
+    }
+    let open = main + 1;
+    let mut close = open;
+    let mut depth = 0;
+    loop {
+        match t(close) {
+            "(" => depth += 1,
+            ")" => depth -= 1,
+            "" => return Err("main's parameters do not close".to_owned()),
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+        close += 1;
+    }
+    let brace = (close..toks.len()).find(|&i| t(i) == "{").ok_or("main without a body")?;
+    let params = &text[toks[open].1..toks[close].0];
+    let returns = text[toks[close].1..toks[brace].0].trim();
+    // The parameters' names, and where the pixel's window position is.
+    let idents = |s: &str| -> Vec<String> {
+        let s: String = {
+            let mut depth = 0;
+            s.chars()
+                .filter(|&c| {
+                    match c {
+                        '[' => depth += 1,
+                        ']' => depth -= 1,
+                        _ => return depth == 0,
+                    }
+                    false
+                })
+                .collect()
+        };
+        s.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let is_position = |sem: Option<&str>| {
+        sem.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "sv_position" | "sv_position0"))
+    };
+    let mut args = Vec::new();
+    let mut position = None;
+    for p in params.split(',').filter(|p| !p.trim().is_empty()) {
+        let (decl, sem) = match p.split_once(':') {
+            Some((d, s)) => (d, Some(s)),
+            None => (p, None),
+        };
+        let words = idents(decl);
+        let [.., ty, name] = words.as_slice() else {
+            return Err(format!("main's parameter {p:?}"));
+        };
+        args.push(name.clone());
+        if is_position(sem) {
+            position = Some(name.clone());
+            continue;
+        }
+        if position.is_some() {
+            continue;
+        }
+        // A structure of inputs: its member at SV_Position.
+        let Some(s) = (0..toks.len()).find(|&i| t(i) == "struct" && t(i + 1) == ty.as_str() && t(i + 2) == "{") else {
+            continue;
+        };
+        let end = (s..toks.len()).find(|&i| t(i) == "}").ok_or("a structure that does not close")?;
+        for member in text[toks[s + 2].1..toks[end].0].split(';') {
+            if let Some((decl, sem)) = member.split_once(':')
+                && is_position(Some(sem))
+                && let Some(m) = idents(decl).pop()
+            {
+                position = Some(format!("{name}.{m}"));
+            }
+        }
+    }
+    let position = position.ok_or("main reads no SV_Position")?;
+    // The program: its array a row longer, its early depth test and other attributes off its
+    // `main` (the others go on the new one), `main` renamed.
+    let mut edits: Vec<(usize, usize, String)> = vec![
+        (toks[count_at].0, toks[count_at].1, format!("{}", row + 1)),
+        (toks[main].0, toks[main].1, "larp_native_main".to_owned()),
+    ];
+    let mut kept = Vec::new();
+    for &(a, b) in &attrs {
+        let attr = &text[a..b];
+        if !attr.trim_start_matches('[').trim_end_matches(']').trim().eq_ignore_ascii_case("earlydepthstencil") {
+            kept.push(attr.to_owned());
+        }
+        edits.push((a, b, String::new()));
+    }
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    let mut out = text.clone();
+    for (a, b, with) in edits {
+        out.replace_range(a..b, &with);
+    }
+    let helper = sources.join("quad_mask.hlsli");
+    out.push_str(&strip_comments(&expand(&helper, 0, sources)?));
+    let base = match zero {
+        Some(z) => format!("{row}u + asuint({array}[{}u].{})", z / 4, ["x", "y", "z", "w"][(z % 4) as usize]),
+        None => format!("{row}u"),
+    };
+    let returns = if returns.is_empty() { String::new() } else { format!(" {returns}") };
+    let call = format!("larp_native_main({})", args.join(", "));
+    let call = if ret == "void" { format!("{call};") } else { format!("return {call};") };
+    out.push_str(&format!(
+        "\n{}\n{ret} main({}){returns}\n{{\n    larp_quad_kill({position}, asuint({array}[{base}].x));\n    {call}\n}}\n",
+        kept.join("\n"),
+        params.trim(),
+    ));
+    Ok(QuadVariant { text: out, mask_dword: row * 4 })
+}
+
+/// The source at `path` with each `#include "<file>"` (beside the including file or under
+/// `sources`, as dxc finds it) put in its place.
+fn expand(path: &Path, depth: usize, sources: &Path) -> Result<String, String> {
+    if depth > 16 {
+        return Err(format!("{}: includes nested past 16", path.display()));
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        match line.trim_start().strip_prefix("#include") {
+            Some(rest) => {
+                let name = rest
+                    .trim()
+                    .strip_prefix('"')
+                    .and_then(|r| r.split('"').next())
+                    .ok_or_else(|| format!("{}: an include not in quotes", path.display()))?;
+                let found = resolve_include(path, name, sources)
+                    .ok_or_else(|| format!("{}: missing include {name:?}", path.display()))?;
+                out.push_str(&expand(&found, depth + 1, sources)?);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// `text` without its comments (each `/* */` a space, each `//` to the end of its line).
+fn strip_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut from) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                out.push_str(&text[from..i]);
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                from = i;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                out.push_str(&text[from..i]);
+                out.push(' ');
+                i = text[i + 2..].find("*/").map_or(b.len(), |e| i + 2 + e + 2);
+                from = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&text[from.min(b.len())..]);
+    out
+}
+
+/// The tokens of `text` (words of letters, digits and `_`; each other character not a space),
+/// by their byte ranges.
+fn tokens(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+        } else if word(b[i]) {
+            let s = i;
+            while i < b.len() && word(b[i]) {
+                i += 1;
+            }
+            toks.push((s, i));
+        } else {
+            let n = text[i..].chars().next().map_or(1, char::len_utf8);
+            toks.push((i, i + n));
+            i += n;
+        }
+    }
+    toks
+}
+
+type CompileJob = (PathBuf, PathBuf, &'static str, Option<u32>, bool, bool, bool, &'static [&'static str]);
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
+    let sources_intel = sources.join("intel");
+    let sources_bmg = sources.join("battlemage");
     let sources_hdr = shaders.join("replace-hdr");
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
@@ -270,7 +625,7 @@ fn replacements() {
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
@@ -280,7 +635,7 @@ fn replacements() {
     let mut compiler: Option<PathBuf> = Some(primary_dxc);
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, bool, bool, bool, &'static [&'static str])> = Vec::new();
+    let mut jobs: Vec<CompileJob> = Vec::new();
     let mut expected_by_dir: std::collections::BTreeMap<PathBuf, std::collections::HashSet<String>> =
         std::collections::BTreeMap::new();
     for rel in [
@@ -288,8 +643,16 @@ fn replacements() {
         "heap-2097152",
         "6_10",
         "heap-2097152/6_10",
+        "indirection",
+        "indirection/heap-2097152",
+        "indirection/6_10",
+        "indirection/heap-2097152/6_10",
         "intel",
         "intel/heap-2097152",
+        "battlemage",
+        "battlemage/heap-2097152",
+        "battlemage/indirection",
+        "battlemage/indirection/heap-2097152",
         "shadow-history",
         "shadow-history/heap-2097152",
         "shadow-history-strong",
@@ -304,10 +667,13 @@ fn replacements() {
     }
     const NONE_DEFINES: &[&str] = &[];
     const INTEL_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD"];
+    const INDIRECTION_DEFINES: &[&str] = &["LARP_INDIRECTION_TABLE=1"];
+    const INTEL_INDIRECTION_DEFINES: &[&str] = &["LARP_COMMITTED_GUARD", "LARP_INDIRECTION_TABLE=1"];
     const SHADOW_HIST_1: &[&str] = &["LARP_SHADOW_HISTORY=1"];
     const SHADOW_HIST_2: &[&str] = &["LARP_SHADOW_HISTORY=2"];
     const NOISE_SHUFFLE_DEF: &[&str] = &["LARP_NOISE_SHUFFLE=1"];
     const TILE_64_DEF: &[&str] = &["LARP_TILE_64=1"];
+
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -337,21 +703,64 @@ fn replacements() {
         let uses_min16 = source.contains("min16");
         let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
         let enable_16bit = !uses_min16;
-        let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
+        let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
+        let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
         let file_name = format!("{name}.dxil");
-        let mut queue_variant = |base_dir: PathBuf, target_profile: &'static str, use_6_10: bool, defs: &'static [&'static str]| {
+        // W9B-6 (Larp-Lite bf51c70f): synthesize pixel quad-mask source + metadata before borrowing
+        // `expected_by_dir` inside `queue_file`.
+        let quad_job = if profile == "ps_6_6" {
+            let quad_hlsl_name = format!("{name}.quad.hlsl");
+            let quad_meta_name = format!("{name}.quad");
+            let quad_dxil_name = format!("{name}.quad.dxil");
+            let quad_hlsl = out.join(&quad_hlsl_name);
+            let quad_meta = out.join(&quad_meta_name);
+            match quad_variant(path, &sources) {
+                Ok(made) => {
+                    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+                    expected_by_dir.entry(out.clone()).or_default().insert(quad_hlsl_name);
+                    expected_by_dir.entry(out.clone()).or_default().insert(quad_meta_name);
+                    let same = std::fs::read_to_string(&quad_hlsl).is_ok_and(|t| t == made.text);
+                    if !same && let Err(e) = std::fs::write(&quad_hlsl, &made.text) {
+                        failed.push(format!("{}: {e}", quad_hlsl.display()));
+                    }
+                    let dword_str = made.mask_dword.to_string();
+                    if std::fs::read_to_string(&quad_meta).ok().as_deref() != Some(dword_str.as_str())
+                        && let Err(e) = std::fs::write(&quad_meta, &dword_str)
+                    {
+                        failed.push(format!("{}: {e}", quad_meta.display()));
+                    }
+                    let quad_mtime = modified(&quad_hlsl).max(from);
+                    Some((quad_hlsl, quad_mtime, quad_dxil_name))
+                }
+                Err(why) => {
+                    println!(
+                        "cargo:warning={name}: no quad mask variant ({why}); its draws with a quad sample mask are drawn whole"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut queue_file = |src_path: &Path,
+                              src_mtime: Option<SystemTime>,
+                              base_dir: PathBuf,
+                              out_file: &str,
+                              target_profile: &'static str,
+                              use_6_10: bool,
+                              defs: &'static [&'static str]| {
             for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
                 if wide && !uses_layout {
                     continue;
                 }
-                expected_by_dir.entry(dir.clone()).or_default().insert(file_name.clone());
+                expected_by_dir.entry(dir.clone()).or_default().insert(out_file.to_owned());
                 std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                let to = dir.join(&file_name);
-                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                let to = dir.join(out_file);
+                if modified(&to).is_some_and(|made| Some(made) >= src_mtime && Some(made) >= include) {
                     continue;
                 }
                 jobs.push((
-                    path.clone(),
+                    src_path.to_path_buf(),
                     to,
                     target_profile,
                     uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
@@ -363,45 +772,81 @@ fn replacements() {
             }
         };
         // Default SM 6.6 output (+ heap-2097152 when view_heap_layout.hlsli is used).
-        queue_variant(out.clone(), profile, false, NONE_DEFINES);
+        queue_file(path, from, out.clone(), &file_name, profile, false, NONE_DEFINES);
+        // V3-5.1: IndirectionTable variant (`indirection/`) for replacements reading virtual slots.
+        if uses_indirection {
+            queue_file(path, from, out.join("indirection"), &file_name, profile, false, INDIRECTION_DEFINES);
+        }
+        // W9B-6 (Larp-Lite bf51c70f): Native pixel replacement quad-mask variant (`.quad.dxil`).
+        if let Some((quad_hlsl, quad_mtime, quad_dxil_name)) = quad_job {
+            queue_file(&quad_hlsl, quad_mtime, out.clone(), &quad_dxil_name, profile, false, NONE_DEFINES);
+            if uses_indirection {
+                queue_file(
+                    &quad_hlsl,
+                    quad_mtime,
+                    out.join("indirection"),
+                    &quad_dxil_name,
+                    profile,
+                    false,
+                    INDIRECTION_DEFINES,
+                );
+            }
+        }
         // W8B-6 (02-larpcity #6591): Intel Arc Windows guarded variants (`intel/`).
         if source.contains("LARP_COMMITTED_GUARD") {
-            queue_variant(out.join("intel"), profile, false, INTEL_DEFINES);
+            queue_file(path, from, out.join("intel"), &file_name, profile, false, INTEL_DEFINES);
+            if uses_indirection {
+                queue_file(
+                    path,
+                    from,
+                    out.join("intel").join("indirection"),
+                    &file_name,
+                    profile,
+                    false,
+                    INTEL_INDIRECTION_DEFINES,
+                );
+            }
         }
         // W8B-4 (Mangrove origin/vir): opt-in distant shadow history, blue-noise shuffle, and Wave64 tile variants.
         if source.contains("#include \"shadow_history.hlsli\"") {
-            queue_variant(out.join("shadow-history"), profile, false, SHADOW_HIST_1);
-            queue_variant(out.join("shadow-history-strong"), profile, false, SHADOW_HIST_2);
+            queue_file(path, from, out.join("shadow-history"), &file_name, profile, false, SHADOW_HIST_1);
+            queue_file(path, from, out.join("shadow-history-strong"), &file_name, profile, false, SHADOW_HIST_2);
         }
         if source.contains("LARP_NOISE_AT(") {
-            queue_variant(out.join("noise-shuffle"), profile, false, NOISE_SHUFFLE_DEF);
+            queue_file(path, from, out.join("noise-shuffle"), &file_name, profile, false, NOISE_SHUFFLE_DEF);
         }
         if source.contains("#include \"tile_wave.hlsli\"") {
-            queue_variant(out.join("tile64"), profile, false, TILE_64_DEF);
+            queue_file(path, from, out.join("tile64"), &file_name, profile, false, TILE_64_DEF);
         }
         // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
         if profile == "cs_6_6" && source.contains("CommittedTriangleObjectPositions") {
             if compiler_6_10.is_some() {
-                for (dir, wide) in [(out.join("6_10"), false), (out.join("heap-2097152").join("6_10"), true)] {
-                    if wide && !uses_layout {
-                        continue;
+                let mut queue_6_10 = |base_out: PathBuf, defs: &'static [&'static str]| {
+                    for (dir, wide) in [(base_out.join("6_10"), false), (base_out.join("heap-2097152").join("6_10"), true)] {
+                        if wide && !uses_layout {
+                            continue;
+                        }
+                        expected_by_dir.entry(dir.clone()).or_default().insert(file_name.clone());
+                        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                        let to = dir.join(&file_name);
+                        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                            continue;
+                        }
+                        jobs.push((
+                            path.clone(),
+                            to,
+                            "cs_6_10",
+                            uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                            true,
+                            ieee_strict,
+                            enable_16bit,
+                            defs,
+                        ));
                     }
-                    expected_by_dir.entry(dir.clone()).or_default().insert(file_name.clone());
-                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-                    let to = dir.join(&file_name);
-                    if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-                        continue;
-                    }
-                    jobs.push((
-                        path.clone(),
-                        to,
-                        "cs_6_10",
-                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                        true,
-                        ieee_strict,
-                        enable_16bit,
-                        NONE_DEFINES,
-                    ));
+                };
+                queue_6_10(out.clone(), NONE_DEFINES);
+                if uses_indirection {
+                    queue_6_10(out.join("indirection"), INDIRECTION_DEFINES);
                 }
             } else if !warned_no_6_10 {
                 warned_no_6_10 = true;
@@ -409,6 +854,112 @@ fn replacements() {
             }
         }
     }
+
+    // W9B-7 (52-larp-on-arc): Intel Arc-only low-scratch compute shaders (`shaders/replace/intel/`).
+    if let Ok(intel_entries) = std::fs::read_dir(&sources_intel) {
+        let mut intel_files: Vec<PathBuf> = intel_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        intel_files.sort();
+        for path in &intel_files {
+            let (Some(name), Some(kind)) =
+                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+            else {
+                continue;
+            };
+            if kind != "hlsl" {
+                continue;
+            }
+            let Some(profile) = profile(name) else {
+                failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
+                continue;
+            };
+            let from = modified(path);
+            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let uses_min16 = source.contains("min16");
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let enable_16bit = !uses_min16;
+            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
+            let defs = if source.contains("LARP_COMMITTED_GUARD") { INTEL_DEFINES } else { NONE_DEFINES };
+            let out_name = format!("{name}.dxil");
+            let base_dir = out.join("intel");
+            for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
+                if wide && !uses_layout {
+                    continue;
+                }
+                expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(&out_name);
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((
+                    path.clone(),
+                    to,
+                    profile,
+                    uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                    false,
+                    ieee_strict,
+                    enable_16bit,
+                    defs,
+                ));
+            }
+        }
+    }
+
+    // W9B-7 (52-larp-on-arc): Intel Arc Battlemage 32-lane guarded RT shaders (`shaders/replace/battlemage/`).
+    if let Ok(bmg_entries) = std::fs::read_dir(&sources_bmg) {
+        let mut bmg_files: Vec<PathBuf> = bmg_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        bmg_files.sort();
+        for path in &bmg_files {
+            let (Some(name), Some(kind)) =
+                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+            else {
+                continue;
+            };
+            if kind != "hlsl" {
+                continue;
+            }
+            let Some(profile) = profile(name) else {
+                failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
+                continue;
+            };
+            let from = modified(path);
+            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let uses_min16 = source.contains("min16");
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let enable_16bit = !uses_min16;
+            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
+            let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
+            let out_name = format!("{name}.dxil");
+            let mut queue_bmg = |base_dir: PathBuf, defs: &'static [&'static str]| {
+                for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
+                    if wide && !uses_layout {
+                        continue;
+                    }
+                    expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
+                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    let to = dir.join(&out_name);
+                    if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                        continue;
+                    }
+                    jobs.push((
+                        path.clone(),
+                        to,
+                        profile,
+                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                        false,
+                        ieee_strict,
+                        enable_16bit,
+                        defs,
+                    ));
+                }
+            };
+            queue_bmg(out.join("battlemage"), INTEL_DEFINES);
+            if uses_indirection {
+                queue_bmg(out.join("battlemage").join("indirection"), INTEL_INDIRECTION_DEFINES);
+            }
+        }
+    }
+
     // V2: optional RenoDX HDR tone-map replacements under shaders/replace-hdr/<16 hex>.<stage>.hdr.hlsl.
     if let Ok(hdr_entries) = std::fs::read_dir(&sources_hdr) {
         let mut hdr_files: Vec<PathBuf> = hdr_entries.flatten().map(|e| e.path()).collect();
@@ -429,7 +980,7 @@ fn replacements() {
             let uses_min16 = source.contains("min16");
             let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
             let enable_16bit = !uses_min16;
-            let uses_layout = uses_view_heap_layout(path, &mut std::collections::HashSet::new());
+            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
             let out_name = format!("{base}.hdr.dxil");
             for (dir, wide) in [(out.clone(), false), (out.join("heap-2097152"), true)] {
                 if wide && !uses_layout {
@@ -476,6 +1027,7 @@ fn replacements() {
             for _ in 0..workers {
                 let dxc_path = &dxc_path;
                 let compiler_6_10 = &compiler_6_10;
+                let sources = &sources;
                 let jobs = &jobs;
                 let next = &next;
                 let errs = &errs;
@@ -487,7 +1039,7 @@ fn replacements() {
                     } else {
                         dxc_path.as_path()
                     };
-                    if let Err(e) = compile(tool, from, to, profile, *heap_size, *ieee_strict, *enable_16bit, defines) {
+                    if let Err(e) = compile(tool, sources, from, to, profile, *heap_size, *ieee_strict, *enable_16bit, defines) {
                         errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);
                     }
                 });
