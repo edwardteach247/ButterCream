@@ -269,6 +269,56 @@ pub fn nonuniform_helper_on() -> bool {
     explicit.unwrap_or_else(host_amd)
 }
 
+/// `LARP_EARLY_DEPTH_RECOVER` (`12-funk-larp 0ea0850e`, W9D-9): strict DXIL
+/// `ForceEarlyDepthStencil` recovery for provably clean pixel shaders. Default ON; `=0` disables.
+pub fn early_depth_recover_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_EARLY_DEPTH_RECOVER").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// `LARP_SKIP_GATES` / `RAVANA_SKIP_GATES` (`46-ravana ce508937`, W9D-7a): hoist
+/// heavy pure select cones in non-pixel stages behind `if (WaveActiveAnyTrue(cond))`.
+/// Default ON; `=0` disables.
+pub fn skip_gates_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_SKIP_GATES")
+            .ok()
+            .or_else(|| std::env::var("RAVANA_SKIP_GATES").ok());
+        !matches!(v.as_deref().map(str::trim), Some("0" | "false" | "off" | "no"))
+    })
+}
+
+/// `LARP_LDS_WAVE_FENCE` / `RAVANA_LDS_WAVE_FENCE` (`46-ravana b39e2c89`, W9D-7b):
+/// emit non-syncing TGSM fences (`dx.op.barrier(80, 8)`) before intra-wave unordered
+/// LDS hazards on single-PC-wave compute shaders. Default ON; `=0` disables.
+pub fn lds_wave_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("LARP_LDS_WAVE_FENCE")
+            .ok()
+            .or_else(|| std::env::var("RAVANA_LDS_WAVE_FENCE").ok());
+        !matches!(v.as_deref().map(str::trim), Some("0" | "false" | "off" | "no"))
+    })
+}
+
+/// `LARP_SHADER_SIGNS` (`55-larp-lite bf51c70f`, W9D-10): exact backward-liveness
+/// elimination of unneeded `FMax`/`FMin` `±0.0` sign-fixup selects. Default ON; `=0` disables.
+pub fn shader_signs_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SHADER_SIGNS").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
 /// Tells the translator the host GPU's PCI vendor id, for vendor-default switches.
 pub fn set_host_vendor(id: u32) {
     HOST_VENDOR.store(id, std::sync::atomic::Ordering::Relaxed);
@@ -983,6 +1033,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     position.interp = 4;
     position.usage = 0;
     let mut s = shader::Shader::new(true);
+    s.quad_mask = true;
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();

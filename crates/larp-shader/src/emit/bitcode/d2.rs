@@ -876,8 +876,11 @@ impl Module {
                 };
                 let orig = mode;
                 // Strip fence bits for resource classes proven never written
-                // on any path reaching this barrier.
-                if !summary.has_lds_write || !cur_lds {
+                // on any path reaching this barrier. Keep pure non-syncing
+                // TGSM fences (`RAVANA_LDS_WAVE_FENCE`, `mode == BARRIER_TGSM`)
+                // whenever the module has LDS writes so intra-wave ordering
+                // fences before writes are preserved.
+                if !summary.has_lds_write || (!cur_lds && (mode & BARRIER_SYNC != 0)) {
                     mode &= !BARRIER_TGSM;
                 }
                 if (!summary.has_uav_write || !cur_uav) && !summary.has_uav_read && !summary.has_rovs {
