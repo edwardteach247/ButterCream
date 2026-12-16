@@ -363,6 +363,12 @@ fn queue() -> Option<&'static Queue> {
 pub(crate) struct Pending {
     list: Mutex<Option<Box<HostList>>>,
     launched: AtomicBool,
+    /// Highest `larp-rt-record` sequence number enqueued onto this `Pending` (`0` = none).
+    /// `launch()` waits until `RT_RECORD_DONE >= record_seq` before closing & submitting `list`.
+    record_seq: AtomicU64,
+    /// Deferred submission-time callbacks (e.g. `shown_built` `Remake` retirements)
+    /// queued by `larp-rt-record` and executed inside `launch()` right before `queue_execute`.
+    on_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
     /// by the compute `HostList` can inspect completion without creating a reference cycle.
@@ -375,6 +381,30 @@ pub(crate) struct Pending {
     abandoned: Arc<AtomicBool>,
     writes_positions: AtomicBool,
     writes_any_blas: AtomicBool,
+}
+
+impl Pending {
+    #[inline]
+    pub(super) fn note_async_record(&self, seq: u64) {
+        self.record_seq.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    pub(super) fn defer_on_launch(&self, f: impl FnOnce() + Send + 'static) {
+        self.on_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
+    fn run_on_launch(&self) {
+        let callbacks = {
+            let mut guard = self.on_launch.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        for cb in callbacks {
+            cb();
+        }
+    }
 }
 
 impl Drop for Pending {
@@ -558,6 +588,8 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
     let p = Arc::new(Pending {
         list: Mutex::new(Some(list)),
         launched: AtomicBool::new(false),
+        record_seq: AtomicU64::new(0),
+        on_launch: Mutex::new(Vec::new()),
         fence: Arc::new(AtomicU64::new(0)),
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
         abandoned: Arc::new(AtomicBool::new(false)),
@@ -709,11 +741,16 @@ fn launch(
     if p.launched.swap(true, Ordering::AcqRel) {
         return;
     }
+    let rec_seq = p.record_seq.load(Ordering::Acquire);
+    if rec_seq > 0 {
+        super::wait_async_record(rec_seq);
+    }
     let Some(list) = p.list.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         return;
     };
     list.close();
+    p.run_on_launch();
     // SAFETY: plain query on our closed list.
     if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
         guard(WRONG_QUEUE);

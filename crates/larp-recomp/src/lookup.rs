@@ -22,6 +22,11 @@ pub const FIND_KEY_IN_CHAINED_TABLES_RVA: usize = 0x007_46e0;
 pub const MURMUR3_LOOKUP_U16_RVA: usize = 0x08e_8930;
 pub const MURMUR3_LOCKED_LOOKUP_PTR_RVA: usize = 0x4f6_1f30;
 pub const LOOKUP_ENTITY_FADE_PARAMS_RVA: usize = 0x4da_33f0;
+pub const RT_SWISSTABLE_A_RVA: usize = 0x4ee_2b60;
+pub const RT_SWISSTABLE_B_RVA: usize = 0x55b_b360;
+
+const RT_SWISSTABLE_A_REHASH_RVA: usize = 0x200_ab10;
+const RT_SWISSTABLE_B_REHASH_RVA: usize = 0x200_a950;
 
 const MURMUR3_TABLE1_RVA: usize = 0x75c_7268;
 const MURMUR3_TABLE2_RVA: usize = 0x75c_72a8;
@@ -83,6 +88,22 @@ pub(crate) const MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE: &[u8] = &[
 pub(crate) const LOOKUP_ENTITY_FADE_PARAMS_PROLOGUE: &[u8] = &[
     0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x4c, 0x8b, 0x5c, 0x24, 0x58, 0x48,
     0x8b, 0x44, 0x24, 0x50,
+];
+
+/// First 26 bytes of `0x144EE2B60` (`RT_SwissTableFindOrInsertA`, called 3x per item in
+/// `0x143260DB0` `build_b` + `0x143261FD0`, zero RIP-relative bytes).
+pub(crate) const RT_SWISSTABLE_A_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x28, 0x48, 0xbe, 0xcd, 0x8c, 0x55, 0xed, 0xd7, 0xaf,
+    0x51, 0xff,
+];
+
+/// First 26 bytes of `0x1455BB360` (`RT_SwissTableFindOrInsertB`, identical layout to A
+/// with rehash helper at `+0x200a950`, zero RIP-relative bytes).
+pub(crate) const RT_SWISSTABLE_B_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x83, 0xec, 0x28, 0x48, 0xbf, 0xcd, 0x8c, 0x55, 0xed, 0xd7, 0xaf,
+    0x51, 0xff,
 ];
 
 /// Exact 61-element prime table at `DAT_1462fe8d0` (`game_scarlett_master.exe` 1.0.2.1).
@@ -966,6 +987,18 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: LOOKUP_ENTITY_FADE_PARAMS_PROLOGUE,
             replacement: recomp_lookup_entity_fade_params as *const () as usize,
         },
+        FunctionTarget {
+            name: "RT_SwissTableFindOrInsertA",
+            offset: RT_SWISSTABLE_A_RVA,
+            prologue: RT_SWISSTABLE_A_PROLOGUE,
+            replacement: recomp_rt_swisstable_find_or_insert_a as *const () as usize,
+        },
+        FunctionTarget {
+            name: "RT_SwissTableFindOrInsertB",
+            offset: RT_SWISSTABLE_B_RVA,
+            prologue: RT_SWISSTABLE_B_PROLOGUE,
+            replacement: recomp_rt_swisstable_find_or_insert_b as *const () as usize,
+        },
     ];
 
     let mut replaced = 0usize;
@@ -998,6 +1031,220 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
         }
     }
     replaced
+}
+
+// ---- `V3-2.2`: Recompiled `0x144EE2B60` & `0x1455BB360` RT SwissTable find-or-insert ----
+
+const RT_SWISS_GROUP_BYTES: usize = 0x790;
+const RT_SWISS_ENTRY_BYTES: usize = 0x78;
+const RT_SWISS_CACHE_LEN: usize = 256;
+
+#[derive(Clone, Copy)]
+struct RtSwissCacheEntry {
+    groups: usize,
+    key: u64,
+    slot: u32,
+}
+
+impl RtSwissCacheEntry {
+    const EMPTY: Self = Self { groups: 0, key: 0, slot: 0 };
+}
+
+thread_local! {
+    static RT_SWISS_CACHE: std::cell::UnsafeCell<[RtSwissCacheEntry; RT_SWISS_CACHE_LEN]> =
+        const { std::cell::UnsafeCell::new([RtSwissCacheEntry::EMPTY; RT_SWISS_CACHE_LEN]) };
+}
+
+#[inline(always)]
+fn rt_swiss_cache_idx(groups: usize, key: u64) -> usize {
+    let h = (key ^ (key >> 27) ^ ((groups as u64) >> 4)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h >> 56) as usize) & (RT_SWISS_CACHE_LEN - 1)
+}
+
+#[inline(always)]
+fn rt_swiss_fmix64(mut k: u64) -> u64 {
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    k ^= k >> 33;
+    k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    k ^= k >> 33;
+    k
+}
+
+#[inline(always)]
+unsafe fn rt_swiss_write_out(out: *mut u8, groups: *mut u8, total_slots: u32, slot: u32, inserted: u8) -> *mut u8 {
+    unsafe {
+        (out as *mut *mut u8).write(groups);
+        (out.add(8) as *mut u32).write(total_slots);
+        (out.add(12) as *mut u32).write(slot);
+        out.add(16).write(inserted);
+    }
+    groups
+}
+
+/// Bit-exact Rust recompilation of `0x144EE2B60` and `0x1455BB360` (`phase 78` `0x143260DB0`
+/// Loops 1–3 & `0x143261FD0` SwissTable find-or-insert), fronted by a 256-entry direct-mapped
+/// mutation-safe TLS hit cache (re-validates live `groups`, `tag < 0x80`, and `entry.key == key`).
+#[inline]
+unsafe fn rt_swisstable_find_or_insert_impl(
+    table: *mut u8,
+    out: *mut u8,
+    key_ptr: *const u64,
+    rehash_fn: unsafe extern "win64" fn(*mut u8, u32),
+) -> *mut u8 {
+    unsafe {
+        let key = key_ptr.read();
+        // Fast mutation-safe TLS cache hit probe (eliminates fmix64 + SIMD tag scan on
+        // repeated lookups across `0x143260DB0`'s 3 loops over `items_634c`).
+        let group_count = (table as *const u32).read();
+        if group_count != 0 {
+            let groups = (table.add(8) as *const *mut u8).read();
+            let total_slots = group_count << 4;
+            let cidx = rt_swiss_cache_idx(groups as usize, key);
+            let hit = RT_SWISS_CACHE.with(|cell| {
+                let ce = (&*cell.get())[cidx];
+                if ce.groups == groups as usize && ce.key == key && ce.slot < total_slots {
+                    let g = (ce.slot >> 4) as usize;
+                    let lane = (ce.slot & 0xf) as usize;
+                    let grp = groups.add(g * RT_SWISS_GROUP_BYTES);
+                    let tag = grp.add(lane).read();
+                    if tag < 0x80 {
+                        let entry_key = (grp.add(0x10 + lane * RT_SWISS_ENTRY_BYTES) as *const u64).read();
+                        if entry_key == key {
+                            return Some(ce.slot);
+                        }
+                    }
+                }
+                None
+            });
+            if let Some(slot) = hit {
+                return rt_swiss_write_out(out, groups, total_slots, slot, 0);
+            }
+        }
+
+        let hash = rt_swiss_fmix64(key);
+        let tag = (hash as u8) & 0x7f;
+
+        loop {
+            let group_count = (table as *const u32).read();
+            if group_count == 0 {
+                rehash_fn(table, 0);
+                continue;
+            }
+            let mask = group_count - 1;
+            let groups = (table.add(8) as *const *mut u8).read();
+            let mut g_idx = ((hash as u32) >> 7) & mask;
+
+            #[cfg(target_arch = "x86_64")]
+            let (tag_vec, empty_vec) = {
+                use std::arch::x86_64::_mm_set1_epi8;
+                (_mm_set1_epi8(tag as i8), _mm_set1_epi8(-128i8))
+            };
+
+            loop {
+                let grp = groups.add((g_idx as usize) * RT_SWISS_GROUP_BYTES);
+                let (mut match_mask, empty_mask): (u32, u32) = {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_load_si128, _mm_movemask_epi8, __m128i};
+                        let ctrl = _mm_load_si128(grp as *const __m128i);
+                        let eq = _mm_cmpeq_epi8(ctrl, tag_vec);
+                        let em = _mm_cmpeq_epi8(ctrl, empty_vec);
+                        ((_mm_movemask_epi8(eq) as u32) & 0xffff, (_mm_movemask_epi8(em) as u32) & 0xffff)
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let mut mm = 0u32;
+                        let mut em = 0u32;
+                        for lane in 0..16usize {
+                            let b = grp.add(lane).read();
+                            if b == tag {
+                                mm |= 1u32 << lane;
+                            } else if b == 0x80 {
+                                em |= 1u32 << lane;
+                            }
+                        }
+                        (mm, em)
+                    }
+                };
+
+                while match_mask != 0 {
+                    let lane = match_mask.trailing_zeros() as usize;
+                    let entry = grp.add(0x10 + lane * RT_SWISS_ENTRY_BYTES);
+                    if (entry as *const u64).read() == key {
+                        let slot = (g_idx << 4) | (lane as u32);
+                        let total_slots = group_count << 4;
+                        let cidx = rt_swiss_cache_idx(groups as usize, key);
+                        RT_SWISS_CACHE.with(|cell| {
+                            (&mut *cell.get())[cidx] = RtSwissCacheEntry {
+                                groups: groups as usize,
+                                key,
+                                slot,
+                            };
+                        });
+                        return rt_swiss_write_out(out, groups, total_slots, slot, 0);
+                    }
+                    match_mask &= match_mask - 1;
+                }
+
+                if empty_mask != 0 {
+                    let threshold = ((u64::from(group_count.wrapping_mul(0x570)))
+                        .wrapping_mul(0x51eb_851f))
+                        >> 37;
+                    let len = (table.add(4) as *const u32).read();
+                    if len == threshold as u32 {
+                        rehash_fn(table, len.wrapping_add(len));
+                        break;
+                    }
+                    let lane = empty_mask.trailing_zeros() as usize;
+                    grp.add(lane).write(tag);
+                    (table.add(4) as *mut u32).write(len + 1);
+                    let slot = (g_idx << 4) | (lane as u32);
+                    let total_slots = group_count << 4;
+                    let entry = grp.add(0x10 + lane * RT_SWISS_ENTRY_BYTES);
+                    (entry as *mut u64).write(key);
+                    let prev_flags = (entry.add(8) as *const u32).read();
+                    (entry.add(8) as *mut u32).write((prev_flags & 0x180) | 0xffff_0000);
+                    std::ptr::write_bytes(entry.add(0x10), 0, 0x30);
+                    (entry.add(0x40) as *mut u64).write(0xffff_0000_0000_0000u64);
+                    std::ptr::write_bytes(entry.add(0x48), 0, 0x30);
+                    let cidx = rt_swiss_cache_idx(groups as usize, key);
+                    RT_SWISS_CACHE.with(|cell| {
+                        (&mut *cell.get())[cidx] = RtSwissCacheEntry {
+                            groups: groups as usize,
+                            key,
+                            slot,
+                        };
+                    });
+                    return rt_swiss_write_out(out, groups, total_slots, slot, 1);
+                }
+
+                g_idx = (g_idx + 1) & mask;
+            }
+        }
+    }
+}
+
+pub unsafe extern "win64" fn recomp_rt_swisstable_find_or_insert_a(
+    table: *mut u8,
+    out: *mut u8,
+    key_ptr: *const u64,
+) -> *mut u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    let rehash: unsafe extern "win64" fn(*mut u8, u32) =
+        unsafe { std::mem::transmute(base + RT_SWISSTABLE_A_REHASH_RVA) };
+    unsafe { rt_swisstable_find_or_insert_impl(table, out, key_ptr, rehash) }
+}
+
+pub unsafe extern "win64" fn recomp_rt_swisstable_find_or_insert_b(
+    table: *mut u8,
+    out: *mut u8,
+    key_ptr: *const u64,
+) -> *mut u8 {
+    let base = IMAGE_BASE.load(Relaxed);
+    let rehash: unsafe extern "win64" fn(*mut u8, u32) =
+        unsafe { std::mem::transmute(base + RT_SWISSTABLE_B_REHASH_RVA) };
+    unsafe { rt_swisstable_find_or_insert_impl(table, out, key_ptr, rehash) }
 }
 
 #[cfg(test)]
@@ -1184,6 +1431,90 @@ mod tests {
                     assert_eq!(got_avx512, expected, "avx512 n={n} probe={probe:#x}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rt_swisstable_find_or_insert_matches_layout_and_tls_cache() {
+        #[repr(align(16))]
+        struct GroupBuf([u8; RT_SWISS_GROUP_BYTES * 4]);
+        let mut storage = Box::new(GroupBuf([0x80u8; RT_SWISS_GROUP_BYTES * 4]));
+        // Fill entries with non-zero bytes so we verify exact zeroing + flag preservation.
+        for g in 0..4 {
+            let base = g * RT_SWISS_GROUP_BYTES;
+            for b in &mut storage.0[base + 0x10..base + RT_SWISS_GROUP_BYTES] {
+                *b = 0x55;
+            }
+        }
+
+        #[repr(C)]
+        struct Table {
+            group_count: u32,
+            len: u32,
+            groups: *mut u8,
+        }
+        let mut tbl = Table {
+            group_count: 4,
+            len: 0,
+            groups: storage.0.as_mut_ptr(),
+        };
+        unsafe extern "win64" fn dummy_rehash(_: *mut u8, _: u32) {
+            panic!("unexpected rehash");
+        }
+        let mut out = [0u8; 24];
+        let key1 = 0x1234_5678_9abc_def0u64;
+        let key2 = 0xfedc_ba98_7654_3210u64;
+        unsafe {
+            // Insert key1
+            let ret = rt_swisstable_find_or_insert_impl(
+                (&raw mut tbl).cast(),
+                out.as_mut_ptr(),
+                &key1,
+                dummy_rehash,
+            );
+            assert_eq!(ret, tbl.groups);
+            assert_eq!(out[16], 1); // inserted
+            assert_eq!(tbl.len, 1);
+            let slot1 = (out.as_ptr().add(12) as *const u32).read();
+            let g1 = (slot1 >> 4) as usize;
+            let l1 = (slot1 & 0xf) as usize;
+            let entry1 = tbl.groups.add(g1 * RT_SWISS_GROUP_BYTES + 0x10 + l1 * RT_SWISS_ENTRY_BYTES);
+            assert_eq!((entry1 as *const u64).read(), key1);
+            // 0x55555555 & 0x180 == 0x100 -> | 0xffff0000 == 0xffff0100
+            assert_eq!((entry1.add(8) as *const u32).read(), 0xffff_0100);
+            assert_eq!((entry1.add(0x40) as *const u64).read(), 0xffff_0000_0000_0000);
+            assert_eq!((entry1.add(0x10) as *const u64).read(), 0);
+            assert_eq!((entry1.add(0x48) as *const u64).read(), 0);
+
+            // Second lookup hits TLS cache -> inserted == 0, same slot
+            let _ = rt_swisstable_find_or_insert_impl(
+                (&raw mut tbl).cast(),
+                out.as_mut_ptr(),
+                &key1,
+                dummy_rehash,
+            );
+            assert_eq!(out[16], 0);
+            assert_eq!((out.as_ptr().add(12) as *const u32).read(), slot1);
+
+            // Insert key2, then verify lookup still finds both
+            let _ = rt_swisstable_find_or_insert_impl(
+                (&raw mut tbl).cast(),
+                out.as_mut_ptr(),
+                &key2,
+                dummy_rehash,
+            );
+            assert_eq!(out[16], 1);
+            assert_eq!(tbl.len, 2);
+
+            // Simulate deletion of key1 (tag = 0x80) -> TLS cache MUST NOT return stale hit!
+            tbl.groups.add(g1 * RT_SWISS_GROUP_BYTES + l1).write(0x80);
+            let _ = rt_swisstable_find_or_insert_impl(
+                (&raw mut tbl).cast(),
+                out.as_mut_ptr(),
+                &key1,
+                dummy_rehash,
+            );
+            assert_eq!(out[16], 1); // re-inserted safely!
         }
     }
 }
