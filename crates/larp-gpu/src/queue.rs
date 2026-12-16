@@ -234,7 +234,7 @@ static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new())
 static WAITING_NONEMPTY_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[inline(always)]
-fn waiting_any() -> bool {
+pub(crate) fn waiting_any() -> bool {
     WAITING_NONEMPTY_MASK.load(Ordering::Acquire) != 0
 }
 

@@ -38,13 +38,23 @@ const FWPOOL_BITSET_LOAD_INSN: [u8; 7] = [0x48, 0x8B, 0x05, 0x61, 0x53, 0x56, 0x
 const FWPOOL_BITSET_RIP_DISP: usize = 0x0256_5361;
 
 /// Verified `lea rdx, [rip + 0x0248_E32F]` at `base + 0x524_799A`: pool descriptor base
-/// `base + 0x076D_5CD0` (`0x58` bytes per `slot_idx`, `rbp = pool_base + slot_idx*0x58 + 8`,
-/// pending unload count `u32` at `rbp + 0x14`).
+/// `base + 0x076D_5CD0` (`0x58` bytes per `slot_idx`, `rbp = pool_base + slot_idx*0x58 + 8`).
+/// `[rbp + 0x14]` (`+0x1C`) is the tracked-handle count and `[rbp + 0x18]` (`+0x20`) is
+/// the `*const u32` tracked-handle array; Loop 2 (`0x145247B26`) ONLY enters the SwissTable
+/// unload/null-store path when some handle `(h & 0x3FFFFF) != 0x3FFFFF` has
+/// `refcount_array[h & 0x3FFFFF] == 0` (`mov rcx, [rip + 0x0256_51B9]` at `0x524_7B08`,
+/// pointing to `base + 0x077A_CCC8`).
 const FWPOOL_DESC_LEA_RVA: usize = 0x524_799A;
 const FWPOOL_DESC_LEA_INSN: [u8; 7] = [0x48, 0x8D, 0x15, 0x2F, 0xE3, 0x48, 0x02];
 const FWPOOL_DESC_BASE_RVA: usize = 0x076D_5CD0;
 const FWPOOL_DESC_STRIDE: usize = 0x58;
-const FWPOOL_DESC_UNLOAD_COUNT_OFF: usize = 0x08 + 0x14; // `rbp + 0x14`
+const FWPOOL_DESC_TRACKED_COUNT_OFF: usize = 0x08 + 0x14; // `rbp + 0x14`
+const FWPOOL_DESC_TRACKED_PTR_OFF: usize = 0x08 + 0x18; // `rbp + 0x18`
+const FWPOOL_REFCOUNT_LOAD_RVA: usize = 0x524_7B08;
+const FWPOOL_REFCOUNT_LOAD_INSN: [u8; 7] = [0x48, 0x8B, 0x0D, 0xB9, 0x51, 0x56, 0x02];
+const FWPOOL_REFCOUNT_SLOT_RVA: usize = 0x077A_CCC8;
+const FWPOOL_HANDLE_MASK: u32 = 0x3F_FFFF;
+const FWPOOL_MAX_SCAN: usize = 4096;
 
 /// Verified 11-byte sequence at `base + 0x524_7E56`:
 /// `mov rax, qword ptr [rip + 0x0256_4E8B]` (`0x1477ACCE8`)
@@ -105,6 +115,8 @@ static FWPOOL_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FWPOOL_BITSET_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Address of the title's pool descriptor array (`base + 0x076D_5CD0`).
 static FWPOOL_DESC_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Address of the title's global pointer to the `u16` handle refcount array (`base + 0x077A_CCC8`).
+static FWPOOL_REFCOUNT_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// True once `0x524_7E56` has been atomized (`lock or`) and `0x524_799A` verified,
 /// unlocking 64-way `slot_idx & 63` striping + concurrent SwissTable shared reads.
 static FWPOOL_STRIPED: AtomicBool = AtomicBool::new(false);
@@ -170,7 +182,7 @@ impl SrwGuard {
             // SAFETY: initialized once via `init_locks()`.
             unsafe {
                 if !TryAcquireSRWLockExclusive(srw) {
-                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_CS");
+                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_SRW_EXCL");
                     FWPOOL_WAITS.fetch_add(1, Ordering::Relaxed);
                     AcquireSRWLockExclusive(srw);
                 }
@@ -188,7 +200,7 @@ impl SrwGuard {
             // SAFETY: initialized once via `init_locks()`.
             unsafe {
                 if !TryAcquireSRWLockShared(srw) {
-                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_CS");
+                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_SRW_SHARED");
                     FWPOOL_WAITS.fetch_add(1, Ordering::Relaxed);
                     AcquireSRWLockShared(srw);
                 }
@@ -255,17 +267,42 @@ unsafe fn slot_bit_is_clear(bitset_slot: usize, slot_idx: u32) -> bool {
     (word & bit_mask) == 0
 }
 
-/// Checks `*(u32*)(pool_base + slot_idx * 0x58 + 0x1C)` (`rbp + 0x14`), which is
-/// non-zero iff `0x145247960` will enter Loop 2 (`0x145247B26`) and delete entries
-/// from the shared SwissTable (`0x1477AE160`).
+/// Checks whether any tracked handle in `[rbp + 0x18][0..count]` has `refcount == 0`
+/// (matching `0x145247ACF..0x145247B26`), which is the ONLY condition under which
+/// `0x145247960` enters `0x145247B26` and zeroes an entry's value pointer in the
+/// shared SwissTable (`0x1477AE160`).
 #[inline(always)]
-unsafe fn slot_has_unloads(desc_base: usize, slot_idx: u32) -> bool {
+unsafe fn slot_has_unloads(desc_base: usize, refcount_slot: usize, slot_idx: u32) -> bool {
     if desc_base == 0 {
         return true;
     }
-    let addr = desc_base + (slot_idx as usize) * FWPOOL_DESC_STRIDE + FWPOOL_DESC_UNLOAD_COUNT_OFF;
+    let desc = desc_base + (slot_idx as usize) * FWPOOL_DESC_STRIDE;
     // SAFETY: `orig(slot_idx)` reads `dword ptr [rbp + 0x14]` unconditionally for every dirty slot.
-    unsafe { (*(addr as *const AtomicU32)).load(Ordering::Acquire) != 0 }
+    let count = unsafe { (*((desc + FWPOOL_DESC_TRACKED_COUNT_OFF) as *const AtomicU32)).load(Ordering::Acquire) } as usize;
+    if count == 0 {
+        return false;
+    }
+    if refcount_slot == 0 || count > FWPOOL_MAX_SCAN {
+        return true;
+    }
+    // SAFETY: `orig(slot_idx)` reads `qword ptr [rbp + 0x18]` and `qword ptr [0x1477ACCC8]`
+    // unconditionally whenever `count != 0`.
+    let handles_ptr = unsafe { (*((desc + FWPOOL_DESC_TRACKED_PTR_OFF) as *const AtomicUsize)).load(Ordering::Acquire) } as *const u32;
+    let refcounts_ptr = unsafe { (*(refcount_slot as *const AtomicUsize)).load(Ordering::Acquire) } as *const u16;
+    if handles_ptr.is_null() || refcounts_ptr.is_null() {
+        return true;
+    }
+    for i in 0..count {
+        // SAFETY: `0..count` is the exact loop bound at `0x145247AEF..0x145247B1F`.
+        let h = unsafe { *handles_ptr.add(i) } & FWPOOL_HANDLE_MASK;
+        if h != FWPOOL_HANDLE_MASK {
+            // SAFETY: exact `word ptr [rcx + 2*rdx]` read at `0x145247B0F`.
+            if unsafe { *refcounts_ptr.add(h as usize) } == 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Builds the 19-byte position-independent RX stub replacing `0x524_7E56`:
@@ -291,25 +328,31 @@ unsafe extern "C" fn guarded_fw_pool_worker(slot_idx: u32) {
 
     let striped = FWPOOL_STRIPED.load(Ordering::Acquire);
     let desc_base = FWPOOL_DESC_BASE.load(Ordering::Acquire);
+    let refcount_slot = FWPOOL_REFCOUNT_SLOT.load(Ordering::Acquire);
     let lock = stripe_cs(slot_idx);
 
     if striped {
         // Deadlock-free lock hierarchy: ALWAYS `SWISSTABLE_SRW` -> `POOL_STRIPES[slot_idx & 63]`.
-        // Re-check `slot_has_unloads` after acquiring the stripe CS in case an unload count
-        // appeared concurrently before the stripe was taken.
-        let mut need_excl = unsafe { slot_has_unloads(desc_base, slot_idx) };
+        // Start optimistically with Shared SRW, acquire the per-slot stripe CS first, and only
+        // then inspect `[rbp + 0x14]` / `[rbp + 0x18]` under the stripe CS so `handles_ptr` and
+        // `count` can never race with another writer on the same stripe. On the rare unload path
+        // (`refcount == 0`), drop CS + Shared SRW in reverse order and re-acquire Exclusive.
+        let mut need_excl = false;
         let (_srw_guard, _cs_guard) = loop {
             let srw_guard = SrwGuard::acquire(need_excl);
             // SAFETY: initialized once before detour; Win32 `CRITICAL_SECTION` is re-entrant.
             unsafe {
                 if TryEnterCriticalSection(lock) == 0 {
-                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_CS");
+                    let _wait = larp_tracy::zone!("lock wait: FWPOOL_STRIPE_CS");
                     FWPOOL_WAITS.fetch_add(1, Ordering::Relaxed);
                     EnterCriticalSection(lock);
                 }
             }
             let cs_guard = CsLeaveGuard(lock);
-            if !need_excl && unsafe { slot_has_unloads(desc_base, slot_idx) } {
+            if !need_excl
+                && TLS_SRW_DEPTH.with(Cell::get) == 1
+                && unsafe { slot_has_unloads(desc_base, refcount_slot, slot_idx) }
+            {
                 // Rare transition: drop stripe + shared SRW in reverse order, retry exclusive.
                 drop(cs_guard);
                 drop(srw_guard);
@@ -327,7 +370,7 @@ unsafe extern "C" fn guarded_fw_pool_worker(slot_idx: u32) {
         // Fallback single-stripe serialization for unrecognized builds.
         unsafe {
             if TryEnterCriticalSection(lock) == 0 {
-                let _wait = larp_tracy::zone!("lock wait: FWPOOL_CS");
+                let _wait = larp_tracy::zone!("lock wait: FWPOOL_FALLBACK_CS");
                 FWPOOL_WAITS.fetch_add(1, Ordering::Relaxed);
                 EnterCriticalSection(lock);
             }
@@ -414,17 +457,31 @@ pub unsafe fn install(
             FWPOOL_BITSET_OR_INSN.len(),
         ) == FWPOOL_BITSET_OR_INSN
     };
+    let refcount_ok = FWPOOL_REFCOUNT_LOAD_RVA + FWPOOL_REFCOUNT_LOAD_INSN.len() <= image_size && unsafe {
+        std::slice::from_raw_parts(
+            (base + FWPOOL_REFCOUNT_LOAD_RVA) as *const u8,
+            FWPOOL_REFCOUNT_LOAD_INSN.len(),
+        ) == FWPOOL_REFCOUNT_LOAD_INSN
+    };
     if desc_ok && or_ok {
         let stub = build_atomic_bitset_or_stub(base + FWPOOL_BITSET_WRITE_SLOT_RVA);
         // SAFETY: exact 11-byte instruction sequence verified above; no title thread running yet.
         match unsafe { crate::call_stub(base + FWPOOL_BITSET_OR_RVA, &FWPOOL_BITSET_OR_INSN, &stub) } {
             Ok(()) => {
                 FWPOOL_DESC_BASE.store(base + FWPOOL_DESC_BASE_RVA, Ordering::Release);
+                FWPOOL_REFCOUNT_SLOT.store(
+                    if refcount_ok { base + FWPOOL_REFCOUNT_SLOT_RVA } else { 0 },
+                    Ordering::Release,
+                );
                 FWPOOL_STRIPED.store(true, Ordering::Release);
                 tracing::info!(
                     stripes = STRIPE_COUNT,
                     desc_base = format_args!("{:#x}", base + FWPOOL_DESC_BASE_RVA),
-                    "fwpool: 64-way striped CS + concurrent SwissTable SRWLock + atomic bitset OR armed"
+                    refcount_slot = format_args!(
+                        "{:#x}",
+                        if refcount_ok { base + FWPOOL_REFCOUNT_SLOT_RVA } else { 0 }
+                    ),
+                    "fwpool: 64-way striped CS + refcount-exact concurrent SwissTable SRWLock + atomic bitset OR armed"
                 );
             }
             Err(e) => {
@@ -519,6 +576,41 @@ mod tests {
             assert!(!slot_bit_is_clear(0, 0));
             let null_slot = AtomicUsize::new(0);
             assert!(!slot_bit_is_clear(&null_slot as *const AtomicUsize as usize, 0));
+        }
+    }
+
+    #[test]
+    fn slot_has_unloads_checks_exact_refcounts_and_guards_nulls() {
+        let mut descs = vec![0u8; FWPOOL_DESC_STRIDE * 3];
+        let handles_live: [u32; 4] = [1, 3 | (5 << 22), FWPOOL_HANDLE_MASK, 7];
+        let handles_unload: [u32; 3] = [1, 2 | (9 << 22), 7];
+        let refcounts: [u16; 8] = [0, 2, 0, 1, 1, 1, 1, 4];
+        let refcount_slot = AtomicUsize::new(refcounts.as_ptr() as usize);
+        let ref_slot_addr = &refcount_slot as *const AtomicUsize as usize;
+
+        // Slot 0: count == 0 -> false (even with null handles_ptr).
+        // Slot 1: all tracked handles have refcount > 0 (plus sentinel 0x3FFFFF) -> false.
+        let s1 = FWPOOL_DESC_STRIDE;
+        descs[s1 + FWPOOL_DESC_TRACKED_COUNT_OFF..s1 + FWPOOL_DESC_TRACKED_COUNT_OFF + 4]
+            .copy_from_slice(&(handles_live.len() as u32).to_le_bytes());
+        descs[s1 + FWPOOL_DESC_TRACKED_PTR_OFF..s1 + FWPOOL_DESC_TRACKED_PTR_OFF + 8]
+            .copy_from_slice(&(handles_live.as_ptr() as usize).to_le_bytes());
+
+        // Slot 2: handle index 2 has refcount == 0 -> true.
+        let s2 = FWPOOL_DESC_STRIDE * 2;
+        descs[s2 + FWPOOL_DESC_TRACKED_COUNT_OFF..s2 + FWPOOL_DESC_TRACKED_COUNT_OFF + 4]
+            .copy_from_slice(&(handles_unload.len() as u32).to_le_bytes());
+        descs[s2 + FWPOOL_DESC_TRACKED_PTR_OFF..s2 + FWPOOL_DESC_TRACKED_PTR_OFF + 8]
+            .copy_from_slice(&(handles_unload.as_ptr() as usize).to_le_bytes());
+
+        let base = descs.as_ptr() as usize;
+        unsafe {
+            assert!(!slot_has_unloads(base, ref_slot_addr, 0));
+            assert!(!slot_has_unloads(base, ref_slot_addr, 1));
+            assert!(slot_has_unloads(base, ref_slot_addr, 2));
+            // Missing metadata conservatively requires exclusive lock.
+            assert!(slot_has_unloads(0, ref_slot_addr, 1));
+            assert!(slot_has_unloads(base, 0, 1));
         }
     }
 }

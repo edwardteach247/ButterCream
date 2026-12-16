@@ -33,12 +33,12 @@ use crate::host::HostList;
 use crate::list::{Barrier, CopyLocation, DirectTableEntry};
 use crate::object::This;
 
-// Wave B.3 (Wall V2-9): profile-verified sweet spot via B-MID Auto F11:
-// `128/256` inflated D3D12 command lists +44% (225 -> 324 lists/f) and burned
-// +1.17 extra cores in `D3D12Core.dll`; `256/512` halves unstealable chunk tail
-// vs 1024 without bloating command list count.
+// Wave B.3 + Wave 3 (`V3-3.2`): weighted op-cost chunking (~250 us soft budget)
+// with soft seals placed BEFORE pass/barrier/pipeline boundaries so MDEI batches
+// stay unbroken while heavy barrier/dispatch runs never create 7-54 ms tail chunks.
 const DEFAULT_THRESHOLD: u32 = 256;
 const DEFAULT_CHUNK_DRAWS: u32 = 512;
+const DEFAULT_CHUNK_WEIGHT: u32 = 512;
 const MAX_RECYCLED_CHUNKS: usize = 32;
 
 struct Config {
@@ -46,6 +46,7 @@ struct Config {
     workers: usize,
     threshold: u32,
     chunk_draws: u32,
+    chunk_weight: u32,
 }
 
 fn parse_bool_default_on(name: &str) -> bool {
@@ -55,9 +56,11 @@ fn parse_bool_default_on(name: &str) -> bool {
 }
 
 fn default_workers(logical_cpus: usize) -> usize {
-    if logical_cpus >= 28 {
+    if logical_cpus >= 24 {
+        6
+    } else if logical_cpus >= 16 {
         4
-    } else if logical_cpus >= 20 {
+    } else if logical_cpus >= 12 {
         3
     } else if logical_cpus >= 8 {
         2
@@ -85,16 +88,22 @@ fn config() -> &'static Config {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(DEFAULT_CHUNK_DRAWS)
             .clamp(32, 4096);
+        let chunk_weight = std::env::var("LARP_PARALLEL_ENCODE_WEIGHT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(DEFAULT_CHUNK_WEIGHT)
+            .clamp(128, 16_384);
         let enabled = on_flag && workers > 0;
         tracing::info!(
             enabled,
             workers,
             threshold,
             chunk_draws,
+            chunk_weight,
             cpus,
-            "parallel encode (LARP_PARALLEL_ENCODE): adaptive split-list D3D12 command encoder"
+            "parallel encode (LARP_PARALLEL_ENCODE): adaptive weighted DIRECT+COMPUTE command encoder"
         );
-        Config { enabled, workers, threshold, chunk_draws }
+        Config { enabled, workers, threshold, chunk_draws, chunk_weight }
     })
 }
 
@@ -102,6 +111,7 @@ fn config() -> &'static Config {
 static ENABLED_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static THRESHOLD_CACHE: AtomicU32 = AtomicU32::new(0);
 static CHUNK_DRAWS_CACHE: AtomicU32 = AtomicU32::new(0);
+static CHUNK_WEIGHT_CACHE: AtomicU32 = AtomicU32::new(0);
 
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
@@ -124,12 +134,19 @@ pub(crate) fn chunk_draws() -> u32 {
     if v != 0 { v } else { init_caches().chunk_draws }
 }
 
+#[inline(always)]
+pub(crate) fn chunk_weight() -> u32 {
+    let v = CHUNK_WEIGHT_CACHE.load(Ordering::Relaxed);
+    if v != 0 { v } else { init_caches().chunk_weight }
+}
+
 #[cold]
 #[inline(never)]
 fn init_caches() -> &'static Config {
     let cfg = config();
     THRESHOLD_CACHE.store(cfg.threshold, Ordering::Relaxed);
     CHUNK_DRAWS_CACHE.store(cfg.chunk_draws, Ordering::Relaxed);
+    CHUNK_WEIGHT_CACHE.store(cfg.chunk_weight, Ordering::Relaxed);
     ENABLED_CACHE.store(if cfg.enabled { 2 } else { 1 }, Ordering::Relaxed);
     cfg
 }
@@ -324,6 +341,7 @@ pub(crate) enum EncodeOp {
 #[derive(Default)]
 pub(crate) struct EncodeChunk {
     pub(crate) title_list: usize,
+    pub(crate) alloc_kind: usize,
     pub(crate) own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
     pub(crate) initial_state: LogicalState,
     pub(crate) ops: Vec<EncodeOp>,
@@ -344,6 +362,7 @@ pub(crate) struct EncodeChunk {
 impl EncodeChunk {
     fn clear_for_reuse(&mut self) {
         self.title_list = 0;
+        self.alloc_kind = crate::allocators::DIRECT;
         self.own_rt_launches.clear();
         self.initial_state.clear();
         self.ops.clear();
@@ -620,13 +639,14 @@ fn check_rt_trace_cut(
     host: &mut Box<HostList>,
     done_hosts: &mut Vec<Box<HostList>>,
     state: &mut State,
+    alloc_kind: usize,
     own_rt_launches: &[Arc<crate::rt::buildq::Pending>],
 ) {
     if !host.rt_waits_before()
         && state.traces_structures()
         && crate::rt::buildq::mode() == crate::rt::buildq::COMPUTE
     {
-        check_rt_trace_cut_slow(host, done_hosts, state, own_rt_launches);
+        check_rt_trace_cut_slow(host, done_hosts, state, alloc_kind, own_rt_launches);
     }
 }
 
@@ -636,10 +656,11 @@ fn check_rt_trace_cut_slow(
     host: &mut Box<HostList>,
     done_hosts: &mut Vec<Box<HostList>>,
     state: &mut State,
+    alloc_kind: usize,
     own_rt_launches: &[Arc<crate::rt::buildq::Pending>],
 ) {
     if !host.untouched() && (crate::rt::buildq::has_any_work() || !own_rt_launches.is_empty()) {
-        if let Some(fresh) = crate::list::fresh_list(crate::allocators::DIRECT) {
+        if let Some(fresh) = crate::list::fresh_list(alloc_kind) {
             if state.has_pending_mdei() {
                 state.flush_mdei(host);
             }
@@ -657,7 +678,9 @@ fn check_rt_trace_cut_slow(
 fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
     let _zone = larp_tracy::zone!("encode: chunk");
     let mut state = crate::list::spare_state();
-    let Some(mut host) = crate::list::fresh_list(crate::allocators::DIRECT) else {
+    let alloc_kind = chunk.alloc_kind;
+    let is_compute = alloc_kind == crate::allocators::COMPUTE;
+    let Some(mut host) = crate::list::fresh_list(alloc_kind) else {
         return EncodedChunk { hosts: Vec::new(), state };
     };
     let mut done_hosts: Vec<Box<HostList>> = Vec::new();
@@ -749,27 +772,43 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
                 state.set_shading_rate_image(img as This);
             }
             EncodeOp::Draw { vertices, instances, first, first_instance } => {
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, &chunk.own_rt_launches);
+                if is_compute {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
+                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
                 state.draw(&host, vertices, instances, first, first_instance);
             }
             EncodeOp::DrawIndexed { indices, instances, first, base, first_instance } => {
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, &chunk.own_rt_launches);
+                if is_compute {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
+                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
                 state.draw_indexed(&host, indices, instances, first, base, first_instance);
             }
             EncodeOp::Dispatch { x, y, z, threads } => {
                 if crate::gametaa::wanted() {
                     crate::gametaa::dispatching(chunk.title_list as This);
                 }
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, &chunk.own_rt_launches);
+                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
                 state.dispatch(&host, x, y, z, threads);
             }
             EncodeOp::DispatchMesh { x } => {
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, &chunk.own_rt_launches);
+                if is_compute {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
+                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
                 state.dispatch_mesh(&host, x);
             }
             EncodeOp::ExecuteIndirect { kind, stride, max, address, counter, has_counter, sig_raw } => {
                 const DISPATCH: u32 = 2;
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, &chunk.own_rt_launches);
+                if is_compute && kind != DISPATCH {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
+                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
                 let outcome = state.execute_indirect(
                     &host,
                     (kind, stride, max),
@@ -816,6 +855,10 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
                 crate::list::sync_wait_on(&host, flags, control);
             }
             EncodeOp::ClearRtv { view_idx, color, rects_off, rects_len } => {
+                if is_compute {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
                 if state.has_pending_mdei() {
                     state.flush_mdei(&host);
                 }
@@ -825,6 +868,10 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
                 crate::list::clear_rtv_on(&host, record, &color, rects);
             }
             EncodeOp::ClearDsv { view_idx, flags, depth, stencil, rects_off, rects_len } => {
+                if is_compute {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
                 if state.has_pending_mdei() {
                     state.flush_mdei(&host);
                 }
@@ -861,6 +908,10 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
                 );
             }
             EncodeOp::Resolve { dst, dst_sub, src, src_sub, format } => {
+                if is_compute {
+                    crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
+                    continue;
+                }
                 if state.has_pending_mdei() {
                     state.flush_mdei(&host);
                 }
@@ -893,8 +944,35 @@ pub(crate) struct ListEncoder {
     pub(crate) logical: LogicalState,
     pub(crate) cur: Box<EncodeChunk>,
     pub(crate) draws_in_chunk: u32,
+    pub(crate) weight_in_chunk: u32,
     own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
     title_list: usize,
+    alloc_kind: usize,
+}
+
+#[inline(always)]
+fn encode_op_weight(op: &EncodeOp) -> u32 {
+    match *op {
+        EncodeOp::Draw { instances, .. } | EncodeOp::DrawIndexed { instances, .. } => {
+            if instances > 1 { 2 } else { 1 }
+        }
+        EncodeOp::ExecuteIndirect { has_counter, max, .. } => {
+            if has_counter || max > 1 { 3 } else { 2 }
+        }
+        EncodeOp::Dispatch { .. } | EncodeOp::DispatchMesh { .. } => 4,
+        EncodeOp::SetPipeline(_) => 1,
+        EncodeOp::SetTargets { .. }
+        | EncodeOp::ClearRtv { .. }
+        | EncodeOp::ClearDsv { .. }
+        | EncodeOp::CopyBufferRegion { .. }
+        | EncodeOp::CopyResource { .. }
+        | EncodeOp::CopyTextureRegion(_)
+        | EncodeOp::Resolve { .. } => 2,
+        EncodeOp::BarrierGroups { group_len, .. } => 3 + group_len,
+        EncodeOp::LegacyBarrier { len, .. } => 3 + len,
+        EncodeOp::SyncWait { .. } | EncodeOp::DeferWrite { .. } => 2,
+        _ => 0,
+    }
 }
 
 impl ListEncoder {
@@ -903,8 +981,10 @@ impl ListEncoder {
             logical: LogicalState::default(),
             cur: take_recycled_chunk(),
             draws_in_chunk: 0,
+            weight_in_chunk: 0,
             own_rt_launches: Vec::new(),
             title_list: 0,
+            alloc_kind: crate::allocators::DIRECT,
         })
     }
 
@@ -912,17 +992,21 @@ impl ListEncoder {
     pub(crate) fn start(
         &mut self,
         title_list: usize,
+        alloc_kind: usize,
         state: &State,
         own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
     ) {
         self.title_list = title_list;
+        self.alloc_kind = alloc_kind;
         self.own_rt_launches = own_rt_launches;
         self.logical.capture_from_in_place(state);
         self.cur.clear_for_reuse();
         self.cur.title_list = title_list;
+        self.cur.alloc_kind = alloc_kind;
         self.cur.own_rt_launches.clone_from(&self.own_rt_launches);
         self.logical.clone_into(&mut self.cur.initial_state);
         self.draws_in_chunk = 0;
+        self.weight_in_chunk = 0;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -930,14 +1014,38 @@ impl ListEncoder {
         self.cur.clear_for_reuse();
         self.own_rt_launches.clear();
         self.draws_in_chunk = 0;
+        self.weight_in_chunk = 0;
         self.title_list = 0;
+        self.alloc_kind = crate::allocators::DIRECT;
     }
 
-    /// Seals and dispatches the current chunk if `draws_in_chunk >= chunk_draws()`,
-    /// returning `Some(ChunkHandle)` when a chunk was dispatched.
+    /// Accounts for the weight of the most recently appended op.
+    #[inline(always)]
+    pub(crate) fn account_pushed_ops(&mut self, prev_len: usize) {
+        for op in &self.cur.ops[prev_len..] {
+            self.weight_in_chunk = self.weight_in_chunk.saturating_add(encode_op_weight(op));
+        }
+    }
+
+    /// Soft boundary seal: when the current chunk has reached `chunk_weight()`
+    /// (~250 us of work) and already contains at least one draw/dispatch, seal
+    /// RIGHT BEFORE a `SetPipeline`/`SetTargets`/barrier boundary so consecutive
+    /// MDEI batches stay unbroken inside one chunk.
+    #[inline]
+    pub(crate) fn maybe_seal_before_boundary(&mut self) -> Option<ChunkHandle> {
+        if self.draws_in_chunk >= 32 && self.weight_in_chunk >= chunk_weight() {
+            return self.seal_now();
+        }
+        None
+    }
+
+    /// Hard seal after a draw/dispatch: caps runaway same-PSO draw runs at
+    /// `1.5 * chunk_weight()` or `chunk_draws()` so no single chunk builds a
+    /// long unstealable tail.
     #[inline]
     pub(crate) fn maybe_seal(&mut self) -> Option<ChunkHandle> {
-        if self.draws_in_chunk < chunk_draws() {
+        let hard_weight = chunk_weight().saturating_mul(3) / 2;
+        if self.draws_in_chunk < chunk_draws() && self.weight_in_chunk < hard_weight {
             return None;
         }
         self.seal_now()
@@ -969,10 +1077,12 @@ impl ListEncoder {
     fn seal_now(&mut self) -> Option<ChunkHandle> {
         let mut next = take_recycled_chunk();
         next.title_list = self.title_list;
+        next.alloc_kind = self.alloc_kind;
         next.own_rt_launches.clone_from(&self.own_rt_launches);
         self.logical.clone_into(&mut next.initial_state);
         let ready = std::mem::replace(&mut self.cur, next);
         self.draws_in_chunk = 0;
+        self.weight_in_chunk = 0;
         Some(dispatch_chunk(ready))
     }
 
@@ -1246,11 +1356,20 @@ mod tests {
         assert_eq!(default_workers(4), 0);
         assert_eq!(default_workers(6), 0);
         assert_eq!(default_workers(8), 2);
-        assert_eq!(default_workers(12), 2);
-        assert_eq!(default_workers(16), 2);
-        assert_eq!(default_workers(20), 3);
-        assert_eq!(default_workers(28), 4);
-        assert_eq!(default_workers(32), 4);
+        assert_eq!(default_workers(12), 3);
+        assert_eq!(default_workers(16), 4);
+        assert_eq!(default_workers(20), 4);
+        assert_eq!(default_workers(24), 6);
+        assert_eq!(default_workers(32), 6);
+    }
+
+    #[test]
+    fn weighted_op_costs_prioritize_barriers_and_dispatches() {
+        assert_eq!(encode_op_weight(&EncodeOp::Draw { vertices: 3, instances: 1, first: 0, first_instance: 0 }), 1);
+        assert_eq!(encode_op_weight(&EncodeOp::DrawIndexed { indices: 36, instances: 4, first: 0, base: 0, first_instance: 0 }), 2);
+        assert_eq!(encode_op_weight(&EncodeOp::Dispatch { x: 1, y: 1, z: 1, threads: false }), 4);
+        assert_eq!(encode_op_weight(&EncodeOp::BarrierGroups { group_off: 0, group_len: 3 }), 6);
+        assert_eq!(encode_op_weight(&EncodeOp::SetTablesBatch { compute: false, off: 0, len: 6 }), 0);
     }
 
     #[test]

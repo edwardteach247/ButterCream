@@ -4352,17 +4352,27 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
 
 static ASYNC_HEAP_CLAIMED: AtomicU64 = AtomicU64::new(0);
 static ASYNC_HEAP_COMPLETED: AtomicU64 = AtomicU64::new(0);
-static ASYNC_HEAP_PENDING_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Bitmask of populated `pending_refresh` double-buffer slots (`bit 0` = even stamp, `bit 1` = odd stamp).
+static ASYNC_HEAP_PENDING_MASK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static ASYNC_HEAP_LAST_HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+type PendingHeapRefresh = (u64, u64, std::sync::Arc<crate::host::HeapPassSpans>);
 
 struct AsyncHeapState {
     queue: std::collections::VecDeque<(usize, u64, u64)>,
     busy: bool,
     completed: u64,
-    pending_refresh: Option<(u64, u64, std::sync::Arc<crate::host::HeapPassSpans>)>,
+    /// Double-buffered pending refreshes indexed by `(stamp as usize) & 1` so kicking off
+    /// frame `N+1` at `frame::begin` never clobbers frame `N`'s still-unapplied refresh.
+    pending_refresh: [Option<PendingHeapRefresh>; 2],
     /// Last active shader-visible view heap (one owned ref held across frames
-    /// for submit-thread `heap_catch_up` without dangling-pointer hazards).
+    /// for submit-thread `heap_catch_up` and `frame::begin` pre-kick without dangling-pointer hazards).
     last_heap: usize,
+}
+
+#[inline]
+fn pending_refresh_mask(slots: &[Option<PendingHeapRefresh>; 2]) -> u8 {
+    u8::from(slots[0].is_some()) | (u8::from(slots[1].is_some()) << 1)
 }
 
 struct AsyncHeapWorker {
@@ -4380,7 +4390,7 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                 queue: std::collections::VecDeque::new(),
                 busy: false,
                 completed: 0,
-                pending_refresh: None,
+                pending_refresh: [None, None],
                 last_heap: 0,
             }),
             work_cond: std::sync::Condvar::new(),
@@ -4418,8 +4428,12 @@ fn async_heap_worker() -> Option<&'static AsyncHeapWorker> {
                     // without touching `pending_refresh` or `ASYNC_HEAP_COMPLETED`.
                     if stamp != 0 {
                         if let Some((spans, ..)) = result.as_ref() {
-                            st.pending_refresh = Some((stamp, frame, spans.clone()));
-                            ASYNC_HEAP_PENDING_REFRESH.store(true, Ordering::Release);
+                            let slot = (stamp as usize) & 1;
+                            st.pending_refresh[slot] = Some((stamp, frame, spans.clone()));
+                            ASYNC_HEAP_PENDING_MASK.store(
+                                pending_refresh_mask(&st.pending_refresh),
+                                Ordering::Release,
+                            );
                         }
                         if stamp > st.completed {
                             st.completed = stamp;
@@ -4512,6 +4526,38 @@ pub(crate) fn prewarm_heap_pass_tick() {
     }
 }
 
+/// Wave 3 (`V3-3.1`): kicks off frame `frame`'s `larp-heap-pass` immediately at
+/// `frame::begin` instead of waiting lazily for the first draw call, giving the
+/// background thread the entire subrender window before `larp-submit` needs it.
+/// Reads `st.last_heap` and takes `object::add_ref` strictly inside `worker.state.lock()`
+/// so the held heap pointer can never race with a concurrent heap swap.
+pub(crate) fn kick_async_heap_pass_at_frame_begin(frame: u64) {
+    if !heap_pass_async_enabled() || ASYNC_HEAP_LAST_HEAP.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(worker) = ASYNC_HEAP_WORKER.get().and_then(|w| *w) else {
+        return;
+    };
+    let stamp = frame.saturating_add(1);
+    if ASYNC_HEAP_CLAIMED.load(Ordering::Acquire) >= stamp {
+        return;
+    }
+    let queued = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let heap = st.last_heap;
+        if heap != 0 && ASYNC_HEAP_CLAIMED.fetch_max(stamp, Ordering::AcqRel) < stamp {
+            crate::object::add_ref(heap as This);
+            st.queue.push_back((heap, stamp, frame));
+            true
+        } else {
+            false
+        }
+    };
+    if queued {
+        worker.work_cond.notify_one();
+    }
+}
+
 /// Ensures any off-thread `HeapPass` up through `need_stamp` has completed
 /// before `Host::submit` plans/executes a submission whose lists bound the
 /// view heap, and attaches the pass's buffer-copy refreshes to `target`.
@@ -4520,7 +4566,7 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
         return;
     }
     if ASYNC_HEAP_COMPLETED.load(Ordering::Acquire) >= need_stamp
-        && !ASYNC_HEAP_PENDING_REFRESH.load(Ordering::Acquire)
+        && ASYNC_HEAP_PENDING_MASK.load(Ordering::Acquire) == 0
         && (!view_pass_catchup_enabled() || !crate::descriptor::host::any_buffer_changes())
     {
         return;
@@ -4528,13 +4574,29 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
     let Some(worker) = ASYNC_HEAP_WORKER.get().and_then(|w| *w) else {
         return;
     };
+    let _zone = larp_tracy::zone_fine!("submit: wait async heap pass");
     let (pending, catchup_heap) = {
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         while st.completed < need_stamp {
             st = worker.done_cond.wait(st).unwrap_or_else(|e| e.into_inner());
         }
-        let taken = st.pending_refresh.take();
-        ASYNC_HEAP_PENDING_REFRESH.store(false, Ordering::Release);
+        // Drain every pending refresh with `stamp <= need_stamp` while preserving any
+        // newer frame's pre-kicked refresh (`stamp > need_stamp`) in its double-buffer slot!
+        let mut taken: [Option<PendingHeapRefresh>; 2] = [None, None];
+        let mut n = 0usize;
+        for slot in &mut st.pending_refresh {
+            if slot.as_ref().is_some_and(|(s, _, _)| *s <= need_stamp) {
+                taken[n] = slot.take();
+                n += 1;
+            }
+        }
+        if n == 2
+            && let (Some((s0, ..)), Some((s1, ..))) = (&taken[0], &taken[1])
+            && s0 > s1
+        {
+            taken.swap(0, 1);
+        }
+        ASYNC_HEAP_PENDING_MASK.store(pending_refresh_mask(&st.pending_refresh), Ordering::Release);
         let heap = if view_pass_catchup_enabled()
             && st.last_heap != 0
             && crate::descriptor::host::any_buffer_changes()
@@ -4546,7 +4608,8 @@ pub(crate) fn wait_async_heap_pass_for_submit(need_stamp: u64, target: &HostList
         };
         (taken, heap)
     };
-    if let Some((_, frame, spans)) = pending {
+    for item in pending.into_iter().flatten() {
+        let (_, frame, spans) = item;
         apply_heap_pass_refresh(target, &spans, frame);
     }
     if catchup_heap != 0 {
