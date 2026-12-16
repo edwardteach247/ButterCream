@@ -18,10 +18,12 @@ mod legacy;
 mod loops;
 pub mod opt;
 mod pairs;
+pub(crate) mod pass;
 mod remat;
 mod sink;
 mod spec;
 mod uniform_analysis;
+mod verify;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

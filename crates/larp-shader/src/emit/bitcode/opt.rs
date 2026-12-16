@@ -943,13 +943,14 @@ impl Module {
     /// Runs clean-up passes plus any requested D2 lifting passes ([`D2`], enabled
     /// by default via `LARP_SHADER_D2`) and per-shader `OptProfile` pressure tuning.
     pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) -> OptSummary {
+        let mut p = super::pass::Pipeline::start(super::pass::Instrument::from_env(), self);
         let profile = crate::emit::by_hash::current_opt_profile();
         let pressure = if passes & DEAD != 0 && !self.blocks.is_empty() {
             // V3-5.2 (triaged in Wave 5E): run `drop_dead_insts()` + local `FOLD`-only
             // (NO `REUSE`, NO cross-block CSE!) before measuring VGPR pressure so
             // `OptProfile::Aggressive` (`AllBlockLocal`) and `Balanced` (`LocalPressureOps`)
             // never have their pressure-relief CSE scope defeated by a pre-measure pass.
-            self.drop_dead_insts();
+            p.run(self, "pre_drop_dead_insts", Self::drop_dead_insts);
             let pre_passes = passes & FOLD;
             if pre_passes != 0 {
                 let pre_cfg = OptConfig {
@@ -962,8 +963,8 @@ impl Module {
                     wide_shifted_loads: false,
                 };
                 let mut pre_tree = None;
-                if self.merge(pre_passes, pre_cfg, &mut pre_tree) {
-                    self.drop_dead_insts();
+                if p.run(self, "pre_merge", |m| m.merge(pre_passes, pre_cfg, &mut pre_tree)) {
+                    p.run(self, "pre_drop_dead_insts", Self::drop_dead_insts);
                 }
             }
             self.compute_pressure_profile()
@@ -973,7 +974,7 @@ impl Module {
         let cfg = self.opt_config_for(passes, profile, ctx, &pressure);
         let mut used_sink_remat = false;
         if passes & RAYQ != 0 {
-            self.coalesce_ray_queries();
+            p.run(self, "coalesce_ray_queries", Self::coalesce_ray_queries);
         }
         if passes & ((MODULE & !DEAD & !WIDE & !JUMPS & !TAILS & !RAYQ) | GUARDED_FACTS) != 0 {
             // Values merged in one round can make two joins the same in
@@ -986,69 +987,69 @@ impl Module {
                 let mut changed = false;
                 let mut cfg_changed = false;
                 if passes & FOLD != 0 {
-                    changed |= self.factor_select_i1();
+                    changed |= p.run(self, "factor_select_i1", Self::factor_select_i1);
                 }
-                changed |= self.merge(passes, cfg, &mut tree);
+                changed |= p.run(self, "merge", |m| m.merge(passes, cfg, &mut tree));
                 if passes & INT_RANGE != 0 {
-                    changed |= self.wrap_guards_to_max();
+                    changed |= p.run(self, "wrap_guards_to_max", Self::wrap_guards_to_max);
                 }
                 if passes & FPCLASS != 0 {
-                    changed |= self.fold_fp_classes();
+                    changed |= p.run(self, "fold_fp_classes", Self::fold_fp_classes);
                 }
                 // AMD-only jump threading for repeated tests behind "not found" joins
                 // (`JAXE` `735b23a` / `17-revive`; `LARP_REPEATED_TESTS`, default `host_amd()`).
                 if passes & FACTS != 0 && crate::emit::repeated_tests_enabled() {
-                    let threaded = self.thread();
+                    let threaded = p.run(self, "thread", Self::thread);
                     cfg_changed |= threaded;
                     changed |= threaded;
                 }
                 if passes & GUARDED_FACTS != 0 {
-                    changed |= self.simplify_guarded_uses();
+                    changed |= p.run(self, "simplify_guarded_uses", Self::simplify_guarded_uses);
                 }
                 if passes & FOLD != 0 {
-                    changed |= self.simplify_select_trees();
-                    changed |= self.narrow_guarded_selects();
-                    changed |= self.branch_on_plain_conditions();
+                    changed |= p.run(self, "simplify_select_trees", Self::simplify_select_trees);
+                    changed |= p.run(self, "narrow_guarded_selects", Self::narrow_guarded_selects);
+                    changed |= p.run(self, "branch_on_plain_conditions", Self::branch_on_plain_conditions);
                     if passes & IDIOMS != 0 {
-                        changed |= self.retype_float_joins();
+                        changed |= p.run(self, "retype_float_joins", Self::retype_float_joins);
                     }
-                    let pruned = self.prune();
+                    let pruned = p.run(self, "prune", Self::prune);
                     cfg_changed |= pruned;
                     changed |= pruned;
-                    let simplified = self.simplify_cfg(None);
+                    let simplified = p.run(self, "simplify_cfg", |m| m.simplify_cfg(None));
                     cfg_changed |= simplified;
                     changed |= simplified;
                 }
                 if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) {
-                    let folded = self.fold_simple_diamonds();
+                    let folded = p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds);
                     cfg_changed |= folded;
                     changed |= folded;
                 }
                 if passes & WIDE != 0 {
                     if cfg.wide_shifted_loads {
-                        changed |= self.reassociate_aligned_add_or();
+                        changed |= p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or);
                     }
-                    changed |= self.coalesce_raw_loads();
+                    changed |= p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
                 }
                 if passes & LICM != 0 && cfg.licm != LicmMode::None {
                     let old_blocks = self.blocks.len();
-                    let hoisted = self.hoist_loop_invariant(cfg.licm, &mut hoisted_per_loop);
+                    let hoisted = p.run(self, "licm", |m| m.hoist_loop_invariant(cfg.licm, &mut hoisted_per_loop));
                     if self.blocks.len() != old_blocks {
                         cfg_changed = true;
                     }
                     changed |= hoisted;
                 }
                 if passes & REUSE != 0 && cfg.hoist_heap_handles {
-                    changed |= self.hoist_heap_handles();
+                    changed |= p.run(self, "hoist_heap_handles", Self::hoist_heap_handles);
                 }
                 if passes & FOLD != 0 {
-                    changed |= self.fold_uniform_wave_reads();
-                    let collapsed = self.collapse_invariant_wave_waterfalls();
+                    changed |= p.run(self, "fold_uniform_wave_reads", Self::fold_uniform_wave_reads);
+                    let collapsed = p.run(self, "collapse_invariant_wave_waterfalls", Self::collapse_invariant_wave_waterfalls);
                     cfg_changed |= collapsed;
                     changed |= collapsed;
                 }
                 if passes & (FOLD | WIDE) == (FOLD | WIDE) {
-                    let rewritten = self.rewrite_interval_scan_loops();
+                    let rewritten = p.run(self, "rewrite_interval_scan_loops", Self::rewrite_interval_scan_loops);
                     cfg_changed |= rewritten;
                     changed |= rewritten;
                 }
@@ -1061,102 +1062,102 @@ impl Module {
             }
         } else if passes & WIDE != 0 {
             if cfg.wide_shifted_loads {
-                self.reassociate_aligned_add_or();
+                p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or);
             }
-            self.coalesce_raw_loads();
+            p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
-            self.drop_dead();
-            if self.remove_guarded_selects() {
-                self.merge(passes, cfg, &mut None);
+            p.run(self, "drop_dead", Self::drop_dead);
+            if p.run(self, "remove_guarded_selects", Self::remove_guarded_selects) {
+                p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
             }
         }
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
-            self.place_descriptors(cfg.descriptors);
+            p.run(self, "place_descriptors", |m| m.place_descriptors(cfg.descriptors));
             if passes & WIDE != 0 {
-                self.coalesce_raw_loads();
+                p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
             }
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
-            let _ = self.fold_simple_diamonds();
+            let _ = p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds);
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
-            let _ = self.retype_float_joins();
+            let _ = p.run(self, "retype_float_joins", Self::retype_float_joins);
             if !self.whole_quad.is_empty() {
-                self.fold_quad_derivatives();
+                p.run(self, "fold_quad_derivatives", Self::fold_quad_derivatives);
             }
         }
         if self.fast_fp
             && self.allow_fmad_contract
             && passes & (FOLD | DEAD) == (FOLD | DEAD)
         {
-            self.contract_non_strict_fmad();
+            p.run(self, "contract_non_strict_fmad", Self::contract_non_strict_fmad);
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
-            self.merge_linear_blocks();
+            p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
         }
         if passes & WIDE != 0 {
-            if self.reassociate_aligned_add_or() {
-                self.coalesce_raw_loads();
+            if p.run(self, "reassociate_aligned_add_or", Self::reassociate_aligned_add_or) {
+                p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
             }
         }
         if passes & LOADS != 0 {
-            self.coalesce_raw_reads();
+            p.run(self, "coalesce_raw_reads", Self::coalesce_raw_reads);
         }
         if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
             // Retyping and widening can expose matches after the first walk.
-            self.merge(passes & (REUSE | FIXED), cfg, &mut None);
+            p.run(self, "merge", |m| m.merge(passes & (REUSE | FIXED), cfg, &mut None));
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
-            self.narrow_raw_loads();
+            p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
         }
         // `FINITE_MUL` (`27-cnf-kittygasm`) + `Mangrove` `spec.rs` sound proofs.
         let mut proof_changed = false;
         if passes & FINITE_MUL != 0 {
-            proof_changed |= self.simplify_legacy_mul();
+            proof_changed |= p.run(self, "simplify_legacy_mul", Self::simplify_legacy_mul);
         }
         if passes & FOLD != 0 && !self.blocks.is_empty() {
             if crate::emit::maxmin_prove_enabled() {
-                proof_changed |= self.prove_maxmin_fixes().proven > 0;
+                proof_changed |= p.run(self, "prove_maxmin_fixes", |m| m.prove_maxmin_fixes().proven > 0);
             }
             if crate::emit::clamp_prove_enabled() {
-                proof_changed |= self.prove_clamps().proven > 0;
+                proof_changed |= p.run(self, "prove_clamps", |m| m.prove_clamps().proven > 0);
             }
         }
         if proof_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-            self.merge(passes, cfg, &mut None);
+            p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
         }
         // D2 title-neutral exact lifting passes (Atlas Package / `larpception` `b8164b8`).
         if passes & D2 != 0 && !self.blocks.is_empty() {
             let mut d2_changed = false;
             if passes & WAVESPLIT != 0 {
-                d2_changed |= self.pass_wavesplit(ctx);
+                d2_changed |= p.run(self, "pass_wavesplit", |m| m.pass_wavesplit(ctx));
             }
             if passes & LDSRANGE != 0 {
-                d2_changed |= self.pass_ldsrange(ctx);
+                d2_changed |= p.run(self, "pass_ldsrange", |m| m.pass_ldsrange(ctx));
             }
             if passes & DESCHOIST != 0 {
                 // Honor `OptProfile` (`NoHoist`/`Aggressive`): skip D2 loop handle hoisting
                 // when pressure relief disabled descriptor/LICM hoisting, while keeping SRV merge.
                 if cfg.descriptors != DescMode::None && cfg.licm != LicmMode::None {
-                    d2_changed |= self.pass_deschoist(ctx);
+                    d2_changed |= p.run(self, "pass_deschoist", |m| m.pass_deschoist(ctx));
                 } else {
-                    d2_changed |= self.deschoist_merge_srv_loads(ctx);
+                    d2_changed |= p.run(self, "deschoist_merge_srv_loads", |m| m.deschoist_merge_srv_loads(ctx));
                 }
             }
             if passes & BARRIER != 0 {
-                d2_changed |= self.pass_barrier(ctx);
+                d2_changed |= p.run(self, "pass_barrier", |m| m.pass_barrier(ctx));
             }
             if passes & MEMFENCE != 0 {
-                d2_changed |= self.pass_memfence(ctx);
+                d2_changed |= p.run(self, "pass_memfence", |m| m.pass_memfence(ctx));
             }
             if d2_changed && passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
                 let mut tree = None;
                 for _ in 0..4 {
-                    let mut changed = self.merge(passes, cfg, &mut tree);
+                    let mut changed = p.run(self, "merge", |m| m.merge(passes, cfg, &mut tree));
                     let mut cfg_changed = false;
                     if passes & FOLD != 0 {
-                        let pruned = self.prune();
+                        let pruned = p.run(self, "prune", Self::prune);
                         cfg_changed |= pruned;
                         changed |= pruned;
                     }
@@ -1170,24 +1171,24 @@ impl Module {
             }
         }
         if passes & JUMPS != 0 && !self.blocks.is_empty() {
-            self.forward();
+            p.run(self, "forward", Self::forward);
         }
         if passes & DEAD != 0 {
             if crate::emit::shader_signs_enabled() {
-                self.drop_zero_signs();
+                p.run(self, "drop_zero_signs", Self::drop_zero_signs);
             }
-            self.drop_dead();
-            self.dedup_barriers();
+            p.run(self, "drop_dead", Self::drop_dead);
+            p.run(self, "dedup_barriers", Self::dedup_barriers);
             if passes & JUMPS != 0 && !self.blocks.is_empty() {
-                self.forward();
+                p.run(self, "forward", Self::forward);
             }
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
             {
-                used_sink_remat = self.sink_and_rematerialize(cfg.sink_remat);
+                used_sink_remat = p.run(self, "sink_and_rematerialize", |m| m.sink_and_rematerialize(cfg.sink_remat));
                 if used_sink_remat {
-                    self.drop_dead();
+                    p.run(self, "drop_dead", Self::drop_dead);
                 }
             }
             // Opt-in `Mangrove` live-range, latency, group & view-bases passes.
@@ -1195,25 +1196,27 @@ impl Module {
                 let mut late_changed = false;
                 let best = crate::emit::by_hash::recompile_best_current();
                 if best & crate::emit::by_hash::BEST_MEETINGS != 0 {
-                    late_changed |= self.drop_meetings(false) > 0;
+                    late_changed |= p.run(self, "drop_meetings", |m| m.drop_meetings(false) > 0);
                 }
                 if best & crate::emit::by_hash::BEST_LOOP_READ != 0 {
-                    late_changed |= self.loop_reads(false, false) > 0;
+                    late_changed |= p.run(self, "loop_reads", |m| m.loop_reads(false, false) > 0);
                 }
                 let sink_f = crate::emit::sink_forms();
                 if sink_f != 0 {
-                    let s = self.sink(sink_f, false);
-                    late_changed |= s.sunk + s.moved > 0;
+                    late_changed |= p.run(self, "sink", |m| {
+                        let s = m.sink(sink_f, false);
+                        s.sunk + s.moved > 0
+                    });
                 }
                 if crate::emit::load_spec_enabled()
                     || (best & crate::emit::by_hash::BEST_LOAD_SPEC != 0)
                 {
-                    late_changed |= self.load_spec(false).moved > 0;
+                    late_changed |= p.run(self, "load_spec", |m| m.load_spec(false).moved > 0);
                 }
                 let pref_f = crate::emit::loop_prefetch_form();
                 if pref_f != 0 {
                     for _ in 0..(if pref_f >= 3 { 1 } else { 3 }) {
-                        if self.loop_prefetch(false, u32::from(pref_f)).moved == 0 {
+                        if !p.run(self, "loop_prefetch", |m| m.loop_prefetch(false, u32::from(pref_f)).moved > 0) {
                             break;
                         }
                         late_changed = true;
@@ -1221,26 +1224,29 @@ impl Module {
                 }
                 let remat_f = crate::emit::remat_forms();
                 if remat_f != 0 {
-                    late_changed |= self.remat(remat_f, false).made > 0;
+                    late_changed |= p.run(self, "remat", |m| m.remat(remat_f, false).made > 0);
                 }
                 let (run_bases, join_bases) = crate::emit::by_hash::view_bases_current();
                 if run_bases {
-                    let f = self.view_bases(join_bases, false);
-                    late_changed |= f.based > 0 || f.joined > 0;
+                    late_changed |= p.run(self, "view_bases", |m| {
+                        let f = m.view_bases(join_bases, false);
+                        f.based > 0 || f.joined > 0
+                    });
                 }
                 if late_changed {
-                    self.drop_dead();
+                    p.run(self, "drop_dead", Self::drop_dead);
                 }
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS | D2) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
-            self.drop_unused_functions();
+            p.run(self, "drop_unused_functions", Self::drop_unused_functions);
         }
         // Last: side-entered loop tail duplication (`17-revive` / `Edynu`, 1/8 budget rollback).
         if passes & TAILS != 0 && !self.blocks.is_empty() {
-            self.tails();
+            p.run(self, "tails", Self::tails);
         }
+        p.finish();
         OptSummary {
             used_sink_remat,
             est_vgprs: pressure.est_vgprs,
@@ -16832,7 +16838,7 @@ mod pr3145_tests {
         let void = m.void();
         let fty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(fty);
-        let pure = m.function("dx.op.binary.i32", fty, Some(Attr::ReadNone), false);
+        let pure = m.function("dx.op.pure.i32", fty, Some(Attr::ReadNone), false);
         let reads = m.function("dx.op.bufferLoad.i32", fty, Some(Attr::ReadOnly), false);
         let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
         let main_ty = m.func_ty(void, vec![]);
@@ -17001,12 +17007,13 @@ mod pr3145_tests {
 
     #[test]
     fn float_arithmetic_is_not_folded() {
-        let Kit {
-            mut m, b, writes, ..
-        } = kit();
+        let Kit { mut m, b, .. } = kit();
         let f32t = m.float();
         let fty = m.func_ty(f32t, vec![f32t, f32t]);
         let input = m.function("dx.op.loadInput.f32", fty, Some(Attr::ReadNone), false);
+        let void = m.void();
+        let sink_ty = m.func_ty(void, vec![f32t, f32t]);
+        let writes = m.function("dx.op.bufferStore.f32", sink_ty, Some(Attr::NoUnwind), false);
         let (zero, one, two) = (m.f32(0), m.f32(1.0f32.to_bits()), m.f32(2.0f32.to_bits()));
         let x = m.call(b, input, vec![zero, zero]);
         let y = m.call(b, input, vec![one, one]);
@@ -17849,6 +17856,8 @@ mod pr3145_tests {
                                 };
                                 u64::from(res)
                             }
+                            "dx.op.pure.i32" => a[0].min(a[1]),
+                            "dx.op.binary.i32" if a.len() == 3 && a[0] == 40 => a[1].min(a[2]),
                             "dx.op.binary.i32" => a[0].min(a[1]),
                             "dx.op.cbufferLoadLegacy.i32" => u64::from(
                                 inputs[a[0] as usize % inputs.len()].rotate_left(a[1] as u32 & 31),
@@ -18329,7 +18338,7 @@ mod pr3145_tests {
             k: Kit {
                 mut m,
                 b: entry,
-                pure,
+                pure: _,
                 reads: _,
                 writes,
             },
@@ -18347,6 +18356,8 @@ mod pr3145_tests {
         let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
         let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
         let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let bin3_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let bin3 = m.function("dx.op.binary.i32", bin3_ty, Some(Attr::ReadNone), false);
         let (k11, k0, k448, k5, k40, k999999, k218, k216) = (
             m.i32(11),
             m.i32(0),
@@ -18363,7 +18374,7 @@ mod pr3145_tests {
         for b in [left, right] {
             let sum = m.bin(b, Bin::Add, base, k448);
             let idx = m.bin(b, Bin::LShr, sum, k5);
-            let clamped = m.call(b, pure, vec![k40, idx, k999999]);
+            let clamped = m.call(b, bin3, vec![k40, idx, k999999]);
             let h = m.call(b, heap, vec![k218, clamped, f_false, f_false]);
             let ah = m.call(b, ann, vec![k216, h, props]);
             let bk = m.i32(b as u32);
@@ -18610,7 +18621,7 @@ mod pr3145_tests {
             Attr::ReadOnly,
             h_ty,
             218,
-            &[k0, k0, bfalse, bfalse],
+            &[k0, bfalse, bfalse],
         );
         let smp = m.emit_dx_op(
             entry,
@@ -18618,7 +18629,7 @@ mod pr3145_tests {
             Attr::ReadOnly,
             h_ty,
             218,
-            &[k1, btrue, bfalse, bfalse],
+            &[k1, btrue, bfalse],
         );
         let z0 = m.cast(entry, Cast::ZExt, d0, i64t);
         let z1 = m.cast(entry, Cast::ZExt, d1, i64t);
@@ -19912,11 +19923,12 @@ mod pr3145_tests {
         let t252 = s.root_srv_handle(SLOT_TABLES);
         s.m.terminate(entry, Term::CondBr(cond, left, right));
 
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
         let emit_t252_load = |s: &mut crate::emit::shader::Shader, blk: usize| -> V {
             let shr = s.m.bin(blk, Bin::LShr, tbl_base, k5);
             let shl = s.m.bin(blk, Bin::Shl, shr, k2);
             let off = s.m.bin(blk, Bin::Add, shl, k20);
-            let ld = s.op(blk, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[t252, off, undef, m1, k4]);
+            let ld = s.op(blk, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[t252, off, undef, m1, k4]);
             s.m.extract(blk, ld, 0)
         };
         let v_left = emit_t252_load(&mut s, left);

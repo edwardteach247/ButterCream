@@ -1643,6 +1643,42 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x3400_1460, // 1d4 v_lshlrev_b32_e32 v0, s96, v10 (was 1): x
         ],
     },
+    // CS_TemporalResolve2_Water (9a33a94e28209a2f, `57-larp-more-better` W9D+-6):
+    // Adapted from upstream community shader-translator contributors (GPL-3.0-or-later).
+    // Convert the nine history candidates first and halve only on the reconstruction path,
+    // and at full resolution (s96 == 0) branch past the three half-res neighbor stores
+    // (+1,0), (0,+1), (+1,+1) so adjacent lanes across tile boundaries do not race.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x11e8c,
+        to: 0x11ea8,
+        every_host: true,
+        words: &[
+            0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+            0x7E1C_0F0E, // v_cvt_u32_f32 v14, v14
+            0x7E1E_0F0F, // v_cvt_u32_f32 v15, v15
+            0xBF87_002B, // s_cbranch_vccnz 0x11f48
+            0x2C1C_1C81, // v_lshrrev_b32 v14, 1, v14
+            0x2C1E_1E81, // v_lshrrev_b32 v15, 1, v15
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x12f98,
+        to: 0x12f9c,
+        every_host: true,
+        words: &[0xBF06_8060], // s_cmp_eq_u32 s96, 0
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x13048,
+        to: 0x1304c,
+        every_host: true,
+        words: &[0xBF85_0062], // s_cbranch_scc1 0x131d4 (s_endpgm)
+    },
     // Noon phone screen brightness (`909d7b7af414d9e0`, `PS_DeferredTextured`,
     // `28-vodka-gtx10`, GPL-3.0-or-later): replaces `1/L` with `max(1/L, L^1.5/512)`
     // so the phone screen remains readable at noon (L=256) without changing evening/night.

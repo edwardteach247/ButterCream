@@ -109,9 +109,11 @@ mod container;
 mod counted;
 pub(crate) mod dxc_opt;
 mod f16native;
+pub mod hdr_join;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+mod join;
 mod levers;
 mod lower;
 mod made;
@@ -126,6 +128,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+pub(crate) mod tile_balance;
 mod tiles;
 pub mod validator;
 mod wave;
@@ -1094,7 +1097,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
     let dxil = c
         .part(FourCC::DXIL)
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -1105,7 +1108,115 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
         .ok_or(ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
-        })
+        })?;
+    tile_balance::apply(c.raw, &mut native);
+    Ok(native)
+}
+
+/// Whether `LARP_SHADER_SINK_LCA` is enabled (default ON; used by `by_hash::tune_table`
+/// and Phase 6 `sink_to_lca`).
+pub fn sink_lca() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SHADER_SINK_LCA")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Whether W4 Blackwell register-cliff capping (`LARP_W4_CLIFF`) is enabled.
+pub(crate) fn w4_cliff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_W4_CLIFF")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
+/// Returning LDS counter/exchange/CAS/append/consume operations whose ordering across two
+/// 32-lane halves of one 64-lane console wave can interleave when executed more than once
+/// (`57-larp-more-better` W9D+-6, `CS_Visibility` `369cbe906ea72764`).
+pub(super) fn is_returning_lds_counter(name: &str) -> bool {
+    matches!(
+        name,
+        "ds_add_rtn_u32"
+            | "ds_sub_rtn_u32"
+            | "ds_rsub_rtn_u32"
+            | "ds_inc_rtn_u32"
+            | "ds_dec_rtn_u32"
+            | "ds_add_rtn_u64"
+            | "ds_sub_rtn_u64"
+            | "ds_rsub_rtn_u64"
+            | "ds_inc_rtn_u64"
+            | "ds_dec_rtn_u64"
+            | "ds_wrxchg_rtn_b32"
+            | "ds_wrxchg_rtn_b64"
+            | "ds_wrxchg2_rtn_b32"
+            | "ds_wrxchg2_rtn_b64"
+            | "ds_wrxchg2st64_rtn_b32"
+            | "ds_wrxchg2st64_rtn_b64"
+            | "ds_cmpst_rtn_b32"
+            | "ds_cmpst_rtn_b64"
+            | "ds_cmpst_rtn_f32"
+            | "ds_cmpst_rtn_f64"
+            | "ds_condxchg32_rtn_b64"
+            | "ds_append"
+            | "ds_consume"
+            | "ds_ordered_count"
+    )
+}
+
+fn block_in_loop(p: &ir::Program, start: usize) -> bool {
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = p.blocks[start].exit.successors().to_vec();
+    while let Some(b) = stack.pop() {
+        if b == start {
+            return true;
+        }
+        if !seen[b] {
+            seen[b] = true;
+            stack.extend(p.blocks[b].exit.successors());
+        }
+    }
+    false
+}
+
+/// Whether `p` can execute two or more returning LDS counter/exchange atomics dynamically
+/// (either >= 2 static ops, or a single op in a loop block).
+pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
+    let mut first_block = None;
+    let mut count = 0usize;
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for inst in &blk.insts {
+            if is_returning_lds_counter(inst.name()) {
+                count += 1;
+                if count >= 2 {
+                    return true;
+                }
+                first_block = Some(b);
+            }
+        }
+    }
+    first_block.is_some_and(|b| block_in_loop(p, b))
+}
+
+fn pair_lds_counters(c: &Container, native: &NativeProgram, p: &ir::Program) -> bool {
+    host_uses_wave32()
+        && native.wave64
+        && matches!(
+            native.io,
+            crate::native::StageIo::Cs(cs)
+                if cs.threads.iter().product::<u32>() == 64
+                    && cs.lds_bytes().max(by_hash::lds_bytes(&native.code).unwrap_or(0)) > 0
+        )
+        && has_multi_returning_lds_counters(p)
+        && (by_hash::hash(c) == 0x369c_be90_6ea7_2764
+            || by_hash::rule(c).is_none())
 }
 
 /// Whether [`translate`] of `container` can differ between builds with and without the
@@ -1643,11 +1754,12 @@ fn emit_forms(
             }
         }
     }
-    // `56-mothercore 045ace51` / `12-funk-larp 48cf4e3c` (W9D-11): try `Rule::LanePairs`
+    // `56-mothercore 045ace51` / `12-funk-larp 48cf4e3c` (W9D-11) & `CS_Visibility`
+    // (`57-larp-more-better` W9D+-6): try `Rule::LanePairs` (and multi returning LDS counters)
     // BEFORE `emit_program` on Wave32 hosts so shaders whose half-wave form compiles but
-    // loops forever on inactive lanes (`0xe4a9f58e`, `0x1f1fbd86`, `0x2561af95`) take
+    // loops forever on inactive lanes or races across returning LDS counter atomics take
     // exact 2-lanes-per-thread pairing immediately.
-    if by_hash::rule(c) == Some(by_hash::Rule::LanePairs)
+    if (by_hash::rule(c) == Some(by_hash::Rule::LanePairs) || pair_lds_counters(c, native, p))
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
@@ -2645,7 +2757,9 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let mut l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
+    })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
     let wave_size = l.wave_size;
     let shader = HostShader {

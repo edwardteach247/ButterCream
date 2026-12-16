@@ -273,4 +273,8 @@
     (0xbad0_1f53_f532_48e5, Rule::LanePairs),
     (0x5dc3_b259_8662_2949, Rule::LanePairs),
     (0xfd46_5200_3220_8bed, Rule::LanePairs),
+    // CS_Visibility (`57-larp-more-better` W9D+-6): multiple returning LDS counter
+    // atomics must stay in a single paired host wave so two 32-lane halves cannot
+    // interleave emitter sort-key prefixes and base offsets.
+    (0x369c_be90_6ea7_2764, Rule::LanePairs),
 ]
