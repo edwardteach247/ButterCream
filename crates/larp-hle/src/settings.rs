@@ -162,6 +162,12 @@ struct State {
     applied: bool,
     /// Two-way Launcher <-> F10 sync log (`LARP_LAUNCHER_SYNC=1`, `f10-sync.json`).
     sync: sync::SyncLog,
+    /// `heat_haze` (`W8E-3` / `LARP_HEAT_HAZE`) in `settings.ini`: `None` = default (`on`).
+    heat_haze_wanted: Option<bool>,
+    /// Effective `heat_haze` kept state latched for this run (`ask_heat_haze`).
+    heat_haze_running: bool,
+    /// Non-`None` when `LARP_HEAT_HAZE` fixes the option from the environment.
+    heat_haze_env: Option<bool>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -176,6 +182,57 @@ static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
 /// Whether ray-traced reflections should be patched to full render resolution at start.
 pub fn full_reflections() -> bool {
     FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
+/// Parses a `settings.ini` `heat_haze` value (`default`, `on`/`1`, `off`/`0`).
+pub(super) fn parse_heat_haze_ini(raw: &str) -> Option<Option<bool>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => Some(None),
+        "1" | "on" | "true" | "yes" => Some(Some(true)),
+        "0" | "off" | "false" | "no" => Some(Some(false)),
+        _ => None,
+    }
+}
+
+fn parse_heat_haze_env(raw: Option<&str>) -> Option<bool> {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Human-readable active settings summary for `bug_bundle::set_summary_provider`.
+pub fn bug_bundle_summary() -> Vec<String> {
+    let mut lines = vec![format!("Console: {}", larp_gpu::console::current().name())];
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return lines;
+    };
+    let mut active: Vec<String> = s
+        .opts
+        .iter()
+        .filter_map(|o| {
+            if let Some((text, _)) = &o.env {
+                Some(format!("{}={text} (env)", o.def.key))
+            } else {
+                o.running.map(|i| format!("{}={}", o.def.key, o.def.choices[i].text))
+            }
+        })
+        .collect();
+    if !s.heat_haze_running {
+        active.push(if s.heat_haze_env.is_some() {
+            "heat_haze=off (env)".to_owned()
+        } else {
+            "heat_haze=off".to_owned()
+        });
+    }
+    if active.is_empty() {
+        lines.push("Settings: all defaults".to_owned());
+    } else {
+        lines.push(format!("Settings: {}", active.join(", ")));
+    }
+    lines
 }
 
 pub(super) fn menu_open() -> bool {
@@ -895,7 +952,21 @@ pub fn load(path: PathBuf) {
             path.display()
         );
     }
+    let mut heat_haze_wanted: Option<bool> = None;
+    let mut heat_haze_env = parse_heat_haze_env(std::env::var("LARP_HEAT_HAZE").ok().as_deref());
     for e in file.entries() {
+        if e.key == "heat_haze" {
+            match parse_heat_haze_ini(e.value) {
+                Some(pick) => heat_haze_wanted = pick,
+                None => tracing::warn!(
+                    "settings: {} line {}: `{}` is not a value of heat_haze (default, off, on), ignored",
+                    path.display(),
+                    e.line,
+                    e.value
+                ),
+            }
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -917,6 +988,13 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    if sync_log.active()
+        && let Some(env_val) = heat_haze_env.take()
+    {
+        heat_haze_wanted = Some(env_val);
+    }
+    let heat_haze_running = heat_haze_env.unwrap_or_else(|| heat_haze_wanted.unwrap_or(true));
+    larp_gpu::ask_heat_haze(heat_haze_running);
     for o in &mut opts {
         // When two-way Launcher <-> F10 sync is active (`LARP_LAUNCHER_SYNC=1`),
         // launcher-passed env vars seed the option cleanly without locking it read-only in F10.
@@ -947,12 +1025,15 @@ pub fn load(path: PathBuf) {
     {
         larp_gpu::set_ultra_gi_reflections(true);
     }
-    let set: Vec<String> = opts
+    let mut set: Vec<String> = opts
         .iter()
         .filter(|o| o.wanted.is_some())
         .map(|o| format!("{}={}", o.def.key, o.text(o.wanted)))
         .collect();
-    let fixed: Vec<String> = opts
+    if let Some(kept) = heat_haze_wanted {
+        set.push(format!("heat_haze={}", if kept { "on" } else { "off" }));
+    }
+    let mut fixed: Vec<String> = opts
         .iter()
         .filter_map(|o| {
             o.env
@@ -969,6 +1050,9 @@ pub fn load(path: PathBuf) {
                 })
         })
         .collect();
+    if let Some(kept) = heat_haze_env {
+        fixed.push(format!("heat_haze={} (LARP_HEAT_HAZE)", if kept { "on" } else { "off" }));
+    }
     println!(
         "settings       {}: {}{}",
         path.display(),
@@ -1001,6 +1085,14 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    HDR_REFRESH.store(
+        if larp_gpu::hdr::hdr_enabled() {
+            HDR_REFRESH_ARMED
+        } else {
+            HDR_REFRESH_DONE
+        },
+        Ordering::Release,
+    );
     *state() = Some(State {
         path,
         file,
@@ -1011,6 +1103,9 @@ pub fn load(path: PathBuf) {
         live: false,
         applied: false,
         sync: sync_log,
+        heat_haze_wanted,
+        heat_haze_running,
+        heat_haze_env,
     });
 }
 
@@ -1545,10 +1640,45 @@ pub unsafe fn updating(manager: usize) {
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
+/// Startup 1-frame HDR calibration refresh (`01-vodka 1c0235c`): once HDR output
+/// is active and the 3D world has continuously drawn for [`HDR_REFRESH_SETTLE`],
+/// nudges `hdr_peak_brightness` by 1 nit for a single frame and restores the exact
+/// configured value on the following frame so the title commits its live HDR
+/// calibration uniforms (`hdrPeakBrightness`, `hdrBlackLevels`, `hdrIntensity`).
+const HDR_REFRESH_ARMED: u8 = 0;
+const HDR_REFRESH_RESTORE: u8 = 1;
+const HDR_REFRESH_DONE: u8 = 2;
+const HDR_REFRESH_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+static HDR_REFRESH: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(HDR_REFRESH_DONE);
+
+fn hdr_refresh_due(state: u8, active: bool, world_for: Option<std::time::Duration>) -> bool {
+    match state {
+        HDR_REFRESH_RESTORE => true,
+        HDR_REFRESH_ARMED => active && world_for.is_some_and(|d| d >= HDR_REFRESH_SETTLE),
+        _ => false,
+    }
+}
+
+fn hdr_refresh_nudge(target: f64) -> f64 {
+    if target >= 500.0 {
+        target - 1.0
+    } else {
+        target + 1.0
+    }
+}
+
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
-    if !QUEUED.load(Ordering::Acquire) {
+    let queued = QUEUED.load(Ordering::Acquire);
+    let hdr_state = HDR_REFRESH.load(Ordering::Acquire);
+    let hdr_due = if hdr_state == HDR_REFRESH_DONE {
+        false
+    } else {
+        hdr_refresh_due(hdr_state, larp_gpu::hdr::active(), larp_gpu::hdr::world_drawn_for())
+    };
+    if !queued && !hdr_due {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1582,6 +1712,8 @@ pub unsafe fn asking(manager: usize) {
     let mut recalc_draw_scale = false;
     let mut frame_rate_queued = false;
     let mut sync_interval_queued = false;
+    let mut hdr_peak_queued = false;
+    let mut hdr_calib_queued = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -1589,6 +1721,12 @@ pub unsafe fn asking(manager: usize) {
         o.running = pick;
         frame_rate_queued |= o.def.key == "frame_rate";
         sync_interval_queued |= o.def.key == "sync_interval";
+        if o.def.key == "hdr_peak_brightness" {
+            hdr_peak_queued = true;
+            hdr_calib_queued = true;
+        } else if matches!(o.def.key, "hdr_black_level" | "hdr_brightness") {
+            hdr_calib_queued = true;
+        }
         if o.def.key == "scaling_mode" {
             larp_gpu::dlss::ask_own_scale(render_scale(o.def, o.written()));
         }
@@ -1618,6 +1756,50 @@ pub unsafe fn asking(manager: usize) {
                 recalc_draw_scale = true;
             }
             given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    let mut next_hdr_state: Option<u8> = None;
+    if hdr_calib_queued
+        && hdr_state == HDR_REFRESH_ARMED
+        && larp_gpu::hdr::active()
+        && larp_gpu::hdr::world_drawn_for().is_some()
+    {
+        HDR_REFRESH.store(HDR_REFRESH_DONE, Ordering::Release);
+    } else if s.applied && hdr_due {
+        if hdr_state == HDR_REFRESH_RESTORE {
+            for key in ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness"] {
+                if key == "hdr_peak_brightness" && hdr_peak_queued {
+                    continue;
+                }
+                if let Some(o) = s.opts.iter().find(|o| o.def.key == key)
+                    && let Some(v) = o.written().or(o.title)
+                {
+                    // SAFETY: our copy, BLOCK_SIZE bytes.
+                    unsafe { put(block, o.def.target, v) };
+                }
+            }
+            given.push("hdr_startup_refresh=restore".to_owned());
+            next_hdr_state = Some(HDR_REFRESH_DONE);
+        } else if hdr_state == HDR_REFRESH_ARMED
+            && !queued
+            && let Some(peak) = s.opts.iter().find(|o| o.def.key == "hdr_peak_brightness")
+        {
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            let cur = unsafe { get(block, peak.def.target) }.unwrap_or(1000.0);
+            let target = peak.written().or(peak.title).unwrap_or(cur);
+            let nudged = hdr_refresh_nudge(target);
+            // SAFETY: our copy, BLOCK_SIZE bytes.
+            unsafe { put(block, peak.def.target, nudged) };
+            for key in ["hdr_black_level", "hdr_brightness"] {
+                if let Some(o) = s.opts.iter().find(|o| o.def.key == key)
+                    && let Some(v) = o.written()
+                {
+                    // SAFETY: our copy, BLOCK_SIZE bytes.
+                    unsafe { put(block, o.def.target, v) };
+                }
+            }
+            given.push(format!("hdr_startup_refresh=nudge({})", nudged as u32));
+            next_hdr_state = Some(HDR_REFRESH_RESTORE);
         }
     }
     if recalc_draw_scale {
@@ -1672,7 +1854,9 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_motion_blur_floor(block) };
     }
-    QUEUED.store(false, Ordering::Release);
+    if queued {
+        QUEUED.store(false, Ordering::Release);
+    }
     drop(guard);
     if given.is_empty() {
         return;
@@ -1686,6 +1870,19 @@ pub unsafe fn asking(manager: usize) {
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };
+    if let Some(next) = next_hdr_state {
+        if next == HDR_REFRESH_RESTORE {
+            if changed & 1 != 0 {
+                HDR_REFRESH.store(HDR_REFRESH_RESTORE, Ordering::Release);
+                tracing::debug!("settings: startup 1-frame HDR refresh nudge sent");
+            } else {
+                HDR_REFRESH.store(HDR_REFRESH_DONE, Ordering::Release);
+            }
+        } else {
+            HDR_REFRESH.store(HDR_REFRESH_DONE, Ordering::Release);
+            tracing::info!("settings: startup 1-frame HDR calibration refresh completed");
+        }
+    }
     #[cfg(feature = "diagnostics")]
     count::given(changed & 1 != 0);
     println!(
@@ -1944,5 +2141,35 @@ mod floor_tests {
             SyncIntervalChange::Unchanged
         );
         assert_eq!(unsafe { get(ptr, target) }, Some(2.0));
+    }
+
+    #[test]
+    fn heat_haze_ini_and_env_parsing() {
+        assert_eq!(parse_heat_haze_ini("default"), Some(None));
+        assert_eq!(parse_heat_haze_ini("on"), Some(Some(true)));
+        assert_eq!(parse_heat_haze_ini("1"), Some(Some(true)));
+        assert_eq!(parse_heat_haze_ini("off"), Some(Some(false)));
+        assert_eq!(parse_heat_haze_ini("0"), Some(Some(false)));
+        assert_eq!(parse_heat_haze_ini("nope"), None);
+        assert_eq!(parse_heat_haze_env(None), None);
+        assert_eq!(parse_heat_haze_env(Some("0")), Some(false));
+        assert_eq!(parse_heat_haze_env(Some("off")), Some(false));
+        assert_eq!(parse_heat_haze_env(Some("1")), Some(true));
+        assert_eq!(parse_heat_haze_env(Some("on")), Some(true));
+        assert_eq!(parse_heat_haze_env(Some("garbage")), None);
+        assert!(file::default_text().contains("heat_haze = default"));
+    }
+
+    #[test]
+    fn hdr_startup_refresh_waits_for_active_world_and_nudges_by_one_nit() {
+        use std::time::Duration;
+        assert!(!hdr_refresh_due(HDR_REFRESH_DONE, true, Some(Duration::from_secs(5))));
+        assert!(!hdr_refresh_due(HDR_REFRESH_ARMED, false, Some(Duration::from_secs(5))));
+        assert!(!hdr_refresh_due(HDR_REFRESH_ARMED, true, None));
+        assert!(!hdr_refresh_due(HDR_REFRESH_ARMED, true, Some(Duration::from_millis(500))));
+        assert!(hdr_refresh_due(HDR_REFRESH_ARMED, true, Some(HDR_REFRESH_SETTLE)));
+        assert!(hdr_refresh_due(HDR_REFRESH_RESTORE, false, None));
+        assert_eq!(hdr_refresh_nudge(1000.0), 999.0);
+        assert_eq!(hdr_refresh_nudge(400.0), 401.0);
     }
 }

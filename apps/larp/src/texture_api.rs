@@ -28,7 +28,6 @@ pub struct LarpTexture {
 }
 
 /// GPU backend callbacks registered by the graphics layer (`larp_gpu::texture_override`).
-#[allow(dead_code)]
 pub struct TextureBackend {
     pub list: fn(u32, u32) -> Vec<LarpTexture>,
     pub set_override: fn(&[(u32, u32)], &[u8], u32, u32) -> Option<usize>,
@@ -37,11 +36,31 @@ pub struct TextureBackend {
 
 static BACKEND: OnceLock<TextureBackend> = OnceLock::new();
 
-/// Registers the GPU texture-override backend (called once at startup once
-/// `larp_gpu::texture_override` is integrated).
-#[allow(dead_code)]
+/// Registers the GPU texture-override backend (called once at startup).
 pub fn register_backend(backend: TextureBackend) {
     let _ = BACKEND.set(backend);
+}
+
+/// Connects the exported C ABI (`larp_texture_*`) to `larp_gpu::texture_override` (`W9E-2`).
+/// Idempotent (`OnceLock`): safe to call before mod loading and again during `run::run`.
+pub fn install() {
+    register_backend(TextureBackend {
+        list: |min, max| {
+            larp_hle::texture_override::texture_list(min, max)
+                .into_iter()
+                .map(|t| LarpTexture {
+                    path: t.path,
+                    index: t.index,
+                    width: t.width,
+                    height: t.height,
+                    format: t.format,
+                    overridden: u32::from(t.overridden),
+                })
+                .collect()
+        },
+        set_override: larp_hle::texture_override::texture_override,
+        clear: larp_hle::texture_override::texture_clear,
+    });
 }
 
 /// The version of these exports ([`VERSION`]).
@@ -157,6 +176,22 @@ mod tests {
             assert_eq!(larp_texture_override([1u32, 2].as_ptr(), 1, [0u8; 4].as_ptr(), 0, 1), -1);
             assert_eq!(larp_texture_override([1u32, 2].as_ptr(), 1, [0u8; 4].as_ptr(), 9000, 1), -1);
             assert_eq!(larp_texture_clear(std::ptr::null(), 1), -1);
+        }
+    }
+
+    #[test]
+    fn install_wires_backend_and_roundtrips_override_and_clear() {
+        install();
+        let ids = [0xCAFE_BABEu32, 42u32];
+        let rgba = [255u8, 64, 32, 255];
+        unsafe {
+            assert_eq!(larp_texture_list(0, 4096, std::ptr::null_mut(), 0), 0);
+            assert_eq!(
+                larp_texture_override(ids.as_ptr(), 1, rgba.as_ptr(), 1, 1),
+                0
+            );
+            assert_eq!(larp_texture_clear(ids.as_ptr(), 1), 1);
+            assert_eq!(larp_texture_clear(ids.as_ptr(), 1), 0);
         }
     }
 }
