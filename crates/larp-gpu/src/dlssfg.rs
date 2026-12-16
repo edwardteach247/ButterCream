@@ -1099,6 +1099,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
     }
+    crate::barriers::record_textures7(&list.list7, &back);
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
@@ -4144,5 +4145,246 @@ mod dlssg_version_tests {
         assert_eq!(sr_lookups, 8);
         assert_eq!(fg_lookups, 1);
         assert!(!check.done);
+    }
+
+    #[test]
+    fn choice_status_marks_mvfg_builtin_and_skodar_nvidia_lock() {
+        let mvfg = super::choice_status_with_vendor(Some(3.0), crate::vendor::AMD, false);
+        assert!(mvfg.usable);
+        assert_eq!(mvfg.badge, "Built-in");
+
+        let skodar_amd = super::choice_status_with_vendor(Some(5.0), crate::vendor::AMD, false);
+        assert!(!skodar_amd.usable);
+        assert!(skodar_amd.vendor_locked);
+        assert_eq!(skodar_amd.badge, "NVIDIA only");
+
+        let dlss_intel = super::choice_status_with_vendor(Some(1.0), crate::vendor::INTEL, false);
+        assert!(!dlss_intel.usable);
+        assert!(dlss_intel.vendor_locked);
+        assert_eq!(dlss_intel.badge, "NVIDIA only");
+    }
+}
+
+/// Evaluates whether a `frame_generator` choice (`None` = default, `1` = DLSS,
+/// `2` = FSR, `3` = MVFG, `4` = DittoSR, `5` = Skodar, `6` = XeSS) is installed
+/// and supported on the active GPU before the user confirms it.
+pub fn choice_status(value: Option<f64>) -> crate::vendor::BackendStatus {
+    choice_status_with_vendor(value, crate::vendor::vendor(), crate::host::on_wine())
+}
+
+fn choice_status_with_vendor(
+    value: Option<f64>,
+    vendor_id: u32,
+    on_wine: bool,
+) -> crate::vendor::BackendStatus {
+    use crate::vendor::BackendStatus;
+    let pick = value.map(|v| v.round() as u32);
+    let gpu_name = crate::vendor::name(vendor_id);
+    let is_nvidia = on_wine || vendor_id == 0 || vendor_id == crate::vendor::NVIDIA;
+
+    match pick {
+        None => {
+            let best = if can(Generator::Dlss) {
+                Some("DLSS")
+            } else if can(Generator::Fsr) {
+                Some("FSR")
+            } else {
+                None
+            };
+            BackendStatus {
+                usable: true,
+                installed: true,
+                vendor_locked: false,
+                badge: "Auto",
+                reason: match best {
+                    Some(b) => format!("Auto-selects the default frame generator (currently {b})."),
+                    None => "Auto-selects DLSS (NVIDIA) or FSR if installed.".to_owned(),
+                },
+            }
+        }
+        Some(1) => {
+            if !is_nvidia {
+                return BackendStatus {
+                    usable: false,
+                    installed: crate::dlss::model_folder()
+                        .is_some_and(|d| std::path::Path::new(&d).join("nvngx_dlssg.dll").is_file()),
+                    vendor_locked: true,
+                    badge: "NVIDIA only",
+                    reason: format!("NVIDIA DLSS Frame Generation is GPU manufacturer locked to NVIDIA RTX 40/50 GPUs (detected: {gpu_name})."),
+                };
+            }
+            match OFFERED[Generator::Dlss.index()].get() {
+                Some(Ok(most)) => BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready (NVIDIA)",
+                    reason: format!("NVIDIA DLSS Frame Generation ready (up to {}x; NVIDIA RTX GPU only).", most + 1),
+                },
+                Some(Err(why)) => {
+                    let has_dll = crate::dlss::model_folder()
+                        .is_some_and(|d| std::path::Path::new(&d).join("nvngx_dlssg.dll").is_file());
+                    let badge = if has_dll { "Unavailable (NVIDIA)" } else { "Not installed" };
+                    BackendStatus {
+                        usable: false,
+                        installed: has_dll,
+                        vendor_locked: false,
+                        badge,
+                        reason: format!("DLSS Frame Generation is not available: {why}. Install nvngx_dlssg.dll via Launcher -> Runtime DLLs Manager."),
+                    }
+                }
+                None => {
+                    let has_dll = crate::dlss::model_folder()
+                        .is_some_and(|d| std::path::Path::new(&d).join("nvngx_dlssg.dll").is_file());
+                    BackendStatus {
+                        usable: has_dll,
+                        installed: has_dll,
+                        vendor_locked: false,
+                        badge: if has_dll { "Ready (NVIDIA)" } else { "Not installed" },
+                        reason: if has_dll {
+                            "NVIDIA DLSS Frame Generation DLL found (NVIDIA RTX 40/50 GPU only).".to_owned()
+                        } else {
+                            "DLSS Frame Generation not there: missing nvngx_dlssg.dll in LARP_DLSS_PATH / dlss\\. Download via Launcher -> Runtime DLLs Manager.".to_owned()
+                        },
+                    }
+                }
+            }
+        }
+        Some(2) => match OFFERED[Generator::Fsr.index()].get() {
+            Some(Ok(most)) => BackendStatus {
+                usable: true,
+                installed: true,
+                vendor_locked: false,
+                badge: "Ready",
+                reason: format!("AMD FidelityFX FSR Frame Generation ready ({}x; works on any DX12 GPU).", most + 1),
+            },
+            Some(Err(why)) => BackendStatus {
+                usable: false,
+                installed: false,
+                vendor_locked: false,
+                badge: "Not installed",
+                reason: format!("FSR Frame Generation not there: {why}. Download AMD FidelityFX FSR DLLs via Launcher -> Runtime DLLs Manager."),
+            },
+            None => {
+                let has_dll = crate::ffx::fsr_fg_files_present();
+                BackendStatus {
+                    usable: has_dll,
+                    installed: has_dll,
+                    vendor_locked: false,
+                    badge: if has_dll { "Ready" } else { "Not installed" },
+                    reason: if has_dll {
+                        "AMD FidelityFX FSR Frame Generation DLLs found (Any DX12 GPU).".to_owned()
+                    } else {
+                        "FSR Frame Generation not there: missing fsr\\amd_fidelityfx_framegeneration_dx12.dll (or LARP_FSR_PATH). Download via Launcher -> Runtime DLLs Manager.".to_owned()
+                    },
+                }
+            }
+        },
+        Some(3) => match OFFERED[Generator::Mvfg.index()].get() {
+            Some(Err(why)) => BackendStatus {
+                usable: false,
+                installed: true,
+                vendor_locked: false,
+                badge: "Unavailable",
+                reason: format!("MVFG unavailable: {why}"),
+            },
+            _ => BackendStatus {
+                usable: true,
+                installed: true,
+                vendor_locked: false,
+                badge: "Built-in",
+                reason: "Built-in Motion-Vector Frame Generation (no external DLLs needed; works on any DX12 GPU, up to 4x).".to_owned(),
+            },
+        },
+        Some(4) => match OFFERED[Generator::Ditto.index()].get() {
+            Some(Ok(_)) => BackendStatus {
+                usable: true,
+                installed: true,
+                vendor_locked: false,
+                badge: "Ready",
+                reason: "DittoSR Frame Generation ready (Any DX12 GPU).".to_owned(),
+            },
+            Some(Err(why)) => BackendStatus {
+                usable: false,
+                installed: false,
+                vendor_locked: false,
+                badge: "Not installed",
+                reason: format!("DittoSR Frame Generation not there: {why}. Download DittoSR via Launcher -> Runtime DLLs Manager."),
+            },
+            None => {
+                let has_dll = crate::ffx::ditto_files_present();
+                BackendStatus {
+                    usable: has_dll,
+                    installed: has_dll,
+                    vendor_locked: false,
+                    badge: if has_dll { "Ready" } else { "Not installed" },
+                    reason: if has_dll {
+                        "DittoSR DLL found (Any DX12 GPU).".to_owned()
+                    } else {
+                        "DittoSR Frame Generation not there: missing dittosr\\amd_fidelityfx_dx12.dll (or LARP_DITTOSR_PATH). Download via Launcher -> Runtime DLLs Manager.".to_owned()
+                    },
+                }
+            }
+        },
+        Some(5) => {
+            if !is_nvidia {
+                return BackendStatus {
+                    usable: false,
+                    installed: crate::skodar::files_present().is_ok(),
+                    vendor_locked: true,
+                    badge: "NVIDIA only",
+                    reason: format!("Skodar (Streamline DLSS Frame Generation) is GPU manufacturer locked to NVIDIA RTX GPUs (detected: {gpu_name})."),
+                };
+            }
+            if crate::skodar::ready() {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready (NVIDIA)",
+                    reason: "Skodar (Streamline DLSS Frame Generation) is active (NVIDIA RTX GPU only).".to_owned(),
+                }
+            } else {
+                match crate::skodar::files_present() {
+                    Ok(()) => BackendStatus {
+                        usable: true,
+                        installed: true,
+                        vendor_locked: false,
+                        badge: "Restart req. (NV)",
+                        reason: "Skodar Streamline DLLs installed (NVIDIA RTX GPU only). Selecting requires a game restart to initialize Streamline.".to_owned(),
+                    },
+                    Err(why) => BackendStatus {
+                        usable: false,
+                        installed: false,
+                        vendor_locked: false,
+                        badge: "Not installed",
+                        reason: format!("Skodar (Streamline FG) not installed: {why}. Download NVIDIA Streamline SDK + DLSS DLLs in Launcher -> Runtime DLLs Manager."),
+                    },
+                }
+            }
+        }
+        Some(6) => match crate::xefg::available() {
+            Ok(()) => BackendStatus {
+                usable: true,
+                installed: true,
+                vendor_locked: false,
+                badge: if crate::xefg::presents() { "Ready" } else { "Restart req." },
+                reason: "Intel XeSS Frame Generation DLLs installed (Any DX12 GPU; 3x-4x native on Intel Arc). Selecting takes effect on restart.".to_owned(),
+            },
+            Err(why) => BackendStatus {
+                usable: false,
+                installed: false,
+                vendor_locked: false,
+                badge: "Not installed",
+                reason: format!("Intel XeSS Frame Generation not installed: {why}. Download Intel XeSS SDK via Launcher -> Runtime DLLs Manager."),
+            },
+        },
+        Some(_) => BackendStatus {
+            usable: true,
+            installed: true,
+            vendor_locked: false,
+            badge: "Ready",
+            reason: String::new(),
+        },
     }
 }

@@ -18,7 +18,26 @@
 //! frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+/// World position, heading (degrees), and game time of day (`HH:MM`) for the Full F9 panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WorldTelemetry {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub heading_deg: f32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+static WORLD_READER: OnceLock<fn() -> Option<WorldTelemetry>> = OnceLock::new();
+
+/// Registers the reader queried at 4 Hz only while the Full F9 panel is visible.
+pub fn set_world_reader(reader: fn() -> Option<WorldTelemetry>) {
+    let _ = WORLD_READER.set(reader);
+}
 
 /// Size of the F9 performance panel (`Off`, `Small` sleek/simple bar, `Medium` full panel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -854,6 +873,14 @@ mod sampler {
             }
             if let Some((pad_text, pad_tone)) = super::pad_line(super::PAD_STATE.load(Ordering::Relaxed)) {
                 rows.push(line("PAD", pad_text, pad_tone));
+            }
+            if let Some(wt) = super::WORLD_READER.get().and_then(|f| f()) {
+                rows.push(line("Pos", format!("{:.1},{:.1},{:.1}", wt.x, wt.y, wt.z), Tone::Value));
+                rows.push(line(
+                    "Hdg / Time",
+                    format!("{:.1} deg  {:02}:{:02}", wt.heading_deg, wt.hour, wt.minute),
+                    Tone::Value,
+                ));
             }
             if let Some(pt) = super::super::playtime::line() {
                 rows.push(line("Playtime", pt, Tone::Dim));

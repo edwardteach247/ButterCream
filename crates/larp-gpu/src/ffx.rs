@@ -493,6 +493,44 @@ fn default_fsr_folder() -> Option<String> {
         .map(|d| d.to_string_lossy().into_owned())
 }
 
+/// Returns the configured/auto-discovered folder for `library` if its loader DLL is present.
+pub(crate) fn folder_for(library: Library) -> Option<String> {
+    let named = |var: &str| std::env::var(var).ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+    match library {
+        Library::Amd => named("LARP_FSR_PATH").or_else(default_fsr_folder),
+        Library::Ditto => named("LARP_DITTOSR_PATH").or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let beside = exe.parent()?.join("dittosr");
+            beside.join("amd_fidelityfx_dx12.dll").is_file().then(|| beside.display().to_string())
+        }),
+    }
+}
+
+pub(crate) fn fsr_upscaler_files_present() -> bool {
+    let Some(dir) = folder_for(Library::Amd) else {
+        return false;
+    };
+    let root = std::path::Path::new(&dir);
+    root.join("amd_fidelityfx_loader_dx12.dll").is_file()
+        && root.join("amd_fidelityfx_upscaler_dx12.dll").is_file()
+}
+
+pub(crate) fn fsr_fg_files_present() -> bool {
+    let Some(dir) = folder_for(Library::Amd) else {
+        return false;
+    };
+    let root = std::path::Path::new(&dir);
+    root.join("amd_fidelityfx_loader_dx12.dll").is_file()
+        && root.join("amd_fidelityfx_framegeneration_dx12.dll").is_file()
+}
+
+pub(crate) fn ditto_files_present() -> bool {
+    let Some(dir) = folder_for(Library::Ditto) else {
+        return false;
+    };
+    std::path::Path::new(&dir).join("amd_fidelityfx_dx12.dll").is_file()
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
     let named = |var: &str| std::env::var(var).ok().map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());

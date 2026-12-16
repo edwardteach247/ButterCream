@@ -157,16 +157,19 @@ fn effective_interval(title_us: u32, cap_fps: u32) -> Duration {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    if cap_fps > 60 && base <= SIXTIETH {
-        Duration::from_micros((1_000_000.0 / f64::from(cap_fps)).round() as u64)
+    if cap_fps > 0 {
+        // Explicit frame-rate caps (`frame_rate` / `LARP_FRAME_RATE`) must override
+        // any title interval, including 30 FPS (`33_333 us`) on Series S profiles.
+        Duration::from_micros(((1_000_000.0 / f64::from(cap_fps)).round() as u64).max(1))
     } else {
         base
     }
 }
 
-/// Sets a high-refresh frame-rate cap (`> 60`, e.g. `92`, `120`, `144`) from
-/// `frame_rate` / `LARP_FRAME_RATE` so the pacing clock honors it even if the
-/// title clamps its own interval request to 60 Hz.
+/// Sets an explicit frame-rate cap (e.g. `40`, `60`, `144`, or `1000` for
+/// `uncapped`) from `frame_rate` / `LARP_FRAME_RATE` so the pacing clock
+/// honors it even when the title requests a lower interval (such as `33_333` us
+/// on Xbox Series S or `16_667` us on Series X).
 pub fn set_cap_fps(fps: u32) {
     CAP_FPS.store(fps, Ordering::Relaxed);
     let interval = effective_interval(TITLE_US.load(Ordering::Relaxed), fps);
@@ -397,4 +400,23 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_interval_overrides_series_s_30fps_when_cap_is_set() {
+        // No override keeps the title's requested interval (30 FPS on Series S).
+        assert_eq!(effective_interval(33_333, 0), Duration::from_micros(33_333));
+        assert_eq!(effective_interval(0, 0), SIXTIETH);
+
+        // Live/startup `frame_rate` caps must override 33_333 us (Series S default).
+        assert_eq!(effective_interval(33_333, 40), Duration::from_micros(25_000));
+        assert_eq!(effective_interval(33_333, 60), Duration::from_micros(16_667));
+        assert_eq!(effective_interval(33_333, 144), Duration::from_micros(6_944));
+        assert_eq!(effective_interval(33_333, 1000), Duration::from_micros(1_000));
+        assert_eq!(effective_interval(16_667, 1000), Duration::from_micros(1_000));
+    }
 }

@@ -9,8 +9,7 @@
 //! over the game by each pixel's alpha (`larp_gpu::overlay`): the
 //! background 20% see-through, the text and the controls solid. The layout
 //! is that of a 1920 x 1080 reference, scaled and kept in a 16:9 area in
-//! the middle. M switches to the classic panel; if the picture cannot be
-//! painted the classic panel is shown instead.
+//! the middle (exclusive full-screen ButterCreme painted UI).
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -38,11 +37,10 @@ pub(super) struct Place {
     pub(super) pad: bool,
 }
 
-/// A row of a tab: an option (an index into the state's) or the menu's style.
+/// A row of a tab: an option (an index into the state's) or a menu/host item.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
     Opt(usize),
-    Style,
     Console,
     See,
     /// The size of the new look's text.
@@ -101,7 +99,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "System",
         &[
             ("Performance Panel (F9)", &["+perf_overlay", "+panel_style", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color", "+panel_small_detail", "+advisor"]),
-            ("Menu & Language", &["language", "+overlay_theme", "*style", "*see", "*text"]),
+            ("Menu & Language", &["language", "+overlay_theme", "*see", "*text"]),
             ("Session", &["exit_game", "*restart", "*quit"]),
         ],
     ),
@@ -204,9 +202,6 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if hidden_for_vendor(k, vendor_id) {
                                 return None;
-                            }
-                            if k == "*style" {
-                                return Some(Item::Style);
                             }
                             if k == "*see" {
                                 return Some(Item::See);
@@ -315,7 +310,7 @@ fn start_about(key: &str) -> String {
         "panel_opacity" => "Adjusts the backdrop opacity behind the painted F9 performance bar. Takes effect immediately.",
         "panel_color" => "Selects the tinted dark-glass palette for the painted F9 performance bar. Takes effect immediately.",
         "panel_small_detail" => "Shows or hides the frame time and 1% low readout next to FPS on the compact F9 bar. Takes effect immediately.",
-        "overlay_theme" => "Switches the color palette across both F10 settings menus, the F9 performance panel, and the shader compile banner live.",
+        "overlay_theme" => "Switches the color palette across the F10 settings menu, the F9 performance panel, and the shader compile banner live.",
         "nr_enabled" => "Toggles DLSS 5 Neural Rendering live without tearing down the resident Vulkan network (same as pressing F6).",
         "nr_style" => "Selects the neural rendering style preset in dlssnr-amd.ini (Standard, Natural, Cinematic).",
         "nr_intensity" => "Adjusts neural rendering blend strength in dlssnr-amd.ini.",
@@ -333,6 +328,51 @@ fn visible_indices(def: &larp_game::settings::Setting) -> Vec<usize> {
     (0..=def.choices.len()).filter(|&idx| !menu::hidden(def, idx)).collect()
 }
 
+fn backend_status_for(
+    def: &larp_game::settings::Setting,
+    raw_idx: usize,
+) -> Option<larp_gpu::vendor::BackendStatus> {
+    let value = raw_idx.checked_sub(1).map(|i| def.choices[i].value);
+    match def.target {
+        larp_game::settings::Target::Upscaler => Some(larp_gpu::dlss::choice_status(value)),
+        larp_game::settings::Target::FrameGenerator => Some(larp_gpu::dlssfg::choice_status(value)),
+        _ => None,
+    }
+}
+
+/// Returns whether choice `raw_idx` of `opt` can currently be selected, or why not.
+fn choice_rejection(def: &larp_game::settings::Setting, raw_idx: usize) -> Option<String> {
+    backend_status_for(def, raw_idx).and_then(|st| (!st.usable).then_some(st.reason))
+}
+
+/// Steps `now` left or right across `vis`, skipping backend choices that are
+/// not installed or locked to another GPU manufacturer. Returns `(next, skip_note)`.
+fn step_usable_choice(
+    def: &larp_game::settings::Setting,
+    vis: &[usize],
+    now: usize,
+    back: bool,
+) -> (usize, Option<String>) {
+    let pos = vis.iter().position(|&idx| idx == now).unwrap_or(0);
+    let len = vis.len();
+    if len <= 1 {
+        return (now, None);
+    }
+    let mut skipped_reason: Option<String> = None;
+    for step in 1..=len {
+        let next_pos = if back { (pos + len - (step % len)) % len } else { (pos + step) % len };
+        let candidate = vis[next_pos];
+        if let Some(reason) = choice_rejection(def, candidate) {
+            if skipped_reason.is_none() {
+                skipped_reason = Some(reason);
+            }
+            continue;
+        }
+        return (candidate, skipped_reason);
+    }
+    (now, skipped_reason)
+}
+
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
@@ -344,7 +384,6 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let pos = vis.iter().position(|&idx| idx == cur).unwrap_or(0);
             Some((vis.len(), pos))
         }
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -362,15 +401,14 @@ fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
             let vis = visible_indices(s.opts[o].def);
-            if let Some(&raw_idx) = vis.get(to)
-                && menu::index(s.opts[o].wanted) != raw_idx
-            {
-                menu::change(s, o, menu::pick(raw_idx));
-            }
-        }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
+            if let Some(&raw_idx) = vis.get(to) {
+                if let Some(why) = choice_rejection(s.opts[o].def, raw_idx) {
+                    s.menu.note = Some(why);
+                    return;
+                }
+                if menu::index(s.opts[o].wanted) != raw_idx {
+                    menu::change(s, o, menu::pick(raw_idx));
+                }
             }
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
@@ -454,7 +492,7 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
         }
         return;
     }
-    // Choosing from the row's list: up and down move, Enter takes, back leaves.
+    // Choosing from the row's list: up and down move, Enter takes (unless unavailable), back leaves.
     if let Some(k) = s.menu.look.choosing {
         let Some((n, _)) = list.get(at).and_then(|i| values_of(s, i)) else {
             s.menu.look.choosing = None;
@@ -465,6 +503,14 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
         } else if act & DOWN != 0 {
             s.menu.look.choosing = Some((k + 1) % n);
         } else if act & CONFIRM != 0 {
+            if let Item::Opt(o) = list[at]
+                && let vis = visible_indices(s.opts[o].def)
+                && let Some(&raw_idx) = vis.get(k)
+                && let Some(why) = choice_rejection(s.opts[o].def, raw_idx)
+            {
+                s.menu.note = Some(why);
+                return;
+            }
             s.menu.look.choosing = None;
             set_to(s, list[at], k);
         } else if act & BACK != 0 {
@@ -506,11 +552,6 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
                     } else {
                         super::extra::quit();
                     }
-                }
-            }
-            Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
                 }
             }
             Some(Item::Text) => {
@@ -563,6 +604,19 @@ pub(super) fn act_on(s: &mut State, act: u32, repeat_for: std::time::Duration) {
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
+                None if matches!(
+                    s.opts[o].def.target,
+                    larp_game::settings::Target::Upscaler | larp_game::settings::Target::FrameGenerator
+                ) =>
+                {
+                    let vis = visible_indices(s.opts[o].def);
+                    let now = menu::index(s.opts[o].wanted);
+                    let (next, skipped) = step_usable_choice(s.opts[o].def, &vis, now, back);
+                    if let Some(why) = skipped {
+                        s.menu.note = Some(why);
+                    }
+                    menu::change(s, o, menu::pick(next));
+                }
                 None => {
                     let now = menu::index(s.opts[o].wanted);
                     let steps = menu::repeat_steps(s.opts[o].def, repeat_for);
@@ -597,6 +651,28 @@ enum Line {
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
+/// One selectable choice rendered in the right-hand Options list.
+#[derive(Clone)]
+struct OptionChoice {
+    text: String,
+    current: bool,
+    usable: bool,
+    badge: Option<String>,
+    reason: Option<String>,
+}
+
+impl OptionChoice {
+    fn plain(text: String, current: bool) -> Self {
+        Self {
+            text,
+            current,
+            usable: true,
+            badge: None,
+            reason: None,
+        }
+    }
+}
+
 /// What the picture shows, read from the state under its lock, so that the
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
@@ -609,7 +685,7 @@ struct View {
     picked: usize,
     help_title: String,
     help_text: String,
-    options: Vec<(String, bool)>,
+    options: Vec<OptionChoice>,
     /// The option the cursor is on while a value is chosen from the list.
     pub(super) choosing: Option<usize>,
     notes: Vec<String>,
@@ -665,7 +741,6 @@ fn view(s: &State) -> View {
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
     let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
     let mut lines = Vec::new();
     let mut picked = 0;
@@ -679,14 +754,6 @@ fn view(s: &State) -> View {
             }
             n += 1;
             lines.push(match *item {
-                Item::Style => Line::Row {
-                    label: t("look.menu_style.label").to_owned(),
-                    value: style_words[usize::from(menu::classic(s))].clone(),
-                    values: style_words.to_vec(),
-                    control: Control::Choice,
-                    dim: false,
-                    pending: false,
-                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -795,12 +862,6 @@ fn view(s: &State) -> View {
         }
     }
     let (help_title, help_text, options, mut notes) = match list.get(at) {
-        Some(Item::Style) => (
-            t("look.menu_style.label").to_owned(),
-            t("look.menu_style.about").to_owned(),
-            vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
-            Vec::new(),
-        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -816,7 +877,7 @@ fn view(s: &State) -> View {
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
-            TEXTS.iter().map(|x| (t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
+            TEXTS.iter().map(|x| OptionChoice::plain(t(x.1).to_owned(), x.0 == text_size(s).0)).collect(),
             Vec::new(),
         ),
         Some(Item::Heap) => {
@@ -831,7 +892,7 @@ fn view(s: &State) -> View {
             (
                 t("look.heap.label").to_owned(),
                 t("look.heap.about").to_owned(),
-                super::extra::HEAPS.iter().map(|&mb| (heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
+                super::extra::HEAPS.iter().map(|&mb| OptionChoice::plain(heap_name(Some(mb)), read == Some(Some(mb)))).collect(),
                 notes,
             )
         }
@@ -848,14 +909,14 @@ fn view(s: &State) -> View {
             (
                 start_label(o.key),
                 start_about(o.key),
-                o.values.iter().enumerate().map(|(j, v)| (super::extra::name(v.1).to_owned(), j == at)).collect(),
+                o.values.iter().enumerate().map(|(j, v)| OptionChoice::plain(super::extra::name(v.1).to_owned(), j == at)).collect(),
                 notes,
             )
         }
         Some(Item::See) => (
             t("look.see.label").to_owned(),
             t("look.see.about").to_owned(),
-            menu::SEES.iter().map(|&v| (format!("{v} %"), v == menu::see(s))).collect(),
+            menu::SEES.iter().map(|&v| OptionChoice::plain(format!("{v} %"), v == menu::see(s))).collect(),
             Vec::new(),
         ),
         Some(Item::Console) => {
@@ -869,7 +930,10 @@ fn view(s: &State) -> View {
             (
                 t("look.console.label").to_owned(),
                 t("look.console.about").to_owned(),
-                vec![(console_words[0].clone(), !chosen), (console_words[1].clone(), chosen)],
+                vec![
+                    OptionChoice::plain(console_words[0].clone(), !chosen),
+                    OptionChoice::plain(console_words[1].clone(), chosen),
+                ],
                 notes,
             )
         }
@@ -886,13 +950,44 @@ fn view(s: &State) -> View {
                 Some(d) if !d.is_empty() => format!("{whose}: {d}"),
                 _ => whose.to_owned(),
             };
-            let mut options = vec![(with_size(s, opt, None, default_text), opt.wanted.is_none())];
-            options.extend(
-                (0..opt.def.choices.len())
-                    .filter(|&i| !menu::hidden(opt.def, i + 1))
-                    .map(|i| (with_size(s, opt, Some(i), opt.display_text(Some(i))), opt.wanted == Some(i))),
-            );
+            let vis = visible_indices(opt.def);
+            let mut options = Vec::with_capacity(vis.len());
+            for raw_idx in vis {
+                let text = if raw_idx == 0 {
+                    with_size(s, opt, None, default_text.clone())
+                } else {
+                    with_size(s, opt, Some(raw_idx - 1), opt.display_text(Some(raw_idx - 1)))
+                };
+                let current = menu::index(opt.wanted) == raw_idx;
+                let choice = match backend_status_for(opt.def, raw_idx) {
+                    Some(st) => OptionChoice {
+                        text,
+                        current,
+                        usable: st.usable,
+                        badge: Some(st.badge.to_owned()),
+                        reason: Some(st.reason),
+                    },
+                    None => OptionChoice::plain(text, current),
+                };
+                options.push(choice);
+            }
             let mut notes = Vec::new();
+            // Immediate availability / GPU-lock feedback for the highlighted chooser option or active row.
+            let active_or_chosen = s
+                .menu
+                .look
+                .choosing
+                .and_then(|k| options.get(k))
+                .or_else(|| options.iter().find(|c| c.current));
+            if let Some(ch) = active_or_chosen
+                && let Some(reason) = &ch.reason
+            {
+                if !ch.usable {
+                    notes.push(reason.clone());
+                } else if s.menu.look.choosing.is_some() {
+                    notes.push(format!("\t{reason}"));
+                }
+            }
             if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
@@ -930,11 +1025,19 @@ fn view(s: &State) -> View {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
     let staged = menu::staged_count(s);
-    let foot_note = match &s.menu.note {
-        Some(note) => Some(note.clone()),
-        None if staged > 0 => Some(format!("{staged} staged change(s) — close menu to apply in one batch")),
-        None if pending_any => Some(t("look.pending_restart").to_owned()),
-        None => None,
+    let choosing_warn = s
+        .menu
+        .look
+        .choosing
+        .and_then(|k| options.get(k))
+        .filter(|ch| !ch.usable)
+        .and_then(|ch| ch.reason.clone());
+    let foot_note = match (&s.menu.note, choosing_warn) {
+        (Some(note), _) => Some(note.clone()),
+        (None, Some(warn)) => Some(warn),
+        (None, None) if staged > 0 => Some(format!("{staged} staged change(s) — close menu to apply in one batch")),
+        (None, None) if pending_any => Some(t("look.pending_restart").to_owned()),
+        (None, None) => None,
     };
     View {
         chinese,
@@ -2019,20 +2122,49 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         hy += 18.0;
         c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, lp.fg);
         hy += 40.0;
-        for (n, (o, current)) in v.options.iter().enumerate() {
+        let badge_font = (BODY_FACE, geo.px(21.0), 600);
+        for (n, opt) in v.options.iter().enumerate() {
             if hy > 955.0 {
                 break;
             }
             if v.choosing == Some(n) {
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), lp.accent, 0.22, true);
-                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), lp.accent_2, 1.0, true);
+                let bar_color = if opt.usable { lp.accent } else { lp.warn };
+                let strip_color = if opt.usable { lp.accent_2 } else { (0xF2, 0x6D, 0x7D) };
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), bar_color, 0.22, true);
+                c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), strip_color, 1.0, true);
             }
+            let badge_reserve = if let Some(badge) = &opt.badge {
+                let tag = format!("[{badge}]");
+                let bw = c.width(&tag, badge_font);
+                let badge_ink = if !opt.usable {
+                    (0xF2, 0x6D, 0x7D)
+                } else if badge.contains("Restart") {
+                    lp.warn
+                } else if badge == "Auto" {
+                    lp.fg_muted
+                } else {
+                    (0x6E, 0xE7, 0xA8)
+                };
+                c.text(geo.x(hx1 - 8.0) - bw, geo.y(hy), &tag, badge_font, badge_ink);
+                bw + geo.s(18.0)
+            } else {
+                0.0
+            };
+            let max_text_w = (geo.s(hx1 - hx0 - 34.0) - badge_reserve).max(geo.s(120.0));
+            let label = c.fitted(&opt.text, if opt.current { help_strong } else { help_font }, max_text_w);
+            let ink = if opt.current {
+                lp.accent
+            } else if !opt.usable {
+                lp.dim
+            } else {
+                lp.fg
+            };
             c.text(
                 geo.x(hx0 + 26.0),
                 geo.y(hy),
-                o,
-                if *current { help_strong } else { help_font },
-                if *current { lp.accent } else { lp.fg },
+                &label,
+                if opt.current { help_strong } else { help_font },
+                ink,
             );
             hy += 38.0;
         }
@@ -2141,7 +2273,7 @@ mod tests {
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
-            options: vec![("a".into(), true), ("b".into(), false)],
+            options: vec![OptionChoice::plain("a".into(), true), OptionChoice::plain("b".into(), false)],
             choosing: None,
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
@@ -2267,14 +2399,13 @@ mod tests {
             help_title: "DLSS SUPER RESOLUTION".into(),
             help_text: "Renders the 3D scene at a lower internal resolution and reconstructs crisp native output with AI temporal upscaling. Staged changes apply together when you close F10.".into(),
             options: vec![
-                ("Off (Native)".into(), false),
-                ("Performance (0.50x)".into(), false),
-                ("Quality (0.67x)".into(), true),
+                OptionChoice::plain("Off (Native)".into(), false),
+                OptionChoice::plain("Performance (0.50x)".into(), false),
+                OptionChoice::plain("Quality (0.67x)".into(), true),
             ],
             choosing: None,
             notes: vec![
                 "Staged\tApplies in a single batch when you close this menu.".into(),
-                "Tip\tPress M to switch between Painted and Classic F10 styles.".into(),
             ],
             foot_note: Some("2 staged changes pending — close F10 to Apply or Discard".into()),
             pad: false,
@@ -2332,5 +2463,31 @@ mod tests {
         larp_gpu::overlay::set_theme("buttercreme");
         realistic.ask_close = true;
         write_ppm("02-f10-painted-close-modal.ppm", &realistic);
+    }
+
+    #[test]
+    fn unavailable_upscaler_or_fg_choice_is_rejected_with_immediate_reason() {
+        let up_def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "upscaler")
+            .expect("upscaler setting");
+        let fsr_idx = up_def.choices.iter().position(|c| c.text == "fsr").unwrap() + 1;
+        let off_idx = up_def.choices.iter().position(|c| c.text == "off").unwrap() + 1;
+
+        assert!(choice_rejection(up_def, off_idx).is_none());
+        let st = backend_status_for(up_def, fsr_idx).expect("fsr backend status");
+        if !st.usable {
+            assert!(choice_rejection(up_def, fsr_idx).is_some());
+            assert!(!st.reason.is_empty());
+        }
+
+        let fg_def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "frame_generator")
+            .expect("frame_generator setting");
+        let mvfg_idx = fg_def.choices.iter().position(|c| c.text == "mvfg").unwrap() + 1;
+        let mvfg_st = backend_status_for(fg_def, mvfg_idx).expect("mvfg status");
+        assert!(mvfg_st.usable);
+        assert_eq!(mvfg_st.badge, "Built-in");
     }
 }

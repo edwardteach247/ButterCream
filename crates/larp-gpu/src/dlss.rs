@@ -1161,6 +1161,7 @@ pub(crate) fn model_folder() -> Option<String> {
                 .ok()
                 .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
             {
+                candidates.push(exe_dir.join("dlss"));
                 candidates.push(exe_dir.join("streamline"));
                 candidates.push(exe_dir.join("streamline").join("bin").join("x64"));
             }
@@ -3001,6 +3002,23 @@ mod crop_tests {
         assert_eq!(feature_render([1280, 720], [1707, 960], [2560, 1440]), [1707, 960]);
         assert_eq!(feature_render([2560, 1440], [2560, 1440], [2560, 1440]), [2560, 1440]);
     }
+
+    #[test]
+    fn choice_status_marks_nvidia_lock_and_builtin() {
+        let amd_dlss = super::choice_status_with_vendor(
+            Some(f64::from(super::DLSS)),
+            crate::vendor::AMD,
+            false,
+            false,
+        );
+        assert!(!amd_dlss.usable);
+        assert!(amd_dlss.vendor_locked);
+        assert_eq!(amd_dlss.badge, "NVIDIA only");
+
+        let off = super::choice_status_with_vendor(Some(f64::from(super::OWN)), crate::vendor::AMD, false, false);
+        assert!(off.usable);
+        assert_eq!(off.badge, "Built-in");
+    }
 }
 
 /// The render size a DLSS feature is made for: the context's largest render
@@ -3008,4 +3026,255 @@ mod crop_tests {
 /// its output), and never smaller than this dispatch's render size (`#6894`).
 fn feature_render(max_render: [u32; 2], render: [u32; 2], output: [u32; 2]) -> [u32; 2] {
     std::array::from_fn(|i| max_render[i].min(output[i]).max(render[i]))
+}
+
+/// Evaluates whether an upscaler choice (`None` = default, `0` = off, `1` = DLSS,
+/// `2` = FSR, `3` = DittoSR, `4` = DLSS-RR, `5` = XeSS) is installed and
+/// supported on this GPU, using the same runtime state as [`prepare`] / [`status`].
+pub fn choice_status(value: Option<f64>) -> crate::vendor::BackendStatus {
+    choice_status_with_vendor(value, crate::vendor::vendor(), crate::host::on_wine(), crate::hostcaps::pretend_pascal())
+}
+
+fn choice_status_with_vendor(
+    value: Option<f64>,
+    vendor_id: u32,
+    on_wine: bool,
+    pretend_pascal: bool,
+) -> crate::vendor::BackendStatus {
+    use crate::vendor::BackendStatus;
+    let pick = value.map(|v| v.round() as u32);
+    let gpu_name = crate::vendor::name(vendor_id);
+    let is_nvidia = on_wine || vendor_id == 0 || (vendor_id == crate::vendor::NVIDIA && !pretend_pascal);
+
+    match pick {
+        None => {
+            let active = [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).map(name);
+            let reason = match active {
+                Some(n) => format!("Auto-selects the best installed upscaler (currently {n})."),
+                None => "Auto-selects an installed upscaler, or falls back to the title's built-in TAAU.".to_owned(),
+            };
+            BackendStatus {
+                usable: true,
+                installed: true,
+                vendor_locked: false,
+                badge: "Auto",
+                reason,
+            }
+        }
+        Some(OWN) => BackendStatus {
+            usable: true,
+            installed: true,
+            vendor_locked: false,
+            badge: "Built-in",
+            reason: "Title's built-in TAAU (works on any DX12 GPU, no external DLLs required).".to_owned(),
+        },
+        Some(DLSS) => {
+            let has_dll = ready(DLSS)
+                || model_folder().is_some_and(|d| std::path::Path::new(&d).join("nvngx_dlss.dll").is_file());
+            if !is_nvidia {
+                return BackendStatus {
+                    usable: false,
+                    installed: has_dll,
+                    vendor_locked: true,
+                    badge: "NVIDIA only",
+                    reason: if pretend_pascal {
+                        "NVIDIA DLSS is locked to NVIDIA RTX GPUs (LARP_PRETEND_GPU=pascal has no tensor cores).".to_owned()
+                    } else {
+                        format!("NVIDIA DLSS is GPU manufacturer locked to NVIDIA RTX GPUs (detected: {gpu_name}).")
+                    },
+                };
+            }
+            if ready(DLSS) {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready (NVIDIA)",
+                    reason: "NVIDIA DLSS Super Resolution is installed and ready (NVIDIA RTX GPU only).".to_owned(),
+                }
+            } else if let Some(why) = MISSING[DLSS as usize - 1].get() {
+                BackendStatus {
+                    usable: false,
+                    installed: has_dll,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: format!("DLSS is not available: {why}. Install nvngx_dlss.dll via Launcher -> Runtime DLLs Manager."),
+                }
+            } else if has_dll {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready (NVIDIA)",
+                    reason: "NVIDIA DLSS DLL found (NVIDIA RTX GPU only).".to_owned(),
+                }
+            } else {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: "DLSS not there: LARP_DLSS_PATH unset and no nvngx_dlss.dll found. Install via Launcher -> Runtime DLLs Manager (NVIDIA RTX GPU only).".to_owned(),
+                }
+            }
+        }
+        Some(DLSS_RR) => {
+            let has_dll = ready(DLSS_RR)
+                || model_folder().is_some_and(|d| std::path::Path::new(&d).join("nvngx_dlssd.dll").is_file());
+            if !is_nvidia {
+                return BackendStatus {
+                    usable: false,
+                    installed: has_dll,
+                    vendor_locked: true,
+                    badge: "NVIDIA only",
+                    reason: format!("NVIDIA DLSS Ray Reconstruction is GPU manufacturer locked to NVIDIA RTX GPUs (detected: {gpu_name})."),
+                };
+            }
+            if ready(DLSS_RR) {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready (NVIDIA)",
+                    reason: "NVIDIA DLSS Ray Reconstruction is installed and ready (NVIDIA RTX GPU only).".to_owned(),
+                }
+            } else if let Some(why) = MISSING[DLSS_RR as usize - 1].get().or_else(|| MISSING[DLSS as usize - 1].get()) {
+                BackendStatus {
+                    usable: false,
+                    installed: has_dll,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: format!("DLSS Ray Reconstruction is not available: {why}. Install nvngx_dlssd.dll via Launcher -> Runtime DLLs Manager."),
+                }
+            } else if has_dll {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready (NVIDIA)",
+                    reason: "NVIDIA DLSS Ray Reconstruction DLL found (NVIDIA RTX GPU only).".to_owned(),
+                }
+            } else {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: "DLSS Ray Reconstruction not there: missing nvngx_dlssd.dll. Install via Launcher -> Runtime DLLs Manager (NVIDIA RTX GPU only).".to_owned(),
+                }
+            }
+        }
+        Some(FSR) => {
+            if ready(FSR) {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready",
+                    reason: "AMD FidelityFX FSR is installed and ready (Any DX12 GPU; native FSR 4 on AMD RX 9000).".to_owned(),
+                }
+            } else if let Some(why) = MISSING[FSR as usize - 1].get() {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: format!("FSR not there: {why}. Download AMD FidelityFX FSR DLLs in Launcher -> Runtime DLLs Manager."),
+                }
+            } else if crate::ffx::fsr_upscaler_files_present() {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready",
+                    reason: "AMD FidelityFX FSR DLLs found (Any DX12 GPU; native FSR 4 on AMD RX 9000).".to_owned(),
+                }
+            } else {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: "FSR not there: LARP_FSR_PATH unset and no fsr\\amd_fidelityfx_loader_dx12.dll beside larp.exe. Download in Launcher -> Runtime DLLs Manager.".to_owned(),
+                }
+            }
+        }
+        Some(DITTO) => {
+            if ready(DITTO) {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready",
+                    reason: "DittoSR is installed and ready (Any DX12 GPU).".to_owned(),
+                }
+            } else if let Some(why) = MISSING[DITTO as usize - 1].get() {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: format!("DittoSR not there: {why}. Install DittoSR via Launcher -> Runtime DLLs Manager."),
+                }
+            } else if crate::ffx::ditto_files_present() {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready",
+                    reason: "DittoSR DLLs found (Any DX12 GPU).".to_owned(),
+                }
+            } else {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: "DittoSR not there: missing dittosr\\amd_fidelityfx_dx12.dll (or LARP_DITTOSR_PATH). Download in Launcher -> Runtime DLLs Manager.".to_owned(),
+                }
+            }
+        }
+        Some(XESS) => {
+            if ready(XESS) {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready",
+                    reason: "Intel XeSS is installed and ready (Any DX12 GPU; XMX hardware mode on Intel Arc).".to_owned(),
+                }
+            } else if let Some(why) = MISSING[XESS as usize - 1].get() {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: format!("Intel XeSS not there: {why}. Download Intel XeSS DLLs in Launcher -> Runtime DLLs Manager."),
+                }
+            } else if crate::xess::xess_dir().is_some() {
+                BackendStatus {
+                    usable: true,
+                    installed: true,
+                    vendor_locked: false,
+                    badge: "Ready",
+                    reason: "Intel XeSS DLL found (Any DX12 GPU; XMX hardware mode on Intel Arc).".to_owned(),
+                }
+            } else {
+                BackendStatus {
+                    usable: false,
+                    installed: false,
+                    vendor_locked: false,
+                    badge: "Not installed",
+                    reason: "Intel XeSS not there: LARP_XESS_PATH unset and no xess\\libxess.dll beside larp.exe. Download in Launcher -> Runtime DLLs Manager.".to_owned(),
+                }
+            }
+        }
+        Some(_) => BackendStatus {
+            usable: true,
+            installed: true,
+            vendor_locked: false,
+            badge: "Ready",
+            reason: String::new(),
+        },
+    }
 }

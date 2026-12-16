@@ -92,6 +92,21 @@ fn nvidia_only_for(vendor: u32, wine: bool) -> Result<(), String> {
     }
 }
 
+/// Installation & GPU manufacturer lock status for an upscaler or frame generator choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackendStatus {
+    /// Selectable and runnable (immediately or on next start if restart-gated).
+    pub usable: bool,
+    /// Required DLLs / runtime files are installed (even if vendor-locked out).
+    pub installed: bool,
+    /// Blocked by GPU manufacturer requirement (e.g. NVIDIA-only feature on AMD/Intel).
+    pub vendor_locked: bool,
+    /// Concise status badge shown in the F10 chooser.
+    pub badge: &'static str,
+    /// Immediate explanation shown in the F10 menu before selecting.
+    pub reason: String,
+}
+
 /// The widest wave the translations are made for: the card's own
 /// `WaveLaneCountMax`, or what `LARP_HOST_MAX_WAVE` asks where the card can
 /// run it (a power of two within its range; 32 on AMD gives the 32-lane

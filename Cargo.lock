@@ -226,6 +226,7 @@ dependencies = [
  "mimalloc",
  "tracing",
  "walkdir",
+ "windows",
  "windows-sys",
  "zrox-link",
 ]
