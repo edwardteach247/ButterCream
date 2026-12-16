@@ -306,7 +306,16 @@ impl Module {
                     return Err(NOT_KNOWN);
                 }
                 match code {
-                    BARRIER if head[b].is_some() => return Err(BARRIER_IN_REGION),
+                    BARRIER if head[b].is_some() => {
+                        let Op::Call(_, args) = &inst.op else { unreachable!() };
+                        let waits = args
+                            .get(1)
+                            .and_then(|&m| self.int_value(m))
+                            .is_none_or(|m| m & 1 != 0);
+                        if waits {
+                            return Err(BARRIER_IN_REGION);
+                        }
+                    }
                     BARRIER => {}
                     THREAD_ID | THREAD_ID_IN_GROUP | WAVE_IS_FIRST_LANE | WAVE_LANE_COUNT | WAVE_ALL_EQUAL | QUAD_READ_AT
                     | QUAD_OP | WAVE_ALL_BIT_COUNT | WAVE_PREFIX_BIT_COUNT => return Err(NOT_KNOWN),

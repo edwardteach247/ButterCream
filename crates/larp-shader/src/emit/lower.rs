@@ -5,6 +5,7 @@
 //! structurisation; branches and guards are built from them. A value the
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -112,7 +113,8 @@ fn host_float_bits_gating_and_legacy_mul_shortcut() {
     assert_eq!(resolve_host_float_bits(0b111, false), 0);
     assert_eq!(resolve_host_float_bits(0b111, true), 0b111);
     assert_eq!(resolve_host_float_bits(0b101, true), 0b101);
-    assert_eq!(resolve_host_float_bits(0xff, true), 0b111);
+    assert_eq!(resolve_host_float_bits(0xff, true), 0xff);
+    assert_eq!(resolve_host_float_bits(0x1ff, true), 0xff);
 
     let prev = set_test_host_float_bits(Some(0b010));
     let mut m = Module::default();
@@ -2338,6 +2340,10 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
+    /// Single-PC-wave compute LDS accesses whose intra-wave order matters between
+    /// barriers (`46-ravana b39e2c89`, `LARP_LDS_WAVE_FENCE`): each takes a
+    /// non-syncing TGSM fence (`dx.op.barrier(80, 8)`) before it.
+    lds_wave_fenced: HashSet<Site>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -7245,16 +7251,25 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
 }
 
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+    if is_nvidia { raw_bits & 0b1111_1111 } else { 0 }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// Bitmask of enabled NVIDIA host float fast-paths (`53-vercetti 97496c82..d29dd7b7`, W9D-6):
+/// - bit 0: exact `FMax`/`FMin` zero-sign shortcut
+/// - bit 1: exact `legacy_mul` normal-constant shortcut
+/// - bit 2: `med3` clamp shortcut
+/// - bit 3: plain `FMul` for `legacy_mul` in `Cs`/`Ps` (preserving `0*NaN=0` in `Ms`/`Vs` and
+///   NEVER contracting unfused `v_mac`/`v_mad` to `FMad`)
+/// - bit 4: stage-scoped LLVM 3.7 FastMathFlags (`Cs: 0x1F`, `Ps: 0x18`/`0x19`, `Ms/Vs: 0x18`)
+/// - bit 5: hardware `dx.op.legacyF32ToF16` for RTZ f32->f16 packing
+/// - bit 6: `Cs`/`Ps` hardware `dx.op.legacyF32ToF16` for RNE f32->f16, native `med3` in IEEE
+///   mode, 1-op `fract`, and 4-op `trig_turns`
+/// - bit 7: DXIL `0x19` (`UnsafeAlgebra|nsz|arcp`) on `Ps` and `0x18` (`nsz|arcp`) on `Ms`/`Vs`.
+/// Defaults to `255` (`0b1111_1111`) on NVIDIA and `0` on non-NVIDIA (`resolve_host_float_bits`).
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1111_1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -7265,14 +7280,47 @@ pub fn host_float_bits() -> u32 {
                 if s == "0" || s.eq_ignore_ascii_case("off") {
                     Some(0)
                 } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                    Some(0b111)
+                    Some(0b1111_1111)
                 } else {
-                    s.parse::<u32>().ok().map(|b| b & 0b111)
+                    s.parse::<u32>().ok().map(|b| b & 0b1111_1111)
                 }
             })
-            .unwrap_or(0)
+            .unwrap_or(0b1111_1111)
     });
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Bit 3 (`legacy_mul -> FMul`) scoped strictly to `Cs` and `Ps`: `Ms`/`Vs` keep
+/// exact `0 * NaN/Inf = 0` for ped skinning / morph-target meshlets.
+#[inline]
+pub(crate) fn host_float_bit3_active(stage: HwStage) -> bool {
+    host_float_bits() & 8 != 0 && matches!(stage, HwStage::Cs | HwStage::Ps)
+}
+
+/// Bit 4 + Bit 7 stage-scoped LLVM 3.7 FastMathFlags on float binary ops (`53-vercetti`):
+/// - `Cs`: `0x1F` (`fast`: unsafe-algebra | nnan | ninf | nsz | arcp)
+/// - `Ps`: `0x19` (`unsafe-algebra | nsz | arcp` w/ bit 7; `0x18` without — preserves NaN/Inf!)
+/// - `Ms`/`Vs`: `0x18` (`nsz | arcp` w/ bit 7; `0` without — preserves NaN/Inf & `SV_Position`!).
+#[inline]
+pub(crate) fn host_float_bit4_flags(stage: HwStage) -> u64 {
+    let bits = host_float_bits();
+    if bits & 16 == 0 {
+        return 0;
+    }
+    let bit7 = bits & 128 != 0;
+    match stage {
+        HwStage::Cs => 0x1F,
+        HwStage::Ps => if bit7 { 0x19 } else { 0x18 },
+        HwStage::Ms | HwStage::Vs if bit7 => 0x18,
+        _ => 0,
+    }
+}
+
+/// Bit 6 (`Cs`/`Ps` only): hardware `legacyF32ToF16` for RNE f32->f16, IEEE-mode
+/// `med3` bypass, 1-op `fract`, and 4-op `trig_turns`.
+#[inline]
+pub(crate) fn host_float_bit6_active(stage: HwStage) -> bool {
+    host_float_bits() & 64 != 0 && matches!(stage, HwStage::Cs | HwStage::Ps)
 }
 
 #[cfg(test)]
@@ -7784,6 +7832,141 @@ pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
         && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
 }
 
+/// Whether the console declares a pixel program may kill (`DB_SHADER_CONTROL`
+/// bit 6, KILL_ENABLE) or export depth, stencil or a mask (bits 0..=2 and 8):
+/// `Shader::can_recover_early_depth` never grants early depth to these (`12-funk-larp 0ea0850e`).
+pub(super) fn console_late_only(io: &StageIo) -> bool {
+    const KILL_OR_EXPORTS: u32 = 0b111 | 1 << 6 | 1 << 8;
+    matches!(io, StageIo::Ps { db_shader_control, .. } if db_shader_control & KILL_OR_EXPORTS != 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LdsWaveAccess {
+    Read,
+    Write,
+    Atomic,
+}
+
+fn lds_wave_access(inst: &Inst) -> Option<LdsWaveAccess> {
+    let Fields::Ds { gds: false, .. } = inst.fields else {
+        return None;
+    };
+    let name = inst.name();
+    if name.starts_with("ds_swizzle") || name.contains("permute") {
+        return None;
+    }
+    Some(if name.starts_with("ds_read") {
+        LdsWaveAccess::Read
+    } else if name.starts_with("ds_write") {
+        LdsWaveAccess::Write
+    } else {
+        LdsWaveAccess::Atomic
+    })
+}
+
+/// Barrier-cut intra-wave LDS hazard analysis (`46-ravana b39e2c89`, `RAVANA_LDS_WAVE_FENCE`):
+/// returns the LDS access sites in a compute program whose console wave runs as one host
+/// wave that require a non-syncing TGSM fence (`dx.op.barrier(80, 8)`) before them because
+/// another lane's write or atomic can interact with them between barriers.
+fn lds_wave_ordered(p: &Program, exits: &[LaneExit]) -> HashSet<Site> {
+    let all_lds = || -> HashSet<Site> {
+        p.blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(b, blk)| {
+                blk.insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, inst)| lds_wave_access(inst).is_some())
+                    .map(move |(i, _)| (b, i))
+            })
+            .collect()
+    };
+    if exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
+        return all_lds();
+    }
+    let mut first = Vec::with_capacity(p.blocks.len());
+    let mut count = 0usize;
+    for blk in &p.blocks {
+        first.push(count);
+        count += 1 + blk.insts.iter().filter(|i| i.name() == "s_barrier").count();
+    }
+    let mut next = vec![Vec::<usize>::new(); count];
+    let mut prev = vec![Vec::<usize>::new(); count];
+    let mut accesses = vec![Vec::<(Site, LdsWaveAccess)>::new(); count];
+    for (b, blk) in p.blocks.iter().enumerate() {
+        let mut piece = first[b];
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if inst.name() == "s_barrier" {
+                piece += 1;
+            } else if let Some(kind) = lds_wave_access(inst) {
+                accesses[piece].push(((b, i), kind));
+            }
+        }
+        let succs: &[usize] = match exits.get(b) {
+            Some(LaneExit::Jump(to)) => std::slice::from_ref(to),
+            Some(LaneExit::Branch { taken, not_taken, .. }) => {
+                for &to in &[*taken, *not_taken] {
+                    if let Some(&entry) = first.get(to)
+                        && !next[piece].contains(&entry)
+                    {
+                        next[piece].push(entry);
+                        prev[entry].push(piece);
+                    }
+                }
+                &[]
+            }
+            _ => &[],
+        };
+        for &to in succs {
+            if let Some(&entry) = first.get(to)
+                && !next[piece].contains(&entry)
+            {
+                next[piece].push(entry);
+                prev[entry].push(piece);
+            }
+        }
+    }
+    let reached = |edges: &[Vec<usize>], start: usize| -> HashSet<usize> {
+        let mut seen = HashSet::new();
+        let mut pending = edges[start].clone();
+        while let Some(at) = pending.pop() {
+            if seen.insert(at) {
+                pending.extend(edges[at].iter().copied());
+            }
+        }
+        seen
+    };
+    let mut fenced = HashSet::new();
+    for (piece, held) in accesses.iter().enumerate() {
+        if held.is_empty() {
+            continue;
+        }
+        let forward = reached(&next, piece);
+        let backward = reached(&prev, piece);
+        let cycles = forward.contains(&piece);
+        let near: Vec<(Site, LdsWaveAccess)> = forward
+            .union(&backward)
+            .filter(|&&other| other != piece)
+            .chain(std::iter::once(&piece))
+            .flat_map(|&other| accesses[other].iter().copied())
+            .collect();
+        let write_near = near.iter().any(|&(_, k)| k == LdsWaveAccess::Write);
+        let atomic_near = near.iter().any(|&(_, k)| k == LdsWaveAccess::Atomic);
+        for &(site, kind) in held {
+            let ordered = match kind {
+                LdsWaveAccess::Read => write_near || atomic_near,
+                LdsWaveAccess::Atomic => write_near,
+                LdsWaveAccess::Write => cycles || near.iter().any(|&(other, _)| other != site),
+            };
+            if ordered {
+                fenced.insert(site);
+            }
+        }
+    }
+    fenced
+}
+
 impl<'a> Lower<'a> {
     fn new(
         x: &'a Parts<'a>,
@@ -7799,9 +7982,12 @@ impl<'a> Lower<'a> {
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.m.fast_math_flags = host_float_bit4_flags(x.native.stage);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
+        s.quad_mask = quad_mask;
+        s.console_late_only = console_late_only(&x.native.io);
         if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
             // (in a row of its own after the program's)
             let row = s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
@@ -7832,6 +8018,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<Meetings>)> = None;
         // with `split_lds`, the meetings left out (`lds_left_out`)
         let mut lds_left = LdsLeft::default();
+        let mut lds_wave_fenced: HashSet<Site> = HashSet::new();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_lanes: u32 = 1;
@@ -8137,6 +8324,9 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
             }
+            if !split_lds && s.lds_dwords > 0 && super::lds_wave_fence_enabled() {
+                lds_wave_fenced = lds_wave_ordered(p, &x.st.exits);
+            }
         }
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
@@ -8288,6 +8478,7 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_counts: [0; 2],
+            lds_wave_fenced,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -10873,7 +11064,11 @@ impl<'a> Lower<'a> {
                 let zero = self.s.m.i32(0);
                 let v_zero = self.s.m.cmp(c, pred::EQ, mv, zero);
                 let pair = if max != (kb != 0) { self.s.m.f32(kb) } else { v };
-                return self.s.m.select(c, v_zero, pair, r);
+                let fixed = self.s.m.select(c, v_zero, pair, r);
+                if super::shader_signs_enabled() {
+                    self.s.m.note_zero_sign(fixed);
+                }
+                return fixed;
             }
         }
         let op = if max { Bin::And } else { Bin::Or };
@@ -10884,7 +11079,11 @@ impl<'a> Lower<'a> {
             let (ia, ib) = (self.as_int(a), self.as_int(b));
             let joined = self.s.m.bin(c, op, ia, ib);
             let joined = self.as_float(joined);
-            return self.s.m.select(c, same, joined, r);
+            let fixed = self.s.m.select(c, same, joined, r);
+            if super::shader_signs_enabled() {
+                self.s.m.note_zero_sign(fixed);
+            }
+            return fixed;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
@@ -10895,7 +11094,11 @@ impl<'a> Lower<'a> {
         // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
+        let fixed = self.s.m.select(c, zeros, signed, r);
+        if super::shader_signs_enabled() {
+            self.s.m.note_zero_sign(fixed);
+        }
+        fixed
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -10950,7 +11153,10 @@ impl<'a> Lower<'a> {
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        if self.fast_fp()
+            || (rtz && host_float_bits() & 32 != 0)
+            || (!rtz && host_float_bit6_active(self.x.native.stage))
+        {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -11379,6 +11585,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let lo = self.binary(36, a, b);
         let median = self.median_with_pair_min(a, b, third, lo);
+        if host_float_bit6_active(self.x.native.stage) {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -11606,6 +11815,9 @@ impl<'a> Lower<'a> {
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let r = self.unary(22, a);
+        if host_float_bit6_active(self.x.native.stage) {
+            return r;
+        }
         let c = self.cur;
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
@@ -11626,7 +11838,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
-        if self.fast_fp() {
+        if self.fast_fp() || host_float_bit6_active(self.x.native.stage) {
             let k = self.s.m.f32(TWO_PI.to_bits());
             let angle = self.s.m.bin(c, Bin::Mul, part, k);
             return self.unary(if cosine { 12 } else { 13 }, angle);
@@ -11683,6 +11895,7 @@ impl<'a> Lower<'a> {
                 || self.s.m.finite_nonzero(b, 12)
                 || (self.s.m.bounded(a, 12).is_some() && self.s.m.bounded(b, 12).is_some()));
         let fast = provably_safe
+            || host_float_bit3_active(self.x.native.stage)
             || (super::shader_opt() & super::FAST_MUL_LEGACY != 0
                 && !self.has_class_check
                 && !self.s.m.may_be_non_finite(a, 3)
@@ -14061,7 +14274,8 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let wave_fence = !self.split_lds && self.lds_wave_fenced.contains(&(b, i));
+        if live.is_none() || lds_barrier || wave_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -14069,6 +14283,12 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        } else if wave_fence {
+            // Console wave runs in step on one host wave; fence TGSM (no sync wait)
+            // before intra-wave unordered LDS accesses (`46-ravana b39e2c89`).
+            let mode = self.s.m.i32(8);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -18041,12 +18261,18 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
-            "v_med3_f32" if self.float_mode.ieee == IeeeMode::Fixed(true) => {
+            "v_med3_f32"
+                if self.float_mode.ieee == IeeeMode::Fixed(true)
+                    && !host_float_bit6_active(self.x.native.stage) =>
+            {
                 let words = self.med3_ieee_words(inst)?;
                 let r = self.med3_ieee(words);
                 float(self, r)
             }
-            "v_med3_f32" if self.ieee.reads.contains(&self.cur_site) => {
+            "v_med3_f32"
+                if self.ieee.reads.contains(&self.cur_site)
+                    && !host_float_bit6_active(self.x.native.stage) =>
+            {
                 let r = self.med3_runtime_ieee(inst, v.omod)?;
                 float(self, r)
             }
@@ -26011,5 +26237,84 @@ mod w9d_phase1_tests {
             !names.iter().any(|n| n == "dx.op.isHelperLane.i1"),
             "{names:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod w9d_phase2_tests {
+    use super::*;
+
+    fn ps(db_shader_control: u32) -> StageIo {
+        StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control,
+            cb_shader_mask: 0,
+            patches: vec![],
+        }
+    }
+
+    #[test]
+    fn console_late_only_rejects_kill_and_exports() {
+        assert!(!console_late_only(&ps(0)));
+        assert!(!console_late_only(&ps(0b11 << 4 | 1 << 12)));
+        for bit in [0, 1, 2, 6, 8] {
+            assert!(console_late_only(&ps(1 << bit)), "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn host_float_stage_scoping_matches_vercetti_w9d6() {
+        let prev = set_test_host_float_bits(Some(0b1111_1111));
+        assert_eq!(host_float_bit4_flags(HwStage::Cs), 0x1F);
+        assert_eq!(host_float_bit4_flags(HwStage::Ps), 0x19);
+        assert_eq!(host_float_bit4_flags(HwStage::Ms), 0x18);
+        assert_eq!(host_float_bit4_flags(HwStage::Vs), 0x18);
+        assert!(host_float_bit3_active(HwStage::Cs));
+        assert!(host_float_bit3_active(HwStage::Ps));
+        assert!(!host_float_bit3_active(HwStage::Ms));
+        assert!(!host_float_bit3_active(HwStage::Vs));
+        assert!(host_float_bit6_active(HwStage::Cs));
+        assert!(host_float_bit6_active(HwStage::Ps));
+        assert!(!host_float_bit6_active(HwStage::Ms));
+        assert!(!host_float_bit6_active(HwStage::Vs));
+
+        set_test_host_float_bits(Some(0b0111_1111));
+        assert_eq!(host_float_bit4_flags(HwStage::Cs), 0x1F);
+        assert_eq!(host_float_bit4_flags(HwStage::Ps), 0x18);
+        assert_eq!(host_float_bit4_flags(HwStage::Ms), 0);
+        assert_eq!(host_float_bit4_flags(HwStage::Vs), 0);
+        set_test_host_float_bits(prev);
+    }
+
+    #[test]
+    fn lds_wave_ordered_fences_unfenced_exchange_and_skips_barrier_ordered() {
+        use crate::ir;
+        use crate::structure;
+        // ds_write_b32 v1, v2; ds_read_b32 v3, v4; s_endpgm
+        let ds_write = [0xD834_0000u32, 0x0000_0201];
+        let ds_read = [0xD8D8_0000u32, 0x0300_0004];
+        let s_barrier = [0xBF8A_0000u32];
+        let s_endpgm = [0xBF81_0000u32];
+
+        let to_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let mut unfenced = Vec::new();
+        unfenced.extend_from_slice(&ds_write);
+        unfenced.extend_from_slice(&ds_read);
+        unfenced.extend_from_slice(&s_endpgm);
+        let p = ir::build(&to_bytes(&unfenced), false, 8).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let sites = lds_wave_ordered(&p, &st.exits);
+        assert_eq!(sites.len(), 2, "both write and read fenced without s_barrier");
+
+        let mut fenced = Vec::new();
+        fenced.extend_from_slice(&ds_write);
+        fenced.extend_from_slice(&s_barrier);
+        fenced.extend_from_slice(&ds_read);
+        fenced.extend_from_slice(&s_endpgm);
+        let p = ir::build(&to_bytes(&fenced), false, 8).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let sites = lds_wave_ordered(&p, &st.exits);
+        assert!(sites.is_empty(), "barrier-ordered exchange needs no wave fence");
     }
 }

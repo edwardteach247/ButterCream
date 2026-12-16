@@ -4,12 +4,14 @@
 //! Values are symbolic while the module is built ([`V`]) and numbered when
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) mod bases;
 mod d2;
+mod gates;
 mod group;
 mod latency;
 mod legacy;
@@ -313,6 +315,10 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Stage-scoped LLVM 3.7 FastMathFlags bitmask emitted on non-strict float
+    /// `fadd`/`fsub`/`fmul`/`fdiv` binary ops (`LARP_HOST_FLOAT` bits 4 & 7,
+    /// `53-vercetti`: `Cs: 0x1F`, `Ps: 0x19`/`0x18`, `Ms/Vs: 0x18`/`0`).
+    pub(crate) fast_math_flags: u64,
     /// Opt-in LLVM 3.7 `arcp` (`1 << 4`) flag on non-strict floating-point `fdiv`
     /// (`LARP_FMF_ARCP=1`, `04-jaxe 9d68a0d7`), allowing 1-inst `MUFU.RCP` while
     /// keeping NaN/Inf/signed-zero semantics and `strict_fp_insts()` exact.
@@ -339,9 +345,18 @@ pub(crate) struct Module {
     pub(crate) keep_non_uniform: bool,
     /// Cached cycle-aware uniformity analysis solutions (`uniform_analysis.rs`).
     uniform_solutions: uniform_analysis::UniformityCache,
+    /// Select instructions inserted solely to preserve the sign of zero on
+    /// `v_max_f32`/`v_min_f32` (`55-larp-lite bf51c70f`, `opt::signs`).
+    zero_signs: BTreeSet<u32>,
 }
 
 impl Module {
+    pub(crate) fn note_zero_sign(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.zero_signs.insert(i);
+        }
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -2181,7 +2196,7 @@ impl Module {
         }
         w.exit();
 
-        let strict_fp = if self.fast_fp || self.allow_arcp {
+        let strict_fp = if self.fast_fp || self.allow_arcp || self.fast_math_flags != 0 {
             self.strict_fp_insts()
         } else {
             Vec::new()
@@ -2220,6 +2235,13 @@ impl Module {
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
                             w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                        } else if self.fast_math_flags != 0
+                            && !strict_fp[i as usize]
+                            && !is_fneg
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, self.fast_math_flags]);
                         } else if self.allow_arcp
                             && !strict_fp[i as usize]
                             && *op == Bin::SDiv

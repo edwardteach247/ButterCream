@@ -49,12 +49,14 @@
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod fpclass;
 mod guarded_facts;
+mod signs;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -284,6 +286,13 @@ pub(crate) struct Usage {
     pub atomic64: bool,
     /// Native 16-bit shader types (`half` or `i16`).
     pub native_16bit: bool,
+    /// A `dx.op.discard`.
+    pub discard: bool,
+    /// A write through an unordered view: a store, an atomic, a counter
+    /// update or sampler feedback.
+    pub uav_writes: bool,
+    /// A read of the input coverage (`dx.op.coverage`, `innerCoverage`).
+    pub coverage_in: bool,
 }
 
 /// What makes two instructions without an effect the same value.
@@ -601,6 +610,9 @@ enum UsageCall {
     Heap,
     Annotate,
     Atomic64,
+    Discard,
+    UavWrite,
+    Coverage,
     TypedLoad,
 }
 
@@ -1161,6 +1173,9 @@ impl Module {
             self.forward();
         }
         if passes & DEAD != 0 {
+            if crate::emit::shader_signs_enabled() {
+                self.drop_zero_signs();
+            }
             self.drop_dead();
             self.dedup_barriers();
             if passes & JUMPS != 0 && !self.blocks.is_empty() {
@@ -12594,8 +12609,21 @@ impl Module {
                 UsageCall::Heap
             } else if name == "annotateHandle" {
                 UsageCall::Annotate
+            } else if name == "discard" {
+                UsageCall::Discard
             } else if name.starts_with("atomic") && name.ends_with(".i64") {
                 UsageCall::Atomic64
+            } else if name.starts_with("rawBufferStore")
+                || name.starts_with("rawBufferVectorStore")
+                || name.starts_with("bufferStore")
+                || name.starts_with("textureStore")
+                || name.starts_with("atomic")
+                || name.starts_with("writeSamplerFeedback")
+                || name == "bufferUpdateCounter"
+            {
+                UsageCall::UavWrite
+            } else if name.starts_with("coverage") || name.starts_with("innerCoverage") {
+                UsageCall::Coverage
             } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
                 UsageCall::TypedLoad
             } else {
@@ -12651,7 +12679,13 @@ impl Module {
                         u.rovs |= annotation(V::Inst(i))
                             .is_some_and(|(kind, _)| kind & 0x2000 != 0);
                     }
-                    UsageCall::Atomic64 => u.atomic64 = true,
+                    UsageCall::Atomic64 => {
+                        u.atomic64 = true;
+                        u.uav_writes = true;
+                    }
+                    UsageCall::Discard => u.discard = true,
+                    UsageCall::UavWrite => u.uav_writes = true,
+                    UsageCall::Coverage => u.coverage_in = true,
                     UsageCall::TypedLoad => {
                         u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
                             |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
