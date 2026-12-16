@@ -5669,6 +5669,7 @@ impl<B> Shifts<B> {
 #[inline]
 pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
     use std::sync::atomic::Ordering::Relaxed;
+    debug_assert_eq!(shift & larp_shader::emit::SHIFT_MASK, shift);
     const SHIFT_META_MASK: u32 =
         larp_shader::emit::VIEW_SHIFT_MASK | larp_shader::emit::VIEW_STRUCTURE;
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
