@@ -1507,7 +1507,7 @@ pub(crate) fn view_bases_current() -> (bool, bool) {
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
 /// length first, a choice by a number of its own.
-pub(super) struct Feed(blake3::Hasher);
+pub(super) struct Feed(pub(super) blake3::Hasher);
 
 impl Feed {
     pub(super) fn u64(&mut self, v: u64) {

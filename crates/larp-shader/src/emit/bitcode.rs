@@ -1708,6 +1708,7 @@ impl Module {
 
     /// Moves `block`'s instructions from `pos` onward and its terminator into a
     /// fresh tail block, rewriting successor phis that referenced `block`.
+    #[allow(dead_code)]
     fn split_tail(&mut self, block: usize, pos: usize) -> usize {
         let tail = self.new_block();
         self.blocks[tail].body = self.blocks[block].body.split_off(pos);

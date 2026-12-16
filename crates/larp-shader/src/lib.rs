@@ -22,6 +22,7 @@ mod tile_alloc;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use emit::{StoreKind, StoreProvenance, translate_with_stores};
 pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
@@ -123,6 +124,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/own_bits.rs"),
         include_str!("emit/postfx.rs"),
         include_str!("emit/rect.rs"),
+        include_str!("emit/replay.rs"),
         include_str!("emit/rayquery.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),

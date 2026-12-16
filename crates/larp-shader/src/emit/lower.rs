@@ -7600,6 +7600,10 @@ thread_local! {
 /// PS_PuddleDetect programs). Only for programs refused otherwise: a refused load is
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
+pub(super) fn measured_on() -> bool {
+    MEASURED.get()
+}
+
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
     let was = MEASURED.replace(true);
     let r = f();
@@ -24371,60 +24375,85 @@ impl<'a> Lower<'a> {
     /// names the same values on both edges; the control flow is reducible.) An edge the
     /// program's own rules name for the join's register (`by_hash::Unread`) is dead.
     fn live_edges(&self) -> HashSet<(Value, usize)> {
+        /// How many of the last branch conditions on a way back [`Lower::live_edges`] keeps.
         const MAX_KNOWN: usize = 4;
-        /// Stack-allocated subset-dominance visited set for `live_edges`
-        /// (`30-port-gellhorn`, GPL-3.0): checks all `2^n <= 16` subsets of
-        /// sorted deduplicated conditions in O(1) hash lookups instead of
-        /// linearly scanning `Vec<Vec<(Bool, bool)>>`.
-        struct Walked<C> {
-            seen: FxHashMap<(Value, [Option<C>; MAX_KNOWN]), ()>,
+        /// Stack-allocated, zero-heap condition window (`50-larp-nerr 54ea8fa`, W9D-13).
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct Known {
+            c: [(Bool, bool); MAX_KNOWN],
+            n: usize,
         }
-        impl<C: Copy + Eq + Ord + std::hash::Hash> Walked<C> {
-            fn first(&mut self, v: Value, known: &[C]) -> bool {
-                let mut norm = [None; MAX_KNOWN];
-                let mut n = 0usize;
-                for &c in known {
-                    if !norm[..n].contains(&Some(c)) {
-                        norm[n] = Some(c);
-                        n += 1;
+        impl Known {
+            const NONE: Known = Known {
+                c: [(Bool::FALSE, false); MAX_KNOWN],
+                n: 0,
+            };
+            fn of(conditions: impl IntoIterator<Item = (Bool, bool)>) -> Known {
+                let mut k = Known::NONE;
+                for c in conditions {
+                    k.c[k.n] = c;
+                    k.n += 1;
+                }
+                k
+            }
+            fn all(&self) -> &[(Bool, bool)] {
+                &self.c[..self.n]
+            }
+            fn last(&self, t: usize) -> &[(Bool, bool)] {
+                &self.c[self.n.saturating_sub(t)..self.n]
+            }
+            fn and(&self, c: (Bool, bool)) -> Known {
+                Known::of(self.last(MAX_KNOWN - 1).iter().copied().chain([c]))
+            }
+            fn set(&self) -> Known {
+                let mut c = self.c;
+                c[..self.n].sort_unstable();
+                let mut k = Known::NONE;
+                for (i, &x) in c[..self.n].iter().enumerate() {
+                    if i == 0 || x != c[i - 1] {
+                        k.c[k.n] = x;
+                        k.n += 1;
                     }
                 }
-                norm[..n].sort_unstable();
-                for mask in 0u32..(1u32 << n) {
-                    let mut sub = [None; MAX_KNOWN];
-                    let mut k = 0usize;
-                    for (bit, &item) in norm[..n].iter().enumerate() {
-                        if (mask >> bit) & 1 != 0 {
-                            sub[k] = item;
-                            k += 1;
-                        }
-                    }
-                    if self.seen.contains_key(&(v, sub)) {
-                        return false;
-                    }
-                }
-                self.seen.insert((v, norm), ());
-                true
+                k
+            }
+            fn subset(&self, mask: usize) -> Known {
+                let picked = self
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask >> i & 1 != 0);
+                Known::of(picked.map(|(_, &c)| c))
             }
         }
         let (p, st) = (self.x.p, self.x.st);
-        let mut roots: Vec<Value> = self.read_phis.iter().copied().collect();
-        roots.sort_unstable_by_key(|v| v.0);
-        let mut work: std::collections::VecDeque<(Value, Vec<(Bool, bool)>)> =
-            roots.into_iter().map(|v| (v, Vec::new())).collect();
         let mut live = HashSet::new();
-        let mut walked = Walked::<(Bool, bool)> {
-            seen: FxHashMap::default(),
-        };
+        // Order-independent bucketed walk by condition count (`50-larp-nerr 54ea8fa`):
+        // shorter condition windows are explored first so dominated longer windows are pruned
+        // immediately regardless of hash-set iteration order.
+        let mut work: [Vec<(Value, Known)>; MAX_KNOWN + 1] = Default::default();
+        let mut seeds: Vec<Value> = self.read_phis.iter().copied().collect();
+        seeds.sort_unstable_by(|a, b| b.cmp(a));
+        work[0] = seeds.into_iter().map(|v| (v, Known::NONE)).collect();
+        let mut walked: FxHashMap<(Value, Known), Vec<Known>> = FxHashMap::default();
         let mut meets = crate::structure::Meets::default();
-        while let Some((v, known)) = work.pop_front() {
+        while let Some((v, known)) = work.iter_mut().find_map(Vec::pop) {
             let Some(&(b, i)) = self.phi_at.get(&v) else {
                 continue;
             };
-            // Known of fewer lanes than before (any subset already walked): nothing new is live.
-            if !walked.first(v, &known) {
+            let set = known.set();
+            let covers = |d: &Known| {
+                (1..=MAX_KNOWN).all(|t| d.last(t).iter().all(|c| known.last(t).contains(c)))
+            };
+            let covered = (0..1usize << set.n).any(|subset| {
+                walked
+                    .get(&(v, set.subset(subset)))
+                    .is_some_and(|ds| ds.iter().any(covers))
+            });
+            if covered {
                 continue;
             }
+            walked.entry((v, set)).or_default().push(known);
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 if self.tail[q].is_none() {
                     continue;
@@ -24439,10 +24468,9 @@ impl<'a> Lower<'a> {
                 {
                     continue;
                 }
-                let mut k = Vec::new();
                 let way = self.ways.get(q).copied().flatten().is_some_and(|w| w.to == b);
                 // Forward edges out of a block that is no loop's latch.
-                if let LaneExit::Branch {
+                let k = if let LaneExit::Branch {
                     when,
                     taken,
                     not_taken,
@@ -24453,19 +24481,20 @@ impl<'a> Lower<'a> {
                     && !st.wide.contains(&q)
                     && !way
                 {
-                    k.clone_from(&known);
-                    k.push((when, taken == b));
-                    k.drain(..k.len().saturating_sub(MAX_KNOWN));
-                    if !st.bools.meet_seen(&k, &mut meets) {
+                    let k = known.and((when, taken == b));
+                    if !st.bools.meet_seen(k.all(), &mut meets) {
                         continue;
                     }
+                    k
                 } else if self.rpo[q] < self.rpo[b] {
-                    k.clone_from(&known);
-                }
+                    known
+                } else {
+                    Known::NONE
+                };
                 live.insert((v, n));
                 let arg = p.blocks[b].phis[i].args[n];
                 if self.phi_at.contains_key(&arg) {
-                    work.push_back((arg, k));
+                    work[k.n].push((arg, k));
                 }
             }
         }

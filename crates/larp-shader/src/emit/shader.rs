@@ -1349,6 +1349,7 @@ impl Shader {
 
     /// Finished container recording static and post-optimization UAV store provenance
     /// (`57-larp-more-better`, W9D+-5).
+    #[allow(dead_code)]
     pub fn finish_with_stores(self, stores: &mut super::StoreProvenance) -> Vec<u8> {
         self.finish_inner(Some(stores))
     }

@@ -127,6 +127,7 @@ mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_grid_enabled, postfx_strips_for, with_postfx_strips};
 mod rect;
+pub mod replay;
 mod sampler;
 mod shader;
 mod store_provenance;
@@ -1869,6 +1870,9 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
 
 /// [`translate_built`] of one structurisation.
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    if let Some(shader) = replay::try_emit(c, native, p) {
+        return Ok(shader);
+    }
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -2083,6 +2087,21 @@ fn should_auto_lane_pairs(native: &NativeProgram, p: &ir::Program) -> bool {
     (cross_lane_ops >= 2 && lds <= 16 * 1024) || (cross_lane_ops >= 1 && lds == 0)
 }
 
+/// Per-program scoped state shared between replay and full search (`50-larp-nerr 54ea8fa`).
+fn with_rules<T>(c: &Container, f: impl FnOnce() -> T) -> T {
+    let _rules = by_hash::enter(by_hash::rules(c));
+    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
+    let loops_open = by_hash::loops_open(c);
+    ir::with_gone(gone, || ir::with_loops_open(loops_open, f))
+}
+
+fn reset_lowering() {
+    lower::take_needs();
+    lower::take_live_quads();
+}
+
 /// [`emit`]: the forms tried.
 fn emit_forms(
     c: &Container,
@@ -2092,9 +2111,9 @@ fn emit_forms(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let known: Option<Known<'_>> = Some((st, io, res));
     // (what an earlier program's lowering on this thread left behind)
-    lower::take_needs();
-    lower::take_live_quads();
+    reset_lowering();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
@@ -2324,7 +2343,7 @@ fn emit_forms(
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let wide: std::collections::HashSet<usize> = register_waterfalls(p).into_iter().collect();
-            let again = widen_with(c, native, p, false, wide);
+            let again = widen_with(c, native, p, false, wide, known);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -2335,7 +2354,7 @@ fn emit_forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false));
+            let again = lower::with_made(|| widen(c, native, p, false, known));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -2419,7 +2438,7 @@ fn emit_forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true));
+                    let again = lower::with_console_branches(|| widen(c, native, p, true, known));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -2483,15 +2502,15 @@ fn emit_forms(
             None
         };
         let deep = form(ir::without_skips(p, true));
-        let bases = [
-            sel_wide.as_ref().map(|f| &f.0),
-            deep.as_ref().map(|f| &f.0),
-            forms[1].as_ref().map(|f| &f.0),
-            forms[0].as_ref().map(|f| &f.0),
-            Some(p),
+        let bases: [Option<(&ir::Program, Option<Known<'_>>)>; 5] = [
+            sel_wide.as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            deep.as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            forms[1].as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            forms[0].as_ref().map(|f| (&f.0, Some((&f.1, &f.2, &f.3)))),
+            Some((p, known)),
         ];
-        for base in bases.into_iter().flatten() {
-            let again = widen(c, native, base, false);
+        for (base, base_known) in bases.into_iter().flatten() {
+            let again = widen(c, native, base, false, base_known);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -2568,12 +2587,14 @@ fn emit_forms(
         lower::take_needs();
         let attempt = emit_program(c, native, &tp, &tst, &tio, &tres);
         let tneeds = lower::take_needs();
+        let mut split_used = false;
+        let mut widen_used = false;
         let out = match attempt {
             // (a descriptor joined after a per-lane skip, as above: widened where possible in a
             // compute program, else each lane's own rather than no translation)
             Err(ShaderError::Unsupported { offset, what }) if what == lower::LANE_MASK => {
                 if native.stage == HwStage::Cs {
-                    widen_seeded(
+                    let widened = widen_seeded(
                         c,
                         native,
                         &tp,
@@ -2582,16 +2603,31 @@ fn emit_forms(
                         &tres,
                         Err(ShaderError::Unsupported { offset, what }),
                         &tneeds,
-                    )
-                    .or_else(|_| {
+                    );
+                    if widened.is_ok() {
+                        widen_used = true;
+                        widened
+                    } else {
+                        split_used = true;
                         lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
-                    })
+                    }
                 } else {
+                    split_used = true;
                     lower::with_split_joins(|| emit_program(c, native, &tp, &tst, &tio, &tres))
                 }
             }
             r => r,
         };
+        if let Ok((shader, _)) = &out
+            && !widen_used
+        {
+            replay::record_if_active(
+                c,
+                native,
+                shader,
+                replay::Form::Threaded { split: split_used },
+            );
+        }
         out.map(|(shader, _)| shader)
     })();
     if threaded.is_err() && deferred_split_joins {
@@ -2846,13 +2882,25 @@ fn widen_seeded(
     widen_loop(c, native, p, io, None, wide)
 }
 
+/// A program's per-lane form, its I/O, and its resources tracked on that form ([`widen`],
+/// `50-larp-nerr 54ea8fa`, W9D-13).
+type Known<'a> = (&'a structure::Structured, &'a io::Io, &'a resource::Resources);
+
 fn widen(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
+    known: Option<Known<'_>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    widen_with(c, native, p, per_lane_resources, std::collections::HashSet::new())
+    widen_with(
+        c,
+        native,
+        p,
+        per_lane_resources,
+        std::collections::HashSet::new(),
+        known,
+    )
 }
 
 fn widen_with(
@@ -2861,16 +2909,28 @@ fn widen_with(
     p: &ir::Program,
     per_lane_resources: bool,
     seed: std::collections::HashSet<usize>,
+    known: Option<Known<'_>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     widen_can_run(native)?;
-    let io = io::raise(p, native)?;
-    let per_lane = if per_lane_resources {
-        let st = structure::structure(p)?;
-        Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
-    } else {
-        None
+    let raised;
+    let io = match known {
+        Some((_, io, _)) => io,
+        None => {
+            raised = io::raise(p, native)?;
+            &raised
+        }
     };
-    widen_loop(c, native, p, &io, per_lane.as_ref(), seed)
+    let tracked_per_lane;
+    let per_lane = match (per_lane_resources, known) {
+        (false, _) => None,
+        (true, Some((_, _, res))) => Some(res),
+        (true, None) => {
+            let st = structure::structure(p)?;
+            tracked_per_lane = resource::track(p, &native.layout, native.stage, Some(&st))?;
+            Some(&tracked_per_lane)
+        }
+    };
+    widen_loop_with_known(c, native, p, io, per_lane, seed, known)
 }
 
 /// Register-waterfall self-loops (`37-legend a3be0e2`, W9D-11): single-block
@@ -2896,7 +2956,19 @@ fn widen_loop(
     p: &ir::Program,
     io: &io::Io,
     per_lane: Option<&resource::Resources>,
+    wide: std::collections::HashSet<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_loop_with_known(c, native, p, io, per_lane, wide, None)
+}
+
+fn widen_loop_with_known(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    per_lane: Option<&resource::Resources>,
     mut wide: std::collections::HashSet<usize>,
+    known: Option<Known<'_>>,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (a thread group of several console waves: see above)
     let several_waves = match native.io {
@@ -2912,20 +2984,28 @@ fn widen_loop(
         {
             passes += 1;
         }
-        let st = structure::structure_wide(p, &wide)?;
-        if several_waves && barrier_in_wide(p, &st, &wide) {
+        let first = known.filter(|_| wide.is_empty());
+        let made_st;
+        let st = match first {
+            Some((st, _, _)) => st,
+            None => {
+                made_st = structure::structure_wide(p, &wide)?;
+                &made_st
+            }
+        };
+        if several_waves && barrier_in_wide(p, st, &wide) {
             return Err(BARRIER_IN_WIDE);
         }
         let tracked;
-        let res = match per_lane {
-            Some(res) => res,
-            None => {
-                tracked = resource::track(p, &native.layout, native.stage, Some(&st))?;
+        let res = match (per_lane, first) {
+            (Some(res), _) | (None, Some((_, _, res))) => res,
+            (None, None) => {
+                tracked = resource::track(p, &native.layout, native.stage, Some(st))?;
                 &tracked
             }
         };
         lower::take_needs();
-        let r = emit_program(c, native, p, &st, io, res);
+        let r = emit_program(c, native, p, st, io, res);
         let needs = lower::take_needs();
         // (or translated for 64-lane waves still: shared memory read and written where not
         // every lane runs, whose blocks the lowering names too)
@@ -2939,13 +3019,23 @@ fn widen_loop(
             // others run too (a thread that skipped the writer would hold another value):
             // refused otherwise.
             if lower::made_on() && r.is_ok() {
-                let escapes = lower::scalar_escapes(p, &st);
+                let escapes = lower::scalar_escapes(p, st);
                 if escapes.is_none_or(|e| !e.is_empty()) {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a scalar written where some lanes run, read where the others run",
                     });
                 }
+            }
+            if let Ok((shader, _)) = &r
+                && !wide.is_empty()
+            {
+                replay::record_if_active(
+                    c,
+                    native,
+                    shader,
+                    replay::Form::Wide(st.wide.iter().copied().collect()),
+                );
             }
             #[cfg(test)]
             {
@@ -2954,7 +3044,7 @@ fn widen_loop(
             }
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, &st, res, &needs)
+        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
