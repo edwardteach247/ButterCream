@@ -747,6 +747,11 @@ struct ListView {
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
+    /// True while bound render/depth targets are halved by `crate::ui_half` (W4A).
+    ui_halved: bool,
+    /// True after a culling compute shader dispatched on this recording until a
+    /// downstream mesh pass consumes or clears it (`V3-6.3` Work Graphs bridge).
+    cull_chain_dispatched: bool,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -7744,6 +7749,8 @@ impl State {
         self.flush_draw_counts();
         let State {
             hud_radar_group,
+            ui_halved,
+            cull_chain_dispatched,
             pipeline,
             heaps,
             graphics,
@@ -7865,6 +7872,8 @@ impl State {
             reap.extend_dynamic(dynamic.drain(..));
         }
         *hud_radar_group = 0;
+        *ui_halved = false;
+        *cull_chain_dispatched = false;
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -9082,6 +9091,7 @@ impl State {
         let collect_rr = crate::rr::gbuffer::active(self.target_views.len(), self.depth_view.is_some());
         let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         let mut gb_complete = true;
+        let mut ui_half_counts = [0usize; 2];
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 if collect_rr {
@@ -9104,6 +9114,7 @@ impl State {
                 }
                 continue;
             };
+            ui_half_counts[usize::from(crate::ui_half::is_halved(texture))] += 1;
             if collect_rr {
                 let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
                 gb_slots.push((record.resource as usize, fmt));
@@ -9132,6 +9143,7 @@ impl State {
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
+            ui_half_counts[usize::from(crate::ui_half::is_halved(texture))] += 1;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
@@ -9140,6 +9152,17 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
+        let next_ui_halved = crate::ui_half::rescales(ui_half_counts);
+        if next_ui_halved != self.ui_halved {
+            self.ui_halved = next_ui_halved;
+            if !self.viewports.is_empty() {
+                self.ff_dirty |= FF_VIEWPORTS;
+            }
+            if !self.scissors.is_empty() {
+                self.ff_dirty |= FF_SCISSORS;
+            }
+            self.bump_draw_state();
+        }
         if watch_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
             crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
@@ -9369,13 +9392,13 @@ impl State {
         }
         if (dirty & FF_VIEWPORTS) != 0 {
             if !self.viewports.is_empty() {
-                crate::draw::viewports(list, &self.viewports);
+                self.emit_viewports(list, &self.viewports);
             }
             self.ff_host_set |= FF_VIEWPORTS;
         }
         if (dirty & FF_SCISSORS) != 0 {
             if !self.scissors.is_empty() {
-                crate::draw::scissors(list, &self.scissors);
+                self.emit_scissors(list, &self.scissors);
             }
             self.ff_host_set |= FF_SCISSORS;
         }
@@ -9596,8 +9619,9 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-            USER_ZERO,
+            REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES,
+            USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS, USER_VIEW_ADDRESS,
+            USER_VIEW_BIAS, USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
@@ -9610,6 +9634,28 @@ impl State {
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
+        }
+        // W2 (`LARP_REFLECTION_QUALITY`): Ray Reconstruction reflection sampling/resolve data.
+        if kind == USER_REFLECTIONS {
+            return match dword {
+                REFLECTION_FRAME => crate::frame::current() as u32,
+                REFLECTION_RATES => reflection_rates_word(),
+                REFLECTION_OPAQUE_SIZE => {
+                    if reflection_rates_word() == 0 {
+                        0
+                    } else {
+                        self.reflection_table_texture_size(compute, &[120, 136])
+                    }
+                }
+                REFLECTION_LAYER_SIZE => {
+                    if reflection_rates_word() == 0 {
+                        0
+                    } else {
+                        self.reflection_table_texture_size(compute, &[80, 88])
+                    }
+                }
+                _ => 0,
+            };
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -10536,6 +10582,13 @@ impl State {
             self.sent.begin(compute);
         }
         if self.host_pipeline != pso_raw {
+            // W4A (`crate::mesh_rest`): rest Intel Arc before leaving a mesh PSO for
+            // non-mesh graphics/compute work, and note when entering a mesh PSO.
+            if !compute && p.mesh {
+                list.note_mesh_pipeline();
+            } else {
+                list.leave_mesh_pipeline_before_pso();
+            }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(active_pso) };
             if let Some(v) = variant {
@@ -11800,6 +11853,13 @@ impl State {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }
         }
+        let cull_chain = is_cull_chain_pipeline(p);
+        if cull_chain {
+            self.cull_chain_dispatched = true;
+            if crate::cullfirst::cull_wait_chain() {
+                crate::barriers::cull_chain_wait(list, false);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -11848,6 +11908,9 @@ impl State {
         }
         if p.post_temporal_barrier {
             crate::barriers::compute_uav_sync(list);
+        }
+        if cull_chain && crate::cullfirst::cull_wait_chain() {
+            crate::barriers::cull_chain_wait(list, true);
         }
         // Upscaler off: frame generation and sharpening from the game's TAA pass.
         if crate::gametaa::follows(p) {
@@ -12998,6 +13061,11 @@ impl State {
             crate::query::before_draw(list);
             let mx = if infinite_gpu_sim() == InfiniteGpuSim::Tiny { 1 } else { x };
             unsafe { list.list7.DispatchMesh(mx, 1, 1) };
+            self.cull_chain_dispatched = false;
+            if crate::mesh_rest::rest_direct() {
+                list.leave_mesh_pipeline();
+                self.host_pipeline = 0;
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -16430,6 +16498,104 @@ impl State {
         crate::hudless::before_target_draw(list, target as This, p, triangle);
     }
 
+    /// W4A (`crate::fsr_reactive`): snapshots the scene target before the first
+    /// alpha-blended transparency draw (intentionally NOT gated on `self.depth == 0`,
+    /// because transparent draws bind depth for read-only depth testing).
+    fn before_fsr_reactive_target(&self, list: &HostList, p: &HostPipeline) {
+        if p.compute || p.mesh || !crate::fsr_reactive::enabled() {
+            return;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return;
+        };
+        crate::fsr_reactive::before_target_draw(list, target as This, p, is_fsr_alpha_blend_state(&p.state));
+    }
+
+    #[inline]
+    fn emit_viewports(&self, list: &HostList, vps: &[D3D12_VIEWPORT]) {
+        if !self.ui_halved {
+            crate::draw::viewports(list, vps);
+            return;
+        }
+        let mut halved = [D3D12_VIEWPORT::default(); 16];
+        let n = vps.len().min(halved.len());
+        for (dst, src) in halved[..n].iter_mut().zip(&vps[..n]) {
+            *dst = crate::ui_half::viewport(src);
+        }
+        crate::draw::viewports(list, &halved[..n]);
+    }
+
+    #[inline]
+    fn emit_scissors(&self, list: &HostList, rects: &[RECT]) {
+        if !self.ui_halved {
+            crate::draw::scissors(list, rects);
+            return;
+        }
+        let mut halved = [RECT::default(); 16];
+        let n = rects.len().min(halved.len());
+        for (dst, src) in halved[..n].iter_mut().zip(&rects[..n]) {
+            *dst = crate::ui_half::scissor(src);
+        }
+        crate::draw::scissors(list, &halved[..n]);
+    }
+
+    /// Reads the dimensions (`width | (height << 16)`) of the first live texture
+    /// found at any of `entries` (dword offsets) inside root table slot 1 (`USER_REFLECTIONS`).
+    fn reflection_table_texture_size(&self, compute: bool, entries: &[u32]) -> u32 {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(1) else {
+            return 0;
+        };
+        for &entry in entries {
+            let Some(view) = crate::descriptor::view(table + u64::from(entry) * 4) else {
+                continue;
+            };
+            let res = match view {
+                View::Unordered(r, _, _) | View::Shader(r, _) => r,
+                _ => continue,
+            };
+            let Some(tex) = crate::resource::host_copy_made(res as This) else {
+                continue;
+            };
+            // SAFETY: live shared host texture copy.
+            let desc = unsafe { tex.texture.GetDesc() };
+            return pack_reflection_size(desc.Width as u32, desc.Height);
+        }
+        0
+    }
+
+    /// `V3-6.3` Work Graphs compute -> mesh culling bridge: when a culling compute
+    /// pass produced 1D indirect mesh launch args on this list and Work Graphs are
+    /// ready, compact/clamp them via `CullMeshBridgeNode` into a scratch slot.
+    fn try_workgraph_cull_mesh_bridge(
+        &mut self,
+        list: &HostList,
+        args_buf_raw: *mut std::ffi::c_void,
+        offset: u64,
+        stride: u32,
+    ) -> Option<(ID3D12Resource, *mut std::ffi::c_void, u64)> {
+        if !self.cull_chain_dispatched
+            || stride != 12
+            || !crate::host::workgraphs::ready()
+            || list.list10.is_none()
+        {
+            return None;
+        }
+        // SAFETY: `args_buf_raw` is kept alive on `list` for the whole recording.
+        let src = unsafe { ID3D12Resource::from_raw_borrowed(&args_buf_raw) }?;
+        let src_gpu = unsafe { src.GetGPUVirtualAddress() }.checked_add(offset)?;
+        let (dst, dst_at) = list.indirect_slot(12)?;
+        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() }.checked_add(dst_at)?;
+        crate::barriers::clamp_before(list, src, None);
+        if !crate::host::workgraphs::dispatch_cull_mesh_bridge(list, 0, src_gpu, dst_gpu, 0, 0, true) {
+            return None;
+        }
+        list.note_compute_stage();
+        crate::barriers::clamp_after(list, &dst);
+        self.cull_chain_dispatched = false;
+        let dst_raw = dst.as_raw();
+        Some((dst, dst_raw, dst_at))
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -16453,6 +16619,7 @@ impl State {
         if crate::indirect::mdei_enabled()
             && !diag_capture
             && !crate::hudless::wanted()
+            && !crate::fsr_reactive::enabled()
             && !crate::postfx::on()
             && !list.queries().open()
             && self.quad_mask.is_none()
@@ -16505,6 +16672,9 @@ impl State {
             if crate::hudless::wanted() {
                 self.before_shown_target(list, vertices == 3 && instances == 1);
             }
+            if let Some(p) = prepared {
+                self.before_fsr_reactive_target(list, p);
+            }
             let writes_uav = !precise_gfx_uav_stage() || prepared.is_none_or(|p| p.any_uav_writes);
             let (count, from) = if cpu_rects {
                 (crate::indirect::expand_rect_vertices(vertices), 0)
@@ -16545,9 +16715,9 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
-            if hud.is_some() { scissors(list, &self.scissors); }
+            if hud.is_some() { self.emit_scissors(list, &self.scissors); }
             if frontend.is_some() {
-                viewports(list, &self.viewports);
+                self.emit_viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -16645,6 +16815,23 @@ impl State {
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
+        // W3 (#6870): Exit the post-minimap radar group (`hud_radar_group == 2`)
+        // before drawing the top-left health heart sprite so it keeps normal HUD layout.
+        if self.hud_radar_group == 2 && !minimap {
+            let exit = (|| {
+                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+                let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+                let mut head = [0u8; 32];
+                if !crate::host::read_into(address as *const u8, &mut head) {
+                    return None;
+                }
+                Some(should_exit_hud_radar_group(2, &head))
+            })()
+            .unwrap_or(false);
+            if exit {
+                self.hud_radar_group = 0;
+            }
+        }
         let radar_group = self.hud_radar_group != 0;
         if minimap {
             // The adjacent clock and mouse glyph are submitted after the
@@ -16807,6 +16994,7 @@ impl State {
         if crate::indirect::mdei_enabled()
             && !diag_capture
             && !crate::hudless::wanted()
+            && !crate::fsr_reactive::enabled()
             && !crate::postfx::on()
             && !list.queries().open()
             && self.quad_mask.is_none()
@@ -16849,6 +17037,7 @@ impl State {
             if crate::hudless::wanted() {
                 self.before_shown_target(list, false);
             }
+            self.before_fsr_reactive_target(list, p);
             let writes_uav = !precise_gfx_uav_stage() || p.any_uav_writes;
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -16889,8 +17078,8 @@ impl State {
                 }
             };
             if hud.is_some() {
-                scissors(list, &self.scissors);
-                viewports(list, &self.viewports);
+                self.emit_scissors(list, &self.scissors);
+                self.emit_viewports(list, &self.viewports);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
@@ -17444,6 +17633,13 @@ impl State {
                     return IndirectOutcome::Dropped;
                 };
                 (Some(buf), raw, at, kind, stride)
+            } else if kind == MESH
+                && max == 1
+                && count.is_none()
+                && let Some((buf, raw, at)) = self.try_workgraph_cull_mesh_bridge(list, args_buf_raw, offset, stride)
+            {
+                ran_compute = true;
+                (Some(buf), raw, at, kind, stride)
             } else {
                 (None, args_buf_raw, offset, kind, stride)
             };
@@ -17509,6 +17705,7 @@ impl State {
                 || (crate::indirect::mdei_compute_enabled()
                     && !crate::native::is_candidate_enabled(p)
                     && !p.post_temporal_barrier))
+            && (is_compute || !crate::fsr_reactive::enabled())
             && max == 1
             && count.is_none()
             && parts.is_none()
@@ -17680,12 +17877,20 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by `_keep_owned` / `rect_indirect_cache` / `list.hold_copy`,
         // and the signature stays alive in thread-local `MINE`.
+        let cull_chain = kind == DISPATCH && is_cull_chain_pipeline(p);
         if kind == DISPATCH {
             crate::barriers::loom_dispatch(list);
             list.note_compute_work();
             list.note_prior_indirect_hazard();
+            if cull_chain {
+                self.cull_chain_dispatched = true;
+                if crate::cullfirst::cull_wait_chain() {
+                    crate::barriers::cull_chain_wait(list, false);
+                }
+            }
         } else {
             crate::barriers::loom_work(list);
+            self.before_fsr_reactive_target(list, p);
             list.note_draw_work(if precise_gfx_uav_stage() { p.any_uav_writes } else { true });
             if p.any_stores || p.any_uav_writes {
                 list.note_prior_gpu_write();
@@ -17784,6 +17989,16 @@ impl State {
         }
         if kind == DISPATCH && p.post_temporal_barrier {
             crate::barriers::compute_uav_sync(list);
+        }
+        if cull_chain && crate::cullfirst::cull_wait_chain() {
+            crate::barriers::cull_chain_wait(list, true);
+        }
+        if kind == MESH {
+            self.cull_chain_dispatched = false;
+            if crate::mesh_rest::rest_direct() {
+                list.leave_mesh_pipeline();
+                self.host_pipeline = 0;
+            }
         }
         if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
             list.bump_indirect_epoch();
@@ -20697,6 +20912,8 @@ enum LogicalRoot {
 #[derive(Clone, Default)]
 pub(crate) struct LogicalState {
     hud_radar_group: u8,
+    ui_halved: bool,
+    cull_chain_dispatched: bool,
     pipeline: usize,
     heaps: [usize; 2],
     roots: [Vec<LogicalRoot>; 2],
@@ -20731,6 +20948,8 @@ impl LogicalState {
 
     pub(crate) fn capture_from_in_place(&mut self, s: &State) {
         self.hud_radar_group = s.hud_radar_group;
+        self.ui_halved = s.ui_halved;
+        self.cull_chain_dispatched = s.cull_chain_dispatched;
         self.pipeline = s.pipeline;
         self.heaps = s.heaps;
         for c in 0..2 {
@@ -20787,6 +21006,8 @@ impl LogicalState {
     /// Copies `self` into `dst`, reusing `dst`'s existing `Vec` capacities.
     pub(crate) fn clone_into(&self, dst: &mut Self) {
         dst.hud_radar_group = self.hud_radar_group;
+        dst.ui_halved = self.ui_halved;
+        dst.cull_chain_dispatched = self.cull_chain_dispatched;
         dst.pipeline = self.pipeline;
         dst.heaps = self.heaps;
         for c in 0..2 {
@@ -20820,6 +21041,8 @@ impl LogicalState {
 
     pub(crate) fn clear(&mut self) {
         self.hud_radar_group = 0;
+        self.ui_halved = false;
+        self.cull_chain_dispatched = false;
         self.pipeline = 0;
         self.heaps = [0; 2];
         self.roots[0].clear();
@@ -20855,6 +21078,8 @@ impl LogicalState {
     /// so the next draw/dispatch binds everything cleanly on a fresh `HostList`.
     pub(crate) fn apply_to(&self, s: &mut State) {
         s.hud_radar_group = self.hud_radar_group;
+        s.ui_halved = self.ui_halved;
+        s.cull_chain_dispatched = self.cull_chain_dispatched;
         let _ = s.set_pipeline(self.pipeline as This);
         // Restore quad mask AFTER `set_pipeline` (which clears `quad_mask`).
         s.quad_mask = self.quad_mask;
@@ -21939,4 +22164,132 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     (u64::from(first) + u64::from(count))
         .checked_mul(stride)
         .is_some_and(|len| len <= size)
+}
+
+/// Whether any shader stage in `p` belongs to the visibility culling chain (`crate::cullfirst`).
+#[inline]
+fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
+    p.stages.iter().any(|s| s.shader.cull)
+}
+
+/// Parses `HostPipeline::state` (populated in `diagnostics` builds) to detect
+/// depth-write-disabled non-additive alpha blending for `crate::fsr_reactive`.
+/// Returns `false` when `state` is empty (release builds rely on `after_title_copy`
+/// or `LARP_FSR_REACTIVE_BEFORE=<hash>` until coordinator adds `HostPipeline::alpha_blend`).
+pub(crate) fn is_fsr_alpha_blend_state(state: &str) -> bool {
+    if state.is_empty() {
+        return false;
+    }
+    let no_depth_write = state.contains("write 0 ");
+    let Some(blend_idx) = state.find("blend true ") else {
+        return false;
+    };
+    let tail = &state[blend_idx..];
+    // D3D12_BLEND_ONE == 2; `src 2 dst 2` is pure additive glow/particles, not alpha blend.
+    let additive = tail.contains("src 2 dst 2 ");
+    no_depth_write && !additive
+}
+
+/// W3 (`#6870`): Detects the top-left health heart sprite in Scaleform's 768-byte CBV
+/// so `hud_radar_group == 2` (set after the bottom-left minimap + clock/mouse glyph)
+/// exits cleanly before the heart sprite draws.
+pub(crate) fn should_exit_hud_radar_group(state: u8, cbv_head: &[u8; 32]) -> bool {
+    if state != 2 {
+        return false;
+    }
+    let sx = f32::from_le_bytes([cbv_head[0], cbv_head[1], cbv_head[2], cbv_head[3]]);
+    let tx = f32::from_le_bytes([cbv_head[12], cbv_head[13], cbv_head[14], cbv_head[15]]);
+    let sy = f32::from_le_bytes([cbv_head[20], cbv_head[21], cbv_head[22], cbv_head[23]]);
+    let ty = f32::from_le_bytes([cbv_head[28], cbv_head[29], cbv_head[30], cbv_head[31]]);
+    if !sx.is_finite() || !sy.is_finite() || !tx.is_finite() || !ty.is_finite() {
+        return false;
+    }
+    // Top-left quadrant in D3D12 NDC (`tx < -0.1, ty > 0.1`) with small sprite scale (< 0.5).
+    tx < -0.1 && ty > 0.1 && sx.abs() < 0.5 && sy.abs() < 0.5
+}
+
+/// Packs `(opaque, glass, water)` reflection sampling rates (3 bits each) for `REFLECTION_RATES`.
+#[inline]
+pub(crate) const fn pack_reflection_rates(opaque: u32, glass: u32, water: u32) -> u32 {
+    (opaque & 7) | ((glass & 7) << 4) | ((water & 7) << 8)
+}
+
+/// Parses optional `LARP_REFLECTION_RATES=o,g,w` override (default `(7, 7, 7)` adaptive high).
+pub(crate) fn parse_reflection_rates(raw: Option<&str>) -> u32 {
+    const DEFAULT: u32 = pack_reflection_rates(7, 7, 7);
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT;
+    };
+    let mut parts = text.split(',').filter_map(|p| p.trim().parse::<u32>().ok());
+    let Some(o) = parts.next() else {
+        return DEFAULT;
+    };
+    let g = parts.next().unwrap_or(o);
+    let w = parts.next().unwrap_or(g);
+    pack_reflection_rates(o, g, w)
+}
+
+/// Live `REFLECTION_RATES` user-data word: `0` unless both `LARP_REFLECTION_QUALITY=1`
+/// and DLSS Ray Reconstruction (`crate::dlss::rr_active()`) are active.
+#[inline]
+fn reflection_rates_word() -> u32 {
+    if !larp_shader::emit::reflection_quality() || !crate::dlss::rr_active() {
+        return 0;
+    }
+    static RATES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *RATES.get_or_init(|| parse_reflection_rates(std::env::var("LARP_REFLECTION_RATES").ok().as_deref()))
+}
+
+#[inline]
+pub(crate) const fn pack_reflection_size(width: u32, height: u32) -> u32 {
+    (width & 0xFFFF) | ((height & 0xFFFF) << 16)
+}
+
+#[cfg(test)]
+mod r2_integration_tests {
+    use super::*;
+
+    fn make_cbv(sx: f32, tx: f32, sy: f32, ty: f32) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        buf[0..4].copy_from_slice(&sx.to_le_bytes());
+        buf[12..16].copy_from_slice(&tx.to_le_bytes());
+        buf[20..24].copy_from_slice(&sy.to_le_bytes());
+        buf[28..32].copy_from_slice(&ty.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn hud_radar_group_exits_on_top_left_heart_sprite_not_bottom_left_clock() {
+        // Bottom-left clock/mouse glyph (ty < 0): stays in radar group.
+        let clock = make_cbv(0.08, -0.82, 0.12, -0.78);
+        assert!(!should_exit_hud_radar_group(2, &clock));
+        // Top-left health heart sprite (tx < -0.1, ty > 0.1, small scale): exits radar group!
+        let heart = make_cbv(0.06, -0.88, 0.09, 0.84);
+        assert!(should_exit_hud_radar_group(2, &heart));
+        // State 0 or 1 never exits via this heuristic.
+        assert!(!should_exit_hud_radar_group(0, &heart));
+        assert!(!should_exit_hud_radar_group(1, &heart));
+        // Fullscreen quad covering top-left corner does not trigger exit.
+        let fullscreen = make_cbv(1.0, -0.5, 1.0, 0.5);
+        assert!(!should_exit_hud_radar_group(2, &fullscreen));
+    }
+
+    #[test]
+    fn reflection_rates_and_size_packing_match_lower_reflections_abi() {
+        assert_eq!(pack_reflection_rates(7, 7, 7), 0x777);
+        assert_eq!(pack_reflection_rates(5, 6, 7), 0x765);
+        assert_eq!(parse_reflection_rates(None), 0x777);
+        assert_eq!(parse_reflection_rates(Some("5,6,7")), 0x765);
+        assert_eq!(parse_reflection_rates(Some("6")), 0x666);
+        assert_eq!(parse_reflection_rates(Some("bad")), 0x777);
+        assert_eq!(pack_reflection_size(2560, 1440), 2560 | (1440 << 16));
+    }
+
+    #[test]
+    fn fsr_alpha_blend_state_distinguishes_alpha_from_additive_and_opaque() {
+        assert!(!is_fsr_alpha_blend_state(""));
+        assert!(!is_fsr_alpha_blend_state("depth true write 1 func 4; blend false src 2 dst 1 op 1 mask 0xf"));
+        assert!(!is_fsr_alpha_blend_state("depth true write 0 func 4; blend true src 2 dst 2 op 1 mask 0xf"));
+        assert!(is_fsr_alpha_blend_state("depth true write 0 func 4; blend true src 5 dst 6 op 1 mask 0xf"));
+    }
 }

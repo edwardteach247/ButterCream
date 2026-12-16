@@ -7368,7 +7368,9 @@ fn record_jobs(
                         }
                     }
                     let n = specs.len() as u64;
-                    mega.dispatch_decode(l, &ready.decode, &specs);
+                    if !try_wg_rt_decode_and_positions(l, &specs, &[]) {
+                        mega.dispatch_decode(l, &ready.decode, &specs);
+                    }
                     if n > 0 {
                         C[C_DECODED].fetch_add(n, Ordering::Relaxed);
                     }
@@ -7497,11 +7499,6 @@ fn record_jobs(
                     });
                 }
             }
-            if !decode_specs.is_empty() {
-                mega.dispatch_decode(l, &ready.decode, &decode_specs);
-                C[C_DECODED].fetch_add(decode_specs.len() as u64, Ordering::Relaxed);
-                decode_bound = true;
-            }
             let sanitize = u32::from(rt_sanitize());
             let mut pos_specs: Vec<megakernel::PositionSpec> = Vec::new();
             let mut pos_vertices = 0u64;
@@ -7533,8 +7530,22 @@ fn record_jobs(
                     pos_vertices += u64::from(vertices);
                 }
             }
+            // V3-6.3: Co-launch DECODE + POSITIONS via D3D12 Work Graphs 1.0
+            // (`MULTI_NODE_CPU_INPUT` when sharing `(src_base, dst_base)`), falling
+            // back seamlessly to `rt::megakernel` when inactive.
+            let wg_done = (!decode_specs.is_empty() || !pos_specs.is_empty())
+                && try_wg_rt_decode_and_positions(l, &decode_specs, &pos_specs);
+            if !decode_specs.is_empty() {
+                if !wg_done {
+                    mega.dispatch_decode(l, &ready.decode, &decode_specs);
+                }
+                C[C_DECODED].fetch_add(decode_specs.len() as u64, Ordering::Relaxed);
+                decode_bound = true;
+            }
             if !pos_specs.is_empty() {
-                mega.dispatch_positions(l, &ready.positions, &pos_specs);
+                if !wg_done {
+                    mega.dispatch_positions(l, &ready.positions, &pos_specs);
+                }
                 C[C_POSITIONS].fetch_add(pos_specs.len() as u64, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(pos_vertices, Ordering::Relaxed);
                 pos_dispatched = true;
@@ -9266,7 +9277,152 @@ fn copy_view(address: u64) -> (u64, u32) {
     (address & !15, (address & 15) as u32)
 }
 
-/// Records [`TRIANGLES`] (or `V3-6.2` batched `TRIANGLES_MEGA` when active) for each
+/// Plans combined Work Graph `RtDecodeNode` + `RtPositionsNode` scratch layout
+/// and `RtIoDispatch` batches so batches sharing `(src_base, dst_base)` share
+/// `items_va` and co-launch in a single `MULTI_NODE_CPU_INPUT` `DispatchGraph`.
+fn build_wg_rt_io_plan(
+    decode_specs: &[megakernel::DecodeSpec],
+    pos_specs: &[megakernel::PositionSpec],
+    scratch_base_va: u64,
+) -> (
+    Vec<megakernel::DecodeItem>,
+    Vec<megakernel::PositionItem>,
+    usize,
+    Vec<crate::host::workgraphs::RtIoDispatch>,
+    Vec<crate::host::workgraphs::RtIoDispatch>,
+) {
+    let (dec_items, dec_batches) = megakernel::plan_decode_batches(decode_specs);
+    let (pos_items, pos_batches) = megakernel::plan_position_batches(pos_specs);
+    let dec_bytes = dec_items.len() * std::mem::size_of::<megakernel::DecodeItem>();
+    let pos_byte_off = (dec_bytes + 15) & !15;
+    let wg_dec = dec_batches
+        .into_iter()
+        .map(|b| crate::host::workgraphs::RtIoDispatch {
+            items_va: scratch_base_va,
+            item_offset_bytes: (b.item_start * std::mem::size_of::<megakernel::DecodeItem>()) as u32,
+            src_base: b.key.0,
+            dst_base: b.key.1,
+            item_count: b.item_count,
+            total_groups: b.total_groups,
+        })
+        .collect();
+    let wg_pos = pos_batches
+        .into_iter()
+        .map(|b| crate::host::workgraphs::RtIoDispatch {
+            items_va: scratch_base_va,
+            item_offset_bytes: (pos_byte_off + b.item_start * std::mem::size_of::<megakernel::PositionItem>()) as u32,
+            src_base: b.key.0,
+            dst_base: b.key.1,
+            item_count: b.item_count,
+            total_groups: b.total_groups,
+        })
+        .collect();
+    (dec_items, pos_items, pos_byte_off, wg_dec, wg_pos)
+}
+
+/// Uploads batched RT `DECODE` and/or `POSITIONS` items to one shared scratch
+/// region and dispatches via D3D12 Work Graphs 1.0 (`RtDecodeNode` / `RtPositionsNode`).
+/// Returns `false` cleanly so caller falls back to `rt::megakernel`.
+fn try_wg_rt_decode_and_positions(
+    l: &HostList,
+    decode_specs: &[megakernel::DecodeSpec],
+    pos_specs: &[megakernel::PositionSpec],
+) -> bool {
+    if !crate::host::workgraphs::ready() || l.list10.is_none() {
+        return false;
+    }
+    if decode_specs.is_empty() && pos_specs.is_empty() {
+        return true;
+    }
+    let (dec_items, pos_items, pos_byte_off, mut wg_dec, mut wg_pos) =
+        build_wg_rt_io_plan(decode_specs, pos_specs, 0);
+    let dec_bytes = dec_items.len() * std::mem::size_of::<megakernel::DecodeItem>();
+    let pos_bytes = pos_items.len() * std::mem::size_of::<megakernel::PositionItem>();
+    let total_bytes = (pos_byte_off + pos_bytes) as u64;
+    if total_bytes == 0 || total_bytes > u64::from(u32::MAX) {
+        return false;
+    }
+    let Some((scratch_va, dst_ptr)) = l.scratch(total_bytes) else {
+        return false;
+    };
+    // SAFETY: `dst_ptr` points to `total_bytes` writable mapped upload memory owned by `l`.
+    unsafe {
+        if dec_bytes > 0 {
+            std::ptr::copy_nonoverlapping(dec_items.as_ptr().cast::<u8>(), dst_ptr, dec_bytes);
+        }
+        if pos_bytes > 0 {
+            std::ptr::copy_nonoverlapping(
+                pos_items.as_ptr().cast::<u8>(),
+                dst_ptr.add(pos_byte_off),
+                pos_bytes,
+            );
+        }
+    }
+    for d in &mut wg_dec {
+        d.items_va = scratch_va;
+    }
+    for p in &mut wg_pos {
+        p.items_va = scratch_va;
+    }
+    if crate::host::workgraphs::dispatch_rt_decode_and_positions(l, &wg_dec, &wg_pos) {
+        l.mark_gpu_work();
+        true
+    } else {
+        false
+    }
+}
+
+/// Plans batched Work Graph `RtTrianglesNode` dispatches from `TriangleSpec`s.
+fn build_wg_rt_tri_plan(
+    specs: &[megakernel::TriangleSpec],
+    scratch_base_va: u64,
+) -> (Vec<megakernel::TriangleItem>, Vec<crate::host::workgraphs::RtTrianglesDispatch>) {
+    let (items, batches) = megakernel::plan_triangle_batches(specs);
+    let dispatches = batches
+        .into_iter()
+        .map(|b| crate::host::workgraphs::RtTrianglesDispatch {
+            items_va: scratch_base_va + (b.item_start * std::mem::size_of::<megakernel::TriangleItem>()) as u64,
+            vb_base: b.key.0,
+            ib_base: b.key.1,
+            tf_base: b.key.2,
+            uav_base: b.key.3,
+            item_count: b.item_count,
+            total_groups: b.total_groups,
+        })
+        .collect();
+    (items, dispatches)
+}
+
+/// Uploads batched RT `TRIANGLES` items to scratch and dispatches via Work Graphs 1.0
+/// (`RtTrianglesNode`). Returns `false` cleanly to fall back to `rt::megakernel`.
+fn try_wg_rt_triangles(l: &HostList, specs: &[megakernel::TriangleSpec]) -> bool {
+    if !crate::host::workgraphs::ready() || l.list10.is_none() || specs.is_empty() {
+        return false;
+    }
+    let (items, mut dispatches) = build_wg_rt_tri_plan(specs, 0);
+    let total_bytes = (items.len() * std::mem::size_of::<megakernel::TriangleItem>()) as u64;
+    if total_bytes == 0 {
+        return true;
+    }
+    let Some((scratch_va, dst_ptr)) = l.scratch(total_bytes) else {
+        return false;
+    };
+    // SAFETY: `dst_ptr` points to `total_bytes` writable mapped upload memory owned by `l`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), dst_ptr, total_bytes as usize);
+    }
+    for d in &mut dispatches {
+        d.items_va += scratch_va;
+    }
+    if crate::host::workgraphs::dispatch_rt_triangles(l, &dispatches) {
+        l.mark_gpu_work();
+        true
+    } else {
+        false
+    }
+}
+
+/// Records [`TRIANGLES`] (or `V3-6.3` Work Graph / `V3-6.2` batched `TRIANGLES_MEGA` when active) for each
 /// bottom level of `writes` (its job in `jobs`, its range), from the geometry descriptions
 /// as the build takes them (the decoded indices and positions in place of the console's formats).
 fn write_copies(
@@ -9349,7 +9505,9 @@ fn write_copies(
             held_ranges.push(range);
             total_triangles += u64::from(first);
         }
-        mega.dispatch_triangles(l, &copies.triangles, &specs);
+        if !try_wg_rt_triangles(l, &specs) {
+            mega.dispatch_triangles(l, &copies.triangles, &specs);
+        }
     } else {
         copies.triangles.bind(l);
         let mut last_vb = u64::MAX;
@@ -11945,5 +12103,60 @@ mod live_parts_tests {
         assert!(!super::pix_capture_mode_for(Some("off")));
         assert!(super::pix_capture_mode_for(Some("1")));
         assert!(super::pix_capture_mode_for(Some("true")));
+    }
+
+    #[test]
+    fn workgraph_rt_io_and_triangle_plans_share_scratch_for_multinode_colaunch() {
+        use super::megakernel;
+        let dec = [megakernel::DecodeSpec {
+            src_base: 0x1000_0000,
+            dst_base: 0x2000_0000,
+            triangles: 128,
+            mode: 256,
+            src_bias: 0,
+            limit: 1000,
+            dst_offset: 0,
+        }];
+        let pos = [megakernel::PositionSpec {
+            src_base: 0x1000_0000,
+            dst_base: 0x2000_0000,
+            vertices: 192,
+            stride: 8,
+            src_bias: 64,
+            sanitize: 1,
+            dst_offset: 1024,
+        }];
+        let (dec_items, pos_items, pos_off, wg_dec, wg_pos) =
+            super::build_wg_rt_io_plan(&dec, &pos, 0xABCD_0000);
+        assert_eq!(dec_items.len(), 1);
+        assert_eq!(pos_items.len(), 1);
+        assert_eq!(pos_off, 32);
+        assert_eq!(wg_dec.len(), 1);
+        assert_eq!(wg_pos.len(), 1);
+        // Shared `items_va` + `(src_base, dst_base)` enables `MULTI_NODE_CPU_INPUT` co-launch!
+        assert_eq!(wg_dec[0].items_va, 0xABCD_0000);
+        assert_eq!(wg_pos[0].items_va, 0xABCD_0000);
+        assert_eq!(wg_dec[0].item_offset_bytes, 0);
+        assert_eq!(wg_pos[0].item_offset_bytes, 32);
+        assert_eq!(wg_dec[0].src_base, wg_pos[0].src_base);
+        assert_eq!(wg_dec[0].dst_base, wg_pos[0].dst_base);
+
+        let tri = [megakernel::TriangleSpec {
+            vb_base: 0x3000_0000,
+            ib_base: 0x4000_0000,
+            tf_base: 0x5000_0000,
+            uav_base: 0x6000_0000,
+            item: megakernel::TriangleItem {
+                triangles: 128,
+                geometries: 1,
+                ..Default::default()
+            },
+        }];
+        let (tri_items, wg_tri) = super::build_wg_rt_tri_plan(&tri, 0xDEAD_0000);
+        assert_eq!(tri_items.len(), 1);
+        assert_eq!(wg_tri.len(), 1);
+        assert_eq!(wg_tri[0].items_va, 0xDEAD_0000);
+        assert_eq!(wg_tri[0].item_count, 1);
+        assert_eq!(wg_tri[0].total_groups, 2);
     }
 }

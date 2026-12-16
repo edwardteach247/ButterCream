@@ -646,17 +646,52 @@ fn try_split_draw(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) -
     true
 }
 
+/// W4A (`crate::allocators::default_list_cut_for`): maximum draws/dispatches per
+/// host `DIRECT` command list before cutting onto a fresh list (`0` = disabled on
+/// NVIDIA/AMD/Intel Alchemist; `256` default on Intel Battlemage; `LARP_LIST_CUT=N`).
+#[inline]
+fn list_cut_limit() -> u32 {
+    static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let cut = crate::allocators::default_list_cut_for(
+            std::env::var("LARP_LIST_CUT").ok().as_deref(),
+            crate::vendor::is_intel_native(),
+            crate::vendor::intel_gen(),
+        );
+        if cut > 0 {
+            tracing::info!(
+                cut,
+                "command lists: periodic DIRECT list cut enabled (LARP_LIST_CUT / Battlemage default)"
+            );
+        }
+        cut.min(u32::MAX as usize) as u32
+    })
+}
+
 #[inline(always)]
 fn after_direct_draw(this: This) {
-    if this.is_null() || !crate::encode::enabled() {
+    let encode_on = crate::encode::enabled();
+    let cut_limit = list_cut_limit();
+    if this.is_null() || (!encode_on && cut_limit == 0) {
         return;
     }
     // SAFETY: the title passes one of our lists, recorded by one thread at a time.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     let next = list.draw_ops.wrapping_add(1);
     list.draw_ops = next;
-    if next == crate::encode::threshold() {
+    if encode_on && next == crate::encode::threshold() {
         enter_split_mode(list, this);
+        return;
+    }
+    if cut_limit > 0
+        && !list.split_active
+        && next.is_multiple_of(cut_limit)
+        && list
+            .host
+            .as_ref()
+            .is_some_and(|h| h.alloc_kind() == crate::allocators::DIRECT && !h.queries().open())
+    {
+        let _ = split_here(list);
     }
 }
 
@@ -1711,8 +1746,10 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             if !was_ran {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
-                dropped_hosts.push(Idle(host, 0));
-                continue;
+                // W4A (`51-larp-battlemage 1615401`): an unrun closed host list
+                // (e.g. dropped after a periodic/Battlemage cut or empty batch)
+                // is already idle on the GPU — release and recycle into `IDLE`
+                // instead of dropping and churning fresh D3D12 command lists.
             }
             let kind = host.alloc_kind();
             if projected[kind] >= idle_most(kind).0 {
@@ -1725,7 +1762,9 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 let _z = larp_tracy::zone!("recycle: release_owned");
                 let id = next_list_id;
                 next_list_id += 1;
-                host.release_owned_with_id(id, &mut reap);
+                if !host.released() {
+                    host.release_owned_with_id(id, &mut reap);
+                }
             }
             let bytes = host.scratch_kept();
             to_idle[kind].push(Idle(host, bytes));
@@ -2699,15 +2738,36 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
             list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        // The parts of a recording that was cut and never submitted go with it
-        // (a submission takes the parts it runs).
+        // The parts of a recording that was cut and never submitted go back to
+        // `IDLE` (`51-larp-battlemage 1615401`) instead of dropping closed lists.
         if !list.earlier.is_empty() {
+            let mut reap = crate::host::DeferredReap::default();
             for part in list.earlier.drain(..) {
-                if let PartHost::Ready(_, Some(mut st)) = part.host {
-                    st.clear();
-                    keep_spare_state(st);
+                if let PartHost::Ready(mut old, st) = part.host {
+                    if let Some(mut st) = st {
+                        st.clear_into(&mut reap);
+                        keep_spare_state(st);
+                    }
+                    if !old.released() {
+                        old.release_owned(&mut reap);
+                    }
+                    let kind = old.alloc_kind();
+                    let (max_count, max_bytes) = idle_most(kind);
+                    let bytes = old.scratch_kept();
+                    if let Err(rejected) = push_idle_one_into(
+                        &IDLE[kind],
+                        &IDLE_COUNT[kind],
+                        &IDLE_BYTES[kind],
+                        thread_shard(),
+                        Idle(old, bytes),
+                        max_count,
+                        max_bytes,
+                    ) {
+                        crate::host::reap_now(0, rejected);
+                    }
                 }
             }
+            reap.flush();
         }
         if !list.gate.is_empty() {
             list.gate.clear();
@@ -3261,10 +3321,12 @@ pub(crate) fn copy_resource_on(list: &crate::host::HostList, dst: This, src: Thi
             .unwrap_or_default();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+        list.leave_mesh_pipeline();
         list.mark_gpu_work();
         crate::barriers::record_textures7(&list.list7, &to_copy);
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
+        crate::fsr_reactive::after_title_copy(list, src, from, to);
         crate::barriers::record_textures7(&list.list7, &back_from_copy);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
@@ -3378,6 +3440,7 @@ pub(crate) fn copy_texture_region_on(
     src: CopyLocation,
     source_box: Option<[u32; 6]>,
 ) {
+    list.leave_mesh_pipeline();
     crate::barriers::loom_work(list);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
@@ -4077,11 +4140,28 @@ pub(crate) fn clear_rtv_on(
     const RENDER_TARGET: u32 = 0x4;
     let desc = record.desc();
     let rtv = host.rtv(0, Some(texture), desc.as_ref());
+    list.leave_mesh_pipeline();
     list.mark_gpu_work();
+    let mut halved_stack = [windows::Win32::Foundation::RECT::default(); 16];
+    let mut halved_vec = Vec::new();
+    let clear_rects = match rects {
+        Some(rs) if crate::ui_half::is_halved(texture) => {
+            if rs.len() <= halved_stack.len() {
+                for (dst, src) in halved_stack[..rs.len()].iter_mut().zip(rs) {
+                    *dst = crate::ui_half::scissor(src);
+                }
+                Some(&halved_stack[..rs.len()])
+            } else {
+                halved_vec.extend(rs.iter().map(crate::ui_half::scissor));
+                Some(halved_vec.as_slice())
+            }
+        }
+        other => other,
+    };
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        if fast && rects.is_none() {
+        if fast && clear_rects.is_none() {
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_DISCARD_REGION, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RTV_DIMENSION_TEXTURE2D,
                 D3D12_RTV_DIMENSION_TEXTURE2DMS,
@@ -4111,7 +4191,7 @@ pub(crate) fn clear_rtv_on(
                 }
             }
         }
-        list.list.ClearRenderTargetView(rtv, &canonical, rects);
+        list.list.ClearRenderTargetView(rtv, &canonical, clear_rects);
     }
 }
 
@@ -4194,11 +4274,28 @@ pub(crate) fn clear_dsv_on(
     };
     let depth = if clear_fast_on() { canonicalize_clear_f32(depth) } else { depth };
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    list.leave_mesh_pipeline();
     list.mark_gpu_work();
+    let mut halved_stack = [windows::Win32::Foundation::RECT::default(); 16];
+    let mut halved_vec = Vec::new();
+    let clear_rects = match rects {
+        Some(rs) if crate::ui_half::is_halved(texture) => {
+            if rs.len() <= halved_stack.len() {
+                for (dst, src) in halved_stack[..rs.len()].iter_mut().zip(rs) {
+                    *dst = crate::ui_half::scissor(src);
+                }
+                Some(&halved_stack[..rs.len()])
+            } else {
+                halved_vec.extend(rs.iter().map(crate::ui_half::scissor));
+                Some(halved_vec.as_slice())
+            }
+        }
+        other => other,
+    };
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, clear_rects)
     };
 }
 
@@ -6268,5 +6365,35 @@ mod spec_guard_tests {
         assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
         assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
         assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
+    }
+
+    #[test]
+    fn list_cut_and_unrun_idle_recycle_respect_battlemage_defaults_and_caps() {
+        use super::{CachePadded, IDLE_SHARDS, IdleBytes, push_idle_one_into, take_idle_from};
+        use crate::vendor::IntelGen;
+        assert_eq!(crate::allocators::default_list_cut_for(None, false, IntelGen::Other), 0);
+        assert_eq!(crate::allocators::default_list_cut_for(None, true, IntelGen::Alchemist), 0);
+        assert_eq!(crate::allocators::default_list_cut_for(None, true, IntelGen::Battlemage), 256);
+        assert_eq!(crate::allocators::default_list_cut_for(Some("128"), false, IntelGen::Other), 128);
+        assert_eq!(crate::allocators::default_list_cut_for(Some("0"), true, IntelGen::Battlemage), 0);
+
+        struct LocalMockIdle(usize, u64);
+        impl IdleBytes for LocalMockIdle {
+            fn idle_bytes(&self) -> u64 {
+                self.1
+            }
+        }
+        // Verify unrun/cut closed lists recycle into the sharded IDLE pool up to budget.
+        let shards: [CachePadded<std::sync::Mutex<(Vec<LocalMockIdle>, u64)>>; IDLE_SHARDS] =
+            [const { CachePadded(std::sync::Mutex::new((Vec::new(), 0))) }; IDLE_SHARDS];
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        assert!(push_idle_one_into(&shards, &count, &bytes, 0, LocalMockIdle(10, 64), 2, 1024).is_ok());
+        assert!(push_idle_one_into(&shards, &count, &bytes, 1, LocalMockIdle(11, 64), 2, 1024).is_ok());
+        // Over cap -> cleanly rejected for reaper instead of exceeding IDLE budget.
+        assert!(push_idle_one_into(&shards, &count, &bytes, 2, LocalMockIdle(12, 64), 2, 1024).is_err());
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(take_idle_from(&shards, &count, &bytes, 0).map(|m| m.0), Some(10));
+        assert_eq!(take_idle_from(&shards, &count, &bytes, 1).map(|m| m.0), Some(11));
     }
 }
