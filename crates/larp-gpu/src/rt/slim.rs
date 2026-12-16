@@ -83,6 +83,78 @@ pub(super) fn slim() -> Slim {
     })
 }
 
+/// Whether rehydrated BLAS two-pool compaction (`STAGING_SLABS` -> persistent `SLABS`,
+/// `W9C-5` / `17-revive 8e77947`) is active: enabled by default unless
+/// `LARP_RT_REHYDRATE_COMPACT=0` (or `LARP_RT_REHYDRATE_SLIM=0` explicitly opts out).
+pub(super) fn rehydrate_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let explicit_compact = std::env::var("LARP_RT_REHYDRATE_COMPACT").ok();
+        let on = match explicit_compact.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "false" | "no") => false,
+            Some("1" | "on" | "true" | "yes") => true,
+            _ => {
+                // Respect explicit `LARP_RT_REHYDRATE_SLIM=0|off` opt-out; otherwise
+                // two-pool `STAGING_SLABS -> SLABS` compaction is safe & ON by default.
+                !std::env::var("LARP_RT_REHYDRATE_SLIM").is_ok_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+                })
+            }
+        };
+        tracing::info!(
+            on,
+            "rt: two-pool rehydrated BLAS compaction STAGING_SLABS -> SLABS (LARP_RT_REHYDRATE_COMPACT=0 disables)"
+        );
+        on
+    })
+}
+
+/// Whether static rehydrated BLAS compaction is enabled (either via two-pool
+/// `LARP_RT_REHYDRATE_COMPACT` default-ON or `LARP_RT_REHYDRATE_SLIM=compact`).
+pub(super) fn compact_active() -> bool {
+    slim().compact || rehydrate_compact_enabled()
+}
+
+/// Minimum uncompacted size for two-pool staging compaction (`4 KiB`, `17-revive 8e77947`).
+pub(super) const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
+
+/// Per-submission compaction throttling (`17-revive 8e77947`): caps amortized
+/// rehydrated BLAS compaction copies at `<= 4 BLASes` and `<= 16 MiB` per
+/// submission epoch while guaranteeing forward progress on single `> 16 MiB` BLASes.
+const COMPACT_SUBMISSION_MAX_COUNT: usize = 4;
+const COMPACT_SUBMISSION_MAX_BYTES: u64 = 16 << 20;
+
+struct CompactSubmissionBudget {
+    epoch: u64,
+    count: usize,
+    bytes: u64,
+}
+
+impl CompactSubmissionBudget {
+    const fn new() -> Self {
+        Self { epoch: u64::MAX, count: 0, bytes: 0 }
+    }
+
+    fn try_admit(&mut self, epoch: u64, size: u64) -> bool {
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.count = 0;
+            self.bytes = 0;
+        }
+        if self.count >= COMPACT_SUBMISSION_MAX_COUNT {
+            return false;
+        }
+        if self.count > 0 && self.bytes.saturating_add(size) > COMPACT_SUBMISSION_MAX_BYTES {
+            return false;
+        }
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(size);
+        true
+    }
+}
+
+static SUBMISSION_BUDGET: Mutex<CompactSubmissionBudget> = Mutex::new(CompactSubmissionBudget::new());
+
 /// The title's `ALLOW_UPDATE` and `PERFORM_UPDATE` build flags.
 const ALLOW_UPDATE: u32 = 0x1;
 const PERFORM_UPDATE: u32 = 0x20;
@@ -249,15 +321,26 @@ pub(super) fn compact_waiting(
                 Verdict::Young | Verdict::Unread => back.push(w),
                 Verdict::GiveUp => add(S_UNREAD, 1),
                 Verdict::NotWorth => add(S_NOT_WORTH, 1),
-                Verdict::Compact(_) => jobs.push(Job {
-                    name: w.name,
-                    lease,
-                    post,
-                    slot: w.slot,
-                    from_gpu: s.gpu,
-                    from_size: s.size,
-                    written,
-                }),
+                Verdict::Compact(compacted_len) => {
+                    let epoch = crate::host::submissions().0;
+                    let admitted = SUBMISSION_BUDGET
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .try_admit(epoch, compacted_len);
+                    if !admitted {
+                        back.push(w);
+                        continue;
+                    }
+                    jobs.push(Job {
+                        name: w.name,
+                        lease,
+                        post,
+                        slot: w.slot,
+                        from_gpu: s.gpu,
+                        from_size: s.size,
+                        written,
+                    });
+                }
             }
         }
     }
@@ -271,9 +354,11 @@ pub(super) fn compact_waiting(
     if jobs.is_empty() {
         return;
     }
+    // Always place compacted BLASes into persistent `SLABS` (`staging = false`) so
+    // transient `STAGING_SLABS` drain cleanly to 0 and release back to D3D12 (`17-revive`).
     let jobs: Vec<(Job, Arc<Lease>)> = jobs
         .into_iter()
-        .filter_map(|j| match Lease::take(j.written) {
+        .filter_map(|j| match Lease::take_in(j.written, false) {
             Some(new) => Some((j, Arc::new(new))),
             None => {
                 add(S_NO_RANGE, 1);
@@ -284,6 +369,8 @@ pub(super) fn compact_waiting(
     if jobs.is_empty() {
         return;
     }
+    // Flush any coalesced pending RT build barriers before recording compaction copies (`17-revive`).
+    crate::barriers::rt_settle(l);
     l.mark_gpu_work();
     l.note_rt_write();
     if compute_pending.is_some() {
@@ -606,5 +693,22 @@ mod tests {
         assert!(t.ends_with("copies of positions not written 4 (2.5 MB saved)"), "{t}");
         assert!(text(&c, both, true).ends_with("kept (a replacement in use reads them)"));
         assert_eq!(named(both), "1");
+    }
+
+    #[test]
+    fn compact_submission_budget_caps_count_and_bytes_with_oversized_progress() {
+        let mut b = CompactSubmissionBudget::new();
+        // Up to 4 BLASes in one submission epoch (1 MiB each).
+        for _ in 0..4 {
+            assert!(b.try_admit(10, 1 << 20));
+        }
+        assert!(!b.try_admit(10, 1 << 20));
+        // New submission epoch resets budget; 10 MiB + 8 MiB > 16 MiB rejects 2nd.
+        assert!(b.try_admit(11, 10 << 20));
+        assert!(!b.try_admit(11, 8 << 20));
+        assert!(b.try_admit(11, 6 << 20));
+        // Single oversized BLAS (> 16 MiB) still makes forward progress when count == 0.
+        assert!(b.try_admit(12, 24 << 20));
+        assert!(!b.try_admit(12, 4 << 10));
     }
 }
