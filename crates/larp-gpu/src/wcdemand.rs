@@ -43,8 +43,17 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: `(length, interior bytes decommitted via `decommit_owned`)`.
-static LIVE: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+/// Live allocation record in the write-combined heap: `(length, interior bytes decommitted, commit_failed)`.
+#[derive(Clone, Copy, Debug)]
+struct LiveEntry {
+    len: usize,
+    decommitted: usize,
+    /// True if eager `VirtualAlloc(MEM_COMMIT)` failed at allocation time (`02-larpcity #6784`).
+    commit_failed: bool,
+}
+
+/// Live allocations by address.
+static LIVE: Mutex<BTreeMap<usize, LiveEntry>> = Mutex::new(BTreeMap::new());
 /// Set once [`decommit_owned`] has ever decommitted a live GPU-owned range on
 /// AMD APU UMA (`17-revive` `8236357`). Keeps [`ensure_committed`] a single
 /// relaxed atomic load on discrete GPUs.
@@ -94,18 +103,18 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, (usize, usize)>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, LiveEntry>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whole interior pages strictly inside `[at, at + len)` that no neighbouring
 /// live allocation in `live` shares (`17-revive` `8236357`, GPL-3.0).
 fn unshared_interior_pages(
-    live: &BTreeMap<usize, (usize, usize)>,
+    live: &BTreeMap<usize, LiveEntry>,
     at: usize,
     len: usize,
 ) -> Option<(usize, usize)> {
-    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
+    let below = live.range(..at).next_back().map_or(0, |(&a, e)| a + e.len);
     let above = live
         .range((std::ops::Bound::Excluded(at), std::ops::Bound::Unbounded))
         .next()
@@ -123,13 +132,13 @@ pub(crate) fn decommit_owned(start: usize) {
         return;
     }
     let mut live = live();
-    let Some(&(len, given)) = live.get(&start) else {
+    let Some(&entry) = live.get(&start) else {
         return;
     };
-    if given != 0 {
+    if entry.decommitted != 0 || entry.commit_failed {
         return;
     }
-    let Some((from, to)) = unshared_interior_pages(&live, start, len) else {
+    let Some((from, to)) = unshared_interior_pages(&live, start, entry.len) else {
         return;
     };
     let bytes = to - from;
@@ -152,7 +161,7 @@ pub(crate) fn decommit_owned(start: usize) {
         kept().mark(from, to, false);
     }
     if let Some(entry) = live.get_mut(&start) {
-        entry.1 = bytes;
+        entry.decommitted = bytes;
     }
     COUNTS[0].fetch_sub(bytes as u64, Relaxed);
     EVER_DECOMMITTED.store(true, std::sync::atomic::Ordering::Release);
@@ -175,9 +184,9 @@ pub(crate) fn ensure_committed(start: usize, len: usize) {
     let mut live = live();
     let scan_start = live.range(..=start).next_back().map_or(start, |(&a, _)| a);
     let mut to_commit: Vec<(usize, usize, usize)> = Vec::new();
-    for (&a, &(n, given)) in live.range(scan_start..end) {
-        if a + n > start && given > 0 {
-            to_commit.push((a, n, given));
+    for (&a, &entry) in live.range(scan_start..end) {
+        if a + entry.len > start && entry.decommitted > 0 {
+            to_commit.push((a, entry.len, entry.decommitted));
         }
     }
     if to_commit.is_empty() {
@@ -193,6 +202,8 @@ pub(crate) fn ensure_committed(start: usize, len: usize) {
         COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
         COUNTS[COMMITS].fetch_add(1, Relaxed);
         if done.is_null() {
+            let err = std::io::Error::last_os_error();
+            crate::commit_pressure::record_failure("wcdemand", from, to - from, err.raw_os_error().unwrap_or(0));
             COUNTS[3].fetch_add(1, Relaxed);
             continue;
         }
@@ -200,46 +211,125 @@ pub(crate) fn ensure_committed(start: usize, len: usize) {
             kept().mark(from, to, true);
         }
         if let Some(entry) = live.get_mut(&a) {
-            entry.1 = 0;
+            entry.decommitted = 0;
         }
         let now = COUNTS[0].fetch_add(given as u64, Relaxed) + given as u64;
         COUNTS[1].fetch_max(now, Relaxed);
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recommit {
+    Committed,
+    Refused,
+    Gone,
+}
+
+fn recommit_if_still_failed(
+    live: &mut BTreeMap<usize, LiveEntry>,
+    committed: &AtomicU64,
+    peak: &AtomicU64,
+    at: usize,
+    len: usize,
+    commit_fn: impl FnOnce(usize, usize) -> bool,
+) -> Recommit {
+    let Some(entry) = live.get_mut(&at) else {
+        return Recommit::Gone;
+    };
+    if entry.len != len || !entry.commit_failed {
+        return Recommit::Gone;
+    }
+    let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
+    if !commit_fn(from, to - from) {
+        return Recommit::Refused;
+    }
+    entry.commit_failed = false;
+    let now = committed.fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+    peak.fetch_max(now, Relaxed);
+    Recommit::Committed
+}
+
+fn refused_live_at(live: &BTreeMap<usize, LiveEntry>, at: usize) -> bool {
+    live.range(..=at)
+        .next_back()
+        .is_some_and(|(&base, e)| e.commit_failed && at < base.saturating_add(e.len))
+}
+
 /// The allocator object `allocator` handed out `[at, at + len)`: its pages
-/// are committed before the caller has the address.
+/// are committed before the caller has the address. If eager commit fails under
+/// Windows commit pressure (`02-larpcity #6784`), releases `LIVE` and retries
+/// up to 3 times before marking the allocation `commit_failed`.
 pub fn allocated(allocator: usize, at: usize, len: usize) {
     if at == 0 || allocator != ALLOCATOR.load(Relaxed) || !in_range(at) {
         return;
     }
     let len = len.max(1);
-    let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
-    let mut live = live();
-    live.insert(at, (len, 0));
+    let Some(end) = at.checked_add(len).and_then(|e| e.checked_next_multiple_of(PAGE)) else {
+        return;
+    };
+    let (from, to) = (at & !(PAGE - 1), end);
+    let protect = PROTECT.load(Relaxed) as u32;
     let keep = keep_on();
-    if keep && kept_take(from, to) {
-        let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-        COUNTS[1].fetch_max(now, Relaxed);
-        return;
+    {
+        let mut live = live();
+        live.insert(at, LiveEntry { len, decommitted: 0, commit_failed: false });
+        if keep && kept_take(from, to) {
+            let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+            COUNTS[1].fetch_max(now, Relaxed);
+            return;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: pages of the heap's reservation; committing a committed page
+        // leaves it as it is.
+        let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, protect) };
+        COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[COMMITS].fetch_add(1, Relaxed);
+        if !done.is_null() {
+            if keep {
+                kept().mark(from, to, true);
+            }
+            let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
+            COUNTS[1].fetch_max(now, Relaxed);
+            return;
+        }
+        if let Some(entry) = live.get_mut(&at) {
+            entry.commit_failed = true;
+        }
     }
-    let started = std::time::Instant::now();
-    // SAFETY: pages of the heap's reservation; committing a committed page
-    // leaves it as it is.
-    let done = unsafe { VirtualAlloc(from as *const _, to - from, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
-    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
-    COUNTS[COMMITS].fetch_add(1, Relaxed);
-    if done.is_null() {
-        let error = std::io::Error::last_os_error();
-        COUNTS[3].fetch_add(1, Relaxed);
-        tracing::error!(at = format_args!("{at:#x}"), len, %error, "write-combined heap: an allocation's pages could not be committed");
-        return;
+
+    // Unlocked retries (`02-larpcity #6784`) so concurrent frees/decommits can proceed and return commit.
+    for delay_ms in [1u64, 2, 4] {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        let mut live = live();
+        let outcome = recommit_if_still_failed(&mut live, &COUNTS[0], &COUNTS[1], at, len, |f, bytes| {
+            let started = std::time::Instant::now();
+            // SAFETY: pages of the heap's reservation still owned by this refused allocation.
+            let done = unsafe { VirtualAlloc(f as *const _, bytes, MEM_COMMIT, protect) };
+            COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            COUNTS[COMMITS].fetch_add(1, Relaxed);
+            !done.is_null()
+        });
+        match outcome {
+            Recommit::Committed => {
+                if keep {
+                    kept().mark(from, to, true);
+                }
+                return;
+            }
+            Recommit::Gone => return,
+            Recommit::Refused => {}
+        }
     }
-    if keep {
-        kept().mark(from, to, true);
-    }
-    let now = COUNTS[0].fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
-    COUNTS[1].fetch_max(now, Relaxed);
+
+    let error = std::io::Error::last_os_error();
+    crate::commit_pressure::record_failure("wcdemand", from, to - from, error.raw_os_error().unwrap_or(0));
+    COUNTS[3].fetch_add(1, Relaxed);
+    tracing::error!(
+        at = format_args!("{at:#x}"),
+        len,
+        %error,
+        "write-combined heap: an allocation's pages could not be committed after retries"
+    );
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -249,20 +339,21 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some((len, given)) = live.remove(&at) else {
+    let Some(entry) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &(n, _))| a + n);
+    let len = entry.len;
+    let below = live.range(..at).next_back().map_or(0, |(&a, e)| a + e.len);
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
-    // What the commit counted and this does not give back stays counted
-    // with the neighbours that share it: the figure is pages, not bytes
-    // asked for, and a page two allocations share was counted by each.
-    let still_counted = ((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))).saturating_sub(given);
-    COUNTS[0].fetch_sub(still_counted as u64, Relaxed);
+    // Only subtract pages that were actually committed (`!entry.commit_failed`).
+    if !entry.commit_failed {
+        let still_counted = ((at + len).next_multiple_of(PAGE) - (at & !(PAGE - 1))).saturating_sub(entry.decommitted);
+        COUNTS[0].fetch_sub(still_counted as u64, Relaxed);
+    }
     if from < to {
-        if keep_on() {
+        if keep_on() && !entry.commit_failed {
             keep_range(&live, from, to);
             return;
         }
@@ -317,15 +408,27 @@ fn install() {
         // free giving the same page back at this moment leaves it to fault
         // once more.
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            crate::commit_pressure::record_failure("wcdemand-fault", page, PAGE, code);
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {
-            tracing::warn!(
-                at = format_args!("{at:#x}"),
-                code = format_args!("{:#x}", r.ExceptionAddress as usize),
-                write = what == 1,
-                "write-combined heap: an access outside a live allocation, its page committed"
-            );
+            let from_refused = LIVE.try_lock().ok().is_some_and(|live| refused_live_at(&live, at));
+            if from_refused {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = what == 1,
+                    "write-combined heap: a page of an uncommitted live allocation was committed on fault"
+                );
+            } else {
+                tracing::warn!(
+                    at = format_args!("{at:#x}"),
+                    code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                    write = what == 1,
+                    "write-combined heap: an access outside a live allocation, its page committed"
+                );
+            }
         }
         EXCEPTION_CONTINUE_EXECUTION
     }
@@ -476,13 +579,13 @@ fn kept_take(from: usize, to: usize) -> bool {
     k.all(from, to)
 }
 
-fn keep_range(live: &BTreeMap<usize, (usize, usize)>, from: usize, to: usize) {
+fn keep_range(live: &BTreeMap<usize, LiveEntry>, from: usize, to: usize) {
     let budget = keep_budget();
     let mut k = kept();
     k.keep(from, to);
     while k.bytes > budget {
         let Some((s, e)) = k.oldest() else { break };
-        if live.range(..e).next_back().is_some_and(|(&a, &(n, _))| (a + n).next_multiple_of(PAGE) > s) {
+        if live.range(..e).next_back().is_some_and(|(&a, e)| (a + e.len).next_multiple_of(PAGE) > s) {
             tracing::error!(
                 start = format_args!("{s:#x}"),
                 end = format_args!("{e:#x}"),
@@ -516,7 +619,7 @@ pub(crate) fn ram_trim_keep(target_budget: usize, max_bytes: u64, budget: std::t
             break;
         }
         let Some((s, e)) = k.oldest() else { break };
-        if live.range(..e).next_back().is_some_and(|(&a, &(n, _))| (a + n).next_multiple_of(PAGE) > s) {
+        if live.range(..e).next_back().is_some_and(|(&a, e)| (a + e.len).next_multiple_of(PAGE) > s) {
             tracing::error!(
                 start = format_args!("{s:#x}"),
                 end = format_args!("{e:#x}"),
@@ -558,13 +661,31 @@ mod tests {
     #[test]
     fn unshared_interior_pages_excludes_partial_and_neighbor_pages() {
         let mut m = BTreeMap::new();
-        m.insert(0x1000, (0x800, 0)); // below neighbor ending at 0x1800
-        m.insert(0x1800, (0x3000, 0)); // [0x1800, 0x4800) -> interior [0x2000, 0x4000)
-        m.insert(0x4800, (0x1000, 0)); // above neighbor starting at 0x4800
+        let entry = |len| LiveEntry { len, decommitted: 0, commit_failed: false };
+        m.insert(0x1000, entry(0x800)); // below neighbor ending at 0x1800
+        m.insert(0x1800, entry(0x3000)); // [0x1800, 0x4800) -> interior [0x2000, 0x4000)
+        m.insert(0x4800, entry(0x1000)); // above neighbor starting at 0x4800
         assert_eq!(unshared_interior_pages(&m, 0x1800, 0x3000), Some((0x2000, 0x4000)));
         assert_eq!(unshared_interior_pages(&m, 0x1000, 0x800), None);
         // Page-aligned allocation gets all its own pages.
-        m.insert(0x10000, (0x4000, 0));
+        m.insert(0x10000, entry(0x4000));
         assert_eq!(unshared_interior_pages(&m, 0x10000, 0x4000), Some((0x10000, 0x14000)));
+    }
+
+    #[test]
+    fn recommit_retry_only_commits_matching_refused_allocation() {
+        let mut m = BTreeMap::new();
+        let committed = AtomicU64::new(0);
+        let peak = AtomicU64::new(0);
+        let a = 0x40000;
+        m.insert(a, LiveEntry { len: 64, decommitted: 0, commit_failed: true });
+        assert!(refused_live_at(&m, a + 32));
+        assert!(!refused_live_at(&m, a + 64));
+        assert_eq!(recommit_if_still_failed(&mut m, &committed, &peak, a, 64, |_, _| false), Recommit::Refused);
+        assert_eq!(recommit_if_still_failed(&mut m, &committed, &peak, a, 128, |_, _| true), Recommit::Gone);
+        assert_eq!(recommit_if_still_failed(&mut m, &committed, &peak, a, 64, |_, _| true), Recommit::Committed);
+        assert!(!m[&a].commit_failed);
+        assert_eq!(committed.load(Relaxed), PAGE as u64);
+        assert_eq!(recommit_if_still_failed(&mut m, &committed, &peak, a, 64, |_, _| true), Recommit::Gone);
     }
 }

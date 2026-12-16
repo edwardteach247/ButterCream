@@ -1858,10 +1858,12 @@ struct Counts {
     /// by the host (and created without it).
     absent: AtomicU64,
     damaged: AtomicU64,
-    /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+    /// Entries written, and their bytes (header included); entries already
+    /// published by another process (`Placed::There`); writes that failed;
+    /// `GetCachedBlob` calls that failed.
     written: AtomicU64,
     written_bytes: AtomicU64,
+    there: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
@@ -1883,6 +1885,7 @@ static COUNTS: Counts = Counts {
     damaged: AtomicU64::new(0),
     written: AtomicU64::new(0),
     written_bytes: AtomicU64::new(0),
+    there: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
     queue: AtomicU64::new(0),
@@ -2081,12 +2084,33 @@ pub(super) fn device_lost(code: HRESULT) -> bool {
     )
 }
 
-/// D3D12 can return a generic error from creation after removing its device.
-fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core::Result<()>) -> Error {
-    if device_lost(error.code()) {
+/// The error of a failed creation, `error`, or the device's removal reason
+/// (`removed_reason`) when that says so (`26-mandy 8737d35d2`).
+///
+/// `DXGI_ERROR_DEVICE_REMOVED` is taken as it is, the device not asked. A
+/// hung, reset, or driver-internal-error code returned by creation says the
+/// device is gone ONLY if `removed_reason` does not answer `S_OK`; with a
+/// living device it is downgraded to an ordinary refusal (`E_FAIL`), so cold
+/// compilation without the blob and the no-GS fallback are still tried.
+pub(super) fn creation_failure(
+    error: Error,
+    removed_reason: impl FnOnce() -> windows::core::Result<()>,
+) -> Error {
+    let code = error.code();
+    if code == DXGI_ERROR_DEVICE_REMOVED {
         return error;
     }
     match removed_reason() {
+        Ok(()) if device_lost(code) => {
+            tracing::debug!(
+                creation_error = %error,
+                "pipeline creation: a device-lost code with the device still alive, taken as a refusal"
+            );
+            Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                format!("{error} ({:#010x}), device still alive: refused", code.0 as u32),
+            )
+        }
         Ok(()) => error,
         Err(reason) if device_lost(reason.code()) => reason,
         Err(reason) => {
@@ -2292,6 +2316,7 @@ fn pipeline_in_mode<T>(
     };
     let created = Instant::now();
     let pso = {
+        let _igc = acquire_igc_gate();
         let _call = call("make", name);
         create(None)?
     };
@@ -2650,6 +2675,55 @@ fn write_packed(pack: &PackVault, dir: &Path, key: [u8; 16], name: &str, blob: &
     }
 }
 
+/// How [`place`] put a written blob in place (`26-mandy 1520c8932`).
+#[derive(Debug, PartialEq, Eq)]
+enum Placed {
+    /// Renamed over its target path.
+    Renamed,
+    /// Rename refused because another process published and holds the same
+    /// non-empty blob; temporary file removed and existing file kept whole.
+    There,
+}
+
+/// Retries a file rename after 25, 50, then 100 ms while Windows refuses it
+/// with `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32).
+pub(super) fn retried(
+    mut op: impl FnMut() -> std::io::Result<()>,
+    mut wait: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut pause = Duration::from_millis(25);
+    for attempt in 0..4 {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < 3 && matches!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => {
+                wait(pause);
+                pause *= 2;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+/// Renames `tmp` over `path` using [`retried`]. If still held by another
+/// process and `!replace` with a non-empty file already at `path`, removes
+/// `tmp` and returns [`Placed::There`].
+fn place(tmp: &Path, path: &Path, replace: bool, wait: impl FnMut(Duration)) -> std::io::Result<Placed> {
+    match retried(|| std::fs::rename(tmp, path), wait) {
+        Ok(()) => Ok(Placed::Renamed),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            if !replace && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                Ok(Placed::There)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
@@ -2683,14 +2757,23 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
             file.write_all(&header(blob))?;
             file.write_all(blob)
         })
-        .and_then(|()| std::fs::rename(&tmp, &path));
+        .and_then(|()| place(&tmp, &path, replace, std::thread::sleep));
     COUNTS.write.add(began.elapsed());
     match written {
-        Ok(()) => {
+        Ok(Placed::Renamed) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
             // Insert into `disk_index` ONLY after the disk rename succeeds so
             // failed writes never poison `on_disk()`.
+            if let Some(s) = store()
+                && let Some(index) = s.disk_index.get()
+                && let Some(key) = parse_blob_key(name)
+            {
+                index.write().unwrap_or_else(|e| e.into_inner()).insert(key);
+            }
+        }
+        Ok(Placed::There) => {
+            COUNTS.there.fetch_add(1, Relaxed);
             if let Some(s) = store()
                 && let Some(index) = s.disk_index.get()
                 && let Some(key) = parse_blob_key(name)
@@ -2925,6 +3008,7 @@ fn say(at: &str) {
         refused = %refused,
         written = COUNTS.written.load(Relaxed),
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
+        already_there = COUNTS.there.load(Relaxed),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
@@ -2944,8 +3028,292 @@ fn say(at: &str) {
     );
 }
 
+/// Intel Arc RAM-scaled IGC compile concurrency throttling (`52-larp-on-arc`,
+/// strictly `crate::vendor::is_intel_native()` gated: returns 0 / no-op on
+/// NVIDIA, AMD, and Wine unless `LARP_IGC_CONCURRENCY` is explicitly set).
+const INTEL_IGC_LIMIT: usize = 6;
+
+fn intel_igc_limit_for(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(g) if g <= 16 => 3,
+        Some(g) if g <= 24 => 4,
+        _ => INTEL_IGC_LIMIT,
+    }
+}
+
+fn igc_concurrency_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("LARP_IGC_CONCURRENCY")
+            && let Ok(n) = raw.trim().parse::<usize>()
+        {
+            return n;
+        }
+        if crate::vendor::is_intel_native() {
+            let ram_gib = crate::host::total_physical_ram().map(|b| (b + (1 << 29)) >> 30);
+            let limit = intel_igc_limit_for(ram_gib);
+            tracing::info!(
+                limit,
+                bg_limit = limit.saturating_sub(1).max(1),
+                ram_gib = ?ram_gib,
+                min_free_mb = igc_free_floor() >> 20,
+                "pipeline blobs: capping concurrent runtime Intel IGC compiles by host RAM (LARP_IGC_CONCURRENCY / LARP_IGC_MIN_FREE_MB)"
+            );
+            limit
+        } else {
+            0
+        }
+    })
+}
+
+/// Optional Intel IGC concurrency cap for `drivercomp::configure` (`None` on NVIDIA/AMD/Wine).
+pub(super) fn intel_igc_cap() -> Option<usize> {
+    let limit = igc_concurrency_limit();
+    (limit > 0).then_some(limit)
+}
+
+fn igc_free_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("LARP_IGC_MIN_FREE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2560)
+            << 20
+    })
+}
+
+fn igc_memory_short() -> bool {
+    let floor = igc_free_floor();
+    floor != 0 && crate::host::available_physical_ram().is_some_and(|free| free < floor)
+}
+
+fn igc_background_limit(limit: usize, holding: bool) -> usize {
+    if limit <= 1 || holding { limit.max(1) } else { limit - 1 }
+}
+
+struct IgcGateState {
+    active: usize,
+    bg_active: usize,
+}
+
+struct IgcGateGuard {
+    gated: bool,
+    background: bool,
+}
+
+static IGC_GATE: OnceLock<(Mutex<IgcGateState>, Condvar)> = OnceLock::new();
+
+fn igc_gate() -> &'static (Mutex<IgcGateState>, Condvar) {
+    IGC_GATE.get_or_init(|| (Mutex::new(IgcGateState { active: 0, bg_active: 0 }), Condvar::new()))
+}
+
+impl Drop for IgcGateGuard {
+    fn drop(&mut self) {
+        if !self.gated {
+            return;
+        }
+        let (lock, cv) = igc_gate();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+        if self.background {
+            state.bg_active = state.bg_active.saturating_sub(1);
+        }
+        cv.notify_all();
+    }
+}
+
+fn acquire_igc_gate() -> IgcGateGuard {
+    if OFFLINE.load(Relaxed) {
+        return IgcGateGuard { gated: false, background: false };
+    }
+    let limit = igc_concurrency_limit();
+    if limit == 0 {
+        return IgcGateGuard { gated: false, background: false };
+    }
+    let holding = super::make::bulk_building();
+    let bg_limit = igc_background_limit(limit, holding);
+    let (lock, cv) = igc_gate();
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if state.bg_active >= bg_limit || state.active >= limit {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if state.active > 0 && igc_memory_short() {
+            state = cv.wait(state).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        break;
+    }
+    state.active += 1;
+    state.bg_active += 1;
+    IgcGateGuard { gated: true, background: true }
+}
+
+/// `LARP_WARM_DRIVER_BLOBS` (`26-mandy 532e68d6c..073940bd8`): hands kept PSO
+/// blobs to the driver once per `(exe_identity, blobs_folder)` mark so a new
+/// executable never hits a cold NVIDIA driver cache on cached blobs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum WarmDriverBlobsMode {
+    Off,
+    Early,
+    All,
+}
+
+#[allow(dead_code)]
+pub fn parse_warm_driver_blobs_mode(raw: Option<&str>) -> WarmDriverBlobsMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => WarmDriverBlobsMode::Off,
+        Some("all" | "full") => WarmDriverBlobsMode::All,
+        _ => WarmDriverBlobsMode::Early,
+    }
+}
+
+#[allow(dead_code)]
+pub fn warm_driver_blobs_mode() -> WarmDriverBlobsMode {
+    static MODE: OnceLock<WarmDriverBlobsMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_warm_driver_blobs_mode(
+            std::env::var("LARP_WARM_DRIVER_BLOBS")
+                .or_else(|_| std::env::var("LEONIDA_WARM_DRIVER_BLOBS"))
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Computes the deterministic per-(exe, blobs_dir) mark written to
+/// `warm-driver-blobs.txt` (`26-mandy 532e68d6c`).
+#[allow(dead_code)]
+pub fn warm_driver_blobs_mark(exe_path: &Path, exe_len: u64, exe_mtime_secs: u64, blobs_folder: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(exe_path.to_string_lossy().as_bytes());
+    h.update(&[0]);
+    h.update(&exe_len.to_le_bytes());
+    h.update(&exe_mtime_secs.to_le_bytes());
+    h.update(blobs_folder.as_bytes());
+    h.finalize().to_hex()[..16].to_owned()
+}
+
 /// The diagnostics report's line (`copystat`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod w9_blobs_tests {
+    use super::*;
+
+    #[test]
+    fn device_lost_code_on_living_device_becomes_ordinary_refusal() {
+        use windows::Win32::Foundation::E_FAIL;
+        for code in [
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_RESET,
+        ] {
+            let asked = std::cell::Cell::new(false);
+            let refused = creation_failure(code.into(), || {
+                asked.set(true);
+                Ok(())
+            });
+            assert!(asked.get(), "{code:?}: must query GetDeviceRemovedReason");
+            assert_eq!(refused.code(), E_FAIL);
+            assert!(!device_lost(refused.code()));
+
+            let gone = creation_failure(code.into(), || Err(DXGI_ERROR_DEVICE_REMOVED.into()));
+            assert_eq!(gone.code(), DXGI_ERROR_DEVICE_REMOVED);
+
+            let unknown = creation_failure(code.into(), || Err(E_FAIL.into()));
+            assert_eq!(unknown.code(), code);
+        }
+        // `DXGI_ERROR_DEVICE_REMOVED` is taken directly without querying the device.
+        let asked = std::cell::Cell::new(false);
+        let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || {
+            asked.set(true);
+            Ok(())
+        });
+        assert!(!asked.get());
+        assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[cfg(windows)]
+    fn hold_exclusive(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn place_handles_held_existing_blob_replacement_and_transient_hold() {
+        let dir = std::env::temp_dir().join(format!("larp-blobs-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Held existing non-empty file + !replace -> Placed::There, tmp removed.
+        let path = dir.join("blob1");
+        let tmp = dir.join("blob1.tmp");
+        std::fs::write(&path, b"theirs").unwrap();
+        std::fs::write(&tmp, b"mine").unwrap();
+        let holder = hold_exclusive(&path);
+        let mut waits = Vec::new();
+        assert_eq!(place(&tmp, &path, false, |d| waits.push(d)).unwrap(), Placed::There);
+        assert_eq!(
+            waits,
+            [Duration::from_millis(25), Duration::from_millis(50), Duration::from_millis(100)]
+        );
+        drop(holder);
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+
+        // Held file + replace=true -> Err, tmp removed, original preserved.
+        std::fs::write(&tmp, b"new").unwrap();
+        let holder = hold_exclusive(&path);
+        assert!(place(&tmp, &path, true, |_| ()).is_err());
+        drop(holder);
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+
+        // Transient hold released on first retry -> Placed::Renamed.
+        std::fs::write(&tmp, b"fresh").unwrap();
+        let mut holder = Some(hold_exclusive(&path));
+        assert_eq!(place(&tmp, &path, true, |_| drop(holder.take())).unwrap(), Placed::Renamed);
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+
+        // Empty held file is never accepted as Placed::There.
+        let empty = dir.join("empty");
+        let empty_tmp = dir.join("empty.tmp");
+        std::fs::write(&empty, b"").unwrap();
+        std::fs::write(&empty_tmp, b"data").unwrap();
+        let holder = hold_exclusive(&empty);
+        assert!(place(&empty_tmp, &empty, false, |_| ()).is_err());
+        drop(holder);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intel_igc_concurrency_scales_with_ram_and_leaves_foreground_slot() {
+        assert_eq!(intel_igc_limit_for(Some(8)), 3);
+        assert_eq!(intel_igc_limit_for(Some(16)), 3);
+        assert_eq!(intel_igc_limit_for(Some(24)), 4);
+        assert_eq!(intel_igc_limit_for(Some(32)), INTEL_IGC_LIMIT);
+        assert_eq!(intel_igc_limit_for(None), INTEL_IGC_LIMIT);
+        assert_eq!(igc_background_limit(6, false), 5);
+        assert_eq!(igc_background_limit(6, true), 6);
+        assert_eq!(igc_background_limit(3, false), 2);
+        assert_eq!(igc_background_limit(1, false), 1);
+
+        assert_eq!(parse_warm_driver_blobs_mode(None), WarmDriverBlobsMode::Early);
+        assert_eq!(parse_warm_driver_blobs_mode(Some("all")), WarmDriverBlobsMode::All);
+        assert_eq!(parse_warm_driver_blobs_mode(Some("0")), WarmDriverBlobsMode::Off);
+        let m1 = warm_driver_blobs_mark(Path::new("larp.exe"), 1024, 100, "blobs-a");
+        let m2 = warm_driver_blobs_mark(Path::new("larp.exe"), 1024, 101, "blobs-a");
+        assert_eq!(m1.len(), 16);
+        assert_ne!(m1, m2);
+    }
 }

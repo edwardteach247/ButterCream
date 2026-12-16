@@ -597,6 +597,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
         let mut result = None;
+        let mut effective_reset = title.reset != 0;
         let mut denoised_colour: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = None;
         let mut rr_replaced_upscaler = false;
         if missing.is_empty() {
@@ -761,11 +762,33 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 if runtime.reset_next.swap(false, Relaxed) {
                     d.reset = 1;
                 }
+                effective_reset = d.reset != 0;
                 crate::cardzones::own(list, "layer: FidelityFX upscaler (FSR/DittoSR)");
                 let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+                let auto_reactive = if runtime.library == ffx::Library::Amd && host[4].is_none() {
+                    host[0].and_then(|color| {
+                        crate::fsr_reactive::generate(
+                            list,
+                            api,
+                            &mut context,
+                            ctx_flags,
+                            color,
+                            d.resources[0],
+                            title.render,
+                        )
+                    })
+                } else {
+                    None
+                };
+                if let Some(ref mask) = auto_reactive {
+                    d.resources[4] = ffx::resource(&mask.texture, ffx::STATE_COMPUTE_READ);
+                }
                 // SAFETY: the runtime's context, an open host list and live
                 // host resources.
                 result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+                if let Some(mask) = auto_reactive {
+                    crate::fsr_reactive::finish(list, mask);
+                }
             }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -805,7 +828,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset: effective_reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,

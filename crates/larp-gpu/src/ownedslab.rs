@@ -21,6 +21,14 @@ use windows::Win32::Graphics::Direct3D12::{
 /// The bytes of a heap (discrete default: 16 MiB; AMD APU UMA: 4 MiB).
 const HEAP: u64 = 16 << 20;
 const HEAP_UMA: u64 = 4 << 20;
+/// Transient window heap size (`RAVANA_WINDOWS_APART`, `46-ravana`): 4 MiB keeps
+/// short-lived staging/transfer windows out of the long-lived 16 MiB buffer slabs.
+const WINDOW_HEAP: u64 = 4 << 20;
+const WINDOW_SLACK: u64 = 8 << 20;
+/// Default PC heap size on `> 16 GiB` RAM vs `<= 16 GiB` RAM (`46-ravana`).
+const PC_HEAP_LARGE: u64 = 64 << 20;
+const PC_HEAP_SMALL: u64 = 32 << 20;
+const SMALL_RAM_CEILING: u64 = 16 << 30;
 /// The largest copy placed: one heap holds 16 of them at least.
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
@@ -37,6 +45,57 @@ fn heap_bytes() -> u64 {
 #[inline]
 fn slack_bytes() -> u64 {
     if crate::host::uma_opt() || crate::cardmem::tight_budget() { TIGHT_SLACK } else { SLACK }
+}
+
+/// Whether transient short-lived window buffers use their own dedicated 4 MiB
+/// slab pool (`RAVANA_WINDOWS_APART`, default ON unless `0`).
+pub(crate) fn windows_apart_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bool_default_on(std::env::var("RAVANA_WINDOWS_APART").ok().as_deref()))
+}
+
+fn parse_bool_default_on(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Computes the PC-side heap block size (`46-ravana`): `<= 16 GiB` total RAM
+/// (or UMA) uses `32 MiB` heaps instead of `64 MiB` to curb commit spikes,
+/// with optional `RAVANA_PC_HEAP_MB` override clamped to `[16, 128]` MiB.
+pub(crate) fn pc_heap_bytes_for(total_ram: u64, is_uma: bool, override_mb: Option<u64>) -> u64 {
+    if let Some(mb) = override_mb.filter(|&v| v > 0) {
+        return (mb.clamp(16, 128)) << 20;
+    }
+    if is_uma || (total_ram > 0 && total_ram <= SMALL_RAM_CEILING) {
+        PC_HEAP_SMALL
+    } else {
+        PC_HEAP_LARGE
+    }
+}
+
+/// Active PC-side heap size for memory/staging pool sizing (`<= 16 GiB` -> `32 MiB`).
+#[allow(dead_code)]
+pub(crate) fn pc_heap_bytes() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let override_mb = std::env::var("RAVANA_PC_HEAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let total_ram = crate::host::total_physical_ram().unwrap_or(0);
+        let is_uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
+        let bytes = pc_heap_bytes_for(total_ram, is_uma, override_mb);
+        if bytes != PC_HEAP_LARGE {
+            tracing::info!(
+                heap_mb = bytes >> 20,
+                total_ram_mb = total_ram >> 20,
+                is_uma,
+                "ownedslab: using smaller PC heap block size (RAVANA <= 16 GiB / UMA)"
+            );
+        }
+        bytes
+    })
 }
 
 fn enabled() -> bool {
@@ -193,21 +252,52 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
+/// Dedicated transient-window slab pool (`RAVANA_WINDOWS_APART`, 4 MiB heaps)
+/// so short-lived window buffers never pin or fragment 16 MiB long-lived slabs.
+static WINDOW_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+static WINDOW_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &WINDOW_COUNTS,
+    now: None,
+});
+
+/// Places a short-lived transient window buffer into the dedicated 4 MiB
+/// window slab pool (`RAVANA_WINDOWS_APART`); falls back to [`place`] when
+/// `RAVANA_WINDOWS_APART=0`.
+#[allow(dead_code)]
+pub(crate) fn place_window(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    if !windows_apart_enabled() {
+        return place(size);
+    }
+    place_in(&WINDOW_SLABS, size, WINDOW_HEAP, WINDOW_SLACK, "transient window")
+}
+
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 /// Wave B.5 (Wall V2-20): Drops `SLABS.lock()` across `device.CreateHeap` so
 /// concurrent buffer creations never stall behind a 16 MiB WDDM heap creation!
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    place_in(&SLABS, size, heap_bytes(), slack_bytes(), "host copies of memory the GPU owns")
+}
+
+fn place_in(
+    pool: &Mutex<Slabs<ID3D12Heap>>,
+    size: u64,
+    heap_sz: u64,
+    slack_sz: u64,
+    label: &'static str,
+) -> Option<(ID3D12Heap, u64, Placed)> {
     if !enabled() || size == 0 || size > LARGEST {
         return None;
     }
-    let heap_sz = heap_bytes();
-    let slack_sz = slack_bytes();
     let bytes = size.next_multiple_of(ALIGN);
     // Fast path: bump-allocate inside the active slab under lock.
     {
-        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slabs = pool.lock().unwrap_or_else(|e| e.into_inner());
         let counts = slabs.counts;
         if let Some(n) = slabs.now.as_mut()
             && let Some((at, end)) = fit_in(n.next, bytes, n.book.heap_bytes)
@@ -230,9 +320,9 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
             return None;
         }
     }
-    // Slow path: call `CreateHeap(16 MiB)` OUTSIDE `SLABS.lock()`!
-    let new_heap = make()?;
-    let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+    // Slow path: call `CreateHeap` OUTSIDE the pool lock!
+    let new_heap = make_sized(heap_sz, label)?;
+    let mut slabs = pool.lock().unwrap_or_else(|e| e.into_inner());
     let counts = slabs.counts;
     // Re-check in case a peer already installed a fresh slab while we were in CreateHeap.
     if let Some(n) = slabs.now.as_mut()
@@ -273,9 +363,8 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     Some((new_heap, at, placed))
 }
 
-fn make() -> Option<ID3D12Heap> {
+fn make_sized(heap_sz: u64, label: &'static str) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
-    let heap_sz = heap_bytes();
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_sz,
         Properties: D3D12_HEAP_PROPERTIES {
@@ -296,11 +385,13 @@ fn make() -> Option<ID3D12Heap> {
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || format!("host copies of memory the GPU owns ({} MiB slab)", heap_sz >> 20));
+    crate::host::name(&heap, || format!("{label} ({} MiB slab)", heap_sz >> 20));
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + heap_sz) >> 20,
+        window_kept_mb = WINDOW_COUNTS.kept.load(Relaxed) >> 20,
         slab_mb = heap_sz >> 20,
+        label,
         "host copies: heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -418,5 +509,24 @@ mod tests {
     fn copies_kept_for_good_fall_back_to_their_own_buffers() {
         let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
         assert!(placed > 0 && committed > 0, "placed {placed} committed {committed}");
+    }
+
+    #[test]
+    fn ravana_pc_heap_and_windows_apart_sizing_rules() {
+        // <= 16 GiB RAM or UMA -> 32 MiB; > 16 GiB discrete -> 64 MiB; explicit override clamped [16, 128] MiB.
+        assert_eq!(pc_heap_bytes_for(16 << 30, false, None), 32 << 20);
+        assert_eq!(pc_heap_bytes_for(8 << 30, false, None), 32 << 20);
+        assert_eq!(pc_heap_bytes_for(32 << 30, true, None), 32 << 20);
+        assert_eq!(pc_heap_bytes_for(32 << 30, false, None), 64 << 20);
+        assert_eq!(pc_heap_bytes_for(32 << 30, false, Some(24)), 24 << 20);
+        assert_eq!(pc_heap_bytes_for(32 << 30, false, Some(8)), 16 << 20);
+        assert_eq!(pc_heap_bytes_for(32 << 30, false, Some(256)), 128 << 20);
+        // Transient 4 MiB window heap fits up to 4x 1 MiB copies cleanly.
+        assert_eq!(fit_in(0, LARGEST, WINDOW_HEAP), Some((0, LARGEST)));
+        assert_eq!(fit_in(3 * LARGEST, LARGEST, WINDOW_HEAP), Some((3 * LARGEST, WINDOW_HEAP)));
+        assert_eq!(fit_in(WINDOW_HEAP, ALIGN, WINDOW_HEAP), None);
+        assert!(parse_bool_default_on(None));
+        assert!(!parse_bool_default_on(Some("0")));
+        assert!(parse_bool_default_on(Some("1")));
     }
 }

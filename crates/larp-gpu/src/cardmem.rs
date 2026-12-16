@@ -288,16 +288,81 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
+/// Treat the last 5% of the shared budget as headroom for required uploads (`02-larpcity #6911`).
+const NON_LOCAL_MARGIN_DIVISOR: u64 = 20;
+
+/// One DXGI memory snapshot capturing both local VRAM and discrete non-local shared pressure
+/// (`02-larpcity #6911`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Snapshot {
+    pub(crate) local: Figures,
+    pub(crate) non_local_budget: u64,
+    pub(crate) non_local_used: u64,
+    pub(crate) non_local_tight: bool,
+}
+
+impl Snapshot {
+    fn from_parts(local: Figures, non_local_budget: u64, non_local_used: u64, uma: Option<bool>) -> Self {
+        Self {
+            local,
+            non_local_budget,
+            non_local_used,
+            // Only discrete adapters (`uma == Some(false)`) supply an independent shared-memory pressure signal.
+            non_local_tight: uma == Some(false)
+                && non_local_budget != 0
+                && non_local_used >= non_local_budget.saturating_sub(non_local_budget / NON_LOCAL_MARGIN_DIVISOR),
+        }
+    }
+
+    fn spill_cap(self, used: u64) -> Option<u64> {
+        let threshold = self.local.budget.saturating_sub(self.local.budget / 4);
+        (self.non_local_tight && self.local.budget != 0 && used >= threshold).then_some(threshold)
+    }
+
+    pub(crate) fn spill_pressure(self) -> bool {
+        self.spill_cap(self.local.used).is_some()
+    }
+
+    pub(crate) fn under_pressure(self) -> bool {
+        self.local.budget != 0 && (self.local.used > self.local.target() || self.spill_pressure())
+    }
+
+    /// Copy placement cap under discrete shared-memory pressure (`#6911`): if shared RAM
+    /// is >= 95% full and local VRAM has already crossed 75%, hold copies at 75%; otherwise
+    /// allow requests up to `normal_cap` (normally 80% / tier cap) so a single copy can cross
+    /// 75% without prematurely spilling to the already-full shared segment.
+    fn placement_cap(self, used_before_request: u64, normal_cap: u64) -> u64 {
+        match self.spill_cap(used_before_request) {
+            Some(spill) => spill.min(normal_cap),
+            None => normal_cap,
+        }
+    }
+}
+
+/// Checks `used + grown + bytes <= target` without u64 overflow (`02-larpcity #6911`).
+#[inline]
+fn fits_growth(used: u64, grown: u64, bytes: u64, target: u64) -> bool {
+    u128::from(used) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
 struct Look {
     frame: u64,
     at: Option<Instant>,
-    figures: Option<Figures>,
+    figures: Option<Snapshot>,
     heaps: u64,
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+/// Monotonic counter incremented every time [`look`] refreshes DXGI figures (`02-larpcity #100`),
+/// closing same-frame loading-screen trim blind spots in `mips::Store::trim`.
+static LOOK_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn look_count() -> u64 {
+    LOOK_COUNT.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// The card's room under the target at the last look packed with the look count
 /// in one `AtomicU64` (`02-larpcity #2203`): high 32 bits = look count, low 32
@@ -332,6 +397,7 @@ pub(crate) fn room() -> (u64, Option<u64>) {
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_SYSTEM: AtomicU64 = AtomicU64::new(0);
 static LAST_USED: AtomicU64 = AtomicU64::new(0);
+static LAST_NON_LOCAL_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Most recent cached card memory figures, lock-free and syscall-free.
@@ -345,6 +411,12 @@ pub(crate) fn cached_figures() -> Option<Figures> {
         system: LAST_SYSTEM.load(Relaxed),
         used: LAST_USED.load(Relaxed),
     })
+}
+
+/// True when the latest DXGI sample showed discrete non-local shared memory >= 95% full (`#6911`).
+#[inline]
+pub(crate) fn non_local_tight() -> bool {
+    LAST_NON_LOCAL_TIGHT.load(Relaxed)
 }
 
 /// Current VRAM usage as a percentage of [`Figures::target`] (`0..=u32::MAX`),
@@ -362,7 +434,7 @@ pub(crate) fn used_target_percent() -> Option<u32> {
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
-fn look() -> (Option<Figures>, u64) {
+fn look() -> (Option<Snapshot>, u64) {
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
@@ -377,6 +449,7 @@ fn look() -> (Option<Figures>, u64) {
     };
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
+        let uma_cls = h.uma_classification();
         let uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
         let full_uma = uma_mode();
         let uma_cap = if uma {
@@ -393,37 +466,46 @@ fn look() -> (Option<Figures>, u64) {
         } else {
             uma_figures(uma, own_budget, eff_own_used, shared_budget, shared_used, uma_cap)
         };
-        Some(Figures {
+        let local = Figures {
             budget: cap.map_or(system, |c| system.min(c)),
             system,
             used,
-        })
+        };
+        Some(Snapshot::from_parts(local, shared_budget, shared_used, uma_cls))
     });
-    if let Some(f) = l.figures {
-        LAST_BUDGET.store(f.budget, Relaxed);
-        LAST_SYSTEM.store(f.system, Relaxed);
-        LAST_USED.store(f.used, Relaxed);
+    if let Some(s) = l.figures {
+        LAST_BUDGET.store(s.local.budget, Relaxed);
+        LAST_SYSTEM.store(s.local.system, Relaxed);
+        LAST_USED.store(s.local.used, Relaxed);
+        LAST_NON_LOCAL_TIGHT.store(s.non_local_tight, Relaxed);
         LAST_VALID.store(true, std::sync::atomic::Ordering::Release);
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    publish_room(&ROOM_LOOK, l.figures.filter(|s| s.local.budget != 0).map(|s| s.local.target().saturating_sub(s.local.used)));
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
+    LOOK_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
     add(LOOKS, 1);
-    let over = l.figures.is_some_and(|f| f.used > f.target());
+    let over = l.figures.is_some_and(Snapshot::under_pressure);
     if over {
         add(LOOKS_OVER, 1);
     }
     let out = (l.figures, l.heaps);
     drop(l);
-    if let Some(f) = out.0 {
-        note_spike(f);
-        if f.used > f.target() {
-            crate::texheap::request_trim(f.used - f.target());
-        } else {
-            crate::texheap::maybe_trim_to_adaptive();
-            if f.used.saturating_add(crate::texheap::block_size()) <= f.target() {
-                crate::texheap::notify_headroom();
+    if let Some(s) = out.0 {
+        let f = s.local;
+        if f.budget != 0 {
+            note_spike(f);
+            if s.under_pressure() {
+                let excess = f.used.saturating_sub(f.target()).max(if s.spill_pressure() { 64 << 20 } else { 0 });
+                if excess > 0 {
+                    crate::texheap::request_trim(excess);
+                }
+            } else {
+                crate::texheap::maybe_trim_to_adaptive();
+                if f.used.saturating_add(crate::texheap::block_size()) <= f.target() {
+                    crate::texheap::notify_headroom();
+                }
             }
         }
     }
@@ -433,7 +515,7 @@ fn look() -> (Option<Figures>, u64) {
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    look().0.map(|s| s.local)
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -590,6 +672,9 @@ const SPILL_CLEAR: u64 = 128 << 20;
 static SPILLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn repromote_after_spill(f: Figures) {
+    if f.budget == 0 {
+        return;
+    }
     if f.used > f.budget {
         SPILLED.store(true, Relaxed);
     } else if SPILLED.load(Relaxed)
@@ -648,7 +733,7 @@ pub fn band_drop(band: u32) -> u32 {
 /// Periodic housekeeping tick: always runs post-spill heap repromotion & elastic
 /// stream budget (`12-funk-larp 485522a7`), plus opt-in `LARP_THIN_FAR=1` pressure thinning.
 pub(crate) fn pressure_tick() {
-    let fig = cached_figures();
+    let fig = cached_figures().filter(|f| f.budget != 0);
     if let Some(f) = fig {
         repromote_after_spill(f);
         let _ = crate::pager::elastic_tick(f.used, f.target());
@@ -659,13 +744,19 @@ pub(crate) fn pressure_tick() {
     let Some(ps) = crate::pager::pressure_sample() else {
         return;
     };
-    let card_over = fig.is_some_and(|f| f.used > f.target());
+    let non_local_spill = fig.is_some_and(|f| {
+        non_local_tight() && f.used >= f.budget.saturating_sub(f.budget / 4)
+    });
+    let card_over = fig.is_some_and(|f| f.used > f.target()) || non_local_spill;
     let card_over_budget = fig.is_some_and(|f| f.used > f.budget);
+    // W9A-8 (`47-clancy-larp 3944eff`): if elastic budget has been stalled under budget
+    // refusals for >= 30 frames, re-arm pressure by disabling `protect_near`.
+    let elastic_stalled = crate::pager::elastic_stalled();
     let sample = PressureSampleInput {
         refused: ps.budget_refusals.saturating_add(ps.room_refusals),
         card_over,
         card_over_budget,
-        protect_near: protect_near(ps.automatic, ps.room_refusals, fig),
+        protect_near: !elastic_stalled && protect_near(ps.automatic, ps.room_refusals, fig),
     };
     let frame = crate::frame::current();
     let Ok(mut p) = PRESSURE.try_lock() else { return };
@@ -699,9 +790,12 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+    let (Some(s), at_look) = look() else { return true };
+    if s.local.budget == 0 {
+        return true;
+    }
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    fits_growth(s.local.used, grown, bytes, s.local.target())
 }
 
 /// Whether the card should use low-VRAM limits (`budget < LOW_VRAM_UNDER`, or
@@ -724,7 +818,7 @@ pub(crate) fn low_vram() -> bool {
 /// cached figures so `heaps::put_back` / `trim_idle` never issue a DXGI syscall
 /// while holding a pool mutex).
 pub(crate) fn over_target() -> bool {
-    cached_figures().or_else(figures).is_some_and(|f| f.used > f.target())
+    cached_figures().or_else(figures).is_some_and(|f| f.budget != 0 && f.used > f.target())
 }
 
 /// Whether the card has <= 12 GB VRAM budget (`budget < HIGH_VRAM_FROM`), lock-free
@@ -807,17 +901,68 @@ pub(crate) fn placed_since() -> u64 {
     PLACED_SINCE.load(Relaxed)
 }
 
+/// `cardmem::frame_reset()` grace period (`04-jaxe a3f6f5c`): after the 2nd
+/// title/upscaler frame reset (resolution / settings / mode reset), places
+/// copies against the pre-reset usage up to `target` for 10 seconds so transient
+/// double-buffered reset spikes do not spill copies into system RAM.
+const RESET_GRACE: Duration = Duration::from_secs(10);
+static FRAME_RESETS: AtomicU64 = AtomicU64::new(0);
+static RESET_GRACE_STATE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+static PLACED_SINCE_RESET: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn frame_reset() {
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_PLACE_AT_RESET")
+            .or_else(|_| std::env::var("JAXE_PLACE_AT_RESET"))
+            .is_ok_and(|v| v.trim() == "0")
+    });
+    let n = FRAME_RESETS.fetch_add(1, Relaxed) + 1;
+    if n < 2 || *OFF {
+        return;
+    }
+    let Some(f) = figures() else { return };
+    PLACED_SINCE_RESET.store(0, Relaxed);
+    *RESET_GRACE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), f.used));
+    tracing::info!(
+        reset = n,
+        used_mb = f.used >> 20,
+        target_mb = f.target() >> 20,
+        grace_s = RESET_GRACE.as_secs(),
+        "card memory: frame reset placement grace active (LARP_PLACE_AT_RESET=0 disables)"
+    );
+}
+
+fn after_reset() -> Option<u64> {
+    let g = RESET_GRACE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.and_then(|(at, used)| (at.elapsed() < RESET_GRACE).then_some(used))
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): under half of budget on
 /// low-VRAM cards (`< 10 GiB`), four fifths on larger cards, or the explicit
 /// `LARP_PLACE_LINE` percentage.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let cap = effective_placeable_cap(f.budget);
+    let Some(s) = look().0 else { return true };
+    if s.local.budget == 0 {
+        return true;
+    }
+    if let Some(base_used) = after_reset() {
+        let cap = s.local.target();
+        return PLACED_SINCE_RESET
+            .fetch_update(Relaxed, Relaxed, |since| {
+                let next = since.checked_add(bytes)?;
+                fits_growth(base_used, since, bytes, cap).then_some(next)
+            })
+            .is_ok();
+    }
+    let normal_cap = effective_placeable_cap(s.local.budget);
     PLACED_SINCE
         .fetch_update(Relaxed, Relaxed, |since| {
+            let used_before = s.local.used.saturating_add(since);
+            let cap = s.placement_cap(used_before, normal_cap);
             let next = since.checked_add(bytes)?;
-            (f.used.checked_add(next)? <= cap).then_some(next)
+            fits_growth(s.local.used, since, bytes, cap).then_some(next)
         })
         .is_ok()
 }
@@ -870,6 +1015,11 @@ pub(crate) fn may_share_by_need() -> bool {
     figures().is_some_and(|f| f.budget < SHARE_NEED_UNDER)
 }
 
+#[inline]
+fn share_by_need_for(own: u64, budget: Option<u64>) -> bool {
+    budget.is_some_and(|b| b > 0 && b < SHARE_NEED_UNDER && u128::from(own) * 100 > u128::from(b) * u128::from(SHARE_OVER))
+}
+
 /// Decides whether an alias pool whose own-memory sum is `own` bytes should share on
 /// a card with DXGI `budget` (`02-larpcity #6272`): true when unconditional sharing is on,
 /// or when `may_share_by_need()` and `own > budget * SHARE_OVER / 100`.
@@ -880,7 +1030,7 @@ pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> bool {
     if !may_share_by_need() {
         return false;
     }
-    budget.is_some_and(|b| b > 0 && b < SHARE_NEED_UNDER && u128::from(own) * 100 > u128::from(b) * u128::from(SHARE_OVER))
+    share_by_need_for(own, budget)
 }
 
 /// Whether alias-pool buffers share memory (false under `LARP_ALIAS_SHARE=textures` or `0`).
@@ -928,10 +1078,13 @@ const HIGH_VRAM_FROM: u64 = 13 << 30;
 const SHARE_UNDER: u64 = HIGH_VRAM_FROM;
 /// Budget under which Wine/Proton unconditionally shares the alias pool (`02-larpcity #6148`).
 const SHARE_UNDER_WINE: u64 = 16 << 30;
-/// Budget ceiling for need-based alias pool sharing (`02-larpcity #6272`, `<16 GiB` DXGI budget).
-const SHARE_NEED_UNDER: u64 = 16 << 30;
-/// Percentage of DXGI budget past which a pool triggers need-based sharing (`02-larpcity #6849`: 25 -> 20).
-const SHARE_OVER: u64 = 20;
+/// Budget ceiling for need-based alias pool sharing (`02-larpcity #6272`, `17-revive 8e77947`).
+/// Capped at 13.5 GiB (since `<13 GiB` already shares unconditionally) and `SHARE_OVER = 25`
+/// so 16 GB discrete GPUs (~15.1-15.4 GiB DXGI budget) with normal 21-24% alias pools stay
+/// unshared and lazy-committed instead of paying +5.5-7.5 ms/frame of texture zeroing & barriers.
+const SHARE_NEED_UNDER: u64 = 13_824 << 20;
+/// Percentage of DXGI budget past which a pool triggers need-based sharing (restored to 25).
+const SHARE_OVER: u64 = 25;
 
 fn budget_triggers_low_vram(budget: u64) -> bool {
     budget < LOW_VRAM_UNDER
@@ -1121,8 +1274,19 @@ pub(crate) fn add(what: usize, n: u64) {
 pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let c: [u64; COUNTS] = std::array::from_fn(|i| COUNT[i].swap(0, Relaxed));
     let mb = |b: u64| b >> 20;
-    let Some(f) = figures() else {
+    let Some(snap) = look().0 else {
         return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
+    };
+    let f = snap.local;
+    let non_local_str = if snap.non_local_budget != 0 {
+        format!(
+            ", shared {}/{} MB{}",
+            mb(snap.non_local_used),
+            mb(snap.non_local_budget),
+            if snap.non_local_tight { " (tight)" } else { "" }
+        )
+    } else {
+        String::new()
     };
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
@@ -1156,7 +1320,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         String::new()
     };
     format!(
-        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
+        "; the card's budget: target {} of a budget of {}{}{non_local_str}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}{compact_str}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB) and {} for the kept side's ceiling ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
@@ -1291,8 +1455,15 @@ mod tests {
         assert_eq!(uma_budget_cap_for(512 << 20, 8 << 30, 15_500 << 20, true), 6_656 << 20);
         // Non-Auto BIOS 512 MB carve-out (dedicated < 2 GiB): 512M + 3/4 shared capped at 12 GiB.
         assert_eq!(uma_budget_cap_for(512 << 20, 8 << 30, 16 << 30, false), (512 << 20) + (6 << 30));
-        // `#6849`: SHARE_OVER lowered from 25 -> 20 so 12 GB 1440p DLSS RT (24.7%) shares.
-        assert_eq!(super::SHARE_OVER, 20);
+        // W9A-1 (`17-revive 8e77947`): SHARE_OVER restored to 25 and SHARE_NEED_UNDER capped at
+        // 13.5 GiB so 16 GB discrete GPUs (~15.2 GiB DXGI budget) with 24% alias pools stay unshared.
+        assert_eq!(super::SHARE_OVER, 25);
+        let b16_discrete = 15_565u64 << 20; // ~15.2 GiB DXGI budget on a 16 GB card
+        assert!(!super::share_by_need_for(b16_discrete * 24 / 100, Some(b16_discrete)));
+        assert!(!super::share_by_need_for(b16_discrete * 30 / 100, Some(b16_discrete)));
+        let b13_2 = 13_516u64 << 20; // 13.2 GiB edge budget
+        assert!(!super::share_by_need_for(b13_2 * 24 / 100, Some(b13_2)));
+        assert!(super::share_by_need_for(b13_2 * 26 / 100, Some(b13_2)));
     }
 
     #[test]
@@ -1350,5 +1521,29 @@ mod tests {
             frame += 1;
         }
         assert_eq!(p.level, MOST_PRESSURE - 1);
+    }
+
+    #[test]
+    fn discrete_non_local_pressure_and_u128_growth_checks() {
+        use super::{Snapshot, fits_growth};
+        let local = Figures { budget: 16 << 30, system: 16 << 30, used: 12 << 30 }; // 75% local
+        // Discrete GPU with 96% shared usage triggers non_local_tight & spill_pressure at >=75% local.
+        let tight = Snapshot::from_parts(local, 16 << 30, (16u64 << 30) * 96 / 100, Some(false));
+        assert!(tight.non_local_tight);
+        assert!(tight.spill_pressure());
+        assert!(tight.under_pressure());
+        // Below 75% local: lets a copy cross 75% up to normal 80% cap.
+        assert_eq!(tight.placement_cap(11 << 30, (16u64 << 30) / 10 * 8), (16u64 << 30) / 10 * 8);
+        // Already at 75% local: caps at 75%.
+        assert_eq!(tight.placement_cap(12 << 30, (16u64 << 30) / 10 * 8), 12 << 30);
+        // UMA ignores non_local_tight.
+        let uma = Snapshot::from_parts(local, 16 << 30, (16u64 << 30) * 98 / 100, Some(true));
+        assert!(!uma.non_local_tight);
+        // Zero budget is never under_pressure.
+        let zero = Snapshot::from_parts(Figures { budget: 0, system: 0, used: 4 << 30 }, 0, 0, Some(false));
+        assert!(!zero.under_pressure());
+        // u128 fits_growth never wraps on huge bytes.
+        assert!(!fits_growth(u64::MAX - 10, 20, 5, u64::MAX));
+        assert!(fits_growth(4 << 30, 1 << 30, 512 << 20, 6 << 30));
     }
 }

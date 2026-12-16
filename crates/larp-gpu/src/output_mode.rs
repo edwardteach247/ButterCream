@@ -18,6 +18,13 @@ pub(crate) fn selected() -> Option<(u32, u32)> {
     SELECTED.get().copied()
 }
 
+/// Whether the explicitly selected output mode fits inside `max_w x max_h`
+/// (e.g. `<= 1920x1080` for `LARP_UI_HALF=1`, `57-larp-more-better`).
+#[allow(dead_code)]
+pub(crate) fn fits(max_w: u32, max_h: u32) -> bool {
+    SELECTED.get().is_some_and(|&(w, h)| w <= max_w && h <= max_h)
+}
+
 fn present_size_max() -> bool {
     static MAX: OnceLock<bool> = OnceLock::new();
     *MAX.get_or_init(|| {

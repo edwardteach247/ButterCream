@@ -605,10 +605,14 @@ const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: first transformer model, default on
-/// RTX 20/30 (Turing/Ampere without FP8 tensor cores), where K runs faster than M.
+/// RTX 20/30 (Turing/Ampere without FP8 tensor cores) and for DLAA/UltraQuality/
+/// Quality/Balanced on Ada/Blackwell per NVIDIA `nvsdk_ngx_defs.h` (`09-darner bf9947db`).
 const PRESET_K: u32 = 11;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: second transformer model, default from
-/// Ada (RTX 40) on and on any adapter whose architecture is not placed.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: transformer model for Ultra Performance
+/// on Ada/Blackwell per NVIDIA `nvsdk_ngx_defs.h`.
+const PRESET_L: u32 = 12;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: second transformer model for Performance
+/// on Ada/Blackwell per NVIDIA `nvsdk_ngx_defs.h`.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -793,6 +797,8 @@ pub(crate) struct Ngx {
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
     preset: u32,
+    /// Per-mode SR presets `[DLAA, Quality, Balanced, Performance, UltraPerformance, UltraQuality]`.
+    mode_presets: [u32; 6],
     negate_jitter: bool,
     /// `SuperSamplingDenoising.Available == 1` (`nvngx_dlssd.dll`).
     rr: bool,
@@ -942,7 +948,8 @@ fn load_fg_host() -> Result<(Ngx, String), String> {
             evaluate,
             release,
             layout,
-            preset: PRESET_M,
+            preset: PRESET_K,
+            mode_presets: [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_L, PRESET_K],
             negate_jitter: false,
             rr: false,
             rr_preset: 0,
@@ -1064,24 +1071,57 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// Default DLSS SR preset when `LARP_DLSS_PRESET` is unset (`#6611`):
-/// Preset K (11) on RTX 20/30 (no FP8 tensor cores), Preset M (13) on Ada/Blackwell/Other.
+/// Default DLSS SR preset when `LARP_DLSS_PRESET` is unset (`#6611`, `09-darner bf9947db`):
+/// Preset K (11) as the primary quality/DLAA default; per-mode Transformer presets on
+/// Ada/Blackwell assign K on DLAA/UltraQuality/Quality/Balanced, M on Performance, and L on
+/// UltraPerformance via [`sr_mode_presets`].
 fn default_preset_for_device(vendor: u32, device: u32) -> u32 {
     if crate::vendor::turing_or_ampere(vendor, device) {
         PRESET_K
     } else {
-        PRESET_M
+        PRESET_K
+    }
+}
+
+/// Official NVIDIA per-mode DLSS SR Transformer presets (`[DLAA, Quality, Balanced,
+/// Performance, UltraPerformance, UltraQuality]`):
+/// - Explicit `LARP_DLSS_PRESET` override applies uniformly across all 6 modes.
+/// - Turing/Ampere (RTX 20/30): `PRESET_K` across all modes.
+/// - Ada/Blackwell/Other: `PRESET_K` (DLAA/UltraQuality/Quality/Balanced),
+///   `PRESET_M` (Performance), `PRESET_L` (UltraPerformance).
+fn sr_mode_presets(vendor: u32, device: u32, explicit: Option<u32>) -> [u32; 6] {
+    if let Some(p) = explicit {
+        return [p; 6];
+    }
+    if crate::vendor::turing_or_ampere(vendor, device) {
+        [PRESET_K; 6]
+    } else {
+        [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_L, PRESET_K]
+    }
+}
+
+/// Maps NGX `PerfQualityValue` (`5=DLAA, 2=MaxQuality, 1=Balanced, 0=MaxPerf, 3=UltraPerformance, 4=UltraQuality`)
+/// to its index inside `mode_presets`.
+fn mode_preset_for_quality(mode_presets: [u32; 6], quality: i32) -> u32 {
+    match quality {
+        5 => mode_presets[0], // DLAA
+        2 => mode_presets[1], // Quality
+        1 => mode_presets[2], // Balanced
+        0 => mode_presets[3], // Performance
+        3 => mode_presets[4], // UltraPerformance
+        4 => mode_presets[5], // UltraQuality
+        _ => mode_presets[1],
     }
 }
 
 /// Auto-selected DLSS SR preset when `LARP_DLSS_PRESET=auto` (`35-shadder` `e138276`):
-/// Turing/Ampere RTX 20/30 pick fast CNN Preset E (`5`), Ada/Blackwell pick Preset M (`13`).
+/// Turing/Ampere RTX 20/30 pick fast CNN Preset E (`5`), Ada/Blackwell pick per-mode K/M/L.
 fn auto_preset_for_device(vendor: u32, device: u32) -> u32 {
     const PRESET_E: u32 = 5;
     if vendor == crate::vendor::NVIDIA && (0x1E00..=0x25FF).contains(&device) {
         PRESET_E
     } else {
-        PRESET_M
+        PRESET_K
     }
 }
 
@@ -1100,30 +1140,33 @@ fn parse_preset_value(value: Option<&str>, default: u32) -> Result<u32, &str> {
 }
 
 /// The preset asked (`LARP_DLSS_PRESET`: `auto`, a letter, or `0..=15`), else
-/// [`default_preset_for_device`], together with its log source label.
-fn preset() -> (u32, &'static str) {
+/// [`sr_mode_presets`] defaults, together with its per-mode table and log source label.
+fn preset() -> (u32, [u32; 6], &'static str) {
     let vendor = crate::vendor::vendor();
     let device = crate::vendor::device();
     let default = default_preset_for_device(vendor, device);
+    let default_modes = sr_mode_presets(vendor, device, None);
     let default_source = if crate::vendor::turing_or_ampere(vendor, device) {
-        "default for RTX 20/30"
+        "default for RTX 20/30 (K)"
     } else {
-        "default"
+        "default per-mode (K/M/L)"
     };
     let value = std::env::var("LARP_DLSS_PRESET").ok();
     let trimmed = value.as_deref().map(str::trim).unwrap_or("");
     if trimmed.eq_ignore_ascii_case("auto") {
-        return (auto_preset_for_device(vendor, device), "LARP_DLSS_PRESET=auto");
+        let auto = auto_preset_for_device(vendor, device);
+        let modes = if auto != PRESET_K { [auto; 6] } else { default_modes };
+        return (auto, modes, "LARP_DLSS_PRESET=auto");
     }
     match parse_preset_value(value.as_deref(), default) {
-        Ok(preset) if !trimmed.is_empty() => (preset, "LARP_DLSS_PRESET"),
-        Ok(preset) => (preset, default_source),
+        Ok(preset) if !trimmed.is_empty() => (preset, sr_mode_presets(vendor, device, Some(preset)), "LARP_DLSS_PRESET"),
+        Ok(preset) => (preset, default_modes, default_source),
         Err(v) => {
             tracing::warn!(
                 "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
                 preset_name(default)
             );
-            (default, default_source)
+            (default, default_modes, default_source)
         }
     }
 }
@@ -1321,7 +1364,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let (preset, preset_source) = preset();
+    let (preset, mode_presets, preset_source) = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let rr_why = if rr_old_driver.is_some_and(|v| v != 0) {
         Some("DLSS Ray Reconstruction needs a newer driver".to_owned())
@@ -1352,6 +1395,7 @@ pub fn prepare() -> Result<String, String> {
         release,
         layout,
         preset,
+        mode_presets,
         negate_jitter,
         rr: rr_why.is_none(),
         rr_preset,
@@ -1423,12 +1467,14 @@ impl Drop for Context {
         if !reuse_features() {
             return;
         }
-        let Some(feature) = self.feature.get_mut().unwrap_or_else(|e| e.into_inner()).take() else {
+        let slots = self.feature.get_mut().unwrap_or_else(|e| e.into_inner());
+        let taken: Vec<Arc<Feature>> = slots.iter_mut().filter_map(Option::take).collect();
+        if taken.is_empty() {
             return;
-        };
+        }
         let gone = {
             let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-            spare.push(feature);
+            spare.extend(taken);
             let over = spare.len().saturating_sub(2);
             spare.drain(..over).collect::<Vec<_>>()
         };
@@ -1475,11 +1521,11 @@ fn history_is_old(since: Option<std::time::Duration>) -> bool {
     since.is_some_and(|gap| gap > HISTORY_KEPT)
 }
 
-fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
+pub(crate) fn sanitize_jitter(jitter: [f32; 2]) -> [f32; 2] {
     jitter.map(|v| if v.is_finite() { v } else { 0.0 })
 }
 
-fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
+pub(crate) fn sanitize_mv_scale(scale: [f32; 2]) -> [f32; 2] {
     scale.map(|v| if v.is_finite() && v != 0.0 { v } else { 1.0 })
 }
 
@@ -1572,6 +1618,35 @@ mod history_tests {
         assert_eq!(sanitize_scalars(-1.0, -5.0), (1.0, 16.667));
         assert_eq!(sanitize_scalars(2.5, 11.1), (2.5, 11.1));
     }
+
+    #[test]
+    fn sr_idle_reclaims_on_8gb_and_latches_backoff_on_quick_recreate() {
+        use super::{SrBackoff, SrIdle, keep_sr_room, sr_override};
+        use std::sync::Mutex;
+        let gb = 1u64 << 30;
+        assert!(!keep_sr_room(8 * gb, 4 * gb));
+        assert!(keep_sr_room(10 * gb, 9 * gb));
+        assert!(!keep_sr_room(12 * gb, 11 * gb + (1 << 20)));
+        assert_eq!(sr_override("1"), Some(true));
+        assert_eq!(sr_override("off"), Some(false));
+        assert_eq!(sr_override("auto"), None);
+
+        let backoff = Mutex::new(SrBackoff::Armed);
+        let mut idle = SrIdle::default();
+        let t0 = Instant::now();
+        assert!(!idle.after_rr(1, None, t0, &backoff, || false));
+        assert!(!idle.after_rr(2, None, t0 + Duration::from_secs(3), &backoff, || false));
+        // Non-contiguous dispatch resets consecutive run.
+        assert!(!idle.after_rr(4, None, t0 + Duration::from_secs(4), &backoff, || false));
+        assert!(!idle.after_rr(5, None, t0 + Duration::from_secs(5), &backoff, || false));
+        assert!(!idle.after_rr(6, None, t0 + Duration::from_secs(6), &backoff, || false));
+        assert!(idle.after_rr(7, None, t0 + Duration::from_secs(7), &backoff, || false));
+
+        // Quick SR recreate (<15s) latches session backoff disabled.
+        backoff.lock().unwrap().created(t0 + Duration::from_secs(10));
+        let mut idle2 = SrIdle::default();
+        assert!(!(1..=5).any(|n| idle2.after_rr(n, None, t0 + Duration::from_secs(20 + n), &backoff, || false)));
+    }
 }
 
 impl Drop for Feature {
@@ -1644,7 +1719,12 @@ struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<Option<Arc<Feature>>>,
+    /// Separate NGX feature slots for Super Resolution (`[0]`) and Ray
+    /// Reconstruction (`[1]`) (`50-larp-nerr d0d2777`): a temporary RR -> SR
+    /// fallback leaves RR intact so returning is 0 ms without NGX stalls.
+    feature: Mutex<[Option<Arc<Feature>>; 2]>,
+    /// Idle-SR VRAM reclamation state on `<10 GiB` GPUs (`01-vodka 90aeb8f`).
+    sr_idle: Mutex<SrIdle>,
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure, ray reconstruction): not tried again as long as the
     /// title asks the same.
@@ -1792,7 +1872,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags,
         max_render,
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::new(None),
+        feature: Mutex::new([None, None]),
+        sr_idle: Mutex::new(SrIdle::default()),
         refused: Mutex::new(None),
         remake: Mutex::new(Remake::default()),
         fsr,
@@ -1802,6 +1883,14 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         kept: Mutex::new(Vec::new()),
         dispatches: AtomicU64::new(0),
     };
+    // Retire stale FG inputs & RR decode bindings on replacement context creation
+    // so same-size resets cannot carry stale motion/camera history (`50-larp-nerr 0e8c2d3`).
+    static CONTEXTS_CREATED: AtomicU64 = AtomicU64::new(0);
+    if CONTEXTS_CREATED.fetch_add(1, Relaxed) > 0 {
+        crate::rrdecode::reset();
+        crate::dlssfg::forget_inputs();
+    }
+    RR_LIVE_STATE.store(0, Relaxed);
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
         crate::gbuffer::clear();
         if RR_BROKEN.swap(false, Relaxed) {
@@ -2042,10 +2131,17 @@ fn make_feature(
             c"DLSS.Hint.Render.Preset.UltraQuality",
         ]
     };
-    let preset = if rr { ngx.rr_preset } else { ngx.preset };
-    for hint in hints {
-        map.set_u32(hint, preset);
-    }
+    let preset = if rr {
+        for hint in hints {
+            map.set_u32(hint, ngx.rr_preset);
+        }
+        ngx.rr_preset
+    } else {
+        for (hint, mode_preset) in hints.into_iter().zip(ngx.mode_presets) {
+            map.set_u32(hint, mode_preset);
+        }
+        mode_preset_for_quality(ngx.mode_presets, quality)
+    };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -2055,6 +2151,7 @@ fn make_feature(
         }
     };
     memory("right before the DLSS feature is made");
+    let started = Instant::now();
     // SAFETY: an open host list, a map of the core's and its out pointer.
     let feature = if rr { NGX_FEATURE_RAY_RECONSTRUCTION } else { NGX_FEATURE_SUPER_SAMPLING };
     let result = unsafe { (ngx.create)(list, feature, params, &mut handle) };
@@ -2066,6 +2163,9 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    if !rr {
+        SR_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()).created(started);
+    }
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -2131,21 +2231,95 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
-/// Keep a standby SR/RR sibling feature in `ctx.kept` across same-resolution
-/// RR <-> SR mode flips instead of destroying it and waiting on settle
-/// (`01-vodka f66e98a`; `LARP_DLSS_KEEP_SR=0` disables).
-fn keep_sr_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var("LARP_DLSS_KEEP_SR")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    }) && crate::rrhold::keep_cap() > 0
+fn sr_override(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
-/// Pre-create a standby SR feature into `ctx.kept` when the first RR feature
-/// is made on cards with `>=10 GiB` budget and `>=2 GiB` VRAM headroom so
-/// even the first cutscene/fade RR -> SR fallback is 0 ms (`01-vodka 360e65a`;
-/// `LARP_RR_PREWARM_SR=0` disables).
+/// `LARP_DLSS_KEEP_SR`: `1`/`on` keeps SR resident, `0`/`off` releases it on
+/// the first RR success; unset/`auto` auto-releases idle SR on `<10 GiB` or
+/// `<1 GiB` free VRAM after `>=4` consecutive RR dispatches & `>=3 s`, with a
+/// `15 s` thrash-backoff latch (`01-vodka 90aeb8f`).
+fn keep_sr_override() -> Option<bool> {
+    static KEEP: OnceLock<Option<bool>> = OnceLock::new();
+    *KEEP.get_or_init(|| std::env::var("LARP_DLSS_KEEP_SR").ok().and_then(|s| sr_override(&s)))
+}
+
+enum SrBackoff {
+    Armed,
+    Released(Instant),
+    Disabled,
+}
+
+static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
+
+impl SrBackoff {
+    fn created(&mut self, started: Instant) {
+        if let Self::Released(released) = *self
+            && let Some(elapsed) = started.checked_duration_since(released)
+        {
+            if elapsed < Duration::from_secs(15) {
+                *self = Self::Disabled;
+                tracing::info!("DLSS: SR needed again soon after release, keeping it resident for this session");
+            } else {
+                *self = Self::Armed;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct SrIdle {
+    last_rr: u64,
+    clean: u32,
+    since: Option<Instant>,
+}
+
+impl SrIdle {
+    fn after_rr(
+        &mut self,
+        dispatch: u64,
+        keep: Option<bool>,
+        now: Instant,
+        backoff: &Mutex<SrBackoff>,
+        room: impl FnOnce() -> bool,
+    ) -> bool {
+        if let Some(keep) = keep {
+            return !keep;
+        }
+        if self.last_rr.checked_add(1) != Some(dispatch) {
+            *self = Self::default();
+        }
+        self.last_rr = dispatch;
+        self.clean = self.clean.saturating_add(1);
+        let since = *self.since.get_or_insert(now);
+        if self.clean < 4 || now.duration_since(since) < Duration::from_secs(3) {
+            return false;
+        }
+        *self = Self::default();
+        let mut backoff = backoff.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*backoff, SrBackoff::Disabled) || room() {
+            return false;
+        }
+        *backoff = SrBackoff::Released(now);
+        true
+    }
+}
+
+fn keep_sr_room(budget: u64, used: u64) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
+}
+
+/// Keep a standby SR/RR sibling feature across same-resolution RR <-> SR mode flips.
+fn keep_sr_on() -> bool {
+    keep_sr_override() != Some(false) && crate::rrhold::keep_cap() > 0
+}
+
+/// Pre-create a standby SR feature when the first RR feature is made on cards
+/// with `>=10 GiB` budget and `>=2 GiB` VRAM headroom (`LARP_RR_PREWARM_SR=0` disables).
 fn prewarm_sr_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2166,15 +2340,18 @@ fn vram_headroom_for_standby_sr() -> bool {
     f.budget >= MIN_BUDGET && f.budget.saturating_sub(f.used) >= MIN_HEADROOM
 }
 
-fn same_shape_other_mode(
-    f: &Feature,
-    flags: u32,
-    render: [u32; 2],
-    output: [u32; 2],
-    auto_exposure: bool,
-    rr: bool,
-) -> bool {
-    f.rr != rr && taken_fits(f, flags, render, output, auto_exposure, f.rr)
+/// Live DLSS Ray Reconstruction state for reflection bypass (`LARP_RR_REFLECTION_BYPASS`):
+/// `0` inactive, `1` active (fresh/reset), `2` active with valid temporal history.
+static RR_LIVE_STATE: AtomicU32 = AtomicU32::new(0);
+
+/// True when DLSS Ray Reconstruction evaluated the most recent frame (`50-larp-nerr c2a97eb`).
+pub fn ray_reconstruction_active() -> bool {
+    RR_LIVE_STATE.load(Relaxed) >= 1
+}
+
+/// True when DLSS Ray Reconstruction has valid non-reset temporal history (`50-larp-nerr c2a97eb`).
+pub fn ray_reconstruction_has_history() -> bool {
+    RR_LIVE_STATE.load(Relaxed) >= 2
 }
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
@@ -2342,7 +2519,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let mut reused = false;
         let mut settling = false;
         let (feature, old, keep_old) = {
-            let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+            let slot_idx = usize::from(rr);
+            let slot = &mut slots[slot_idx];
+            if !rr {
+                *ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()) = SrIdle::default();
+            }
             let fits = slot
                 .as_ref()
                 .is_some_and(|f| spare_fits(f, ctx.flags, render, upscale, auto_exposure, rr));
@@ -2399,33 +2581,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 (Some(feature), old, true)
             } else if *refused == Some(asked) {
                 (None, slot.take(), false)
-            } else if keep_sr_on()
-                && vram_headroom_for_standby_sr()
-                && slot
-                    .as_ref()
-                    .is_some_and(|f| same_shape_other_mode(f, ctx.flags, wanted_render, upscale, auto_exposure, rr))
-            {
-                // Same-resolution RR <-> SR mode flip with >=2 GiB VRAM headroom:
-                // keep the existing sibling alive in `ctx.kept` so returning to it
-                // is 0 ms instead of destroying + waiting on settle (`01-vodka`).
-                let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
-                remake.old = None;
-                remake.asked = None;
-                remake.gave_up = None;
-                drop(remake);
-                made_here = true;
-                let made = {
-                    let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
-                };
-                *refused = made.is_none().then_some(asked);
-                if let Some(made) = made {
-                    let feature = Arc::new(made);
-                    let old = slot.replace(feature.clone());
-                    (Some(feature), old, true)
-                } else {
-                    (None, None, false)
-                }
             } else {
                 let now = Instant::now();
                 let mut remake = ctx.remake.lock().unwrap_or_else(|e| e.into_inner());
@@ -2519,16 +2674,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 drop(old);
             }
         }
-        // Pre-create standby SR alongside a newly-created RR feature when VRAM
+        // Pre-create standby SR into slot `[0]` alongside a newly-created RR feature when VRAM
         // headroom allows (`LARP_RR_PREWARM_SR`), so even the first cutscene or
         // missing-guide fallback switches in 0 ms without a mid-frame NGX hitch.
         if made_here && rr && feature.is_some() && prewarm_sr_on() && vram_headroom_for_standby_sr() {
             let has_sr = ctx
-                .kept
+                .feature
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, false));
+                .unwrap_or_else(|e| e.into_inner())[0]
+                .as_ref()
+                .is_some_and(|f| taken_fits(f, ctx.flags, wanted_render, upscale, auto_exposure, false));
             if !has_sr {
                 let standby = {
                     let _held = lock();
@@ -2538,14 +2693,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     tracing::info!(
                         render = format_args!("{}x{}", wanted_render[0], wanted_render[1]),
                         output = format_args!("{}x{}", upscale[0], upscale[1]),
-                        "DLSS: pre-warmed standby SR feature alongside RR (LARP_RR_PREWARM_SR)"
+                        "DLSS: pre-warmed standby SR feature in SR slot alongside RR (LARP_RR_PREWARM_SR)"
                     );
-                    let gone = crate::rrhold::put(
-                        &mut ctx.kept.lock().unwrap_or_else(|e| e.into_inner()),
-                        Arc::new(standby),
-                        crate::rrhold::keep_cap(),
-                    );
-                    drop(gone);
+                    let old_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner())[0].replace(Arc::new(standby));
+                    drop(old_sr);
                 }
             }
         }
@@ -2714,6 +2865,35 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             if guides.is_some() {
                 ctx.hold.lock().unwrap_or_else(|e| e.into_inner()).evaluated();
             }
+            if rr {
+                RR_LIVE_STATE.store(if reset { 1 } else { 2 }, Relaxed);
+                // Reclaim idle SR slot on `<10 GiB` GPUs or `<1 GiB` free VRAM after >=4 consecutive RR dispatches & >=3 s (`01-vodka 90aeb8f`).
+                let keep = keep_sr_override();
+                if keep != Some(true) {
+                    let released = {
+                        let mut slots = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                        if slots[0].is_some()
+                            && ctx.sr_idle.lock().unwrap_or_else(|e| e.into_inner()).after_rr(
+                                dispatch,
+                                keep,
+                                Instant::now(),
+                                &SR_BACKOFF,
+                                || crate::cardmem::figures().is_some_and(|m| keep_sr_room(m.budget, m.used)),
+                            )
+                        {
+                            slots[0].take()
+                        } else {
+                            None
+                        }
+                    };
+                    if released.is_some() {
+                        drop(released);
+                        tracing::info!("DLSS: released idle SR slot while RR is active");
+                    }
+                }
+            } else {
+                RR_LIVE_STATE.store(0, Relaxed);
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -2775,7 +2955,7 @@ fn hold_frame(
     let runs = ctx
         .feature
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| e.into_inner())[1]
         .as_ref()
         .is_some_and(|f| spare_fits(f, ctx.flags, render, output, auto_exposure, true));
     let last = (runs && !RR_BROKEN.load(Relaxed))
@@ -2981,13 +3161,29 @@ mod crop_tests {
     }
 
     #[test]
-    fn default_preset_is_k_on_turing_ampere_and_m_on_ada_blackwell() {
-        use super::{PRESET_K, PRESET_M, default_preset_for_device, parse_preset_value};
+    fn default_preset_is_k_on_turing_ampere_and_per_mode_kml_on_ada_blackwell() {
+        use super::{
+            PRESET_K, PRESET_L, PRESET_M, default_preset_for_device, mode_preset_for_quality,
+            parse_preset_value, sr_mode_presets,
+        };
         let nv = crate::vendor::NVIDIA;
         assert_eq!(default_preset_for_device(nv, 0x2208), PRESET_K); // RTX 3080 Ti
         assert_eq!(default_preset_for_device(nv, 0x1E04), PRESET_K); // RTX 2080 Ti
-        assert_eq!(default_preset_for_device(nv, 0x2684), PRESET_M); // RTX 4090
-        assert_eq!(default_preset_for_device(nv, 0x2B85), PRESET_M); // RTX 5090
+        assert_eq!(default_preset_for_device(nv, 0x2684), PRESET_K); // RTX 4090
+        assert_eq!(default_preset_for_device(nv, 0x2B85), PRESET_K); // RTX 5090
+        // Turing/Ampere: K across all modes.
+        assert_eq!(sr_mode_presets(nv, 0x2208, None), [PRESET_K; 6]);
+        // Ada/Blackwell: K on DLAA/Quality/Balanced/UltraQuality, M on Performance, L on UltraPerformance.
+        let ada = sr_mode_presets(nv, 0x2684, None);
+        assert_eq!(ada, [PRESET_K, PRESET_K, PRESET_K, PRESET_M, PRESET_L, PRESET_K]);
+        assert_eq!(mode_preset_for_quality(ada, 5), PRESET_K); // DLAA
+        assert_eq!(mode_preset_for_quality(ada, 2), PRESET_K); // Quality
+        assert_eq!(mode_preset_for_quality(ada, 1), PRESET_K); // Balanced
+        assert_eq!(mode_preset_for_quality(ada, 0), PRESET_M); // Performance
+        assert_eq!(mode_preset_for_quality(ada, 3), PRESET_L); // UltraPerformance
+        assert_eq!(mode_preset_for_quality(ada, 4), PRESET_K); // UltraQuality
+        // Explicit override applies uniformly.
+        assert_eq!(sr_mode_presets(nv, 0x2B85, Some(PRESET_M)), [PRESET_M; 6]);
         assert_eq!(parse_preset_value(None, PRESET_K), Ok(PRESET_K));
         assert_eq!(parse_preset_value(Some("M"), PRESET_K), Ok(PRESET_M));
         assert_eq!(parse_preset_value(Some("K"), PRESET_M), Ok(PRESET_K));

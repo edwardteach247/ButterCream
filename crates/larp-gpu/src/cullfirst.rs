@@ -59,7 +59,37 @@ pub(crate) fn in_chain(name: &str) -> bool {
 /// Whether a `stage` shader with `container` is part of the culling chain
 /// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
-    matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+    let yes = matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain);
+    if yes {
+        tracing::debug!(stage, name = program_name(container), "culling chain: a program of it");
+    }
+    yes
+}
+
+fn parse_cull_wait_chain(raw: Option<&str>, is_alchemist_native: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("chain" | "1" | "on" | "true") => true,
+        Some("0" | "off" | "false" | "none") => false,
+        _ => is_alchemist_native,
+    }
+}
+
+/// `LARP_CULL_WAIT=chain` (`52-larp-on-arc 806dd0b`): insert full barriers
+/// around culling-chain dispatches to prevent A750 culling flicker. Auto-on
+/// strictly on native Windows Intel Alchemist (`0x8086:0x56xx`), off everywhere
+/// else unless explicitly requested.
+#[allow(dead_code)]
+pub(crate) fn cull_wait_chain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let alchemist = crate::vendor::is_intel_native()
+            && crate::vendor::intel_gen() == crate::vendor::IntelGen::Alchemist;
+        let on = parse_cull_wait_chain(std::env::var("LARP_CULL_WAIT").ok().as_deref(), alchemist);
+        if on {
+            tracing::info!("culling chain: full barrier around culling dispatches active (LARP_CULL_WAIT=chain)");
+        }
+        on
+    })
 }
 
 /// `LARP_CULL_FIRST` (on; `=0` off).
@@ -108,5 +138,9 @@ mod tests {
         }
         assert!(of_container("compute", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
         assert!(!of_container("vertex", b"a:CS_Tree_BatchCull_0123abcd_Wrapped"));
+        assert!(!parse_cull_wait_chain(None, false));
+        assert!(parse_cull_wait_chain(None, true));
+        assert!(!parse_cull_wait_chain(Some("0"), true));
+        assert!(parse_cull_wait_chain(Some("chain"), false));
     }
 }

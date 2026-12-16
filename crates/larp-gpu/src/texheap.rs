@@ -185,6 +185,10 @@ fn effective_spare_target() -> usize {
     if env.is_none() && (TRIM_EXCESS.load(Ordering::Acquire) > 0 || crate::cardmem::over_target()) {
         base = base.min(1);
     }
+    // W9A-9 (`02-larpcity #123`): under Windows commit pressure, drop empty texture heaps to floor.
+    if crate::commit_pressure::current() >= crate::commit_pressure::CommitPressure::Tight {
+        base = 0;
+    }
     let prev = LAST_SPARE_TARGET.load(Ordering::Relaxed);
     let next = if env.is_none() && !crate::cardmem::settling() && TRIM_EXCESS.load(Ordering::Acquire) == 0 {
         apply_spare_hysteresis(base, prev, figures, env, avail_ram, is_uma)
@@ -1260,16 +1264,23 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
     Some([count, pooled, all, taken])
 }
 
+/// Wakes the spare-pool trimmer immediately when Windows commit pressure rises (`02-larpcity #123`).
+pub(crate) fn trim_empty_for_commit_pressure() {
+    if let Some(pool) = SPARE_POOL.get() {
+        pool.wake.notify_all();
+    }
+}
+
 /// Whether stranded free space across pooled texture heaps warrants compaction
-/// (`LarpCity #5691`): requires >= 3 blocks of stranded free space under normal
-/// near-target pressure, or >= 2 blocks while already over VRAM target.
+/// (`LarpCity #5691` + `26-mandy e9d164e48`): pin minimum floor to `(192 << 20).max(block * 3)`
+/// so small 8/16/32 MiB heaps don't thrash compaction on 16-96 MiB slack (-4.5% FPS / 2.3x hitches).
 #[inline]
-pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, card_over: bool) -> bool {
+pub(crate) fn compaction_wanted(pooled: u64, taken: u64, block: u64, _card_over: bool) -> bool {
     if block == 0 || pooled <= taken {
         return false;
     }
     let free = pooled.saturating_sub(taken);
-    let slack = block.saturating_mul(if card_over { 2 } else { 3 });
+    let slack = (192u64 << 20).max(block.saturating_mul(3));
     free >= slack
 }
 
@@ -1412,6 +1423,14 @@ mod tests {
         assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(768 << 20), false), 12);
         assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(400 << 20), false), 2);
         assert_eq!(super::adaptive_spare_target_for(None, Some(20), Some(200 << 20), false), 0);
+
+        // W9A+-5 (`26-mandy e9d164e48`): compaction floor is pinned to max(192 MiB, block * 3).
+        assert!(!super::compaction_wanted(128 << 20, 0, 8 << 20, true));
+        assert!(super::compaction_wanted(192 << 20, 0, 8 << 20, false));
+        assert!(!super::compaction_wanted(160 << 20, 0, 32 << 20, true));
+        assert!(super::compaction_wanted(192 << 20, 0, 32 << 20, false));
+        assert!(!super::compaction_wanted(256 << 20, 0, 128 << 20, true));
+        assert!(super::compaction_wanted(384 << 20, 0, 128 << 20, false));
 
         // Large/MSAA spare buckets (> regular_block) cap at 1 when effective_base >= 6, else 0.
         let large_non_rtds = super::SpareSpec {

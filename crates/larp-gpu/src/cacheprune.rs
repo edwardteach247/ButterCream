@@ -26,8 +26,129 @@ const DEFAULT_PIPELINE_MAX_GB: u64 = 8;
 const DEFAULT_SHADER_MAX_GB: u64 = 4;
 const MIN_PRUNE_AGE: Duration = Duration::from_secs(10 * 60);
 const STALE_TMP_AGE: Duration = Duration::from_secs(60 * 60);
+/// `LARP_CACHE_CLEANUP` (`26-mandy 2cbaf56ea`): keep unused pipeline blob
+/// folders (older drivers/cards) for 7 days before sweeping via a whitelisted
+/// `.trash-<pid>-<n>` bin, and abort if any file mtime is > 5 minutes in the future.
+const PIPELINE_UNUSED_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
 const TOUCH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const STARTUP_DELAY: Duration = Duration::from_secs(5);
+
+fn cleanup_enabled_for(prune_env: Option<&str>, cleanup_env: Option<&str>) -> bool {
+    parse_bool_env(prune_env, true) && parse_bool_env(cleanup_env, true)
+}
+
+/// Returns `true` iff `name` matches our exact own bin pattern `.trash-<digits>-<digits>`.
+fn is_own_trash_bin(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".trash-") else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Checks if a timestamp is suspiciously far in the future (`> 5 min`), indicating
+/// an invalid system clock where age-based deletion must be aborted safely.
+fn clock_skewed(now: SystemTime, mtime: SystemTime) -> bool {
+    mtime.duration_since(now).is_ok_and(|ahead| ahead > CLOCK_SKEW_TOLERANCE)
+}
+
+/// Sweeps unused `blobs-windows-v1-*` directories older than `max_age` (7 days)
+/// and leftover `.trash-<pid>-<n>` bins containing only whitelisted blob dirs
+/// (`26-mandy 2cbaf56ea`). Never deletes anything if clock skew > 5 min is detected.
+fn sweep_unused_pipeline_dirs(
+    pipelines_root: &Path,
+    active_dir_name: &str,
+    now: SystemTime,
+    max_age: Duration,
+    stop: &dyn Fn() -> bool,
+) -> PruneStats {
+    let mut stats = PruneStats::default();
+    let Ok(entries) = std::fs::read_dir(pipelines_root) else {
+        return stats;
+    };
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        if stop() {
+            return stats;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if let Ok(mt) = meta.modified()
+            && clock_skewed(now, mt)
+        {
+            tracing::info!(
+                path = %entry.path().display(),
+                "cache cleanup: future mtime detected (>5 min ahead); skipping pipeline sweep"
+            );
+            return stats;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else { continue };
+        if name == active_dir_name {
+            continue;
+        }
+        if is_own_trash_bin(name) {
+            // Only empty our own `.trash-<pid>-<n>` bin if EVERY child passes the blob-dir whitelist.
+            let all_valid = std::fs::read_dir(entry.path()).is_ok_and(|rd| {
+                rd.flatten().all(|c| {
+                    c.file_name()
+                        .to_str()
+                        .is_some_and(|n| n == "blobs" || parse_windows_blobs_dir(n).is_some())
+                })
+            });
+            if all_valid {
+                candidates.push((entry.path(), true));
+            }
+            continue;
+        }
+        if name == "blobs" || parse_windows_blobs_dir(name).is_some() {
+            let mt = meta.modified().unwrap_or(now);
+            if now.duration_since(mt).is_ok_and(|age| age >= max_age) {
+                candidates.push((entry.path(), false));
+            }
+        }
+    }
+    let mut seq = 0u64;
+    for (path, is_bin) in candidates {
+        if stop() {
+            break;
+        }
+        let target = if is_bin {
+            path
+        } else {
+            seq += 1;
+            let bin = pipelines_root.join(format!(".trash-{}-{seq}", std::process::id()));
+            if std::fs::create_dir(&bin).is_err() {
+                continue;
+            }
+            let Some(fname) = path.file_name() else {
+                let _ = std::fs::remove_dir(&bin);
+                continue;
+            };
+            let moved = bin.join(fname);
+            if std::fs::rename(&path, &moved).is_err() {
+                let _ = std::fs::remove_dir(&bin);
+                continue;
+            }
+            bin
+        };
+        let (files, bytes) = remove_dir_tree_counted(&target, stop);
+        if !target.exists() {
+            stats.removed_dirs += 1;
+        }
+        stats.removed_files += files;
+        stats.freed_bytes += bytes;
+    }
+    stats
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PruneStats {
@@ -321,7 +442,13 @@ pub(crate) fn spawn_background(
     disk_index: &'static OnceLock<RwLock<crate::host::FastSet<[u8; 16]>>>,
 ) {
     static STARTED: OnceLock<()> = OnceLock::new();
-    if !parse_bool_env(std::env::var("LARP_CACHE_PRUNE").ok().as_deref(), true) {
+    if !cleanup_enabled_for(
+        std::env::var("LARP_CACHE_PRUNE").ok().as_deref(),
+        std::env::var("LARP_CACHE_CLEANUP")
+            .or_else(|_| std::env::var("LEONIDA_CACHE_CLEANUP"))
+            .ok()
+            .as_deref(),
+    ) {
         return;
     }
     if STARTED.set(()).is_err() {
@@ -362,7 +489,19 @@ pub(crate) fn spawn_background(
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
             {
-                dead_stats = prune_dead_windows_pipeline_dirs(&pipelines_root, active_name, &stop);
+                let unused = sweep_unused_pipeline_dirs(
+                    &pipelines_root,
+                    active_name,
+                    now,
+                    PIPELINE_UNUSED_AGE,
+                    &stop,
+                );
+                let dead = prune_dead_windows_pipeline_dirs(&pipelines_root, active_name, &stop);
+                dead_stats = PruneStats {
+                    removed_dirs: unused.removed_dirs + dead.removed_dirs,
+                    removed_files: unused.removed_files + dead.removed_files,
+                    freed_bytes: unused.freed_bytes + dead.freed_bytes,
+                };
             }
 
             let mut pipe_stats = PruneStats::default();
@@ -455,6 +594,35 @@ mod tests {
         assert!(root.join(&other_sdk).exists());
         assert!(!root.join(&old).exists());
         assert!(!root.join("blobs").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_whitelists_own_trash_bins_checks_clock_skew_and_env() {
+        assert!(cleanup_enabled_for(None, None));
+        assert!(!cleanup_enabled_for(Some("0"), None));
+        assert!(!cleanup_enabled_for(None, Some("0")));
+        assert!(!cleanup_enabled_for(None, Some("off")));
+
+        assert!(is_own_trash_bin(".trash-1234-1"));
+        assert!(!is_own_trash_bin(".trash-user"));
+        assert!(!is_own_trash_bin(".trash-1234"));
+        assert!(!is_own_trash_bin("blobs"));
+
+        let now = SystemTime::now();
+        assert!(!clock_skewed(now, now + Duration::from_secs(60)));
+        assert!(clock_skewed(now, now + Duration::from_secs(600)));
+
+        // Sweep removes empty/whitelisted `.trash-<pid>-<n>` bin and keeps non-whitelisted `.trash-custom`.
+        let nonce = now.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-cleanup-test-{}-{nonce:x}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".trash-99-1").join("blobs")).unwrap();
+        std::fs::create_dir_all(root.join(".trash-custom")).unwrap();
+        let stats = sweep_unused_pipeline_dirs(&root, "active", now, PIPELINE_UNUSED_AGE, &|| false);
+        assert_eq!(stats.removed_dirs, 1);
+        assert!(!root.join(".trash-99-1").exists());
+        assert!(root.join(".trash-custom").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }
