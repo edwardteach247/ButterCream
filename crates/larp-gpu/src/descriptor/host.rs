@@ -449,8 +449,12 @@ pub(crate) struct HostHeap {
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
     step: u32,
-    /// Slots mirroring the title's.
+    /// Slots mirroring the title's (virtual slots when `indirection` is active,
+    /// up to `VIRTUAL_VIEWS_MAX = 1_245_184`).
     count: u32,
+    /// Physical title slots in the D3D12 heap (`<= title_end(size)`, e.g. `770_622`
+    /// on NVIDIA `PORTABLE_VIEWS`). Equal to `count` when `indirection` is `None`.
+    phys_cap: u32,
     /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
     /// none in sampler heaps.
     dynamic: u32,
@@ -458,6 +462,13 @@ pub(crate) struct HostHeap {
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
     sampler: bool,
+    /// `V3-4.1`: optional `4.75 MiB` ReBAR `IndirectionTable` + 16-shard lock-free
+    /// physical slot freelist + GPU frame quarantine (`LARP_INDIRECTION_TABLE=1`).
+    indirection: Option<super::indirection::IndirectionTable>,
+    /// `V3-4.1` / `V3-4.2(d)`: lazy one-shot binding of the permanent raw SRV
+    /// for the unified `32 MiB` ReBAR `SLOT_TABLES` ring at `dynamic_base + 2`.
+    slot_table_ring_bound: std::sync::atomic::AtomicBool,
+    slot_table_ring_mu: Mutex<()>,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -909,7 +920,7 @@ impl HostHeap {
         } else {
             larp_shader::emit::view_heap_limit()
         };
-        let (heap, count, size) = if sampler {
+        let (heap, count, phys_cap, size, use_indirection) = if sampler {
             // A sampler heap of the most a host takes, whatever the title's
             // count: shaders that pick a sampler by an index they compute
             // clamp it to 2,047 (`larp_shader::emit::Shader::heap_handle`),
@@ -941,7 +952,7 @@ impl HostHeap {
                             );
                         }
                     }
-                    (heap, count, size)
+                    (heap, count, count, size, false)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
@@ -950,7 +961,7 @@ impl HostHeap {
             }
         } else if null == 0 {
             match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+                Ok(heap) => (heap, count, count, count + extra, false),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -958,14 +969,20 @@ impl HostHeap {
             }
         } else {
             let size = null + 1;
-            // The title's slots end where the translator was told.
+            // The title's physical slots end where the translator was told.
             let end = title_end(size);
-            if count > end {
-                tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
-            }
-            let fitted = count.min(end);
+            let want_indirection = super::indirection::indirection_table_enabled();
+            let virtual_count = if want_indirection {
+                count.min(super::indirection::VIRTUAL_VIEWS_MAX)
+            } else {
+                if count > end {
+                    tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
+                }
+                count.min(end)
+            };
+            let phys_cap = count.min(end);
             match make(size) {
-                Ok(heap) => (heap, fitted, size),
+                Ok(heap) => (heap, virtual_count, phys_cap, size, want_indirection),
                 Err(e) => {
                     tracing::warn!(error = %e, count, size, "host view heap: not made");
                     return None;
@@ -1024,25 +1041,39 @@ impl HostHeap {
                     sbuf.clone(),
                     *sdata as *mut u32,
                     std::sync::Arc::clone(&strides_held),
-                    count,
+                    phys_cap,
                 ),
                 None => Shifts::new(buffer, data as *mut u32),
             };
             (gpu, std::sync::Arc::new(s))
         });
-        // A view heap: [0, count) the title's, `title_null` null, the single
-        // slots, the staged views, null to the end.
+        // A view heap: [0, phys_cap) the title's physical slots, `title_null` null,
+        // the single slots, the staged views, null to the end.
         let (dynamic, dynamic_base) = if sampler {
-            (0, count)
+            (0, phys_cap)
         } else {
-            let end = if null == 0 { count } else { title_end(size) };
+            let end = if null == 0 { phys_cap } else { title_end(size) };
             (SINGLES, end + 1)
         };
-        let kept_end = if sampler { count } else { dynamic_base + dynamic };
+        let indirection = if !sampler && use_indirection {
+            super::indirection::IndirectionTable::new(&host, count, phys_cap, dynamic_base - 1)
+        } else {
+            None
+        };
+        let count = if !sampler && use_indirection && indirection.is_none() {
+            phys_cap
+        } else {
+            count
+        };
+        let kept_end = if sampler { phys_cap } else { dynamic_base + dynamic };
         #[cfg(feature = "diagnostics")]
-        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
-        // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let slots_end = if sampler { phys_cap } else { dynamic_base + SINGLES + STAGED };
+        // Fixed dynamic slots never handed out by `dynamic()`:
+        //   +0: `heap_view` (raw view of the title memory heap)
+        //   +1: `loop_report` (when diagnostics + loop_report)
+        //   +2: `slot_table_ring` (permanent 32 MiB ReBAR `SLOT_TABLES` raw SRV)
+        //   +3: `indirection_view` (permanent 4.75 MiB ReBAR `IndirectionTable` raw SRV)
+        let fixed = if sampler { 0 } else { 4 };
         let h = HostHeap {
             heap,
             directory_life: std::sync::Arc::new(()),
@@ -1050,9 +1081,13 @@ impl HostHeap {
             gpu,
             step,
             count,
+            phys_cap,
             dynamic,
             dynamic_base,
             sampler,
+            indirection,
+            slot_table_ring_bound: std::sync::atomic::AtomicBool::new(false),
+            slot_table_ring_mu: Mutex::new(()),
             heap_view: Default::default(),
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
             made: (0..count as usize)
@@ -1061,7 +1096,7 @@ impl HostHeap {
             made_ready: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            null_kind: (0..count as usize)
+            null_kind: (0..phys_cap as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: KeptSlots::new(kept_end as usize),
@@ -1107,6 +1142,12 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            if let Some(ind) = &h.indirection
+                && let Some(buf) = ind.buffer()
+            {
+                let slot = h.indirection_view_slot();
+                let _ = h.raw_at_held(slot, buf, 0, ind.byte_width());
+            }
         }
         Some(h)
     }
@@ -1971,10 +2012,115 @@ impl HostHeap {
         self.dynamic_base - 1
     }
 
-    /// The title slots this heap has host slots for; fewer than the title's
-    /// when the host caps its size.
+    /// The title slots this heap has virtual slots for (up to `VIRTUAL_VIEWS_MAX`
+    /// when `LARP_INDIRECTION_TABLE=1`, else `phys_cap`).
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// Fixed dynamic slot permanently bound as a raw SRV of the unified `32 MiB`
+    /// ReBAR `SLOT_TABLES` ring (`V3-4.1` / `V3-4.2(d)`).
+    #[inline(always)]
+    pub(crate) fn slot_table_ring_slot(&self) -> u32 {
+        self.dynamic_base + 2
+    }
+
+    /// Fixed dynamic slot permanently bound as a raw SRV of the `4.75 MiB`
+    /// ReBAR `IndirectionTable` (ready for Wave 5 Option B — 0 root-sig dwords!).
+    #[inline(always)]
+    pub(crate) fn indirection_view_slot(&self) -> u32 {
+        self.dynamic_base + 3
+    }
+
+    /// Ensures the permanent raw SRV of the unified `32 MiB` ReBAR `SLOT_TABLES`
+    /// ring is bound at `slot_table_ring_slot()` and returns `(chunk_raw, slot, gpu_base, width)`.
+    #[inline]
+    pub(crate) fn slot_table_ring_view(&self) -> Option<(usize, u32, u64, u64)> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if self.sampler {
+            return None;
+        }
+        let (buf, chunk_raw, gpu, width) = super::indirection::slot_table_ring_resource()?;
+        let slot = self.slot_table_ring_slot();
+        if self.slot_table_ring_bound.load(Acquire) {
+            return Some((chunk_raw, slot, gpu, width));
+        }
+        let _guard = self.slot_table_ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.slot_table_ring_bound.load(Acquire) {
+            self.raw_at_held(slot, buf, 0, width)?;
+            self.slot_table_ring_bound.store(true, Release);
+        }
+        Some((chunk_raw, slot, gpu, width))
+    }
+
+    /// Resolves virtual title slot `virt` to its physical D3D12 descriptor slot.
+    /// Identity `Some(virt)` when `indirection` is `None`.
+    #[inline(always)]
+    fn phys_slot(&self, virt: u32) -> Option<u32> {
+        match &self.indirection {
+            None => Some(virt),
+            Some(ind) => ind.lookup(virt),
+        }
+    }
+
+    /// Resolves physical title slot `phys` back to its owning virtual title slot.
+    #[inline(always)]
+    fn virt_of_phys(&self, phys: u32) -> Option<u32> {
+        match &self.indirection {
+            None => Some(phys),
+            Some(ind) => ind.reverse(phys),
+        }
+    }
+
+    /// Ensures virtual title slot `virt` has a backing physical D3D12 slot
+    /// (returns `(phys, fresh_phys)`). Does not publish `IndirectionTable[virt]` yet.
+    #[inline(always)]
+    fn ensure_phys_slot(&self, virt: u32) -> Option<(u32, bool)> {
+        match &self.indirection {
+            None => Some((virt, false)),
+            Some(ind) => ind.alloc_phys(virt),
+        }
+    }
+
+    /// Publishes `IndirectionTable[virt] = phys` after descriptor/shift/stride/kept init.
+    #[inline(always)]
+    fn publish_phys_slot(&self, virt: u32, phys: u32) {
+        if let Some(ind) = &self.indirection {
+            ind.publish(virt, phys);
+        }
+    }
+
+    /// Retires `virt` back to `title_null` and quarantines its physical slot until
+    /// `frame::current() + 1` has landed on the GPU.
+    #[inline]
+    fn retire_phys_slot(&self, virt: u32) {
+        if let Some(ind) = &self.indirection {
+            let _ = ind.retire(virt, crate::frame::current());
+        }
+    }
+
+    /// Reclaims quarantined physical slots whose retirement frame has landed on the GPU.
+    #[inline]
+    pub(crate) fn drain_indirection_quarantine(&self, landed_frame: u64) -> u32 {
+        let Some(ind) = &self.indirection else {
+            return 0;
+        };
+        ind.drain_quarantine(landed_frame, |phys| {
+            self.keep(phys, None);
+            if self.sampler {
+                self.null_sampler(phys);
+            } else {
+                null_view(self.cpu(phys));
+            }
+            self.set_shift(phys, 0);
+            self.write_stride_lockfree_phys(phys, 0);
+            self.null_kind[phys as usize].store(
+                if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                std::sync::atomic::Ordering::Release,
+            );
+            #[cfg(feature = "diagnostics")]
+            self.set_null_why(phys, 0);
+        })
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -2038,7 +2184,10 @@ impl HostHeap {
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let shows = self.kept.has_raw(index as usize, texture.as_raw());
+        let Some(phys) = self.phys_slot(index) else {
+            return false;
+        };
+        let shows = self.kept.has_raw(phys as usize, texture.as_raw());
         if !shows {
             return false;
         }
@@ -2058,7 +2207,7 @@ impl HostHeap {
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.is_some(index as usize)
+        self.phys_slot(index).is_some_and(|p| self.kept.is_some(p as usize))
     }
 
     /// Waits lock-free while a parallel `mirror_batch` Phase 2 write owns `index`.
@@ -2128,6 +2277,15 @@ impl HostHeap {
         };
         let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
+            return;
+        }
+        let word = (index as usize) >> 6;
+        let bit = 1u64 << (index & 63);
+        if let Some(w) = self.made_ready.get(word) {
+            w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+        }
+        if self.indirection.is_some() {
+            self.retire_phys_slot(index);
             return;
         }
         let stand_in = match view_at(key as u32, (key >> 32) as u32) {
@@ -2219,6 +2377,9 @@ impl HostHeap {
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
+        if self.indirection.is_some() {
+            self.drain_indirection_quarantine(crate::host::last_landed_frame());
+        }
         self.changed.drain()
     }
 
@@ -2386,6 +2547,14 @@ impl HostHeap {
 
     #[inline]
     fn write_stride_lockfree(&self, index: u32, stride_val: u32) {
+        let Some(phys) = self.phys_slot(index) else {
+            return;
+        };
+        self.write_stride_lockfree_phys(phys, stride_val);
+    }
+
+    #[inline]
+    fn write_stride_lockfree_phys(&self, phys: u32, stride_val: u32) {
         use std::sync::atomic::Ordering::Relaxed;
         const STRIDE_BITS_MASK: u32 = larp_shader::emit::VIEW_STRIDE_BITS
             | larp_shader::emit::VIEW_CONSTANT
@@ -2394,10 +2563,10 @@ impl HostHeap {
         const SHIFT_META_MASK: u32 =
             larp_shader::emit::VIEW_SHIFT_MASK | larp_shader::emit::VIEW_STRUCTURE;
         if let Some((_, _, data)) = &self.strides
-            && index < larp_shader::emit::SLOT_STRIDES_COUNT
+            && phys < larp_shader::emit::SLOT_STRIDES_COUNT
         {
             let stride_bits = stride_val & STRIDE_BITS_MASK;
-            if let Some(held) = self.strides_held.get(index as usize) {
+            if let Some(held) = self.strides_held.get(phys as usize) {
                 let mut cur = held.load(Relaxed);
                 loop {
                     let next = (cur & SHIFT_META_MASK) | stride_bits;
@@ -2408,15 +2577,15 @@ impl HostHeap {
                         Ok(_) => {
                             // SAFETY: inside the mapping; shaders read it while we write (a
                             // dword, either value is one the slot had).
-                            unsafe { (*data as *mut u32).add(index as usize).write_volatile(next) };
+                            unsafe { (*data as *mut u32).add(phys as usize).write_volatile(next) };
                             return;
                         }
                         Err(actual) => cur = actual,
                     }
                 }
             } else {
-                // SAFETY: inside the mapping (`index < SLOT_STRIDES_COUNT`).
-                unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride_bits) };
+                // SAFETY: inside the mapping (`phys < SLOT_STRIDES_COUNT`).
+                unsafe { (*data as *mut u32).add(phys as usize).write_volatile(stride_bits) };
             }
         }
     }
@@ -2694,7 +2863,7 @@ impl HostHeap {
     /// another user kept in the slot went when the slot was given back
     /// ([`HostHeap::release`]).
     fn held_by_lists(&self, index: u32) -> bool {
-        index >= self.count
+        index >= self.phys_cap
     }
 
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
@@ -2934,13 +3103,13 @@ impl HostHeap {
         }
         let mut asked: crate::host::FastMap<usize, bool> = Default::default();
         let mut slots = Vec::new();
-        for index in 0..self.count {
-            let Some(raw) = self.kept.raw_ptr(index as usize) else {
+        for phys in 0..self.phys_cap {
+            let Some(raw) = self.kept.raw_ptr(phys as usize) else {
                 continue;
             };
             let placed = if let Some(&hit) = asked.get(&raw) {
                 hit
-            } else if let Some(kept) = self.kept.clone_at(index as usize) {
+            } else if let Some(kept) = self.kept.clone_at(phys as usize) {
                 let hit = crate::poolheap::heap_of(&kept).is_some_and(|heap| heaps.contains(&heap));
                 asked.insert(raw, hit);
                 hit
@@ -2950,10 +3119,13 @@ impl HostHeap {
             if !placed {
                 continue;
             }
+            let Some(index) = self.virt_of_phys(phys) else {
+                continue;
+            };
             let (_stripe, made) = self.lock_made_slot(index);
             let [tag, i, generation] = super::read_record::<3>(handle(index));
             let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-            if self.lets_go(index, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
+            if self.lets_go(phys, made == u64::from(generation) << 32 | u64::from(i), view.as_ref(), heaps).is_some() {
                 slots.push(index);
             }
         }
@@ -2963,11 +3135,12 @@ impl HostHeap {
     /// Remakes title slot `index` from its record if it still holds a resource
     /// in one of `heaps` (`02-larpcity #6070`). Flights must be settled.
     pub(crate) fn remake_placed_in(&self, index: u32, handle: u64, heaps: &[usize]) -> Option<usize> {
-        let before = self.kept.clone_at(index as usize)?;
+        let phys = self.phys_slot(index)?;
+        let before = self.kept.clone_at(phys as usize)?;
         let heap = crate::poolheap::heap_of(&before)?;
         let which = heaps.iter().position(|&h| h == heap)?;
         let _ = self.make_from_with(index, handle, By::Drain, Again::Placed(heaps), true, None, None, false, None);
-        let after = self.kept.clone_at(index as usize);
+        let after = self.phys_slot(index).and_then(|p| self.kept.clone_at(p as usize));
         (after.as_ref() != Some(&before)).then_some(which)
     }
 
@@ -3527,7 +3700,8 @@ impl HostHeap {
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let placed_pass = matches!(again_mode, Again::Placed(_));
         if let Again::Placed(heaps) = again_mode {
-            self.lets_go(index, prev_made == key, view.as_ref(), heaps)?;
+            let phys = self.phys_slot(index)?;
+            self.lets_go(phys, prev_made == key, view.as_ref(), heaps)?;
             view = view.filter(|view| !names_title_texture(view));
         }
         #[cfg(feature = "diagnostics")]
@@ -3553,7 +3727,10 @@ impl HostHeap {
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if prev_made != 0 || (matches!(again_mode, Again::Placed(_)) && self.kept.is_some(index as usize)) {
+            if prev_made != 0
+                || (matches!(again_mode, Again::Placed(_))
+                    && self.phys_slot(index).is_some_and(|p| self.kept.is_some(p as usize)))
+            {
                 #[cfg(feature = "diagnostics")]
                 {
                     let word = (index as usize) >> 6;
@@ -3632,11 +3809,15 @@ impl HostHeap {
                     }
                 }
                 self.store_made(index, 0);
-                self.null_kind[index as usize].store(
-                    if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                self.make_null(index);
+                if self.indirection.is_some() {
+                    self.retire_phys_slot(index);
+                } else {
+                    self.null_kind[index as usize].store(
+                        if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    self.make_null(index);
+                }
                 self.note_buffer(index, None, mark_changed);
                 if was_reg_tex {
                     if let Some(w) = self.is_registry_tex.get(reg_word) {
@@ -3769,6 +3950,17 @@ impl HostHeap {
             if prev_made != 0 {
                 self.store_made(index, 0);
             }
+            // `V3-4.1` lazy physical slot allocation: on deferred `By::Write`
+            // buffer/waiting views when `IndirectionTable` is active and `index`
+            // is not yet mapped, `IndirectionTable[index]` already points at
+            // `title_null()` (stride 0) — skip both physical freelist allocation
+            // and `neutral_for()` until `By::Draw` / `heap_pass` materializes it!
+            if later && self.indirection.is_some() && self.phys_slot(index).is_none() {
+                return Some(view);
+            }
+            let Some((phys, fresh_phys)) = self.ensure_phys_slot(index) else {
+                return Some(view);
+            };
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -3788,7 +3980,7 @@ impl HostHeap {
                 // (`crate::rt`, programs that pick it from the heap). Tag its
                 // shift slot with `SHIFT_STRUCTURE` (`0x80`, S1) so heap-structure
                 // shadow shaders never trace non-structure views on AMD RDNA 2.
-                crate::rt::show(handle, title, self.cpu(index))
+                crate::rt::show(handle, title, self.cpu(phys))
                     .map(|k| (Some(k), larp_shader::emit::SHIFT_STRUCTURE))
             } else if let Some(found) = judged {
                 // A placed texture of the registry (every such record was
@@ -3799,7 +3991,7 @@ impl HostHeap {
                 // lets the lock go.
                 let found_tex = found.take();
                 let found_was_ok = found_tex.is_ok();
-                let event = make_event_found(self.cpu(index), found_tex, true);
+                let event = make_event_found(self.cpu(phys), found_tex, true);
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -3819,7 +4011,7 @@ impl HostHeap {
                 }
                 event.map(|(kept, _)| (kept, 0))
             } else {
-                make_with_shadow(&view, self.cpu(index), out_shadow.as_deref_mut(), !self.sampler)
+                make_with_shadow(&view, self.cpu(phys), out_shadow.as_deref_mut(), !self.sampler)
             };
             let mut skip_keep_none = false;
             let mut stand_in: Option<&'static ID3D12Resource> = None;
@@ -3828,16 +4020,17 @@ impl HostHeap {
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
+                    && !fresh_phys
                     && wanted != NULL_KIND_OTHER
-                    && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
+                    && self.null_kind[phys as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
                 {
                     skip_keep_none = true;
                 } else {
-                    stand_in = neutral_for(&view, self.cpu(index));
+                    stand_in = neutral_for(&view, self.cpu(phys));
                     publish_null_kind = Some(wanted);
                 }
             } else if kept.is_some() {
-                self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
+                self.null_kind[phys as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -3849,26 +4042,30 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            self.set_shift(phys, kept.as_ref().map_or(0, |k| k.1));
+            if fresh_phys {
+                let stride_val = view_stride_and_kind(&view).unwrap_or(0);
+                self.write_stride_lockfree_phys(phys, stride_val);
+            }
             let made_ok = kept.is_some();
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
-            self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
+            self.set_null_why(phys, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 match (kept.flatten(), stand_in) {
-                    (Some(r), _) => self.keep(index, Some(r)),
-                    (None, Some(t)) => self.keep_shown(index, t),
+                    (Some(r), _) => self.keep(phys, Some(r)),
+                    (None, Some(t)) => self.keep_shown(phys, t),
                     (None, None) => {
                         if made_ok
                             && let Some(Some((found, _))) = out_shadow.as_deref()
                         {
                             // Deferred buffer keep: avoids COM AddRef/Release in
-                            // `buffer_srv`/`buffer_uav` when `raw_ptrs[index]` already matches.
-                            self.keep_shown(index, &found.buffer);
+                            // `buffer_srv`/`buffer_uav` when `raw_ptrs[phys]` already matches.
+                            self.keep_shown(phys, &found.buffer);
                         } else {
-                            self.keep(index, None);
+                            self.keep(phys, None);
                         }
                     }
                 }
@@ -3876,7 +4073,10 @@ impl HostHeap {
             if let Some(wanted) = publish_null_kind {
                 // Publish `null_kind` AFTER `set_shift(0)` + `keep(None)` so lock-free
                 // `Acquire` observers see a fully-nulled slot.
-                self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+                self.null_kind[phys as usize].store(wanted, std::sync::atomic::Ordering::Release);
+            }
+            if fresh_phys {
+                self.publish_phys_slot(index, phys);
             }
             if final_made != 0 {
                 self.store_made(index, final_made);
@@ -3971,13 +4171,17 @@ impl HostHeap {
         let index = item.index;
         let handle = item.handle;
         self.note_buffer(index, Some(&item.view), true);
+        let Some((phys, fresh_phys)) = self.ensure_phys_slot(index) else {
+            self.store_made(index, 0);
+            return;
+        };
         #[cfg(feature = "diagnostics")]
         {
             use crate::nullviews as n;
             n::clear();
             n::path(n::PATH_WRITTEN);
         }
-        let event = make_event_found_ref(self.cpu(index), &item.found, true);
+        let event = make_event_found_ref(self.cpu(phys), &item.found, true);
         let mut final_made = item.key;
         match (&event, item.making) {
             (None, _) => {
@@ -4000,34 +4204,42 @@ impl HostHeap {
             let wanted = null_kind_for(&item.view);
             if crate::perf_flags::opt_view_mirror()
                 && item.prev_made == 0
+                && !fresh_phys
                 && wanted != NULL_KIND_OTHER
-                && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
+                && self.null_kind[phys as usize].load(std::sync::atomic::Ordering::Acquire) == wanted
             {
                 skip_keep_none = true;
             } else {
-                stand_in = neutral_for(&item.view, self.cpu(index));
+                stand_in = neutral_for(&item.view, self.cpu(phys));
                 publish_null_kind = Some(wanted);
             }
         } else if event.is_some() {
-            self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
+            self.null_kind[phys as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Release);
         }
-        self.set_shift(index, 0);
+        self.set_shift(phys, 0);
+        if fresh_phys {
+            let stride_val = view_stride_and_kind(&item.view).unwrap_or(0);
+            self.write_stride_lockfree_phys(phys, stride_val);
+        }
         #[cfg(feature = "diagnostics")]
         self.set_null_why(
-            index,
+            phys,
             Some(crate::nullviews::last())
                 .filter(|&w| w != crate::nullviews::NOT_FILLED)
                 .unwrap_or(0),
         );
         if !skip_keep_none {
             match (event.map(|(t, _)| t), stand_in) {
-                (Some(t), _) => self.keep_shown(index, t),
-                (None, Some(t)) => self.keep_shown(index, t),
-                (None, None) => self.keep(index, None),
+                (Some(t), _) => self.keep_shown(phys, t),
+                (None, Some(t)) => self.keep_shown(phys, t),
+                (None, None) => self.keep(phys, None),
             }
         }
         if let Some(wanted) = publish_null_kind {
-            self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Release);
+            self.null_kind[phys as usize].store(wanted, std::sync::atomic::Ordering::Release);
+        }
+        if fresh_phys {
+            self.publish_phys_slot(index, phys);
         }
         self.store_made(index, final_made);
     }
@@ -4037,7 +4249,8 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let shown = self.kept.raw_ptr(index as usize)?;
+        let phys = self.phys_slot(index)?;
+        let shown = self.kept.raw_ptr(phys as usize)?;
         Some(shown == windows::core::Interface::as_raw(buffer) as usize)
     }
 
