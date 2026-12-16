@@ -1021,6 +1021,18 @@ impl Shader {
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_uavs.push((slot, h));
+        let store_flags = if slot == SLOT_FAULTS {
+            super::StoreProvenance::STORES_FAULT_RING
+        } else {
+            super::StoreProvenance::STORES_ROOT_UAV
+        };
+        self.m.note_store_handle(
+            h,
+            super::StoreProvenance {
+                store_flags,
+                ..super::StoreProvenance::no_stores()
+            },
+        );
         h
     }
 
@@ -1331,17 +1343,60 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_inner(None)
+    }
+
+    /// Finished container recording static and post-optimization UAV store provenance
+    /// (`57-larp-more-better`, W9D+-5).
+    pub fn finish_with_stores(self, stores: &mut super::StoreProvenance) -> Vec<u8> {
+        self.finish_inner(Some(stores))
+    }
+
+    fn finish_inner(mut self, stores: Option<&mut super::StoreProvenance>) -> Vec<u8> {
+        let stores = stores.map(|stores| {
+            *stores = self.m.store_provenance();
+            stores
+        });
         let (ud_size, opt_summary) = self.prepare();
+        if let Some(stores) = stores {
+            stores.merge(&self.m.store_provenance());
+            stores.written_table_uavs.sort_unstable();
+            stores.written_table_uavs.dedup();
+        }
         self.serialize(ud_size, opt_summary)
     }
 
     /// Finished container with optional `mesh_link` stage interface specialization
     /// (`37-legend fc9bb4c`, `W8D-5`).
-    pub fn finish_stage(mut self) -> Result<Vec<u8>, &'static str> {
+    #[allow(dead_code)]
+    pub fn finish_stage(self) -> Result<Vec<u8>, &'static str> {
+        self.finish_stage_inner(None)
+    }
+
+    pub fn finish_stage_with_stores(
+        self,
+        stores: &mut super::StoreProvenance,
+    ) -> Result<Vec<u8>, &'static str> {
+        self.finish_stage_inner(Some(stores))
+    }
+
+    fn finish_stage_inner(
+        mut self,
+        stores: Option<&mut super::StoreProvenance>,
+    ) -> Result<Vec<u8>, &'static str> {
+        let stores = stores.map(|stores| {
+            *stores = self.m.store_provenance();
+            stores
+        });
         let (ud_size, opt_summary) = self.prepare();
         if self.pixel || self.mesh.is_some() {
             super::mesh_link::apply(&mut self)?;
+        }
+        if let Some(stores) = stores {
+            stores.merge(&self.m.store_provenance());
+            stores.written_table_uavs.sort_unstable();
+            stores.written_table_uavs.dedup();
         }
         Ok(self.serialize(ud_size, opt_summary))
     }
@@ -2409,6 +2464,49 @@ mod tests {
         let g0_cmp = s.global_sampler_handle(b2, 3, true);
         assert_ne!(g0, g0_cmp);
         assert_eq!(s.global_sampler_handle(b1, 3, true), g0_cmp);
+    }
+
+    #[test]
+    fn store_provenance_scans_injected_stores_and_ignores_a_read_only_root() {
+        use crate::emit::StoreProvenance as Stores;
+        let build = |write| {
+            let mut shader = Shader::new(false);
+            shader.threads = Some([1, 1, 1]);
+            let block = shader.entry;
+            let handle = shader.root_uav_handle(0);
+            let zero = shader.m.i32(0);
+            let unused = shader.m.undef(shader.t.i32);
+            let mask = shader.m.i8(1);
+            let align = shader.m.i32(4);
+            if write {
+                shader.op(
+                    block,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    shader.t.void,
+                    140,
+                    &[handle, zero, unused, zero, unused, unused, unused, mask, align],
+                );
+            }
+            shader.m.terminate(block, Term::Ret);
+            let mut stores = Stores::no_stores();
+            let bytes = shader.finish_with_stores(&mut stores);
+            (bytes, stores)
+        };
+        let (reader, stores) = build(false);
+        assert!(stores.is_read_only());
+        assert!(Stores::scan_dxil(&reader).is_read_only());
+        let (writer, stores) = build(true);
+        assert_eq!(stores.store_flags, Stores::STORES_ROOT_UAV);
+        assert!(stores.accesses_resources);
+        assert_eq!(
+            Stores::scan_dxil(&writer).store_flags,
+            Stores::STORES_ROOT_UAV | Stores::STORES_DYNAMIC_HEAP_BUF
+        );
+        assert_eq!(
+            Stores::scan_dxil(&writer[..writer.len() - 1]),
+            Stores::unknown()
+        );
     }
 
     mod early_depth_recovery {

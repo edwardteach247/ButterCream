@@ -397,6 +397,7 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    pub store_provenance: super::StoreProvenance,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     /// Bitmask of canonical global static samplers (`0..27`) bound in `GLOBAL_SAMPLER_SPACE`.
@@ -2305,9 +2306,9 @@ struct PendingSlotWord {
     args: PendingSlotWordArgs,
 }
 
-struct Lower<'a> {
+pub(super) struct Lower<'a> {
     s: Shader,
-    x: &'a Parts<'a>,
+    pub(super) x: &'a Parts<'a>,
     shared: &'a Shared<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: FxHashMap<Value, Why>,
@@ -2447,7 +2448,10 @@ struct Lower<'a> {
     local_any: bool,
     /// With `exchange`: VGPR values every lane holds alike ([`lane_uniform`]); a first-lane
     /// read of one needs nothing from the other host wave.
-    uniform: HashSet<Value>,
+    pub(super) uniform: HashSet<Value>,
+    /// With `exchange`: IR values proven identical across all 64 lanes of the console wave
+    /// (`exchanges::console_wave_uniform`, W9D+-5), used strictly to elide split-wave LDS meetings.
+    pub(super) console_uniform: HashSet<Value>,
     /// Memoized [`Self::joined_alike_at`] results by `(Source pointer, use block)` so shared DAG
     /// nodes are O(1).
     joined_alike_memo: std::cell::RefCell<HashMap<(*const Source, usize), bool>>,
@@ -2457,7 +2461,7 @@ struct Lower<'a> {
     split_join_needed: bool,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
-    alike: Option<super::alike::Alike>,
+    pub(super) alike: Option<super::alike::Alike>,
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -2530,7 +2534,7 @@ struct Lower<'a> {
     /// Block writing each value.
     def_block: &'a FxHashMap<Value, usize>,
     /// IR block being lowered.
-    cur_ir: usize,
+    pub(super) cur_ir: usize,
     /// The console instruction being lowered: its block and index there.
     cur_site: (usize, usize),
     /// [`with_console_branches`]: the VGPR values made of scalars ([`scalar_made`]), the number
@@ -8631,6 +8635,17 @@ impl<'a> Lower<'a> {
                 }
                 _ => HashSet::new(),
             },
+            console_uniform: match &exchange {
+                Some((_, false, all_once)) if !LOCAL_WAVES.get() => {
+                    super::exchanges::console_wave_uniform(
+                        p,
+                        x.st,
+                        all_once,
+                        &x.res.waterfall.reads,
+                    )
+                }
+                _ => HashSet::new(),
+            },
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: false,
             alike: if exchange.as_ref().is_none_or(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
@@ -8978,7 +8993,8 @@ impl<'a> Lower<'a> {
                             && self.exchange.as_ref().is_some_and(|e| !e.1)
                             && self.all_lanes(self.cur_ir)
                             && op != super::wave::Op::AddH
-                            && self.mask_data != MaskData::None =>
+                            && self.mask_data != MaskData::None
+                            && !self.can_elide_reduction(op, src, mask) =>
                     {
                         match self.queue_active_exchange(w, op, src, mask, ident) {
                             Ok(()) => continue,
@@ -9297,49 +9313,53 @@ impl<'a> Lower<'a> {
             // host wave's OR holds: the same run as with the console wave's OR
             r
         } else if self.exchange.is_some() {
-            if !self.all_lanes(self.cur_ir) {
-                need(self.cur_ir);
-                return Err("a wave reduction where not every lane runs");
-            }
-            let bits = |l: &mut Self, v: V| if float { l.as_int(v) } else { v };
-            let back = |l: &mut Self, v: V| if float { l.as_float(v) } else { v };
-            match prefix {
-                Some(_) => {
-                    // the upper half adds the lower half's total to its prefix
-                    let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
-                    let total = self.s.op(c, &format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, 119, &[arg, k0, ku]);
-                    let tb = bits(self, total);
-                    let c = self.cur;
-                    let (lo, _) = self.exchange_halves(c, tb);
-                    let lo = back(self, lo);
-                    let cl = self.console_lane();
-                    let k32 = self.s.m.i32(32);
-                    let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
-                    let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
-                    let add = self.s.m.select(c, upper, lo, zero);
-                    self.s.m.bin(c, Bin::Add, r, add)
+            if prefix.is_none() && self.can_elide_reduction(op, src, mask) {
+                r
+            } else {
+                if !self.all_lanes(self.cur_ir) {
+                    need(self.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
                 }
-                None => {
-                    let rb = bits(self, r);
-                    let c = self.cur;
-                    let (lo, hi) = self.exchange_halves(c, rb);
-                    let (lo, hi) = (back(self, lo), back(self, hi));
-                    match op {
-                        Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
-                        Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
-                        Op::And => self.s.m.bin(c, Bin::And, lo, hi),
-                        Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
-                        _ => {
-                            // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
-                            let code = match op {
-                                Op::MaxF => 35,
-                                Op::MinF => 36,
-                                Op::MinU => 40,
-                                Op::MaxU => 39,
-                                Op::MinI => 38,
-                                _ => 37,
-                            };
-                            self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
+                let bits = |l: &mut Self, v: V| if float { l.as_int(v) } else { v };
+                let back = |l: &mut Self, v: V| if float { l.as_float(v) } else { v };
+                match prefix {
+                    Some(_) => {
+                        // the upper half adds the lower half's total to its prefix
+                        let (k0, ku) = (self.s.m.i8(0), self.s.m.i8(u8::from(!float)));
+                        let total = self.s.op(c, &format!("waveActiveOp.{sfx}"), Attr::NoUnwind, ty, 119, &[arg, k0, ku]);
+                        let tb = bits(self, total);
+                        let c = self.cur;
+                        let (lo, _) = self.exchange_halves(c, tb);
+                        let lo = back(self, lo);
+                        let cl = self.console_lane();
+                        let k32 = self.s.m.i32(32);
+                        let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
+                        let zero = if float { self.s.m.f32(0) } else { self.s.m.i32(0) };
+                        let add = self.s.m.select(c, upper, lo, zero);
+                        self.s.m.bin(c, Bin::Add, r, add)
+                    }
+                    None => {
+                        let rb = bits(self, r);
+                        let c = self.cur;
+                        let (lo, hi) = self.exchange_halves(c, rb);
+                        let (lo, hi) = (back(self, lo), back(self, hi));
+                        match op {
+                            Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
+                            Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
+                            Op::And => self.s.m.bin(c, Bin::And, lo, hi),
+                            Op::Xor => self.s.m.bin(c, Bin::Xor, lo, hi),
+                            _ => {
+                                // FMax 35, FMin 36, IMax 37, IMin 38, UMax 39, UMin 40
+                                let code = match op {
+                                    Op::MaxF => 35,
+                                    Op::MinF => 36,
+                                    Op::MinU => 40,
+                                    Op::MaxU => 39,
+                                    Op::MinI => 38,
+                                    _ => 37,
+                                };
+                                self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
+                            }
                         }
                     }
                 }
@@ -9796,9 +9816,12 @@ impl<'a> Lower<'a> {
         let wave_size = self.s.wave_size;
         let user_data_reg = self.s.user_data_reg() as u8;
         let packed_t252 = super::packed_t252_enabled();
+        let mut store_provenance = super::StoreProvenance::no_stores();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish_stage().map_err(|why| unsupported(0, why))?
+            self.s
+                .finish_stage_with_stores(&mut store_provenance)
+                .map_err(|why| unsupported(0, why))?
         };
         Ok(Lowered {
             wave_size,
@@ -9814,6 +9837,7 @@ impl<'a> Lower<'a> {
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             direct_constants,
             dxil,
+            store_provenance,
             user_data,
             user_data_reg,
             packed_t252,
@@ -10471,6 +10495,13 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        self.s.m.note_store_handle(
+            h,
+            super::StoreProvenance {
+                store_flags: super::StoreProvenance::STORES_RAW_MEMORY_ADDR,
+                ..super::StoreProvenance::no_stores()
+            },
+        );
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -16686,6 +16717,78 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        let h = self.descriptor_handle(site, src, sampler, props)?;
+        if !sampler && props.0 & 0x1000 != 0 && !matches!(src, Source::Built { .. }) {
+            use super::{StoreKind, StoreProvenance as Stores};
+            let kind = match props.0 & 0xff {
+                10..=12 => StoreKind::Buffer,
+                _ => StoreKind::Image,
+            };
+            let mut stores = Stores::no_stores();
+            // Walk directly so any `None` arm in `Source::LanePhi` safely falls back to dynamic.
+            fn collect_store_leaves<'s>(
+                src: &'s Source,
+                out: &mut Vec<&'s Source>,
+                has_unknown: &mut bool,
+            ) {
+                match src {
+                    Source::Phi { args, .. }
+                    | Source::Select { args, .. }
+                    | Source::Lanes { args, .. } => {
+                        if args.is_empty() {
+                            *has_unknown = true;
+                        }
+                        for a in args {
+                            collect_store_leaves(a, out, has_unknown);
+                        }
+                    }
+                    Source::LanePhi { args, .. } => {
+                        if args.is_empty() {
+                            *has_unknown = true;
+                        }
+                        for a in args {
+                            match a {
+                                Some(s) => collect_store_leaves(s, out, has_unknown),
+                                None => *has_unknown = true,
+                            }
+                        }
+                    }
+                    other => out.push(other),
+                }
+            }
+            let mut leaves = Vec::new();
+            let mut has_unknown = false;
+            collect_store_leaves(src, &mut leaves, &mut has_unknown);
+            if has_unknown {
+                stores.note_dynamic(kind);
+            }
+            for leaf in leaves {
+                if let Source::Loaded { load, .. } = leaf
+                    && !self.x.res.waterfall.loads.contains(load)
+                    && !self.shared.divergent_desc_loads.contains(load)
+                    && let Some((slot, dword)) = self.table_place(leaf)
+                    && dword.is_multiple_of(8)
+                {
+                    stores.note_table(slot, dword, kind);
+                } else {
+                    stores.note_dynamic(kind);
+                }
+            }
+            if stores.is_read_only() {
+                stores.note_dynamic(kind);
+            }
+            self.s.m.note_store_handle(h, stores);
+        }
+        Ok(h)
+    }
+
+    fn descriptor_handle(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -19147,6 +19250,15 @@ impl<'a> Lower<'a> {
                         let r = self.read_lane(a, lane);
                         return int(self, r);
                     }
+                    // Class-M lane-uniform barrier elision (`57-larp-more-better`, W9D+-5):
+                    // if every lane of the 64-lane console wave holds the exact same value,
+                    // reading any lane needs no LDS meeting.
+                    if matches!(a, V::Const(_))
+                        || matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                            if inst.read(Reg::V(reg)).is_some_and(|x| self.exchange_ir_uniform(x)))
+                    {
+                        return int(self, a);
+                    }
                     // the lane that holds it may be in the other host wave: it gives it through LDS
                     if !self.all_lanes(self.cur_ir) {
                         need(self.cur_ir);
@@ -19266,9 +19378,12 @@ impl<'a> Lower<'a> {
                 // two host waves that exchange: the console's first lane may be in the other
                 // one, unless every lane holds the same value
                 let alike = match v.src.first() {
-                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| match &self.alike {
-                        Some(al) => al.holds(x, self.cur_ir),
-                        None => self.uniform.contains(&x),
+                    Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)).is_some_and(|x| {
+                        self.console_uniform.contains(&x)
+                            || match &self.alike {
+                                Some(al) => al.holds(x, self.cur_ir),
+                                None => self.uniform.contains(&x),
+                            }
                     }),
                     _ => self.exchange.is_some(),
                 };

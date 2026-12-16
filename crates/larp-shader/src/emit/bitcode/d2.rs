@@ -124,7 +124,7 @@ impl Module {
         None
     }
 
-    fn is_lds_ptr(&self, ptr: V) -> bool {
+    pub(super) fn is_lds_ptr(&self, ptr: V) -> bool {
         self.base_global(ptr).is_some_and(|g| {
             let gl = &self.globals[g as usize];
             gl.space == 3 && gl.init.is_none()
@@ -2099,12 +2099,12 @@ impl Module {
     // =========================================================================
     // Pass D2-4: DESCHOIST (bit 2048)
     // =========================================================================
-    pub(super) fn pass_deschoist(&mut self, ctx: &OptContext) -> bool {
+    pub(super) fn pass_deschoist(&mut self, ctx: &OptContext, pressure_v2: bool) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let mut changed = false;
-        changed |= self.deschoist_loops(ctx);
+        changed |= self.deschoist_loops(ctx, pressure_v2);
         changed |= self.deschoist_merge_srv_loads(ctx);
         changed
     }
@@ -2329,7 +2329,7 @@ impl Module {
         false
     }
 
-    fn deschoist_loops(&mut self, ctx: &OptContext) -> bool {
+    fn deschoist_loops(&mut self, ctx: &OptContext, pressure_v2: bool) -> bool {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let unif = self.uniformity(&tree, ctx);
@@ -2372,7 +2372,53 @@ impl Module {
                     live_in.insert(u);
                 }
             }
+            let cliff = self.cliff_cap.is_some();
+            // Precedence: explicit sm_120 cliff cap > per-hash `pressure_hoist` > global switch.
+            let tune_ph = crate::emit::by_hash::tune_table::current_tune()
+                .and_then(|tv| tv.pressure_hoist);
+            let pressure_hoist = super::opt::resolve_pressure_hoist(
+                cliff,
+                tune_ph,
+                crate::emit::w32_pressure_hoist_enabled(),
+                false,
+            );
+            let v2 = pressure_v2 && pressure_hoist && !cliff;
+            let mut live_cost = 0;
+            if let Some(cap) = self.cliff_cap {
+                live_cost = live_in.iter().map(|&i| self.cliff_width(i)).sum();
+                if live_cost >= cap {
+                    continue;
+                }
+            }
             if live_in.len() > MAX_LOOP_LIVE_IN {
+                continue;
+            }
+            let loop_insts: usize = if pressure_hoist {
+                lp.body.iter().map(|&b| self.blocks[b].body.len()).sum()
+            } else {
+                0
+            };
+            let short_of_mega = v2 && loop_insts < super::opt::MEGA_LOOP_INSTS;
+            if pressure_hoist && !short_of_mega && loop_insts >= 400 && live_in.len() >= 28 {
+                continue;
+            }
+            // Blackwell sm_120 UR0..UR62 headroom cap: never push loop uniform live-ins past 44 URs.
+            const MAX_BLACKWELL_UR: usize = 44;
+            let ur_width = |m: &Self, u: u32| -> usize {
+                match m.types.get(m.insts[u as usize].ty.0 as usize) {
+                    Some(TypeDef::Struct(_, fields)) => fields.len().clamp(1, 4),
+                    Some(TypeDef::Int(64)) | Some(TypeDef::Double) => 2,
+                    _ => 1,
+                }
+            };
+            let ur_live_in: usize = live_in
+                .iter()
+                .filter(|&&u| unif.val_group[u as usize] || unif.val_wave[u as usize])
+                .map(|&u| ur_width(self, u))
+                .sum();
+            let enforce_ur_budget = cliff;
+            let mut ur_budget_used = ur_live_in;
+            if enforce_ur_budget && ur_budget_used >= MAX_BLACKWELL_UR {
                 continue;
             }
             let max_hoist = MAX_HOIST_PER_LOOP;
@@ -2399,6 +2445,9 @@ impl Module {
 
             let mut hoisted_count = 0usize;
             let mut hoisted_set: HashSet<u32> = HashSet::new();
+            let mut hoisted_order: Vec<u32> = Vec::new();
+            let simulate = pressure_hoist && !short_of_mega;
+            let mut sim_def_block = if simulate { Some(def_block.clone()) } else { None };
 
             // Iteratively hoist invariant descriptor handles, resource-size queries,
             // cbuffer loads, and uniform pure address arithmetic feeding them.
@@ -2413,35 +2462,131 @@ impl Module {
                     }
                     let guaranteed_exec =
                         b == lp.header || exit_blocks.iter().all(|&ex| tree.dominates(b, ex));
-                    let old_body = std::mem::take(&mut self.blocks[b].body);
-                    let mut kept = Vec::with_capacity(old_body.len());
-                    for i in old_body {
-                        if hoisted_count < max_hoist
-                            && self.can_hoist_inst(
-                                i,
-                                guaranteed_exec,
-                                pre,
-                                &lp.body,
-                                &def_block,
-                                &tree,
-                                &effects,
-                                &unif,
-                            )
-                        {
-                            self.blocks[pre].body.push(i);
-                            def_block[i as usize] = pre;
-                            hoisted_set.insert(i);
-                            hoisted_count += 1;
-                            round_hoisted = true;
-                            changed = true;
-                        } else {
-                            kept.push(i);
+                    if let Some(ref mut sim_def) = sim_def_block {
+                        let body_snapshot = self.blocks[b].body.clone();
+                        for i in body_snapshot {
+                            if hoisted_set.contains(&i) || hoisted_order.len() >= 64 {
+                                continue;
+                            }
+                            let is_anchor = matches!(
+                                &self.insts[i as usize].op,
+                                Op::Call(..) | Op::Extract(..)
+                            );
+                            let inst_ur_cost = if enforce_ur_budget
+                                && (is_anchor || cliff)
+                                && (unif.val_group[i as usize] || unif.val_wave[i as usize])
+                            {
+                                ur_width(self, i)
+                            } else {
+                                0
+                            };
+                            if self.cliff_cap.is_none_or(|cap| {
+                                guaranteed_exec && live_cost + self.cliff_width(i) <= cap
+                            }) && (!is_anchor || hoisted_count < max_hoist)
+                                && (!enforce_ur_budget
+                                    || ur_budget_used + inst_ur_cost <= MAX_BLACKWELL_UR)
+                                && self.can_hoist_inst(
+                                    i,
+                                    guaranteed_exec,
+                                    pre,
+                                    &lp.body,
+                                    sim_def,
+                                    &tree,
+                                    &effects,
+                                    &unif,
+                                )
+                            {
+                                if cliff {
+                                    live_cost += self.cliff_width(i);
+                                }
+                                sim_def[i as usize] = pre;
+                                hoisted_set.insert(i);
+                                hoisted_order.push(i);
+                                if is_anchor {
+                                    hoisted_count += 1;
+                                }
+                                ur_budget_used += inst_ur_cost;
+                                round_hoisted = true;
+                            }
                         }
+                    } else {
+                        let old_body = std::mem::take(&mut self.blocks[b].body);
+                        let mut kept = Vec::with_capacity(old_body.len());
+                        for i in old_body {
+                            let inst_ur_cost = if enforce_ur_budget
+                                && (unif.val_group[i as usize] || unif.val_wave[i as usize])
+                            {
+                                ur_width(self, i)
+                            } else {
+                                0
+                            };
+                            if hoisted_count < max_hoist
+                                && (!enforce_ur_budget
+                                    || ur_budget_used + inst_ur_cost <= MAX_BLACKWELL_UR)
+                                && self.can_hoist_inst(
+                                    i,
+                                    guaranteed_exec,
+                                    pre,
+                                    &lp.body,
+                                    &def_block,
+                                    &tree,
+                                    &effects,
+                                    &unif,
+                                )
+                            {
+                                self.blocks[pre].body.push(i);
+                                def_block[i as usize] = pre;
+                                hoisted_set.insert(i);
+                                hoisted_count += 1;
+                                ur_budget_used += inst_ur_cost;
+                                round_hoisted = true;
+                                changed = true;
+                            } else {
+                                kept.push(i);
+                            }
+                        }
+                        self.blocks[b].body = kept;
                     }
-                    self.blocks[b].body = kept;
                 }
                 if !round_hoisted {
                     break;
+                }
+            }
+            if simulate && !hoisted_order.is_empty() {
+                // Prune orphan pure integer arithmetic hoists (`add %base, const`, `lshr`, `shl`)
+                // that do NOT transitively feed any hoisted handle, getDimensions, or CBV load.
+                let mut useful: HashSet<u32> = HashSet::new();
+                let mut work: Vec<u32> = Vec::new();
+                for &i in &hoisted_order {
+                    let is_anchor = matches!(
+                        &self.insts[i as usize].op,
+                        Op::Call(..) | Op::Extract(..)
+                    );
+                    if is_anchor && useful.insert(i) {
+                        work.push(i);
+                    }
+                }
+                while let Some(u) = work.pop() {
+                    for_each_operand(&self.insts[u as usize].op, |v| {
+                        if let V::Inst(op_id) = v
+                            && hoisted_set.contains(&op_id)
+                            && useful.insert(op_id)
+                        {
+                            work.push(op_id);
+                        }
+                    });
+                }
+                if !useful.is_empty() {
+                    for &b in &loop_blocks {
+                        self.blocks[b].body.retain(|i| !useful.contains(i));
+                    }
+                    for i in hoisted_order {
+                        if useful.contains(&i) {
+                            self.blocks[pre].body.push(i);
+                            def_block[i as usize] = pre;
+                            changed = true;
+                        }
+                    }
                 }
             }
         }
@@ -2480,12 +2625,19 @@ impl Module {
                 } else if (name == "createHandleFromHeap"
                     && opcode == Some(DXOP_CREATE_HANDLE_HEAP))
                     || (name == "annotateHandle" && opcode == Some(DXOP_ANNOTATE_HANDLE))
-                    || (name == "getDimensions" && opcode == Some(DXOP_GET_DIMENSIONS))
+                {
+                    guaranteed_exec
+                } else if (name == "getDimensions" && opcode == Some(DXOP_GET_DIMENSIONS))
                     || (name.starts_with("cbufferLoadLegacy")
                         && args.len() == 3
                         && opcode == Some(DXOP_CBUFFER_LOAD_LEGACY))
                 {
-                    guaranteed_exec
+                    let handles_only = matches!(
+                        crate::emit::by_hash::tune_table::current_tune()
+                            .and_then(|tv| tv.d2_deschoist),
+                        Some(crate::emit::by_hash::tune_table::D2DeschoistMode::HandlesOnly)
+                    );
+                    guaranteed_exec && !handles_only
                 } else {
                     false
                 }

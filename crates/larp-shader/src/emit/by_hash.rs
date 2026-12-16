@@ -1360,6 +1360,12 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         }
         if program
             .as_ref()
+            .is_none_or(|p| p.stage == crate::HwStage::Cs && p.wave64)
+        {
+            scoped_open.push("emit/exchanges.rs");
+        }
+        if program
+            .as_ref()
             .is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)))
         {
             scoped_open.push("emit/bitcode/mesh_fold.rs");
