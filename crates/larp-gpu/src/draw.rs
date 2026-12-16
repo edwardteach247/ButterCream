@@ -19751,7 +19751,7 @@ fn readable_texture_side(
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, desc), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::TEXTURE_UNORDERED, 1);
             #[cfg(feature = "diagnostics")]
@@ -19766,7 +19766,10 @@ fn readable_texture_side(
             if let Some(copy) = copy {
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match twin {
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        list.holds_twin(twin);
+                        list.twin_wrote(copy, crate::resource::twin_view_planes(twin, desc.as_ref()));
+                    }
                     None => {
                         *cast_dirty = true;
                         cast_use.wrote(*resource);

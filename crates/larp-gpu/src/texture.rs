@@ -857,4 +857,15 @@ mod alias_tests {
         let msaa_c = tex_desc(DXGI_FORMAT_R32_FLOAT, 256, 256, 4, D3D12_RESOURCE_FLAG_NONE);
         assert!(!direct_copy_compatible(&msaa_d, &msaa_c));
     }
+
+    #[test]
+    fn through_fits_rejects_mismatched_written_or_read_descs() {
+        let w = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let r = tex_desc(DXGI_FORMAT_R32_UINT, 256, 256, 1, D3D12_RESOURCE_FLAG_NONE);
+        assert!(super::through_fits(&w, &r, &w, &r));
+        let w2 = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 512, 256, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let r2 = tex_desc(DXGI_FORMAT_R32_FLOAT, 256, 256, 1, D3D12_RESOURCE_FLAG_NONE);
+        assert!(!super::through_fits(&w, &r, &w2, &r));
+        assert!(!super::through_fits(&w, &r, &w, &r2));
+    }
 }

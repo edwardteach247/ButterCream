@@ -429,6 +429,52 @@ impl Twin {
     }
 }
 
+/// `LARP_TWIN_KEEP` (default ON; `0`/`off`/`false`/`no` disables; `W9C+-1` /
+/// `44-lumegx-rdna1 c626343`): elides redundant per-list depth<->twin copies
+/// and depth-plane restore passes when the twin is already synced and no write
+/// modified the depth texture or twin since.
+pub(crate) fn twin_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TWIN_KEEP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "depth twins: per-list twin sync & write elision (LARP_TWIN_KEEP)");
+        on
+    })
+}
+
+/// Per-frame counts of elided depth-twin operations (`[0]` = colour/stencil copies,
+/// `[1]` = depth-plane restore passes) under `LARP_TWIN_KEEP`.
+pub(crate) static TWINS_KEPT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Which of the twins of a depth texture an unordered view with the title's
+/// description `desc` names: `1` = colour twin (single plane, or stencil plane
+/// when the view names plane 1 or a stencil format), `2` = depth plane's twin.
+pub(crate) fn twin_view_planes(twin: &Twin, desc: Option<&[u32; 10]>) -> u8 {
+    if twin.through.is_none() || twin.plane.is_none() {
+        return 1;
+    }
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2DARRAY: u32 = 5;
+    let Some(w) = desc else {
+        return 2;
+    };
+    let plane = match w[1] {
+        TEXTURE2D => w[3],
+        TEXTURE2DARRAY => w[5],
+        _ => 0,
+    };
+    let fmt = pc_format(w[0]);
+    // Stencil formats: R8_UINT (62), X24_TYPELESS_G8_UINT (47), X32_TYPELESS_G8X24_UINT (22).
+    if plane == 1 || matches!(fmt, 22 | 47 | 62) {
+        1
+    } else {
+        2
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);

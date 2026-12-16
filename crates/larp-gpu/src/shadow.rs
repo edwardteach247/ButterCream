@@ -51,6 +51,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 pub(crate) mod cold_skip;
+pub(crate) mod wide_small;
 
 use crate::watch::PAGE;
 
@@ -1397,16 +1398,33 @@ fn workers() -> &'static Workers {
     workers
 }
 
+pub(super) fn wide_threads() -> usize {
+    crate::cpus::threads(crate::cpus::Pool::Wide)
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
+    let n = jobs.len();
+    wide_with(wide_small::on(), wide_small::Work::refreshes(n, n.saturating_mul(4 << 10)), jobs);
+}
+
+fn wide_priced(work: wide_small::Work, jobs: Vec<Job>) {
+    wide_with(wide_small::on(), work, jobs);
+}
+
+pub(super) fn wide_with(small: bool, work: wide_small::Work, jobs: Vec<Job>) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
-        for job in jobs {
-            job();
+    let helpers = wide_threads();
+    let wake = match wide_small::plan(small, work, jobs.len(), helpers) {
+        wide_small::Plan::Here => {
+            for job in jobs {
+                job();
+            }
+            return;
         }
-        return;
-    }
+        wide_small::Plan::Wake(n) => n,
+    };
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
     let behind = WIDE_BEHIND.with(|b| b.get());
@@ -1431,7 +1449,13 @@ fn wide(jobs: Vec<Job>) {
             .collect();
         queue.push(WideBatch { id, jobs });
     }
-    workers.more.notify_all();
+    if wake >= helpers {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..wake {
+            workers.more.notify_one();
+        }
+    }
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1471,6 +1495,11 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+#[allow(dead_code)]
+pub(crate) fn wide_run_priced(work: wide_small::Work, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    wide_priced(work, jobs);
+}
+
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
@@ -1491,7 +1520,9 @@ pub(crate) fn take_snapshots() {
     let _timed = Timed(std::time::Instant::now(), 9);
     #[cfg(feature = "diagnostics")]
     SNAP_STATS[8].fetch_add(1, Ordering::Relaxed);
-    wide(copy_jobs(snaps));
+    let snap_count = snaps.len();
+    let snap_bytes: usize = snaps.iter().map(|&(_, _, len)| len).sum();
+    wide_priced(wide_small::Work::bytes(snap_count, snap_bytes), copy_jobs(snaps));
 }
 
 /// Diagnostics, since the last frame-rate line: refreshes around declared
@@ -1668,6 +1699,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }));
     };
     let count = scans.len();
+    let total_scan_bytes: usize = scans.iter().map(|&(_, _, _, from, to)| to.saturating_sub(from)).sum();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
@@ -1691,7 +1723,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
     }
     flush(&mut group, &mut jobs);
-    wide(jobs);
+    wide_priced(wide_small::Work::bytes(count, total_scan_bytes), jobs);
     let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
@@ -2132,7 +2164,24 @@ pub(crate) fn let_go_idle() {
             true
         });
     }
-    {
+    const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+    if LOOSE_COUNT.load(Ordering::Acquire) != 0 {
+        // Query RAM / VRAM pressure strictly OUTSIDE `LOOSE.try_lock()` so
+        // system memory queries never inflate lock hold time (`#6291`).
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let figures = crate::cardmem::figures();
+        if crate::cardmem::over_target() {
+            idle_ms = idle_ms.min(500);
+        } else if crate::cardmem::low_vram()
+            && figures.is_some_and(|f| f.used > f.budget * 3 / 4)
+        {
+            idle_ms = idle_ms.min(1_500);
+        }
+        // With the card's memory at its target, a window whose copy is in
+        // it goes after the shortest wait, whatever the PC's memory says.
+        let vram_tight = figures.is_some_and(|f| f.used + f.reserve() >= f.target());
+        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+
         // Non-blocking try_lock: if a recording thread currently holds LOOSE,
         // skip this 1 s sweep tick instead of stalling the submit thread.
         // Held from the look to the removal: `loose` hands a copy out under
@@ -2143,18 +2192,6 @@ pub(crate) fn let_go_idle() {
                 SWEEP_LEN.store(0, Ordering::Relaxed);
             } else {
                 let started = std::time::Instant::now();
-                let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-                if crate::cardmem::over_target() {
-                    idle_ms = idle_ms.min(500);
-                } else if crate::cardmem::low_vram()
-                    && crate::cardmem::figures().is_some_and(|f| f.used > f.budget * 3 / 4)
-                {
-                    idle_ms = idle_ms.min(1_500);
-                }
-                // With the card's memory at its target, a window whose copy is in
-                // it goes after the shortest wait, whatever the PC's memory says.
-                let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-                let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
                 let cursor = (SWEEP_START.load(Ordering::Relaxed), SWEEP_LEN.load(Ordering::Relaxed));
                 let mut idle: Vec<(u64, u64)> = Vec::new();
                 let mut next_cursor: Option<(u64, u64)> = None;
@@ -2191,19 +2228,52 @@ pub(crate) fn let_go_idle() {
                 }
             }
         }
+    } else {
+        SWEEP_START.store(0, Ordering::Relaxed);
+        SWEEP_LEN.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut carded) = CARDED.try_lock() {
+        carded.retain(|w| w.strong_count() > 0);
     }
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
+        LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+        LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+        // Batch retired shadows into ~16 MiB chunks (`#6291`) so `larp-reaper`
+        // processes one boxed Vec per chunk instead of locking per shadow.
+        batch_shadow_chunks(
+            gone,
+            IDLE_SHADOW_BATCH_BYTES,
+            |s| s.len as usize,
+            |chunk_bytes, batch| crate::host::retire_release_many(batch.len(), chunk_bytes, batch),
+        );
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
+}
+
+/// Groups retired shadows into chunks of at most `max_bytes` (always emitting
+/// at least one item per chunk if an item exceeds `max_bytes`, `#6291`).
+fn batch_shadow_chunks<T>(
+    items: Vec<T>,
+    max_bytes: usize,
+    mut bytes_of: impl FnMut(&T) -> usize,
+    mut emit: impl FnMut(usize, Vec<T>),
+) {
+    let mut batch: Vec<T> = Vec::new();
+    let mut batch_bytes: usize = 0;
+    for item in items {
+        let b = bytes_of(&item);
+        if !batch.is_empty() && batch_bytes.saturating_add(b) > max_bytes {
+            emit(batch_bytes, std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(b);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(batch_bytes, batch);
     }
 }
 
@@ -11230,7 +11300,28 @@ mod retire_and_carded_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, RwLock, Weak};
 
-    use super::{Entry, card_dirty_from, insert_entry, note_carded_in, unregister_from};
+    use super::{Entry, batch_shadow_chunks, card_dirty_from, insert_entry, note_carded_in, unregister_from};
+
+    #[test]
+    fn batch_shadow_chunks_splits_at_16mib_budget() {
+        const MB: usize = 1024 * 1024;
+        let mut chunks: Vec<(usize, Vec<usize>)> = Vec::new();
+        batch_shadow_chunks(
+            vec![6 * MB, 6 * MB, 6 * MB, 20 * MB, 4 * MB],
+            16 * MB,
+            |&b| b,
+            |bytes, batch| chunks.push((bytes, batch)),
+        );
+        assert_eq!(
+            chunks,
+            vec![
+                (12 * MB, vec![6 * MB, 6 * MB]),
+                (6 * MB, vec![6 * MB]),
+                (20 * MB, vec![20 * MB]),
+                (4 * MB, vec![4 * MB]),
+            ]
+        );
+    }
 
     struct TrackDrop(Arc<AtomicBool>);
     impl Drop for TrackDrop {
