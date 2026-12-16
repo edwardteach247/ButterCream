@@ -391,6 +391,17 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right. Ported from LarpCity #2811.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of the user-data dwords the host sets for the programs of the reflections
+/// (`LARP_REFLECTION_QUALITY`, `super::lower::reflections`).
+pub const USER_REFLECTIONS: u32 = 0x10b;
+/// The dwords of [`USER_REFLECTIONS`]: the frame's number.
+pub const REFLECTION_FRAME: u32 = 0;
+/// Sampling rates of the three layers (0: opaque, 4: glass, 8: water; 0 keeps title's budget).
+pub const REFLECTION_RATES: u32 = 1;
+/// Size of the opaque resolve's images (`width | (height << 16)`); 0 falls back to title's store.
+pub const REFLECTION_OPAQUE_SIZE: u32 = 2;
+/// Size of the glass and water resolve's images (`width | (height << 16)`).
+pub const REFLECTION_LAYER_SIZE: u32 = 3;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -60,6 +60,36 @@ impl Lower<'_> {
                 Byte::Ones => ones |= at,
             }
         }
+        if crate::emit::host_intel_windows() && moves.len() >= 2 && signs.is_empty() {
+            // Intel Windows IGC (`51-larp-battlemage a4d2ffb`, WD-3) miscompiles `llvm.bswap.i32`
+            // matched from multi-byte shift/mask OR trees. Extract each byte via DXIL `Ubfe`
+            // (opcode 52) so InstCombine cannot fold the OR tree back into `bswap`.
+            let i32t = self.s.t.i32;
+            let k8 = self.s.m.i32(8);
+            let mut parts = Vec::with_capacity(5);
+            for i in 0..4u32 {
+                if let Byte::Data(src, j) = byte(sel >> (8 * i) & 0xFF) {
+                    let x = if src { a } else { b };
+                    let off = self.s.m.i32(8 * j);
+                    let mut bfe =
+                        self.s
+                            .op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k8, off, x]);
+                    if i > 0 {
+                        let sh = self.s.m.i32(8 * i);
+                        bfe = self.s.m.bin(c, Bin::Shl, bfe, sh);
+                    }
+                    parts.push(bfe);
+                }
+            }
+            if ones != 0 || parts.is_empty() {
+                parts.push(self.s.m.i32(ones));
+            }
+            let mut r = parts[0];
+            for &p in &parts[1..] {
+                r = self.s.m.bin(c, Bin::Or, r, p);
+            }
+            return r;
+        }
         let mut parts = Vec::new();
         for (src, shift, mask) in moves {
             let x = if src { a } else { b };
