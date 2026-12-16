@@ -37,6 +37,12 @@ mod meshcounts;
 /// Optimized `v_perm_b32` and `v_movrels_b32` binary select trees (`G5`, larpcity).
 #[path = "lower/perm.rs"]
 mod perm;
+/// `LARP_REFLECTION_QUALITY` (`Mangrove ced2818` + `09-darner d7950894` bit-31 guard).
+#[path = "lower/reflections.rs"]
+mod reflections;
+/// Intel Windows dead old-lane-select elision (`51-larp-battlemage b330528`, WD-6).
+#[path = "lower/keep_old.rs"]
+mod keep_old;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;
@@ -1582,6 +1588,22 @@ impl UniformJoins {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    let details = super::by_hash::current_lowering();
+    if details.reflections.is_none() {
+        return lower_once(parts);
+    }
+    // `LARP_REFLECTION_QUALITY`: if a reflection transform fails to lower, fall back to title code.
+    lower_once(parts).or_else(|_| {
+        super::by_hash::refuse_reflections(super::by_hash::current_hash());
+        let _as_title = super::by_hash::enter_lowering(super::by_hash::Lowering {
+            reflections: None,
+            ..details
+        });
+        lower_once(parts)
+    })
+}
+
+fn lower_once(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let shared = Shared::of(parts);
     let exact = lower_with_ieee(parts, &shared, &shared.ieee);
@@ -2344,6 +2366,13 @@ struct Lower<'a> {
     /// barriers (`46-ravana b39e2c89`, `LARP_LDS_WAVE_FENCE`): each takes a
     /// non-syncing TGSM fence (`dx.op.barrier(80, 8)`) before it.
     lds_wave_fenced: HashSet<Site>,
+    /// Guarded VGPR writes whose old value no lane can observe (`keep_old::free_writes`),
+    /// populated only on Windows Intel (`host_intel_windows()`, WD-6).
+    keep_free: HashSet<Value>,
+    /// Wave64-emulated ballots cached by `(ir_blk, Bool, negated)` on Windows Intel (WD-4).
+    wave64_ballots: HashMap<(Option<usize>, Bool, bool), (V, V)>,
+    /// Active nesting depth of `begin_guarded` / `end_guarded`.
+    guard_depth: u32,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -2485,6 +2514,8 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
+    /// Opt-in `LARP_REFLECTION_QUALITY` transform for this program (`lower/reflections.rs`).
+    reflections: Option<super::by_hash::Reflections>,
     /// IR blocks in which the lowering put a group barrier.
     meets: Vec<usize>,
     /// The branches a stripped form left out ([`crate::ir::left`]): where the console's
@@ -7290,6 +7321,14 @@ pub fn host_float_bits() -> u32 {
     resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// `LARP_COMPUTE_WAVE32` (`49-sousa-larp 09ff64a`, W9D-14): declare SM 6.6 `[WaveSize(32)]`
+/// on wave-size-independent compute shaders (`group >= 32`) on Wave64-capable hosts (AMD RDNA 3/4)
+/// to halve VGPR pressure and double occupancy while keeping native Wave64 on cross-lane shaders.
+fn compute_wave32() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_on("LARP_COMPUTE_WAVE32"))
+}
+
 /// Bit 3 (`legacy_mul -> FMul`) scoped strictly to `Cs` and `Ps`: `Ms`/`Vs` keep
 /// exact `0 * NaN/Inf = 0` for ped skinning / morph-target meshlets.
 #[inline]
@@ -8323,6 +8362,8 @@ impl<'a> Lower<'a> {
                 });
             if console_lanes || one_wave && s.lds_dwords > 0 || needs_first_lane_wave {
                 s.wave_size = Some(wave);
+            } else if compute_wave32() && !host_uses_wave32() && group >= 32 {
+                s.wave_size = Some(32);
             }
             if !split_lds && s.lds_dwords > 0 && super::lds_wave_fence_enabled() {
                 lds_wave_fenced = lds_wave_ordered(p, &x.st.exits);
@@ -8479,6 +8520,13 @@ impl<'a> Lower<'a> {
             lds_left,
             lds_counts: [0; 2],
             lds_wave_fenced,
+            keep_free: if super::host_intel_windows() {
+                keep_old::free_writes(p, x.st)
+            } else {
+                HashSet::new()
+            },
+            wave64_ballots: HashMap::new(),
+            guard_depth: 0,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -8544,6 +8592,7 @@ impl<'a> Lower<'a> {
             div_fmas_divs: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
+            reflections: super::by_hash::current_lowering().reflections,
             meets: Vec::new(),
             every: if shared.left.is_empty() { None } else { shared.whole_blocks(x.st) },
             quad_live: HashMap::new(),
@@ -10648,6 +10697,49 @@ impl<'a> Lower<'a> {
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
+    /// Whether console offset `offset` falls inside this program's `LOCAL_WAVE_BODY`
+    /// range on a Wave32 host (`20-tequila 6cd1ff5`, VODKA PR `#1850`, W9D-5).
+    fn in_local_wave_body(&self, offset: usize) -> bool {
+        self.exchange.is_some()
+            && !self.local
+            && super::by_hash::current_lowering()
+                .local_wave_body
+                .is_some_and(|(from, to)| (from..to).contains(&offset))
+    }
+
+    /// Unified Wave64-emulated ballot of `m` (or `!m` when `negated`) cached per
+    /// `(ir_blk, m, negated)` on Windows Intel (`51-larp-battlemage 9a36ab3`, WD-4).
+    fn wave64_ballot(
+        &mut self,
+        ir_blk: Option<usize>,
+        at: usize,
+        m: Bool,
+        negated: bool,
+        can_cache: bool,
+    ) -> Result<(V, V), Why> {
+        let key = (ir_blk, m, negated);
+        if can_cache && let Some(&xy) = self.wave64_ballots.get(&key) {
+            return Ok(xy);
+        }
+        let mut bit = self.boolean(m, at)?;
+        if negated {
+            let t = self.s.m.bool(true);
+            bit = self.s.m.bin(at, Bin::Xor, bit, t);
+        }
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let r = self
+            .s
+            .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        self.s.flags |= flags::WAVE_OPS;
+        let half = self.s.m.extract(at, r, 0);
+        let xy = self.exchange_halves(at, half);
+        if can_cache {
+            self.wave64_ballots.insert(key, xy);
+        }
+        Ok(xy)
+    }
+
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
         let (lo, high) = match self.x.st.highs.get(&v) {
             Some(&lo) => (lo, true),
@@ -10658,7 +10750,11 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let local_body = made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset));
+        let whole = self.exchange.is_some()
+            && !self.local
+            && !local_body
+            && made.is_none_or(|b| self.all_lanes(b));
         let native_wave64 = self.exchange.is_none()
             && !self.local
             && self.x.p.wave64
@@ -10671,7 +10767,7 @@ impl<'a> Lower<'a> {
             && made.is_none_or(|b| {
                 all_lane_blocks(self.x.st).is_some_and(|all| all.get(b).copied().unwrap_or(false))
             });
-        if !self.x.st.active.contains(&lo) && !whole && !on_spine {
+        if !self.x.st.active.contains(&lo) && !whole && !on_spine && !local_body {
             if (self.exchange.is_some() && !self.local) || native_wave64 {
                 need(made.unwrap_or(0));
             }
@@ -10681,10 +10777,6 @@ impl<'a> Lower<'a> {
             Some(&xy) => xy,
             None => {
                 // Constant ballot fast paths (Loop 3 Transform 1):
-                // - `Bool::FALSE` is always `(0, 0)` with zero wave ops and zero barriers.
-                // - `Bool::TRUE` in an all-lane block of a full-wave group (`group >= 64` and
-                //   `group % 64 == 0`) with exchanging halves is always `(-1, -1)`, avoiding
-                //   `waveActiveBallot(true)` + 2 `group_sync` barriers.
                 if m == Bool::FALSE {
                     let z = self.s.m.i32(0);
                     self.ballots.insert(lo, (z, z));
@@ -10706,7 +10798,6 @@ impl<'a> Lower<'a> {
                     return Ok(all_ones);
                 }
                 let at = match self.def_block.get(&lo) {
-                    // Program inputs (EXEC on entry).
                     None => self.s.entry,
                     Some(&b) if b == self.cur_ir => self.cur,
                     Some(&b) => self.tail[b].ok_or("a lane mask written after its use")?,
@@ -10714,37 +10805,66 @@ impl<'a> Lower<'a> {
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
-                let bit = self.boolean(m, at);
-                self.balloting.remove(&lo);
-                let bit = bit?;
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
-                if self.exchange.is_some() {
-                    // a host wave's ballot is its half's 32 bits: the halves exchange them
-                    let b = self.def_block.get(&lo).copied();
-                    if self.local {
-                        if !self.local_ok && !self.local_any {
-                            return Err("a lane mask read as data in a half-wave");
-                        }
-                    } else if !self.exchange.as_ref().is_some_and(|e| e.1) && !b.is_none_or(|b| self.all_lanes(b)) {
-                        // (a group of 32 or fewer has no other half to exchange with)
-                        need(b.unwrap_or(0));
+                let xy = if super::host_intel_windows()
+                    && self.exchange.as_ref().is_some_and(|e| !e.1)
+                    && !self.local
+                    && !local_body
+                {
+                    if !made.is_none_or(|b| self.all_lanes(b)) {
+                        self.balloting.remove(&lo);
+                        need(made.unwrap_or(0));
                         return Err("a lane mask exchanged where not every lane runs");
                     }
-                    xy = self.exchange_halves(at, xy.0);
-                } else if self.mask_data == MaskData::Host && !self.x.native.wave64 && !host_uses_wave32() {
-                    // Wave32 pixel/vertex running as Wave64 on AMD (`17-revive #146`):
-                    // lanes 0..31 read ballot dword 0 (`x`) and lanes 32..63 read dword 1 (`y`).
-                    let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-                    let k32 = self.s.m.i32(32);
-                    let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
-                    xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
-                }
+                    let can_cache = made != Some(self.cur_ir)
+                        || (self.span.is_none() && self.guard_depth == 0);
+                    let res = self.wave64_ballot(made, at, m, false, can_cache);
+                    self.balloting.remove(&lo);
+                    res?
+                } else {
+                    let bit = self.boolean(m, at);
+                    self.balloting.remove(&lo);
+                    let bit = bit?;
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let r = self
+                        .s
+                        .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                    if self.exchange.is_some() {
+                        if local_body {
+                            let cl = self.console_lane();
+                            let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
+                            let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
+                            xy = (
+                                self.s.m.select(at, upper, z, xy.0),
+                                self.s.m.select(at, upper, xy.0, z),
+                            );
+                        } else {
+                            let b = self.def_block.get(&lo).copied();
+                            if self.local {
+                                if !self.local_ok && !self.local_any {
+                                    return Err("a lane mask read as data in a half-wave");
+                                }
+                            } else if !self.exchange.as_ref().is_some_and(|e| e.1)
+                                && !b.is_none_or(|b| self.all_lanes(b))
+                            {
+                                need(b.unwrap_or(0));
+                                return Err("a lane mask exchanged where not every lane runs");
+                            }
+                            xy = self.exchange_halves(at, xy.0);
+                        }
+                    } else if self.mask_data == MaskData::Host
+                        && !self.x.native.wave64
+                        && !host_uses_wave32()
+                    {
+                        let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+                        let k32 = self.s.m.i32(32);
+                        let in_hi = self.s.m.cmp(at, pred::IUGE, lane, k32);
+                        xy.0 = self.s.m.select(at, in_hi, xy.1, xy.0);
+                    }
+                    xy
+                };
                 self.ballots.insert(lo, xy);
                 xy
             }
@@ -11166,6 +11286,10 @@ impl<'a> Lower<'a> {
         if !rtz && !exact && f16_carry_free() {
             return self.f16_bits_carry_free_rne(f);
         }
+        // Windows Intel NaN-payload-preserving exact RTZ split (`51-larp-battlemage d8cee19`, WD-2).
+        if rtz && !exact && super::host_intel_windows() {
+            return self.f16_bits_rtz_split(f);
+        }
         // Native SM 6.2/6.6 `fptrunc` (`G5`, JAXE `OPT_NATIVE_F16` + `OPT_F16_RNE`):
         // exact RNE directly on NVIDIA/Intel; on AMD RDNA (where DXIL `fptrunc` rounds
         // toward zero), apply JAXE's exact RNE tie-break correction when `OPT_F16_RNE` is set.
@@ -11311,6 +11435,45 @@ impl<'a> Lower<'a> {
         let x = self.s.m.bin(c, Bin::Or, x, sign);
         let x = self.as_float(x);
         self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+    }
+
+    /// Windows Intel NaN-payload-preserving exact RTZ f32->f16 (`51-larp-battlemage d8cee19`, WD-2).
+    fn f16_bits_rtz_split(&mut self, f: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let x = self.as_int(f);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let rebase = k(self, 0x3800_0000);
+        let n = self.s.m.bin(c, Bin::Sub, a, rebase);
+        let k13 = k(self, 13);
+        let n = self.s.m.bin(c, Bin::LShr, n, k13);
+        let top = k(self, 0x7BFF);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[n, top]);
+        let af = self.as_float(a);
+        let scale = self.s.m.f32(0x4B80_0000); // 2^24
+        let s = self.s.m.bin(c, Bin::Mul, af, scale);
+        self.s.m.keep_strict(s);
+        let d = self.s.m.cast(c, Cast::FpToUi, s, i32t);
+        let normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, normal);
+        let r = self.s.m.select(c, small, d, n);
+        let finite = k(self, 0x7F7F_FFFF);
+        let special = self.s.m.cmp(c, pred::IUGT, a, finite);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet, inf) = (k(self, 0x3FF), k(self, 0x7E00), k(self, 0x7C00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let sp = self.s.m.select(c, is_nan, nan, inf);
+        let r = self.s.m.select(c, special, sp, r);
+        let k16 = k(self, 16);
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sm = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, sm);
+        self.s.m.bin(c, Bin::Or, r, sign)
     }
 
     /// [`Self::f16_emulated`]'s result by a shorter sequence of operations D3D fixes
@@ -12355,11 +12518,27 @@ impl<'a> Lower<'a> {
             Some(b) if b == self.cur_ir => self.cur,
             Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
         };
+        let local_body = made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset));
+        if super::host_intel_windows()
+            && !local_body
+            && self.exchange.as_ref().is_some_and(|e| !e.1)
+        {
+            if !made.is_none_or(|b| self.all_lanes(b)) {
+                need(made.unwrap_or(0));
+                return Err("a lane mask exchanged where not every lane runs");
+            }
+            let can_cache = made != Some(self.cur_ir)
+                || (self.span.is_none() && self.guard_depth == 0);
+            let (lo, hi) = self.wave64_ballot(made, at, m, false, can_cache)?;
+            let both = self.s.m.bin(at, Bin::Or, lo, hi);
+            let z = self.s.m.i32(0);
+            return Ok(self.s.m.cmp(at, pred::NE, both, z));
+        }
         let bit = self.boolean(m, at)?;
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
-        if !self.exchange.as_ref().is_some_and(|e| !e.1) {
+        if !self.exchange.as_ref().is_some_and(|e| !e.1) || local_body {
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
@@ -12398,6 +12577,21 @@ impl<'a> Lower<'a> {
             return Err(WHY);
         }
         let c = self.cur;
+        if super::host_intel_windows() {
+            let can_cache = self.span.is_none() && self.guard_depth == 0;
+            let (target_b, negated) = if any {
+                (when, false)
+            } else if let Some(not_when) = self.x.st.bools.lookup_not(when) {
+                (not_when, false)
+            } else {
+                (when, true)
+            };
+            let (lo, hi) = self.wave64_ballot(Some(b), c, target_b, negated, can_cache)?;
+            let c = self.cur;
+            let both = self.s.m.bin(c, Bin::Or, lo, hi);
+            let z = self.s.m.i32(0);
+            return Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z));
+        }
         let mine = self.boolean(when, c)?;
         // what the halves exchange is "some lane speaks against" either way (for `any`:
         // some lane's `when` holds; else: some lane's does not), so a half with no lane says
@@ -12427,6 +12621,21 @@ impl<'a> Lower<'a> {
             return Err("a branch taken by the quad where its lanes may be apart");
         }
         let c = self.cur;
+        if super::host_intel_windows() {
+            let can_cache = self.span.is_none() && self.guard_depth == 0;
+            let (target_b, negated) = if any {
+                (when, false)
+            } else if let Some(not_when) = self.x.st.bools.lookup_not(when) {
+                (not_when, false)
+            } else {
+                (when, true)
+            };
+            let (lo, hi) = self.wave64_ballot(Some(b), c, target_b, negated, can_cache)?;
+            let c = self.cur;
+            let both = self.s.m.bin(c, Bin::Or, lo, hi);
+            let z = self.s.m.i32(0);
+            return Ok(self.s.m.cmp(c, if any { pred::NE } else { pred::EQ }, both, z));
+        }
         let mine = self.boolean(when, c)?;
         let i32t = self.s.t.i32;
         let own = self.s.m.cast(c, Cast::ZExt, mine, i32t);
@@ -12900,8 +13109,10 @@ impl<'a> Lower<'a> {
         if free && matches!(reg, Reg::V(_)) {
             self.free.insert(new, x);
         }
+        let keep = !self.keep_free.contains(&new)
+            || self.inner.get(self.cur_ir).copied().flatten().is_some();
         let x = match (guard, reg) {
-            (Some(g), Reg::V(_)) => {
+            (Some(g), Reg::V(_)) if keep => {
                 let old = self.kept(inst, reg, false);
                 self.s.m.select(self.cur, g, x, old)
             }
@@ -13017,8 +13228,14 @@ impl<'a> Lower<'a> {
                     let x = self.as_int(f);
                     self.free.insert(new, x);
                 }
-                let old = self.kept(inst, reg, true);
-                let picked = self.s.m.select(self.cur, g, f, old);
+                let keep = !self.keep_free.contains(&new)
+                    || self.inner.get(self.cur_ir).copied().flatten().is_some();
+                let picked = if keep {
+                    let old = self.kept(inst, reg, true);
+                    self.s.m.select(self.cur, g, f, old)
+                } else {
+                    f
+                };
                 let x = self.as_int(picked);
                 self.free_on = free;
                 self.vals.insert(new, Val::I32(x));
@@ -13058,6 +13275,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
+        self.guard_depth += 1;
         Some((head, join))
     }
 
@@ -13066,6 +13284,7 @@ impl<'a> Lower<'a> {
         let Some((head, join)) = at else {
             return values.iter().map(|v| v.0).collect();
         };
+        self.guard_depth -= 1;
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
@@ -17994,6 +18213,9 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
+                if let Some(r) = self.reflection_level(inst)? {
+                    return int(self, r);
+                }
                 // Bitwise sign-bit moves (`#2095` / `17-revive 70f0e6a`, `W8D-5`): unconditional.
                 let a = self.src_bits(inst, 0)?;
                 if v.clamp || v.omod != 0 {
@@ -18412,6 +18634,7 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                let r = self.reflection_number(inst, r)?;
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -18584,6 +18807,7 @@ impl<'a> Lower<'a> {
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
+                let r = self.reflection_word_of(inst, r)?;
                 int(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -18629,7 +18853,9 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
-                    if self.local && self.local_any {
+                    if (self.local && self.local_any)
+                        || self.in_local_wave_body(inst.machine.offset)
+                    {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
                         let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
@@ -18703,7 +18929,13 @@ impl<'a> Lower<'a> {
                 if self.local && !self.local_any {
                     return Err("a lane write in a half-wave");
                 }
-                let me = self.console_lane();
+                let mut me = self.console_lane();
+                if self.in_local_wave_body(inst.machine.offset) {
+                    // Mirror wave-uniform scalar lane spills into both host waves (0..31)
+                    // so body-local `v_readlane_b32` reads the exact spilled scalar on each half.
+                    let k31 = self.s.m.i32(31);
+                    me = self.s.m.bin(c, Bin::And, me, k31);
+                }
                 let is = self.s.m.cmp(c, pred::EQ, me, lane);
                 let r = self.s.m.select(c, is, a, old);
                 int(self, r)
@@ -18778,7 +19010,9 @@ impl<'a> Lower<'a> {
                     return int(self, a);
                 }
                 let (mine, any) = self.first_lane(a, guard);
-                let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                let halves = self.exchange.as_ref().is_some_and(|e| !e.1)
+                    && !self.local
+                    && !self.in_local_wave_body(inst.machine.offset);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
@@ -18831,6 +19065,7 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name, guard)?;
+                let r = self.reflection_texel(inst, r)?;
                 int(self, r)
             }
         }
@@ -20439,6 +20674,8 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        let r = self.reflection_kept(inst, r)?;
+        let r = self.reflection_mask(inst, r)?;
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -21004,6 +21241,11 @@ impl<'a> Lower<'a> {
                 };
                 vals.push(self.nan_guard(val, mode));
             }
+            let guard = if kind == 2 && !*d16 {
+                self.reflection_store(site, src, props, &cs, guard)?
+            } else {
+                guard
+            };
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];

@@ -134,6 +134,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use by_hash::{
+    glass_rays, glass_rays_refused, reflection_program, reflection_quality,
+    reflection_quality_refused,
+};
 pub use dxc_opt::{
     active as dxc_opt_active, dll_fingerprint as dxc_opt_fingerprint, enabled as dxc_opt_enabled,
     stats as dxc_opt_stats,
@@ -160,7 +164,8 @@ pub use shader::{
     ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY,
     SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT,
     TABLE_SLOT_MASK, TABLE_STRUCTURE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
-    USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, VIEW_INTEGER,
+    USER_QUAD_MASK, USER_REFLECTIONS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT,
+    REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, VIEW_INTEGER,
     VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
     VIRTUAL_VIEWS_MAX, direct_plan, heap_view_slot, indirection_table_enabled,
     indirection_view_slot, is_direct_constant_slot, set_indirection_table, set_view_heap_limit,
@@ -243,10 +248,27 @@ pub fn on_wine() -> bool {
 
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
+/// Intel's PCI vendor id.
+const INTEL: u32 = 0x8086;
 
 /// The host GPU's PCI vendor id (`0x1002` AMD, `0x10DE` NVIDIA, `0x8086` Intel; `0` unknown),
 /// set by `larp-gpu` when the host device is created, before the first translation.
 static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_INTEL_WINDOWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host is an Intel GPU on native Windows (not Wine/vkd3d-proton), gating
+/// `51-larp-battlemage` IGC workarounds & optimizations (WD-2/3/4/6) with 0 NVIDIA/AMD change.
+pub fn host_intel_windows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL_WINDOWS.get() {
+        return on;
+    }
+    host_vendor() == INTEL && !on_wine()
+}
 
 /// `LARP_SHADER_NONUNIFORM_HELPER` (`09-darner` `f5456b63`, `#1118`): whether a pixel
 /// program's heap handle whose descriptor address comes from a first-lane/lane read that
@@ -1621,6 +1643,20 @@ fn emit_forms(
             }
         }
     }
+    // `56-mothercore 045ace51` / `12-funk-larp 48cf4e3c` (W9D-11): try `Rule::LanePairs`
+    // BEFORE `emit_program` on Wave32 hosts so shaders whose half-wave form compiles but
+    // loops forever on inactive lanes (`0xe4a9f58e`, `0x1f1fbd86`, `0x2561af95`) take
+    // exact 2-lanes-per-thread pairing immediately.
+    if by_hash::rule(c) == Some(by_hash::Rule::LanePairs)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+    {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
+        }
+    }
     let original = emit_program(c, native, p, st, io, res);
     let original_needs = lower::take_needs();
     let mut seed_offsets: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1765,7 +1801,8 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false);
+            let wide: std::collections::HashSet<usize> = register_waterfalls(p).into_iter().collect();
+            let again = widen_with(c, native, p, false, wide);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -2293,6 +2330,16 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    widen_with(c, native, p, per_lane_resources, std::collections::HashSet::new())
+}
+
+fn widen_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane_resources: bool,
+    seed: std::collections::HashSet<usize>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     widen_can_run(native)?;
     let io = io::raise(p, native)?;
     let per_lane = if per_lane_resources {
@@ -2301,14 +2348,24 @@ fn widen(
     } else {
         None
     };
-    widen_loop(
-        c,
-        native,
-        p,
-        &io,
-        per_lane.as_ref(),
-        std::collections::HashSet::new(),
-    )
+    widen_loop(c, native, p, &io, per_lane.as_ref(), seed)
+}
+
+/// Register-waterfall self-loops (`37-legend a3be0e2`, W9D-11): single-block
+/// `v_readfirstlane_b32` + `v_movrels_b32` + `s_cbranch_execnz` backedges must widen so
+/// both halves of a Wave64 console wave take retry iterations together on Wave32 hosts.
+fn register_waterfalls(p: &ir::Program) -> Vec<usize> {
+    p.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(b, block)| {
+            (matches!(block.exit, ir::Exit::Branch { taken, .. } if taken == b)
+                && block.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
+                && block.insts.iter().any(|i| i.name() == "v_readfirstlane_b32")
+                && block.insts.iter().any(|i| i.name() == "v_movrels_b32"))
+                .then_some(b)
+        })
+        .collect()
 }
 
 fn widen_loop(
@@ -2427,7 +2484,10 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
     let st = structure::structure_wide(p, &wide)?;
     let io = io::raise(p, native)?;
-    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
+        Ok(res) => res,
+        Err(_) => resource::track(p, &native.layout, native.stage, Some(&per_lane))?,
+    };
     lower::take_needs();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();

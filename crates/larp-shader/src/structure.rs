@@ -401,6 +401,56 @@ impl Bools {
         Bool(idx)
     }
 
+    /// Looks up `(v, lo, hi)` in `buckets` without allocating a new node (`51-larp-battlemage` WD-4).
+    fn lookup_mk(&self, v: u32, lo: Bool, hi: Bool) -> Option<Bool> {
+        if lo == hi {
+            return Some(lo);
+        }
+        let h = hash_node(v, lo, hi);
+        let mask = self.buckets.len() - 1;
+        let mut cur = self.buckets[h & mask];
+        while cur != u32::MAX {
+            let entry = self.nodes[cur as usize];
+            if entry.0 == v && entry.1 == lo && entry.2 == hi {
+                return Some(Bool(cur));
+            }
+            cur = self.next[cur as usize];
+        }
+        None
+    }
+
+    /// Returns the existing node for `!b` if already present in this table, without mutating it.
+    pub(crate) fn lookup_not(&self, b: Bool) -> Option<Bool> {
+        fn go(
+            s: &Bools,
+            b: Bool,
+            memo: &mut Map<Bool, Bool>,
+            budget: &mut usize,
+        ) -> Option<Bool> {
+            if b == Bool::FALSE {
+                return Some(Bool::TRUE);
+            }
+            if b == Bool::TRUE {
+                return Some(Bool::FALSE);
+            }
+            if let Some(&r) = memo.get(&b) {
+                return Some(r);
+            }
+            if *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            let (v, lo, hi) = s.nodes[b.0 as usize];
+            let nlo = go(s, lo, memo, budget)?;
+            let nhi = go(s, hi, memo, budget)?;
+            let r = s.lookup_mk(v, nlo, nhi)?;
+            memo.insert(b, r);
+            Some(r)
+        }
+        let mut budget = 256usize;
+        go(self, b, &mut Map::default(), &mut budget)
+    }
+
     /// Cofactors of `b` for `v`, which is `b`'s top variable or above it.
     fn split(&self, b: Bool, v: u32) -> (Bool, Bool) {
         match self.nodes[b.0 as usize] {
