@@ -55,11 +55,12 @@ use larp_shader::emit::{
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
 /// The stages a replacement can be for, as the layer names them.
-const STAGES: [(&str, ShaderKind); 4] = [
+const STAGES: [(&str, ShaderKind); 5] = [
     ("vertex", ShaderKind::Vertex),
     ("pixel", ShaderKind::Pixel),
     ("compute", ShaderKind::Compute),
     ("mesh", ShaderKind::Mesh),
+    ("raygen", ShaderKind::Library),
 ];
 
 /// The layer's name of a translated program's stage.
@@ -182,6 +183,11 @@ struct File {
     /// Same program compiled at shader model 6.9 (`6_9/` subdir), used where
     /// the host device runs SM 6.9 + DXR 1.2 (Shader Execution Reordering).
     at_6_9: Option<Box<File>>,
+    /// V3-6.1: DXR 1.2 RayGen SER `lib_6_9` replacement (`6_9/<hash>.raygen.dxil`)
+    /// paired with a compute replacement; dispatched via `ID3D12StateObject` +
+    /// `DispatchRays` ONLY when `hostcaps::ser_actually_reorders()` and `LARP_RT_SER`
+    /// are enabled (never fed to `CreateComputePipelineState`).
+    raygen_6_9: Option<Box<File>>,
     /// Same program compiled at shader model 6.10 (`6_10/` subdir), used where
     /// the host device runs that model with `CommittedTriangleObjectPositions()`.
     at_6_10: Option<Box<File>>,
@@ -537,13 +543,21 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
 /// Said once by the host when its device is made (`crate::vendor::at_device`).
 pub(crate) fn set_dxr12_ser(supported: bool) {
     let set = *DXR12_SER.get_or_init(|| supported);
-    let at_6_9 = FOLDER
+    let (at_6_9, raygen_6_9) = FOLDER
         .get()
         .and_then(|f| f.as_ref().ok())
-        .map_or(0, |f| f.values().filter(|f| f.at_6_9.is_some()).count());
+        .map_or((0, 0), |f| {
+            (
+                f.values().filter(|f| f.at_6_9.is_some()).count(),
+                f.values().filter(|f| f.raygen_6_9.is_some()).count(),
+            )
+        });
     tracing::info!(
         supported = set,
+        reorders = crate::hostcaps::ser_actually_reorders(),
+        rt_ser_active = rt_ser_enabled(),
         replacements_at_6_9 = at_6_9,
+        ser_raygen_pipelines = raygen_6_9,
         "host device: shader model 6.9 / DXR 1.2 (Shader Execution Reordering)"
     );
 }
@@ -586,6 +600,30 @@ pub(crate) fn triangle_positions_supported() -> bool {
 /// Whether the host device reports shader model 6.9 / DXR 1.2 SER support.
 pub(crate) fn dxr12_ser_supported() -> bool {
     DXR12_SER.get().copied().unwrap_or(false)
+}
+
+/// V3-6.1: pure gate for `LARP_RT_SER` (`auto`/`1` = enabled ONLY when the host
+/// supports SM 6.9 + DXR 1.2 AND hardware actually reorders threads via
+/// `hostcaps::ser_actually_reorders()`; `0`/`off` = disabled).
+fn rt_ser_policy_for(override_val: Option<&str>, dxr12_ser: bool, actually_reorders: bool) -> bool {
+    if !dxr12_ser || !actually_reorders {
+        return false;
+    }
+    match override_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes" | "auto") | None => true,
+        _ => false,
+    }
+}
+
+/// V3-6.1: whether DXR 1.2 RayGen SER (`lib_6_9` `ID3D12StateObject` + `DispatchRays`)
+/// is active for eligible RT compute shaders on this host.
+pub(crate) fn rt_ser_enabled() -> bool {
+    if NO_HOST.load(Relaxed) {
+        return false;
+    }
+    let env = std::env::var("LARP_RT_SER").ok();
+    rt_ser_policy_for(env.as_deref(), dxr12_ser_supported(), crate::hostcaps::ser_actually_reorders())
 }
 
 /// Per-entry content identity for `(hash, stage)` used by `pipeline::manifest`
@@ -671,6 +709,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "heap-2097152/6_10".to_owned(),
         INDIRECTION_DIR.to_owned(),
         format!("{INDIRECTION_DIR}/heap-2097152"),
+        format!("{INDIRECTION_DIR}/{AT_6_9}"),
+        format!("{INDIRECTION_DIR}/heap-2097152/{AT_6_9}"),
         format!("{INDIRECTION_DIR}/{AT_6_10}"),
         format!("{INDIRECTION_DIR}/heap-2097152/{AT_6_10}"),
         INTEL_DIR.to_owned(),
@@ -1030,6 +1070,31 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             }
         }
     };
+    let attach_raygen = |parent: &mut File, sub: &Path, key: ReplacementKey, label: &str, refused: &mut u64| {
+        if key.1 != "compute" {
+            return;
+        }
+        let path = sub.join(format!("{}.raygen.dxil", key.0));
+        if !path.is_file() {
+            return;
+        }
+        match load(&path) {
+            Ok((_, mut rg)) => {
+                rg.views.clone_from(&parent.views);
+                rg.interface.clone_from(&parent.interface);
+                rg.heap = parent.heap;
+                rg.keep_translation_views = parent.keep_translation_views;
+                parent.raygen_6_9 = Some(Box::new(rg));
+            }
+            Err(why) => {
+                *refused += 1;
+                tracing::warn!(
+                    file = %path.display(),
+                    "DXR 1.2 RayGen SER shader ({label}) refused: {why}; the compute replacement is used"
+                );
+            }
+        }
+    };
     let dir_6_9 = dir.join(AT_6_9);
     let dir_6_10 = dir.join(AT_6_10);
     let wide_dir = dir.join("heap-2097152");
@@ -1037,6 +1102,8 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let wide_6_10 = wide_dir.join(AT_6_10);
     let ind_dir = dir.join(INDIRECTION_DIR);
     let ind_wide_dir = ind_dir.join("heap-2097152");
+    let ind_6_9 = ind_dir.join(AT_6_9);
+    let ind_wide_6_9 = ind_wide_dir.join(AT_6_9);
     let ind_6_10 = ind_dir.join(AT_6_10);
     let ind_wide_6_10 = ind_wide_dir.join(AT_6_10);
     let intel_dir = dir.join(INTEL_DIR);
@@ -1048,6 +1115,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let t64_dir = tile64_enabled().then(|| dir.join(TILE64_DIR));
     for (&k, file) in &mut files {
         attach_model(file, &dir_6_9, "6.9", false, &mut refused);
+        attach_raygen(file, &dir_6_9, k, "6.9", &mut refused);
         attach_model(file, &dir_6_10, "6.10", true, &mut refused);
         attach_quad(file, dir, k, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
@@ -1059,6 +1127,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     wide.heap = file.heap;
                     wide.keep_translation_views = file.keep_translation_views;
                     attach_model(&mut wide, &wide_6_9, "6.9", false, &mut refused);
+                    attach_raygen(&mut wide, &wide_6_9, k, "6.9 wide", &mut refused);
                     attach_model(&mut wide, &wide_6_10, "6.10", true, &mut refused);
                     attach_quad(&mut wide, &wide_dir, k, &mut refused);
                     file.wide = Some(Box::new(wide));
@@ -1069,11 +1138,13 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 }
             }
         }
-        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.10, and quad sub-variants.
+        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.9 SER, SM 6.10, and quad sub-variants.
         if let Some(mut ind) = load_overlay(file, &ind_dir, "indirection", &mut refused) {
+            attach_raygen(&mut ind, &ind_6_9, k, "6.9 indirection", &mut refused);
             attach_model(&mut ind, &ind_6_10, "6.10 indirection", true, &mut refused);
             attach_quad(&mut ind, &ind_dir, k, &mut refused);
             if let Some(w) = ind.wide.as_deref_mut() {
+                attach_raygen(w, &ind_wide_6_9, k, "6.9 indirection wide", &mut refused);
                 attach_model(w, &ind_wide_6_10, "6.10 indirection wide", true, &mut refused);
                 attach_quad(w, &ind_wide_dir, k, &mut refused);
             }
@@ -1299,7 +1370,8 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     }
     let part = c.part(FourCC::DXIL).ok_or("a container without a DXIL part")?;
     let program = DxilProgram::parse(part.data).map_err(|e| format!("its DXIL part does not parse: {e}"))?;
-    if program.kind != kind {
+    let kind_ok = program.kind == kind || (stage == "raygen" && program.kind == ShaderKind::RayGeneration);
+    if !kind_ok {
         return Err(format!("a {:?} program, named {stage}", program.kind));
     }
     if c.part(FourCC::RTS0).is_some() {
@@ -1322,6 +1394,7 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         interface: None,
         wide: None,
         at_6_9: None,
+        raygen_6_9: None,
         at_6_10: None,
         intel: None,
         intel_only: false,
@@ -1335,12 +1408,20 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
     Ok(((hash, stage), file))
 }
 
-/// The resources a container binds by register (`PSV0`: the runtime
-/// info's size and the info, the resource count, the record size, the
-/// records, each starting type, space, lower and upper register, from
-/// version 1 (24-byte records) then the resource kind and flags).
+/// The resources a container binds by register: `PSV0` for single-stage
+/// shaders, or `RDAT` (`ResourceTable`, part type 3) for `lib_6_9` DXR
+/// libraries which omit `PSV0`.
 fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
-    let psv = c.part(FourCC::PSV0).ok_or("no PSV0 part: its bindings cannot be checked")?.data;
+    if let Some(psv) = c.part(FourCC::PSV0) {
+        return psv0_bindings(psv.data);
+    }
+    if let Some(rdat) = c.part(FourCC(*b"RDAT")) {
+        return rdat_bindings(rdat.data);
+    }
+    Err("no PSV0 or RDAT part: its bindings cannot be checked".to_owned())
+}
+
+fn psv0_bindings(psv: &[u8]) -> Result<Vec<Binding>, String> {
     let word = |at: usize| {
         psv.get(at..at + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
@@ -1367,6 +1448,68 @@ fn bindings(c: &Container) -> Result<Vec<Binding>, String> {
             })
         })
         .collect()
+}
+
+/// Extracts resource bindings from a DXIL library's `RDAT` part (`PartType::ResourceTable == 3`),
+/// mapping DXIL `(ResourceClass, ResourceKind, Flags)` records onto [`Binding`].
+fn rdat_bindings(rdat: &[u8]) -> Result<Vec<Binding>, String> {
+    const PART_RESOURCE_TABLE: u32 = 3;
+    const KIND_RAW_BUFFER: u32 = 11;
+    const KIND_STRUCTURED_BUFFER: u32 = 12;
+    const UAV_FLAG_HAS_COUNTER: u32 = 1 << 1;
+
+    let word = |slice: &[u8], at: usize| {
+        slice
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
+            .ok_or_else(|| "an RDAT part cut short".to_owned())
+    };
+    let _version = word(rdat, 0)?;
+    let part_count = word(rdat, 4)? as usize;
+    for i in 0..part_count {
+        let part_off = word(rdat, 8 + i * 4)? as usize;
+        let part_type = word(rdat, part_off)?;
+        let part_size = word(rdat, part_off + 4)? as usize;
+        let body = rdat
+            .get(part_off + 8..part_off + 8 + part_size)
+            .ok_or_else(|| "an RDAT sub-part cut short".to_owned())?;
+        if part_type != PART_RESOURCE_TABLE {
+            continue;
+        }
+        let count = word(body, 0)? as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let stride = word(body, 4)? as usize;
+        if stride < 24 {
+            return Err(format!("RDAT resource records of {stride} bytes"));
+        }
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let at = 8 + k * stride;
+            let res_class = word(body, at)?;
+            let res_kind = word(body, at + 4)?;
+            let space = word(body, at + 12)?;
+            let lower = word(body, at + 16)?;
+            let upper = word(body, at + 20)?;
+            let flags = if stride >= 32 { word(body, at + 28)? } else { 0 };
+            let (kind, structure) = match (res_class, res_kind) {
+                (3, _) => (1, false),
+                (2, _) => (2, false),
+                (0, KIND_STRUCTURE) => (4, true),
+                (0, KIND_RAW_BUFFER) => (4, false),
+                (0, KIND_STRUCTURED_BUFFER) => (5, false),
+                (0, _) => (3, false),
+                (1, KIND_RAW_BUFFER) => (7, false),
+                (1, KIND_STRUCTURED_BUFFER) => (if flags & UAV_FLAG_HAS_COUNTER != 0 { 9 } else { 8 }, false),
+                (1, _) => (6, false),
+                _ => (0, false),
+            };
+            out.push(Binding { kind, space, lower, upper, structure });
+        }
+        return Ok(out);
+    }
+    Ok(Vec::new())
 }
 
 /// Whether the host's root signature declares register `register` of
@@ -1811,6 +1954,308 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// V3-6.1: Validated DXR 1.2 RayGen SER (`lib_6_9`) shader descriptor paired
+/// with a replaced RT compute pass. Built into a [`SerStateObject`] using the
+/// compute pass's existing global root signature and dispatched via `DispatchRays`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct SerRayGen {
+    pub path: &'static Path,
+    pub dxil: &'static [u8],
+    pub threads_per_group: [u32; 3],
+    pub entry_point: &'static str,
+}
+
+/// D3D12 raytracing shader identifier length (`D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES`).
+pub const SER_SHADER_IDENTIFIER_BYTES: u64 = 32;
+/// D3D12 raytracing SBT alignment (`D3D12_RAYTRACING_SHADER_TABLE_BYTE_ALIGNMENT`).
+pub const SER_SBT_ALIGNMENT: u64 = 64;
+/// Payload size in bytes for `LarpSerEmptyPayload` (`shaders/replace/ser_common.hlsli`).
+const SER_MAX_PAYLOAD_BYTES: u32 = 4;
+/// Attribute size in bytes for `BuiltInTriangleIntersectionAttributes` (`float2 barycentrics`).
+const SER_MAX_ATTRIBUTE_BYTES: u32 = 8;
+
+/// Selects the active `lib_6_9` RayGen SER variant for a compute replacement `file`,
+/// matching the active descriptor-heap width (`1M` vs `2M`) and `IndirectionTable` mode.
+fn select_ser_raygen(file: &'static File) -> Option<&'static File> {
+    if !rt_ser_enabled() {
+        return None;
+    }
+    let overlay = if larp_shader::emit::indirection_table_enabled()
+        && let Some(ind) = file.indirection.as_deref()
+    {
+        ind
+    } else {
+        file
+    };
+    let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+        overlay.wide.as_deref()?
+    } else {
+        overlay
+    };
+    base.raygen_6_9.as_deref()
+}
+
+/// V3-6.1: Returns the validated DXR 1.2 RayGen SER (`lib_6_9`) shader for compute
+/// program `hash` if `hostcaps::ser_actually_reorders()` + `LARP_RT_SER` are active
+/// and every `RDAT` resource binding is declared by `host`'s root signature.
+#[allow(dead_code)]
+pub fn ser_raygen(hash: &str, host: &HostShader) -> Option<SerRayGen> {
+    if !rt_ser_enabled()
+        || switched_off()
+        || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none()
+        || skipped_by_filter(hash)
+    {
+        return None;
+    }
+    let replacement_hash = ReplacementHash::parse(hash)?;
+    let parent = files().get(&(replacement_hash, "compute"))?;
+    let rg = select_ser_raygen(parent)?;
+    let undeclared = rg.bindings.iter().find_map(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        (unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))).then_some(b)
+    });
+    if let Some(b) = undeclared {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            file = %rg.path.display(),
+            "DXR 1.2 RayGen SER shader refused: it binds {b}, which the host does not declare ({})",
+            interface(host)
+        );
+        return None;
+    }
+    Some(SerRayGen {
+        path: &rg.path,
+        dxil: &rg.bytes,
+        threads_per_group: [32, 1, 1],
+        entry_point: "main",
+    })
+}
+
+/// Builds a 1-entry RayGen-only `D3D12_DISPATCH_RAYS_DESC` mapping compute dispatch
+/// `(groups_x, groups_y, groups_z)` onto `DispatchRays(groups * threads_per_group)`.
+/// Miss/HitGroup/Callable tables are intentionally zeroed because `dx::HitObject::TraceRay`
+/// resolves intersections inline without invoking hit/miss shaders.
+#[allow(dead_code)]
+pub fn build_dispatch_rays_desc(
+    sbt_gpu_va: u64,
+    groups_x: u32,
+    groups_y: u32,
+    groups_z: u32,
+    threads_per_group: [u32; 3],
+) -> windows::Win32::Graphics::Direct3D12::D3D12_DISPATCH_RAYS_DESC {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DISPATCH_RAYS_DESC, D3D12_GPU_VIRTUAL_ADDRESS_RANGE, D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE,
+    };
+    D3D12_DISPATCH_RAYS_DESC {
+        RayGenerationShaderRecord: D3D12_GPU_VIRTUAL_ADDRESS_RANGE {
+            StartAddress: sbt_gpu_va,
+            SizeInBytes: SER_SHADER_IDENTIFIER_BYTES,
+        },
+        MissShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+        HitGroupTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+        CallableShaderTable: D3D12_GPU_VIRTUAL_ADDRESS_RANGE_AND_STRIDE::default(),
+        Width: groups_x.saturating_mul(threads_per_group[0]),
+        Height: groups_y.saturating_mul(threads_per_group[1]),
+        Depth: groups_z.saturating_mul(threads_per_group[2]),
+    }
+}
+
+/// V3-6.1: Compiled DXR 1.2 RayGen-only `ID3D12StateObject` + 64-byte 1-entry upload SBT.
+/// Shares the compute pipeline's existing global `ID3D12RootSignature` and dispatches
+/// directly via `ID3D12GraphicsCommandList4::SetPipelineState1` + `DispatchRays`.
+#[allow(dead_code)]
+pub struct SerStateObject {
+    state_object: windows::Win32::Graphics::Direct3D12::ID3D12StateObject,
+    _sbt_buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    sbt_gpu_va: u64,
+    threads_per_group: [u32; 3],
+}
+
+#[allow(dead_code)]
+impl SerStateObject {
+    /// Creates a DXR 1.2 RayGen-only `ID3D12StateObject` and populates its 1-entry 64-byte SBT
+    /// from `ID3D12StateObjectProperties::GetShaderIdentifier(L"main")`.
+    pub fn create(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        root_signature: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+        raygen: &SerRayGen,
+    ) -> Result<Self, String> {
+        use std::ffi::c_void;
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::core::{Interface, PCWSTR};
+
+        let device5: ID3D12Device5 =
+            device.cast().map_err(|e| format!("ID3D12Device5 unavailable for DXR 1.2 SER: {e}"))?;
+        let mut wide_name: Vec<u16> = raygen.entry_point.encode_utf16().collect();
+        wide_name.push(0);
+        let export = D3D12_EXPORT_DESC {
+            Name: PCWSTR::from_raw(wide_name.as_ptr()),
+            ExportToRename: PCWSTR::null(),
+            Flags: D3D12_EXPORT_FLAG_NONE,
+        };
+        let dxil_lib = D3D12_DXIL_LIBRARY_DESC {
+            DXILLibrary: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: raygen.dxil.as_ptr().cast::<c_void>(),
+                BytecodeLength: raygen.dxil.len(),
+            },
+            NumExports: 1,
+            pExports: &export,
+        };
+        let shader_cfg = D3D12_RAYTRACING_SHADER_CONFIG {
+            MaxPayloadSizeInBytes: SER_MAX_PAYLOAD_BYTES,
+            MaxAttributeSizeInBytes: SER_MAX_ATTRIBUTE_BYTES,
+        };
+        let pipeline_cfg = D3D12_RAYTRACING_PIPELINE_CONFIG1 {
+            MaxTraceRecursionDepth: 1,
+            Flags: D3D12_RAYTRACING_PIPELINE_FLAG_NONE,
+        };
+        let mut global_rs = D3D12_GLOBAL_ROOT_SIGNATURE {
+            pGlobalRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
+        };
+        let subobjects = [
+            D3D12_STATE_SUBOBJECT {
+                Type: D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY,
+                pDesc: (&raw const dxil_lib).cast::<c_void>(),
+            },
+            D3D12_STATE_SUBOBJECT {
+                Type: D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG,
+                pDesc: (&raw const shader_cfg).cast::<c_void>(),
+            },
+            D3D12_STATE_SUBOBJECT {
+                Type: D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG1,
+                pDesc: (&raw const pipeline_cfg).cast::<c_void>(),
+            },
+            D3D12_STATE_SUBOBJECT {
+                Type: D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE,
+                pDesc: (&raw const global_rs).cast::<c_void>(),
+            },
+        ];
+        let desc = D3D12_STATE_OBJECT_DESC {
+            Type: D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE,
+            NumSubobjects: subobjects.len() as u32,
+            pSubobjects: subobjects.as_ptr(),
+        };
+        // SAFETY: all subobject descriptors and wide_name remain alive for the duration of `CreateStateObject`.
+        let state_res: windows::core::Result<ID3D12StateObject> = unsafe { device5.CreateStateObject(&desc) };
+        // SAFETY: release our cloned `ID3D12RootSignature` reference after `CreateStateObject` finishes.
+        unsafe { ManuallyDrop::drop(&mut global_rs.pGlobalRootSignature) };
+        let state_object =
+            state_res.map_err(|e| format!("CreateStateObject failed for {}: {e}", raygen.path.display()))?;
+
+        let props: ID3D12StateObjectProperties = state_object
+            .cast()
+            .map_err(|e| format!("ID3D12StateObjectProperties query failed: {e}"))?;
+        // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 export name present in `state_object`.
+        let ident_ptr = unsafe { props.GetShaderIdentifier(PCWSTR::from_raw(wide_name.as_ptr())) };
+        if ident_ptr.is_null() {
+            return Err(format!("GetShaderIdentifier({:?}) returned null", raygen.entry_point));
+        }
+
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let buf_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: SER_SBT_ALIGNMENT,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut sbt_buffer: Option<ID3D12Resource> = None;
+        // SAFETY: standard 64-byte upload buffer creation for the 1-entry RayGen SBT.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap_props,
+                D3D12_HEAP_FLAG_NONE,
+                &buf_desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut sbt_buffer,
+            )
+        }
+        .map_err(|e| format!("CreateCommittedResource (SER 1-entry SBT) failed: {e}"))?;
+        let sbt_buffer = sbt_buffer.ok_or_else(|| "SER SBT resource was null".to_owned())?;
+
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        let read_range = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: upload heap buffer is CPU-mappable for 64 bytes; copy 32-byte identifier and zero-pad.
+        unsafe {
+            sbt_buffer
+                .Map(0, Some(&read_range), Some(&mut mapped))
+                .map_err(|e| format!("Map SER SBT failed: {e}"))?;
+            std::ptr::write_bytes(mapped.cast::<u8>(), 0, SER_SBT_ALIGNMENT as usize);
+            std::ptr::copy_nonoverlapping(
+                ident_ptr.cast::<u8>(),
+                mapped.cast::<u8>(),
+                SER_SHADER_IDENTIFIER_BYTES as usize,
+            );
+            sbt_buffer.Unmap(0, None);
+        }
+        // SAFETY: buffer is valid and GPU-mapped.
+        let sbt_gpu_va = unsafe { sbt_buffer.GetGPUVirtualAddress() };
+        Ok(Self {
+            state_object,
+            _sbt_buffer: sbt_buffer,
+            sbt_gpu_va,
+            threads_per_group: raygen.threads_per_group,
+        })
+    }
+
+    /// Underlying DXR state object (`SetPipelineState1`).
+    pub fn state_object(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12StateObject {
+        &self.state_object
+    }
+
+    /// GPU virtual address of the 64-byte aligned 1-entry RayGen SBT.
+    pub fn sbt_gpu_va(&self) -> u64 {
+        self.sbt_gpu_va
+    }
+
+    /// Builds the `D3D12_DISPATCH_RAYS_DESC` for compute group dimensions `(groups_x, groups_y, groups_z)`.
+    pub fn dispatch_rays_desc(
+        &self,
+        groups_x: u32,
+        groups_y: u32,
+        groups_z: u32,
+    ) -> windows::Win32::Graphics::Direct3D12::D3D12_DISPATCH_RAYS_DESC {
+        build_dispatch_rays_desc(self.sbt_gpu_va, groups_x, groups_y, groups_z, self.threads_per_group)
+    }
+
+    /// Binds this DXR 1.2 state object via `SetPipelineState1` and dispatches rays matching
+    /// compute group counts `(groups_x, groups_y, groups_z)` (compute root signature and root
+    /// bindings must already be set on `list`).
+    pub fn dispatch_rays(
+        &self,
+        list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+        groups_x: u32,
+        groups_y: u32,
+        groups_z: u32,
+    ) -> Result<(), String> {
+        use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList4;
+        use windows::core::Interface;
+
+        let list4: ID3D12GraphicsCommandList4 =
+            list.cast().map_err(|e| format!("ID3D12GraphicsCommandList4 unavailable for DispatchRays: {e}"))?;
+        let desc = self.dispatch_rays_desc(groups_x, groups_y, groups_z);
+        // SAFETY: `state_object` and `_sbt_buffer` remain alive while `self` is retained by the pipeline cache.
+        unsafe {
+            list4.SetPipelineState1(&self.state_object);
+            list4.DispatchRays(&desc);
+        }
+        Ok(())
+    }
 }
 
 // Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
@@ -2329,5 +2774,79 @@ mod tests {
         let cls_h = ReplacementHash::parse("2620618869072a85").unwrap();
         let cls = loaded.get(&(cls_h, "compute")).expect("missing W9B-5 2620618869072a85");
         assert!(cls.indirection.is_some(), "2620618869072a85 missing indirection variant");
+        if dir.join(AT_6_9).is_dir() {
+            for ser in [
+                "645f920002a6a43f",
+                "47c46db387f30d7e",
+                "51ada146938b49a2",
+                "02737aba304c298a",
+                "32ed072b9f845048",
+            ] {
+                let h = ReplacementHash::parse(ser).unwrap();
+                let f = loaded.get(&(h, "compute")).unwrap_or_else(|| panic!("missing compute parent {ser}"));
+                assert!(f.raygen_6_9.is_some(), "SER shader {ser} missing 6_9/{ser}.raygen.dxil");
+                assert!(
+                    f.wide.as_deref().and_then(|w| w.raygen_6_9.as_deref()).is_some(),
+                    "SER shader {ser} missing heap-2097152/6_9/{ser}.raygen.dxil"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dxr12_ser_policy_rdat_bindings_and_dispatch_rays_desc() {
+        // Strict hardware + env gating: never active unless BOTH DXR 1.2 SER AND ser_actually_reorders().
+        assert!(!rt_ser_policy_for(None, false, false));
+        assert!(!rt_ser_policy_for(None, true, false));
+        assert!(!rt_ser_policy_for(Some("1"), true, false));
+        assert!(!rt_ser_policy_for(Some("on"), false, true));
+        assert!(rt_ser_policy_for(None, true, true));
+        assert!(rt_ser_policy_for(Some("auto"), true, true));
+        assert!(rt_ser_policy_for(Some("1"), true, true));
+        assert!(!rt_ser_policy_for(Some("0"), true, true));
+        assert!(!rt_ser_policy_for(Some("off"), true, true));
+
+        // RayGen filename key parsing.
+        let (h, stage, kind) = key("645f920002a6a43f.raygen.dxil", ".dxil").expect("raygen key");
+        assert_eq!(h.to_string(), "645f920002a6a43f");
+        assert_eq!(stage, "raygen");
+        assert_eq!(kind, ShaderKind::Library);
+
+        // 1-entry SBT DispatchRays mapping from compute groups -> (gx * 32, gy, gz).
+        let desc = build_dispatch_rays_desc(0x1000_0040, 120, 68, 1, [32, 1, 1]);
+        assert_eq!(desc.RayGenerationShaderRecord.StartAddress, 0x1000_0040);
+        assert_eq!(desc.RayGenerationShaderRecord.SizeInBytes, SER_SHADER_IDENTIFIER_BYTES);
+        assert_eq!(desc.MissShaderTable.StartAddress, 0);
+        assert_eq!(desc.HitGroupTable.StartAddress, 0);
+        assert_eq!(desc.CallableShaderTable.StartAddress, 0);
+        assert_eq!((desc.Width, desc.Height, desc.Depth), (3840, 68, 1));
+
+        // Synthetic RDAT ResourceTable (part type 3, 3 records: CBV b0 s0, Raw SRV t252 s1, RTAS t248 s1).
+        let mut body = Vec::<u8>::new();
+        body.extend_from_slice(&3u32.to_le_bytes()); // count
+        body.extend_from_slice(&32u32.to_le_bytes()); // stride
+        for words in [
+            [2u32, 13, 0, 0, 0, 0, 1, 0],     // b0 space0 CBV
+            [0u32, 11, 0, 1, 252, 252, 5, 0], // t252 space1 RawBuffer SRV
+            [0u32, 16, 1, 1, 248, 248, 9, 0], // t248 space1 RTAccelerationStructure
+        ] {
+            for w in words {
+                body.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let mut rdat = Vec::<u8>::new();
+        rdat.extend_from_slice(&0x10u32.to_le_bytes()); // version
+        rdat.extend_from_slice(&1u32.to_le_bytes()); // part_count
+        rdat.extend_from_slice(&12u32.to_le_bytes()); // part_offsets[0]
+        rdat.extend_from_slice(&3u32.to_le_bytes()); // ResourceTable
+        rdat.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        rdat.extend_from_slice(&body);
+
+        let parsed = rdat_bindings(&rdat).expect("parse synthetic RDAT");
+        assert_eq!(parsed.len(), 3);
+        assert_eq!((parsed[0].kind, parsed[0].space, parsed[0].lower, parsed[0].structure), (2, 0, 0, false));
+        assert_eq!((parsed[1].kind, parsed[1].space, parsed[1].lower, parsed[1].structure), (4, 1, 252, false));
+        assert_eq!((parsed[2].kind, parsed[2].space, parsed[2].lower, parsed[2].structure), (4, 1, 248, true));
+        assert!(rdat_bindings(&[0u8; 4]).is_err());
     }
 }

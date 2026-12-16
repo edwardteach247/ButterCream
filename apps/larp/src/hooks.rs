@@ -1633,6 +1633,21 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
 /// `frame_post_frame_token` as it was.
 static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
+/// Lock-free monotonic frame timestamp for `larp_hle::mips::level_pace::frame` (`W9C-8`).
+static PACE_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static PACE_LAST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_level_pace_frame() {
+    let now = std::time::Instant::now();
+    let origin = *PACE_ORIGIN.get_or_init(|| now);
+    let now_ns = now.saturating_duration_since(origin).as_nanos() as u64;
+    let prev = PACE_LAST_NS.swap(now_ns.max(1), Ordering::Relaxed);
+    if prev != 0 {
+        let dt = std::time::Duration::from_nanos(now_ns.saturating_sub(prev));
+        larp_hle::mips::level_pace::frame(now, dt);
+    }
+}
+
 /// In place of `frame_post_frame_token(token)`, which the render thread
 /// calls as it begins a frame: the frame takes its number
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
@@ -1641,6 +1656,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    record_level_pace_frame();
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
@@ -2844,6 +2860,7 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { larp_hle::settings::asking(manager) };
+    crate::rr_reflections::frame();
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
     original(manager)
@@ -3222,10 +3239,10 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// among them the frame-rate cap of `LARP_FRAME_RATE`) reach the title
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
-pub fn settings(blake3_hex: &str, base: usize) {
+pub fn settings(blake3_hex: &str, base: usize) -> bool {
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
-        return;
+        return false;
     };
     let f = &m.apply;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
@@ -3236,7 +3253,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
         Err(e) => {
             tracing::warn!("settings: frame_settings_mgr_apply at title+{:#x} not placed: {e}; the title's settings are not changed", f.rva);
-            return;
+            return false;
         }
     }
     let f = &m.needs_update;
@@ -3265,6 +3282,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         }
     }
     larp_hle::settings::hooked(m, live);
+    live
 }
 
 /// Installs the title's native first-person view hooks (`view_state::Update`
@@ -3278,6 +3296,115 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     };
     // SAFETY: mapped title image for this exact BLAKE3 hash; no title thread runs yet.
     unsafe { larp_hle::firstperson::install_view_state(base, p) };
+}
+
+/// `tex_mip_request_eligible_q` as it was (shared between Release `W9C-8`
+/// `level_pace` and diagnostics `mip_counts` so the function is detoured once).
+static MIP_ELIGIBLE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "diagnostics")]
+static MIP_COUNTS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Retail 1.0.2.1 mip job byte layout (`46-ravana db8b66a5`): `entries` at +0x70,
+/// `fresh_loads` at +0x90, checked bytes `0x94`.
+const MIP_JOB_ENTRIES_OFF: usize = 0x70;
+const MIP_JOB_FRESH_OFF: usize = 0x90;
+const MIP_JOB_BYTES: usize = 0x94;
+const MIP_LIMIT_UNSCALED: u32 = 1 << 16;
+
+/// Maps a job's live count `count` under active `quarters` (`1..=4`, from
+/// `larp_hle::mips::level_pace::quarters`) so the title's `count >= L` check
+/// refuses at the exact paced limit `larp_hle::mips::level_pace::scaled(L, quarters)`:
+/// `floor(4 * count / quarters) >= L` iff `count >= ceil(L * quarters / 4)`.
+/// Loading-screen limits (`>= 65,536`) are left untouched.
+#[inline]
+fn paced_job_count(count: u32, quarters: u32) -> u32 {
+    let q = quarters.clamp(larp_hle::mips::level_pace::MIN, larp_hle::mips::level_pace::FULL);
+    if q >= larp_hle::mips::level_pace::FULL || count == 0 || count >= MIP_LIMIT_UNSCALED {
+        return count;
+    }
+    (count.saturating_mul(larp_hle::mips::level_pace::FULL)) / q
+}
+
+/// Copies the title's mip job and scales its `entries` and `fresh` counts for
+/// `tex_mip_request_eligible_q` when `level_pace::quarters() < FULL`.
+///
+/// # Safety
+/// `job` must point to at least `MIP_JOB_BYTES` readable bytes of the title's job struct.
+unsafe fn build_paced_job(job: usize, quarters: u32) -> [u8; MIP_JOB_BYTES] {
+    let mut copy = [0u8; MIP_JOB_BYTES];
+    // SAFETY: caller passes a valid live title mip job pointer.
+    unsafe { std::ptr::copy_nonoverlapping(job as *const u8, copy.as_mut_ptr(), MIP_JOB_BYTES) };
+    for off in [MIP_JOB_ENTRIES_OFF, MIP_JOB_FRESH_OFF] {
+        let count = u32::from_le_bytes(copy[off..off + 4].try_into().expect("4 bytes"));
+        // Also ensure a single-entry budget at minimum pace still honours `scaled_now(1) == 1`.
+        let scaled = if larp_hle::mips::level_pace::scaled_now(1) == 0 {
+            count
+        } else {
+            paced_job_count(count, quarters)
+        };
+        copy[off..off + 4].copy_from_slice(&scaled.to_le_bytes());
+    }
+    copy
+}
+
+/// In place of `tex_mip_request_eligible_q(class, slot, job, target, force)`:
+/// scales the job's counts on a stack copy while `RAVANA_LEVEL_PACE` is throttled
+/// (`W9C-8`), leaving the title's job memory untouched; reports diagnostics counts
+/// when `mip_counts` is active.
+extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
+    // SAFETY: `MIP_ELIGIBLE` holds the verified trampoline to the original function.
+    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(MIP_ELIGIBLE.load(Ordering::Acquire)) };
+    let quarters = larp_hle::mips::level_pace::quarters();
+    let result = if force == 0
+        && job != 0
+        && quarters < larp_hle::mips::level_pace::FULL
+    {
+        // SAFETY: live title mip job passed to `tex_mip_request_eligible_q`.
+        let copy = unsafe { build_paced_job(job as usize, quarters) };
+        original(class, slot, copy.as_ptr() as u64, target, force)
+    } else {
+        original(class, slot, job, target, force)
+    };
+    #[cfg(feature = "diagnostics")]
+    if MIP_COUNTS_ACTIVE.load(Ordering::Acquire) {
+        larp_hle::texevents::mips::eligible(
+            class as u32,
+            slot as u16,
+            job as usize,
+            target as u8,
+            force as u8 != 0,
+            result as u8 != 0,
+        );
+    }
+    result
+}
+
+/// Installs `RAVANA_LEVEL_PACE` (`W9C-8`) on `tex_mip_request_eligible_q` for
+/// known builds (default ON; `RAVANA_LEVEL_PACE=0` leaves limits untouched).
+pub fn mip_level_pace(blake3_hex: &str, base: usize) {
+    larp_hle::mips::level_pace::start();
+    if !larp_hle::mips::level_pace::enabled() {
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        return;
+    };
+    if MIP_ELIGIBLE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let f = &m.eligible;
+    // SAFETY: verified build table at `base`; no title threads running yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, mip_eligible as *const () as usize, &MIP_ELIGIBLE) } {
+        Ok(()) => tracing::info!(
+            "hook: tex_mip_request_eligible_q at title+{:#x} (RAVANA_LEVEL_PACE)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: tex_mip_request_eligible_q at title+{:#x} not placed: {e} (RAVANA_LEVEL_PACE)",
+            f.rva
+        ),
+    }
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts
@@ -3308,25 +3435,6 @@ extern "system" fn mip_add_entry(job: u64, texinfo: u64, target: u64, prio: u64)
     let outcome = original(job, texinfo, target, prio);
     mips::asked(texinfo as usize, target as u8, queued, outcome as u32);
     outcome
-}
-
-/// In place of `tex_mip_request_eligible_q(class, slot, job, target,
-/// force)`: the fifth argument is on the stack and is passed on there;
-/// the result is al.
-#[cfg(feature = "diagnostics")]
-extern "system" fn mip_eligible(class: u64, slot: u64, job: u64, target: u64, force: u64) -> u64 {
-    // SAFETY: the function as it was (`mip_counts`).
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { mip_original(1) };
-    let result = original(class, slot, job, target, force);
-    larp_hle::texevents::mips::eligible(
-        class as u32,
-        slot as u16,
-        job as usize,
-        target as u8,
-        force as u8 != 0,
-        result as u8 != 0,
-    );
-    result
 }
 
 /// In place of `tex_stream_budget_lower_caps(&saved, shortfall, lo, hi)`.
@@ -3419,6 +3527,7 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         mip_bias: base + m.mip_bias,
         motion: base + m.motion,
     });
+    MIP_COUNTS_ACTIVE.store(true, Ordering::Release);
     let detours: [(&str, &larp_game::hooks::Function, usize); 7] = [
         ("tex_mip_job_add_entry_q", &m.add_entry, mip_add_entry as *const () as usize),
         ("tex_mip_request_eligible_q", &m.eligible, mip_eligible as *const () as usize),
@@ -3429,9 +3538,17 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
         ("tex_stream_owner_set_band", &m.set_band, mip_set_band as *const () as usize),
     ];
     for (i, (name, f, hook)) in detours.into_iter().enumerate() {
+        let slot = if i == 1 {
+            if MIP_ELIGIBLE.load(Ordering::Acquire) != 0 {
+                continue;
+            }
+            &MIP_ELIGIBLE
+        } else {
+            &MIP_COUNTS[i]
+        };
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
@@ -3938,5 +4055,28 @@ mod fence_wait_tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn level_pace_job_count_matches_scaled_limit_exactly() {
+        use super::{MIP_JOB_BYTES, MIP_JOB_ENTRIES_OFF, MIP_JOB_FRESH_OFF, build_paced_job, paced_job_count};
+        use larp_hle::mips::level_pace;
+
+        for q in level_pace::MIN..=level_pace::FULL {
+            for limit in [1u32, 2, 3, 4, 5, 8, 10, 16, 32, 127, 128, 512, 1536] {
+                let cap = level_pace::scaled(limit as usize, q) as u32;
+                assert!(paced_job_count(cap.saturating_sub(1), q) < limit, "q={q} limit={limit} cap={cap}");
+                assert!(paced_job_count(cap, q) >= limit, "q={q} limit={limit} cap={cap}");
+            }
+        }
+        let mut job = [0xA5u8; MIP_JOB_BYTES];
+        job[MIP_JOB_ENTRIES_OFF..MIP_JOB_ENTRIES_OFF + 4].copy_from_slice(&10u32.to_le_bytes());
+        job[MIP_JOB_FRESH_OFF..MIP_JOB_FRESH_OFF + 4].copy_from_slice(&4u32.to_le_bytes());
+        let orig = job;
+        // SAFETY: `job` is a valid 0x94-byte test buffer.
+        let copy = unsafe { build_paced_job(job.as_ptr() as usize, 2) };
+        assert_eq!(job, orig, "original title job memory must remain untouched");
+        assert_eq!(u32::from_le_bytes(copy[MIP_JOB_ENTRIES_OFF..MIP_JOB_ENTRIES_OFF + 4].try_into().unwrap()), 20);
+        assert_eq!(u32::from_le_bytes(copy[MIP_JOB_FRESH_OFF..MIP_JOB_FRESH_OFF + 4].try_into().unwrap()), 8);
     }
 }

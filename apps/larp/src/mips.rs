@@ -1,3 +1,4 @@
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 //! Mip streaming's functions that name memory, replaced whole.
 //!
 //! The title kept the address of a range of its memory where a texture's
@@ -1681,13 +1682,21 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
             let mut desc = Block::<56>::new();
             t.d3d_desc(&mut desc, tex + 0x38, bind);
             let (rows, words) = row_dimensions(get::<u16>(tex + 0x38));
-            Some(layer::hand_out_loaded(&layer::Loaded {
+            let handle = layer::hand_out_loaded(&layer::Loaded {
                 texture: tex,
                 desc: std::array::from_fn(|i| desc.get32(4 * i)),
                 memory: memory as usize,
                 size: u64::from(size),
                 row_prefix_len: (rows * words * 4) as usize,
-            }))
+            });
+            // `LARP_RAMP_KEEP` (Larp-Lite `bf51c70f`): detile level 0 for the
+            // colour ramp sampler (`ramp_address`) at placement to avoid a card readback.
+            if layer::rampkeep::mode() != layer::rampkeep::OFF && size != 0 {
+                // SAFETY: `memory` holds `size` bytes of the placed texture chunk.
+                let placed = std::slice::from_raw_parts(memory as *const u8, size as usize);
+                layer::keep_ramp(handle, get::<u8>(tex + 0x3F), placed);
+            }
+            Some(handle)
         };
         // placement {0, 0, memory, count * stride}, dword +32 and byte +36 0.
         let mut placement = Block::<48>::new();
@@ -1738,6 +1747,9 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         if write_view(srv as u64, texture, params.at() as u64) as u8 == 0 {
             unreached(0x1_4032_5233, "desc_write_texture_srv failed for a loaded texture");
         }
+    }
+    if layer::viewkeep::mode() != layer::viewkeep::OFF {
+        views_ahead(t);
     }
     texture
 }
@@ -2061,6 +2073,98 @@ pub unsafe fn plain_layout(block: usize) -> usize {
     Box::leak(Box::new(layout)) as *mut PlainLayout as usize
 }
 
+/// The views [`views_ahead`] has still to look for, a bit each.
+static VIEWS_LEFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// `LARP_VIEW_KEEP` (`layer::viewkeep`, Larp-Lite `bf51c70f`), after each loaded
+/// texture's place: once a global that a CPU sampler view is filled from names a
+/// loaded texture, and the view is not filled yet, its level 0 is read back by a
+/// thread of the layer's, once per view.
+fn views_ahead(t: &At) {
+    use larp_game::mips::ViewTexture;
+    use layer::viewkeep::{self as vk, Ev};
+    if VIEWS_LEFT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut left = 0u32;
+    for (index, f) in t.m.fills.iter().enumerate() {
+        let ViewTexture::Global(global) = f.texture else { continue };
+        let bit = 1u32 << index;
+        if VIEWS_LEFT.load(Ordering::Relaxed) & bit == 0 {
+            continue;
+        }
+        left |= bit;
+        // SAFETY: the title's view, global and texture, as `fill` reads them.
+        let (handle, size) = unsafe {
+            if get::<u64>(t.g(f.view) + 8) != 0 {
+                VIEWS_LEFT.fetch_and(!bit, Ordering::Relaxed);
+                continue;
+            }
+            let texture = get::<usize>(t.g(global));
+            let Some(handle) = loaded_handle(texture) else { continue };
+            (handle, t.call1(t.m.calls.plain_size, (texture + 0x38) as u64) & 0xFFFF_FFFF)
+        };
+        if VIEWS_LEFT.fetch_and(!bit, Ordering::Relaxed) & bit == 0 {
+            continue;
+        }
+        if size > vk::ONE {
+            vk::count(Ev::Large, 1);
+            continue;
+        }
+        let spawned = std::thread::Builder::new().name("larp-view-ahead".into()).spawn(move || {
+            match layer::level_image(handle, 0) {
+                Some(image) => {
+                    vk::count(Ev::Ahead, 1);
+                    vk::count(Ev::AheadBytes, image.bytes.len() as u64);
+                    vk::STORE.put(index, handle, image);
+                }
+                None => vk::count(Ev::Failed, 1),
+            }
+        });
+        if spawned.is_err() {
+            vk::count(Ev::Failed, 1);
+        }
+    }
+    // Views named by title getters are never read ahead.
+    VIEWS_LEFT.fetch_and(left, Ordering::Relaxed);
+}
+
+/// The image for the fill of view `index` from loaded `handle`, with
+/// `LARP_VIEW_KEEP` at `mode`; `read` is the fill's own read-back.
+fn view_image(
+    mode: u8,
+    store: &layer::viewkeep::Store,
+    index: usize,
+    handle: u64,
+    read: impl FnOnce() -> Option<layer::CpuImage>,
+) -> Option<layer::CpuImage> {
+    use layer::viewkeep::{self as vk, Ev};
+    if mode == vk::OFF {
+        return read();
+    }
+    vk::count(Ev::Fills, 1);
+    // An object made at the handle may have changed the texels.
+    let Some(ahead) = store.take(index, handle).filter(|_| !layer::had_object(handle)) else {
+        vk::count(Ev::Nothing, 1);
+        return read();
+    };
+    if mode == vk::FIRST {
+        vk::count(Ev::Served, 1);
+        return Some(ahead);
+    }
+    let image = read()?;
+    let same = layer::rampkeep::same(&ahead, &image);
+    vk::count(if same { Ev::Same } else { Ev::Different }, 1);
+    if !same {
+        tracing::error!(
+            "view keep (LARP_VIEW_KEEP=verify): view {index}, loaded handle {handle:#x}: the image read ahead is not \
+             the fill's, first difference at {:?}; the fill's is used",
+            ahead.bytes.iter().zip(image.bytes.iter()).position(|(a, b)| a != b)
+        );
+    }
+    Some(image)
+}
+
 /// The plain images given to the views, keyed by view address so re-filling a
 /// view after the title's teardown clears it replaces the prior allocation
 /// instead of leaking unbounded `Box<[u8]>` buffers (Wave B.5 / Wall V2-22).
@@ -2123,7 +2227,7 @@ fn fill(index: usize) {
         let title_layout = get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
         let size = u64::from(high) << 32 | u64::from(width);
         let (layout, texels) = match loaded_handle(texture) {
-            Some(handle) => loaded_view(view, texture, handle, title_layout, function),
+            Some(handle) => loaded_view(index, view, texture, handle, title_layout, function),
             None => (title_layout, t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20))),
         };
         put::<usize>(view + 24, layout);
@@ -2139,7 +2243,14 @@ fn fill(index: usize) {
 ///
 /// # Safety
 /// The title's texture and its layout object (or 0).
-unsafe fn loaded_view(view: usize, texture: usize, handle: u64, title_layout: usize, function: u64) -> (usize, u64) {
+unsafe fn loaded_view(
+    index: usize,
+    view: usize,
+    texture: usize,
+    handle: u64,
+    title_layout: usize,
+    function: u64,
+) -> (usize, u64) {
     // SAFETY: by the caller.
     unsafe {
         let level = if title_layout != 0 {
@@ -2169,7 +2280,13 @@ unsafe fn loaded_view(view: usize, texture: usize, handle: u64, title_layout: us
                 )
             });
         }
-        let Some(image) = layer::level_image(handle, level) else {
+        let read = || layer::level_image(handle, level);
+        let keep = if level == 0 && matches!(at().m.fills[index].texture, larp_game::mips::ViewTexture::Global(_)) {
+            layer::viewkeep::mode()
+        } else {
+            layer::viewkeep::OFF
+        };
+        let Some(image) = view_image(keep, &layer::viewkeep::STORE, index, handle, read) else {
             unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
         };
         let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
@@ -2215,10 +2332,16 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
         return unsafe { t.call2(t.m.calls.cpu_address_of, memory, resource) };
     }
     if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
-        return image.as_ptr() as u64;
+        // Empty sentinel: a format the sampler refuses (`LARP_RAMP_KEEP=first`).
+        return if image.is_empty() { 0 } else { image.as_ptr() as u64 };
     }
-    let Some(image) = layer::level_image(handle, 0) else {
+    let read = || layer::level_image(handle, 0);
+    let Some(image) = ramp_image(layer::rampkeep::mode(), handle, read) else {
         warn(Warn::RampTexture, || format!("the colour ramp's texture at handle {handle:#x} has no plain image: not sampled"));
+        return 0;
+    };
+    let Some(image) = image else {
+        RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).entry(handle).or_default();
         return 0;
     };
     // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
@@ -2229,6 +2352,50 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
     images.entry(handle).or_insert(plain).as_ptr() as u64
+}
+
+/// The image for the colour ramp's first ask for loaded `handle`, with
+/// `LARP_RAMP_KEEP` at `mode`; `read` is the layer's read-back. `None`: there
+/// is none. `Some(None)`: the sampler refuses the texture's format whatever its
+/// address (0x14077A770), so it is told there is none, with no read.
+fn ramp_image(mode: u8, handle: u64, read: impl FnOnce() -> Option<layer::CpuImage>) -> Option<Option<layer::CpuImage>> {
+    use layer::rampkeep::{self as rk, Answer, Ev};
+    if mode == rk::OFF {
+        return read().map(Some);
+    }
+    rk::count(Ev::Asked, 1);
+    let kept = match layer::kept_ramp(handle) {
+        Answer::Nothing => {
+            rk::count(Ev::Nothing, 1);
+            return read().map(Some);
+        }
+        Answer::OtherFormat => {
+            rk::count(Ev::OtherFormat, 1);
+            return if mode == rk::FIRST { Some(None) } else { read().map(Some) };
+        }
+        Answer::Image(kept) => kept,
+    };
+    if mode == rk::FIRST {
+        rk::count(Ev::Served, 1);
+        return Some(Some(kept));
+    }
+    let image = read()?;
+    let same = rk::same(&kept, &image);
+    rk::count(if same { Ev::Same } else { Ev::Different }, 1);
+    if !same {
+        tracing::error!(
+            "ramp keep (LARP_RAMP_KEEP=verify): loaded handle {handle:#x}: the kept image is not the read-back's: \
+             {}x{} rows of {} kept, {}x{} rows of {} read, first difference at {:?}; the read-back is used",
+            kept.width,
+            kept.height,
+            kept.row_bytes,
+            image.width,
+            image.height,
+            image.row_bytes,
+            kept.bytes.iter().zip(image.bytes.iter()).position(|(a, b)| a != b)
+        );
+    }
+    Some(Some(image))
 }
 
 /// At the call of `tex_xg_layout_create_q(description block)` in
@@ -2753,5 +2920,108 @@ mod row_tests {
         let recovered = rows_memory(handle, 32);
         layer::field_names(handle, false);
         assert_eq!(&*recovered, bytes.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod ramp_tests {
+    use super::*;
+    use layer::rampkeep as rk;
+
+    #[test]
+    fn a_view_takes_the_image_read_ahead_and_reads_with_none() {
+        use layer::viewkeep as vk;
+        let image = |b: u8| layer::CpuImage {
+            bytes: vec![b; 4].into(),
+            width: 1,
+            height: 1,
+            depth: 1,
+            row_bytes: 4,
+            rows: 1,
+        };
+        let store = vk::Store::new();
+        store.put(4, 9, image(1));
+        let got = view_image(vk::FIRST, &store, 4, 9, || panic!("no read-back")).unwrap();
+        assert_eq!(&*got.bytes, &[1; 4]);
+        let got = view_image(vk::FIRST, &store, 4, 9, || Some(image(2))).unwrap();
+        assert_eq!(&*got.bytes, &[2; 4], "nothing read ahead: its own read");
+        store.put(4, 9, image(3));
+        let got = view_image(vk::VERIFY, &store, 4, 9, || Some(image(4))).unwrap();
+        assert_eq!(&*got.bytes, &[4; 4], "verify uses the fill's read");
+        store.put(4, 9, image(5));
+        assert_eq!(&*view_image(vk::OFF, &store, 4, 9, || Some(image(6))).unwrap().bytes, &[6; 4]);
+    }
+
+    fn loaded(tag: u8) -> (u64, Vec<u8>, Vec<u8>) {
+        let (w, h) = (8u32, 4u32);
+        let mut desc = [0u32; 14];
+        (desc[0], desc[4], desc[6], desc[7], desc[8], desc[9], desc[11]) = (3, w, h, 0x1_0001, 28, 1, 1);
+        let mut placed = vec![0xEEu8; 256 * h as usize];
+        let mut plain = Vec::new();
+        for y in 0..h as usize {
+            for x in 0..4 * w as usize {
+                let b = tag ^ (32 * y + x) as u8;
+                placed[256 * y + x] = b;
+                plain.push(b);
+            }
+        }
+        let handle = layer::hand_out_loaded(&layer::Loaded {
+            texture: 0,
+            desc,
+            memory: placed.as_ptr() as usize,
+            size: placed.len() as u64,
+            row_prefix_len: 0,
+        });
+        layer::field_names(handle, true);
+        (handle, placed, plain)
+    }
+
+    #[test]
+    fn the_kept_image_is_given_with_no_read_until_the_handle_goes() {
+        let (handle, mut placed, plain) = loaded(0);
+        layer::keep_ramp_in(rk::FIRST, handle, rk::FORMAT, &placed);
+        placed.fill(0);
+        let image = ramp_image(rk::FIRST, handle, || panic!("no read-back")).flatten().expect("kept");
+        assert_eq!((image.width, image.height, image.row_bytes), (8, 4, 32));
+        assert_eq!(&*image.bytes, plain.as_slice());
+        layer::field_names(handle, false);
+        assert!(matches!(layer::kept_ramp(handle), rk::Answer::Nothing));
+        let (next, _placed, _) = loaded(7);
+        assert!(ramp_image(rk::FIRST, next, || None).is_none(), "nothing kept for it: the read-back's answer");
+        layer::field_names(next, false);
+    }
+
+    #[test]
+    fn verify_reads_and_uses_the_read_back() {
+        let (handle, placed, plain) = loaded(0);
+        layer::keep_ramp_in(rk::VERIFY, handle, rk::FORMAT, &placed);
+        let mut other = match layer::kept_ramp(handle) {
+            rk::Answer::Image(i) => i,
+            _ => panic!("kept"),
+        };
+        let mut bytes = plain.clone();
+        bytes[5] ^= 1;
+        other.bytes = bytes.clone().into();
+        let used = ramp_image(rk::VERIFY, handle, || Some(other)).flatten().unwrap();
+        assert_eq!(&*used.bytes, bytes.as_slice());
+        layer::field_names(handle, false);
+    }
+
+    #[test]
+    fn another_format_is_answered_with_no_read_in_first_only() {
+        let (handle, placed, _) = loaded(0);
+        layer::keep_ramp_in(rk::FIRST, handle, 77, &placed);
+        assert!(ramp_image(rk::FIRST, handle, || panic!("no read-back")).is_some_and(|i| i.is_none()));
+        assert!(ramp_image(rk::VERIFY, handle, || None).is_none(), "read as today");
+        assert!(ramp_image(rk::OFF, handle, || None).is_none());
+        layer::field_names(handle, false);
+    }
+
+    #[test]
+    fn off_keeps_nothing() {
+        let (handle, placed, _) = loaded(0);
+        layer::keep_ramp_in(rk::OFF, handle, rk::FORMAT, &placed);
+        assert!(matches!(layer::kept_ramp(handle), rk::Answer::Nothing));
+        layer::field_names(handle, false);
     }
 }

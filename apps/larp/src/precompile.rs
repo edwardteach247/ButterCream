@@ -506,3 +506,158 @@ mod tests {
         assert_eq!(translate_threads(32, Some(64)), 32);
     }
 }
+
+/// Driver-blobs pre-warm state ledger & ordering helpers (`W9C+-2` / `26-mandy 532e68d6c`).
+///
+/// Tracks `warm-driver-blobs.txt` completion marks per `(exe, driver blobs folder)`,
+/// abandons a mark after two non-interrupt failures, and orders kept blobs as
+/// `early -> slow (longest first) -> rest`, skipping `warm-bad.txt` exclusions.
+/// Ready to bridge with `larp_gpu::pipeline::blobs::{warm_driver_blobs_mode, warm_driver_blobs_mark}`
+/// once re-exported through `larp-hle`.
+#[allow(dead_code)]
+pub(crate) mod driver_blobs {
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    pub(crate) const MARK_FILE: &str = "warm-driver-blobs.txt";
+    const INTERRUPT_STATUS: &str = "0xc000013a";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Scope {
+        Listed,
+        All,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Due {
+        Due,
+        Done(&'static str),
+        GaveUp,
+    }
+
+    /// Reads `(canonical_lowercase_path, len, mtime_secs)` for `exe` to feed into
+    /// `blobs::warm_driver_blobs_mark`.
+    pub(crate) fn exe_identity(exe: &Path) -> Option<(PathBuf, u64, u64)> {
+        let meta = std::fs::metadata(exe).ok()?;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let norm = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        Some((PathBuf::from(norm.to_string_lossy().to_ascii_lowercase()), meta.len(), mtime))
+    }
+
+    /// Evaluates whether the driver-blobs warm step is due for `mark` under `scope`
+    /// given the contents of `warm-driver-blobs.txt`.
+    pub(crate) fn due(text: &str, mark: &str, scope: Scope) -> Due {
+        let mut failures = 0u32;
+        let mut done: Option<&'static str> = None;
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or_default().trim();
+            let Some((line_mark, rest)) = line.split_once(char::is_whitespace) else {
+                continue;
+            };
+            if line_mark != mark {
+                continue;
+            }
+            let rest = rest.trim();
+            if rest == "all" {
+                done = Some("all");
+            } else if rest == "early" && done.is_none() {
+                done = Some("early");
+            } else if rest.starts_with("failed") && !rest.contains(INTERRUPT_STATUS) {
+                failures = failures.saturating_add(1);
+            }
+        }
+        match (done, scope) {
+            (Some("all"), _) => Due::Done("all"),
+            (Some("early"), Scope::Listed) => Due::Done("early"),
+            _ if failures >= 2 => Due::GaveUp,
+            _ => Due::Due,
+        }
+    }
+
+    /// Orders pipeline book indices as: early (longest slow time first, then key),
+    /// slow (longest first, then key), then optionally the remaining entries (`all`),
+    /// skipping excluded/suspect keys and deduplicating duplicate keys.
+    pub(crate) fn order(
+        keys: &[String],
+        early: &HashSet<&str>,
+        slow: &HashMap<&str, f64>,
+        excluded: &HashSet<&str>,
+        suspect: &HashSet<&str>,
+        all: bool,
+    ) -> (Vec<usize>, [usize; 3]) {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut e_list: Vec<usize> = Vec::new();
+        let mut s_list: Vec<usize> = Vec::new();
+        let mut r_list: Vec<usize> = Vec::new();
+        for (idx, key) in keys.iter().enumerate() {
+            let k = key.as_str();
+            if excluded.contains(k) || suspect.contains(k) || !seen.insert(k) {
+                continue;
+            }
+            if early.contains(k) {
+                e_list.push(idx);
+            } else if slow.contains_key(k) {
+                s_list.push(idx);
+            } else if all {
+                r_list.push(idx);
+            }
+        }
+        let sort_bucket = |bucket: &mut Vec<usize>| {
+            bucket.sort_by(|&a, &b| {
+                let ta = slow.get(keys[a].as_str()).copied().unwrap_or(0.0);
+                let tb = slow.get(keys[b].as_str()).copied().unwrap_or(0.0);
+                tb.total_cmp(&ta).then_with(|| keys[a].cmp(&keys[b]))
+            });
+        };
+        sort_bucket(&mut e_list);
+        sort_bucket(&mut s_list);
+        sort_bucket(&mut r_list);
+        let counts = [e_list.len(), s_list.len(), r_list.len()];
+        let mut out = Vec::with_capacity(e_list.len() + s_list.len() + r_list.len());
+        out.extend(e_list);
+        out.extend(s_list);
+        out.extend(r_list);
+        (out, counts)
+    }
+
+    use std::path::PathBuf;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn driver_blobs_mark_due_and_ordering() {
+            let (a, b) = ("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb");
+            assert_eq!(due("", a, Scope::Listed), Due::Due);
+            assert_eq!(due(&format!("{b} all # other\n"), b, Scope::All), Due::Done("all"));
+            assert_eq!(due(&format!("{a} early\n"), a, Scope::Listed), Due::Done("early"));
+            assert_eq!(due(&format!("{a} early\n"), a, Scope::All), Due::Due);
+            let once = format!("{a} failed exit code: 0xc0000005\n");
+            assert_eq!(due(&once, a, Scope::Listed), Due::Due);
+            assert_eq!(due(&format!("{once}{once}"), a, Scope::Listed), Due::GaveUp);
+            assert_eq!(
+                due(&format!("{once}{a} failed exit code: 0xc000013a\n"), a, Scope::Listed),
+                Due::Due
+            );
+
+            let keys: Vec<String> = ["r2", "s1", "e2", "x", "e1", "s2", "r1", "e3", "q", "e1"]
+                .iter()
+                .map(|k| (*k).to_owned())
+                .collect();
+            let early: HashSet<&str> = ["e1", "e2", "e3", "gone"].into_iter().collect();
+            let slow: HashMap<&str, f64> =
+                [("s1", 1200.0), ("s2", 4000.0), ("e3", 2500.0), ("x", 9000.0), ("q", 1500.0)].into_iter().collect();
+            let out: HashSet<&str> = ["x"].into_iter().collect();
+            let suspect: HashSet<&str> = ["q"].into_iter().collect();
+            let (ord, counts) = order(&keys, &early, &slow, &out, &suspect, false);
+            let named: Vec<&str> = ord.iter().map(|&n| keys[n].as_str()).collect();
+            assert_eq!(named, ["e3", "e1", "e2", "s2", "s1"]);
+            assert_eq!(counts, [3, 2, 0]);
+        }
+    }
+}
