@@ -64,6 +64,14 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+        // Title static TLS slot index exports for native script hosts (50-larp-nerr / VISE).
+        println!("cargo:rustc-link-arg-bins=/EXPORT:NerrTitleTlsIndex");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:LarpTitleTlsIndex");
+        // C ABI texture-override plugin surface (`src/texture_api.rs`).
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_api_version");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_list");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_override");
+        println!("cargo:rustc-link-arg-bins=/EXPORT:larp_texture_clear");
         // A `winmm.dll` proxy beside the program is loaded by `mods::load_all`,
         // not while Windows starts the process: mods that read the host's
         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
@@ -77,7 +85,13 @@ fn main() {
 }
 
 /// A replacement's stage names and dxc's target profiles.
-const STAGES: [(&str, &str); 4] = [("compute", "cs_6_6"), ("pixel", "ps_6_6"), ("vertex", "vs_6_6"), ("mesh", "ms_6_6")];
+const STAGES: [(&str, &str); 5] = [
+    ("compute", "cs_6_6"),
+    ("pixel", "ps_6_6"),
+    ("vertex", "vs_6_6"),
+    ("mesh", "ms_6_6"),
+    ("raygen", "lib_6_9"),
+];
 
 /// The target profile of a file named `<16 hex>.<stage>` (without its
 /// extension); `None` for any other name.
@@ -105,24 +119,40 @@ fn newest_include(dir: &Path, newest: &mut Option<SystemTime>) {
     }
 }
 
+/// Installed Windows Kits `x64\dxc.exe` candidates, newest SDK version first
+/// (e.g. `10.0.26100.0` shipping DXC 1.9 for SM 6.9 / DXR 1.2 SER).
+fn windows_kits_dxc_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut found: Vec<PathBuf> = Vec::new();
+        for root in [
+            r"C:\Program Files (x86)\Windows Kits\10\bin",
+            r"C:\Program Files\Windows Kits\10\bin",
+        ] {
+            let kits = Path::new(root);
+            for entry in std::fs::read_dir(kits).into_iter().flatten().flatten() {
+                let exe = entry.path().join("x64").join("dxc.exe");
+                if exe.is_file() {
+                    found.push(exe);
+                }
+            }
+        }
+        found.sort();
+        found.reverse();
+        found
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 fn dxc() -> PathBuf {
     if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
         return named.into();
     }
-    #[cfg(windows)]
-    {
-        let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
-        let mut found: Vec<PathBuf> = std::fs::read_dir(kits)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|version| version.path().join("x64").join("dxc.exe"))
-            .filter(|exe| exe.is_file())
-            .collect();
-        found.sort();
-        if let Some(newest) = found.pop() {
-            return newest;
-        }
+    if let Some(newest) = windows_kits_dxc_candidates().into_iter().next() {
+        return newest;
     }
     "dxc".into()
 }
@@ -148,18 +178,11 @@ fn compile(
     // Skipped for shaders using `min16*` types because DXIL validation forbids
     // `-Gis` alongside min-precision types (`15-larpception 3b956ca`).
     // `-enable-16bit-types` enables native SM 6.2+ `float16_t`/`uint16_t` (`#5475`).
-    command.args([
-        "-nologo",
-        "-T",
-        profile,
-        "-E",
-        "main",
-        "-HV",
-        "2021",
-        "-O3",
-        "-Qstrip_reflect",
-        "-Qstrip_debug",
-    ]);
+    command.args(["-nologo", "-T", profile]);
+    if !profile.starts_with("lib_") {
+        command.args(["-E", "main"]);
+    }
+    command.args(["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug"]);
     command.arg("-I").arg(include_dir);
     if ieee_strict {
         command.arg("-Gis");
@@ -280,14 +303,26 @@ fn uses_resolve_virt_slot(path: &Path, root: &Path, visited: &mut std::collectio
     false
 }
 
-fn supports_cs_6_10(dxc: &Path) -> bool {
-    let probe = std::env::temp_dir().join(format!("larp-probe-610-{}.hlsl", std::process::id()));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompilerTier {
+    Default,
+    Sm6_9,
+    Sm6_10,
+}
+
+fn probe_dxc(dxc: &Path, tag: &str, profile: &str, hlsl: &str) -> bool {
+    let probe = std::env::temp_dir().join(format!("larp-probe-{tag}-{}.hlsl", std::process::id()));
     let out = probe.with_extension("dxil");
-    if std::fs::write(&probe, "[numthreads(1,1,1)] void main() {}\n").is_err() {
+    if std::fs::write(&probe, hlsl).is_err() {
         return false;
     }
-    let ok = Command::new(dxc)
-        .args(["-nologo", "-T", "cs_6_10", "-E", "main", "-HV", "2021"])
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile]);
+    if !profile.starts_with("lib_") {
+        cmd.args(["-E", "main"]);
+    }
+    let ok = cmd
+        .args(["-HV", "2021"])
         .arg(&probe)
         .arg("-Fo")
         .arg(&out)
@@ -298,6 +333,39 @@ fn supports_cs_6_10(dxc: &Path) -> bool {
     ok
 }
 
+fn supports_lib_6_9(dxc: &Path) -> bool {
+    probe_dxc(
+        dxc,
+        "69",
+        "lib_6_9",
+        "[shader(\"raygeneration\")] void main() { dx::HitObject h = dx::HitObject::MakeNop(); dx::MaybeReorderThread(h, 0u, 1u); }\n",
+    )
+}
+
+fn supports_cs_6_10(dxc: &Path) -> bool {
+    probe_dxc(dxc, "610", "cs_6_10", "[numthreads(1,1,1)] void main() {}\n")
+}
+
+/// Auto-discovers a DXC 1.9+ compiler capable of `lib_6_9` DXR 1.2 SER
+/// (`DXC_6_9` env -> primary DXC -> Windows Kits `10.0.26100.0+`).
+fn dxc_6_9(primary: &Path) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("DXC_6_9")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        return supports_lib_6_9(&p).then_some(p);
+    }
+    if supports_lib_6_9(primary) {
+        return Some(primary.to_path_buf());
+    }
+    windows_kits_dxc_candidates()
+        .into_iter()
+        .find(|cand| cand.as_path() != primary && supports_lib_6_9(cand))
+}
+
+/// Auto-discovers an SM 6.10 DXC compiler (`DXC_6_10` env -> `%LOCALAPPDATA%\dilih\sm610-preview`
+/// -> primary DXC -> installed Windows Kits `10.0.26100.0+` SDKs).
 fn dxc_6_10(primary: &Path) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("DXC_6_10")
         .filter(|d| !d.is_empty())
@@ -312,7 +380,12 @@ fn dxc_6_10(primary: &Path) -> Option<PathBuf> {
             return Some(preview);
         }
     }
-    supports_cs_6_10(primary).then(|| primary.to_path_buf())
+    if supports_cs_6_10(primary) {
+        return Some(primary.to_path_buf());
+    }
+    windows_kits_dxc_candidates()
+        .into_iter()
+        .find(|cand| cand.as_path() != primary && supports_cs_6_10(cand))
 }
 
 // Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
@@ -608,12 +681,13 @@ fn tokens(text: &str) -> Vec<(usize, usize)> {
     toks
 }
 
-type CompileJob = (PathBuf, PathBuf, &'static str, Option<u32>, bool, bool, bool, &'static [&'static str]);
+type CompileJob = (PathBuf, PathBuf, &'static str, Option<u32>, CompilerTier, bool, bool, &'static [&'static str]);
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
+    let sources_6_9 = sources.join("6_9");
     let sources_intel = sources.join("intel");
     let sources_bmg = sources.join("battlemage");
     let sources_hdr = shaders.join("replace-hdr");
@@ -621,6 +695,7 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=DXC_6_9");
     println!("cargo:rerun-if-env-changed=DXC_6_10");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
@@ -631,8 +706,10 @@ fn replacements() {
     let mut include = modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs"));
     newest_include(&shaders, &mut include);
     let primary_dxc = dxc();
+    let compiler_6_9 = dxc_6_9(&primary_dxc);
     let compiler_6_10 = dxc_6_10(&primary_dxc);
     let mut compiler: Option<PathBuf> = Some(primary_dxc);
+    let mut warned_no_6_9 = false;
     let mut warned_no_6_10 = false;
     let mut failed: Vec<String> = Vec::new();
     let mut jobs: Vec<CompileJob> = Vec::new();
@@ -641,10 +718,14 @@ fn replacements() {
     for rel in [
         "",
         "heap-2097152",
+        "6_9",
+        "heap-2097152/6_9",
         "6_10",
         "heap-2097152/6_10",
         "indirection",
         "indirection/heap-2097152",
+        "indirection/6_9",
+        "indirection/heap-2097152/6_9",
         "indirection/6_10",
         "indirection/heap-2097152/6_10",
         "intel",
@@ -747,7 +828,7 @@ fn replacements() {
                               base_dir: PathBuf,
                               out_file: &str,
                               target_profile: &'static str,
-                              use_6_10: bool,
+                              tier: CompilerTier,
                               defs: &'static [&'static str]| {
             for (dir, wide) in [(base_dir.clone(), false), (base_dir.join("heap-2097152"), true)] {
                 if wide && !uses_layout {
@@ -764,7 +845,7 @@ fn replacements() {
                     to,
                     target_profile,
                     uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                    use_6_10,
+                    tier,
                     ieee_strict,
                     enable_16bit,
                     defs,
@@ -772,14 +853,22 @@ fn replacements() {
             }
         };
         // Default SM 6.6 output (+ heap-2097152 when view_heap_layout.hlsli is used).
-        queue_file(path, from, out.clone(), &file_name, profile, false, NONE_DEFINES);
+        queue_file(path, from, out.clone(), &file_name, profile, CompilerTier::Default, NONE_DEFINES);
         // V3-5.1: IndirectionTable variant (`indirection/`) for replacements reading virtual slots.
         if uses_indirection {
-            queue_file(path, from, out.join("indirection"), &file_name, profile, false, INDIRECTION_DEFINES);
+            queue_file(
+                path,
+                from,
+                out.join("indirection"),
+                &file_name,
+                profile,
+                CompilerTier::Default,
+                INDIRECTION_DEFINES,
+            );
         }
         // W9B-6 (Larp-Lite bf51c70f): Native pixel replacement quad-mask variant (`.quad.dxil`).
         if let Some((quad_hlsl, quad_mtime, quad_dxil_name)) = quad_job {
-            queue_file(&quad_hlsl, quad_mtime, out.clone(), &quad_dxil_name, profile, false, NONE_DEFINES);
+            queue_file(&quad_hlsl, quad_mtime, out.clone(), &quad_dxil_name, profile, CompilerTier::Default, NONE_DEFINES);
             if uses_indirection {
                 queue_file(
                     &quad_hlsl,
@@ -787,14 +876,14 @@ fn replacements() {
                     out.join("indirection"),
                     &quad_dxil_name,
                     profile,
-                    false,
+                    CompilerTier::Default,
                     INDIRECTION_DEFINES,
                 );
             }
         }
         // W8B-6 (02-larpcity #6591): Intel Arc Windows guarded variants (`intel/`).
         if source.contains("LARP_COMMITTED_GUARD") {
-            queue_file(path, from, out.join("intel"), &file_name, profile, false, INTEL_DEFINES);
+            queue_file(path, from, out.join("intel"), &file_name, profile, CompilerTier::Default, INTEL_DEFINES);
             if uses_indirection {
                 queue_file(
                     path,
@@ -802,21 +891,45 @@ fn replacements() {
                     out.join("intel").join("indirection"),
                     &file_name,
                     profile,
-                    false,
+                    CompilerTier::Default,
                     INTEL_INDIRECTION_DEFINES,
                 );
             }
         }
         // W8B-4 (Mangrove origin/vir): opt-in distant shadow history, blue-noise shuffle, and Wave64 tile variants.
         if source.contains("#include \"shadow_history.hlsli\"") {
-            queue_file(path, from, out.join("shadow-history"), &file_name, profile, false, SHADOW_HIST_1);
-            queue_file(path, from, out.join("shadow-history-strong"), &file_name, profile, false, SHADOW_HIST_2);
+            queue_file(
+                path,
+                from,
+                out.join("shadow-history"),
+                &file_name,
+                profile,
+                CompilerTier::Default,
+                SHADOW_HIST_1,
+            );
+            queue_file(
+                path,
+                from,
+                out.join("shadow-history-strong"),
+                &file_name,
+                profile,
+                CompilerTier::Default,
+                SHADOW_HIST_2,
+            );
         }
         if source.contains("LARP_NOISE_AT(") {
-            queue_file(path, from, out.join("noise-shuffle"), &file_name, profile, false, NOISE_SHUFFLE_DEF);
+            queue_file(
+                path,
+                from,
+                out.join("noise-shuffle"),
+                &file_name,
+                profile,
+                CompilerTier::Default,
+                NOISE_SHUFFLE_DEF,
+            );
         }
         if source.contains("#include \"tile_wave.hlsli\"") {
-            queue_file(path, from, out.join("tile64"), &file_name, profile, false, TILE_64_DEF);
+            queue_file(path, from, out.join("tile64"), &file_name, profile, CompilerTier::Default, TILE_64_DEF);
         }
         // P7: optional SM 6.10 dual-target build for RT shaders using CommittedTriangleObjectPositions.
         if profile == "cs_6_6" && source.contains("CommittedTriangleObjectPositions") {
@@ -837,7 +950,7 @@ fn replacements() {
                             to,
                             "cs_6_10",
                             uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                            true,
+                            CompilerTier::Sm6_10,
                             ieee_strict,
                             enable_16bit,
                             defs,
@@ -850,7 +963,69 @@ fn replacements() {
                 }
             } else if !warned_no_6_10 {
                 warned_no_6_10 = true;
-                println!("cargo:warning=DXC_6_10 not set; skipping optional SM 6.10 RT position-fetch shader variants (SM 6.6 defaults built normally)");
+                println!("cargo:warning=DXC_6_10 not set and no SM 6.10 Windows SDK DXC found; skipping optional SM 6.10 RT position-fetch shader variants (SM 6.6 defaults built normally)");
+            }
+        }
+    }
+
+    // V3-6.1: DXR 1.2 RayGen SER (`lib_6_9`) replacements under `shaders/replace/6_9/`.
+    if let Ok(ser_entries) = std::fs::read_dir(&sources_6_9) {
+        let mut ser_files: Vec<PathBuf> = ser_entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        ser_files.sort();
+        for path in &ser_files {
+            let (Some(name), Some(kind)) =
+                (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
+            else {
+                continue;
+            };
+            if kind != "hlsl" {
+                continue;
+            }
+            let Some(profile) = profile(name) else {
+                failed.push(format!("{}: not named <16 hex digits>.<raygen|compute>.hlsl", path.display()));
+                continue;
+            };
+            if compiler_6_9.is_none() {
+                if !warned_no_6_9 {
+                    warned_no_6_9 = true;
+                    println!("cargo:warning=No SM 6.9 DXC (DXC_6_9 or Windows Kits 10.0.26100.0+) found; skipping optional DXR 1.2 SER lib_6_9 variants");
+                }
+                continue;
+            }
+            let from = modified(path);
+            let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let uses_min16 = source.contains("min16");
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let enable_16bit = !uses_min16;
+            let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
+            let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
+            let out_name = format!("{name}.dxil");
+            let mut queue_6_9 = |base_out: PathBuf, defs: &'static [&'static str]| {
+                for (dir, wide) in [(base_out.join("6_9"), false), (base_out.join("heap-2097152").join("6_9"), true)] {
+                    if wide && !uses_layout {
+                        continue;
+                    }
+                    expected_by_dir.entry(dir.clone()).or_default().insert(out_name.clone());
+                    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    let to = dir.join(&out_name);
+                    if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                        continue;
+                    }
+                    jobs.push((
+                        path.clone(),
+                        to,
+                        profile,
+                        uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
+                        CompilerTier::Sm6_9,
+                        ieee_strict,
+                        enable_16bit,
+                        defs,
+                    ));
+                }
+            };
+            queue_6_9(out.clone(), NONE_DEFINES);
+            if uses_indirection {
+                queue_6_9(out.join("indirection"), INDIRECTION_DEFINES);
             }
         }
     }
@@ -896,7 +1071,7 @@ fn replacements() {
                     to,
                     profile,
                     uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                    false,
+                    CompilerTier::Default,
                     ieee_strict,
                     enable_16bit,
                     defs,
@@ -946,7 +1121,7 @@ fn replacements() {
                         to,
                         profile,
                         uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                        false,
+                        CompilerTier::Default,
                         ieee_strict,
                         enable_16bit,
                         defs,
@@ -997,7 +1172,7 @@ fn replacements() {
                     to,
                     profile,
                     uses_layout.then_some(if wide { 2_097_152 } else { 1_000_000 }),
-                    false,
+                    CompilerTier::Default,
                     ieee_strict,
                     enable_16bit,
                     NONE_DEFINES,
@@ -1026,6 +1201,7 @@ fn replacements() {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let dxc_path = &dxc_path;
+                let compiler_6_9 = &compiler_6_9;
                 let compiler_6_10 = &compiler_6_10;
                 let sources = &sources;
                 let jobs = &jobs;
@@ -1033,11 +1209,11 @@ fn replacements() {
                 let errs = &errs;
                 s.spawn(move || loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((from, to, profile, heap_size, use_6_10, ieee_strict, enable_16bit, defines)) = jobs.get(i) else { break };
-                    let tool = if *use_6_10 {
-                        compiler_6_10.as_deref().unwrap_or(dxc_path.as_path())
-                    } else {
-                        dxc_path.as_path()
+                    let Some((from, to, profile, heap_size, tier, ieee_strict, enable_16bit, defines)) = jobs.get(i) else { break };
+                    let tool = match tier {
+                        CompilerTier::Sm6_9 => compiler_6_9.as_deref().unwrap_or(dxc_path.as_path()),
+                        CompilerTier::Sm6_10 => compiler_6_10.as_deref().unwrap_or(dxc_path.as_path()),
+                        CompilerTier::Default => dxc_path.as_path(),
                     };
                     if let Err(e) = compile(tool, sources, from, to, profile, *heap_size, *ieee_strict, *enable_16bit, defines) {
                         errs.lock().unwrap_or_else(|e| e.into_inner()).push(e);

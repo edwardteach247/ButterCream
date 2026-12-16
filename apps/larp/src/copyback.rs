@@ -48,7 +48,15 @@ use larp_hle::copyback::buffers::{self, Case};
 struct At {
     c: CopyBack,
     base: usize,
+    /// Retail 1.0.2.1 shallow-water set A globals (`W9C-8` / `37-legend f097f56`):
+    /// `([width, height] RVA, [bank_0_ptr RVA, bank_1_ptr RVA])`.
+    water_set_a: Option<(usize, [usize; 2])>,
 }
+
+/// Retail 1.0.2.1 BLAKE3 prefix & verified set A globals (`37-legend f097f56`).
+const RETAIL_1_0_2_1_PREFIX: &str = "b99f876b74d4a77f";
+const RETAIL_WATER_SIZE: usize = 0x76B_41D8;
+const RETAIL_WATER_POINTERS: [usize; 2] = [0x76B_4260, 0x76B_4300];
 
 static AT: OnceLock<At> = OnceLock::new();
 
@@ -278,19 +286,43 @@ const SET_A_TARGETS: usize = 10;
 /// since set A was last cleared, oldest first.
 static MADE_TARGETS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10. The title
-/// zeroes set A's ten targets (the shallow-water simulation around the
-/// player) through their CPU pointers once, when it has made them; on the
-/// console that zeroes the textures the card simulates in. Here those
-/// pointers are readback buffers, zeros until their first copy, so the
-/// card's textures are zeroed instead (`larp_hle::texevents::zeroed`): the
-/// last ten targets made, as its one caller, `tex_water_targets_a_create_q`,
-/// tail-jumps to it once they are. `LARP_WATER_CLEAR=0` disables.
+// Set A clear after larp-dan via DelusionFix@1aa6a9f8e65bcebf7a19d6f239d749af8185c49a and
+// RicerBoy/DropItLikeItsHot@3cce94856fcf598fb5650cbaab9a08458ea77ba6 (`37-legend f097f56`, GPL-3.0-or-later).
+/// In place of `tex_water_targets_a_clear_cpu_q()` 0x145EBEA10.
+/// On retail 1.0.2.1 reads the exact ten stock water target CPU pointers from the two
+/// alternating banks and queues one shared GPU zero-upload via `buffers::clear_water_set`
+/// (`texevents::zero_water_set`). Falls back to clearing the last ten `MADE_TARGETS` on
+/// other builds. `LARP_WATER_CLEAR=0` disables.
 extern "system" fn targets_a_clear() -> u64 {
     let made = std::mem::take(&mut *MADE_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("LARP_WATER_CLEAR").is_none_or(|v| v != "0")) {
+    if std::env::var("LARP_WATER_CLEAR")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    {
+        tracing::info!("water set A: GPU clear disabled (LARP_WATER_CLEAR=0)");
         return 0;
+    }
+    let t = at();
+    if let Some((water_size, water_pointers)) = t.water_set_a {
+        // SAFETY: verified retail 1.0.2.1 globals read at the exact point of the stock memset calls.
+        let (size, pointers) = unsafe {
+            (
+                get::<[u32; 2]>(t.g(water_size)),
+                std::array::from_fn(|i| get::<usize>(t.g(water_pointers[i % 2]) + (i / 2) * 0x20)),
+            )
+        };
+        match buffers::clear_water_set(size, pointers) {
+            Ok(bytes) => {
+                tracing::info!(?size, bytes, "water set A: queued ten GPU clears (LARP_WATER_CLEAR)");
+                return 0;
+            }
+            Err(why) => {
+                tracing::warn!(
+                    ?size,
+                    why,
+                    "water set A: exact pointer-bank clear failed; falling back to MADE_TARGETS zeroing"
+                );
+            }
+        }
     }
     let set_a = &made[made.len().saturating_sub(SET_A_TARGETS)..];
     let mut bytes = 0u64;
@@ -582,7 +614,10 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             site.rva
         ));
     }
-    let _ = AT.set(At { c, base });
+    let water_set_a = blake3_hex
+        .starts_with(RETAIL_1_0_2_1_PREFIX)
+        .then_some((RETAIL_WATER_SIZE, RETAIL_WATER_POINTERS));
+    let _ = AT.set(At { c, base, water_set_a });
     // SAFETY: a direct call of this exact image, compared above; the hook
     // has the called function's signature; no title code runs yet.
     match unsafe { larp_loader::call_site(base + site.rva, &site.bytes, query_target as *const () as usize) } {
