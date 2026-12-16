@@ -2987,7 +2987,12 @@ impl Shadow {
                         crate::copyheaps::buffer(size, |heap, offset| h.owned_title_buffer(size, Some((heap, offset))))
                     {
                         (buf, None)
-                    } else if let Some((buf, placed)) = crate::ownedslab::place(size).and_then(|(heap, offset, placed)| {
+                    } else if let Some((buf, placed)) = (if window {
+                        crate::ownedslab::place_window(size)
+                    } else {
+                        crate::ownedslab::place(size)
+                    })
+                    .and_then(|(heap, offset, placed)| {
                         let buf = h
                             .owned_title_buffer(size, Some((&heap, offset)))
                             .filter(|b| crate::poolheap::hold(b, &heap))?;

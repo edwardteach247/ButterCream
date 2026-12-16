@@ -213,10 +213,11 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, dred_mark_folder, erase_background, forget_title_window, is_noted_title_window,
-    is_title_window, note_title_window, on_bulk_thread, on_every_report, on_failure,
-    on_frame_thread, on_report, presentation_hwnd, set_borderless, window_destroyed,
+    alt_enter, ask_heat_haze, dred_mark_folder, erase_background, forget_title_window,
+    is_noted_title_window, is_title_window, note_title_window, on_bulk_thread, on_every_report,
+    on_failure, on_frame_thread, on_report, presentation_hwnd, set_borderless, window_destroyed,
 };
+pub use overlay::framewarp;
 pub use stall::our_wait_open;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
@@ -306,7 +307,10 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+pub mod bug_bundle;
 pub mod hud_layout;
+pub mod texture_override;
+pub mod w4;
 
 /// Marks the current thread as running a critical-path phase (lighting / RT BVH)
 /// so synchronous fallback heap sweeps defer to a non-critical worker (`15-larpception`).

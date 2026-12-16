@@ -3175,7 +3175,21 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
+    let mut d = host_desc(desc);
+    // Opt-in `LARP_UI_HALF=1` (`57-larp-more-better`, `W9C+-4`): halve 4K UI RTs to 1080p.
+    let half = title.is_some()
+        && crate::ui_half::wanted_now(
+            d.width,
+            d.height,
+            d.format,
+            d.flags,
+            d.mip_levels,
+            at,
+            crate::hud_layout::active(),
+        );
+    if half {
+        (d.width, d.height) = crate::ui_half::HALF;
+    }
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
@@ -3412,6 +3426,9 @@ fn host_texture(
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
+            if half {
+                crate::ui_half::halved(&t);
+            }
             Some((t, casts.into_boxed_slice(), aliased_pool.get()))
         }
         made => {
@@ -3439,6 +3456,18 @@ pub(crate) fn texture_width(this: This) -> Option<u64> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then_some(r.desc.width)
+}
+
+/// Whether the host texture was halved by `LARP_UI_HALF=1` (`crate::ui_half::is_halved`).
+#[allow(dead_code)]
+pub(crate) fn is_ui_halved(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    crate::ui_half::is_halved(texture)
+}
+
+/// Whether a render-pass attachment mix `[plain, halved]` rescales viewports/scissors (`crate::ui_half::rescales`).
+#[allow(dead_code)]
+pub(crate) fn ui_half_rescales(counts: [usize; 2]) -> bool {
+    crate::ui_half::rescales(counts)
 }
 
 /// A buffer's host memory and size; `None` for textures.

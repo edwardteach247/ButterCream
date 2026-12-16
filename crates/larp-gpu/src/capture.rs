@@ -670,6 +670,61 @@ fn read_back_of(
     }
 }
 
+/// Whether `format` can be converted to an 8-bit sRGB PNG by [`encode_readback_png`].
+pub(crate) fn can_read_format(format: DXGI_FORMAT) -> bool {
+    PixelEncoding::from_dxgi(format, crate::hdr::hdr_active()).is_some()
+}
+
+/// Encodes an 8-bit RGB PNG from already-mapped readback rows (downscaling by
+/// integer stride so width <= `max_width` when needed), returning
+/// `((saved_w, saved_h), (src_w, src_h), png_bytes)`.
+pub(crate) fn encode_readback_png(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    max_width: u32,
+) -> Result<((u32, u32), (u32, u32), Vec<u8>), String> {
+    let f = footprint.Footprint;
+    let Some(encoding) = PixelEncoding::from_dxgi(f.Format, crate::hdr::hdr_active()) else {
+        return Err(format!("the frame's format ({}) is not one read", f.Format.0));
+    };
+    if f.Width == 0 || f.Height == 0 {
+        return Err(format!("the frame read back was {} x {}", f.Width, f.Height));
+    }
+    let full = f.Width <= max_width;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: caller ensures the GPU copy finished; mapping spans `Height * RowPitch`.
+    let encoded = unsafe {
+        buffer
+            .Map(0, None, Some(&mut data))
+            .map_err(|e| format!("the frame could not be mapped ({e})"))?;
+        let pitch = f.RowPitch as usize;
+        let len = (f.Height as usize).checked_mul(pitch);
+        let result = len.and_then(|n| {
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), n);
+            png_rows_encoded(f.Width, f.Height, pitch, encoding, rows, full)
+        });
+        buffer.Unmap(0, None);
+        result
+    };
+    let Some((w, h, raw)) = encoded else {
+        return Err(format!("the frame read back was {} x {} (invalid rows)", f.Width, f.Height));
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len()) + 64];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+    if rc != zlib_rs::ReturnCode::Ok {
+        return Err(format!("PNG deflate failed ({rc:?})"));
+    }
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    Ok(((w, h), (f.Width, f.Height), png))
+}
+
 /// Saves a frame read back by [`read_back`] as an 8-bit sRGB PNG, converting
 /// 8-bit RGBA/BGRA, 10-bit SDR, HDR10 PQ, and scRGB f16 back buffers (`#135`).
 pub(crate) fn save_read_back(

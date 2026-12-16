@@ -377,9 +377,76 @@ const RUNTIME_ONLY: &[&str] = &[
     "RAVANA_LEAVE_SLICES",
     "RAVANA_FILLS_BEHIND_WRITES",
     "RAVANA_FILLS_OVER_TAKES",
+    // Round 2 cross-lane zero-cache runtime env vars (W1, W3, W4A, W4B)
+    "LARP_SHADOW_CLASSIFIER_EXT",
+    "LARP_NATIVE_QUAD",
+    "LARP_INTEL_LOW_SCRATCH",
+    "LARP_BATTLEMAGE_RT_COPIES",
+    "LARP_INTEL_FAMILY",
+    "LARP_SPLIT_UNREAD",
+    "LARP_DISCARD_ZERO",
+    "LARP_S3_FAST_CLEAR",
+    "LARP_TWIN_KEEP",
+    "LARP_BUDGET_ZERO_AT_CLOSE",
+    "LARP_LIST_TYPE_GUARD",
+    "LARP_COPY_FIRST_FEED",
+    "LARP_OBJECT_DEDUP",
+    "LARP_WATER_CLEAR",
+    "LARP_WIDE_SMALL",
+    "LARP_RESOLVE_UPLOADS",
+    "JAXE_RESOLVE_UPLOADS",
+    "LARP_POOL_PACK",
+    "LARP_UHD_PACK",
+    "LARP_POOL_PACKED_APART",
+    "LARP_RT_REFIT_LEASE",
+    "LARP_RT_LEAF_OPAQUE",
+    "LARP_RT_REHYDRATE_COMPACT",
+    "LARP_RT_RECORD_SCRATCH",
+    "LARP_RT_OMM",
+    "LARP_RT_MEGAKERNEL",
+    "LARP_RT_MEGAKERNEL_SM66",
+    "LARP_PIX",
+    "LARP_CAPTURE_FULL",
+    "LARP_CAPTURE_FULLRES",
+    "LARP_PRESENT_VSYNC",
+    "LARP_VSYNC",
+    "LARP_COPY_SAME",
+    "LARP_CUTSCENE_GATE",
+    "LARP_JOBPOOL_SCALE",
+    "LARP_VEH_FREELIST_GUARD",
+    "LARP_VEH_REALLOC_FREE",
+    "LARP_WATER_DISTURBER_ORDER",
+    "LARP_RECORD_READY",
+    "LARP_JOIN_WAKE_PENDING",
+    "LARP_MAIN_PRIO",
+    "LARP_DS_PARITY",
+    "LARP_XMA_RING_BOUNDS",
+    "LARP_PSO_IDLE_HYDRATE",
+    "LARP_NATIVE_VRS",
+    "LARP_CSM_CACHE_FAR",
+    "LARP_CSM_CASCADES",
+    "LARP_GI_FAST",
+    "LARP_STORE_FLAGS_CACHE",
+    "LARP_BUG_BUNDLE",
+    "LARP_W4_STAND_IDLE",
+    "LARP_W4_SAFECOPY",
+    "LARP_PRECOMPILE_PROCS",
+    "LARP_PRECOMPILE_THREADS",
+    "LARP_LETTERBOX",
+    "LARP_PROMPT_SWITCH",
+    "LARP_FLIGHT",
+    "LARP_SPIN_FLOOR",
+    "LARP_SYSDEP_FUTEX",
+    "LARP_SHADER_CERT",
+    "LARP_STORE_PROVENANCE",
+    "LARP_BUG_REPORTS",
+    "LARP_SPAWN_SPOT_FILE",
+    "LARP_TOUR",
+    "LARP_HEADLESS",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
+    "LARP_W4_",
     "LARP_PRELOAD_",
     "LARP_LOG_",
     "LARP_BENCH_",
@@ -399,6 +466,8 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_DATA_",
     "LARP_HDR_",
     "LARP_FSR_REACTIVE_",
+    "LARP_FRAME_WARP",
+    "LARP_RT_OMM_",
 ];
 
 const PLACES: &[&str] = &[
@@ -682,11 +751,32 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
             file.write_all(bytes)?;
             file.sync_data()
         })
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|()| rename_retried(&tmp, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     written
+}
+
+/// AV-safe rename with short exponential backoff (`25/50/100 ms`, `26-mandy 1520c8932`, W9A+-7).
+fn rename_retried(from: &Path, to: &Path) -> io::Result<()> {
+    let delays_ms = [25u64, 50, 100];
+    let mut attempt = 0usize;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if attempt < delays_ms.len() && is_transient_rename_err(&e) => {
+                std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn is_transient_rename_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn hex16(text: &str) -> Option<[u8; 16]> {
@@ -772,6 +862,8 @@ fn pipeline_sources_fingerprint() -> [u8; 32] {
 }
 
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
+    // Ensure HDR join settings are latched before hashing any per-entry scopes or settings.
+    let _ = crate::hdr::hdr_enabled();
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
@@ -811,6 +903,20 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[u8::from(larp_shader::emit::host_rdna2())]);
     hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
     hash.update(&[u8::from(larp_shader::emit::dxc_opt_active())]);
+    if larp_shader::emit::dxc_opt_active()
+        && let Some(fp) = larp_shader::emit::dxc_opt_fingerprint()
+    {
+        hash.update(b"dxc_opt_fp=");
+        hash.update(&fp);
+    }
+    hash.update(&[
+        u8::from(larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On),
+        u8::from(larp_shader::emit::host_native_float()),
+    ]);
+    if let Some(key) = larp_shader::emit::structured_exits_key() {
+        hash.update(b"structured_exits=");
+        hash.update(key.as_bytes());
+    }
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
     }
@@ -962,6 +1068,46 @@ mod tests {
         assert!(affects_blobs(OsStr::new("LARP_GLOBAL_ROOT_SIG")));
         assert!(affects_blobs(OsStr::new("LARP_DISTANT_RT_SHADOWS")));
         assert!(affects_blobs(OsStr::new("LARP_SHADER_REPLACE")));
+        assert!(affects_blobs(OsStr::new("LARP_HEAT_HAZE")), "LARP_HEAT_HAZE must remain shader-keyed");
+        for var in [
+            "LARP_SHADOW_CLASSIFIER_EXT",
+            "LARP_NATIVE_QUAD",
+            "LARP_INTEL_LOW_SCRATCH",
+            "LARP_BATTLEMAGE_RT_COPIES",
+            "LARP_INTEL_FAMILY",
+            "LARP_SPLIT_UNREAD",
+            "RAVANA_FILLS_BEHIND_WRITES",
+            "RAVANA_FILLS_OVER_TAKES",
+            "LARP_DISCARD_ZERO",
+            "LARP_S3_FAST_CLEAR",
+            "LARP_TWIN_KEEP",
+            "LARP_BUDGET_ZERO_AT_CLOSE",
+            "LARP_LIST_TYPE_GUARD",
+            "LARP_COPY_FIRST_FEED",
+            "LARP_OBJECT_DEDUP",
+            "LARP_WATER_CLEAR",
+            "LARP_WIDE_SMALL",
+            "LARP_RESOLVE_UPLOADS",
+            "JAXE_RESOLVE_UPLOADS",
+            "LARP_POOL_PACK",
+            "LARP_RT_REFIT_LEASE",
+            "LARP_RT_LEAF_OPAQUE",
+            "LARP_RT_REHYDRATE_COMPACT",
+            "LARP_RT_RECORD_SCRATCH",
+            "LARP_RT_OMM",
+            "LARP_RT_MEGAKERNEL",
+            "LARP_RT_MEGAKERNEL_SM66",
+            "LARP_PIX",
+            "LARP_CAPTURE_FULL",
+            "LARP_CAPTURE_FULLRES",
+            "LARP_PRESENT_VSYNC",
+            "LARP_VSYNC",
+            "LARP_FRAME_WARP",
+            "LARP_FRAME_WARP_STRENGTH",
+            "LARP_COMMIT_PRESSURE",
+        ] {
+            assert!(!affects_blobs(OsStr::new(var)), "{var} must be zero-cache runtime-only");
+        }
         assert_ne!(translation_settings_for(0), translation_settings_for(1));
     }
 

@@ -74,6 +74,16 @@ fn stamp() -> Option<String> {
         hash.update(&[0]);
     }
     hash.update(&[u8::from(larp_shader::emit::f16_native_live())]);
+    hash.update(&[u8::from(larp_shader::emit::host_native_float())]);
+    hash.update(&[u8::from(larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On)]);
+    if let Some(exits) = larp_shader::emit::structured_exits_key() {
+        hash.update(exits.as_bytes());
+    }
+    if larp_shader::emit::dxc_opt_active()
+        && let Some(fp) = larp_shader::emit::dxc_opt_fingerprint()
+    {
+        hash.update(&fp);
+    }
     if !crate::shader_replace::switched_off()
         && let Ok(replacements) = crate::shader_replace::folder()
     {
@@ -462,6 +472,10 @@ fn later_makes() {
     let rate = in_play_rate();
     loop {
         std::thread::sleep(Duration::from_millis(250));
+        if crate::commit_pressure::play_warm_stopped() {
+            tracing::info!("LARP_WARM=used: stopped deferred background warm under commit pressure");
+            return;
+        }
         world.tick();
         let ph = phase();
         if ph == Phase::Play {

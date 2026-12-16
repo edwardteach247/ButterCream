@@ -3,8 +3,8 @@
 //! output detection (`IDXGIOutput6::GetDesc1`), swap-chain color space selection,
 //! `IDXGISwapChain4::SetHDRMetaData`, and live paper-white/luminance controls.
 
-use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Once, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{HWND, LUID, POINT};
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -50,6 +50,128 @@ static HDR_MODE: AtomicU8 = AtomicU8::new(HdrMode::Off as u8);
 /// initially applied and clears on the first present refresh so DWM latches
 /// PQ/scRGB metadata reliably after the first swap-chain flip.
 static STARTUP_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
+/// Latched `larp_shader::emit::hdr_join` settings (`W9D-15`, 0 SDR impact).
+static HDR_JOIN_LATCHED: OnceLock<(bool, bool, bool)> = OnceLock::new();
+/// Lock-free continuous world-draw tracker for startup HDR refresh (`01-vodka 1c0235c`).
+struct WorldDraws {
+    last: AtomicU64,
+    since_ms: AtomicU64,
+    epoch: OnceLock<std::time::Instant>,
+}
+
+impl WorldDraws {
+    const fn new() -> Self {
+        Self {
+            last: AtomicU64::new(0),
+            since_ms: AtomicU64::new(0),
+            epoch: OnceLock::new(),
+        }
+    }
+
+    fn presented(&self, drawn: u64) -> bool {
+        let frame_draws = drawn.saturating_sub(self.last.swap(drawn, Ordering::Relaxed));
+        let world = frame_draws >= 500;
+        if world != (self.since_ms.load(Ordering::Relaxed) != 0) {
+            let stamp = if world {
+                self.epoch.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+            } else {
+                0
+            };
+            self.since_ms.store(stamp, Ordering::Release);
+        }
+        world
+    }
+
+    fn elapsed(&self) -> Option<std::time::Duration> {
+        let start = self.since_ms.load(Ordering::Acquire).checked_sub(1)?;
+        Some(self.epoch.get()?.elapsed().saturating_sub(std::time::Duration::from_millis(start)))
+    }
+}
+
+static WORLD_DRAWS: WorldDraws = WorldDraws::new();
+
+/// Records the cumulative host draw count at each present for [`world_drawn_for`]
+/// (`01-vodka 1c0235c`). Returns whether this frame drew world geometry (`>= 500` draws).
+#[allow(dead_code)]
+pub(crate) fn note_world_draws(drawn: u64) -> bool {
+    WORLD_DRAWS.presented(drawn)
+}
+
+/// How long the title has continuously drawn its 3D world (`>= 500` draws/frame),
+/// excluding menus and loading screens (`01-vodka 1c0235c`).
+pub fn world_drawn_for() -> Option<std::time::Duration> {
+    WORLD_DRAWS.elapsed()
+}
+
+/// Alias for [`hdr_active`] used by W3 startup HDR refresh callers (`01-vodka 1c0235c`).
+pub fn active() -> bool {
+    hdr_active()
+}
+
+fn hdr_join_settings_from(
+    output: bool,
+    tonemap: Option<&str>,
+    join: Option<&str>,
+    vignette: Option<&str>,
+    no_vignette: Option<&str>,
+    hdr_vignette: Option<&str>,
+) -> (bool, bool, bool) {
+    let asked_on = |v: &str| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+    let tonemap_on = output && !tonemap.is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    // Zero SDR impact: `join` is only true when HDR output + tonemap are active and not opted out.
+    let join_on = tonemap_on && !join.is_some_and(|v| v.trim() == "0");
+    let vignette_off = match vignette.map(str::trim) {
+        Some("0") => true,
+        Some("1") => false,
+        _ => {
+            no_vignette.is_some_and(asked_on)
+                || hdr_vignette.and_then(|v| v.trim().parse::<f32>().ok()) == Some(0.0)
+        }
+    };
+    (tonemap_on, join_on, vignette_off)
+}
+
+/// Latches `larp_shader::emit::hdr_join::set(join, vignette_off)` once after startup
+/// settings/env are known, guaranteeing 0 SDR cache impact when HDR is off.
+fn latch_hdr_join(output: bool) -> (bool, bool, bool) {
+    *HDR_JOIN_LATCHED.get_or_init(|| {
+        let get = |name| std::env::var(name).ok();
+        let (tonemap_on, join_on, vignette_off) = hdr_join_settings_from(
+            output,
+            get("LARP_HDR_TONEMAP").as_deref(),
+            get("LARP_HDR_JOIN").as_deref(),
+            get("LARP_VIGNETTE").as_deref(),
+            get("LARP_NO_VIGNETTE").as_deref(),
+            get("LARP_HDR_VIGNETTE").as_deref(),
+        );
+        larp_shader::emit::hdr_join::set(join_on, vignette_off);
+        (tonemap_on, join_on, vignette_off)
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn tonemap_enabled() -> bool {
+    latch_hdr_join(hdr_enabled()).0
+}
+
+#[allow(dead_code)]
+pub(crate) fn vignette_off() -> bool {
+    latch_hdr_join(hdr_enabled()).2
+}
+
+/// Pre-slider env paper-white preserved for neural-rendering input stability (`01-vodka 1c0235c`).
+#[allow(dead_code)]
+pub(crate) fn scene_paper_white() -> f32 {
+    static ENV: OnceLock<f32> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("LARP_HDR_PAPER_WHITE")
+            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
+            .ok()
+            .as_deref()
+            .and_then(parse_paper_white)
+            .unwrap_or(DEFAULT_PAPER_WHITE)
+    })
+}
 
 /// Fallback SDR paper white when Windows SDR white level is unavailable.
 const DEFAULT_PAPER_WHITE: f32 = 150.0;
@@ -164,9 +286,12 @@ pub fn ask_full_frame_nits(nits: Option<f32>) {
 }
 
 /// Whether HDR output is opted in (`LARP_HDR=1` or F10 `hdr = on`).
+/// Also latches `larp_shader::emit::hdr_join::set(...)` on first query.
 pub fn hdr_enabled() -> bool {
     ensure_env_init();
-    HDR_ENABLED.load(Ordering::Relaxed)
+    let on = HDR_ENABLED.load(Ordering::Relaxed);
+    let _ = latch_hdr_join(on);
+    on
 }
 
 /// Current active swap-chain HDR presentation mode.
@@ -684,5 +809,24 @@ mod tests {
         assert_eq!(parse_paper_white("9999"), Some(2000.0));
         assert_eq!(parse_paper_white("NaN"), None);
         assert_eq!(parse_paper_white("-5"), None);
+    }
+
+    #[test]
+    fn world_draws_and_hdr_join_settings_behave_cleanly() {
+        let wd = WorldDraws::new();
+        assert_eq!(wd.elapsed(), None);
+        assert!(!wd.presented(499));
+        assert!(wd.presented(999));
+        assert!(wd.elapsed().is_some());
+        assert!(!wd.presented(1200));
+        assert_eq!(wd.elapsed(), None);
+
+        // SDR default leaves hdr_join completely off (0 SDR cache impact).
+        assert_eq!(hdr_join_settings_from(false, None, None, None, None, None), (false, false, false));
+        // HDR on enables join unless LARP_HDR_JOIN=0 or LARP_HDR_TONEMAP=off.
+        assert_eq!(hdr_join_settings_from(true, None, None, None, None, None), (true, true, false));
+        assert_eq!(hdr_join_settings_from(true, None, Some("0"), None, None, None), (true, false, false));
+        assert_eq!(hdr_join_settings_from(true, Some("off"), None, None, None, None), (false, false, false));
+        assert_eq!(hdr_join_settings_from(false, None, None, Some("0"), None, None), (false, false, true));
     }
 }

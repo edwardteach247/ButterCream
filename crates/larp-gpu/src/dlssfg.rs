@@ -3541,9 +3541,7 @@ impl StreamlineRecovery {
     }
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+fn take_for_resize() -> Result<Option<Presenting>, ()> {
     MIDFRAME_TARGET.store(0, Release);
     crate::skodar::resizing();
     *held(&SKODAR_EARLIER) = None;
@@ -3552,8 +3550,9 @@ pub(crate) fn before_resize() {
     if let Some(p) = held(&SKODAR_SIDE).as_mut() {
         p.wait();
     }
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(mut p) = held(&PRESENTING).take() else {
+        return Ok(None);
+    };
     p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -3574,6 +3573,72 @@ pub(crate) fn before_resize() {
         p.retire(Box::new(pending));
     }
     p.wait();
+    // SAFETY: `p` owns its fence until every submitted list completes.
+    if unsafe { p.fence.GetCompletedValue() } < p.sent {
+        *held(&PRESENTING) = Some(p);
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("frame generation: GPU fence timed out before swap-chain resize/recreate; keeping presenter alive");
+        });
+        return Err(());
+    }
+    Ok(Some(p))
+}
+
+/// The swap chain's buffers are about to be made again: nothing of ours
+/// waits to be shown, and no list of ours that names a buffer still runs.
+pub(crate) fn before_resize() {
+    match take_for_resize() {
+        Ok(drained) => *held(&PRESENTING) = drained,
+        Err(()) => {
+            let _ = for_streamline(false);
+        }
+    }
+}
+
+/// Drains frame generation, drops its swap-chain reference outside the pacer lock
+/// after letting `disable_proxy` tear down any proxy cleanly (`02-larpcity 1d24bd6c` `#103`).
+/// Returns `None` if the GPU fence timed out (preserving the presenter for retry).
+#[allow(dead_code)]
+pub(crate) fn before_swap_chain_recreate(disable_proxy: impl FnOnce()) -> Option<()> {
+    let Ok(old) = take_for_resize() else {
+        let _ = for_streamline(false);
+        return None;
+    };
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    disable_proxy();
+    if old.is_some() {
+        forget_inputs();
+    }
+    drop(old);
+    Some(())
+}
+
+/// Discards the queued frame-generation submission and resets camera history when
+/// `Host::present` skips a present, preserving unsubmitted recordings (`02-larpcity #103`).
+#[allow(dead_code)]
+pub(crate) fn discard_skipped_present() {
+    discard_skipped_present_with(
+        &PRESENTING,
+        |p| {
+            p.anew = true;
+            p.earlier = None;
+            p.earlier_gen = None;
+        },
+        for_streamline,
+    );
+}
+
+fn discard_skipped_present_with<P, F>(
+    presenting: &Mutex<Option<P>>,
+    reset_presenting: impl FnOnce(&mut P),
+    take_streamline: impl FnOnce(bool) -> Option<F>,
+) {
+    if let Some(p) = held(presenting).as_mut() {
+        reset_presenting(p);
+    }
+    let _ = take_streamline(false);
 }
 
 /// `LARP_FG_RESET_KEPT` (on by default; `0` disables): on a reset frame show

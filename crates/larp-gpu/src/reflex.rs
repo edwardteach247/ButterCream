@@ -62,6 +62,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -75,6 +76,7 @@ const INITIALIZE: u32 = 0x0150_E828;
 const SET_SLEEP_MODE: u32 = 0xAC1C_A9E0;
 const SLEEP: u32 = 0x852C_D1D2;
 const SET_LATENCY_MARKER: u32 = 0xD998_4C05;
+const GET_LATENCY: u32 = 0x1A58_7F9C;
 
 /// `NV_SET_SLEEP_MODE_PARAMS_V1`.
 #[repr(C)]
@@ -100,6 +102,86 @@ struct Marker {
 }
 
 const _: () = assert!(size_of::<SleepMode>() == 44 && size_of::<Marker>() == 88);
+
+/// The timestamp prefix of NVAPI's `NV_LATENCY_RESULT_PARAMS_V1` FrameReport (`02-larpcity #6897`), in microseconds.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FrameTiming {
+    pub(crate) frame_id: u64,
+    pub(crate) input: u64,
+    pub(crate) sim: [u64; 2],
+    pub(crate) submit: [u64; 2],
+    pub(crate) present: [u64; 2],
+    pub(crate) driver: [u64; 2],
+    pub(crate) os_queue: [u64; 2],
+    pub(crate) gpu: [u64; 2],
+}
+
+impl FrameTiming {
+    pub(crate) fn from_sl_report(r: &crate::slfg::abi::ReflexReport) -> Self {
+        Self {
+            frame_id: r.frame_id,
+            input: r.input_sample_time,
+            sim: [r.sim_start_time, r.sim_end_time],
+            submit: [r.render_submit_start_time, r.render_submit_end_time],
+            present: [r.present_start_time, r.present_end_time],
+            driver: [r.driver_start_time, r.driver_end_time],
+            os_queue: [r.os_render_queue_start_time, r.os_render_queue_end_time],
+            gpu: [r.gpu_render_start_time, r.gpu_render_end_time],
+        }
+    }
+}
+
+#[repr(C)]
+struct NvFrameReport {
+    timing: FrameTiming,
+    gpu_active_render_time_us: u32,
+    gpu_frame_time_us: u32,
+    camera_constructed_time: u64,
+    cross_adapter_copy_time_us: u32,
+    ai_frame_time_us: u32,
+    reserved: [u8; 104],
+}
+
+#[repr(C)]
+struct NvLatencyResult {
+    version: u32,
+    frame_report: [NvFrameReport; crate::slfg::abi::REFLEX_FRAME_REPORT_COUNT],
+    reserved: [u8; 32],
+}
+
+type GetLatency = unsafe extern "C" fn(*mut c_void, *mut NvLatencyResult) -> i32;
+
+const _: () = {
+    assert!(size_of::<FrameTiming>() == 112);
+    assert!(offset_of!(FrameTiming, frame_id) == 0);
+    assert!(offset_of!(FrameTiming, input) == 8);
+    assert!(offset_of!(FrameTiming, sim) == 16);
+    assert!(offset_of!(FrameTiming, submit) == 32);
+    assert!(offset_of!(FrameTiming, present) == 48);
+    assert!(offset_of!(FrameTiming, driver) == 64);
+    assert!(offset_of!(FrameTiming, os_queue) == 80);
+    assert!(offset_of!(FrameTiming, gpu) == 96);
+    assert!(size_of::<NvFrameReport>() == 240);
+    assert!(offset_of!(NvFrameReport, gpu_active_render_time_us) == 112);
+    assert!(size_of::<NvLatencyResult>() == 15_400);
+    assert!(offset_of!(NvLatencyResult, frame_report) == 8);
+    assert!(offset_of!(NvLatencyResult, reserved) == 15_368);
+};
+
+impl NvLatencyResult {
+    fn new() -> Box<Self> {
+        // SAFETY: integer-only C struct where all-zero bytes are valid.
+        unsafe { Box::<Self>::new_zeroed().assume_init() }
+    }
+
+    fn reports(&mut self, query: impl FnOnce(&mut Self) -> i32) -> Option<Vec<FrameTiming>> {
+        // SAFETY: exclusive access to an integer-only output buffer.
+        unsafe { std::ptr::write_bytes(self, 0, 1) };
+        self.version = version::<Self>();
+        (query(self) == 0).then(|| self.frame_report.iter().map(|r| r.timing).collect())
+    }
+}
 
 /// A structure's version word: its size, and version 1 above it.
 const fn version<T>() -> u32 {
@@ -127,6 +209,7 @@ struct Api {
     set_sleep_mode: unsafe extern "C" fn(*mut c_void, *mut SleepMode) -> i32,
     sleep: unsafe extern "C" fn(*mut c_void) -> i32,
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
+    get_latency: Option<GetLatency>,
 }
 
 /// What the driver's low latency mode is asked to be.
@@ -398,7 +481,14 @@ fn load() -> Result<Api, String> {
             -1
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
-        return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+        return Ok(Api {
+            streamline: true,
+            device: 0,
+            set_sleep_mode: unused_mode,
+            sleep: unused_sleep,
+            marker: unused_marker,
+            get_latency: None,
+        });
     }
     // NVAPI is NVIDIA's: on a non-NVIDIA presenting card (e.g. AMD/Intel beside an
     // NVIDIA secondary driver), NVAPI sleep would block on the wrong adapter (`09-darner f7a3eed5`).
@@ -443,7 +533,11 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
-    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
+    let get_latency = find(GET_LATENCY, "NvAPI_D3D_GetLatency").ok().map(|f| {
+        // SAFETY: `find` returned a non-null NVAPI entry matching `NvAPI_D3D_GetLatency`.
+        unsafe { std::mem::transmute::<*mut c_void, GetLatency>(f) }
+    });
+    Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker, get_latency })
 }
 
 /// A frame's number, and whether a tick gave it.
@@ -836,10 +930,120 @@ pub(crate) fn present<R>(frame: Option<&mut Presentation<'_>>, call: impl FnOnce
     }
 }
 
+#[derive(Default)]
+struct LatencyStage {
+    count: usize,
+    sum_us: u128,
+    max_us: u64,
+}
+
+impl LatencyStage {
+    fn add(&mut self, [start, end]: [u64; 2]) -> bool {
+        let us = end.saturating_sub(start);
+        if start == 0 || us == 0 {
+            return false;
+        }
+        self.count += 1;
+        self.sum_us += u128::from(us);
+        self.max_us = self.max_us.max(us);
+        true
+    }
+
+    fn millis(&self) -> Option<(usize, f64, f64)> {
+        (self.count != 0).then(|| (self.count, self.sum_us as f64 / self.count as f64 / 1e3, self.max_us as f64 / 1e3))
+    }
+}
+
+#[derive(Default)]
+struct Latency {
+    frames: usize,
+    sim: LatencyStage,
+    submit: LatencyStage,
+    driver_present: LatencyStage,
+    queue: LatencyStage,
+    gpu: LatencyStage,
+    total: LatencyStage,
+}
+
+fn aggregate_latency(reports: &mut [FrameTiming], last_frame_id: &mut u64) -> Option<Latency> {
+    reports.sort_unstable_by_key(|r| r.frame_id);
+    let mut stats = Latency::default();
+    for r in reports {
+        if r.frame_id <= *last_frame_id {
+            continue;
+        }
+        let mut valid = stats.sim.add(r.sim);
+        valid |= stats.submit.add(r.submit);
+        valid |= stats.driver_present.add(r.driver) || stats.driver_present.add(r.present);
+        valid |= stats.queue.add(r.os_queue);
+        valid |= stats.gpu.add(r.gpu);
+        valid |= stats.total.add([r.input, r.gpu[1]]);
+        if valid {
+            stats.frames += 1;
+            *last_frame_id = r.frame_id;
+        }
+    }
+    (stats.frames != 0).then_some(stats)
+}
+
+impl std::fmt::Display for Latency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "frames={}", self.frames)?;
+        for (name, stage) in [
+            ("sim", &self.sim),
+            ("submit", &self.submit),
+            ("driver_present", &self.driver_present),
+            ("queue", &self.queue),
+            ("gpu", &self.gpu),
+            ("total", &self.total),
+        ] {
+            if let Some((count, avg, max)) = stage.millis() {
+                write!(f, ", {name} n={count} avg={avg:.2} ms max={max:.2} ms")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn latency_reports(api: &Api) -> Option<(crate::overlay::perf::LatencySource, Vec<FrameTiming>)> {
+    if api.streamline {
+        let reports = if crate::skodar::reflex_ready() {
+            crate::skodar::reflex_latency_reports()
+        } else {
+            crate::slfg::reflex_latency_reports()
+        }?;
+        return Some((crate::overlay::perf::LatencySource::Streamline, reports));
+    }
+    static BUFFER: LazyLock<Mutex<Box<NvLatencyResult>>> = LazyLock::new(|| Mutex::new(NvLatencyResult::new()));
+    let get = api.get_latency?;
+    let reports = BUFFER.try_lock().ok()?.reports(|result| {
+        // SAFETY: host device and exclusive `NvLatencyResult` buffer live across the synchronous call.
+        unsafe { get(api.device as *mut c_void, result) }
+    })?;
+    Some((crate::overlay::perf::LatencySource::Reflex, reports))
+}
+
+fn latency_since_line() -> Option<(crate::overlay::perf::LatencySource, Latency)> {
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let (source, mut reports) = latency_reports(API.get()?.as_ref().ok()?)?;
+    let stats = aggregate_latency(&mut reports, &mut LAST.lock().unwrap_or_else(PoisonError::into_inner))?;
+    Some((source, stats))
+}
+
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
     if !submitting().active {
         return;
+    }
+    if let Some((source, stats)) = latency_since_line() {
+        let total_ms = stats
+            .total
+            .millis()
+            .or_else(|| stats.gpu.millis())
+            .map_or(0.0, |(_, avg, _)| avg as f32);
+        let os_queue_ms = stats.queue.millis().map_or(0.0, |(_, avg, _)| avg as f32);
+        crate::overlay::perf::record_latency(source, total_ms, os_queue_ms);
+        tracing::info!("  Reflex latency: {stats}");
     }
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
@@ -964,5 +1168,28 @@ mod tests {
             *events.lock().unwrap(),
             [(1, Kind::SubmitEnd), (1, Kind::PresentStart), (1, Kind::PresentEnd)]
         );
+    }
+
+    #[test]
+    fn reflex_latency_aggregation_counts_valid_intervals_and_advances_cursor() {
+        let mut r = FrameTiming {
+            frame_id: 10,
+            input: 1_000,
+            sim: [1_000, 2_000],
+            submit: [2_000, 4_000],
+            present: [4_000, 5_000],
+            driver: [4_000, 7_000],
+            os_queue: [7_000, 9_500],
+            gpu: [9_500, 14_000],
+        };
+        let mut last = 9;
+        let stats = aggregate_latency(std::slice::from_mut(&mut r), &mut last).unwrap();
+        assert_eq!(last, 10);
+        assert_eq!(stats.frames, 1);
+        assert_eq!(stats.sim.millis(), Some((1, 1.0, 1.0)));
+        assert_eq!(stats.queue.millis(), Some((1, 2.5, 2.5)));
+        assert_eq!(stats.total.millis(), Some((1, 13.0, 13.0)));
+        // Repeated frame id does not double-count.
+        assert!(aggregate_latency(std::slice::from_mut(&mut r), &mut last).is_none());
     }
 }
