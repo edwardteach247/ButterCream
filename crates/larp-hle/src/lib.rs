@@ -115,10 +115,19 @@ pub use larp_gpu::texevents;
 pub use larp_gpu::ask_heat_haze;
 pub use larp_gpu::bug_bundle;
 pub use larp_gpu::hdr;
-pub use larp_gpu::pipeline::precompile;
+pub use larp_gpu::pipeline::{
+    WarmDriverBlobsMode, parse_warm_driver_blobs_mode, precompile, warm_driver_blobs_mark,
+    warm_driver_blobs_mode,
+};
 pub use larp_gpu::postfx;
 pub use larp_gpu::texture_override;
 pub use larp_gpu::wcheap;
+pub use larp_gpu::{NvHeapTarget, note_nv_shader_heap};
+
+/// Runs `f` while holding the game-save writer lock so bug bundles read a consistent snapshot.
+pub fn with_save_guard(f: &mut dyn FnMut()) {
+    modules::xgamesave::with_save_guard(f);
+}
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;

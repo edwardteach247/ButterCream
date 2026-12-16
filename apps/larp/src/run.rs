@@ -47,6 +47,7 @@ pub fn run(
     crate::texture_api::install();
     larp_hle::bug_bundle::set_commit(env!("BC_BUILD_ID"));
     larp_hle::bug_bundle::set_bench_mode(is_bench_mode());
+    larp_hle::bug_bundle::set_save_guard(larp_hle::with_save_guard);
     larp_hle::bug_bundle::set_summary_provider(larp_hle::settings::bug_bundle_summary);
     let cfg = larp_core::Config::load()?;
     if let Ok(shots) = cfg.data_subdir("screenshots") {
@@ -971,10 +972,18 @@ pub fn menu_choices(
     {
         if let Some(info) = crate::nvprofile::startup_heap(own_exe) {
             larp_hle::settings::shader_heap_is(Some(info.mb));
+            let target = match &info.target {
+                crate::nvprofile::HeapTarget::Ours(cmd) => larp_hle::NvHeapTarget::Ours(cmd.clone()),
+                crate::nvprofile::HeapTarget::Existing(name) => {
+                    larp_hle::NvHeapTarget::Existing(name.clone())
+                }
+                crate::nvprofile::HeapTarget::ByPath => larp_hle::NvHeapTarget::ByPath,
+            };
+            larp_hle::note_nv_shader_heap(info.mb, target);
             tracing::debug!(
                 mb = ?info.mb,
                 target = ?info.target,
-                "nvprofile: startup shader heap classified (awaiting larp_gpu::note_nv_shader_heap re-export)"
+                "nvprofile: startup shader heap reported to device-removed advice"
             );
         } else {
             let key = crate::nvprofile::own_path().unwrap_or_else(|_| "larp.exe".to_owned());
