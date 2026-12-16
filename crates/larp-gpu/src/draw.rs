@@ -1041,18 +1041,40 @@ impl Default for MdeiConstSnap {
     }
 }
 
-/// Captures root argument changes for Draws #1..#(N-1) inside `Sent` without
-/// mutating `Sent` or emitting D3D12 `Set*Root*` calls onto `list.list`.
+/// Captures root argument changes (`SRV`, `CBV`, `UAV`, `CONSTANT`) for Draws #1..#(N-1)
+/// inside `Sent` without mutating `Sent` or emitting D3D12 `Set*Root*` calls onto `list.list`.
 #[derive(Default)]
 struct MdeiRootCapture {
-    srvs: [(u8, u64); crate::indirect::MDEI_MAX_SRVS],
-    srv_len: u8,
-    srv_mask: u64,
+    /// `(param, desc_kind /* MDEI_DESC_SRV|CBV|UAV */, gpu_va)`.
+    descs: [(u8, u8, u64); crate::indirect::MDEI_MAX_DESCS],
+    desc_len: u8,
+    desc_mask: u64,
     consts: [MdeiConstSnap; crate::indirect::MDEI_MAX_CONSTS],
     const_len: u8,
     const_mask: u64,
     table_changed: bool,
     incompatible: bool,
+}
+
+/// Captures VBV / IBV input-assembler changes for Draws #1..#(N-1) (`V3-4.2`,
+/// graphics `DRAW` / `DRAW_INDEXED` only).
+#[derive(Clone, Copy)]
+struct MdeiInputCapture {
+    ibv: Option<D3D12_INDEX_BUFFER_VIEW>,
+    vbvs: [(u8, D3D12_VERTEX_BUFFER_VIEW); crate::indirect::MDEI_MAX_VBVS],
+    vbv_len: u8,
+    vbv_mask: u32,
+}
+
+impl Default for MdeiInputCapture {
+    fn default() -> Self {
+        Self {
+            ibv: None,
+            vbvs: [(0, D3D12_VERTEX_BUFFER_VIEW::default()); crate::indirect::MDEI_MAX_VBVS],
+            vbv_len: 0,
+            vbv_mask: 0,
+        }
+    }
 }
 
 /// Extracts up to `N` root parameter indices in strictly ascending order from a
@@ -1069,6 +1091,30 @@ fn unpack_mdei_mask<const N: usize>(mut mask: u64) -> ([u8; N], u8) {
     (out, n)
 }
 
+#[inline(always)]
+fn unpack_mdei_vbv_mask(mut mask: u32) -> ([u8; crate::indirect::MDEI_MAX_VBVS], u8) {
+    let mut out = [0u8; crate::indirect::MDEI_MAX_VBVS];
+    let mut n = 0u8;
+    while mask != 0 && usize::from(n) < crate::indirect::MDEI_MAX_VBVS {
+        out[n as usize] = mask.trailing_zeros() as u8;
+        n += 1;
+        mask &= mask - 1;
+    }
+    (out, n)
+}
+
+#[inline(always)]
+fn vbv_eq(a: D3D12_VERTEX_BUFFER_VIEW, b: D3D12_VERTEX_BUFFER_VIEW) -> bool {
+    a.BufferLocation == b.BufferLocation
+        && a.SizeInBytes == b.SizeInBytes
+        && a.StrideInBytes == b.StrideInBytes
+}
+
+#[inline(always)]
+fn ibv_eq(a: D3D12_INDEX_BUFFER_VIEW, b: D3D12_INDEX_BUFFER_VIEW) -> bool {
+    a.BufferLocation == b.BufferLocation && a.SizeInBytes == b.SizeInBytes && a.Format == b.Format
+}
+
 /// Compact reference to a captured root-constant snapshot stored inside
 /// `MdeiRun::const_words` (8 bytes instead of 100 bytes per entry).
 #[derive(Clone, Copy, Default)]
@@ -1080,28 +1126,41 @@ struct MdeiConstRef {
     words_off: u32,
 }
 
+/// Max VBV slot index tracked inline inside `MdeiRun` (`0..8`, 128 B instead of 512 B).
+const MDEI_VBV_SLOTS_TRACKED: usize = 8;
+const MDEI_VBV_TRACKED_MASK: u32 = (1u32 << MDEI_VBV_SLOTS_TRACKED) - 1;
+
 /// One draw entry stored inside `MdeiRun` (`draws[0]` has empty deltas because
-/// `Sent` holds Draw #0's exact baseline root state until flush!).
+/// `Sent` and `MdeiRun::base_vbvs`/`base_ibv` hold Draw #0's exact baseline until flush!).
 struct MdeiDrawEntry {
     src_at: u64,
-    srv_addrs: [u64; crate::indirect::MDEI_MAX_SRVS],
+    desc_addrs: [u64; crate::indirect::MDEI_MAX_DESCS],
     consts: [MdeiConstRef; crate::indirect::MDEI_MAX_CONSTS],
     /// Inline draw arguments for Direct MDEI (`DrawInstanced`: 4 dwords,
     /// `DrawIndexedInstanced`: 5 dwords); unused when `MdeiRun::direct == false`.
     direct_args: [u32; 5],
+    /// Index into `MdeiRun::vbv_entries` for this draw's VBV deltas (`V3-4.2`).
+    vbv_off: u32,
     src_buf_idx: u16,
-    srv_params: [u8; crate::indirect::MDEI_MAX_SRVS],
-    srv_len: u8,
+    /// Index into `MdeiRun::ibv_entries` (`u16::MAX` = no IBV delta).
+    ibv_idx: u16,
+    desc_params: [u8; crate::indirect::MDEI_MAX_DESCS],
+    desc_len: u8,
     const_len: u8,
+    vbv_len: u8,
 }
 
-#[derive(Default)]
 struct MdeiRun {
     active: bool,
     /// True when compacting direct `DrawInstanced`/`DrawIndexedInstanced` calls
     /// straight into the persistently-mapped upload ring (ZERO prelude compute
     /// gather, ZERO UAV->INDIRECT barrier, ZERO `has_prior_indirect_hazard` gate!).
     direct: bool,
+    /// `V3-4.2`: True when an earlier producer on THIS `HostList` could have written
+    /// a source indirect buffer in this run — emits an in-line mid-list `gather_cs`
+    /// + barriers + pipeline restoration right before `ExecuteIndirect(N)` instead
+    /// of prelude hoisting (unlocking `skip_prior_write` draws!).
+    inline_gather: bool,
     list_id: u64,
     part: u64,
     indirect_epoch: u64,
@@ -1142,20 +1201,90 @@ struct MdeiRun {
     persistent_writes: [u64; 4],
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     persistent_len: u8,
-    /// Running 64-bit bitmask of varying SRV root parameter indices (`popcnt <= 2`).
-    union_srv_mask: u64,
-    /// Running 64-bit bitmask of varying root-constant parameter indices (`popcnt <= 2`).
+    /// Running 64-bit bitmask of varying root descriptor (`SRV`/`CBV`/`UAV`) params.
+    union_desc_mask: u64,
+    /// Running 64-bit bitmask of varying root-constant parameter indices.
     union_const_mask: u64,
+    /// Running 32-bit bitmask of varying VBV slots (`popcnt <= MDEI_MAX_VBVS`).
+    union_vbv_mask: u32,
+    /// True if any draw in this run changed the bound index buffer.
+    union_has_ibv: bool,
+    /// Last VBVs (slots 0..8) / IBV bound via `IASetVertexBuffers` / `IASetIndexBuffer`.
+    last_bound_vbvs: [D3D12_VERTEX_BUFFER_VIEW; MDEI_VBV_SLOTS_TRACKED],
+    last_bound_ibv: D3D12_INDEX_BUFFER_VIEW,
+    /// Draw #0's baseline VBVs (slots 0..8) / IBV snapshotted at run start.
+    base_vbvs: [D3D12_VERTEX_BUFFER_VIEW; MDEI_VBV_SLOTS_TRACKED],
+    base_ibv: D3D12_INDEX_BUFFER_VIEW,
     /// Raw `ID3D12Resource` pointers for indirect argument buffers (kept alive by
     /// `list.hold_copy` / `rect_indirect_cache` until flush; avoids per-run COM AddRef/Release).
     buf_raws: Vec<usize>,
     draws: Vec<MdeiDrawEntry>,
     /// Flat packed captured root-constant words referenced by `MdeiConstRef`.
     const_words: Vec<u32>,
+    /// Flat packed captured VBV deltas `(slot, view)` referenced by `MdeiDrawEntry::vbv_off`.
+    vbv_entries: Vec<(u8, D3D12_VERTEX_BUFFER_VIEW)>,
+    /// Flat packed captured IBV deltas referenced by `MdeiDrawEntry::ibv_idx`.
+    ibv_entries: Vec<D3D12_INDEX_BUFFER_VIEW>,
     /// Reusable scratch buffer for packing prefix/direct command dwords at flush time.
     prefix_scratch: Vec<u32>,
     /// Reusable scratch buffer for `(src_buf_idx, src_at)` pairs at flush time.
     entry_scratch: Vec<(u16, u64)>,
+    /// Reusable scratch buffers for in-line mid-list `gather_cs` upload & per-source job spans.
+    inline_words: Vec<u32>,
+    inline_src_groups: Vec<(usize, u32, u32)>,
+}
+
+impl Default for MdeiRun {
+    fn default() -> Self {
+        Self {
+            active: false,
+            direct: false,
+            inline_gather: false,
+            list_id: 0,
+            part: 0,
+            indirect_epoch: 0,
+            pso_raw: 0,
+            root_raw: 0,
+            kind: 0,
+            stride: 0,
+            compute: false,
+            writes_uav: false,
+            plain_sig_raw: 0,
+            table_gen: 0,
+            constants_gen: 0,
+            view_gen: 0,
+            used_table_mask: 0,
+            fast_append_ok: false,
+            all_srvs_cached: false,
+            live_serial: 0,
+            moved_domains: [0; 3],
+            seq: 0,
+            opened: 0,
+            refresh_epoch: 0,
+            tex_writes: 0,
+            frame: 0,
+            persistent_ids: [0; 4],
+            persistent_writes: [0; 4],
+            persistent_len: 0,
+            union_desc_mask: 0,
+            union_const_mask: 0,
+            union_vbv_mask: 0,
+            union_has_ibv: false,
+            last_bound_vbvs: [D3D12_VERTEX_BUFFER_VIEW::default(); MDEI_VBV_SLOTS_TRACKED],
+            last_bound_ibv: D3D12_INDEX_BUFFER_VIEW::default(),
+            base_vbvs: [D3D12_VERTEX_BUFFER_VIEW::default(); MDEI_VBV_SLOTS_TRACKED],
+            base_ibv: D3D12_INDEX_BUFFER_VIEW::default(),
+            buf_raws: Vec::new(),
+            draws: Vec::new(),
+            const_words: Vec::new(),
+            vbv_entries: Vec::new(),
+            ibv_entries: Vec::new(),
+            prefix_scratch: Vec::new(),
+            entry_scratch: Vec::new(),
+            inline_words: Vec::new(),
+            inline_src_groups: Vec::new(),
+        }
+    }
 }
 
 impl MdeiRun {
@@ -1163,28 +1292,36 @@ impl MdeiRun {
     fn clear_for_reuse(&mut self) {
         self.active = false;
         self.direct = false;
+        self.inline_gather = false;
         self.fast_append_ok = false;
         self.all_srvs_cached = false;
         self.persistent_len = 0;
-        self.union_srv_mask = 0;
+        self.union_desc_mask = 0;
         self.union_const_mask = 0;
+        self.union_vbv_mask = 0;
+        self.union_has_ibv = false;
         self.buf_raws.clear();
         self.draws.clear();
         self.const_words.clear();
+        self.vbv_entries.clear();
+        self.ibv_entries.clear();
     }
 
-    /// Returns true if adding `cap`'s varying SRV and constant parameter indices
-    /// stays within `MdeiSigKey`'s 4-SRV + 3-constant limit (4-instruction `popcnt`).
+    /// Returns true if adding `cap`'s varying root descriptor and constant parameter
+    /// indices (and `in_cap`'s VBV slots) stays within `MdeiSigKey` limits.
     #[inline(always)]
-    fn can_accept_capture(&self, cap: &MdeiRootCapture) -> bool {
-        (self.union_srv_mask | cap.srv_mask).count_ones() <= crate::indirect::MDEI_MAX_SRVS as u32
+    fn can_accept_capture(&self, cap: &MdeiRootCapture, in_cap: &MdeiInputCapture) -> bool {
+        (self.union_desc_mask | cap.desc_mask).count_ones() <= crate::indirect::MDEI_MAX_DESCS as u32
             && (self.union_const_mask | cap.const_mask).count_ones() <= crate::indirect::MDEI_MAX_CONSTS as u32
+            && (self.union_vbv_mask | in_cap.vbv_mask).count_ones() <= crate::indirect::MDEI_MAX_VBVS as u32
     }
 
     #[inline(always)]
-    fn record_capture_union(&mut self, cap: &MdeiRootCapture) {
-        self.union_srv_mask |= cap.srv_mask;
+    fn record_capture_union(&mut self, cap: &MdeiRootCapture, in_cap: &MdeiInputCapture) {
+        self.union_desc_mask |= cap.desc_mask;
         self.union_const_mask |= cap.const_mask;
+        self.union_vbv_mask |= in_cap.vbv_mask;
+        self.union_has_ibv |= in_cap.ibv.is_some();
     }
 
     #[inline]
@@ -1194,8 +1331,9 @@ impl MdeiRun {
         src_at: u64,
         direct_args: [u32; 5],
         cap: &MdeiRootCapture,
+        in_cap: &MdeiInputCapture,
     ) {
-        self.record_capture_union(cap);
+        self.record_capture_union(cap, in_cap);
         let mut consts = [MdeiConstRef::default(); crate::indirect::MDEI_MAX_CONSTS];
         for i in 0..usize::from(cap.const_len) {
             let cs = &cap.consts[i];
@@ -1209,15 +1347,35 @@ impl MdeiRun {
                 words_off: off,
             };
         }
+        let vbv_off = self.vbv_entries.len() as u32;
+        for i in 0..usize::from(in_cap.vbv_len) {
+            self.vbv_entries.push(in_cap.vbvs[i]);
+        }
+        let ibv_idx = if let Some(ibv) = in_cap.ibv {
+            let idx = self.ibv_entries.len() as u16;
+            self.ibv_entries.push(ibv);
+            idx
+        } else {
+            u16::MAX
+        };
+        let mut desc_addrs = [0u64; crate::indirect::MDEI_MAX_DESCS];
+        let mut desc_params = [0u8; crate::indirect::MDEI_MAX_DESCS];
+        for i in 0..usize::from(cap.desc_len) {
+            desc_params[i] = cap.descs[i].0;
+            desc_addrs[i] = cap.descs[i].2;
+        }
         self.draws.push(MdeiDrawEntry {
             src_at,
-            srv_addrs: [cap.srvs[0].1, cap.srvs[1].1, cap.srvs[2].1, cap.srvs[3].1],
+            desc_addrs,
             consts,
             direct_args,
+            vbv_off,
             src_buf_idx,
-            srv_params: [cap.srvs[0].0, cap.srvs[1].0, cap.srvs[2].0, cap.srvs[3].0],
-            srv_len: cap.srv_len,
+            ibv_idx,
+            desc_params,
+            desc_len: cap.desc_len,
             const_len: cap.const_len,
+            vbv_len: in_cap.vbv_len,
         });
     }
 
@@ -1250,7 +1408,10 @@ mod mdei_stats {
     pub const FALLBACK_TABLE: usize = 5;
     pub const SKIP_PRIOR_WRITE: usize = 6;
     pub const SKIP_OTHER: usize = 7;
-    pub const LEN: usize = 8;
+    pub const INLINE_BATCHES: usize = 8;
+    pub const INLINE_DRAWS: usize = 9;
+    pub const VBV_IBV_BATCHES: usize = 10;
+    pub const LEN: usize = 11;
 
     static C: [AtomicU64; LEN] = [const { AtomicU64::new(0) }; LEN];
     static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -1279,8 +1440,8 @@ mod mdei_stats {
             0.0
         };
         tracing::info!(
-            "mdei (LARP_MDEI=1) frame={f}: batches={} draws_batched={} (avg={:.1}/batch) calls_saved={} solo={} table_roll_breaks={} sig_fallbacks={} skip_prior_write={} skip_other={}",
-            v[BATCHES], v[DRAWS_BATCHED], avg_batch, v[CALLS_SAVED], v[SOLO_RUNS], v[FALLBACK_TABLE], v[FALLBACK_SIG], v[SKIP_PRIOR_WRITE], v[SKIP_OTHER]
+            "mdei (LARP_MDEI=1) frame={f}: batches={} draws_batched={} (avg={:.1}/batch) calls_saved={} inline_batches={} inline_draws={} vbv_ibv_batches={} solo={} table_roll_breaks={} sig_fallbacks={} skip_prior_write={} skip_other={}",
+            v[BATCHES], v[DRAWS_BATCHED], avg_batch, v[CALLS_SAVED], v[INLINE_BATCHES], v[INLINE_DRAWS], v[VBV_IBV_BATCHES], v[SOLO_RUNS], v[FALLBACK_TABLE], v[FALLBACK_SIG], v[SKIP_PRIOR_WRITE], v[SKIP_OTHER]
         );
     }
 }
@@ -6722,8 +6883,8 @@ impl Sent {
     #[inline(always)]
     fn begin_mdei_capture(&mut self) {
         self.mdei_capture_active = true;
-        self.mdei_capture.srv_len = 0;
-        self.mdei_capture.srv_mask = 0;
+        self.mdei_capture.desc_len = 0;
+        self.mdei_capture.desc_mask = 0;
         self.mdei_capture.const_len = 0;
         self.mdei_capture.const_mask = 0;
         self.mdei_capture.table_changed = false;
@@ -6747,14 +6908,92 @@ impl Sent {
         std::mem::take(&mut self.mdei_capture)
     }
 
+    /// Returns `(desc_kind, baseline_gpu_va)` for a root descriptor (`SRV`, `CBV`, or `UAV`).
     #[inline]
-    fn baseline_srv(&self, compute: bool, param: u8) -> Option<u64> {
+    fn baseline_desc(&self, compute: bool, param: u8) -> Option<(u8, u64)> {
         let c = usize::from(compute);
         let p = usize::from(param);
-        if p < SENT_INLINE && self.kinds[c][p] == Arg::Srv as u8 {
-            Some(self.values[c][p])
+        if p >= SENT_INLINE {
+            return None;
+        }
+        let k = self.kinds[c][p];
+        let dk = if k == Arg::Srv as u8 {
+            crate::indirect::MDEI_DESC_SRV
+        } else if k == Arg::Cbv as u8 {
+            crate::indirect::MDEI_DESC_CBV
+        } else if k == Arg::Uav as u8 {
+            crate::indirect::MDEI_DESC_UAV
         } else {
-            None
+            return None;
+        };
+        Some((dk, self.values[c][p]))
+    }
+
+    /// Replays all Draw #0 baseline compute root arguments onto `list.list`
+    /// after an in-line mid-list `gather_cs` clobbered the compute root signature.
+    unsafe fn rebind_all_compute(&self, list: &HostList) {
+        let c = 1usize;
+        for p in 0..SENT_INLINE {
+            let k = self.kinds[c][p];
+            if k == 0 {
+                continue;
+            }
+            let param = p as u32;
+            let val = self.values[c][p];
+            unsafe {
+                if k == Arg::Srv as u8 {
+                    list.list.SetComputeRootShaderResourceView(param, val);
+                } else if k == Arg::Cbv as u8 {
+                    list.list.SetComputeRootConstantBufferView(param, val);
+                } else if k == Arg::Uav as u8 {
+                    list.list.SetComputeRootUnorderedAccessView(param, val);
+                } else if k == Arg::Table as u8 {
+                    list.list
+                        .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+                } else if k == Arg::Constants as u8 {
+                    let s = self.const_slot[c][p];
+                    if s != u8::MAX {
+                        let ic = &self.inline_consts[c][s as usize];
+                        if ic.len > 0 {
+                            list.list.SetComputeRoot32BitConstants(
+                                param,
+                                u32::from(ic.len),
+                                ic.words.as_ptr().cast(),
+                                0,
+                            );
+                        }
+                    } else if let Some(w) = self.words[c].get(p)
+                        && !w.is_empty()
+                    {
+                        list.list
+                            .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                    }
+                }
+            }
+        }
+        for (idx, &(k, val)) in self.extra[c].iter().enumerate() {
+            if k == 0 {
+                continue;
+            }
+            let param = (SENT_INLINE + idx) as u32;
+            unsafe {
+                if k == Arg::Srv as u8 {
+                    list.list.SetComputeRootShaderResourceView(param, val);
+                } else if k == Arg::Cbv as u8 {
+                    list.list.SetComputeRootConstantBufferView(param, val);
+                } else if k == Arg::Uav as u8 {
+                    list.list.SetComputeRootUnorderedAccessView(param, val);
+                } else if k == Arg::Table as u8 {
+                    list.list
+                        .SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: val });
+                } else if k == Arg::Constants as u8
+                    && let Some(w) = self.words[c].get(param as usize)
+                    && !w.is_empty()
+                {
+                    list.list
+                        .SetComputeRoot32BitConstants(param, w.len() as u32, w.as_ptr().cast(), 0);
+                }
+            }
         }
     }
 
@@ -6774,35 +7013,50 @@ impl Sent {
     }
 
     #[inline]
-    fn capture_srv(&mut self, compute: bool, param: u32, value: u64) {
+    fn capture_desc(&mut self, compute: bool, param: u32, kind: Arg, value: u64) {
         let c = usize::from(compute);
         let p = param as usize;
-        let same_as_base = p < SENT_INLINE
-            && self.kinds[c][p] == Arg::Srv as u8
-            && self.values[c][p] == value;
+        let k = kind as u8;
+        let same_as_base = p < SENT_INLINE && self.kinds[c][p] == k && self.values[c][p] == value;
         if same_as_base {
             return;
         }
         let cap = &mut self.mdei_capture;
-        if p >= SENT_INLINE || self.kinds[c][p] != Arg::Srv as u8 {
+        // Require exact baseline `Arg` kind match (`Arg::Srv`/`Arg::Cbv`/`Arg::Uav`) —
+        // automatically excludes tabled root UAVs (`Arg::Table`)!
+        if p >= SENT_INLINE || self.kinds[c][p] != k {
             cap.incompatible = true;
             return;
         }
+        let dk = match kind {
+            Arg::Srv => crate::indirect::MDEI_DESC_SRV,
+            Arg::Cbv => crate::indirect::MDEI_DESC_CBV,
+            Arg::Uav => crate::indirect::MDEI_DESC_UAV,
+            _ => {
+                cap.incompatible = true;
+                return;
+            }
+        };
         let p8 = param as u8;
-        for i in 0..usize::from(cap.srv_len) {
-            if cap.srvs[i].0 == p8 {
-                cap.srvs[i].1 = value;
+        for i in 0..usize::from(cap.desc_len) {
+            if cap.descs[i].0 == p8 {
+                cap.descs[i].2 = value;
                 return;
             }
         }
-        let len = usize::from(cap.srv_len);
-        if len < cap.srvs.len() {
-            cap.srvs[len] = (p8, value);
-            cap.srv_len += 1;
-            cap.srv_mask |= 1u64 << p8;
+        let len = usize::from(cap.desc_len);
+        if len < cap.descs.len() {
+            cap.descs[len] = (p8, dk, value);
+            cap.desc_len += 1;
+            cap.desc_mask |= 1u64 << p8;
         } else {
             cap.incompatible = true;
         }
+    }
+
+    #[inline]
+    fn capture_srv(&mut self, compute: bool, param: u32, value: u64) {
+        self.capture_desc(compute, param, Arg::Srv, value);
     }
 
     #[inline]
@@ -6913,23 +7167,8 @@ impl Sent {
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         if self.mdei_capture_active {
             match kind {
-                Arg::Srv => self.capture_srv(compute, param, value),
+                Arg::Srv | Arg::Cbv | Arg::Uav => self.capture_desc(compute, param, kind, value),
                 Arg::Table => self.capture_table(compute, param, value),
-                Arg::Cbv | Arg::Uav => {
-                    let c = usize::from(compute);
-                    let p = param as usize;
-                    let k = kind as u8;
-                    let same_as_base = if p < SENT_INLINE {
-                        self.kinds[c][p] == k && self.values[c][p] == value
-                    } else {
-                        self.extra[c]
-                            .get(p - SENT_INLINE)
-                            .is_some_and(|&(ek, ev)| ek == k && ev == value)
-                    };
-                    if !same_as_base {
-                        self.mdei_capture.incompatible = true;
-                    }
-                }
                 Arg::Constants => {
                     self.mdei_capture.incompatible = true;
                 }
@@ -9432,6 +9671,8 @@ impl State {
                 unsafe {
                     let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
                     l.IASetVertexBuffers(0, Some(slice));
+                    let track = count.min(MDEI_VBV_SLOTS_TRACKED);
+                    self.mdei_run.last_bound_vbvs[..track].copy_from_slice(&slice[..track]);
                 }
             }
             if whole {
@@ -9462,6 +9703,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.mdei_run.last_bound_ibv = view;
             if cfg!(feature = "diagnostics") || shadow.has_uploaded() {
                 self.input_copies.push((true, std::sync::Arc::clone(shadow), v.address, u64::from(size)));
             }
@@ -16982,7 +17224,7 @@ impl State {
             // (A clamp, rect expansion, or check bound its own compute pipeline and root
             // and wrote ONLY its own scratch `bounded_raw` buffer — never poison other buffers!)
             if ran_compute || checked {
-                list.note_written_buffer(bounded_raw as usize);
+                list.note_written_range(bounded_raw as usize, at, u64::from(exec_stride));
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
                 self.bump_draw_state();
@@ -17020,7 +17262,9 @@ impl State {
         let diag_capture = crate::passrec::on() || crate::capture::bytes_wanted().is_some();
         #[cfg(not(feature = "diagnostics"))]
         let diag_capture = false;
-        let prior_indirect_hazard = list.has_indirect_hazard_for(bounded_raw as usize);
+        let prior_indirect_hazard =
+            list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride));
+        let allow_inline = crate::indirect::mdei_inline_allowed(is_compute);
         let mdei_eligible = crate::indirect::mdei_enabled()
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
@@ -17030,7 +17274,7 @@ impl State {
             && count.is_none()
             && parts.is_none()
             && !ran_compute
-            && !prior_indirect_hazard
+            && (!prior_indirect_hazard || allow_inline)
             && at.is_multiple_of(4)
             && at.saturating_add(u64::from(exec_stride)) <= u64::from(u32::MAX)
             && self.quad_mask.is_none()
@@ -17051,6 +17295,7 @@ impl State {
                 list,
                 p,
                 mdei_eligible,
+                allow_inline,
                 is_compute,
                 bind_idx,
                 cur_list_id,
@@ -17104,10 +17349,12 @@ impl State {
             }
         }
 
-        // Phase 18B / Stage 3.2: start a new indirect MDEI run at Draw #0 (re-check
-        // scoped hazard after `prepare`/`bind` in case a foreign pass wrote GPU memory).
+        // Phase 18B / Stage 3.2 / V3-4.2: start a new indirect MDEI run at Draw #0
+        // (re-check scoped hazard after `prepare`/`bind`; hazardous buffers use in-line gather).
+        let hazard_after_prep =
+            list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride));
         if mdei_eligible
-            && !list.has_indirect_hazard_for(bounded_raw as usize)
+            && (!hazard_after_prep || allow_inline)
             && self.host_pipeline == pso_raw_cur
             && self.host_roots[bind_idx] == root_raw_cur
             && !bounded_raw.is_null()
@@ -17116,6 +17363,7 @@ impl State {
             if let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize) {
                 self.mdei_run.active = true;
                 self.mdei_run.direct = false;
+                self.mdei_run.inline_gather = hazard_after_prep;
                 self.mdei_run.list_id = cur_list_id;
                 self.mdei_run.part = self.part;
                 self.mdei_run.indirect_epoch = list.indirect_epoch();
@@ -17129,16 +17377,28 @@ impl State {
                 self.mdei_run.table_gen = self.table_gen[bind_idx];
                 self.mdei_run.constants_gen = self.constants_gen[bind_idx];
                 self.mdei_run.view_gen = self.view_gen[bind_idx];
+                if !is_compute && matches!(exec_kind, DRAW | INDEXED) {
+                    if p.slots != 0 && (p.slots & !MDEI_VBV_TRACKED_MASK) == 0 {
+                        let cnt = (32 - p.slots.leading_zeros()) as usize;
+                        self.mdei_run.base_vbvs[..cnt].copy_from_slice(&self.mdei_run.last_bound_vbvs[..cnt]);
+                    }
+                    if exec_kind == INDEXED {
+                        self.mdei_run.base_ibv = self.mdei_run.last_bound_ibv;
+                    }
+                }
                 self.snapshot_mdei_fast_append(list, p, is_compute);
                 self.mdei_run.draws.push(MdeiDrawEntry {
                     src_at: at,
-                    srv_addrs: [0; crate::indirect::MDEI_MAX_SRVS],
+                    desc_addrs: [0; crate::indirect::MDEI_MAX_DESCS],
                     consts: [MdeiConstRef::default(); crate::indirect::MDEI_MAX_CONSTS],
                     direct_args: [0; 5],
+                    vbv_off: 0,
                     src_buf_idx,
-                    srv_params: [0; crate::indirect::MDEI_MAX_SRVS],
-                    srv_len: 0,
+                    ibv_idx: u16::MAX,
+                    desc_params: [0; crate::indirect::MDEI_MAX_DESCS],
+                    desc_len: 0,
                     const_len: 0,
+                    vbv_len: 0,
                 });
                 if is_compute {
                     self.note_dispatched();
@@ -17315,6 +17575,7 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         mdei_eligible: bool,
+        allow_inline: bool,
         is_compute: bool,
         bind_idx: usize,
         cur_list_id: u64,
@@ -17326,8 +17587,9 @@ impl State {
         bounded_raw: *mut std::ffi::c_void,
         at: u64,
     ) -> Option<IndirectOutcome> {
+        const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
-        let can_try_append = mdei_eligible
+        let base_ok = mdei_eligible
             && !self.mdei_run.direct
             && self.mdei_run.draws.len() < MDEI_MAX_BATCH
             && self.mdei_run.list_id == cur_list_id
@@ -17341,51 +17603,76 @@ impl State {
             && self.host_pipeline == pso_raw_cur
             && self.host_roots[bind_idx] == root_raw_cur
             && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-            && (is_compute
-                || (self.ff_dirty == 0 && self.inputs_still_standing(list, p.slots, exec_kind == INDEXED)));
-        if can_try_append {
-            let used_fast = self.try_mdei_fast_capture(list, p, is_compute);
-            if !used_fast {
-                self.sent.begin_mdei_capture();
-                let bind_ok = self.bind_inner(list, p, is_compute, false);
-                self.sent.end_mdei_capture();
-                if !bind_ok {
-                    return Some(IndirectOutcome::Dropped);
+            && (is_compute || self.ff_dirty == 0);
+        if base_ok {
+            let inputs_standing = is_compute || self.inputs_still_standing(list, p.slots, exec_kind == INDEXED);
+            // Bucket 1 fix: when VBV/IBV changed (`!inputs_standing`), NEVER run speculative
+            // `capture_mdei_inputs` + `bind_inner` if any read descriptor table was dirtied
+            // (95% of VBV changes also change materials; bail in 2 ns to avoid double work!).
+            let vbv_capture_ok = inputs_standing
+                || (matches!(exec_kind, DRAW | INDEXED)
+                    && (p.slots & !MDEI_VBV_TRACKED_MASK) == 0
+                    && (self.mdei_table_dirty_mask[bind_idx] & self.mdei_run.used_table_mask) == 0);
+            if vbv_capture_ok {
+                let used_fast = self.try_mdei_fast_capture(list, p, is_compute);
+                if !used_fast {
+                    self.sent.begin_mdei_capture();
+                    let bind_ok = self.bind_inner(list, p, is_compute, false);
+                    self.sent.end_mdei_capture();
+                    if !bind_ok {
+                        return Some(IndirectOutcome::Dropped);
+                    }
                 }
-            }
-            let cap = self.sent.mdei_capture();
-            let table_changed = cap.table_changed;
-            let cap_ok = !cap.incompatible
-                && !table_changed
-                && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-                && !list.has_indirect_hazard_for(bounded_raw as usize)
-                && self.mdei_run.can_accept_capture(cap);
-            if cap_ok {
-                if let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize) {
-                    self.mdei_run.push_captured_draw(src_buf_idx, at, [0; 5], cap);
-                    if !used_fast {
-                        self.mdei_table_dirty_mask[bind_idx] = 0;
-                    }
-                    if !is_compute {
-                        self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
-                        self.targets_used(list);
-                    }
-                    if is_compute
-                        && let Some(trace) = crate::rrspec::trace_of(p)
-                    {
-                        crate::rrspec::traced(trace, &self.table_views(p, true));
-                    }
-                    if is_compute {
-                        self.note_dispatched();
+                let root_ok = {
+                    let cap = self.sent.mdei_capture();
+                    let hazard_now =
+                        list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride));
+                    (!cap.incompatible
+                        && !cap.table_changed
+                        && list.peek_pass_state() == crate::host::PASS_STATE_NONE
+                        && (!hazard_now || allow_inline))
+                        .then_some(hazard_now)
+                };
+                if let Some(hazard_now) = root_ok {
+                    let in_cap_opt = if inputs_standing {
+                        Some(MdeiInputCapture::default())
                     } else {
-                        self.note_drawn();
+                        self.capture_mdei_inputs(list, p.slots, exec_kind == INDEXED)
+                    };
+                    if let Some(in_cap) = in_cap_opt {
+                        let cap = self.sent.mdei_capture();
+                        if self.mdei_run.can_accept_capture(cap, &in_cap)
+                            && let Some(src_buf_idx) = self.mdei_run.intern_buf_raw(bounded_raw as usize)
+                        {
+                            self.mdei_run.inline_gather |= hazard_now;
+                            self.mdei_run.push_captured_draw(src_buf_idx, at, [0; 5], cap, &in_cap);
+                            if !used_fast {
+                                self.mdei_table_dirty_mask[bind_idx] = 0;
+                            }
+                            if !is_compute {
+                                if inputs_standing {
+                                    self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
+                                }
+                                self.targets_used(list);
+                            }
+                            if is_compute
+                                && let Some(trace) = crate::rrspec::trace_of(p)
+                            {
+                                crate::rrspec::traced(trace, &self.table_views(p, true));
+                            }
+                            if is_compute {
+                                self.note_dispatched();
+                            } else {
+                                self.note_drawn();
+                            }
+                            return Some(IndirectOutcome::Ran);
+                        }
                     }
-                    return Some(IndirectOutcome::Ran);
                 }
-            }
-            #[cfg(feature = "diagnostics")]
-            if table_changed {
-                mdei_stats::add(mdei_stats::FALLBACK_TABLE, 1);
+                #[cfg(feature = "diagnostics")]
+                if self.sent.mdei_capture().table_changed {
+                    mdei_stats::add(mdei_stats::FALLBACK_TABLE, 1);
+                }
             }
         }
         self.flush_mdei(list);
@@ -17524,6 +17811,67 @@ impl State {
                 shadow.used_by(list, *address, *len, Ask::sized(who, *len));
             }
         }
+    }
+
+    /// `V3-4.2`: Resolves changed VBV/IBV views for Draws #1..#(N-1) without issuing
+    /// `IASetVertexBuffers`/`IASetIndexBuffer` onto `list.list`, diffing against
+    /// `self.mdei_run.base_vbvs` / `self.mdei_run.base_ibv`. Returns `None` if a
+    /// required shadow is missing or more than `MDEI_MAX_VBVS` slots differ.
+    #[inline]
+    fn capture_mdei_inputs(
+        &mut self,
+        list: &HostList,
+        slots: u32,
+        indexed: bool,
+    ) -> Option<MdeiInputCapture> {
+        let mut cap = MdeiInputCapture::default();
+        if slots != 0 {
+            let mut rem = slots;
+            while rem != 0 {
+                let slot = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let v = self.vertex[slot];
+                let view = if v.address == 0 || v.size == 0 {
+                    D3D12_VERTEX_BUFFER_VIEW::default()
+                } else {
+                    let shadow = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex)?;
+                    let size = backed_view_size(v.size, shadow.left(v.address));
+                    if size == 0 {
+                        return None;
+                    }
+                    shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Vertex, u64::from(size)));
+                    D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: size,
+                        StrideInBytes: v.stride,
+                    }
+                };
+                if !vbv_eq(view, self.mdei_run.base_vbvs[slot]) {
+                    let len = usize::from(cap.vbv_len);
+                    if len >= crate::indirect::MDEI_MAX_VBVS {
+                        return None;
+                    }
+                    cap.vbvs[len] = (slot as u8, view);
+                    cap.vbv_len += 1;
+                    cap.vbv_mask |= 1u32 << slot;
+                }
+            }
+        }
+        if indexed {
+            let v = self.index;
+            let shadow = self.memo.find_ref(v.address, u64::from(v.size), Asker::Index)?;
+            let size = index_view_size(v.size, shadow.left(v.address))?;
+            shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Index, u64::from(size)));
+            let view = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: shadow.gpu(v.address),
+                SizeInBytes: size,
+                Format: DXGI_FORMAT(v.format as i32),
+            };
+            if !ibv_eq(view, self.mdei_run.base_ibv) {
+                cap.ibv = Some(view);
+            }
+        }
+        Some(cap)
     }
 
     #[inline]
@@ -17792,12 +18140,12 @@ impl State {
         }
     }
 
-    /// Stage 3.2 Direct MDEI (`DrawInstanced` / `DrawIndexedInstanced`):
-    /// Packs consecutive same-PSO direct draws that vary only in draw arguments,
-    /// root constants (`b*`), and/or root SRVs (`t*`) directly into the fence-guarded
-    /// 32 MiB persistently-mapped upload ring and emits ONE `ExecuteIndirect(N)` on
-    /// flush — ZERO GPU prelude compute dispatch, ZERO barriers, and NEVER gated by
-    /// `has_prior_indirect_hazard`!
+    /// Stage 3.2 / V3-4.2 Direct MDEI (`DrawInstanced` / `DrawIndexedInstanced`):
+    /// Packs consecutive same-PSO direct draws that vary in draw arguments,
+    /// VBVs/IBV, root constants (`b*`), and/or root descriptors (`SRV`/`CBV`/`UAV`)
+    /// directly into the fence-guarded 32 MiB persistently-mapped upload ring and
+    /// emits ONE `ExecuteIndirect(N)` on flush — ZERO GPU prelude compute dispatch,
+    /// ZERO barriers, and NEVER gated by `has_prior_indirect_hazard`!
     fn try_direct_mdei(
         &mut self,
         list: &HostList,
@@ -17809,8 +18157,9 @@ impl State {
         let pso_raw_cur = p.pso.as_raw() as usize;
         let root_raw_cur = p.root.as_raw() as usize;
         let cur_list_id = list.id();
+        let need_ibv = indexed && exec_kind == 1;
         if self.mdei_run.active {
-            let can_try_append = self.mdei_run.direct
+            let base_ok = self.mdei_run.direct
                 && self.mdei_run.draws.len() < MDEI_MAX_BATCH
                 && self.mdei_run.list_id == cur_list_id
                 && self.mdei_run.part == self.part
@@ -17821,32 +18170,52 @@ impl State {
                 && self.host_pipeline == pso_raw_cur
                 && self.host_roots[0] == root_raw_cur
                 && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-                && self.ff_dirty == 0
-                && self.inputs_still_standing(list, p.slots, indexed);
-            if can_try_append {
-                let used_fast = self.try_mdei_fast_capture(list, p, false);
-                if !used_fast {
-                    self.sent.begin_mdei_capture();
-                    let bind_ok = self.bind_inner(list, p, false, false);
-                    self.sent.end_mdei_capture();
-                    if !bind_ok {
-                        return false;
-                    }
-                }
-                let cap = self.sent.mdei_capture();
-                let cap_ok = !cap.incompatible
-                    && !cap.table_changed
-                    && list.peek_pass_state() == crate::host::PASS_STATE_NONE
-                    && self.mdei_run.can_accept_capture(cap);
-                if cap_ok {
-                    self.mdei_run.push_captured_draw(0, 0, direct_args, cap);
+                && self.ff_dirty == 0;
+            if base_ok {
+                let inputs_standing = self.inputs_still_standing(list, p.slots, need_ibv);
+                // Bucket 1 fix: never speculatively resolve changed VBV/IBVs when a
+                // read descriptor table was dirtied (avoids double input_buffers + bind_inner!).
+                let vbv_capture_ok = inputs_standing
+                    || ((p.slots & !MDEI_VBV_TRACKED_MASK) == 0
+                        && (self.mdei_table_dirty_mask[0] & self.mdei_run.used_table_mask) == 0);
+                if vbv_capture_ok {
+                    let used_fast = self.try_mdei_fast_capture(list, p, false);
                     if !used_fast {
-                        self.mdei_table_dirty_mask[0] = 0;
+                        self.sent.begin_mdei_capture();
+                        let bind_ok = self.bind_inner(list, p, false, false);
+                        self.sent.end_mdei_capture();
+                        if !bind_ok {
+                            return false;
+                        }
                     }
-                    self.mdei_note_standing_inputs(list, p.slots, indexed);
-                    self.targets_used(list);
-                    self.note_drawn();
-                    return true;
+                    let root_ok = {
+                        let cap = self.sent.mdei_capture();
+                        !cap.incompatible
+                            && !cap.table_changed
+                            && list.peek_pass_state() == crate::host::PASS_STATE_NONE
+                    };
+                    if root_ok {
+                        let in_cap_opt = if inputs_standing {
+                            Some(MdeiInputCapture::default())
+                        } else {
+                            self.capture_mdei_inputs(list, p.slots, need_ibv)
+                        };
+                        if let Some(in_cap) = in_cap_opt {
+                            let cap = self.sent.mdei_capture();
+                            if self.mdei_run.can_accept_capture(cap, &in_cap) {
+                                self.mdei_run.push_captured_draw(0, 0, direct_args, cap, &in_cap);
+                                if !used_fast {
+                                    self.mdei_table_dirty_mask[0] = 0;
+                                }
+                                if inputs_standing {
+                                    self.mdei_note_standing_inputs(list, p.slots, need_ibv);
+                                }
+                                self.targets_used(list);
+                                self.note_drawn();
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
             self.flush_mdei(list);
@@ -17895,6 +18264,7 @@ impl State {
         self.mdei_run.clear_for_reuse();
         self.mdei_run.active = true;
         self.mdei_run.direct = true;
+        self.mdei_run.inline_gather = false;
         self.mdei_run.list_id = cur_list_id;
         self.mdei_run.part = self.part;
         self.mdei_run.indirect_epoch = list.indirect_epoch();
@@ -17908,16 +18278,26 @@ impl State {
         self.mdei_run.table_gen = self.table_gen[0];
         self.mdei_run.constants_gen = self.constants_gen[0];
         self.mdei_run.view_gen = self.view_gen[0];
+        if p.slots != 0 && (p.slots & !MDEI_VBV_TRACKED_MASK) == 0 {
+            let cnt = (32 - p.slots.leading_zeros()) as usize;
+            self.mdei_run.base_vbvs[..cnt].copy_from_slice(&self.mdei_run.last_bound_vbvs[..cnt]);
+        }
+        if need_ibv {
+            self.mdei_run.base_ibv = self.mdei_run.last_bound_ibv;
+        }
         self.snapshot_mdei_fast_append(list, p, false);
         self.mdei_run.draws.push(MdeiDrawEntry {
             src_at: 0,
-            srv_addrs: [0; crate::indirect::MDEI_MAX_SRVS],
+            desc_addrs: [0; crate::indirect::MDEI_MAX_DESCS],
             consts: [MdeiConstRef::default(); crate::indirect::MDEI_MAX_CONSTS],
             direct_args,
+            vbv_off: 0,
             src_buf_idx: 0,
-            srv_params: [0; crate::indirect::MDEI_MAX_SRVS],
-            srv_len: 0,
+            ibv_idx: u16::MAX,
+            desc_params: [0; crate::indirect::MDEI_MAX_DESCS],
+            desc_len: 0,
             const_len: 0,
+            vbv_len: 0,
         });
         self.note_drawn();
         true
@@ -17961,6 +18341,7 @@ impl State {
             return;
         }
         let direct = self.mdei_run.direct;
+        let inline_gather = self.mdei_run.inline_gather;
         let compute = self.mdei_run.compute;
         let kind = self.mdei_run.kind;
         let writes_uav = self.mdei_run.writes_uav;
@@ -18014,6 +18395,12 @@ impl State {
 
         let min_run = if direct {
             crate::indirect::mdei_direct_min_run()
+        } else if inline_gather {
+            if compute {
+                crate::indirect::mdei_inline_compute_min_run()
+            } else {
+                crate::indirect::mdei_inline_min_run()
+            }
         } else {
             crate::indirect::mdei_min_run()
         };
@@ -18028,17 +18415,24 @@ impl State {
         if n >= min_run {
             mdei_stats::add(mdei_stats::FALLBACK_SIG, 1);
         }
-        let (union_srv_params, union_srv_len) =
-            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_SRVS }>(self.mdei_run.union_srv_mask);
+        let (union_desc_params, union_desc_len) =
+            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_DESCS }>(self.mdei_run.union_desc_mask);
         let (union_const_params, union_const_len) =
             unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_CONSTS }>(self.mdei_run.union_const_mask);
-        let mut touched_srvs: [(u8, u64); crate::indirect::MDEI_MAX_SRVS] =
-            [(0, 0); crate::indirect::MDEI_MAX_SRVS];
-        let mut touched_srv_n = 0usize;
-        for &param in &union_srv_params[..usize::from(union_srv_len)] {
-            if let Some(base) = self.sent.baseline_srv(compute, param) {
-                touched_srvs[touched_srv_n] = (param, base);
-                touched_srv_n += 1;
+        let (union_vbv_slots, union_vbv_len) = unpack_mdei_vbv_mask(self.mdei_run.union_vbv_mask);
+        let union_has_ibv = self.mdei_run.union_has_ibv;
+        let mut touched_descs: [(u8, Arg, u64); crate::indirect::MDEI_MAX_DESCS] =
+            [(0, Arg::Srv, 0); crate::indirect::MDEI_MAX_DESCS];
+        let mut touched_desc_n = 0usize;
+        for &param in &union_desc_params[..usize::from(union_desc_len)] {
+            if let Some((dk, base)) = self.sent.baseline_desc(compute, param) {
+                let arg_kind = match dk {
+                    crate::indirect::MDEI_DESC_CBV => Arg::Cbv,
+                    crate::indirect::MDEI_DESC_UAV => Arg::Uav,
+                    _ => Arg::Srv,
+                };
+                touched_descs[touched_desc_n] = (param, arg_kind, base);
+                touched_desc_n += 1;
             }
         }
         let mut touched_consts: [(u8, usize, [u32; SENT_WORDS_INLINE]); crate::indirect::MDEI_MAX_CONSTS] =
@@ -18064,11 +18458,11 @@ impl State {
                 }
                 for idx in 1..n {
                     let d = &self.mdei_run.draws[idx];
-                    for &(param, base_val) in &touched_srvs[..touched_srv_n] {
-                        let val = (0..usize::from(d.srv_len))
-                            .find(|&i| d.srv_params[i] == param)
-                            .map_or(base_val, |i| d.srv_addrs[i]);
-                        self.sent.set_srv(list, false, u32::from(param), val);
+                    for &(param, arg_kind, base_val) in &touched_descs[..touched_desc_n] {
+                        let val = (0..usize::from(d.desc_len))
+                            .find(|&i| d.desc_params[i] == param)
+                            .map_or(base_val, |i| d.desc_addrs[i]);
+                        self.sent.set(list, false, u32::from(param), arg_kind, val);
                     }
                     for &(param, base_len, ref base_words) in &touched_consts[..touched_const_n] {
                         let slice = d.consts[..usize::from(d.const_len)]
@@ -18079,6 +18473,23 @@ impl State {
                                 &self.mdei_run.const_words[woff..woff + usize::from(c.len)]
                             });
                         self.sent.constants(list, false, u32::from(param), slice);
+                    }
+                    let vbv_slice = &self.mdei_run.vbv_entries
+                        [d.vbv_off as usize..d.vbv_off as usize + usize::from(d.vbv_len)];
+                    for &slot in &union_vbv_slots[..usize::from(union_vbv_len)] {
+                        let view = vbv_slice
+                            .iter()
+                            .find(|&&(s, _)| s == slot)
+                            .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
+                        list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                    }
+                    if union_has_ibv {
+                        let view = if d.ibv_idx != u16::MAX {
+                            self.mdei_run.ibv_entries[usize::from(d.ibv_idx)]
+                        } else {
+                            self.mdei_run.base_ibv
+                        };
+                        list.list.IASetIndexBuffer(Some(&view));
                     }
                     let a = d.direct_args;
                     if kind == 1 {
@@ -18103,11 +18514,11 @@ impl State {
                 }
                 for idx in 1..n {
                     let d = &self.mdei_run.draws[idx];
-                    for &(param, base_val) in &touched_srvs[..touched_srv_n] {
-                        let val = (0..usize::from(d.srv_len))
-                            .find(|&i| d.srv_params[i] == param)
-                            .map_or(base_val, |i| d.srv_addrs[i]);
-                        self.sent.set_srv(list, compute, u32::from(param), val);
+                    for &(param, arg_kind, base_val) in &touched_descs[..touched_desc_n] {
+                        let val = (0..usize::from(d.desc_len))
+                            .find(|&i| d.desc_params[i] == param)
+                            .map_or(base_val, |i| d.desc_addrs[i]);
+                        self.sent.set(list, compute, u32::from(param), arg_kind, val);
                     }
                     for &(param, base_len, ref base_words) in &touched_consts[..touched_const_n] {
                         let slice = d.consts[..usize::from(d.const_len)]
@@ -18118,6 +18529,23 @@ impl State {
                                 &self.mdei_run.const_words[woff..woff + usize::from(c.len)]
                             });
                         self.sent.constants(list, compute, u32::from(param), slice);
+                    }
+                    let vbv_slice = &self.mdei_run.vbv_entries
+                        [d.vbv_off as usize..d.vbv_off as usize + usize::from(d.vbv_len)];
+                    for &slot in &union_vbv_slots[..usize::from(union_vbv_len)] {
+                        let view = vbv_slice
+                            .iter()
+                            .find(|&&(s, _)| s == slot)
+                            .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
+                        list.list.IASetVertexBuffers(u32::from(slot), Some(&[view]));
+                    }
+                    if union_has_ibv {
+                        let view = if d.ibv_idx != u16::MAX {
+                            self.mdei_run.ibv_entries[usize::from(d.ibv_idx)]
+                        } else {
+                            self.mdei_run.base_ibv
+                        };
+                        list.list.IASetIndexBuffer(Some(&view));
                     }
                     if tiny_dispatch {
                         list.list.Dispatch(1, 1, 1);
@@ -18132,39 +18560,67 @@ impl State {
                 }
             }
         }
+        if union_vbv_len > 0 {
+            self.input_vertex = None;
+        }
+        if union_has_ibv {
+            self.input_index = None;
+        }
         self.invalidate_last_draw();
         self.finish_mdei_flush(list, kind, compute, writes_uav);
     }
 
     /// Attempts to compact `self.mdei_run.draws` (`n >= min_run`) into ONE
-    /// root-argument `ExecuteIndirect(N)`:
+    /// root+input-argument `ExecuteIndirect(N)`:
     /// - Direct draws (`direct == true`): packs `[prefix, inline_draw_args, pad]`
     ///   straight into the fence-guarded 32 MiB persistently-mapped upload ring
-    ///   (ZERO GPU prelude compute dispatch, ZERO UAV->INDIRECT barrier!).
-    /// - Indirect draws (`direct == false`): stages CPU prefixes + gather jobs into
-    ///   `HostList`'s prelude gather.
+    ///   (ZERO GPU compute gather, ZERO UAV->INDIRECT barrier!).
+    /// - Clean indirect draws (`!direct && !inline_gather`): stages CPU prefixes +
+    ///   gather jobs into `HostList`'s coalesced submit prelude.
+    /// - Hazardous indirect draws (`!direct && inline_gather`, `V3-4.2`): emits an
+    ///   in-line mid-list `gather_cs` + scoped barriers + pipeline restoration right
+    ///   before `ExecuteIndirect(N)`, eliminating `skip_prior_write` breaks!
     fn try_emit_mdei_batch(&mut self, list: &HostList, kind: u32, compute: bool, direct: bool) -> bool {
         let n = self.mdei_run.draws.len();
+        let inline_gather = !direct && self.mdei_run.inline_gather;
         let root_raw_ptr = self.mdei_run.root_raw as *mut std::ffi::c_void;
         // SAFETY: `p.root` stays alive for all in-flight lists via `host::retire`.
         let Some(root_sig) = (unsafe { ID3D12RootSignature::from_raw_borrowed(&root_raw_ptr) }) else {
             return false;
         };
+        let pso_raw_ptr = self.mdei_run.pso_raw as *mut std::ffi::c_void;
+        // Resolve `orig_pso` up front for `inline_gather` so failure never leaves half-recorded state.
+        let orig_pso = if inline_gather {
+            let Some(p) = (unsafe { ID3D12PipelineState::from_raw_borrowed(&pso_raw_ptr) }) else {
+                return false;
+            };
+            Some(p)
+        } else {
+            None
+        };
 
-        // 1. Canonical sorted SRV parameters & baseline GPU VAs from `self.sent`.
-        if self.mdei_run.union_srv_mask.count_ones() > crate::indirect::MDEI_MAX_SRVS as u32
+        // 1. Validate masks & unpack VBV / IBV / Descriptor (`SRV`/`CBV`/`UAV`) / Constant parameters.
+        if self.mdei_run.union_desc_mask.count_ones() > crate::indirect::MDEI_MAX_DESCS as u32
             || self.mdei_run.union_const_mask.count_ones() > crate::indirect::MDEI_MAX_CONSTS as u32
+            || self.mdei_run.union_vbv_mask.count_ones() > crate::indirect::MDEI_MAX_VBVS as u32
         {
             return false;
         }
-        let (srv_params, srv_count) =
-            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_SRVS }>(self.mdei_run.union_srv_mask);
-        let mut base_srvs = [0u64; crate::indirect::MDEI_MAX_SRVS];
-        for si in 0..usize::from(srv_count) {
-            let Some(v) = self.sent.baseline_srv(compute, srv_params[si]) else {
+        let has_ibv = self.mdei_run.union_has_ibv;
+        let (vbv_slots, vbv_count) = unpack_mdei_vbv_mask(self.mdei_run.union_vbv_mask);
+        if (has_ibv || vbv_count > 0) && !matches!(kind, 0 | 1) {
+            return false;
+        }
+        let (desc_params, desc_count) =
+            unpack_mdei_mask::<{ crate::indirect::MDEI_MAX_DESCS }>(self.mdei_run.union_desc_mask);
+        let mut desc_kinds = [crate::indirect::MDEI_DESC_SRV; crate::indirect::MDEI_MAX_DESCS];
+        let mut base_descs = [0u64; crate::indirect::MDEI_MAX_DESCS];
+        for di in 0..usize::from(desc_count) {
+            let Some((dk, v)) = self.sent.baseline_desc(compute, desc_params[di]) else {
                 return false;
             };
-            base_srvs[si] = v;
+            desc_kinds[di] = dk;
+            base_descs[di] = v;
         }
 
         // 2. Canonical sorted root-constant parameters & minimal bounding diff spans.
@@ -18200,22 +18656,22 @@ impl State {
             const_lens[ci] = const_max_e[ci] - const_min_s[ci];
         }
 
-        // Keep every `SHADER_RESOURCE_VIEW` (u64 GPU VA) 8-byte aligned when a
-        // preceding `CONSTANT` root param has an odd dword count (widen by 1
-        // adjacent unchanged baseline dword if available).
-        if srv_count > 0 && const_count > 0 {
-            let mut si = 0usize;
+        // Keep every 64-bit root descriptor (`SRV`/`CBV`/`UAV`) 8-byte aligned when a
+        // preceding `CONSTANT` root param has an odd dword count (widen by 1 adjacent
+        // unchanged baseline dword if available; bail out cleanly if unwidenable!).
+        if desc_count > 0 && const_count > 0 {
+            let mut di = 0usize;
             let mut ci = 0usize;
-            let mut dw = 0u32;
+            let mut dw = if has_ibv { 4u32 } else { 0u32 } + u32::from(vbv_count) * 4;
             let mut last_ci: Option<usize> = None;
-            while si < usize::from(srv_count) || ci < usize::from(const_count) {
-                let take_srv = match (si < usize::from(srv_count), ci < usize::from(const_count)) {
-                    (true, true) => srv_params[si] < const_params[ci],
+            while di < usize::from(desc_count) || ci < usize::from(const_count) {
+                let take_desc = match (di < usize::from(desc_count), ci < usize::from(const_count)) {
+                    (true, true) => desc_params[di] < const_params[ci],
                     (true, false) => true,
                     (false, true) => false,
                     (false, false) => unreachable!(),
                 };
-                if take_srv {
+                if take_desc {
                     if (dw & 1) != 0
                         && let Some(pci) = last_ci
                     {
@@ -18228,8 +18684,11 @@ impl State {
                             dw += 1;
                         }
                     }
+                    if (dw & 1) != 0 {
+                        return false;
+                    }
                     dw += 2;
-                    si += 1;
+                    di += 1;
                 } else {
                     dw += u32::from(const_lens[ci]);
                     last_ci = Some(ci);
@@ -18241,14 +18700,22 @@ impl State {
         let key = crate::indirect::MdeiSigKey {
             root_raw: self.mdei_run.root_raw,
             kind,
-            srv_count,
-            srv_params,
+            has_ibv,
+            vbv_count,
+            vbv_slots,
+            desc_count,
+            desc_params,
+            desc_kinds,
             const_count,
             const_params,
             const_offsets,
             const_lens,
         };
         let Some(mdei_sig_raw) = crate::indirect::mdei_command_signature_raw(key, root_sig) else {
+            return false;
+        };
+        // SAFETY: immortal TLS/global cached command signature.
+        let Some(mdei_sig) = (unsafe { ID3D12CommandSignature::from_raw_borrowed(&mdei_sig_raw) }) else {
             return false;
         };
 
@@ -18258,10 +18725,10 @@ impl State {
         let Some(total_bytes) = u64::from(key.byte_stride()).checked_mul(n as u64) else {
             return false;
         };
-        let align = if srv_count > 0 { 8 } else { 4 };
+        let align = if key.has_64bit() { 8 } else { 4 };
 
-        // 3. Pack CPU prefixes (plus inline draw args when `direct == true`) in the EXACT
-        //    canonical ascending `RootParameterIndex` order expected by `create_mdei_signature`.
+        // 3. Pack CPU prefixes (plus inline draw args when `direct == true`) in exact
+        //    canonical order: [IBV] -> [VBVs] -> [merged Descs & Consts] -> [direct args + pad].
         let (merged, merged_n) = key.merged_args();
         let pad_dw = stride_dw.saturating_sub(prefix_dw + args_dw);
         self.mdei_run.prefix_scratch.clear();
@@ -18281,13 +18748,44 @@ impl State {
             if !direct {
                 self.mdei_run.entry_scratch.push((d.src_buf_idx, d.src_at));
             }
+            if has_ibv {
+                let ibv = if d.ibv_idx != u16::MAX {
+                    self.mdei_run.ibv_entries[usize::from(d.ibv_idx)]
+                } else {
+                    self.mdei_run.base_ibv
+                };
+                unsafe {
+                    dst.write(ibv.BufferLocation as u32);
+                    dst.add(1).write((ibv.BufferLocation >> 32) as u32);
+                    dst.add(2).write(ibv.SizeInBytes);
+                    dst.add(3).write(ibv.Format.0 as u32);
+                    dst = dst.add(4);
+                }
+            }
+            if vbv_count > 0 {
+                let vbv_slice = &self.mdei_run.vbv_entries
+                    [d.vbv_off as usize..d.vbv_off as usize + usize::from(d.vbv_len)];
+                for &slot in &vbv_slots[..usize::from(vbv_count)] {
+                    let vbv = vbv_slice
+                        .iter()
+                        .find(|&&(s, _)| s == slot)
+                        .map_or(self.mdei_run.base_vbvs[usize::from(slot)], |&(_, v)| v);
+                    unsafe {
+                        dst.write(vbv.BufferLocation as u32);
+                        dst.add(1).write((vbv.BufferLocation >> 32) as u32);
+                        dst.add(2).write(vbv.SizeInBytes);
+                        dst.add(3).write(vbv.StrideInBytes);
+                        dst = dst.add(4);
+                    }
+                }
+            }
             for &arg in &merged[..merged_n] {
                 match arg {
-                    crate::indirect::MdeiMergedArg::Srv(si) => {
-                        let param = srv_params[si];
-                        let val = (0..usize::from(d.srv_len))
-                            .find(|&i| d.srv_params[i] == param)
-                            .map_or(base_srvs[si], |i| d.srv_addrs[i]);
+                    crate::indirect::MdeiMergedArg::Desc(di) => {
+                        let param = desc_params[di];
+                        let val = (0..usize::from(d.desc_len))
+                            .find(|&i| d.desc_params[i] == param)
+                            .map_or(base_descs[di], |i| d.desc_addrs[i]);
                         unsafe {
                             dst.write(val as u32);
                             dst.add(1).write((val >> 32) as u32);
@@ -18335,6 +18833,75 @@ impl State {
                 return false;
             };
             (upload_buf, upload_off)
+        } else if inline_gather {
+            let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
+                return false;
+            };
+            if !dst_off.is_multiple_of(4) || dst_off.saturating_add(total_bytes) > u64::from(u32::MAX) {
+                return false;
+            }
+            // Build contiguous `[prefixes..., grouped 5-dword job headers...]` in `inline_words`.
+            self.mdei_run.inline_words.clear();
+            self.mdei_run.inline_words.reserve(written + n * 5);
+            self.mdei_run.inline_words.extend_from_slice(&self.mdei_run.prefix_scratch);
+            self.mdei_run.inline_src_groups.clear();
+            let dst_base_dw = (dst_off / 4) as u32;
+            let num_srcs = self.mdei_run.buf_raws.len();
+            for src_idx in 0..num_srcs {
+                let jobs_off_dw = self.mdei_run.inline_words.len() as u32;
+                let mut job_count = 0u32;
+                for (draw_i, &(bi, src_at)) in self.mdei_run.entry_scratch.iter().enumerate() {
+                    if usize::from(bi) == src_idx {
+                        let dst_dw = dst_base_dw + (draw_i as u32) * stride_dw;
+                        let src_dw = (src_at / 4) as u32;
+                        let pre_dw = (draw_i as u32) * prefix_dw;
+                        self.mdei_run
+                            .inline_words
+                            .extend_from_slice(&[dst_dw, src_dw, pre_dw, prefix_dw, args_dw]);
+                        job_count += 1;
+                    }
+                }
+                if job_count > 0 {
+                    self.mdei_run.inline_src_groups.push((src_idx, jobs_off_dw, job_count));
+                }
+            }
+            let Some((_upload_buf, upload_gpu)) =
+                crate::indirect::mdei_alloc_upload(&self.mdei_run.inline_words)
+            else {
+                return false;
+            };
+            let is_compute_queue = list.alloc_kind() == crate::allocators::COMPUTE;
+            if !crate::indirect::record_mdei_gather_inline(
+                &list.list,
+                &list.list7,
+                is_compute_queue,
+                &self.mdei_run.buf_raws,
+                dst_buf,
+                upload_gpu,
+                &self.mdei_run.inline_src_groups,
+            ) {
+                return false;
+            }
+            // Restore title PSO (and Compute Root Signature + args on compute batches) right before ExecuteIndirect.
+            let pso = orig_pso.expect("resolved orig_pso for inline_gather");
+            // SAFETY: open list; `root_sig`/`pso` are immortal; `self.sent` holds Draw #0's exact baseline.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootSignature(root_sig);
+                    list.list.SetPipelineState(pso);
+                    self.sent.rebind_all_compute(list);
+                    self.host_roots[1] = self.mdei_run.root_raw;
+                    self.host_pipeline = self.mdei_run.pso_raw;
+                } else {
+                    list.list.SetPipelineState(pso);
+                    self.host_pipeline = self.mdei_run.pso_raw;
+                    self.host_roots[1] = 0;
+                    self.sent.begin(true);
+                }
+            }
+            list.note_compute_stage();
+            list.mark_gpu_clamp_work();
+            (dst_buf, dst_off)
         } else {
             let Some((dst_buf, dst_off)) = crate::indirect::mdei_alloc_dst(total_bytes, align) else {
                 return false;
@@ -18359,12 +18926,9 @@ impl State {
 
         // 4. Emit ONE batched `ExecuteIndirect(N)` on `list.list`.
         // SAFETY: open list, immortal MDEI signature, `exec_buf` is immortal shared
-        // fence-guarded 32 MiB ring (upload GENERIC_READ for direct, prelude-barriered
-        // UAV->INDIRECT_ARGUMENT for indirect).
+        // fence-guarded 32 MiB ring (upload GENERIC_READ for direct, prelude- or
+        // inline-barriered UAV->INDIRECT_ARGUMENT for indirect).
         unsafe {
-            let Some(mdei_sig) = ID3D12CommandSignature::from_raw_borrowed(&mdei_sig_raw) else {
-                return false;
-            };
             if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 2 {
                 list.list.Dispatch(1, 1, 1);
             } else if !direct && infinite_gpu_sim() == InfiniteGpuSim::Tiny && kind == 10 {
@@ -18375,13 +18939,19 @@ impl State {
             }
         }
 
-        // 5. D3D12 spec: root arguments modified by `ExecuteIndirect` are UNDEFINED
-        //    afterwards — invalidate every modified root parameter in `self.sent`.
-        for si in 0..usize::from(srv_count) {
-            self.sent.forget(compute, u32::from(srv_params[si]));
+        // 5. D3D12 spec: root arguments and IA buffers modified by `ExecuteIndirect` are
+        //    UNDEFINED afterwards — invalidate every modified root param & VBV/IBV cache!
+        for di in 0..usize::from(desc_count) {
+            self.sent.forget(compute, u32::from(desc_params[di]));
         }
         for ci in 0..usize::from(const_count) {
             self.sent.forget(compute, u32::from(const_params[ci]));
+        }
+        if vbv_count > 0 {
+            self.input_vertex = None;
+        }
+        if has_ibv {
+            self.input_index = None;
         }
         self.invalidate_last_draw();
 
@@ -18390,6 +18960,13 @@ impl State {
             mdei_stats::add(mdei_stats::BATCHES, 1);
             mdei_stats::add(mdei_stats::DRAWS_BATCHED, n as u64);
             mdei_stats::add(mdei_stats::CALLS_SAVED, (n - 1) as u64);
+            if inline_gather {
+                mdei_stats::add(mdei_stats::INLINE_BATCHES, 1);
+                mdei_stats::add(mdei_stats::INLINE_DRAWS, n as u64);
+            }
+            if vbv_count > 0 || has_ibv {
+                mdei_stats::add(mdei_stats::VBV_IBV_BATCHES, 1);
+            }
             mdei_stats::maybe_report();
         }
         true
@@ -19640,57 +20217,76 @@ mod retained_capacity_tests {
     }
 
     #[test]
-    fn mdei_run_union_accepts_up_to_four_srvs_and_three_consts() {
+    fn mdei_run_union_accepts_up_to_four_descs_three_consts_and_four_vbvs() {
         let mut run = MdeiRun::default();
         let mut c1 = MdeiRootCapture::default();
-        c1.srvs[0] = (6, 0x1000);
-        c1.srv_len = 1;
-        c1.srv_mask = 1u64 << 6;
+        c1.descs[0] = (6, crate::indirect::MDEI_DESC_SRV, 0x1000);
+        c1.desc_len = 1;
+        c1.desc_mask = 1u64 << 6;
         c1.consts[0] = MdeiConstSnap { param: 7, len: 4, diff_start: 1, diff_end: 3, words: [0; SENT_WORDS_INLINE] };
         c1.const_len = 1;
         c1.const_mask = 1u64 << 7;
-        assert!(run.can_accept_capture(&c1));
-        run.record_capture_union(&c1);
-        assert_eq!(unpack_mdei_mask::<4>(run.union_srv_mask), ([6, 0, 0, 0], 1));
+        let mut in1 = MdeiInputCapture::default();
+        in1.vbv_len = 2;
+        in1.vbv_mask = (1u32 << 0) | (1u32 << 3);
+        in1.ibv = Some(D3D12_INDEX_BUFFER_VIEW { BufferLocation: 0x5000, SizeInBytes: 256, Format: DXGI_FORMAT(57) });
+        assert!(run.can_accept_capture(&c1, &in1));
+        run.record_capture_union(&c1, &in1);
+        assert_eq!(unpack_mdei_mask::<4>(run.union_desc_mask), ([6, 0, 0, 0], 1));
         assert_eq!(unpack_mdei_mask::<3>(run.union_const_mask), ([7, 0, 0], 1));
+        assert_eq!(unpack_mdei_vbv_mask(run.union_vbv_mask), ([0, 3, 0, 0], 2));
+        assert!(run.union_has_ibv);
 
-        // Adding 3 more distinct SRVs (p2, p3, p5) and 2 more consts (p8, p14) succeeds and unpacks sorted.
+        // Adding 3 more distinct descs (SRV/CBV/UAV), 2 more consts, and 2 more VBV slots succeeds sorted.
         let mut c2 = MdeiRootCapture::default();
-        c2.srvs[0] = (2, 0x2000);
-        c2.srvs[1] = (3, 0x2100);
-        c2.srvs[2] = (5, 0x2200);
-        c2.srvs[3] = (6, 0x3000);
-        c2.srv_len = 4;
-        c2.srv_mask = (1u64 << 2) | (1u64 << 3) | (1u64 << 5) | (1u64 << 6);
+        c2.descs[0] = (1, crate::indirect::MDEI_DESC_CBV, 0x2000);
+        c2.descs[1] = (2, crate::indirect::MDEI_DESC_SRV, 0x2100);
+        c2.descs[2] = (3, crate::indirect::MDEI_DESC_UAV, 0x2200);
+        c2.descs[3] = (6, crate::indirect::MDEI_DESC_SRV, 0x3000);
+        c2.desc_len = 4;
+        c2.desc_mask = (1u64 << 1) | (1u64 << 2) | (1u64 << 3) | (1u64 << 6);
         c2.consts[0] = MdeiConstSnap { param: 8, len: 4, diff_start: 0, diff_end: 2, words: [0; SENT_WORDS_INLINE] };
         c2.consts[1] = MdeiConstSnap { param: 14, len: 4, diff_start: 0, diff_end: 1, words: [0; SENT_WORDS_INLINE] };
         c2.const_len = 2;
         c2.const_mask = (1u64 << 8) | (1u64 << 14);
-        assert!(run.can_accept_capture(&c2));
-        run.record_capture_union(&c2);
-        assert_eq!(unpack_mdei_mask::<4>(run.union_srv_mask), ([2, 3, 5, 6], 4));
+        let mut in2 = MdeiInputCapture::default();
+        in2.vbv_len = 2;
+        in2.vbv_mask = (1u32 << 1) | (1u32 << 5);
+        assert!(run.can_accept_capture(&c2, &in2));
+        run.record_capture_union(&c2, &in2);
+        assert_eq!(unpack_mdei_mask::<4>(run.union_desc_mask), ([1, 2, 3, 6], 4));
         assert_eq!(unpack_mdei_mask::<3>(run.union_const_mask), ([7, 8, 14], 3));
+        assert_eq!(unpack_mdei_vbv_mask(run.union_vbv_mask), ([0, 1, 3, 5], 4));
 
-        // A 5th distinct SRV (p4) or 4th distinct const (p15) is cleanly rejected before appending.
+        // A 5th distinct desc (p4), 4th distinct const (p15), or 5th VBV slot (s2) is cleanly rejected.
         let mut c3 = MdeiRootCapture::default();
-        c3.srvs[0] = (4, 0x4000);
-        c3.srv_len = 1;
-        c3.srv_mask = 1u64 << 4;
-        assert!(!run.can_accept_capture(&c3));
+        c3.descs[0] = (4, crate::indirect::MDEI_DESC_SRV, 0x4000);
+        c3.desc_len = 1;
+        c3.desc_mask = 1u64 << 4;
+        assert!(!run.can_accept_capture(&c3, &MdeiInputCapture::default()));
 
         let mut c4 = MdeiRootCapture::default();
         c4.consts[0] = MdeiConstSnap { param: 15, len: 4, diff_start: 0, diff_end: 1, words: [0; SENT_WORDS_INLINE] };
         c4.const_len = 1;
         c4.const_mask = 1u64 << 15;
-        assert!(!run.can_accept_capture(&c4));
+        assert!(!run.can_accept_capture(&c4, &MdeiInputCapture::default()));
+
+        let mut in5 = MdeiInputCapture::default();
+        in5.vbv_len = 1;
+        in5.vbv_mask = 1u32 << 2;
+        assert!(!run.can_accept_capture(&MdeiRootCapture::default(), &in5));
     }
 
     #[test]
     fn sent_mdei_capture_preserves_baseline_and_tracks_deltas() {
         let mut sent = Sent::default();
-        // Establish Draw #0 baseline directly in Sent (p6 SRV, p7 constants, p0 table).
+        // Establish Draw #0 baseline directly in Sent (p0 table, p4 CBV, p5 UAV, p6 SRV, p7 constants).
         sent.kinds[0][0] = Arg::Table as u8;
         sent.values[0][0] = 0xAA00;
+        sent.kinds[0][4] = Arg::Cbv as u8;
+        sent.values[0][4] = 0x2000_0000;
+        sent.kinds[0][5] = Arg::Uav as u8;
+        sent.values[0][5] = 0x3000_0000;
         sent.kinds[0][6] = Arg::Srv as u8;
         sent.values[0][6] = 0x1000_0000;
         sent.kinds[0][7] = Arg::Constants as u8;
@@ -19702,21 +20298,27 @@ mod retained_capacity_tests {
 
         sent.begin_mdei_capture();
         sent.capture_table(false, 0, 0xAA00); // unchanged
-        sent.capture_srv(false, 6, 0x1000_0100); // changed
+        sent.capture_desc(false, 4, Arg::Cbv, 0x2000_0200); // CBV changed
+        sent.capture_desc(false, 5, Arg::Uav, 0x3000_0300); // UAV changed
+        sent.capture_srv(false, 6, 0x1000_0100); // SRV changed
         sent.capture_constants(false, 7, &[10, 99, 30, 40]); // word 1 changed
         let cap = sent.take_mdei_capture();
 
         assert!(!cap.table_changed);
         assert!(!cap.incompatible);
-        assert_eq!(cap.srv_len, 1);
-        assert_eq!(cap.srvs[0], (6, 0x1000_0100));
+        assert_eq!(cap.desc_len, 3);
+        assert_eq!(cap.descs[0], (4, crate::indirect::MDEI_DESC_CBV, 0x2000_0200));
+        assert_eq!(cap.descs[1], (5, crate::indirect::MDEI_DESC_UAV, 0x3000_0300));
+        assert_eq!(cap.descs[2], (6, crate::indirect::MDEI_DESC_SRV, 0x1000_0100));
         assert_eq!(cap.const_len, 1);
         assert_eq!(cap.consts[0].param, 7);
         assert_eq!((cap.consts[0].diff_start, cap.consts[0].diff_end), (1, 2));
         assert_eq!(&cap.consts[0].words[..4], &[10, 99, 30, 40]);
 
         // Baseline inside Sent must remain 100% untouched.
-        assert_eq!(sent.baseline_srv(false, 6), Some(0x1000_0000));
+        assert_eq!(sent.baseline_desc(false, 4), Some((crate::indirect::MDEI_DESC_CBV, 0x2000_0000)));
+        assert_eq!(sent.baseline_desc(false, 5), Some((crate::indirect::MDEI_DESC_UAV, 0x3000_0000)));
+        assert_eq!(sent.baseline_desc(false, 6), Some((crate::indirect::MDEI_DESC_SRV, 0x1000_0000)));
         assert_eq!(sent.baseline_const_words(false, 7), Some(&[10, 20, 30, 40][..]));
 
         // Table change flags `table_changed` cleanly without mutating Sent.

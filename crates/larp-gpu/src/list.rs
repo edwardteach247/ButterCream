@@ -3132,7 +3132,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
     }
     crate::barriers::buffer_copy_after(list, Some(&from.buffer), Some(&to.buffer));
-    list.note_written_buffer(windows::core::Interface::as_raw(&to.buffer) as usize);
+    list.note_written_range(windows::core::Interface::as_raw(&to.buffer) as usize, into, len);
     true
 }
 
