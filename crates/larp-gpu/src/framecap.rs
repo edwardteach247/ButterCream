@@ -127,12 +127,35 @@ fn shown_each() -> u32 {
 static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
 static WAITED_US: AtomicU64 = AtomicU64::new(0);
 
+/// Effective frame-rate cap in FPS, unifying `LARP_FRAME_CAP` (VRR auto / numeric)
+/// with the title/menu `frame_rate` (`frame::CAP_FPS`) so waitable-swapchain gating
+/// honors `frame_rate=144` / `LARP_FRAME_RATE=144` while keeping `uncapped` (`>=500`) off.
+#[inline]
+pub(crate) fn effective_cap_fps() -> f64 {
+    let explicit = cap_fps();
+    if explicit > 0.0 {
+        return explicit;
+    }
+    let menu = crate::frame::cap_fps();
+    if menu > 0 { f64::from(menu) } else { 0.0 }
+}
+
+/// True when `framecap` (`LARP_FRAME_CAP` or `LARP_FRAME_PACING=smooth`) is actively pacing.
+#[inline]
+pub(crate) fn is_pacing() -> bool {
+    cap_fps() > 0.0 || smooth_asked()
+}
+
 fn frame_interval_us() -> u32 {
     let cap = cap_fps();
     let base = if cap <= 0.0 {
         0
     } else {
-        (1_000_000.0 * f64::from(shown_each()) / cap).round() as u32
+        let target = (1_000_000.0 * f64::from(shown_each()) / cap).round() as u32;
+        // Closed-loop DXGI_FRAME_STATISTICS VRR backoff (V3-3.7): nudge interval
+        // +100..=500 us when DWM reports coalesces/dropped refreshes, decaying cleanly
+        // back to 0 after 60 clean 1:1 flips per glitch.
+        target.saturating_add(crate::pacing::headroom_backoff_us()).min(33_333)
     };
     base.max(SMOOTH_US.load(Relaxed))
 }
@@ -211,12 +234,18 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
         return;
     }
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     let step = Duration::from_micros(interval);
-    let due = match *next {
-        Some(due) if due + step > now => due,
-        _ => now,
+    // V3-3.7: compute deadline and advance `*next` under `NEXT.lock()`, then DROP
+    // the mutex BEFORE sleeping/spinning so concurrent present/update threads never block.
+    let due = {
+        let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        let due = match *next {
+            Some(due) if due + step > now => due,
+            _ => now,
+        };
+        *next = Some(due + step);
+        due
     };
     if due > now {
         // Use a TLS Windows high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
@@ -238,7 +267,6 @@ pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
             .min(u128::from(u32::MAX)) as u64;
         WAITED_US.fetch_add(waited, Relaxed);
     }
-    *next = Some(due + step);
 }
 
 struct HiResTimer(windows_sys::Win32::Foundation::HANDLE);

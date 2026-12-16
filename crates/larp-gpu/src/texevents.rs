@@ -516,6 +516,13 @@ pub(crate) struct Hosted {
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
     sent: AtomicU64,
+    /// Highest `Host::upload_fence` value carrying a `COPY_STREAM` upload into
+    /// this texture (`0` when uploaded on `DIRECT` or not yet drained).
+    /// Paired with `exposed_unheld` / `urgent` via `SeqCst` so `behind_upload`
+    /// only stalls `GRAPHICS`/`COMPUTE` when a slot exposes this texture unheld.
+    stream_fence: AtomicU64,
+    /// True once an unheld `Hold::Make` exposed this texture in a descriptor slot.
+    exposed_unheld: AtomicBool,
     /// Copies into it queued and not drained yet.
     queued: std::sync::atomic::AtomicU32,
     /// Its entry left the registry (released, or replaced by a later event
@@ -631,6 +638,8 @@ impl Hosted {
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            stream_fence: AtomicU64::new(0),
+            exposed_unheld: AtomicBool::new(false),
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
@@ -658,6 +667,8 @@ impl Hosted {
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            stream_fence: AtomicU64::new(0),
+            exposed_unheld: AtomicBool::new(false),
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
@@ -746,6 +757,8 @@ impl Hosted {
             kind: self.kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
+            stream_fence: AtomicU64::new(0),
+            exposed_unheld: AtomicBool::new(false),
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
@@ -771,9 +784,46 @@ impl Hosted {
 
     /// Marks this texture urgent so `crate::mips::take_paced` drains its upload
     /// immediately (used only when a loaded handle backs a title resource object).
+    /// Also promotes any in-flight `COPY_STREAM` upload fence into `Host::upload_required`.
     #[inline]
     pub(crate) fn mark_urgent(&self) {
-        self.urgent.store(true, Relaxed);
+        self.urgent.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sf = self.stream_fence.load(std::sync::atomic::Ordering::SeqCst);
+        if sf != 0 && !crate::host::upload_fence_completed(sf) {
+            crate::host::require_upload_fence(sf);
+        }
+    }
+
+    /// Records the `COPY_STREAM` `upload_fence` value carrying this texture's DMA
+    /// upload. Must be called BEFORE `set_sent()` / descriptor mirroring.
+    #[inline]
+    pub(crate) fn set_stream_fence(&self, val: u64) {
+        if val == 0 {
+            return;
+        }
+        self.stream_fence.fetch_max(val, std::sync::atomic::Ordering::SeqCst);
+        if self.urgent.load(std::sync::atomic::Ordering::SeqCst)
+            || self.exposed_unheld.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            crate::host::require_upload_fence(val);
+        }
+    }
+
+    /// Returns the `COPY_STREAM` `upload_fence` value carrying this texture's DMA upload (`0` if none).
+    #[inline]
+    pub(crate) fn stream_fence(&self) -> u64 {
+        self.stream_fence.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Notes that an unheld `Hold::Make` exposed this texture in a descriptor slot,
+    /// requiring `Host::behind_upload` to order readers behind any in-flight `COPY_STREAM` upload.
+    #[inline]
+    pub(crate) fn mark_exposed(&self) {
+        self.exposed_unheld.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sf = self.stream_fence.load(std::sync::atomic::Ordering::SeqCst);
+        if sf != 0 && !crate::host::upload_fence_completed(sf) {
+            crate::host::require_upload_fence(sf);
+        }
     }
 
     #[inline]
@@ -999,12 +1049,19 @@ impl Hosted {
     }
 
     /// Whether every list that runs after a write of a slot now is ordered
-    /// after its first copy: the copy is on the queue, and every submission
-    /// sent before it has finished (the host's one queue runs them in
-    /// order).
+    /// after its first copy: the copy is on the queue, every submission sent
+    /// before it has finished, and any async `COPY_STREAM` upload (`upload_fence`)
+    /// has completed on the GPU.
     fn copied_before_any_reader(&self) -> bool {
         let sent = self.sent.load(Relaxed);
-        sent != 0 && crate::host::finished() + 1 >= sent && (!view_age() || self.views_old())
+        if sent == 0 || crate::host::finished() + 1 < sent {
+            return false;
+        }
+        let sf = self.stream_fence.load(std::sync::atomic::Ordering::Acquire);
+        if sf != 0 && !crate::host::upload_fence_completed(sf) {
+            return false;
+        }
+        !view_age() || self.views_old()
     }
 
     /// What is noted of the host view of `words`, if anything (`#5655`).
@@ -3081,6 +3138,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
+    new.mark_exposed();
     Hold::Make(Some(Making { class, early, diag }), texture)
 }
 
@@ -3312,6 +3370,7 @@ pub(crate) fn hold_batch(items: &[BatchHoldInput<'_>], reverted: &[u64]) -> Vec<
                 }
                 r.evict_hosted(h.hosted);
             }
+            new.mark_exposed();
             out.push(Hold::Make(Some(Making { class, early, diag }), texture));
         }
         drop(held_guard);

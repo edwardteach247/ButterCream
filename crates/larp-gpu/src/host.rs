@@ -344,6 +344,11 @@ pub(crate) struct Host {
     upload_sent: std::sync::atomic::AtomicU64,
     upload_queued: std::sync::atomic::AtomicU64,
     upload_submitted: std::sync::atomic::AtomicU64,
+    /// Highest `upload_fence` value required by an unheld `Hold::Make` slot,
+    /// urgent texture object, or direct-queue overwrite (V3-3.6). `behind_upload`
+    /// waits ONLY up to `upload_required` instead of global `upload_queued`, so
+    /// held streaming textures never stall `GRAPHICS`/`COMPUTE` behind `COPY_STREAM`.
+    upload_required: std::sync::atomic::AtomicU64,
     upload_waited: [std::sync::atomic::AtomicU64; 2],
     /// Per host queue (`GRAPHICS`, `COMPUTE`), highest fence value of a submission that
     /// touched ray tracing (`rt_read || rt_write || has_rt_boundary`), passed to `rt::buildq::boundary`.
@@ -900,6 +905,12 @@ enum CopyJob {
         staged_dir: Option<StagedDirCopy>,
         pieces_after_tiles: bool,
     },
+    FrameTiles {
+        ops: Vec<crate::sparse::Op>,
+        wait_tiles_fence: u64,
+        signal_copy_val: u64,
+    },
+    #[allow(dead_code)]
     StreamTiles {
         ops: Vec<crate::sparse::Op>,
         wait_tiles_fence: u64,
@@ -955,12 +966,22 @@ static UPLOAD_RETIREMENTS: Mutex<std::collections::VecDeque<CopyRetire>> =
 static UPLOAD_RETIREMENTS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-static COPY_JOBS: Mutex<std::collections::VecDeque<CopyJob>> =
+/// Frame-critical COPY_FRAME jobs (lane `.0`, popped first) + unified-mode fallback
+/// streaming jobs (lane `.1`, only populated when `stream_copy_queue_on()` is false so
+/// single-queue mode preserves strict D3D12 single-thread queue ownership).
+static COPY_FRAME_JOBS: Mutex<(std::collections::VecDeque<CopyJob>, std::collections::VecDeque<CopyJob>)> =
+    Mutex::new((std::collections::VecDeque::new(), std::collections::VecDeque::new()));
+static COPY_FRAME_CV: std::sync::Condvar = std::sync::Condvar::new();
+/// Pure async COPY_STREAM jobs (`TextureCopyList`, `RtTiles`, `StreamTiles`), drained
+/// exclusively by `larp-copy-stream` when `stream_copy_queue_on()` is true.
+static COPY_STREAM_JOBS: Mutex<std::collections::VecDeque<CopyJob>> =
     Mutex::new(std::collections::VecDeque::new());
-static COPY_JOBS_CV: std::sync::Condvar = std::sync::Condvar::new();
+static COPY_STREAM_CV: std::sync::Condvar = std::sync::Condvar::new();
 static COPY_SUBMITTED_LOCK: Mutex<()> = Mutex::new(());
 static COPY_SUBMITTED_CV: std::sync::Condvar = std::sync::Condvar::new();
 static COPY_WAITER_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Per-texture `upload_required` telemetry: `[gpu_waits_emitted, async_uploads_bypassed]`.
+static UPLOAD_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Reaps completed async copy-queue leases & upload payloads gated strictly on
 /// `copy_fence`, `stream_copy_fence`, and `rt_tiles_fence`.
@@ -1048,41 +1069,79 @@ fn ensure_copy_submit_started() {
     }
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        let dual = stream_copy_queue_on();
         if let Err(e) = std::thread::Builder::new()
-            .name("larp-copy-submit".into())
-            .spawn(copy_submit_worker)
+            .name("larp-copy-frame".into())
+            .spawn(move || copy_submit_worker(false))
         {
-            fail(format_args!("could not spawn larp-copy-submit thread: {e}"));
+            fail(format_args!("could not spawn larp-copy-frame thread: {e}"));
+        }
+        if dual {
+            if let Err(e) = std::thread::Builder::new()
+                .name("larp-copy-stream".into())
+                .spawn(move || copy_submit_worker(true))
+            {
+                fail(format_args!("could not spawn larp-copy-stream thread: {e}"));
+            }
         }
     });
 }
 
 fn enqueue_copy_job(job: CopyJob) {
     ensure_copy_submit_started();
-    {
-        let mut q = COPY_JOBS.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(job);
+    let is_stream_job = matches!(
+        &job,
+        CopyJob::Batch { use_stream: true, .. }
+            | CopyJob::StreamTiles { .. }
+            | CopyJob::RtTiles { .. }
+            | CopyJob::TextureCopyList { .. }
+    );
+    if is_stream_job && stream_copy_queue_on() {
+        {
+            let mut q = COPY_STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(job);
+        }
+        COPY_STREAM_CV.notify_one();
+    } else {
+        {
+            let mut q = COPY_FRAME_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if is_stream_job {
+                q.1.push_back(job);
+            } else {
+                q.0.push_back(job);
+            }
+        }
+        COPY_FRAME_CV.notify_one();
     }
-    COPY_JOBS_CV.notify_one();
 }
 
-fn copy_submit_worker() {
+fn copy_submit_worker(is_stream_worker: bool) {
     frame_thread();
     // SAFETY: valid pseudo-handle for current thread.
     unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let prio = if is_stream_worker {
+            THREAD_PRIORITY_NORMAL
+        } else {
+            THREAD_PRIORITY_ABOVE_NORMAL
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), prio);
     }
     let Some(host) = host() else {
         return;
     };
     let copy_enhanced_barrier = copy_enhanced_barrier_enabled(host.is_amd());
     const PREWARM_CLOSED_COPY_LISTS: usize = 16;
-    let mut closed_pool: Vec<CopyCmd> = {
+    let mut closed_pool: Vec<CopyCmd> = if !is_stream_worker {
         let existing = std::mem::take(&mut *READY_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()));
         existing.into_iter().map(wrap_copy_list).collect()
+    } else {
+        Vec::new()
     };
-    while closed_pool.len() < PREWARM_CLOSED_COPY_LISTS {
+    let prewarm_target = if is_stream_worker { 4 } else { PREWARM_CLOSED_COPY_LISTS };
+    while closed_pool.len() < prewarm_target {
         let Some(list) = host.closed_list(crate::allocators::COPY) else {
             break;
         };
@@ -1100,9 +1159,10 @@ fn copy_submit_worker() {
             Err(e) => fail(format_args!("copy queue: list did not open ({e})")),
         }
     };
-    let mut ready_copy: Option<(crate::allocators::Lease, CopyCmd)> = Some(open_copy_cmd(&mut closed_pool));
+    let mut ready_copy: Option<(crate::allocators::Lease, CopyCmd)> =
+        (!is_stream_worker).then(|| open_copy_cmd(&mut closed_pool));
     let mut ready_stream: Option<(crate::allocators::Lease, CopyCmd)> =
-        stream_copy_queue_on().then(|| open_copy_cmd(&mut closed_pool));
+        (is_stream_worker && stream_copy_queue_on()).then(|| open_copy_cmd(&mut closed_pool));
 
     let exec_refs = |target_queue: &ID3D12CommandQueue,
                      copies: &[CopyRef<'_>],
@@ -1331,31 +1391,76 @@ fn copy_submit_worker() {
     };
 
     loop {
-        let job = {
-            let mut q = COPY_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        let job = if is_stream_worker {
+            let mut q = COPY_STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if q.is_empty() {
                 drop(q);
-                // Idle time off the critical path: reap completed copy retirements
-                // and pre-open 1 COPY list per queue so the next job pays 0 ns Reset().
                 reap_completed_copy_retirements();
-                if ready_copy.is_none() {
-                    ready_copy = Some(open_copy_cmd(&mut closed_pool));
-                }
-                if stream_copy_queue_on() && ready_stream.is_none() {
-                    ready_stream = Some(open_copy_cmd(&mut closed_pool));
-                }
-                let mut q = COPY_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = COPY_STREAM_JOBS.lock().unwrap_or_else(|e| e.into_inner());
                 while q.is_empty() {
                     let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                    q = COPY_JOBS_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                    q = COPY_STREAM_CV.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
                 q.pop_front().unwrap()
             } else {
                 q.pop_front().unwrap()
             }
+        } else {
+            let mut q = COPY_FRAME_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(j) = q.0.pop_front().or_else(|| q.1.pop_front()) {
+                j
+            } else {
+                drop(q);
+                // Idle time off the critical path: reap completed copy retirements
+                // and pre-open 1 COPY list so the next frame-critical job pays 0 ns Reset().
+                reap_completed_copy_retirements();
+                if ready_copy.is_none() {
+                    ready_copy = Some(open_copy_cmd(&mut closed_pool));
+                }
+                let mut q = COPY_FRAME_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(j) = q.0.pop_front().or_else(|| q.1.pop_front()) {
+                        break j;
+                    }
+                    let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+                    q = COPY_FRAME_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         };
         let _zone = larp_tracy::zone!("larp-copy-submit: execute job");
         match job {
+            CopyJob::FrameTiles {
+                mut ops,
+                wait_tiles_fence,
+                signal_copy_val,
+            } => {
+                if wait_tiles_fence > host.tiles_waited.load(Ordering::Relaxed) {
+                    host.tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
+                    // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind unmaps.
+                    if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.tiles_fence, wait_tiles_fence) } {
+                        fail(format_args!("the copy queue could not wait for tile unmaps ({e})"));
+                    }
+                }
+                crate::sparse::update_ops(&host.copy_queue, &mut ops);
+                // SAFETY: our frame copy queue and its fence.
+                if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.copy_fence, signal_copy_val) } {
+                    fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+                }
+                host.copy_sent.store(signal_copy_val, Ordering::Release);
+                COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+                host.copy_submitted.store(signal_copy_val, Ordering::SeqCst);
+                notify_copy_submitted();
+                {
+                    let mut retire = COPY_RETIREMENTS.lock().unwrap_or_else(|e| e.into_inner());
+                    retire.push_back(CopyRetire {
+                        fence_val: signal_copy_val,
+                        leases: Vec::new(),
+                        bytes: 0,
+                        payload: Box::new(ops),
+                    });
+                    COPY_RETIREMENTS_COUNT.store(retire.len(), Ordering::Release);
+                }
+            }
             CopyJob::StreamTiles {
                 mut ops,
                 wait_tiles_fence,
@@ -1395,11 +1500,14 @@ fn copy_submit_worker() {
                 wait_host_rt,
                 signal_val,
             } => {
+                // V3-3.6: execute RT sparse `UpdateTileMappings` on `stream_copy_queue`
+                // (`COPY_STREAM`) so `GRAPHICS`/`rt::buildq` waits NEVER stall `COPY_FRAME`!
+                let target_queue = &host.stream_copy_queue;
                 if wait_tiles_fence > host.rt_unmap_tiles_waited.load(Ordering::Relaxed) {
                     host.rt_unmap_tiles_waited.store(wait_tiles_fence, Ordering::Relaxed);
                     // SAFETY: explicit Wait on our tiles_fence signalled on GRAPHICS behind RT unmaps.
-                    if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.tiles_fence, wait_tiles_fence) } {
-                        fail(format_args!("the copy queue could not wait for RT tile unmaps ({e})"));
+                    if let Err(e) = unsafe { queue_wait(target_queue, &host.tiles_fence, wait_tiles_fence) } {
+                        fail(format_args!("the stream copy queue could not wait for RT tile unmaps ({e})"));
                     }
                 }
                 for q in 0..2 {
@@ -1407,8 +1515,8 @@ fn copy_submit_worker() {
                     if target > host.rt_tiles_host_waited[q].load(Ordering::Relaxed) {
                         host.rt_tiles_host_waited[q].store(target, Ordering::Relaxed);
                         // SAFETY: explicit Wait on our host fence signalled behind in-flight RT writes (`id=1047`).
-                        if let Err(e) = unsafe { queue_wait(&host.copy_queue, &host.fences[q], target) } {
-                            fail(format_args!("the copy queue could not wait for host RT writes ({e})"));
+                        if let Err(e) = unsafe { queue_wait(target_queue, &host.fences[q], target) } {
+                            fail(format_args!("the stream copy queue could not wait for host RT writes ({e})"));
                         }
                     }
                 }
@@ -1417,14 +1525,14 @@ fn copy_submit_worker() {
                 {
                     host.rt_tiles_buildq_waited.store(bv, Ordering::Relaxed);
                     // SAFETY: explicit Wait on live rt::buildq fence at an already-signalled value (`id=1047`).
-                    if let Err(e) = unsafe { queue_wait(&host.copy_queue, bf, bv) } {
-                        fail(format_args!("the copy queue could not wait for RT build queue ({e})"));
+                    if let Err(e) = unsafe { queue_wait(target_queue, bf, bv) } {
+                        fail(format_args!("the stream copy queue could not wait for RT build queue ({e})"));
                     }
                 }
-                crate::sparse::update_ops(&host.copy_queue, &mut ops);
-                // SAFETY: our copy queue and dedicated RT tiles fence.
-                if let Err(e) = unsafe { queue_signal(&host.copy_queue, &host.rt_tiles_fence, signal_val) } {
-                    fail(format_args!("the RT tiles fence could not be signalled on the copy queue ({e})"));
+                crate::sparse::update_ops(target_queue, &mut ops);
+                // SAFETY: our stream copy queue and dedicated RT tiles fence.
+                if let Err(e) = unsafe { queue_signal(target_queue, &host.rt_tiles_fence, signal_val) } {
+                    fail(format_args!("the RT tiles fence could not be signalled on the stream copy queue ({e})"));
                 }
                 COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
                 host.rt_tiles_submitted.store(signal_val, Ordering::SeqCst);
@@ -1868,22 +1976,25 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// `stream_copy_fence` is not yet signalled behind.
 static STREAM_COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// `LARP_STREAM_COPY_QUEUE` (default OFF in Wave D.1 strict 3-queue topology;
-/// `=1` opts into a 2nd `COPY` queue for geometry pieces + `UpdateTileMappings`):
-/// A/B proven on `Tour-Explosion` `NullExec v2` that consolidating onto 1× `COPY`
-/// DMA (`1× DIRECT + 1× COMPUTE + 1× COPY`) cuts hitches `-80%` (`10 → 2`) and
-/// lifts Burst 1%/0.1% Lows `+5.0/+6.2 FPS` (`26.3/22.7 → 31.3/28.9`).
+/// `LARP_STREAM_COPY_QUEUE` (V3-3.6 4-queue Dual Copy Engine topology:
+/// `1× DIRECT + 1× COMPUTE + COPY_FRAME + COPY_STREAM`):
+/// Default ON on native discrete GPUs (`!on_wine() && !uma`), overridable via
+/// `LARP_STREAM_COPY_QUEUE=0|1`. `COPY_FRAME` (`larp-copy-frame`) owns frame-critical
+/// buffer/piece DMA + geometry tile maps; `COPY_STREAM` (`larp-copy-stream`) owns
+/// pure async streaming `TextureCopyList` (`upload_fence`) + `RtTiles` (`rt_tiles_fence`).
 #[inline]
 pub(crate) fn stream_copy_queue_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_STREAM_COPY_QUEUE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        let on = match std::env::var("LARP_STREAM_COPY_QUEUE").ok().as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+            Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
+            _ => !on_wine() && !HOST_UMA.load(Ordering::Acquire),
+        };
         if on {
-            tracing::info!("copy queue: dedicated 2nd stream_copy_queue opted in (LARP_STREAM_COPY_QUEUE=1)");
+            tracing::info!("copy queue: 4-queue Dual Copy Engine active (COPY_FRAME + COPY_STREAM; LARP_STREAM_COPY_QUEUE=0 unifies)");
         } else {
-            tracing::info!("copy queue: unified 1x COPY DMA queue active (Wave D.1 3-queue topology; LARP_STREAM_COPY_QUEUE=1 splits)");
+            tracing::info!("copy queue: unified 1x COPY DMA queue active (LARP_STREAM_COPY_QUEUE=1 splits)");
         }
         on
     })
@@ -2399,7 +2510,8 @@ mod copy_runs_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let up_waits = UPLOAD_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && up_waits == [0, 0] {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -2418,7 +2530,8 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of address tables {:.1} ({:.2}), \
          of video stages {:.1} ({:.2}); {:.1} lists, \
-         {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; \
+         stream uploads waited {:.1}, bypassed {:.1}",
         h.0,
         h.1,
         o.0,
@@ -2435,6 +2548,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(up_waits[0]),
+        n(up_waits[1]),
     );
 }
 
@@ -2824,6 +2939,32 @@ pub(crate) fn finished() -> u64 {
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
+}
+
+/// True when `Host::upload_fence` on `COPY_STREAM` has completed `target` on the GPU
+/// (or `target == 0`). Used by `texevents::Hosted::copied_before_any_reader` so held
+/// streaming slots flip only once async DMA finishes without stalling `GRAPHICS` (V3-3.6).
+#[inline]
+pub(crate) fn upload_fence_completed(target: u64) -> bool {
+    if target == 0 {
+        return true;
+    }
+    let Some(host) = host() else {
+        return true;
+    };
+    fence_reached(&host.upload_fence, target)
+}
+
+/// Marks `target` on `Host::upload_fence` as required by a reader (unheld `Hold::Make`,
+/// urgent texture object, or direct overwrite) so `Host::behind_upload` emits a GPU wait.
+#[inline]
+pub(crate) fn require_upload_fence(target: u64) {
+    if target == 0 {
+        return;
+    }
+    if let Some(host) = host() {
+        host.require_upload_fence_local(target);
+    }
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -4496,6 +4637,39 @@ fn create() -> windows::core::Result<Host> {
         })?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let uma: Option<bool> = {
+            let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+            let detected = if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut arch1).cast(),
+                    size_of_val(&arch1) as u32,
+                )
+                .is_ok()
+            {
+                Some(arch1.UMA.as_bool())
+            } else {
+                let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+                if device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut arch).cast(),
+                        size_of_val(&arch) as u32,
+                    )
+                    .is_ok()
+                {
+                    Some(arch.UMA.as_bool())
+                } else {
+                    None
+                }
+            };
+            match std::env::var("LARP_UMA").ok().as_deref().map(str::trim) {
+                Some("1" | "on" | "true" | "TRUE" | "yes") => Some(true),
+                Some("0" | "off" | "false" | "FALSE" | "no") => Some(false),
+                _ => detected,
+            }
+        };
+        HOST_UMA.store(uma.unwrap_or(false), Ordering::Release);
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
@@ -4541,42 +4715,9 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!(error = %e, "host device: neutral stand-in texture not made");
             }
         }
-        let uma: Option<bool> = {
-            let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
-            let detected = if device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_ARCHITECTURE1,
-                    (&raw mut arch1).cast(),
-                    size_of_val(&arch1) as u32,
-                )
-                .is_ok()
-            {
-                Some(arch1.UMA.as_bool())
-            } else {
-                let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
-                if device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_ARCHITECTURE,
-                        (&raw mut arch).cast(),
-                        size_of_val(&arch) as u32,
-                    )
-                    .is_ok()
-                {
-                    Some(arch.UMA.as_bool())
-                } else {
-                    None
-                }
-            };
-            match std::env::var("LARP_UMA").ok().as_deref().map(str::trim) {
-                Some("1" | "on" | "true" | "TRUE" | "yes") => Some(true),
-                Some("0" | "off" | "false" | "FALSE" | "no") => Some(false),
-                _ => detected,
-            }
-        };
         if let Some(ref adapter) = adapter {
             reserve_video_memory(adapter, "startup");
         }
-        HOST_UMA.store(uma.unwrap_or(false), Ordering::Release);
         tracing::info!(uma = uma.unwrap_or(false), "host device: D3D12 device made");
         Ok(Host {
             dynamic_depth_bias,
@@ -4620,6 +4761,7 @@ fn create() -> windows::core::Result<Host> {
             upload_sent: std::sync::atomic::AtomicU64::new(0),
             upload_queued: std::sync::atomic::AtomicU64::new(0),
             upload_submitted: std::sync::atomic::AtomicU64::new(0),
+            upload_required: std::sync::atomic::AtomicU64::new(0),
             upload_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             last_rt_touch_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
@@ -9154,6 +9296,20 @@ impl Flight {
     }
 }
 
+/// `LARP_AHEAD_NARROW_EFFECTS` (V3-3.7, default ON; `=0` reverts to broad check):
+/// narrows `flight_effects` so card-only `sent.back` (`shadow.carded()`), empty-range
+/// `sent.card`, and host-bookkeeping-only `sent.closed` (none of which write title RAM
+/// on `relay_land`) no longer block `LARP_FRAME_AHEAD` frame-end release.
+#[inline]
+fn ahead_narrow_effects_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_AHEAD_NARROW_EFFECTS")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// `LARP_FRAME_AHEAD`: whether landing the submission writes back into title memory
 /// (declared shader writes, card compare, card-copy closed ranges, or raw read-backs;
 /// `has_texture_backs` never writes title RAM, and `has_readback_objs` is excluded when
@@ -9163,10 +9319,17 @@ fn flight_effects(sent: &Sent, lists: &[crate::list::Detached], order: &[usize])
         return false;
     }
     let unblock_readbacks = crate::copyback::readbacks::ahead_unblock_enabled();
-    sent.card.is_some()
-        || !sent.back.is_empty()
-        || !sent.closed.is_empty()
-        || !sent.backs.is_empty()
+    let base_effects = if ahead_narrow_effects_on() {
+        sent.card.as_ref().is_some_and(|c| !c.ranges.is_empty())
+            || sent.back.iter().any(|(s, _)| !s.carded())
+            || !sent.backs.is_empty()
+    } else {
+        sent.card.is_some()
+            || !sent.back.is_empty()
+            || !sent.closed.is_empty()
+            || !sent.backs.is_empty()
+    };
+    base_effects
         || order.iter().any(|&i| {
             let h = lists[i].host();
             h.has_raw_backs.load(Ordering::Relaxed)
@@ -13507,125 +13670,58 @@ impl Host {
         let mut stream_exec_us = 0u64;
         if total > 0 {
             if async_copy_submit_on() {
-                if stream_copy_queue_on() {
-                    let copy_q_count = non_pieces + n_over;
-                    if copy_q_count > 0 {
-                        let tc = hitch.then(std::time::Instant::now);
-                        let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
-                        let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
-                        let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                        for send in &up {
-                            send.copy.note_copy_fence(copy_fence_val);
-                        }
-                        if let Some((_, _, _, copy_gen)) = &heap {
-                            crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
-                        }
-                        if !pieces_overwrite.is_empty() {
-                            crate::pieces::sent(&pieces_overwrite);
-                        }
-                        let wait_tiles_fence = if !pieces_overwrite.is_empty() {
-                            self.tiles_sent.load(Ordering::Acquire)
-                        } else {
-                            0
-                        };
-                        let order_waits = if !up.is_empty() || !pieces_overwrite.is_empty() {
-                            self.signal_pieces_order()
-                        } else {
-                            None
-                        };
-                        enqueue_copy_job(CopyJob::Batch {
-                            use_stream: false,
-                            signal_val: copy_fence_val,
-                            wait_tiles_fence,
-                            ahead_waits,
-                            reader_waits: [0; 2],
-                            order_waits,
-                            up,
-                            heap,
-                            pieces: pieces_overwrite,
-                            staged_dir: None,
-                            pieces_after_tiles: false,
-                        });
-                        if let Some(tc) = tc {
-                            copy_exec_us = tc.elapsed().as_micros() as u64;
-                        }
-                    }
-                    if !pieces_fresh.is_empty() {
-                        let ts0 = hitch.then(std::time::Instant::now);
-                        crate::sparse::send(self);
-                        let ts1 = hitch.then(std::time::Instant::now);
-                        let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
-                        let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                        crate::pieces::sent(&pieces_fresh);
-                        let order_waits = self.signal_pieces_order();
-                        enqueue_copy_job(CopyJob::Batch {
-                            use_stream: true,
-                            signal_val: stream_val,
-                            wait_tiles_fence,
-                            ahead_waits: [0; 2],
-                            reader_waits: [0; 2],
-                            order_waits,
-                            up: Vec::new(),
-                            heap: None,
-                            pieces: pieces_fresh,
-                            staged_dir: None,
-                            pieces_after_tiles: false,
-                        });
-                        if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
-                            sparse_us = ts1.duration_since(ts0).as_micros() as u64;
-                            stream_exec_us = ts1.elapsed().as_micros() as u64;
-                        }
-                    }
+                // V3-3.6: all frame-critical buffer/piece copies + geometry tile maps
+                // execute strictly in FIFO order on `COPY_FRAME` (`copy_queue` / `larp-copy-frame`),
+                // keeping `COPY_STREAM` (`stream_copy_queue` / `larp-copy-stream`) 100% pure
+                // async `TextureCopyList` + `RtTiles`!
+                let split_for_tiles = n_pieces > 0
+                    && non_pieces > 0
+                    && (crate::sparse::has_pending() || self.tiles_would_wait());
+                let ts0 = hitch.then(std::time::Instant::now);
+                if n_pieces > 0 {
+                    crate::sparse::send(self);
+                }
+                let ts1 = hitch.then(std::time::Instant::now);
+                let wait_tiles_fence = if n_pieces > 0 {
+                    self.tiles_sent.load(Ordering::Acquire)
                 } else {
-                    let split_for_tiles = n_pieces > 0
-                        && non_pieces > 0
-                        && (crate::sparse::has_pending() || self.tiles_would_wait());
-                    let ts0 = hitch.then(std::time::Instant::now);
-                    if n_pieces > 0 {
-                        crate::sparse::send(self);
-                    }
-                    let ts1 = hitch.then(std::time::Instant::now);
-                    let wait_tiles_fence = if n_pieces > 0 {
-                        self.tiles_sent.load(Ordering::Acquire)
-                    } else {
-                        0
-                    };
-                    let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
-                    let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
-                    let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                    for send in &up {
-                        send.copy.note_copy_fence(copy_fence_val);
-                    }
-                    if let Some((_, _, _, copy_gen)) = &heap {
-                        crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
-                    }
-                    let mut pieces_all = pieces_fresh;
-                    pieces_all.extend(pieces_overwrite);
-                    if !pieces_all.is_empty() {
-                        crate::pieces::sent(&pieces_all);
-                    }
-                    let order_waits = if !up.is_empty() || !pieces_all.is_empty() {
-                        self.signal_pieces_order()
-                    } else {
-                        None
-                    };
-                    enqueue_copy_job(CopyJob::Batch {
-                        use_stream: false,
-                        signal_val: copy_fence_val,
-                        wait_tiles_fence,
-                        ahead_waits,
-                        reader_waits: [0; 2],
-                        order_waits,
-                        up,
-                        heap,
-                        pieces: pieces_all,
-                        staged_dir: None,
-                        pieces_after_tiles: split_for_tiles,
-                    });
-                    if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
-                        sparse_us = ts1.duration_since(ts0).as_micros() as u64;
-                        copy_exec_us = ts1.elapsed().as_micros() as u64;
-                    }
+                    0
+                };
+                let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
+                let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
+                let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+                for send in &up {
+                    send.copy.note_copy_fence(copy_fence_val);
+                }
+                if let Some((_, _, _, copy_gen)) = &heap {
+                    crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+                }
+                let mut pieces_all = pieces_fresh;
+                pieces_all.extend(pieces_overwrite);
+                if !pieces_all.is_empty() {
+                    crate::pieces::sent(&pieces_all);
+                }
+                let order_waits = if !up.is_empty() || !pieces_all.is_empty() {
+                    self.signal_pieces_order()
+                } else {
+                    None
+                };
+                enqueue_copy_job(CopyJob::Batch {
+                    use_stream: false,
+                    signal_val: copy_fence_val,
+                    wait_tiles_fence,
+                    ahead_waits,
+                    reader_waits: [0; 2],
+                    order_waits,
+                    up,
+                    heap,
+                    pieces: pieces_all,
+                    staged_dir: None,
+                    pieces_after_tiles: split_for_tiles,
+                });
+                if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
+                    sparse_us = ts1.duration_since(ts0).as_micros() as u64;
+                    copy_exec_us = ts1.elapsed().as_micros() as u64;
                 }
             } else {
                 if stream_copy_queue_on() {
@@ -13972,113 +14068,50 @@ impl Host {
         let total = n_pieces + non_pieces;
         if total > 0 {
             if async_copy_submit_on() {
-                if stream_copy_queue_on() {
-                    if non_pieces > 0 {
-                        let t_c = hitch_on.then(std::time::Instant::now);
-                        let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), false);
-                        let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
-                        let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                        if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
-                            for send in &up {
-                                send.copy.note_copy_fence(copy_fence_val);
-                            }
-                            if let Some((_, _, _, copy_gen)) = &heap {
-                                crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
-                            }
-                        }
-                        let order_waits = if !up.is_empty() {
-                            self.signal_pieces_order()
-                        } else {
-                            None
-                        };
-                        enqueue_copy_job(CopyJob::Batch {
-                            use_stream: false,
-                            signal_val: copy_fence_val,
-                            wait_tiles_fence: 0,
-                            ahead_waits,
-                            reader_waits: [0; 2],
-                            order_waits,
-                            up,
-                            heap,
-                            pieces: Vec::new(),
-                            staged_dir: None,
-                            pieces_after_tiles: false,
-                        });
-                        if let Some(t) = t_c {
-                            _small_log.copy_us += t.elapsed().as_micros() as u64;
-                        }
-                    }
-                    if !pieces.is_empty() {
-                        crate::sparse::send(self);
-                        let t_c = hitch_on.then(std::time::Instant::now);
-                        let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
-                        let ahead_waits = self.compute_copy_ahead_barrier(true, pieces_overwrite);
-                        let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                        crate::pieces::sent(&pieces);
-                        let order_waits = self.signal_pieces_order();
-                        enqueue_copy_job(CopyJob::Batch {
-                            use_stream: true,
-                            signal_val: stream_val,
-                            wait_tiles_fence,
-                            ahead_waits,
-                            reader_waits: [0; 2],
-                            order_waits,
-                            up: Vec::new(),
-                            heap: None,
-                            pieces,
-                            staged_dir: None,
-                            pieces_after_tiles: false,
-                        });
-                        if let Some(t) = t_c {
-                            _small_log.copy_us += t.elapsed().as_micros() as u64;
-                        }
-                    }
+                let split_for_tiles = !pieces.is_empty() && non_pieces > 0 && self.tiles_would_wait();
+                if !pieces.is_empty() {
+                    crate::sparse::send(self);
+                }
+                let wait_tiles_fence = if !pieces.is_empty() {
+                    self.tiles_sent.load(Ordering::Acquire)
                 } else {
-                    let split_for_tiles = !pieces.is_empty() && non_pieces > 0 && self.tiles_would_wait();
-                    if !pieces.is_empty() {
-                        crate::sparse::send(self);
+                    0
+                };
+                let t_c = hitch_on.then(std::time::Instant::now);
+                let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), pieces_overwrite);
+                let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
+                let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+                if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
+                    for send in &up {
+                        send.copy.note_copy_fence(copy_fence_val);
                     }
-                    let wait_tiles_fence = if !pieces.is_empty() {
-                        self.tiles_sent.load(Ordering::Acquire)
-                    } else {
-                        0
-                    };
-                    let t_c = hitch_on.then(std::time::Instant::now);
-                    let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), pieces_overwrite);
-                    let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
-                    let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                    if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
-                        for send in &up {
-                            send.copy.note_copy_fence(copy_fence_val);
-                        }
-                        if let Some((_, _, _, copy_gen)) = &heap {
-                            crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
-                        }
+                    if let Some((_, _, _, copy_gen)) = &heap {
+                        crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
                     }
-                    if !pieces.is_empty() {
-                        crate::pieces::sent(&pieces);
-                    }
-                    let order_waits = if !up.is_empty() || !pieces.is_empty() {
-                        self.signal_pieces_order()
-                    } else {
-                        None
-                    };
-                    enqueue_copy_job(CopyJob::Batch {
-                        use_stream: false,
-                        signal_val: copy_fence_val,
-                        wait_tiles_fence,
-                        ahead_waits,
-                        reader_waits: [0; 2],
-                        order_waits,
-                        up,
-                        heap,
-                        pieces,
-                        staged_dir: None,
-                        pieces_after_tiles: split_for_tiles,
-                    });
-                    if let Some(t) = t_c {
-                        _small_log.copy_us += t.elapsed().as_micros() as u64;
-                    }
+                }
+                if !pieces.is_empty() {
+                    crate::pieces::sent(&pieces);
+                }
+                let order_waits = if !up.is_empty() || !pieces.is_empty() {
+                    self.signal_pieces_order()
+                } else {
+                    None
+                };
+                enqueue_copy_job(CopyJob::Batch {
+                    use_stream: false,
+                    signal_val: copy_fence_val,
+                    wait_tiles_fence,
+                    ahead_waits,
+                    reader_waits: [0; 2],
+                    order_waits,
+                    up,
+                    heap,
+                    pieces,
+                    staged_dir: None,
+                    pieces_after_tiles: split_for_tiles,
+                });
+                if let Some(t) = t_c {
+                    _small_log.copy_us += t.elapsed().as_micros() as u64;
                 }
             } else {
                 if stream_copy_queue_on() {
@@ -15275,22 +15308,38 @@ impl Host {
         }
     }
 
+    /// Pre-allocates the monotonic `upload_fence` value for a `COPY_STREAM`
+    /// `TextureCopyList` so `Hosted::set_stream_fence(val)` can be stamped BEFORE
+    /// `set_sent()` / descriptor mirroring (V3-3.6).
+    #[inline]
+    fn alloc_upload_fence(&self) -> u64 {
+        self.upload_queued.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Promotes `target` into `Host::upload_required` so the next `behind_upload`
+    /// orders `GRAPHICS`/`COMPUTE` behind `upload_fence >= target`.
+    #[inline]
+    fn require_upload_fence_local(&self, target: u64) {
+        if target != 0 {
+            self.upload_required.fetch_max(target, Ordering::AcqRel);
+        }
+    }
+
     /// Submits a closed `COPY` command list carrying pure first-fill `CopyTextureRegion`
-    /// uploads (`COMMON` implicit promote/decay, 0 barriers) onto hardware `COPY` DMA
-    /// (via `larp-copy-submit` when `LARP_ASYNC_COPY_SUBMIT=1`), signalling `upload_fence`
-    /// and retiring the allocator lease + upload buffers/textures strictly on `upload_fence`.
-    /// Eliminates the 2nd `DIRECT` `upload_queue` and decouples `COMPUTE`/`GRAPHICS` from
-    /// `sends_at` lockstep (Wave D.1).
-    fn submit_copy_upload_list(
+    /// uploads (`COMMON` implicit promote/decay, 0 barriers) onto hardware `COPY_STREAM` DMA
+    /// (via `larp-copy-stream` when `LARP_ASYNC_COPY_SUBMIT=1`), signalling `upload_fence`
+    /// at the pre-allocated `next_val` and retiring the allocator lease + upload
+    /// buffers/textures strictly on `upload_fence`.
+    fn submit_copy_upload_list_at(
         &self,
         number: u64,
+        next_val: u64,
         (lease, list): CopySmall,
         bytes: usize,
         payload: Box<dyn std::any::Any + Send>,
     ) {
         lease.closed();
         if async_copy_submit_on() {
-            let next_val = self.upload_queued.fetch_add(1, Ordering::AcqRel) + 1;
             enqueue_copy_job(CopyJob::TextureCopyList {
                 list,
                 lease,
@@ -15301,10 +15350,9 @@ impl Host {
             return;
         }
         let target_queue = &self.stream_copy_queue;
-        let next_val = self.upload_sent.load(Ordering::Relaxed) + 1;
         let cmd_list: ID3D12CommandList = list.clone().into();
         // SAFETY: closed COPY command list; source buffers and textures stay alive via
-        // `retire_release` until graphics submission `number` (which waits on `upload_fence`).
+        // `retire_release` until graphics submission `number`.
         let ran = crate::submitzones::host(|| unsafe {
             crate::heapfeed::flush_wc();
             queue_execute(target_queue, &[Some(cmd_list)]);
@@ -15318,15 +15366,31 @@ impl Host {
         retire_release(bytes, payload);
     }
 
-    /// Orders host queue `queue` (`GRAPHICS` or `COMPUTE`) behind all async COPY DMA
-    /// texture uploads signalled on `upload_fence` so far (no-op if already waited or completed).
+    /// Orders host queue `queue` (`GRAPHICS` or `COMPUTE`) behind ONLY those async
+    /// `COPY_STREAM` texture uploads required by unheld `Hold::Make` slots, urgent
+    /// texture objects, or direct-queue overwrites (`upload_required`), eliminating
+    /// global `GRAPHICS` stalls behind background mip/texture streaming DMA (V3-3.6).
     fn behind_upload(&self, queue: usize) {
+        let target = self.upload_required.load(Ordering::Acquire);
+        self.behind_upload_target(queue, target);
+    }
+
+    /// Orders host queue `queue` behind ALL queued `COPY_STREAM` texture uploads
+    /// (used only in synchronous debug mode `!late`).
+    fn behind_upload_all(&self, queue: usize) {
         let target = if async_copy_submit_on() {
             self.upload_queued.load(Ordering::Acquire)
         } else {
             self.upload_sent.load(Ordering::Acquire)
         };
+        self.behind_upload_target(queue, target);
+    }
+
+    fn behind_upload_target(&self, queue: usize, target: u64) {
         if target <= self.upload_waited[queue].load(Ordering::Relaxed) {
+            if self.upload_queued.load(Ordering::Relaxed) > target {
+                UPLOAD_WAITS[1].fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         if async_copy_submit_on() && !copy_wait_before_signal_on() {
@@ -15334,6 +15398,7 @@ impl Host {
         }
         self.upload_waited[queue].store(target, Ordering::Relaxed);
         if fence_reached(&self.upload_fence, target) {
+            UPLOAD_WAITS[1].fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.queue_op(queue);
@@ -15341,6 +15406,8 @@ impl Host {
         if let Err(e) = unsafe { queue_wait(&self.queues[queue], &self.upload_fence, target) } {
             fail(format_args!("a host queue could not wait for the async upload queue ({e})"));
         }
+        UPLOAD_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
     /// Synchronously drains `upload_fence` if any async upload work is still in flight
@@ -15395,43 +15462,23 @@ impl Host {
         crate::sparse::send(self);
         if async_copy_submit_on() {
             crate::pieces::sent(&copies);
-            if stream_copy_queue_on() {
-                let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
-                let ahead_waits = self.compute_copy_ahead_barrier(true, pieces_overwrite);
-                let stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                let order_waits = self.signal_pieces_order();
-                enqueue_copy_job(CopyJob::Batch {
-                    use_stream: true,
-                    signal_val: stream_val,
-                    wait_tiles_fence,
-                    ahead_waits,
-                    reader_waits: [0; 2],
-                    order_waits,
-                    up: Vec::new(),
-                    heap: None,
-                    pieces: copies,
-                    staged_dir: None,
-                    pieces_after_tiles: false,
-                });
-            } else {
-                let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
-                let ahead_waits = self.compute_copy_ahead_barrier(false, true);
-                let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                let order_waits = self.signal_pieces_order();
-                enqueue_copy_job(CopyJob::Batch {
-                    use_stream: false,
-                    signal_val: copy_val,
-                    wait_tiles_fence,
-                    ahead_waits,
-                    reader_waits: [0; 2],
-                    order_waits,
-                    up: Vec::new(),
-                    heap: None,
-                    pieces: copies,
-                    staged_dir: None,
-                    pieces_after_tiles: false,
-                });
-            }
+            let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
+            let ahead_waits = self.compute_copy_ahead_barrier(false, pieces_overwrite);
+            let copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+            let order_waits = self.signal_pieces_order();
+            enqueue_copy_job(CopyJob::Batch {
+                use_stream: false,
+                signal_val: copy_val,
+                wait_tiles_fence,
+                ahead_waits,
+                reader_waits: [0; 2],
+                order_waits,
+                up: Vec::new(),
+                heap: None,
+                pieces: copies,
+                staged_dir: None,
+                pieces_after_tiles: false,
+            });
             return;
         }
         if stream_copy_queue_on() {
@@ -15733,6 +15780,12 @@ impl Host {
                 copy_upload_cmd = Some(((lease, list), hosted_keep));
             }
             if !direct_upload_indices.is_empty() {
+                for (h, _) in &direct_textures {
+                    let sf = h.stream_fence();
+                    if sf != 0 {
+                        self.require_upload_fence_local(sf);
+                    }
+                }
                 let any_ready = direct_textures.iter().any(|(h, _)| h.ready());
                 if any_ready {
                     self.graphics_send_all(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
@@ -15810,40 +15863,52 @@ impl Host {
                     self.card_sent(crate::queues::GRAPHICS);
                 }
             }
+            let copy_upload_val = copy_upload_cmd.as_ref().map(|_| self.alloc_upload_fence());
+            if let Some(upload_val) = copy_upload_val {
+                for h in &copy_textures {
+                    h.set_stream_fence(upload_val);
+                }
+            }
             for h in &copy_textures {
                 h.set_sent(number);
             }
             for (h, _) in &direct_textures {
                 h.set_sent(number);
             }
-        }
-        if let Some((copy_cmd, hosted_keep)) = copy_upload_cmd {
-            let mut copy_bufs = Vec::with_capacity(copy_upload_indices.len());
-            let mut direct_bufs = Vec::with_capacity(direct_upload_indices.len());
-            let mut copy_mask = vec![false; drained.uploads.len()];
-            for &i in &copy_upload_indices {
-                copy_mask[i] = true;
-            }
-            for (i, upload) in drained.uploads.into_iter().enumerate() {
-                let Some(buf) = upload.buffer() else { continue };
-                if copy_mask[i] {
-                    copy_bufs.push(buf);
-                } else {
-                    direct_bufs.push(buf);
+            if let (Some((copy_cmd, hosted_keep)), Some(upload_val)) = (copy_upload_cmd.take(), copy_upload_val) {
+                let mut copy_bufs = Vec::with_capacity(copy_upload_indices.len());
+                let mut direct_bufs = Vec::with_capacity(direct_upload_indices.len());
+                let mut copy_mask = vec![false; drained.uploads.len()];
+                for &i in &copy_upload_indices {
+                    copy_mask[i] = true;
                 }
+                for (i, upload) in drained.uploads.into_iter().enumerate() {
+                    let Some(buf) = upload.buffer() else { continue };
+                    if copy_mask[i] {
+                        copy_bufs.push(buf);
+                    } else {
+                        direct_bufs.push(buf);
+                    }
+                }
+                let (unique_copy, bytes) = dedup_buffers_by_key(
+                    copy_bufs.into_iter(),
+                    |b| std::sync::Arc::as_ptr(b) as usize,
+                    |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
+                );
+                self.submit_copy_upload_list_at(
+                    number,
+                    upload_val,
+                    copy_cmd,
+                    bytes,
+                    Box::new((unique_copy, hosted_keep)),
+                );
+                if !direct_bufs.is_empty() {
+                    retire_unique_pooled_uploads(direct_bufs.into_iter());
+                }
+            } else {
+                // Until this submission has finished (it is counted started).
+                retire_unique_pooled_uploads(drained.uploads.into_iter().filter_map(|u| u.buffer()));
             }
-            let (unique_copy, bytes) = dedup_buffers_by_key(
-                copy_bufs.into_iter(),
-                |b| std::sync::Arc::as_ptr(b) as usize,
-                |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
-            );
-            self.submit_copy_upload_list(number, copy_cmd, bytes, Box::new((unique_copy, hosted_keep)));
-            if !direct_bufs.is_empty() {
-                retire_unique_pooled_uploads(direct_bufs.into_iter());
-            }
-        } else if !drained.uploads.is_empty() {
-            // Until this submission has finished (it is counted started).
-            retire_unique_pooled_uploads(drained.uploads.into_iter().filter_map(|u| u.buffer()));
         }
         let t_uploads = t0.map(|t| t.elapsed());
         let du = t_unbind.unwrap_or_default();
@@ -16304,6 +16369,12 @@ impl Host {
                 }
             }
             MipsCmd::Direct(direct_cmd) => {
+                for h in &batch.seen_hosted {
+                    let sf = h.stream_fence();
+                    if sf != 0 {
+                        self.require_upload_fence_local(sf);
+                    }
+                }
                 if batch.needs_compute_wait {
                     self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
                 } else if pre.is_none() {
@@ -16328,6 +16399,15 @@ impl Host {
             }
         }
         let t_exec = hitch_on.then(std::time::Instant::now);
+        let deferred_upload_val = deferred_copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
+        if let Some(upload_val) = deferred_upload_val {
+            for h in &batch.seen_hosted {
+                h.set_stream_fence(upload_val);
+            }
+            for (_, hosted) in &batch.shows {
+                hosted.set_stream_fence(upload_val);
+            }
+        }
         for h in &batch.seen_hosted {
             h.drained();
         }
@@ -16368,14 +16448,15 @@ impl Host {
             retire_release(0, scratch.clone());
             crate::gpu_detile::return_scratch(scratch, scratch_size, D3D12_RESOURCE_STATE_COPY_SOURCE, number);
         }
-        if let Some(copy_cmd) = deferred_copy_cmd {
+        if let (Some(copy_cmd), Some(upload_val)) = (deferred_copy_cmd, deferred_upload_val) {
             let (unique_bufs, bytes) = dedup_buffers_by_key(
                 batch.upload_buffers,
                 |b| std::sync::Arc::as_ptr(b) as usize,
                 |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
             );
-            self.submit_copy_upload_list(
+            self.submit_copy_upload_list_at(
                 number,
+                upload_val,
                 copy_cmd,
                 bytes,
                 Box::new((unique_bufs, batch.seen_hosted, batch.shows, batch.ops)),
@@ -16681,6 +16762,15 @@ impl Host {
                 } else {
                     None
                 };
+                let inline_upload_val = copy_cmd.as_ref().map(|_| self.alloc_upload_fence());
+                if let Some(upload_val) = inline_upload_val {
+                    for s in &seen {
+                        s.hosted.set_stream_fence(upload_val);
+                    }
+                    for (_, hosted) in &shows {
+                        hosted.set_stream_fence(upload_val);
+                    }
+                }
                 for s in &seen {
                     s.hosted.drained();
                 }
@@ -16712,14 +16802,15 @@ impl Host {
                     crate::mips::remade(remade_count);
                 }
                 let seen_hosted: Vec<_> = seen.into_iter().map(|s| s.hosted).collect();
-                if let Some(copy_cmd) = copy_cmd {
+                if let (Some(copy_cmd), Some(upload_val)) = (copy_cmd, inline_upload_val) {
                     let (unique_bufs, bytes) = dedup_buffers_by_key(
                         buffers,
                         |b| std::sync::Arc::as_ptr(b) as usize,
                         |b| usize::try_from(b.capacity_bytes()).unwrap_or(usize::MAX),
                     );
-                    self.submit_copy_upload_list(
+                    self.submit_copy_upload_list_at(
                         number,
+                        upload_val,
                         copy_cmd,
                         bytes,
                         Box::new((unique_bufs, seen_hosted, shows, ops)),
@@ -16968,6 +17059,12 @@ impl Host {
                     barrier_calls += 1;
                 }
                 t_encode = hitch_on.then(std::time::Instant::now);
+                for s in &seen {
+                    let sf = s.hosted.stream_fence();
+                    if sf != 0 {
+                        self.require_upload_fence_local(sf);
+                    }
+                }
                 if !batched {
                     crate::cardzones::layer_close(list);
                     self.behind_upload(crate::queues::GRAPHICS);
@@ -19540,34 +19637,34 @@ impl Host {
         Some((&self.rt_tiles_fence, target))
     }
 
-    /// Sends new geometry `UpdateTileMappings` on `stream_copy_queue` (routed
-    /// through `larp-copy-submit` when `LARP_ASYNC_COPY_SUBMIT=1` for sole-queue
-    /// ownership, or executed inline when `=0`).
+    /// Sends new geometry `UpdateTileMappings` on `COPY_FRAME` (`copy_queue`,
+    /// routed through `larp-copy-frame` when `LARP_ASYNC_COPY_SUBMIT=1` for sole-queue
+    /// ownership and strict FIFO ordering ahead of `pieces` DMA with zero cross-queue wait).
     pub(crate) fn stream_tiles_send_ops(&self, mut ops: Vec<crate::sparse::Op>) {
         if ops.is_empty() {
             return;
         }
         if async_copy_submit_on() {
             let wait_tiles_fence = self.tiles_sent.load(Ordering::Acquire);
-            let signal_stream_val = self.stream_copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-            enqueue_copy_job(CopyJob::StreamTiles {
+            let signal_copy_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+            enqueue_copy_job(CopyJob::FrameTiles {
                 ops,
                 wait_tiles_fence,
-                signal_stream_val,
+                signal_copy_val,
             });
             return;
         }
         let value = self.tiles_sent.load(Ordering::Acquire);
-        if value > self.stream_tiles_waited.load(Ordering::Relaxed) {
-            self.stream_tiles_waited.store(value, Ordering::Relaxed);
+        if value > self.tiles_waited.load(Ordering::Relaxed) {
+            self.tiles_waited.store(value, Ordering::Relaxed);
             if fence_completed_value(&self.tiles_fence) < value
-                && let Err(e) = unsafe { queue_wait(&self.stream_copy_queue, &self.tiles_fence, value) }
+                && let Err(e) = unsafe { queue_wait(&self.copy_queue, &self.tiles_fence, value) }
             {
-                fail(format_args!("the stream copy queue could not wait for tile unmaps ({e})"));
+                fail(format_args!("the copy queue could not wait for tile unmaps ({e})"));
             }
         }
-        crate::submitzones::host(|| crate::sparse::update_ops(&self.stream_copy_queue, &mut ops));
-        STREAM_COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        crate::submitzones::host(|| crate::sparse::update_ops(&self.copy_queue, &mut ops));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// A send mapped chunks of the pieces' buffers on the graphics queue
@@ -21278,7 +21375,7 @@ impl Host {
         // Always drain `copy_submitted >= copy_queued` before synchronous waits.
         self.drain_copy_submitted();
         self.behind_copies(crate::queues::GRAPHICS);
-        self.behind_upload(crate::queues::GRAPHICS);
+        self.behind_upload_all(crate::queues::GRAPHICS);
         if has_rt_work {
             let _ = self.behind_rt_tiles(crate::queues::GRAPHICS);
         }
@@ -24183,6 +24280,86 @@ impl HostList {
             self.mark_cold(COLD_CARD_CONSTANTS | COLD_CARD_READS);
             Some((buffer, at, gpu_base, cap))
         }
+    }
+
+    /// Copies `len` bytes from any live `source` buffer at `offset` into an isolated
+    /// 256-byte-aligned per-bind slice of `self.card_constants` (`LARP_PROBE_FRAME_WORD`, W8C-3).
+    pub(crate) fn card_constants_of_raw(
+        &self,
+        source: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+    ) -> Option<(ID3D12Resource, u64, u64, u64)> {
+        let host = host()?;
+        if len == 0 {
+            return None;
+        }
+        let room = len.next_multiple_of(256);
+        let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
+        if c.is_none() {
+            let init_sz = if room <= CARD_CONST_FIRST { CARD_CONST_FIRST } else { CARD_CONST_FULL.max(room) };
+            let buffer = take_card_const_slab(host, init_sz)?;
+            // SAFETY: live D3D12 buffer.
+            let (cap, gpu_base) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+            *c = Some((buffer, 0, false, cap, gpu_base));
+        }
+        {
+            let (_, used, _, cap, _) = *c.as_ref()?;
+            if used + room > cap {
+                let next = CARD_CONST_FULL.max(room);
+                let buffer = take_card_const_slab(host, next)?;
+                // SAFETY: live D3D12 buffer.
+                let (new_cap, new_gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
+                if let Some((prev, ..)) = c.replace((buffer, 0, false, new_cap, new_gpu)) {
+                    self.card_constants_old.lock().unwrap_or_else(|e| e.into_inner()).push(prev);
+                }
+            }
+        }
+        let (buffer, used, readable, cap, gpu_base) = c.as_mut()?;
+        let buffer: ID3D12Resource = buffer.clone();
+        let was_readable = *readable;
+        let at = *used;
+        let cap = *cap;
+        let gpu_base = *gpu_base;
+        *used += room;
+        *readable = true;
+        drop(c);
+        self.mark_gpu_work();
+        // SAFETY: open list; live source and destination buffers with valid ranges.
+        unsafe {
+            crate::barriers::card_copy_before(self, None, &buffer, was_readable);
+            self.list.CopyBufferRegion(&buffer, at, source, offset, len);
+            crate::barriers::card_copy_after(self, None, &buffer);
+            self.has_card_constants.store(true, Ordering::Relaxed);
+            self.mark_cold(COLD_CARD_CONSTANTS);
+        }
+        Some((buffer, at, gpu_base, cap))
+    }
+
+    /// Overwrites `bytes` at `at + byte` inside a per-bind `card_constants` buffer slice
+    /// via GPU `CopyBufferRegion` from a tiny scratch upload slice (`LARP_PROBE_FRAME_WORD`, W8C-3).
+    pub(crate) fn card_constants_patch(
+        &self,
+        buffer: &ID3D12Resource,
+        at: u64,
+        len: u64,
+        byte: u64,
+        bytes: &[u8],
+    ) -> bool {
+        if bytes.is_empty() || bytes.len() > 256 || byte + bytes.len() as u64 > len {
+            return false;
+        }
+        let Some((upload, from, _, data)) = self.scratch_view(256) else {
+            return false;
+        };
+        // SAFETY: `data` points to 256 bytes of writable upload memory owned by this list.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            crate::barriers::card_copy_before(self, None, buffer, true);
+            self.list.CopyBufferRegion(buffer, at + byte, &*upload, from, bytes.len() as u64);
+            crate::barriers::card_copy_after(self, None, buffer);
+        }
+        true
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to
@@ -28631,7 +28808,7 @@ impl Host {
                         xefg_chain
                     } else {
                         let mut native_desc = desc;
-                        let cap = crate::framecap::cap_fps();
+                        let cap = crate::framecap::effective_cap_fps();
                         let uncapped_tearing = TEARING.load(Ordering::Relaxed) && (cap <= 0.0 || cap >= 500.0);
                         // V3-1.1.8: Honor DXGI's waitable swapchain contract strictly: NEVER
                         // create `FRAME_LATENCY_WAITABLE_OBJECT` when uncapped tearing will not
@@ -28663,10 +28840,11 @@ impl Host {
                     .and_then(|v| v.trim().parse::<u32>().ok())
                     .map(|v| v.clamp(1, buffers()))
                     .unwrap_or_else(|| {
-                        let ahead_2 = std::env::var("LARP_FRAME_AHEAD")
-                            .ok()
-                            .is_some_and(|v| matches!(v.trim(), "2" | "on" | "true"));
-                        if ahead_2 { 2 } else { 1 }
+                        if crate::queue::ahead::mode() == crate::queue::ahead::TWO {
+                            2
+                        } else {
+                            1
+                        }
                     });
                 let _ = swap_chain.SetMaximumFrameLatency(latency);
                 let h = swap_chain.GetFrameLatencyWaitableObject();

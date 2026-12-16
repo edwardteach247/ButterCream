@@ -45,6 +45,34 @@ fn even_pacing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| v == "1"))
 }
 
+/// Opt-out (`LARP_FRAME_WAIT_SLEEP=1`): force `frame::wait()` to keep its legacy
+/// `precise_sleep()` even when Reflex Sleep or `framecap` is pacing frame starts.
+fn frame_wait_sleep_forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FRAME_WAIT_SLEEP").is_some_and(|v| v == "1"))
+}
+
+/// True when an upstream start-of-frame pacer (Reflex `NvAPI_D3D_Sleep` or
+/// `framecap::pace()`) already owns frame timing so `frame::wait()` should not
+/// introduce dual-clock phase beating on the submit thread (V3-3.7).
+#[inline]
+fn external_pacer_active() -> bool {
+    if frame_wait_sleep_forced() || even_pacing() {
+        return false;
+    }
+    if crate::framecap::is_pacing() {
+        return true;
+    }
+    crate::reflex::is_sleep_pacing()
+        && (crate::reflex::has_limit() || CAP_FPS.load(Ordering::Relaxed) >= 500)
+}
+
+/// Currently configured menu/CLI frame-rate cap (`0` if unset).
+#[inline]
+pub(crate) fn cap_fps() -> u32 {
+    CAP_FPS.load(Ordering::Relaxed)
+}
+
 /// Reusable per-thread Windows 10 1803+ high-resolution waitable timer
 /// (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) for sub-millisecond frame pacing
 /// without burning a full CPU core in `QueryPerformanceCounter` spin loops.
@@ -285,7 +313,10 @@ pub(crate) extern "system" fn wait(
     } else {
         None
     };
-    if !even && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+    let external_pacer = limit >= interval && external_pacer_active();
+    if external_pacer {
+        wait = Duration::ZERO;
+    } else if !even && limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
         tick -= 1;
         wait = Duration::ZERO;
     }

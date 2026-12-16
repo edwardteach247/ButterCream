@@ -811,6 +811,24 @@ mod sampler {
                 };
                 rows.push(line("Ray Regen", text, if used > 0 { Tone::Now } else { Tone::Dim }));
             }
+            // W8C-3 (`39-larp-amd` `cf78829`): honest Anti-Lag 2 runtime state on AMD GPUs
+            // or whenever Anti-Lag 2 is requested (uses centralized ButterCreme Tone tokens).
+            if crate::antilag::amd_card() || crate::antilag::panel_status().is_some() {
+                use crate::antilag::State;
+                match crate::antilag::panel_status() {
+                    Some((State::On, paced)) => {
+                        rows.push(line(
+                            "Anti-Lag 2",
+                            format!("{} ({paced})", larp_core::i18n::text("menu.choice.on")),
+                            Tone::Value,
+                        ));
+                    }
+                    Some((State::Paused, _)) => rows.push(line("Anti-Lag 2", "paused (frame gen)", Tone::Dim)),
+                    Some((State::Unavailable, _)) => rows.push(line("Anti-Lag 2", "not available (driver)", Tone::Dim)),
+                    Some((State::Waiting, _)) => rows.push(line("Anti-Lag 2", "waiting", Tone::Dim)),
+                    None => rows.push(line("Anti-Lag 2", larp_core::i18n::text("menu.choice.off"), Tone::Dim)),
+                }
+            }
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
             if let Some(g) = vram {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };

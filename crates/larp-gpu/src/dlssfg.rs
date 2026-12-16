@@ -1013,7 +1013,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         slot.sets.clear();
         slot.next = 0;
     }
-    let want = if skodar_asked() || crate::slfg::live() { COPY_SETS } else { 1 };
+    // W8C-3: rotate `COPY_SETS` free-only input copies whenever async-compute FG
+    // (`GELLHORN_FG_BESIDE` or `LARP_FG_COMPUTE`) is active too so Frame N+1's
+    // graphics `CopyResource` never overwrites Frame N's depth/MVs mid-flight!
+    let want = if skodar_asked() || crate::slfg::live() || beside_on() || ngx_compute_asked() {
+        COPY_SETS
+    } else {
+        1
+    };
     let cap = if want > 1 && !std::env::var("LARP_FG_COPIES_FREE_ONLY").is_ok_and(|v| v.trim() == "0") {
         COPY_SETS_MOST
     } else {
@@ -1480,6 +1487,8 @@ struct Beside {
 }
 
 static NO_BESIDE: AtomicBool = AtomicBool::new(false);
+static NGX_COMPUTE_GIVEN_UP: AtomicBool = AtomicBool::new(false);
+const COMPUTE_FAILURES_TO_GIVE_UP: u32 = 3;
 
 fn beside_on() -> bool {
     if NO_BESIDE.load(Relaxed) {
@@ -1494,12 +1503,36 @@ fn beside_on() -> bool {
     })
 }
 
-fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures) {
+/// Opt-in (`LARP_FG_COMPUTE=1`, W8C-3): evaluate NGX DLSS Frame Generation on the
+/// dedicated high-priority async compute queue (`Beside`) beside the title's next
+/// graphics frame, with automatic 3-failure fallback back to the graphics queue.
+fn ngx_compute_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_COMPUTE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("frame generation: async-compute NGX DLSS FG opted in (LARP_FG_COMPUTE=1)");
+        }
+        on
+    })
+}
+
+fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures, hudless: Option<&ID3D12Resource>) {
     let mut barriers =
-        [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 1];
+        [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; MOST_GENERATED as usize + 2];
     let mut len = 0usize;
     for g in &pictures.generated {
         barriers[len].write(transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST));
+        len += 1;
+    }
+    if let Some(hudless) = hudless {
+        barriers[len].write(transition(
+            hudless,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        ));
         len += 1;
     }
     barriers[len].write(transition(
@@ -1518,6 +1551,43 @@ fn settle_pictures(list: &ID3D12GraphicsCommandList, pictures: &Pictures) {
     }
 }
 
+/// Records the car's marks into `list` (`crate::fgcar`, W8C-3) and returns the
+/// distortion field. A mask of another render size moves to `old`, to be kept
+/// until the list has run.
+fn car_field<'a>(
+    car: &'a mut Option<crate::fgcar::mask::Mask>,
+    old: &mut Option<crate::fgcar::mask::Mask>,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs,
+    reset: bool,
+    shadow: bool,
+) -> Option<&'a ID3D12Resource> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation car fix: no car mask ({why})");
+        }
+    };
+    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
+        *old = car.take();
+    }
+    if car.is_none() {
+        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
+    }
+    let from = crate::fgcar::mask::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        shadow,
+        fov: inputs.fov,
+    };
+    car.as_mut()?.record(list, &from).inspect_err(said).ok()
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1530,9 +1600,14 @@ struct Presenting {
     lists: Vec<OwnList>,
     /// Dedicated high-priority compute queue for async-compute FSR FG (`GELLHORN_FG_BESIDE`).
     beside: Option<Beside>,
-    /// Generated pictures left in compute UAV/SRV states by `run_beside`, settled lazily
-    /// at the start of the first `show()` list (never standalone on title Present!).
-    unsettled: Vec<(u64, Arc<Pictures>)>,
+    /// Generated pictures (+ optional `hudless`) left in compute UAV/SRV states by
+    /// `run_beside`, settled lazily at the start of the first `show()` list.
+    unsettled: Vec<(u64, Arc<Pictures>, Option<ID3D12Resource>)>,
+    /// Car/shadow distortion mask for AMD FSR 3.1 FG (`crate::fgcar`).
+    car: Option<crate::fgcar::mask::Mask>,
+    /// Consecutive async-compute NGX DLSS FG failures (`LARP_FG_COMPUTE`), falling
+    /// back to the graphics queue at `COMPUTE_FAILURES_TO_GIVE_UP` without disabling FG.
+    ngx_compute_failures: u32,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -1738,6 +1813,8 @@ impl Presenting {
             lists: Vec::new(),
             beside: None,
             unsettled: Vec::new(),
+            car: None,
+            ngx_compute_failures: 0,
             pictures: None,
             feature: None,
             refused: None,
@@ -1962,15 +2039,15 @@ impl Presenting {
         let copy_first = whole && !hdr_composite;
         // Drain deferred `GELLHORN_FG_BESIDE` settle transitions directly into this
         // show list (never as a standalone settle submission on title Present!).
-        let mut to_settle: Vec<Arc<Pictures>> = Vec::new();
+        let mut to_settle: Vec<(Arc<Pictures>, Option<ID3D12Resource>)> = Vec::new();
         if !self.unsettled.is_empty() {
             let made = self.sent;
             let mut keep = Vec::new();
-            for (at, pic) in self.unsettled.drain(..) {
+            for (at, pic, hud) in self.unsettled.drain(..) {
                 if at <= made {
-                    to_settle.push(pic);
+                    to_settle.push((pic, hud));
                 } else {
-                    keep.push((at, pic));
+                    keep.push((at, pic, hud));
                 }
             }
             self.unsettled = keep;
@@ -1978,8 +2055,8 @@ impl Presenting {
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_on_present_queue(host, reflex.as_deref_mut(), |list| {
-            for pic in &to_settle {
-                settle_pictures(list, pic);
+            for (pic, hud) in &to_settle {
+                settle_pictures(list, pic, hud.as_ref());
             }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -2666,15 +2743,25 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
     let mut deferred_fsr = false;
+    let mut deferred_ngx = false;
+    let mut ngx_compute_failed = false;
     let mut replaced_history = None;
+    let mut car = p.car.take();
+    let mut old_car = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
-        let use_beside = beside_on()
+        let use_beside_fsr = beside_on()
             && hudless.is_none()
             && matches!(feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_)));
+        // W8C-3 (`LARP_FG_COMPUTE`): never run NGX `make_feature` on compute (`made.is_none()`).
+        let use_beside_ngx = ngx_compute_asked()
+            && !NO_BESIDE.load(Relaxed)
+            && !NGX_COMPUTE_GIVEN_UP.load(Relaxed)
+            && made.is_none()
+            && matches!(feature.as_deref().map(|f| &f.of), Some(Of::Ngx(_)));
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
@@ -2727,10 +2814,16 @@ pub(crate) fn present(
                 for b in &mut pre_barriers[..pre_len] {
                     b.assume_init_drop();
                 }
-                if use_beside {
-                    // Defer FSR 3.1 FG + `mvfg::border` onto the dedicated high-priority
+                if use_beside_fsr {
+                    // Defer FSR 3.1 FG + `fgcar` + `mvfg::border` onto the dedicated high-priority
                     // compute queue immediately after this graphics copy list runs.
                     deferred_fsr = true;
+                    return;
+                }
+                if use_beside_ngx {
+                    // Defer NGX DLSS FG evaluation onto the dedicated high-priority compute queue
+                    // (`LARP_FG_COMPUTE=1`) immediately after this graphics copy list runs.
+                    deferred_ngx = true;
                     return;
                 }
                 match &feature.of {
@@ -2768,6 +2861,20 @@ pub(crate) fn present(
                             .flatten()
                             .filter(|_| context.library() == crate::ffx::Library::Ditto);
                         let [right, up, forward, position] = view.axes();
+                        let distortion = if context.library() == crate::ffx::Library::Amd
+                            && context.patched.disocclusion
+                        {
+                            car_field(
+                                &mut car,
+                                &mut old_car,
+                                list,
+                                &inputs,
+                                reset,
+                                context.patched.interpolation && crate::fgcar::shadow_on(),
+                            )
+                        } else {
+                            None
+                        };
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
@@ -2788,6 +2895,7 @@ pub(crate) fn present(
                             right,
                             forward,
                             hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
+                            distortion,
                         };
                         failure = context.generate(list, &frame).err();
                         if let Err(why) = crate::mvfg::border(
@@ -2888,34 +2996,49 @@ pub(crate) fn present(
         }
     });
     // If FSR FG was deferred onto the dedicated high-priority compute queue (`GELLHORN_FG_BESIDE`),
-    // run FSR + `mvfg::border` beside the title's next frame and defer `settle_pictures` into `show()`.
+    // run `fgcar` + FSR + `mvfg::border` beside the title's next frame and defer `settle_pictures` into `show()`.
     if ran && deferred_fsr
         && let Some(feature_ref) = feature.as_ref()
         && let Of::Fsr(context) = &feature_ref.of
     {
         let [right, up, forward, position] = view.axes();
-        let frame = crate::fsrfg::Frame {
-            swap_chain,
-            depth: &inputs.copies.depth,
-            vectors: &inputs.copies.vectors,
-            picture: &pictures.kept,
-            output: &pictures.generated[0],
-            size,
-            format,
-            render: inputs.render,
-            jitter: inputs.jitter,
-            vectors_scale: inputs.vectors_scale,
-            planes: inputs.planes,
-            fov: inputs.fov,
-            frame_ms,
-            reset,
-            position,
-            up,
-            right,
-            forward,
-            hudless: None,
-        };
-        let mut beside_ran = p.run_beside(host, |list| {
+        let beside_ran = p.run_beside(host, |list| {
+            let distortion = if context.library() == crate::ffx::Library::Amd
+                && context.patched.disocclusion
+            {
+                car_field(
+                    &mut car,
+                    &mut old_car,
+                    list,
+                    &inputs,
+                    reset,
+                    context.patched.interpolation && crate::fgcar::shadow_on(),
+                )
+            } else {
+                None
+            };
+            let frame = crate::fsrfg::Frame {
+                swap_chain,
+                depth: &inputs.copies.depth,
+                vectors: &inputs.copies.vectors,
+                picture: &pictures.kept,
+                output: &pictures.generated[0],
+                size,
+                format,
+                render: inputs.render,
+                jitter: inputs.jitter,
+                vectors_scale: inputs.vectors_scale,
+                planes: inputs.planes,
+                fov: inputs.fov,
+                frame_ms,
+                reset,
+                position,
+                up,
+                right,
+                forward,
+                hudless: None,
+                distortion,
+            };
             failure = context.generate(list, &frame).err();
             if let Err(why) = crate::mvfg::border(
                 list,
@@ -2936,18 +3059,60 @@ pub(crate) fn present(
             }
         });
         if beside_ran {
-            p.unsettled.push((p.sent, pictures.clone()));
+            p.unsettled.push((p.sent, pictures.clone(), None));
         } else {
             // Compute queue submission failed: settle resources back to `PICTURE_REST` on graphics queue.
-            let _ = p.run(host, |list| settle_pictures(list, &pictures));
+            let _ = p.run(host, |list| settle_pictures(list, &pictures, None));
             failure = Some("compute queue FSR FG submission failed".to_owned());
-            beside_ran = false;
         }
-        let _ = beside_ran;
+    } else if ran && deferred_ngx
+        && let Some(feature_ref) = feature.as_ref()
+        && let Of::Ngx(ngx) = &feature_ref.of
+    {
+        static NGX_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+        let frame_id = NGX_FRAME_ID.fetch_add(1, Relaxed);
+        let evaluation = Evaluation {
+            feature: ngx,
+            pictures: &pictures,
+            inputs: &inputs,
+            view: &view,
+            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+            reset,
+            count: each,
+            frame_id,
+            hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
+        };
+        let beside_ran = p.run_beside(host, |list| {
+            for index in 1..=each {
+                let result = evaluate(list, &evaluation, index);
+                if !succeeded(result) {
+                    eval_invalid_param = result == NGX_INVALID_PARAMETER;
+                    failure = Some(format!("compute-queue NGX evaluation returned {result:#x}"));
+                    break;
+                }
+            }
+        });
+        if beside_ran {
+            p.unsettled.push((p.sent, pictures.clone(), hudless.clone()));
+            if failure.is_some() {
+                ngx_compute_failed = true;
+            } else {
+                p.ngx_compute_failures = 0;
+            }
+        } else {
+            let _ = p.run(host, |list| settle_pictures(list, &pictures, hudless.as_ref()));
+            failure = Some("compute queue NGX DLSS FG submission failed".to_owned());
+            ngx_compute_failed = true;
+        }
     }
+    p.car = car;
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     if let Some(old) = replaced_history {
+        p.retire(Box::new(old));
+    }
+    if let Some(old) = old_car {
         p.retire(Box::new(old));
     }
     match made {
@@ -2987,9 +3152,22 @@ pub(crate) fn present(
                     generator.name()
                 );
             }
-            p.failures += 1;
-            if p.failures >= FAILURES_TO_GIVE_UP {
-                give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+            if ngx_compute_failed {
+                // W8C-3 (`LARP_FG_COMPUTE`): fall back to the graphics queue after 3
+                // consecutive compute-queue failures without disabling DLSS FG itself!
+                p.ngx_compute_failures += 1;
+                if p.ngx_compute_failures >= COMPUTE_FAILURES_TO_GIVE_UP
+                    && !NGX_COMPUTE_GIVEN_UP.swap(true, Relaxed)
+                {
+                    tracing::warn!(
+                        "frame generation: {COMPUTE_FAILURES_TO_GIVE_UP} async-compute NGX evaluations failed ({why}); falling back to graphics queue"
+                    );
+                }
+            } else {
+                p.failures += 1;
+                if p.failures >= FAILURES_TO_GIVE_UP {
+                    give_up(generator, format_args!("{FAILURES_TO_GIVE_UP} generations failed in a row, the last: {why}"));
+                }
             }
         }
         // The title's picture is in ours: shown from there, once.
@@ -3324,10 +3502,11 @@ pub(crate) fn before_resize() {
     if !p.unsettled.is_empty()
         && let Some(host) = crate::host::host()
     {
-        let pending: Vec<Arc<Pictures>> = p.unsettled.drain(..).map(|(_, pic)| pic).collect();
+        let pending: Vec<(Arc<Pictures>, Option<ID3D12Resource>)> =
+            p.unsettled.drain(..).map(|(_, pic, hud)| (pic, hud)).collect();
         let _ = p.run(host, |list| {
-            for pic in &pending {
-                settle_pictures(list, pic);
+            for (pic, hud) in &pending {
+                settle_pictures(list, pic, hud.as_ref());
             }
         });
         p.retire(Box::new(pending));
