@@ -667,6 +667,27 @@ impl<const INLINE: usize> RangeSet<INLINE> {
         true
     }
 
+    /// Removes any stored range overlapping `[base, base + len)` when a top-level
+    /// reservation is freed so VAS scanners (`drivercache`) never skip reused VA.
+    fn remove_overlapping(&self, base: usize, len: usize) {
+        let end = base.saturating_add(len);
+        if end <= base {
+            return;
+        }
+        let mut overflow = self.overflow.write().unwrap_or_else(|e| e.into_inner());
+        let count = self.count.load(Relaxed);
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b < end && base < e {
+                self.slots[i].0.store(0, Relaxed);
+                self.slots[i].1.store(0, Relaxed);
+            }
+        }
+        overflow.retain(|&(b, e)| !(b < end && base < e));
+    }
+
     /// Whether all of `[at, at + len)` lies inside one range; `len == 0` asks
     /// about the single byte at `at`.
     #[inline]
@@ -1880,6 +1901,16 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     if affects_exec {
         rebuild_exec_read_cache(&regions);
     }
+}
+
+/// Removes freed top-level reservation `[base, base + len)` from `ALL_RESERVED`
+/// and `COMMITTED` so VAS scanners (`drivercache`) never skip reused VA.
+pub fn unreserved(base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    ALL_RESERVED.remove_overlapping(base, len);
+    COMMITTED.remove_overlapping(base, len);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
