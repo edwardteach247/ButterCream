@@ -15,7 +15,8 @@
 //! list that recorded one has it taken at its submission
 //! ([`submitted`], from `crate::host`), and the present of its target
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
-//! for it since the target's last present.
+//! for it since the target's last present attempt. A skipped present
+//! discards its target's submitted copies without tagging a frame.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -70,11 +71,13 @@ static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
-    id: u64,
+pub(crate) struct Copied<T = ID3D12Resource> {
+    /// The recording's identifier on the command list.
+    pub(crate) id: u64,
     /// The host texture copied (its address).
-    target: usize,
-    texture: ID3D12Resource,
+    pub(crate) target: usize,
+    /// The colour captured before the interface draw.
+    pub(crate) texture: T,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -271,18 +274,46 @@ pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
+    // Same lock order as hudless_texture: pending, then submitted.
+    let mut pending = lock(&HUD_PENDING);
+    let mut submitted = lock(&HUD_SUBMITTED);
+    submit_copy(&mut pending, &mut submitted, id);
+}
+
+/// Move a recorded copy to the end of the bounded submission queue (`02-larpcity #103`).
+pub(crate) fn submit_copy<T>(pending: &mut Vec<Copied<T>>, submitted: &mut Vec<Copied<T>>, id: u64) {
+    if let Some(i) = pending.iter().position(|c| c.id == id) {
+        let copied = pending.swap_remove(i);
         if submitted.len() >= 8 {
             submitted.remove(0);
         }
         submitted.push(copied);
     }
+}
+
+/// Remove just this target's copies, in order, for release outside the queue lock.
+pub(crate) fn discard_submitted_for_target<T>(submitted: &mut Vec<Copied<T>>, target: usize) -> Vec<Copied<T>> {
+    submitted.extract_if(.., |c| c.target == target).collect()
+}
+
+/// A skipped frame never reaches `presented`. Retire its submitted colours
+/// without registering the target as shown or consuming pending recordings (`02-larpcity #103`).
+#[allow(dead_code)]
+pub(crate) fn discard_skipped_present(shown: &ID3D12Resource) {
+    let discarded = {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        discard_submitted_for_target(&mut submitted, shown.as_raw() as usize)
+    };
+    drop(discarded);
+}
+
+/// Take the first submitted colour and return any duplicates for release after unlocking.
+pub(crate) fn take_presented_copy<T>(
+    submitted: &mut Vec<Copied<T>>,
+    target: usize,
+) -> (Option<T>, Vec<Copied<T>>) {
+    let mut matches = submitted.extract_if(.., |c| c.target == target);
+    (matches.next().map(|c| c.texture), matches.collect())
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -295,9 +326,8 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let (first, duplicates) = take_presented_copy(&mut lock(&HUD_SUBMITTED), shown_addr);
+    drop(duplicates);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -322,5 +352,31 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submission_order_survives_eviction_presentation_and_discard() {
+        let mut pending: Vec<_> = (1..=10)
+            .map(|id| Copied { id, target: id as usize % 3, texture: id })
+            .collect();
+        let mut submitted = Vec::new();
+        for id in [2, 1, 4, 3, 5, 6, 8, 7, 9, 4, 42] {
+            submit_copy(&mut pending, &mut submitted, id);
+        }
+        assert_eq!(pending.iter().map(|c| c.id).collect::<Vec<_>>(), [10]);
+        let ids = |copies: &[Copied<u64>]| copies.iter().map(|c| c.texture).collect::<Vec<_>>();
+        assert_eq!(ids(&submitted), [1, 4, 3, 5, 6, 8, 7, 9]);
+        let (first, extras) = take_presented_copy(&mut submitted, 1);
+        assert_eq!(first, Some(1));
+        assert_eq!(ids(&extras), [4, 7]);
+        assert_eq!(ids(&submitted), [3, 5, 6, 8, 9]);
+        assert_eq!(ids(&discard_submitted_for_target(&mut submitted, 0)), [3, 6, 9]);
+        assert_eq!(ids(&submitted), [5, 8]);
+        assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
+    }
 }

@@ -1,3 +1,4 @@
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 //! D3D12.X on host D3D12.
 //!
 //! D3D12.X records commands from code inlined into the title, which writes
@@ -38,6 +39,9 @@ mod xefg;
 pub mod hitch;
 pub mod framewaits;
 mod pacing;
+pub(crate) mod outputrate;
+pub(crate) mod hags;
+pub(crate) mod ui_half;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -59,6 +63,7 @@ mod compact;
 mod refill;
 mod sparse;
 pub mod cardmem;
+pub mod commit_pressure;
 mod copyheaps;
 mod hostmem;
 mod ownedslab;
@@ -74,6 +79,8 @@ pub mod pieces;
 pub mod ramcut;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+pub mod rampkeep;
+pub mod viewkeep;
 mod bufobj;
 pub(crate) mod bufahead;
 mod dirtyspans;
@@ -103,6 +110,7 @@ mod upscale_fallback;
 pub mod postfx;
 pub mod ffx;
 pub mod fsr;
+pub(crate) mod fsr_reactive;
 mod fsrfg;
 mod mvfg;
 pub mod nr;
@@ -137,7 +145,10 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
+pub mod hdrauto;
 pub mod tonemap;
+pub(crate) mod igdext;
+pub(crate) mod mesh_rest;
 pub(crate) mod posfetch;
 pub(crate) mod hudless;
 mod host;

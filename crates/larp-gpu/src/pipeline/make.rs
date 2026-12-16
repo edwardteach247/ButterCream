@@ -493,6 +493,9 @@ pub(crate) struct Pending {
     is_base: AtomicBool,
     /// Deferred by opt-in `LARP_WARM=used|used_only`.
     deferred: AtomicBool,
+    /// An in-world wait expired (`01-vodka a40d8cf`): subsequent requests share
+    /// the frame budget and leave this compile to background workers.
+    slow: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -634,6 +637,7 @@ impl Pending {
             keep_resident: AtomicBool::new(keep_resident),
             is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -673,6 +677,7 @@ impl Pending {
             keep_resident: AtomicBool::new(keep_resident),
             is_base: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
@@ -685,6 +690,16 @@ impl Pending {
             lazy: AtomicBool::new(false),
             entry_scope: OnceLock::new(),
         }
+    }
+
+    /// Whether a draw or dispatch asked for this pipeline (`drivercomp::admit`).
+    fn demand(&self) -> super::drivercomp::Demand<'_> {
+        super::drivercomp::Demand(&self.asked)
+    }
+
+    /// Whether any stage of this pipeline belongs to the culling chain (`cullfirst`).
+    fn culls(&self) -> bool {
+        self.shaders.iter().any(|s| s.cull) && crate::cullfirst::on()
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -751,6 +766,17 @@ impl Pending {
         }
         let cached_on_disk = has_blob(self);
         let host = || {
+            // Pre-translate shaders BEFORE entering `drivercomp::admit` so no thread
+            // holds a driver compilation slot while waiting on another thread's translation.
+            let is_quad = self.base.is_some();
+            for s in &self.shaders {
+                if is_quad && s.stage == "pixel" {
+                    let _ = s.quad_translated();
+                } else {
+                    let _ = s.translated();
+                }
+            }
+            let _admit = super::drivercomp::admit(self.demand());
             let _in_flight = InFlight::begin(&self.key, &self.shaders, cached_on_disk);
             match &self.base {
                 None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -872,6 +898,14 @@ impl Pending {
                 asked
             });
         if keep {
+            // Opt-in `CLANCY_MESH_WARM=1` (default OFF): record a never-executed
+            // 1-group `DispatchMesh` on the worker before publishing so driver
+            // first-use mesh finalization does not stall the title thread.
+            if let Some(p) = made.as_ref()
+                && mesh_warm_wanted(p.mesh, on_worker(), HOLD.load(Ordering::Acquire), mesh_warm())
+            {
+                warm_mesh(p);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
@@ -1164,6 +1198,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        super::drivercomp::promote(p.demand());
         warm::note_ask(p);
         if !p.computes() && !p.lasting() && p.base.is_none() {
             ASKED_GRAPHICS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(p));
@@ -1180,7 +1215,7 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
         return None;
     }
     if p.made.get().is_none() {
-        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
+        let cull = p.culls();
         let pressed = p.pressed.load(Ordering::Acquire);
         if pressed {
             // Claim-before-start (Stage 2.1): claim directly on this foreground
@@ -1192,6 +1227,11 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 p.pressed.store(false, Ordering::Release);
             }
             note_pressure_reload(began.elapsed(), made, p.key());
+        } else if !cull && p.slow.load(Ordering::Relaxed) {
+            // Previous in-world wait expired (`01-vodka a40d8cf`): keep it on workers
+            // and spend only the regular frame budget.
+            start(p, REQUESTED);
+            wait(p, frame);
         } else if !cull
             && !p.lasting()
             && let Some(budget) = pipeline_wait_budget()
@@ -1246,6 +1286,201 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     p.made.get()?.as_ref()
 }
+
+/// `LARP_QUAD_PREWARM=1|mesh` (default OFF, `20-tequila 856a875`): queues
+/// quad-mask screen-door fade variants in the background before the first fade
+/// draw needs them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuadPrewarmMode {
+    Off,
+    Masked,
+    Mesh,
+}
+
+fn parse_quad_prewarm(raw: Option<&str>) -> QuadPrewarmMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarmMode::Masked,
+        Some("mesh") => QuadPrewarmMode::Mesh,
+        _ => QuadPrewarmMode::Off,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn quad_prewarm_mode() -> QuadPrewarmMode {
+    static MODE: OnceLock<QuadPrewarmMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
+        if mode != QuadPrewarmMode::Off {
+            tracing::info!(?mode, "pipelines: background quad-mask variant prewarm active (LARP_QUAD_PREWARM)");
+        }
+        mode
+    })
+}
+
+/// Queues quad-mask variant `q` in the background without waiting (`LARP_QUAD_PREWARM`).
+/// Returns `true` if `q` was newly queued.
+#[allow(dead_code)]
+pub(crate) fn prewarm_quad(q: &Arc<Pending>) -> bool {
+    if q.base.is_none()
+        || q.made.get().is_some()
+        || q.warmed.load(Ordering::Relaxed)
+        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    q.keep_resident.store(true, Ordering::Relaxed);
+    queue(q, false);
+    true
+}
+
+/// Opt-in `CLANCY_MESH_WARM=1` (STRICTLY default OFF!): records a newly built
+/// in-play mesh PSO once into a never-executed worker command list before
+/// publishing (`47-clancy-larp f3a455a`).
+fn parse_mesh_warm(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn mesh_warm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mesh_warm(std::env::var("CLANCY_MESH_WARM").ok().as_deref());
+        if on {
+            tracing::info!("pipelines: opt-in worker mesh PSO warm-record enabled (CLANCY_MESH_WARM=1)");
+        }
+        on
+    })
+}
+
+fn mesh_warm_wanted(is_mesh: bool, worker: bool, in_hold: bool, enabled: bool) -> bool {
+    is_mesh && worker && !in_hold && enabled
+}
+
+fn on_worker() -> bool {
+    WORKER_SLOT.try_with(|s| s.get() < MAX_SLOTS).unwrap_or(false)
+}
+
+struct WarmList {
+    list: windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList6,
+    heaps: [Option<windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap>; 2],
+}
+
+impl WarmList {
+    fn new(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    ) -> windows::core::Result<(crate::allocators::Lease, Self)> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let make_heap = |ty| -> windows::core::Result<ID3D12DescriptorHeap> {
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: ty,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            };
+            // SAFETY: valid 1-descriptor shader-visible heap desc.
+            unsafe { device.CreateDescriptorHeap(&desc) }
+        };
+        let heaps = [
+            Some(make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?),
+            Some(make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?),
+        ];
+        let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, device)?;
+        match list.cast::<ID3D12GraphicsCommandList6>() {
+            Ok(list6) => Ok((lease, WarmList { list: list6, heaps })),
+            Err(e) => {
+                // SAFETY: our own open list closed without recording.
+                let _ = unsafe { list.Close() };
+                lease.closed();
+                Err(e)
+            }
+        }
+    }
+}
+
+thread_local! {
+    static WARM_LIST: std::cell::RefCell<Option<WarmList>> = const { std::cell::RefCell::new(None) };
+}
+
+static MESH_WARMED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn warm_mesh(p: &HostPipeline) {
+    let Some(host) = crate::host::host() else { return };
+    let began = Instant::now();
+    let warmed = WARM_LIST
+        .try_with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let opened = match slot.take() {
+                Some(warm) => {
+                    use windows::core::Interface;
+                    warm.list
+                        .cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>()
+                        .and_then(|list| crate::allocators::open(crate::allocators::DIRECT, &list))
+                        .map(|lease| (lease, warm))
+                }
+                None => WarmList::new(&host.device),
+            };
+            let (lease, warm) = match opened {
+                Ok(opened) => opened,
+                Err(e) => {
+                    tracing::debug!(error = %e, "pipelines: no list to warm-record mesh pipeline");
+                    return false;
+                }
+            };
+            // SAFETY: worker-local open list closed immediately and never executed;
+            // heaps, root signature, and PSO are live for the duration.
+            let closed = unsafe {
+                warm.list.SetDescriptorHeaps(&warm.heaps);
+                warm.list.SetGraphicsRootSignature(&p.root);
+                warm.list.SetPipelineState(&p.pso);
+                warm.list.DispatchMesh(1, 1, 1);
+                warm.list.Close()
+            };
+            lease.closed();
+            drop(lease);
+            if let Err(e) = closed {
+                tracing::debug!(error = %e, "pipelines: warm-record mesh list failed to close");
+                return false;
+            }
+            *slot = Some(warm);
+            true
+        })
+        .unwrap_or(false);
+    if !warmed {
+        return;
+    }
+    let us = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let n = MESH_WARMED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    let total = MESH_WARMED[1].fetch_add(us, Ordering::Relaxed) + us;
+    if n <= 8 || n.is_power_of_two() || us >= 100_000 {
+        tracing::info!(
+            warmed = n,
+            this_ms = us / 1000,
+            ms_so_far = total / 1000,
+            "pipelines: opt-in worker mesh PSO warm-record complete (CLANCY_MESH_WARM)"
+        );
+    }
+}
+
+/// Bounded in-world non-cull wait limit (`01-vodka a40d8cf`):
+/// startup and culling chains wait unboundedly; in-world compute/lasting waits
+/// cap at 10 s; non-cull graphics waits cap at 4 s.
+fn worker_wait_limit_for(startup: bool, culls: bool, lasting: bool) -> Option<Duration> {
+    if startup || culls {
+        return None;
+    }
+    Some(Duration::from_secs(if lasting { 10 } else { 4 }))
+}
+
+fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
+    worker_wait_limit_for(startup, p.culls(), p.lasting())
+}
+
+/// True while startup NVIDIA DXCache warm-map probe is running so the watchdog
+/// feeder keeps the title heartbeat alive (`01-vodka a40d8cf`).
+static WARMING_CACHE: AtomicBool = AtomicBool::new(false);
 
 fn wait_all_graphics() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1425,31 +1660,60 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // BOTH direct synchronous `make_here` (`PipelineMake`) and `PipelineWait` so
         // an in-world on-demand PSO compile is never starved at priority `-1`.
         let _driver_boost = super::drivercomp::boost_guard();
-        let made_here_flag = claim_for_sync_wait(p);
+        let startup = HOLD.load(Ordering::Acquire) || AT_PHASES.load(Ordering::Acquire);
+        let limit = worker_wait_limit(p, startup);
+        let can_claim = (startup || !crate::drivercache::active() || crate::drivercache::warm_mapped() || p.culls())
+            && !p.slow.load(Ordering::Relaxed);
+        let made_here_flag = can_claim && claim_for_sync_wait(p);
         if made_here_flag {
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
             make_here(p);
         } else {
+            if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
+                start(p, REQUESTED);
+            }
             let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
             let mut boosted_tid = 0u32;
             let mut held = p.completion.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let mut said = Duration::from_secs(60);
+            let mut said = Duration::from_secs(5);
             while p.made.get().is_none() && !p.backed_off() {
+                let elapsed = started.elapsed();
+                if !startup && elapsed >= Duration::from_secs(1) {
+                    crate::drivercache::long_wait(bulk_building());
+                }
+                if limit.is_some_and(|max| elapsed >= max) {
+                    if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            key = %p.key(),
+                            frame,
+                            s = elapsed.as_secs(),
+                            lasting = p.lasting(),
+                            mapped_mb = crate::drivercache::last_mapped_mb(),
+                            "pipeline: in-world wait expired, leaving compile on workers until ready"
+                        );
+                    }
+                    break;
+                }
                 let tid = p.maker_tid.load(Ordering::Acquire);
                 if tid != 0 && tid != boosted_tid {
                     boost_maker_thread(tid);
                     boosted_tid = tid;
                 }
-                let step = if boosted_tid == 0 {
+                let mut step = if boosted_tid == 0 {
                     Duration::from_millis(1)
                 } else {
                     Duration::from_millis(250)
                 };
+                if let Some(max) = limit {
+                    step = step.min(max.saturating_sub(elapsed).max(Duration::from_millis(1)));
+                }
                 held = p.completion.done.wait_timeout(held, step).unwrap_or_else(|e| e.into_inner()).0;
                 if started.elapsed() >= said {
                     said *= 2;
                     tracing::warn!(
                         s = started.elapsed().as_secs(),
+                        key = %p.key(),
+                        mapped_mb = crate::drivercache::last_mapped_mb(),
                         being_made = waiting(),
                         shaders = ?p.shaders,
                         "pipeline: a draw or dispatch is still waiting for it"
@@ -1580,6 +1844,7 @@ fn feeder() {
                     && (WAITING.load(Ordering::Relaxed) != 0
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
+                        || WARMING_CACHE.load(Ordering::Relaxed)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1754,7 +2019,9 @@ fn run_make(p: &Pending, active: &AtomicU64) -> bool {
         let msg = panic_message(payload);
         tracing::error!("pipeline: build panicked and was skipped: {msg}");
         warm::unsaved(1);
-        let _ = p.made.set(None);
+        // The parked thread never leaves `drivercomp::admit` on its own.
+    super::drivercomp::abandon(p.demand());
+    let _ = p.made.set(None);
         p.completion.notify();
         return false;
     }
@@ -1830,7 +2097,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     let started = Instant::now();
     {
         let _in_use_wait = InUseWaitGuard::enter(frame);
-        if !p.computes() && claim(p) {
+        if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
             make_here(p);
         } else {
             bump(p);
@@ -2441,6 +2708,24 @@ fn finish_warm_hold() {
         }
         super::drivercomp::start();
         start_post_warm_prebind();
+        // Warm-map NVIDIA DXCache asynchronously right after warm hold so the
+        // first uncached in-world PSO never triggers a lazy 4-12 s driver map freeze.
+        if !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_nvidia()) {
+            let _ = std::thread::Builder::new()
+                .name("larp-dxcache-warm".into())
+                .spawn(|| {
+                    struct Warming;
+                    impl Drop for Warming {
+                        fn drop(&mut self) {
+                            WARMING_CACHE.store(false, Ordering::Relaxed);
+                        }
+                    }
+                    feeder();
+                    WARMING_CACHE.store(true, Ordering::Relaxed);
+                    let _warming = Warming;
+                    crate::drivercache::warm_at_startup();
+                });
+        }
     }
 }
 
@@ -3467,9 +3752,15 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut base_empty_since: Option<Instant> = None;
         let mut shown: Option<(ProgressStage, u64, u64, bool, bool, u64, u64, u64, u64, Option<String>)> = None;
+        let mut eta_tracker = BannerEta::new();
         let mut last = (0u64, Instant::now());
+        let mut commit_checked_at: Option<Instant> = None;
         let mut wake_seq = 0u64;
         loop {
+            if commit_checked_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+                commit_checked_at = Some(Instant::now());
+                let _ = crate::commit_pressure::sample_and_note();
+            }
             let poll = if shown.is_some() || WAITING.load(Ordering::Relaxed) > 0 {
                 Duration::from_millis(100)
             } else {
@@ -3561,12 +3852,14 @@ fn progress() {
             } else {
                 let ready = waiting == 0 && hold && LISTED_QUEUED.load(Ordering::Acquire)
                     && empty_since.is_some_and(|s| s.elapsed() >= HOLD_EMPTY);
-                if hold && warm::start_extra(ready, waiting) {
+                if hold && !crate::commit_pressure::play_warm_stopped() && warm::start_extra(ready, waiting) {
                     empty_since = None;
                 } else if waiting == 0 {
                     let since = *empty_since.get_or_insert_with(Instant::now);
                     if hold && LISTED_QUEUED.load(Ordering::Acquire) && since.elapsed() >= HOLD_EMPTY {
-                        warm::warm_over();
+                        if !crate::commit_pressure::play_warm_stopped() {
+                            warm::warm_over();
+                        }
                         warm::complete();
                         finish_warm_hold();
                         tracing::info!(
@@ -3628,6 +3921,7 @@ fn progress() {
                 batch_skipped_from = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
                 batch_warmed_from = WARMED_QUEUED.load(Ordering::Relaxed);
                 batch_start = Instant::now();
+                eta_tracker.reset();
                 last_stage = None;
                 if shown.take().is_some() {
                     crate::overlay::hide_top();
@@ -3646,6 +3940,7 @@ fn progress() {
             if last_stage != Some(stage) {
                 last_stage = Some(stage);
                 batch_start = Instant::now();
+                eta_tracker.reset();
             }
             let (disp_made, disp_of) = if stage == ProgressStage::FastBase {
                 let bm = BASE_FINISHED.load(Ordering::Relaxed);
@@ -3667,7 +3962,10 @@ fn progress() {
                 continue;
             }
             let elapsed_secs = batch_start.elapsed().as_secs();
-            let eta = time_left(disp_made, disp_of.saturating_sub(disp_made), batch_start.elapsed());
+            let waiting_disp = disp_of.saturating_sub(disp_made);
+            let eta = eta_tracker
+                .sample(batch_start.elapsed(), disp_made, waiting_disp, LISTED_QUEUED.load(Ordering::Relaxed))
+                .or_else(|| time_left(disp_made, waiting_disp, batch_start.elapsed()));
             let next_key = (
                 stage,
                 disp_made,
@@ -3705,6 +4003,102 @@ fn progress() {
 
 /// The top F9-style progress panel: a distinct phase label, `X of X shaders`,
 /// optional cache breakdown (`Loaded / Skipped / New`) and ETA, optional stutter
+/// Rolling dual-window (15 s + 5 s) compile-banner ETA estimator (`03-gimzzy c837020`)
+/// paired with ButterCreme's palette (`#F4C97A` Whipped Buttercreme Gold,
+/// `#F06E9C` Berry Frosting Rose, `#FFF5E4` Vanilla Frosting via `overlay::*`).
+/// Checks the latest 5 s separately from the 15 s window so a fast cache pass
+/// never masks a slow compile tail, shows `"Estimating..."` while timing
+/// stabilizes, and rounds long estimates cleanly to 1/5/15/30 s buckets.
+struct BannerEta {
+    history: std::collections::VecDeque<(Duration, u64, u64)>,
+}
+
+impl BannerEta {
+    fn new() -> Self {
+        Self { history: std::collections::VecDeque::new() }
+    }
+
+    fn reset(&mut self) {
+        self.history.clear();
+    }
+
+    fn format_seconds(s: u64) -> String {
+        if s < 60 {
+            format!("About {s} s left")
+        } else if s.is_multiple_of(60) {
+            format!("About {} min left", s / 60)
+        } else {
+            format!("About {} min {} s left", s / 60, s % 60)
+        }
+    }
+
+    fn remaining_seconds(now: (Duration, u64, u64), start: (Duration, u64, u64), recent: (Duration, u64, u64)) -> Option<u64> {
+        let span = now.0.saturating_sub(start.0).as_secs_f64();
+        let short = now.0.saturating_sub(recent.0).as_secs_f64();
+        let done = now.1.saturating_sub(start.1);
+        let last = now.1.saturating_sub(recent.1);
+        let now_total = now.1.saturating_add(now.2);
+        let start_total = start.1.saturating_add(start.2);
+        if span < 10.0
+            || short < 4.0
+            || done < 20
+            || last == 0
+            || now_total.abs_diff(start_total) > (done / 20).max(2)
+        {
+            return None;
+        }
+        let rate = done as f64 / span;
+        let latest = last as f64 / short;
+        if rate.max(latest) > 2.0 * rate.min(latest) {
+            return None;
+        }
+        let seconds = (now.2 as f64 / rate.min(latest)).ceil() as u64;
+        let unit = match seconds {
+            0..=10 | 56..=59 => 1,
+            11..=55 => 5,
+            60..=300 => 15,
+            _ => 30,
+        };
+        Some(seconds.div_ceil(unit) * unit)
+    }
+
+    fn sample(&mut self, time: Duration, made: u64, waiting: u64, ready: bool) -> Option<String> {
+        if !ready {
+            self.history.clear();
+            return Some("Estimating...".to_owned());
+        }
+        if waiting == 0 {
+            self.history.clear();
+            return Some("Finishing up...".to_owned());
+        }
+        while self.history.len() > 1 && time.saturating_sub(self.history[1].0) >= Duration::from_secs(15) {
+            self.history.pop_front();
+        }
+        let recent = self
+            .history
+            .iter()
+            .rev()
+            .find(|s| time.saturating_sub(s.0) >= Duration::from_secs(5))
+            .or_else(|| self.history.front())
+            .copied();
+        let out = recent
+            .and_then(|r| Self::remaining_seconds((time, made, waiting), self.history[0], r))
+            .map(Self::format_seconds)
+            .unwrap_or_else(|| "Estimating...".to_owned());
+        self.history.push_back((time, made, waiting));
+        Some(out)
+    }
+}
+
+/// ButterCreme brand palette check for compile-banner meter/accent colors:
+/// `#F4C97A` Whipped Buttercreme Gold, `#F06E9C` Berry Frosting Rose, `#FFF5E4` Vanilla Frosting.
+#[allow(dead_code)]
+const BANNER_GOLD_RGB: [u8; 3] = [0xF4, 0xC9, 0x7A];
+#[allow(dead_code)]
+const BANNER_ROSE_RGB: [u8; 3] = [0xF0, 0x6E, 0x9C];
+#[allow(dead_code)]
+const BANNER_VANILLA_RGB: [u8; 3] = [0xFF, 0xF5, 0xE4];
+
 /// warning when compiling in-use pipelines, and a progress bar.
 #[allow(clippy::too_many_arguments)]
 fn progress_panel(
@@ -3810,6 +4204,33 @@ mod banner_eta_and_warm_tests {
         assert_eq!(WarmReport::new(10, 0, 500).kind, WarmKind::ColdRebuild);
         assert_eq!(WarmReport::new(200, 0, 500).kind, WarmKind::WarmReuse);
     }
+
+    #[test]
+    fn banner_eta_stabilizes_and_reestimates_on_slow_compile_tail() {
+        let mut tracker = BannerEta::new();
+        assert_eq!(
+            tracker.sample(Duration::from_secs(1), 10, 990, false).as_deref(),
+            Some("Estimating...")
+        );
+        for t in 0..=12u64 {
+            let made = 1000 + t * 100;
+            let waiting = 5000 - made;
+            let out = tracker.sample(Duration::from_secs(t), made, waiting, true);
+            if t < 10 {
+                assert_eq!(out.as_deref(), Some("Estimating..."));
+            } else if t == 12 {
+                // 2800 remaining at 100/s = 28s -> rounded up to 5s bucket = 30s
+                assert_eq!(out.as_deref(), Some("About 30 s left"));
+            }
+        }
+        assert_eq!(
+            tracker.sample(Duration::from_secs(13), 5000, 0, true).as_deref(),
+            Some("Finishing up...")
+        );
+        assert_eq!(BANNER_GOLD_RGB, [244, 201, 122]);
+        assert_eq!(BANNER_ROSE_RGB, [240, 110, 156]);
+        assert_eq!(BANNER_VANILLA_RGB, [255, 245, 228]);
+    }
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
@@ -3883,7 +4304,7 @@ fn wait(p: &Arc<Pending>, frame: u64) {
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
+        if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
             make_here(p);
         } else {
             bump(p);
@@ -4216,6 +4637,15 @@ fn next_urgent_requested(worker: usize) -> Arc<Pending> {
 /// parallel compiler crashes/hangs unless `LARP_PIPELINE_WORKERS` / `LARP_PRELOAD_THREADS` is set.
 const WIN_AMD_RDNA4_BUSY_CAP: usize = 4;
 
+/// Native Windows non-RDNA4 AMD compiler admission ceiling (`12-funk-larp 8dfb38d4`),
+/// reserving 1 slot for foreground demand.
+const WIN_AMD_NON_RDNA4_CAP: usize = 8;
+
+fn is_windows_amd_non_rdna4() -> bool {
+    !crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| h.adapter_vendor() == Some(0x1002) && !h.is_amd_rdna4())
+}
+
 fn is_windows_amd_rdna4() -> bool {
     static IS_WIN_RDNA4: OnceLock<bool> = OnceLock::new();
     *IS_WIN_RDNA4.get_or_init(|| {
@@ -4343,6 +4773,10 @@ fn workers() -> bool {
             initial_active_workers(startup, memory_headroom(), offline)
         };
         DYNAMIC_WORKER_LIMIT.store(initial_active, Ordering::Release);
+        let driver_cap = is_windows_amd_non_rdna4()
+            .then_some(WIN_AMD_NON_RDNA4_CAP)
+            .or_else(super::blobs::intel_igc_cap);
+        super::drivercomp::configure(startup, driver_cap);
         let urgent_lanes = (logical / 4).clamp(2, 4);
         let urgent_req_lanes = if logical >= 8 { 2 } else { 1 };
         tracing::info!(
@@ -5166,10 +5600,9 @@ unsafe extern "system" fn compiler_crashed(
     // SAFETY: the system passes a live record.
     unsafe {
         let record = &*(*info).ExceptionRecord;
-        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
-            || record.NumberParameters < 2
-            || record.ExceptionInformation[1] >= 0x10000
-        {
+        // Not restricted to `< 0x10000`: RDNA2 `amdxc64.dll` also faults on indexed writes
+        // off a null pointer such as `0x2000000c` (`12-funk-larp 7000d312`).
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || record.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if !COMPILING.try_with(|c| c.get()).unwrap_or(false) {
@@ -5255,6 +5688,8 @@ fn lost(slot: usize) {
             let _ = writeln!(f, "{}", format_bad_entry(&p.key, &fingerprint, &reason));
         }
     }
+    // The parked thread never leaves `drivercomp::admit` on its own.
+    super::drivercomp::abandon(p.demand());
     let _ = p.made.set(None);
     p.completion.notify();
     BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -5747,5 +6182,35 @@ mod tests {
         // Offline precompile uses leaner reserves (no game loaded).
         assert_eq!(aimd_next_worker_limit(16, 24, 3600 * MIB, 2400 * MIB, true), 18);
         assert_eq!(aimd_next_worker_limit(16, 24, 1000 * MIB, 600 * MIB, true), 8);
+    }
+
+    #[test]
+    fn w9c7_pso_wait_bounds_quad_prewarm_and_opt_in_mesh_warm() {
+        // CLANCY_MESH_WARM MUST default to OFF (opt-in only)!
+        assert!(!parse_mesh_warm(None));
+        assert!(!parse_mesh_warm(Some("0")));
+        assert!(!parse_mesh_warm(Some("off")));
+        assert!(parse_mesh_warm(Some("1")));
+        assert!(parse_mesh_warm(Some("true")));
+        assert!(mesh_warm_wanted(true, true, false, true));
+        assert!(!mesh_warm_wanted(false, true, false, true));
+        assert!(!mesh_warm_wanted(true, false, false, true));
+        assert!(!mesh_warm_wanted(true, true, true, true));
+        assert!(!mesh_warm_wanted(true, true, false, false));
+        assert!(!on_worker());
+
+        // LARP_QUAD_PREWARM defaults OFF; accepts 1/masked and mesh.
+        assert_eq!(parse_quad_prewarm(None), QuadPrewarmMode::Off);
+        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarmMode::Off);
+        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarmMode::Masked);
+        assert_eq!(parse_quad_prewarm(Some("masked")), QuadPrewarmMode::Masked);
+        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarmMode::Mesh);
+
+        // Bounded in-world waits: startup & cull unbounded, graphics 4s, compute/lasting 10s.
+        assert_eq!(worker_wait_limit_for(true, false, false), None);
+        assert_eq!(worker_wait_limit_for(false, false, false), Some(Duration::from_secs(4)));
+        assert_eq!(worker_wait_limit_for(false, false, true), Some(Duration::from_secs(10)));
+        assert_eq!(worker_wait_limit_for(false, true, false), None);
+        assert_eq!(worker_wait_limit_for(false, true, true), None);
     }
 }

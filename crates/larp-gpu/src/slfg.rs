@@ -39,8 +39,9 @@ pub(crate) mod abi;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -128,6 +129,11 @@ static FG_READY: AtomicBool = AtomicBool::new(false);
 static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
+/// Streamline gave up after stalling without generating any frame (`LARP_SL_GIVE_UP`, `26-mandy 8c0474df7`).
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// Last independent-flip report parsed from Streamline's RSYNC log line (`45-larp-frontier ae94d13`):
+/// `-1` unknown, `0` composed by desktop, `1` fullscreen independent flip.
+static SL_IFLIP: AtomicI8 = AtomicI8::new(-1);
 /// Why Streamline is not in, for the menu's status.
 static WHY_NOT: OnceLock<String> = OnceLock::new();
 
@@ -144,10 +150,62 @@ unsafe impl Sync for Proxies {}
 static PROXIES: OnceLock<Proxies> = OnceLock::new();
 
 /// Frame generation through Streamline can run: device and swap chain are
-/// its proxies.
+/// its proxies, and Streamline has not given up to larp's own path.
 #[inline(always)]
 pub(crate) fn live() -> bool {
-    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) && !GAVE_UP.load(Acquire)
+}
+
+/// Whether Streamline gave way to larp's own NGX/FSR frame-generation path (`LARP_SL_GIVE_UP`).
+#[allow(dead_code)]
+pub(crate) fn gave_way() -> bool {
+    GAVE_UP.load(Acquire)
+}
+
+/// Independent-flip state parsed from Streamline's RSYNC log line (`45-larp-frontier ae94d13`).
+pub fn independent_flip() -> Option<bool> {
+    match SL_IFLIP.load(Relaxed) {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether Streamline may be preloaded at startup even when FG starts off (`LARP_SL_PRELOAD`, default `0`, `26-mandy 24c1d2d88`).
+#[allow(dead_code)]
+pub(crate) fn preload_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SL_PRELOAD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// Whether Streamline should be loaded at startup: always if explicitly named via
+/// `LARP_FG_BACKEND=streamline`, otherwise only if FG is requested at start or `LARP_SL_PRELOAD=1`.
+#[allow(dead_code)]
+pub(crate) fn should_load_at_start(explicit_backend: bool, asked_count: u32, preload: bool) -> bool {
+    explicit_backend || asked_count != 0 || preload
+}
+
+/// Whether a mute/stalled Streamline gives way to larp's own NGX/FSR path (`LARP_SL_GIVE_UP`, default ON unless `0`).
+fn give_up_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SL_GIVE_UP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+fn parse_rsync_iflip(text: &str) -> Option<bool> {
+    let at = text.find("fullscreen iFlip is ")?;
+    match text[at + 20..].trim_start().as_bytes().first() {
+        Some(b'1') => Some(true),
+        Some(b'0') => Some(false),
+        _ => None,
+    }
 }
 
 /// The device was handed to Streamline for frame generation (its swap chain
@@ -426,6 +484,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     // (Every plugin in the folder that was not asked for says so.)
     if text.contains("since it is was not requested by the host") {
         return;
+    }
+    // Streamline's RSYNC log reports whether frames reach the display via Independent Flip (`45-larp-frontier ae94d13`).
+    if let Some(iflip) = parse_rsync_iflip(&text) {
+        SL_IFLIP.store(i8::from(iflip), Relaxed);
     }
     if crate::host::on_wine() && text.contains("setDynamicMFGParams failed") {
         static SAID_WINE_MFG: std::sync::Once = std::sync::Once::new();
@@ -807,6 +869,18 @@ fn retain_when_off_flags() -> u32 {
     if roomy { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 }
 }
 
+/// Consecutive foreground status-0 presents without a generated frame before
+/// restarting DLSS-G with resources released (`02-larpcity #124`).
+const STALLED_PRESENTS: u32 = 90;
+/// Maximum restarts tried before waiting for a generated frame (`02-larpcity #124`).
+const MOST_RESTARTS: u32 = 3;
+/// Gap between presents after which DLSS-G history starts anew (`02-larpcity #124`).
+const HISTORY_GAP: Duration = Duration::from_millis(100);
+/// Presents with valid upscaler inputs where Streamline never turned on before giving way (`26-mandy 8c0474df7`).
+const NEVER_ON_AFTER: u32 = 600;
+/// Continuous unfocused duration without generated frames before giving way (`26-mandy 8c0474df7`).
+const UNFOCUSED_GIVE_UP: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -822,6 +896,88 @@ struct State {
     last_set: i32,
     /// Menu/load re-enable settling window (`18-larpcity-neo 97f9533c`).
     settle: OnSettle,
+    /// Render, motion-vector and output sizes of the last usable present.
+    previous_sizes: Option<[[u32; 2]; 3]>,
+    /// When the last present was made (for `HISTORY_GAP > 100ms` reset).
+    last_present: Option<Instant>,
+    /// Presents in a row counted as silently stalled by [`State::watch`].
+    stalled: u32,
+    /// Stall restarts attempted since a generated frame was last shown.
+    restarts: u32,
+    /// Next `switch()` runs one full present with `DLSSG_OFF` and `flags = 0` (`02-larpcity #124`).
+    restart: bool,
+    /// Queued 1-present `DLSSG_OFF` re-arm (`26-mandy`): prevents out-of-band disable races.
+    rearm_pending: bool,
+    /// Last present had valid upscaler inputs.
+    had_inputs: bool,
+    /// Consecutive presents with inputs where DLSS-G stayed off while requested (`26-mandy 8c0474df7`).
+    off_presents: u32,
+    /// Window lacked foreground focus at the last present.
+    unfocused: bool,
+    /// First present in a continuous unfocused stretch showing 1 frame.
+    unfocused_since: Option<Instant>,
+    /// True once Streamline has actually shown at least one generated frame in this run.
+    generated_once: bool,
+}
+
+impl State {
+    /// Returns the last usable present's sizes, or `None` after a `> 100 ms` gap so
+    /// DLSS-G starts its temporal history anew (`02-larpcity #124`).
+    fn take_previous(&mut self, now: Instant) -> Option<[[u32; 2]; 3]> {
+        let last = self.last_present.replace(now);
+        let late = last.is_some_and(|prev| now.saturating_duration_since(prev) > HISTORY_GAP);
+        self.previous_sizes.take().filter(|_| !late)
+    }
+
+    /// Watches post-present DLSS-G status for silent stalls (`02-larpcity #124`):
+    /// after `STALLED_PRESENTS` consecutive in-front status-0 single-frame presents,
+    /// requests a full 1-present teardown (`flags = 0`), up to `MOST_RESTARTS` times.
+    fn watch(&mut self, status: u32, shown: u32, counts: bool) -> bool {
+        if shown > 1 {
+            self.restarts = 0;
+            self.generated_once = true;
+        }
+        if shown > 1 || status != 0 || !counts || !self.on {
+            self.stalled = 0;
+            return false;
+        }
+        self.stalled = self.stalled.saturating_add(1);
+        if self.stalled < STALLED_PRESENTS || self.restarts >= MOST_RESTARTS {
+            return false;
+        }
+        self.stalled = 0;
+        self.restarts += 1;
+        self.restart = true;
+        true
+    }
+}
+
+/// Counts presents where inputs were present and FG was wanted yet DLSS-G stayed off (`26-mandy 8c0474df7`).
+fn never_on(state: &mut State, wanted: u32, cycle: bool) -> bool {
+    if state.on || wanted == 0 {
+        state.off_presents = 0;
+        return false;
+    }
+    if !state.had_inputs || cycle {
+        return false;
+    }
+    state.off_presents = state.off_presents.saturating_add(1);
+    state.off_presents >= NEVER_ON_AFTER
+}
+
+/// Tracks continuous unfocused single-frame presents (`26-mandy 8c0474df7`).
+fn out_of_sight(state: &mut State, shown: u32, focused: bool, now: Instant) -> bool {
+    if shown > 1 || focused {
+        state.unfocused_since = None;
+        return false;
+    }
+    let since = *state.unfocused_since.get_or_insert(now);
+    now.saturating_duration_since(since) >= UNFOCUSED_GIVE_UP
+}
+
+/// Streamline accepted the call: `eWarnOutOfVRAM` (39) is a warning, never a failure (`02-larpcity #124`).
+fn accepted(code: i32) -> bool {
+    code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -835,7 +991,7 @@ static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
 fn dlssg_result_ok(code: i32) -> bool {
-    code == abi::RESULT_OK || (crate::fgresume::on() && code == abi::RESULT_WARN_OUT_OF_VRAM)
+    accepted(code)
 }
 
 fn note_watch(why: Option<crate::fgresume::Why>, world: bool) {
@@ -937,9 +1093,24 @@ pub(crate) fn tag_on_list(
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let inputs = crate::dlssfg::for_streamline(wanted != 0);
+    let (previous_sizes, now) = {
+        let now = Instant::now();
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = guard.get_or_insert_with(State::default);
+        st.had_inputs = inputs.is_some();
+        (st.take_previous(now), now)
+    };
+    let _ = now;
     match inputs {
         Some(f) => {
-            let constants = f.constants();
+            let mut constants = f.constants();
+            let current_sizes = [f.render, f.vectors_size, size];
+            if previous_sizes != Some(current_sizes) {
+                constants.reset = abi::TRUE;
+            }
+            if let Some(st) = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                st.previous_sizes = Some(current_sizes);
+            }
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != 0 {
@@ -948,15 +1119,19 @@ pub(crate) fn tag_on_list(
             let mut depth = describe_resource(&f.depth, INPUT_STATE);
             let mut vectors = describe_resource(&f.vectors, INPUT_STATE);
             let mut hudless_res = hudless.as_ref().map(|h| describe_resource(h.texture, h.state));
-            let picture = picture_in(crate::planes::aspect_viewport(size), size);
+            let bars = crate::planes::aspect_viewport(size);
+            let picture = picture_in(bars, size);
             let mut tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::ONLY_VALID_NOW, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::ONLY_VALID_NOW, abi::Extent::sized(f.vectors_size)),
                 abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::VALID_UNTIL_PRESENT, picture),
-                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(size)),
+                abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, picture),
             ];
             let count = if let (Some(h), Some(res)) = (&hudless, hudless_res.as_mut()) {
-                tags[3] = abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, abi::Extent::sized(h.extent));
+                // On letterboxed screens (16:10 / 21:9), match the back buffer's `picture`
+                // extent so DLSS-G does not read black bars as picture (`26-mandy 5308cefc5`).
+                let hud_extent = if bars.is_some() { picture } else { abi::Extent::sized(h.extent) };
+                tags[3] = abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::ONLY_VALID_NOW, hud_extent);
                 4
             } else {
                 3
@@ -1030,8 +1205,22 @@ pub(crate) fn before_present(
         return;
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    let cycling = state.restart || state.rearm_pending;
     let enable = settled_on(&mut state.settle, tagged, state.on);
     switch(functions, state, enable, wanted, size, format);
+    if !state.generated_once
+        && never_on(state, wanted, cycling)
+        && give_up_allowed()
+        && crate::dlssfg::takes_over()
+    {
+        tracing::warn!(
+            presents = NEVER_ON_AFTER,
+            "Streamline: DLSS-G stayed off across {NEVER_ON_AFTER} presents with valid inputs; giving way to larp's own frame-generation path"
+        );
+        GAVE_UP.store(true, Release);
+        FG_PER.store(1, Relaxed);
+        return;
+    }
     if wanted != 0 && !state.on {
         let why = if !tagged {
             crate::fgresume::Why::NoWorld
@@ -1055,7 +1244,15 @@ fn switch(
 ) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let on = on && wanted != 0;
+    if wanted == 0 {
+        state.restarts = 0;
+        state.rearm_pending = false;
+    }
+    // A silent-stall restart (`02-larpcity #124`) or queued re-arm (`26-mandy`)
+    // executes one full present with `DLSSG_OFF` and `flags = 0` (releasing
+    // resources), then re-enables cleanly on the following present.
+    let restart = (std::mem::take(&mut state.restart) || std::mem::take(&mut state.rearm_pending)) && state.on;
+    let on = on && wanted != 0 && !restart;
     let format_u32 = format.0 as u32;
     if on && state.most == 0 {
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1102,25 +1299,30 @@ fn switch(
     }
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = generated.max(1);
-    options.flags = retain_when_off_flags();
+    options.flags = if restart { 0 } else { retain_when_off_flags() };
     options.num_back_buffers = buffers();
     options.color_width = size[0];
     options.color_height = size[1];
     options.color_buffer_format = format_u32;
     options.hud_less_buffer_format = format_u32;
     options.on_error_callback = Some(present_error);
+    let was_on = state.on;
     // SAFETY: filled options for viewport 0, on the presenting thread.
     let code = unsafe { set_options(&viewport, &options) };
     state.last_set = code;
     tracing::info!(
         on,
+        restart,
         times = if on { generated + 1 } else { 1 },
         format = format_u32,
         code,
         result = abi::result_name(code),
         "Streamline: DLSS Frame Generation switched"
     );
-    if dlssg_result_ok(code) {
+    if accepted(code) {
+        if on && !was_on {
+            state.stalled = 0;
+        }
         state.on = on;
         state.generated = generated;
         state.last_format = format_u32;
@@ -1180,34 +1382,259 @@ pub(crate) fn after_present(swap_chain: &IDXGISwapChain3) {
             "Streamline: DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 eFailInvalidHDRFormat, 8 constants invalid, 16 back buffer index not asked)"
         );
     }
+    let shown = state.num_frames_actually_presented;
+    let foreground = swap_chain_in_foreground(swap_chain);
+    let now = Instant::now();
+    let mut should_give_up = false;
+    {
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_mut() {
+            s.unfocused = !foreground;
+            if s.watch(state.status, shown, foreground) {
+                tracing::warn!(
+                    attempt = s.restarts,
+                    most = MOST_RESTARTS,
+                    "Streamline: no generated frame shown for {STALLED_PRESENTS} presents; turning DLSS-G off with flags=0 for one present and re-enabling"
+                );
+            } else if !s.generated_once
+                && s.restarts >= MOST_RESTARTS
+                && shown <= 1
+                && foreground
+                && give_up_allowed()
+                && crate::dlssfg::takes_over()
+            {
+                should_give_up = true;
+            } else if !s.generated_once
+                && out_of_sight(s, shown, foreground, now)
+                && give_up_allowed()
+                && crate::dlssfg::takes_over()
+            {
+                should_give_up = true;
+            }
+        }
+    }
+    if should_give_up {
+        tracing::warn!("Streamline: DLSS-G produced no frames after recovery attempts; giving way to larp's own frame-generation path");
+        let _ = resizing();
+        GAVE_UP.store(true, Release);
+        FG_PER.store(1, Relaxed);
+        return;
+    }
     if RECOVERY
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retry(swap_chain, state.num_frames_actually_presented, state.status)
+        .retry(swap_chain, shown, state.status)
     {
-        tracing::info!("Streamline: generation stopped adding frames in the foreground; re-arming DLSS-G");
+        tracing::info!("Streamline: generation stopped adding frames in the foreground; queueing 1-frame DLSS-G re-arm");
         rearm();
     }
 }
 
-/// Soft 2-frame re-arm on foreground stall recovery: sends `DLSSG_OFF` with
-/// `DLSSG_RETAIN_RESOURCES_WHEN_OFF` so frame N+1 re-enables DLSS-G without
-/// tearing down and reallocating VRAM resources.
+fn swap_chain_in_foreground(swap_chain: &IDXGISwapChain3) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow};
+    // SAFETY: live swap chain and plain Win32 window queries.
+    unsafe {
+        swap_chain.GetHwnd().is_ok_and(|window| {
+            let root = GetAncestor(window, GA_ROOT);
+            !root.0.is_null() && root == GetForegroundWindow()
+        })
+    }
+}
+
+/// Frame generation is on through Streamline, the game window lacks focus,
+/// and no generated frame is currently shown (`26-mandy 8c0474df7`).
+#[allow(dead_code)]
+pub(crate) fn out_of_focus() -> bool {
+    live()
+        && FG_PER.load(Relaxed) <= 1
+        && STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.on && s.unfocused)
+}
+
+/// Queues a 1-frame `DLSSG_OFF` re-arm (`26-mandy`): handled inside the next
+/// `before_present()` -> `switch()` so one complete present runs with DLSS-G off
+/// before re-enabling cleanly on the following present.
 fn rearm() {
     if !live() {
         return;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let mut options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        options.flags = retain_when_off_flags();
-        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
-        FG_PER.store(1, Relaxed);
+        s.rearm_pending = true;
+    }
+}
+
+/// ButterCreme-styled frame-generation status notice (`LARP_FG_NOTICE`, default ON
+/// unless `=0`; adapted from `26-mandy 2d66bb665` using ButterCreme brand palette).
+pub mod notice {
+    use std::sync::{Mutex, OnceLock};
+
+    /// ButterCreme UI tokens (`BRAND_AND_UI_STYLE_GUIDE.md`).
+    pub const ACCENT_GOLD: u32 = 0xFFF4_C97A; // Whipped Buttercreme Gold `#F4C97A`
+    pub const ACCENT_ROSE: u32 = 0xFFF0_6E9C; // Berry Frosting Rose `#F06E9C`
+    pub const TEXT_CREAM: u32 = 0xFFFF_F5E4;  // Vanilla Frosting `#FFF5E4`
+    pub const BG_ESPRESSO: u32 = 0xE612_0E0C; // Espresso Dark `#120E0C`
+    pub const BORDER_INK: u32 = 0xFF1A_110C;  // Deep Espresso Ink `#1A110C`
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Why {
+        NeedsUpscaler,
+        NoFocus,
+        NotStarted,
+        NoFiles,
+        GaveWay,
+    }
+
+    const ALL: [Why; 5] = [Why::NeedsUpscaler, Why::NoFocus, Why::NotStarted, Why::NoFiles, Why::GaveWay];
+    const SHOWN_FOR: u32 = 15;
+
+    impl Why {
+        pub fn lines(self) -> [&'static str; 2] {
+            match self {
+                Why::NeedsUpscaler => [
+                    "Frame generation is off: it needs DLSS, FSR, or XeSS.",
+                    "Press F10 and enable an upscaler to feed frame generation.",
+                ],
+                Why::NoFocus => [
+                    "Frame generation is paused: the game window is not focused.",
+                    "Click the game window to resume frame generation.",
+                ],
+                Why::NotStarted => [
+                    "Frame generation did not start on this GPU.",
+                    "Press F10 and switch Frame Generator to FSR or MVFG.",
+                ],
+                Why::NoFiles => [
+                    "NVIDIA Streamline DLLs are missing: using ButterCreme's built-in FG path.",
+                    "Open Runtime DLLs in ButterCreme Launcher to install Streamline.",
+                ],
+                Why::GaveWay => [
+                    "NVIDIA Streamline stopped generating frames: ButterCreme switched to its built-in FG path.",
+                    "Check F10 -> Frame Generation for details.",
+                ],
+            }
+        }
+
+        pub fn accent_argb(self) -> u32 {
+            match self {
+                Why::GaveWay | Why::NotStarted => ACCENT_ROSE,
+                Why::NeedsUpscaler | Why::NoFocus | Why::NoFiles => ACCENT_GOLD,
+            }
+        }
+
+        fn after(self) -> u32 {
+            match self {
+                Why::NoFocus => 5,
+                Why::NeedsUpscaler | Why::NotStarted => 12,
+                Why::NoFiles | Why::GaveWay => 2,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct NoticeBanner {
+        pub why: Why,
+        pub title: &'static str,
+        pub hint: &'static str,
+        pub accent_argb: u32,
+        pub text_argb: u32,
+        pub bg_argb: u32,
+    }
+
+    #[derive(Default)]
+    struct Watch {
+        holds: Option<(Why, u32)>,
+        shown: Option<(Why, u32)>,
+        said: [bool; ALL.len()],
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Change {
+        Show(Why),
+        Hide,
+    }
+
+    impl Watch {
+        fn second(&mut self, why: Option<Why>) -> Option<Change> {
+            self.holds = match (why, self.holds) {
+                (None, _) => None,
+                (Some(w), Some((before, n))) if w == before => Some((w, n + 1)),
+                (Some(w), _) => Some((w, 1)),
+            };
+            if let Some((shown, left)) = self.shown {
+                let gone = matches!(shown, Why::NoFocus | Why::NeedsUpscaler | Why::NotStarted) && why != Some(shown);
+                if gone || left <= 1 {
+                    self.shown = None;
+                    return Some(Change::Hide);
+                }
+                self.shown = Some((shown, left - 1));
+                return None;
+            }
+            let (w, n) = self.holds?;
+            let said = &mut self.said[w as usize];
+            if *said || n < w.after() {
+                return None;
+            }
+            *said = true;
+            self.shown = Some((w, SHOWN_FOR));
+            Some(Change::Show(w))
+        }
+    }
+
+    static WATCH: Mutex<Watch> = Mutex::new(Watch { holds: None, shown: None, said: [false; ALL.len()] });
+
+    pub fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            !std::env::var("LARP_FG_NOTICE")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        })
+    }
+
+    /// Advances the 1 Hz notice watcher and returns the currently active ButterCreme banner, if any.
+    pub fn tick(why: Option<Why>) -> Option<NoticeBanner> {
+        if !enabled() {
+            return None;
+        }
+        let mut w = WATCH.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = w.second(why);
+        w.shown.map(|(active, _)| {
+            let [title, hint] = active.lines();
+            NoticeBanner {
+                why: active,
+                title,
+                hint,
+                accent_argb: active.accent_argb(),
+                text_argb: TEXT_CREAM,
+                bg_argb: BG_ESPRESSO,
+            }
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fg_notice_shows_once_per_reason_with_buttercreme_palette() {
+            let mut w = Watch::default();
+            for _ in 0..4 {
+                assert_eq!(w.second(Some(Why::NoFocus)), None);
+            }
+            assert_eq!(w.second(Some(Why::NoFocus)), Some(Change::Show(Why::NoFocus)));
+            // Goes away immediately once focus returns.
+            assert_eq!(w.second(None), Some(Change::Hide));
+            // Same reason is not repeated in the same run.
+            for _ in 0..20 {
+                assert_eq!(w.second(Some(Why::NoFocus)), None);
+            }
+            assert_eq!(Why::GaveWay.accent_argb(), ACCENT_ROSE);
+            assert_eq!(Why::NeedsUpscaler.accent_argb(), ACCENT_GOLD);
+            assert!(Why::GaveWay.lines()[0].contains("ButterCreme"));
+        }
     }
 }
 
@@ -1357,5 +1784,55 @@ mod slfg_stability_tests {
             Some(abi::RESULT_OK)
         }));
         assert!(!state.on && state.generated == 0 && fg_per.load(Relaxed) == 1);
+    }
+
+    #[test]
+    fn stall_watchdog_history_gap_give_up_and_rsync_iflip_behave_accurately() {
+        // Silent stall asks for 1-present teardown at 90 frames, max 3 times (`02-larpcity #124`).
+        let mut s = State { on: true, generated: 1, ..State::default() };
+        assert_eq!((0..STALLED_PRESENTS * 3).filter(|_| s.watch(0, 1, false)).count(), 0);
+        assert_eq!((0..STALLED_PRESENTS - 1).filter(|_| s.watch(0, 1, true)).count(), 0);
+        assert!(s.watch(0, 1, true));
+        assert!(s.restart);
+        assert_eq!((0..STALLED_PRESENTS * 5).filter(|_| s.watch(0, 1, true)).count(), 2);
+        // Generated frame resets restart budget.
+        assert!(!s.watch(0, 2, false));
+        assert!(s.generated_once);
+        assert_eq!((0..STALLED_PRESENTS * 5).filter(|_| s.watch(0, 1, true)).count(), 3);
+
+        // History gap > 100ms drops previous sizes.
+        let sizes = Some([[1280, 720], [1280, 720], [1920, 1080]]);
+        let t0 = Instant::now();
+        let mut g = State { previous_sizes: sizes, ..State::default() };
+        assert_eq!(g.take_previous(t0), sizes);
+        g.previous_sizes = sizes;
+        assert_eq!(g.take_previous(t0 + HISTORY_GAP), sizes);
+        g.previous_sizes = sizes;
+        assert_eq!(g.take_previous(t0 + HISTORY_GAP * 3), None);
+
+        // Unconditional RESULT_WARN_OUT_OF_VRAM acceptance.
+        assert!(accepted(abi::RESULT_OK));
+        assert!(accepted(abi::RESULT_WARN_OUT_OF_VRAM));
+        assert!(!accepted(-1));
+
+        // Never-on & unfocused give-up (`26-mandy 8c0474df7`).
+        let mut u = State { had_inputs: true, ..State::default() };
+        assert!(!(0..NEVER_ON_AFTER - 1).any(|_| never_on(&mut u, 1, false)));
+        assert!(!never_on(&mut u, 1, true));
+        assert!(never_on(&mut u, 1, false));
+        assert!(!out_of_sight(&mut u, 1, false, t0));
+        assert!(!out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(29)));
+        assert!(out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(30)));
+
+        // Preload defaults off unless explicit or asked (`26-mandy 24c1d2d88`).
+        assert!(!should_load_at_start(false, 0, false));
+        assert!(should_load_at_start(false, 1, false));
+        assert!(should_load_at_start(false, 0, true));
+        assert!(should_load_at_start(true, 0, false));
+
+        // Streamline RSYNC iFlip parser (`45-larp-frontier ae94d13`).
+        assert_eq!(parse_rsync_iflip("[RSYNC] fullscreen iFlip is 1"), Some(true));
+        assert_eq!(parse_rsync_iflip("[RSYNC] fullscreen iFlip is 0"), Some(false));
+        assert_eq!(parse_rsync_iflip("unrelated streamline log"), None);
     }
 }

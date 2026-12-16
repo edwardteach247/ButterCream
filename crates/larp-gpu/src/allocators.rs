@@ -497,6 +497,54 @@ thread_local! {
     };
 }
 
+/// Whether each opened host list takes its own dedicated command allocator
+/// (`LARP_ALLOCATOR_PER_LIST`, `52-larp-on-arc 34bdc9b` / `12712bc`):
+/// - `false` on NVIDIA, AMD, Wine, and Intel Alchemist (`0x56xx` — sharing
+///   allocators gave +16% to +44% FPS on Arc A750!).
+/// - `true` on native Windows Intel Battlemage (`0xE2xx`) and other non-Alchemist
+///   Intel GPUs to avoid B580 allocator-growth `DXGI_ERROR_DEVICE_HUNG` faults.
+fn per_list_for(env: Option<&str>, intel_native: bool, intel_gen: crate::vendor::IntelGen) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => intel_native && intel_gen != crate::vendor::IntelGen::Alchemist,
+    }
+}
+
+fn per_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = per_list_for(
+            std::env::var("LARP_ALLOCATOR_PER_LIST").ok().as_deref(),
+            crate::vendor::is_intel_native(),
+            crate::vendor::intel_gen(),
+        );
+        if on {
+            tracing::info!(
+                "command allocators: one allocator per host list (Intel non-Alchemist default; LARP_ALLOCATOR_PER_LIST=0 to share)"
+            );
+        }
+        on
+    })
+}
+
+/// Shared Alchemist vs Battlemage default for `LARP_LIST_CUT` (`52-larp-on-arc 2d8404f`):
+/// `0` (uncut) on NVIDIA, AMD, Wine, and Intel Alchemist (`0x56xx`); `256` on
+/// native Windows Battlemage / other Intel cards unless overridden by `LARP_LIST_CUT`.
+#[allow(dead_code)]
+pub(crate) fn default_list_cut_for(env: Option<&str>, intel_native: bool, intel_gen: crate::vendor::IntelGen) -> usize {
+    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(n) = raw.parse::<usize>()
+    {
+        return n;
+    }
+    if intel_native && intel_gen != crate::vendor::IntelGen::Alchemist {
+        256
+    } else {
+        0
+    }
+}
+
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
 /// list onto it, or makes one on it): the lease it holds, and what `with`
 /// gave.
@@ -505,31 +553,43 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
-    let pooled = TAKEN
-        .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
-            let mut taken = taken.borrow_mut();
-            if taken.frame != frame {
-                taken.let_go();
-                taken.frame = frame;
-            }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
-            match found {
-                Some(p) => Ok(p),
-                None => {
-                    let home = Arc::clone(taken.home());
-                    let p = take(kind, true, Some(&home))?;
-                    claim(&p, frame);
-                    taken.by_kind[kind].push(p.clone());
-                    Ok(p)
+    let pooled = if per_list() {
+        let p = TAKEN
+            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+                let mut taken = taken.borrow_mut();
+                let home = Arc::clone(taken.home());
+                take(kind, false, Some(&home))
+            })
+            .unwrap_or_else(|_| take(kind, false, None))?;
+        claim(&p, frame);
+        p
+    } else {
+        TAKEN
+            .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
+                let mut taken = taken.borrow_mut();
+                if taken.frame != frame {
+                    taken.let_go();
+                    taken.frame = frame;
                 }
-            }
-        })
-        .unwrap_or_else(|_| {
-            // The thread is ending: one allocator for this list alone (no home).
-            let p = take(kind, false, None)?;
-            claim(&p, frame);
-            Ok(p)
-        })?;
+                let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+                match found {
+                    Some(p) => Ok(p),
+                    None => {
+                        let home = Arc::clone(taken.home());
+                        let p = take(kind, true, Some(&home))?;
+                        claim(&p, frame);
+                        taken.by_kind[kind].push(p.clone());
+                        Ok(p)
+                    }
+                }
+            })
+            .unwrap_or_else(|_| {
+                // The thread is ending: one allocator for this list alone (no home).
+                let p = take(kind, false, None)?;
+                claim(&p, frame);
+                Ok(p)
+            })?
+    };
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     if cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) {
         COUNTS[LISTS].fetch_add(1, Relaxed);
@@ -776,5 +836,24 @@ mod tests {
         assert_eq!(goes(1000, 999, 0, 300, 0), (false, false));
         assert_eq!(goes(1000, 1000, 400, 0, 600), (false, true));
         assert_eq!(goes(1000, 1000, 990, 0, 600), (false, false));
+    }
+
+    #[test]
+    fn intel_alchemist_shares_allocators_and_battlemage_isolates_per_list() {
+        use crate::vendor::IntelGen;
+        // NVIDIA / AMD / Wine: always false and uncut (0).
+        assert!(!per_list_for(None, false, IntelGen::Other));
+        assert_eq!(default_list_cut_for(None, false, IntelGen::Other), 0);
+        // Intel Alchemist (0x56xx): shared allocators & uncut lists (+16%..+44% on A750).
+        assert!(!per_list_for(None, true, IntelGen::Alchemist));
+        assert_eq!(default_list_cut_for(None, true, IntelGen::Alchemist), 0);
+        // Intel Battlemage (0xE2xx): per-list allocator & 256-unit list cut (B580 fault prevention).
+        assert!(per_list_for(None, true, IntelGen::Battlemage));
+        assert_eq!(default_list_cut_for(None, true, IntelGen::Battlemage), 256);
+        // Explicit overrides always win.
+        assert!(!per_list_for(Some("0"), true, IntelGen::Battlemage));
+        assert!(per_list_for(Some("1"), false, IntelGen::Other));
+        assert_eq!(default_list_cut_for(Some("128"), false, IntelGen::Other), 128);
+        assert_eq!(default_list_cut_for(Some("0"), true, IntelGen::Battlemage), 0);
     }
 }

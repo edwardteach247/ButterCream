@@ -176,20 +176,56 @@ static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 /// Title's original pool budget and lowered pool budget (`02-larpcity #2203`).
 static OWN: AtomicU64 = AtomicU64::new(0);
 static LOWERED: AtomicU64 = AtomicU64::new(0);
-/// Elastic stream budget state (`12-funk-larp 485522a7`): when an automatic hard cap
-/// is active and refusals occur while card VRAM still has headroom, step up in 32 MiB
-/// increments up to `ELASTIC_MOST` and gently decay back toward `ELASTIC_BASE` after 1800 calm frames.
+/// Elastic stream budget state (`12-funk-larp 485522a7`, `47-clancy-larp 3944eff/84d6553`,
+/// `48-amer 43caa0d`): `ELASTIC_NOW` is kept separate from `LOWERED` so post-pause loan
+/// settlement (`rest_budget() = LOWERED.max(ELASTIC_NOW)`) never repays elastic growth!
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u32 = 1800;
 const ELASTIC_SHRINK_EVERY: u32 = 15;
+/// Categories >= 512 MiB rescale proportionally when `ELASTIC_NOW` moves (`48-amer 43caa0d`).
+const ELASTIC_CATEGORY_MIN: u64 = 512 << 20;
 static ELASTIC_BASE: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
+static ELASTIC_NOW: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_SEEN: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_SHRINK_COOL: AtomicU64 = AtomicU64::new(0);
+/// Consecutive frames with budget refusals while elastic budget did not rise (`47-clancy-larp 3944eff`).
+static ELASTIC_STALLED_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Original title category budgets before lowering, for proportional elastic rescaling (`48-amer 43caa0d`).
+static TITLE_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
 static CEILING: AtomicU64 = AtomicU64::new(0);
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
 static LOANS: AtomicU64 = AtomicU64::new(0);
+/// [`LOANS`] value when the "repaid back" line was last logged (`47-clancy-larp 3944eff`).
+static REPAID_SAID: AtomicU64 = AtomicU64::new(0);
+/// Logged once in full when Windows returns `ERROR_COMMITMENT_LIMIT` (`1455`, `02-larpcity #6784`).
+static COMMIT_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Resting stream budget out of streaming pause: the larger of `LOWERED` and `ELASTIC_NOW`
+/// so elastic growth is never mistaken for a streaming-pause loan (`47-clancy-larp 3944eff`).
+#[inline]
+fn rest_budget() -> u64 {
+    LOWERED.load(Relaxed).max(ELASTIC_NOW.load(Relaxed))
+}
+
+/// True when budget refusals have persisted for >= 30 frames without the elastic budget rising,
+/// re-arming `cardmem::pressure_tick` (`47-clancy-larp 3944eff`).
+#[inline]
+pub(crate) fn elastic_stalled() -> bool {
+    ELASTIC_STALLED_FRAMES.load(Relaxed) >= 30
+}
+
+/// `RAVANA_PAGER_EXACT` (`46-ravana f251b4b4`, default ON; `0` restores old block-span check):
+/// requires exact `rounded == b.committed * PAGE` on block release and subtracts exact committed bytes.
+fn pager_exact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("RAVANA_PAGER_EXACT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
 static PAUSE_SAID: AtomicU8 = AtomicU8::new(0);
 const SAID_LENT: u8 = 1;
 const SAID_HELD: u8 = 2;
@@ -504,21 +540,28 @@ fn lower_budget(arena_len: u64) {
         }
     }
     BUDGET_FROM.store(from, Relaxed);
+    for (i, c) in categories.iter().enumerate() {
+        TITLE_CATEGORIES[i].store(c[0], Relaxed);
+    }
     let lower_hard_cap = requested != 0 || hard_cap_asked();
     if lower_hard_cap {
         // SAFETY: the title's pool budget, as above.
         unsafe { (t.budget as *mut u64).write_volatile(asked) };
         OWN.store(own, Relaxed);
         LOWERED.store(asked, Relaxed);
-        if from == BUDGET_AUTO {
+        // W9A-8 (`47-clancy-larp 84d6553`): allow elastic growth on both auto AND `--stream-budget` (`BUDGET_ASKED`).
+        if from == BUDGET_AUTO || from == BUDGET_ASKED {
             let most = own.min(arena_len & !0xFFFF).max(asked);
             ELASTIC_BASE.store(asked, Relaxed);
+            ELASTIC_NOW.store(asked, Relaxed);
             ELASTIC_MOST.store(most, Relaxed);
         } else {
             ELASTIC_BASE.store(0, Relaxed);
+            ELASTIC_NOW.store(0, Relaxed);
         }
     } else {
         ELASTIC_BASE.store(0, Relaxed);
+        ELASTIC_NOW.store(0, Relaxed);
     }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     if lower_hard_cap {
@@ -950,15 +993,34 @@ fn elastic_next(
     (current > floor).then(|| current.saturating_sub(ELASTIC_STEP).max(floor))
 }
 
-/// Periodic elastic stream budget tick (`12-funk-larp 485522a7`), called from
-/// `cardmem::pressure_tick` outside title locks.
+/// Rescales large (`>= 512 MiB`) title category budgets proportionally when `ELASTIC_NOW`
+/// moves (`48-amer 43caa0d`), leaving smaller categories untouched.
+fn rescale_large_categories(
+    dst: &mut [u64; CATEGORIES],
+    orig: &[u64; CATEGORIES],
+    target_pool: u64,
+    own_pool: u64,
+) {
+    if own_pool == 0 {
+        return;
+    }
+    for i in 0..CATEGORIES {
+        if orig[i] >= ELASTIC_CATEGORY_MIN {
+            dst[i] = category_budget(i, orig[i], target_pool, own_pool);
+        }
+    }
+}
+
+/// Periodic elastic stream budget tick (`12-funk-larp 485522a7`, `47-clancy-larp 3944eff/84d6553`,
+/// `48-amer 43caa0d`), called from `cardmem::pressure_tick` outside title locks.
 pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Ordering::Acquire) == 0 || CEILING.load(Relaxed) != 0 {
+        ELASTIC_STALLED_FRAMES.store(0, Relaxed);
         return None;
     }
     let most = ELASTIC_MOST.load(Relaxed);
-    let current = LOWERED.load(Relaxed);
+    let current = ELASTIC_NOW.load(Relaxed).max(base);
     let seen = REFUSED_FOR_BUDGET.load(Relaxed);
     let prev_seen = ELASTIC_SEEN.swap(seen, Relaxed);
     let refused_new = seen > prev_seen;
@@ -968,11 +1030,36 @@ pub(crate) fn elastic_tick(card: u64, target: u64) -> Option<u64> {
     let next = elastic_next(current, base, most, used, refused_new, card, target, &mut calm, &mut cool);
     ELASTIC_CALM_FRAMES.store(calm, Relaxed);
     ELASTIC_SHRINK_COOL.store(cool, Relaxed);
+    let grew = next.is_some_and(|n| n > current);
+    if refused_new && !grew {
+        ELASTIC_STALLED_FRAMES.fetch_add(1, Relaxed);
+    } else if grew || !refused_new {
+        ELASTIC_STALLED_FRAMES.store(0, Relaxed);
+    }
     let next = next?;
-    if next > current {
-        LOWERED.store(next, Relaxed);
-    } else {
-        LOWERED.fetch_min(next, Relaxed);
+    ELASTIC_NOW.store(next, Relaxed);
+    if TITLE.get().is_some() {
+        let l = Locked::take();
+        if !l.streaming_pause() {
+            let rest = rest_budget();
+            if l.budget() < rest || next < current {
+                l.set_budget(rest.max(l.used().saturating_add(0xFFFF) & !0xFFFF));
+            }
+        }
+        let own = OWN.load(Relaxed);
+        if own > 0 && l.0.categories != 0 {
+            let orig = std::array::from_fn(|i| TITLE_CATEGORIES[i].load(Relaxed));
+            let mut updated = orig;
+            rescale_large_categories(&mut updated, &orig, next, own);
+            for i in 0..CATEGORIES {
+                if orig[i] >= ELASTIC_CATEGORY_MIN {
+                    let at = (l.0.categories + i * 8) as *mut u64;
+                    // SAFETY: `l` holds the title's pager lock across all `CATEGORIES` eight-byte slots.
+                    unsafe { at.write_volatile(updated[i]) };
+                }
+            }
+        }
+        drop(l);
     }
     tracing::debug!(from_mb = current >> 20, to_mb = next >> 20, "streamed memory: elastic budget adjusted");
     Some(next)
@@ -1147,7 +1234,8 @@ impl Locked {
         let budget = self.budget();
         let mb = |b: u64| b >> 20;
         if !self.streaming_pause() {
-            if CEILING.load(Relaxed) == 0 && budget == lowered && PAUSE_SAID.load(Relaxed) == 0 {
+            let rest = rest_budget();
+            if CEILING.load(Relaxed) == 0 && budget == rest && PAUSE_SAID.load(Relaxed) == 0 {
                 return Pause::Off;
             }
             CEILING.store(0, Relaxed);
@@ -1157,15 +1245,18 @@ impl Locked {
                     "streamed memory: streaming pause ended with budget {} MB (used {} MB); returning to {} MB{}",
                     mb(budget),
                     mb(self.used()),
-                    mb(lowered),
-                    if budget > lowered { " as use falls" } else { "" }
+                    mb(rest),
+                    if budget > rest { " as use falls" } else { "" }
                 );
             }
-            let to = if budget < lowered { lowered } else { repaid(budget, lowered, self.used()) };
+            let to = if budget < rest { rest } else { repaid(budget, rest, self.used()) };
             if to != budget {
                 self.set_budget(to);
-                if budget > lowered && to == lowered {
-                    tracing::info!("streamed memory: lent stream budget repaid back to {} MB", mb(lowered));
+                if budget > rest && to == rest {
+                    let loans = LOANS.load(Relaxed);
+                    if REPAID_SAID.swap(loans, Relaxed) != loans {
+                        tracing::info!("streamed memory: lent stream budget repaid back to {} MB", mb(rest));
+                    }
                 }
             }
             return Pause::Off;
@@ -2045,28 +2136,43 @@ impl State {
         }
     }
 
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&self, page: u32, pages: u32) -> Result<(), bool> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
-        let Some(off) = (page as usize).checked_mul(PAGE) else { return false };
-        let Some(at) = self.base.checked_add(off) else { return false };
-        let Some(len) = (pages as usize).checked_mul(PAGE) else { return false };
+        let Some(off) = (page as usize).checked_mul(PAGE) else { return Err(false) };
+        let Some(at) = self.base.checked_add(off) else { return Err(false) };
+        let Some(len) = (pages as usize).checked_mul(PAGE) else { return Err(false) };
         let started = std::time::Instant::now();
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
-            tracing::error!(
-                at = format_args!("{at:#x}"),
-                len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
-            );
-            return false;
+            let err = std::io::Error::last_os_error();
+            let raw = err.raw_os_error().unwrap_or(0);
+            let commit_limit = raw == crate::commit_pressure::ERROR_COMMITMENT_LIMIT;
+            if commit_limit {
+                crate::commit_pressure::record_failure("pager", at, len, raw);
+                if !COMMIT_REFUSED_SAID.swap(true, Relaxed) {
+                    tracing::error!(
+                        at = format_args!("{at:#x}"),
+                        len = format_args!("{len:#x}"),
+                        error = %err,
+                        "streamed memory: Windows commit limit reached (os error 1455); refusing hand-out and starving streaming so decommits return commit (said once)"
+                    );
+                }
+            } else {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len = format_args!("{len:#x}"),
+                    error = %err,
+                    "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
+                );
+            }
+            return Err(commit_limit);
         }
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
-        true
+        Ok(())
     }
 
     fn decommit_with_soft(at: usize, pages: u32, already_decommitted: u64) {
@@ -2098,16 +2204,22 @@ impl State {
         }
     }
 
-    fn take_pages(&mut self, order: usize, committed: u32, warm_cap: usize) -> Result<u32, bool> {
+    fn take_pages(&mut self, order: usize, committed: u32, warm_cap: usize) -> Result<u32, TakeErr> {
         if order > MAX_ORDER || committed == 0 {
-            return Err(false);
+            return Err(TakeErr::Room);
         }
         self.settle_with_cap(warm_cap);
         if let Some((page, prev_committed)) = self.warm.pop_for(order, committed) {
             if prev_committed < committed {
-                if !self.commit(page + prev_committed, committed - prev_committed) {
+                if let Err(commit_limit) = self.commit(page + prev_committed, committed - prev_committed) {
                     self.warm.push(page, order, prev_committed);
-                    return Err(!self.warm.is_empty() || !self.pending_decommits.is_empty());
+                    return Err(if commit_limit {
+                        TakeErr::CommitLimit
+                    } else if !self.warm.is_empty() || !self.pending_decommits.is_empty() {
+                        TakeErr::Reclaim
+                    } else {
+                        TakeErr::Room
+                    });
                 }
             } else if prev_committed > committed {
                 self.pending_decommits.push(PendingDecommit {
@@ -2130,31 +2242,41 @@ impl State {
                 match self.buddy.take(order) {
                     Some(page) => page,
                     None => {
-                        return Err(!self.warm.is_empty() || !self.pending_decommits.is_empty());
+                        return Err(if !self.warm.is_empty() || !self.pending_decommits.is_empty() {
+                            TakeErr::Reclaim
+                        } else {
+                            TakeErr::Room
+                        });
                     }
                 }
             }
         };
-        if !self.commit(page, committed) {
+        if let Err(commit_limit) = self.commit(page, committed) {
             self.buddy.give(page, order);
-            return Err(!self.warm.is_empty() || !self.pending_decommits.is_empty());
+            return Err(if commit_limit {
+                TakeErr::CommitLimit
+            } else if !self.warm.is_empty() || !self.pending_decommits.is_empty() {
+                TakeErr::Reclaim
+            } else {
+                TakeErr::Room
+            });
         }
         Ok(page)
     }
 
-    fn block_with_cap(&mut self, bytes: u64, kind: Kind, warm_cap: usize) -> Result<usize, bool> {
+    fn block_with_cap(&mut self, bytes: u64, kind: Kind, warm_cap: usize) -> Result<usize, TakeErr> {
         if bytes == 0 {
-            return Err(false);
+            return Err(TakeErr::Room);
         }
         let Some(rounded) = round64k_checked(bytes) else {
-            return Err(false);
+            return Err(TakeErr::Room);
         };
         let order = order_for(rounded);
         if order > MAX_ORDER {
-            return Err(false);
+            return Err(TakeErr::Room);
         }
         let Ok(committed) = u32::try_from(rounded / PAGE as u64) else {
-            return Err(false);
+            return Err(TakeErr::Room);
         };
         match self.take_pages(order, committed, warm_cap) {
             Ok(page) => {
@@ -2162,10 +2284,14 @@ impl State {
                 self.counted = self.counted.saturating_add(rounded);
                 Ok(self.address(page))
             }
-            Err(true) => Err(true),
-            Err(false) => {
+            Err(TakeErr::Reclaim) => Err(TakeErr::Reclaim),
+            Err(TakeErr::CommitLimit) => {
+                refuse(REFUSED_COMMIT, rounded);
+                Err(TakeErr::CommitLimit)
+            }
+            Err(TakeErr::Room) => {
                 refuse(REFUSED_ROOM, rounded);
-                Err(false)
+                Err(TakeErr::Room)
             }
         }
     }
@@ -2174,11 +2300,11 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         match self.block_with_cap(bytes, kind, WARM_CAP_NORMAL) {
             Ok(addr) => Some(addr),
-            Err(true) => {
+            Err(TakeErr::Reclaim) => {
                 self.drain_recycled();
                 self.block_with_cap(bytes, kind, 0).ok()
             }
-            Err(false) => None,
+            Err(TakeErr::Room | TakeErr::CommitLimit) => None,
         }
     }
 
@@ -2193,12 +2319,19 @@ impl State {
             return None;
         };
         let block_span = (PAGE as u64).checked_shl(u32::from(b.order)).unwrap_or(0);
-        if b.kind != kind || block_span < rounded {
+        let committed_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
+        let size_ok = if pager_exact_enabled() {
+            rounded != 0 && rounded == committed_bytes
+        } else {
+            block_span >= rounded
+        };
+        if b.kind != kind || !size_ok {
             breach(format_args!(
-                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, {:#x} bytes); \
+                "{what}: {address:#x}+{bytes:#x} does not match the block handed out there ({:?}, span {:#x}, committed {:#x}); \
                  nothing is given back",
                 b.kind,
-                block_span
+                block_span,
+                committed_bytes
             ));
             return None;
         }
@@ -2262,9 +2395,9 @@ impl State {
         self.index(page, s, true);
     }
 
-    fn slots_with_cap(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64, warm_cap: usize) -> Result<usize, bool> {
+    fn slots_with_cap(&mut self, t: &Locked, n: u32, gpu: bool, blocks: u64, warm_cap: usize) -> Result<usize, TakeErr> {
         if n == 0 || n > 16 {
-            return Err(false);
+            return Err(TakeErr::Room);
         }
         if n <= 15 {
             let found = (n as usize..=16)
@@ -2288,14 +2421,18 @@ impl State {
         });
         if !fits {
             refuse(REFUSED_BUDGET, PAGE as u64);
-            return Err(false);
+            return Err(TakeErr::Room);
         }
         let page = match self.take_pages(0, 1, warm_cap) {
             Ok(page) => page,
-            Err(true) => return Err(true),
-            Err(false) => {
+            Err(TakeErr::Reclaim) => return Err(TakeErr::Reclaim),
+            Err(TakeErr::CommitLimit) => {
+                refuse(REFUSED_COMMIT, PAGE as u64);
+                return Err(TakeErr::CommitLimit);
+            }
+            Err(TakeErr::Room) => {
                 refuse(REFUSED_ROOM, PAGE as u64);
-                return Err(false);
+                return Err(TakeErr::Room);
             }
         };
         t.set_used(t.used().saturating_add(PAGE as u64));
@@ -2633,6 +2770,13 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakeErr {
+    Reclaim,
+    Room,
+    CommitLimit,
+}
+
 enum Handed {
     Done,
     NoArena,
@@ -2709,6 +2853,7 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
     };
     let mut done = 0;
     let mut need_reclaim = false;
+    let mut hit_commit_limit = false;
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
@@ -2724,14 +2869,24 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8, warm_cap: usize) -> (Handed
                 unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
                 done += 1;
             }
-            Err(true) => {
+            Err(TakeErr::Reclaim) => {
                 need_reclaim = true;
                 break;
             }
-            Err(false) => break,
+            Err(TakeErr::CommitLimit) => {
+                hit_commit_limit = true;
+                break;
+            }
+            Err(TakeErr::Room) => break,
         }
     }
     if done < count {
+        // W9A-9 (`02-larpcity #6784`): outside streaming pause, mark pool starved when Windows
+        // refuses commit (os error 1455) so title streaming evicts and decommits return commit
+        // (never starve during streaming pause where starvation triggers deadlock break).
+        if hit_commit_limit && !t.streaming_pause() {
+            t.starve();
+        }
         let refusal_kind = RefusalKind::for_failed_chunk(size(done), done >= virtuals);
         let used_before = t.used();
         let mut freed_cpu_slots = false;
@@ -2847,16 +3002,20 @@ pub unsafe fn free_map(map: *mut u8) {
             breach(format_args!("a map's chunk {at:#x}+{size:#x} overflows 64 KiB rounding"));
             continue;
         };
-        if st
-            .unblock_with_cap(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", warm_cap)
-            .is_none()
-        {
+        let Some(b) = st.unblock_with_cap(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", warm_cap) else {
             continue;
+        };
+        let exact_bytes = u64::from(b.committed).saturating_mul(PAGE as u64);
+        let before = t.used();
+        if before < exact_bytes {
+            breach(format_args!(
+                "a map's chunk release of {exact_bytes:#x} bytes exceeds title pool use {before:#x}; clamping to 0"
+            ));
         }
-        t.set_used(t.used().saturating_sub(bytes));
+        t.set_used(before.saturating_sub(exact_bytes));
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
-            crate::texevents::unmapped(at, bytes as usize);
+            crate::texevents::unmapped(at, exact_bytes as usize);
         }
     }
     st.warm.evict_over(warm_cap, &mut st.pending_decommits);
@@ -2949,7 +3108,9 @@ const WARM_MISSES: usize = 28;
 const WARM_EVICTED: usize = 29;
 const REFUSED_BUDGET_BYTES: usize = 30;
 const REFUSED_ROOM_BYTES: usize = 31;
-const COUNTS: usize = 32;
+const REFUSED_COMMIT: usize = 32;
+const REFUSED_COMMIT_BYTES: usize = 33;
+const COUNTS: usize = 34;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static PRESSURE_BUDGET: AtomicU64 = AtomicU64::new(0);
@@ -2974,6 +3135,9 @@ fn refuse(i: usize, bytes: u64) {
         REFUSED_ROOM => {
             FRAME[REFUSED_ROOM_BYTES].fetch_add(bytes, Relaxed);
             PRESSURE_ROOM.fetch_add(1, Relaxed);
+        }
+        REFUSED_COMMIT => {
+            FRAME[REFUSED_COMMIT_BYTES].fetch_add(bytes, Relaxed);
         }
         _ => {}
     }
@@ -3030,7 +3194,7 @@ pub(crate) fn line(frames: f64) {
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
-         pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
+         pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena, {:.2} at commit limit; blocks given back \
          under a read {:.2} (resting now {}); warm pool {:.1} MB (hits {:.1}, misses {:.1}, evicted {:.1}); \
          now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB (soft-decommitted {:.1} MB, wfaults {}, \
@@ -3053,6 +3217,7 @@ pub(crate) fn line(frames: f64) {
         c[REFUSED_BUDGET],
         c[REFUSED_MAPS],
         c[REFUSED_ROOM],
+        c[REFUSED_COMMIT],
         c[RESTED],
         resting,
         warm_mb,

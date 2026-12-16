@@ -1,3 +1,5 @@
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+
 //! Reflex (NVIDIA's low latency mode): the driver holds the title's update
 //! thread at the start of a game tick until the card can take the frame that
 //! tick makes, so the frame's input is read as late as it can be and no
@@ -65,6 +67,8 @@ use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use windows::core::Interface;
+
+pub(crate) mod pace;
 
 /// NVAPI's functions, by their numbers for `nvapi_QueryInterface`.
 const INITIALIZE: u32 = 0x0150_E828;
@@ -233,8 +237,30 @@ pub fn status() -> String {
     }
 }
 
-/// The mode asked for; at least on while Streamline generates frames,
-/// which needs Reflex. Held off before the first in-game tick (so the
+/// Whether DLSS frame generation is running now: Streamline's, Skodar's, or
+/// larp's own NGX DLSS path (`09-darner f7a3eed5`).
+fn dlss_generating() -> bool {
+    let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
+    (streamline && crate::dlssfg::asked_count() != 0)
+        || (crate::dlssfg::generated_each() != 0
+            && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss))
+}
+
+/// Promotes `Mode::Off` to `Mode::On` while DLSS frame generation runs (keeping `Boost`).
+fn promoted(wanted: u8, dlss_fg: bool) -> u8 {
+    if wanted == Mode::Off as u8 && dlss_fg {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!("Reflex: on while DLSS frame generation runs, though asked off (said once)");
+        }
+        Mode::On as u8
+    } else {
+        wanted
+    }
+}
+
+/// The mode asked for; at least on while DLSS frame generation runs (Streamline,
+/// Skodar, or NGX DLSS FG). Held off before the first in-game tick (so the
 /// driver does not throttle `Present()` to 30 FPS during splash/boot when
 /// `NvAPI_D3D_Sleep()` is not yet called) and when `LARP_REFLEX_SLEEP=0`
 /// is set outside Streamline FG (for the same reason).
@@ -250,13 +276,11 @@ fn wanted_now() -> u8 {
     }
     let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
     let fg_needs = streamline && crate::dlssfg::asked_count() != 0;
+    let dlss_fg = dlss_generating();
     if !TICKED.load(Relaxed) && !fg_needs {
         return Mode::Off as u8;
     }
-    let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && fg_needs {
-        return Mode::On as u8;
-    }
+    let wanted = promoted(WANTED.load(Relaxed), dlss_fg);
     if wanted != Mode::Off as u8 && !fg_needs && !sleep_enabled() {
         return Mode::Off as u8;
     }
@@ -375,6 +399,11 @@ fn load() -> Result<Api, String> {
         }
         tracing::info!("Reflex: through Streamline (its frame generation needs Streamline's Reflex and PCL markers)");
         return Ok(Api { streamline: true, device: 0, set_sleep_mode: unused_mode, sleep: unused_sleep, marker: unused_marker });
+    }
+    // NVAPI is NVIDIA's: on a non-NVIDIA presenting card (e.g. AMD/Intel beside an
+    // NVIDIA secondary driver), NVAPI sleep would block on the wrong adapter (`09-darner f7a3eed5`).
+    if !host.is_nvidia() && !crate::host::on_wine() {
+        return Err("Reflex needs an NVIDIA card; this one is not".into());
     }
     let name: Vec<u16> = "nvapi64.dll\0".encode_utf16().collect();
     // SAFETY: a terminated name.
@@ -516,6 +545,39 @@ fn mark(frame: u64, kind: Kind) {
     }
 }
 
+/// Executes the raw driver/Streamline Reflex sleep for `frame`; returns `true` on success.
+fn driver_sleep(frame: u64) -> bool {
+    let Some(Ok(api)) = API.get() else { return false };
+    if api.streamline {
+        streamline_sleep(frame) == 0
+    } else {
+        // SAFETY: the host device.
+        unsafe { (api.sleep)(api.device as *mut c_void) == 0 }
+    }
+}
+
+/// Parses `LARP_REFLEX_SLEEP` pacing mode (`margin:<ms>` or `adapt[:<max ms>]`; `55-larp-lite bf51c70f`).
+fn sleep_pace() -> pace::Pace {
+    static PACE: OnceLock<pace::Pace> = OnceLock::new();
+    *PACE.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_REFLEX_SLEEP") else {
+            return pace::Pace::Driver;
+        };
+        let word = raw.trim().to_ascii_lowercase();
+        match pace::parse(&word) {
+            Some(Ok(p)) => {
+                tracing::info!(mode = ?p, "LARP_REFLEX_SLEEP: dedicated helper-thread pacing active");
+                p
+            }
+            Some(Err(why)) => {
+                tracing::warn!(why, "LARP_REFLEX_SLEEP: invalid pacing spec; using driver default");
+                pace::Pace::Driver
+            }
+            None => pace::Pace::Driver,
+        }
+    })
+}
+
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -555,16 +617,13 @@ pub fn tick_begin() {
         return;
     };
     let frame = token.frame;
-    if sleep_enabled() && let Some(Ok(api)) = API.get() {
+    if sleep_enabled() && API.get().is_some_and(Result::is_ok) {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let refused = if api.streamline {
-            streamline_sleep(frame) != 0
-        } else {
-            // SAFETY: the host device.
-            unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
-        };
-        if refused {
+        let mode = sleep_pace();
+        if mode != pace::Pace::Driver {
+            pace::sleep(frame, mode);
+        } else if !driver_sleep(frame) {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
@@ -631,8 +690,9 @@ pub fn frame_posted(token: u64) {
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
     apply_mode();
+    pace::frame_begins();
     let frame = submitting().begin_submission();
-    if frame != 0 {
+    if frame != 0 && !pace::submit_owed(frame) {
         mark(frame, Kind::SubmitStart);
     }
 }
@@ -712,6 +772,7 @@ impl<'a> Presentation<'a> {
     /// Ends submission after the last composition list has been sent.
     pub(crate) fn submitted(&mut self) {
         if !self.submitted && self.id() != 0 {
+            pace::pay_submit(Some(self.frame));
             (self.marker)(self.frame, Kind::SubmitEnd);
         }
         self.submitted = true;
@@ -793,12 +854,21 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+    pace::line();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn reflex_is_promoted_on_while_dlss_frame_generation_runs() {
+        assert_eq!(promoted(Mode::Off as u8, true), Mode::On as u8);
+        assert_eq!(promoted(Mode::Off as u8, false), Mode::Off as u8);
+        assert_eq!(promoted(Mode::Boost as u8, true), Mode::Boost as u8);
+        assert_eq!(promoted(Mode::On as u8, false), Mode::On as u8);
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {

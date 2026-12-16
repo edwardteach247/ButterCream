@@ -27,6 +27,7 @@
 //! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -141,8 +142,146 @@ pub(crate) fn second() {
 }
 
 static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-static EARLY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EARLY_PENDING: AtomicBool = AtomicBool::new(false);
+static RETRIM_PENDING: AtomicBool = AtomicBool::new(false);
+static WARM_MAPPED: AtomicBool = AtomicBool::new(false);
+static LAST_MAPPED_MB: AtomicU64 = AtomicU64::new(0);
 static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Whether the startup NVIDIA DXCache warm-map found or triggered a large
+/// (`>= 1 GiB`) mapped cache file (`01-vodka a40d8cf`).
+pub(crate) fn warm_mapped() -> bool {
+    WARM_MAPPED.load(Ordering::Relaxed)
+}
+
+/// Last observed total mapped NVIDIA DXCache size in MiB.
+pub(crate) fn last_mapped_mb() -> u64 {
+    LAST_MAPPED_MB.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when no `>= 1 GiB` NVIDIA DXCache mapping is present yet,
+/// meaning the driver has not yet lazily mapped its disk cache (`01-vodka a40d8cf`).
+fn needs_probe(views: &[(usize, usize)]) -> bool {
+    !views.iter().any(|&(_, len)| len >= 1 << 30)
+}
+
+/// Requests an asynchronous re-trim of mapped DXCache views when an in-world
+/// pipeline compile waits `>= 1 s` (`01-vodka a40d8cf`): the driver can fault a
+/// previously trimmed mapping back in before returning from `Create*PipelineState`.
+pub(crate) fn long_wait(preloading: bool) {
+    if !active() || preloading {
+        return;
+    }
+    if !RETRIM_PENDING.swap(true, Ordering::AcqRel) {
+        second();
+        let (lock, cv) = &WAKE;
+        let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        cv.notify_one();
+    }
+}
+
+/// Internal, never-dispatched compute PSO whose literal changes every launch
+/// so NVIDIA's driver maps its `DXCache\*.nvph` file during startup rather than
+/// causing a 4–12 s mid-gameplay freeze on the first uncached compile (`01-vodka a40d8cf`).
+fn compile_probe() -> windows::core::Result<()> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::core::s;
+
+    let device = &crate::host::host().ok_or_else(windows::core::Error::empty)?.device;
+    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u32;
+    let source = format!(
+        "RWByteAddressBuffer u : register(u0); [numthreads(1,1,1)] void main() {{ u.Store(0, {literal}u); }}"
+    );
+    let code = crate::host::compile(&source, s!("main"), s!("cs_5_0"))?;
+    let params = [D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }];
+    let root = crate::host::root_signature_from_params(device, &params)?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root)),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    // SAFETY: root signature and shader bytecode live across creation.
+    let result = unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    result.map(drop)
+}
+
+fn run_probe_bounded() -> &'static str {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let (send, recv) = channel();
+    let worker = std::thread::Builder::new()
+        .name("larp-cache-probe".into())
+        .spawn(move || {
+            let _ = send.send(compile_probe().is_ok());
+        });
+    if worker.is_err() {
+        return "spawn failed";
+    }
+    match recv.recv_timeout(Duration::from_secs(15)) {
+        Ok(true) => "compiled",
+        Ok(false) => "compile failed",
+        Err(RecvTimeoutError::Timeout) => "timed out",
+        Err(RecvTimeoutError::Disconnected) => "thread exited",
+    }
+}
+
+/// Startup NVIDIA DXCache warm-map (`01-vodka a40d8cf`): if no `>= 1 GiB`
+/// `DXCache\*.nvph` mapping exists yet on native Windows NVIDIA, compiles a
+/// unique never-dispatched probe PSO (bounded 15 s) so the driver maps its
+/// cache now instead of freezing mid-gameplay, then trims newly mapped views
+/// out of the working set.
+pub(crate) fn warm_at_startup() {
+    if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
+        return;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let started = Instant::now();
+        let mut views = find_full();
+        let forced = needs_probe(&views);
+        let status = if forced {
+            let s = run_probe_bounded();
+            views = find_full();
+            s
+        } else {
+            "already mapped"
+        };
+        let mapped = !needs_probe(&views);
+        WARM_MAPPED.store(mapped, Ordering::Relaxed);
+        if active() {
+            let large: Vec<(usize, usize)> = views.iter().copied().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+            for &(base, len) in &large {
+                take_out(base, len, Duration::ZERO);
+            }
+            let mut trimmed = TRIMMED_VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            for &(base, _) in &large {
+                if !trimmed.contains(&base) {
+                    trimmed.push(base);
+                }
+            }
+        }
+        tracing::info!(
+            forced,
+            status,
+            views = views.len(),
+            mapped_mb = last_mapped_mb(),
+            warm_mapped = mapped,
+            elapsed_ms = started.elapsed().as_millis(),
+            "driver shader cache: startup warm-map"
+        );
+    });
+}
 
 /// Wakes the driver shader-cache trim thread once right after pipeline warmup
 /// drains so NVIDIA `DXCache\*.nvph` boot working-set bloat is released before
@@ -150,7 +289,7 @@ static TRIMMED_VIEWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 pub(crate) fn trigger_early_trim() {
     static TRIGGERED: std::sync::Once = std::sync::Once::new();
     TRIGGERED.call_once(|| {
-        EARLY_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        EARLY_PENDING.store(true, Ordering::Release);
         second();
         let (lock, cv) = &WAKE;
         let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -185,7 +324,8 @@ fn run(every: u64) {
             *pending = false;
         }
         looks = looks.saturating_add(1);
-        let is_early = EARLY_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let is_early = EARLY_PENDING.swap(false, Ordering::AcqRel);
+        let is_retrim = RETRIM_PENDING.swap(false, Ordering::AcqRel);
         // Win #007: check available RAM / keep-warm BEFORE walking the entire
         // process VAS with `VirtualQuery` + `K32GetMappedFileNameW` (saves ~641 ms
         // of NT kernel CPU per 10s on >= 32 GB hosts!). Allow the one-time early
@@ -196,9 +336,9 @@ fn run(every: u64) {
         // boot-scanned NVIDIA `.nvph` pages to Standby BEFORE world entry (verified in
         // Wave E.2: skipping `is_early` inflated Peak WS 11.28 -> 15.44 GB), while
         // `should_keep_warm` keeps `.nvph` warm during all subsequent gameplay ticks.
-        if !is_early && should_keep_warm(available) {
-            static LOGGED_KEEP_WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !LOGGED_KEEP_WARM.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        if !is_early && !is_retrim && should_keep_warm(available) {
+            static LOGGED_KEEP_WARM: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_KEEP_WARM.swap(true, Ordering::Relaxed) {
                 tracing::info!(
                     avail_mb = available >> 20,
                     "driver shader cache: keeping *.nvph warm in RAM (>= 48 GiB host with >= 4 GiB free; LARP_DRIVER_CACHE_KEEP_WARM=0 restores trim)"
@@ -211,14 +351,17 @@ fn run(every: u64) {
         }
         // Once the initial `*.nvph` view has already been found and trimmed at boot,
         // skip full-VAS scans completely during gameplay unless physical RAM is
-        // actually under `low_mb` pressure (cuts 5,266 ms mid-gameplay VAD lock contention to 0 ms!).
-        if !is_early && !done.is_empty() && !short_of_memory(available, low_mb) {
+        // actually under `low_mb` pressure or `long_wait()` requested a retrim.
+        if !is_early && !is_retrim && !done.is_empty() && !short_of_memory(available, low_mb) {
             period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             continue;
         }
         let t_find = Instant::now();
         let found: Vec<(usize, usize)> = find_full().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
         let find_ms = t_find.elapsed().as_millis();
+        if !needs_probe(&found) {
+            WARM_MAPPED.store(true, Ordering::Relaxed);
+        }
         if found.is_empty() {
             // Once post-warmup + 1 follow-up look find no large (>= 32 MiB)
             // driver cache mapped, back off immediately to 300s to avoid
@@ -231,7 +374,9 @@ fn run(every: u64) {
         let views = fresh(found.clone(), &done);
         let now = Instant::now();
         let pressure_ready = next_pressure_at.is_none_or(|at| now >= at);
-        let (views, again) = if views.is_empty() && short_of_memory(available, low_mb) && pressure_ready {
+        let (views, again) = if is_retrim {
+            (found, true)
+        } else if views.is_empty() && short_of_memory(available, low_mb) && pressure_ready {
             (found, true)
         } else {
             (views, false)
@@ -348,6 +493,8 @@ fn cached_find() -> Option<Vec<(usize, usize)>> {
 }
 
 fn store_find_cache(views: &[(usize, usize)]) {
+    let total: u64 = views.iter().map(|&(_, len)| len as u64).sum();
+    LAST_MAPPED_MB.store(total >> 20, Ordering::Relaxed);
     let mut g = LAST_FIND.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some((Instant::now(), views.to_vec()));
 }
@@ -863,5 +1010,15 @@ mod tests {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn needs_probe_detects_missing_gigabyte_dxcache_mapping() {
+        let small = (0x1000, 16 << 20);
+        assert!(needs_probe(&[]));
+        assert!(needs_probe(&[small]));
+        assert!(needs_probe(&[small, (0x2000, (1 << 30) - 4096)]));
+        assert!(!needs_probe(&[small, (0x2000, 1 << 30)]));
+        assert!(!needs_probe(&[(0x2000, (1 << 30) + 4096)]));
     }
 }

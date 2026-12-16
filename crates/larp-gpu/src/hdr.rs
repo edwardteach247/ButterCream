@@ -46,6 +46,10 @@ static MAX_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `0.0` means automatic (use monitor EDID max full-frame luminance).
 static FULL_FRAME_NITS_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
 static HDR_MODE: AtomicU8 = AtomicU8::new(HdrMode::Off as u8);
+/// Startup one-frame HDR refresh flag (`01-vodka 1c0235c`): arms when HDR is
+/// initially applied and clears on the first present refresh so DWM latches
+/// PQ/scRGB metadata reliably after the first swap-chain flip.
+static STARTUP_REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Fallback SDR paper white when Windows SDR white level is unavailable.
 const DEFAULT_PAPER_WHITE: f32 = 150.0;
@@ -110,6 +114,15 @@ fn ensure_env_init() {
 pub fn ask_hdr(enabled: bool) {
     ensure_env_init();
     HDR_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Parses a user-supplied paper-white string in nits (`80..=2000`, `01-vodka 1c0235c`).
+pub fn parse_paper_white(text: &str) -> Option<f32> {
+    text.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.clamp(80.0, 2000.0))
 }
 
 /// Sets the live SDR UI paper-white brightness in nits (`None` = Windows SDR
@@ -581,6 +594,9 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     let active_mode = if ok { target_mode } else { HdrMode::Off };
     HDR_MODE.store(active_mode as u8, Ordering::Relaxed);
+    if active_mode != HdrMode::Off {
+        STARTUP_REFRESH_PENDING.store(true, Ordering::Release);
+    }
     match active_mode {
         HdrMode::Hdr10Pq => {
             let [min, max, max_full] = effective_luminance();
@@ -607,6 +623,22 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
             }
         }
     }
+}
+
+/// Returns `true` once after initial HDR swap-chain configuration so the first
+/// in-flight frame can re-apply color space & HDR10 metadata (`01-vodka 1c0235c`).
+#[allow(dead_code)]
+pub(crate) fn refresh_swap_chain_once(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) -> bool {
+    if !STARTUP_REFRESH_PENDING.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    if hdr_mode() == HdrMode::Off {
+        return false;
+    }
+    apply_swap_chain(swap_chain, format);
+    // Clear again because `apply_swap_chain` re-arms `STARTUP_REFRESH_PENDING`.
+    STARTUP_REFRESH_PENDING.store(false, Ordering::Release);
+    true
 }
 
 #[cfg(test)]
@@ -647,5 +679,10 @@ mod tests {
         assert_eq!(sdr_white_level_to_nits(3000), Some(240.0));
         assert_eq!(sdr_white_level_to_nits(500), Some(80.0));
         assert_eq!(sdr_white_level_to_nits(100_000), Some(2000.0));
+        assert_eq!(parse_paper_white("203"), Some(203.0));
+        assert_eq!(parse_paper_white(" 40 "), Some(80.0));
+        assert_eq!(parse_paper_white("9999"), Some(2000.0));
+        assert_eq!(parse_paper_white("NaN"), None);
+        assert_eq!(parse_paper_white("-5"), None);
     }
 }

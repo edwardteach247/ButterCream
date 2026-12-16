@@ -1,3 +1,4 @@
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 //! Streamed mip levels held on the card only, under handles.
 //!
 //! The title's mip streaming kept the address of a range of its memory in a
@@ -234,6 +235,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
+
+pub use crate::rampkeep;
+pub use crate::viewkeep;
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -1646,9 +1650,85 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
+/// Cache key for thread-local `GetCopyableFootprints` memoization (`03-gimzzy 331359d`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FootprintKey {
+    dimension: i32,
+    width: u64,
+    height: u32,
+    depth_or_array: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    flags: i32,
+    sub: u32,
+}
+
+impl FootprintKey {
+    #[inline]
+    fn from_desc(d: &D3D12_RESOURCE_DESC, sub: u32) -> Self {
+        Self {
+            dimension: d.Dimension.0,
+            width: d.Width,
+            height: d.Height,
+            depth_or_array: d.DepthOrArraySize,
+            mip_levels: d.MipLevels,
+            format: d.Format.0,
+            sample_count: d.SampleDesc.Count,
+            sample_quality: d.SampleDesc.Quality,
+            layout: d.Layout.0,
+            flags: d.Flags.0,
+            sub,
+        }
+    }
+}
+
+type FootprintResult = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+const FOOTPRINT_TLS_SLOTS: usize = 32;
+
+struct FootprintCache {
+    entries: Vec<(FootprintKey, FootprintResult)>,
+    next: usize,
+}
+
+impl FootprintCache {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), next: 0 }
+    }
+
+    #[inline]
+    fn get(&self, key: FootprintKey) -> Option<FootprintResult> {
+        self.entries.iter().find(|(k, _)| *k == key).map(|&(_, v)| v)
+    }
+
+    #[inline]
+    fn put(&mut self, key: FootprintKey, val: FootprintResult) {
+        if self.entries.len() < FOOTPRINT_TLS_SLOTS {
+            self.entries.push((key, val));
+        } else {
+            let slot = self.next % FOOTPRINT_TLS_SLOTS;
+            self.entries[slot] = (key, val);
+            self.next = self.next.wrapping_add(1);
+        }
+    }
+}
+
+thread_local! {
+    /// 32-entry per-thread cache of `GetCopyableFootprints` results (`03-gimzzy 331359d`).
+    static FOOTPRINT_PLANS: std::cell::RefCell<FootprintCache> =
+        const { std::cell::RefCell::new(FootprintCache::new()) };
+}
+
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<FootprintResult> {
+    let key = FootprintKey::from_desc(d, sub);
+    if let Some(hit) = FOOTPRINT_PLANS.with(|c| c.borrow().get(key)) {
+        return Some(hit);
+    }
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
@@ -1665,7 +1745,13 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
             Some(&mut bytes),
         );
     }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+    if bytes != u64::MAX && bytes > 0 {
+        let out = (footprint, rows, row_bytes, bytes);
+        FOOTPRINT_PLANS.with(|c| c.borrow_mut().put(key, out));
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -2176,6 +2262,11 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
+    /// Monotonic `cardmem::look_count()` at the last trim (`02-larpcity #100`),
+    /// closing same-frame loading-screen trim blind spots when `frame` stalls.
+    card_look: u64,
+    /// Hysteresis latch for high-RAM (`>= 30 GiB` RAM & `>= 13 GiB` VRAM) 10% kept-mip expansion.
+    high_ram_expanded: bool,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
     /// Evicted entries drained outside `MIPS` lock into the off-thread COM reaper
@@ -2333,22 +2424,35 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == Some(frame) {
+        let look_now = crate::cardmem::look_count();
+        if self.looked == Some(frame) && self.card_look == look_now {
             self.trim_to_limit(frame);
             return;
         }
         self.looked = Some(frame);
+        self.card_look = look_now;
         LAST_TRIM_FRAME.store(frame, Relaxed);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::cached_figures() else {
+        let Some(f) = crate::cardmem::cached_figures().filter(|f| f.budget != 0) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
             return;
         };
         let settling = crate::cardmem::settling();
-        self.limit = kept_limit(f.target(), f.used, settling, kept_cap());
+        let total_ram = crate::host::total_physical_ram().unwrap_or(0);
+        let avail_ram = crate::host::available_physical_ram().unwrap_or(0);
+        let commit_room = crate::commit_pressure::last_headroom_bytes();
+        self.high_ram_expanded = high_ram_unlock_step(
+            self.high_ram_expanded,
+            f.target(),
+            total_ram,
+            avail_ram,
+            commit_room,
+        );
+        let raw_limit = kept_limit_with_ram(f.target(), f.used, settling, kept_cap(), self.high_ram_expanded);
+        self.limit = apply_commit_pressure_limit(raw_limit, crate::commit_pressure::current());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let room_asked = crate::cardmem::take_room_asked();
@@ -2583,12 +2687,88 @@ impl Store {
 ///   used vs 10.2 GB target): expands smoothly above the floor up to `640 MiB` on 12 GB GPUs
 ///   (`1 GiB` on >=16 GB, `512 MiB` on <9 GB), eliminating tens of thousands of kept-mip
 ///   evictions & `create_tex` re-uploads without bloating peak 1440p VRAM.
+/// Hysteresis state machine for unlocking up to `10%` of target VRAM (capped at `2048 MiB`)
+/// on `>= 13 GiB` target VRAM & `>= 30 GiB` total RAM (`02-larpcity #100`), with 8/6 GiB
+/// available RAM and 512/256 MiB commit headroom hysteresis. Never expands 8-12 GB GPUs!
+fn high_ram_unlock_step(
+    was: bool,
+    target_vram: u64,
+    total_ram: u64,
+    avail_ram: u64,
+    commit_room: Option<u64>,
+) -> bool {
+    const HIGH_VRAM_TARGET: u64 = 13 << 30;
+    const HIGH_TOTAL_RAM: u64 = 30 << 30;
+    const ENTER_AVAIL_RAM: u64 = 8 << 30;
+    const LEAVE_AVAIL_RAM: u64 = 6 << 30;
+    const ENTER_COMMIT: u64 = 512 << 20;
+    const LEAVE_COMMIT: u64 = 256 << 20;
+    if target_vram < HIGH_VRAM_TARGET || total_ram < HIGH_TOTAL_RAM {
+        return false;
+    }
+    if was {
+        avail_ram >= LEAVE_AVAIL_RAM && commit_room.is_none_or(|c| c >= LEAVE_COMMIT)
+    } else {
+        avail_ram >= ENTER_AVAIL_RAM && commit_room.is_none_or(|c| c >= ENTER_COMMIT)
+    }
+}
+
+/// Applies Windows commit-pressure level (`02-larpcity #123`) to the kept-mip ceiling:
+/// `Normal` unchanged, `Tight` halved, `Critical` zeroed.
+#[inline]
+fn apply_commit_pressure_limit(limit: u64, pressure: crate::commit_pressure::CommitPressure) -> u64 {
+    match pressure {
+        crate::commit_pressure::CommitPressure::Normal => limit,
+        crate::commit_pressure::CommitPressure::Tight => {
+            if limit == u64::MAX { 512 << 20 } else { limit / 2 }
+        }
+        crate::commit_pressure::CommitPressure::Critical => 0,
+    }
+}
+
+/// Immediately enforces a raised Windows commit-pressure level from the progress thread
+/// (`02-larpcity #123`), taking `MIPS` lock briefly and retiring evicted textures outside it.
+pub(crate) fn trim_kept(level: crate::commit_pressure::CommitPressure) {
+    if KEPT_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let (evicted, evicted_resources) = {
+        let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = g.as_mut() else { return };
+        let frame = crate::frame::current();
+        m.store.limit = apply_commit_pressure_limit(m.store.limit, level);
+        m.store.trim_to_limit(frame);
+        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
+    };
+    if !evicted_resources.is_empty() {
+        crate::host::retire_release(0, evicted_resources);
+    }
+    if !evicted.is_empty() {
+        crate::host::reap_now(0, evicted);
+    }
+}
+
+#[cfg(test)]
 fn kept_limit(target: u64, used: u64, settling: bool, cap: Option<u64>) -> u64 {
+    kept_limit_with_ram(target, used, settling, cap, false)
+}
+
+fn kept_limit_with_ram(
+    target: u64,
+    used: u64,
+    settling: bool,
+    cap: Option<u64>,
+    high_ram_expanded: bool,
+) -> u64 {
     const MID_VRAM_TARGET: u64 = 9 << 30;
     const HIGH_VRAM_TARGET: u64 = 13 << 30;
     cap.unwrap_or_else(|| {
         let base = if target >= HIGH_VRAM_TARGET {
-            (target / 24).clamp(128 << 20, 1 << 30)
+            if high_ram_expanded && !settling {
+                (target / 10).clamp(128 << 20, 2048 << 20)
+            } else {
+                (target / 24).clamp(128 << 20, 1 << 30)
+            }
         } else if target >= MID_VRAM_TARGET {
             (target / 32).clamp(192 << 20, 320 << 20)
         } else {
@@ -2604,7 +2784,7 @@ fn kept_limit(target: u64, used: u64, settling: bool, cap: Option<u64>) -> u64 {
             return base;
         }
         let max_expanded = if target >= HIGH_VRAM_TARGET {
-            1 << 30
+            if high_ram_expanded { 2048 << 20 } else { 1 << 30 }
         } else if target >= MID_VRAM_TARGET {
             640 << 20
         } else {
@@ -2722,6 +2902,21 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(13 << 30, 0, false, Some(u64::MAX)), u64::MAX);
         assert_eq!(kept_limit(7680 << 20, 0, false, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, 0, false, Some(1024 << 20)), 1024 << 20);
+
+        // W9A-10 (`#100`): >= 13 GiB VRAM & >= 30 GiB RAM unlocks up to 10% (cap 2048 MiB)
+        // with 8/6 GiB RAM & 512/256 MiB commit hysteresis, while preserving 8-12 GB floor!
+        use super::{apply_commit_pressure_limit, high_ram_unlock_step, kept_limit_with_ram};
+        use crate::commit_pressure::CommitPressure;
+        assert!(high_ram_unlock_step(false, 14 << 30, 32 << 30, 10 << 30, Some(1 << 30)));
+        assert!(!high_ram_unlock_step(false, 12 << 30, 32 << 30, 10 << 30, Some(1 << 30)));
+        assert!(!high_ram_unlock_step(false, 14 << 30, 16 << 30, 10 << 30, Some(1 << 30)));
+        assert!(high_ram_unlock_step(true, 14 << 30, 32 << 30, 7 << 30, Some(300 << 20)));
+        assert!(!high_ram_unlock_step(true, 14 << 30, 32 << 30, 5 << 30, Some(300 << 20)));
+        assert_eq!(kept_limit_with_ram(24 << 30, 12 << 30, false, None, true), 2048 << 20);
+        assert_eq!(kept_limit_with_ram(10 << 30, (8 << 30) + (512 << 20), false, None, true), 320 << 20);
+        assert_eq!(apply_commit_pressure_limit(640 << 20, CommitPressure::Normal), 640 << 20);
+        assert_eq!(apply_commit_pressure_limit(640 << 20, CommitPressure::Tight), 320 << 20);
+        assert_eq!(apply_commit_pressure_limit(640 << 20, CommitPressure::Critical), 0);
     }
 
     #[test]
@@ -2976,14 +3171,94 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 
 fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool> {
     match figures {
-        Some((used, target)) if always || used > target.saturating_sub(COMPACT_NEAR) => Some(used > target),
+        Some((used, target)) if target != 0 && (always || used > target.saturating_sub(COMPACT_NEAR)) => Some(used > target),
         _ if always => Some(false),
         _ => None,
     }
 }
 
+/// CPU time cap spent placing relocated textures unlocked in one compaction pass (`26-mandy 2a6434426`).
+const COMPACT_TIME: std::time::Duration = std::time::Duration::from_millis(1);
+/// `RAVANA_LEAVE_SLICES` (`46-ravana`): 2 ms normal / 4 ms past-budget leave-room slice caps.
+const LEAVE_SLICE_NORMAL: std::time::Duration = std::time::Duration::from_millis(2);
+const LEAVE_SLICE_OVER: std::time::Duration = std::time::Duration::from_millis(4);
+static LEAVE_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Whether bounded leave-room compaction slices (`RAVANA_LEAVE_SLICES`, default ON) are active.
+pub(crate) fn leave_slices_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RAVANA_LEAVE_SLICES")
+                .ok()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// CPU time budget for one compaction / leave-room slice (`RAVANA_LEAVE_SLICES`:
+/// `2 ms` when approaching VRAM target, `4 ms` when past target; falls back to
+/// `1 ms` `COMPACT_TIME` if `RAVANA_LEAVE_SLICES=0`).
+pub(crate) fn leave_slice_budget(past_budget: bool, enabled: bool) -> std::time::Duration {
+    if !enabled {
+        COMPACT_TIME
+    } else if past_budget {
+        LEAVE_SLICE_OVER
+    } else {
+        LEAVE_SLICE_NORMAL
+    }
+}
+
+/// Longest recorded leave-room compaction slice in microseconds (for diagnostics).
+#[allow(dead_code)]
+pub(crate) fn leave_longest() -> std::time::Duration {
+    std::time::Duration::from_micros(LEAVE_LONGEST_US.load(Relaxed))
+}
+
+/// Cooldown in frames before retrying a texture whose relocation was refused (`26-mandy 0c7d2adbb`).
+const REFUSED_WAIT_FRAMES: u64 = 16;
+
+/// Tracks textures refused during relocation so repeated compaction passes skip them for 16 frames.
+#[derive(Default)]
+struct Refusals {
+    until: crate::host::FastMap<usize, u64>,
+}
+
+impl Refusals {
+    fn is_cooled(&self, key: usize, frame: u64) -> bool {
+        self.until.get(&key).is_some_and(|&until| frame < until)
+    }
+
+    fn record(&mut self, key: usize, frame: u64) {
+        self.until.insert(key, frame.saturating_add(REFUSED_WAIT_FRAMES));
+        if self.until.len() > 256 {
+            self.until.retain(|_, &mut until| frame < until);
+        }
+    }
+}
+
+static COMPACT_REFUSALS: Mutex<Option<Refusals>> = Mutex::new(None);
+
+struct CompactCandidate {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+}
+
+struct PlacedMove {
+    old: Arc<Hosted>,
+    new: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+    subresources: u32,
+    size: u64,
+}
+
 fn check_compaction() {
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let figures = crate::cardmem::figures().filter(|f| f.budget != 0).map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, compact_mode() == 2) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
@@ -2994,11 +3269,20 @@ fn check_compaction() {
     if sparse.is_empty() || free == 0 {
         return;
     }
-    let (evicted, evicted_resources) = {
+    let Some(host) = crate::host::host() else { return };
+    let frame = crate::frame::current();
+
+    // Step 1 (`choose`, locked): drop sparse kept textures and choose movable groups, skipping 16f refusals.
+    let (candidates, evicted, evicted_resources) = {
         let Ok(mut guard) = MIPS.try_lock() else { return };
         let Some(m) = guard.as_mut() else { return };
-        compact(m, &sparse);
-        (std::mem::take(&mut m.store.evicted), std::mem::take(&mut m.store.evicted_resources))
+        let refusals = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = choose(m, &sparse, frame, refusals.as_ref());
+        (
+            candidates,
+            std::mem::take(&mut m.store.evicted),
+            std::mem::take(&mut m.store.evicted_resources),
+        )
     };
     if !evicted_resources.is_empty() {
         crate::host::retire_release(0, evicted_resources);
@@ -3006,27 +3290,41 @@ fn check_compaction() {
     if !evicted.is_empty() {
         crate::host::reap_now(0, evicted);
     }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Step 2 (`place_moves`, UNLOCKED, bounded by `RAVANA_LEAVE_SLICES` 2ms/4ms or 1ms cap):
+    // relocate via D3D12MA without holding `MIPS`.
+    let slice_started = std::time::Instant::now();
+    let time_cap = leave_slice_budget(card_over, leave_slices_enabled());
+    let placed = place_moves(host, candidates, frame, time_cap);
+    LEAVE_LONGEST_US.fetch_max(slice_started.elapsed().as_micros() as u64, Relaxed);
+    if placed.is_empty() {
+        return;
+    }
+
+    // Step 3 (`publish_ready`, re-locked non-blocking): recheck each handle & drop stale placements outside lock.
+    let stale = publish_ready(placed);
+    drop(stale);
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn choose(m: &mut Mips, sparse: &[u64], frame: u64, refusals: Option<&Refusals>) -> Vec<CompactCandidate> {
     let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
-    let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
-    struct Group {
-        rank: usize,
-        hosted: Arc<Hosted>,
-        name: Option<Name>,
-        handles: Vec<u64>,
-    }
-    let mut groups: crate::host::FastMap<*const Hosted, Group> = crate::host::FastMap::default();
+
+    let mut groups: crate::host::FastMap<*const Hosted, CompactCandidate> = crate::host::FastMap::default();
     let mut blocked: crate::host::FastSet<*const Hosted> = crate::host::FastSet::default();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
+        if refusals.is_some_and(|rf| rf.is_cooled(key as usize, frame)) {
+            blocked.insert(key);
+            continue;
+        }
         let movable = r.changes.is_empty()
             && hosted.settled()
             && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
@@ -3035,13 +3333,20 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
             continue;
         }
         let handle = handle_of(index as u32, slot.generation);
-        groups
-            .entry(key)
-            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
-            .handles
-            .push(handle);
+        let entry = groups.entry(key).or_insert_with(|| CompactCandidate {
+            rank: at,
+            hosted: hosted.clone(),
+            name: r.shown_name,
+            handles: Vec::new(),
+        });
+        // Reject groups whose handles disagree on `shown_name` (`26-mandy 2a6434426`).
+        if entry.name != r.shown_name {
+            blocked.insert(key);
+            continue;
+        }
+        entry.handles.push(handle);
     }
-    let mut order: Vec<Group> = groups
+    let mut order: Vec<CompactCandidate> = groups
         .into_iter()
         .filter(|(key, g)| {
             !blocked.contains(key)
@@ -3057,40 +3362,114 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
-    let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
-    for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+    order
+}
+
+fn place_moves(
+    host: &crate::host::Host,
+    candidates: Vec<CompactCandidate>,
+    frame: u64,
+    time_cap: std::time::Duration,
+) -> Vec<PlacedMove> {
+    let started = std::time::Instant::now();
+    let mut placed = Vec::new();
+    let mut newly_refused = Vec::new();
+    let (mut bytes, mut refused) = (0u64, 0u32);
+    for g in candidates {
+        if placed.len() >= COMPACT_MOST_TEXTURES
+            || bytes >= COMPACT_MOST_BYTES
+            || refused >= COMPACT_MOST_REFUSED
+            || started.elapsed() >= time_cap
+        {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
-        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        // Query real `GetDesc()` on the made texture so `MipLevels == 0` copies its full chain.
+        let desc = unsafe { old.GetDesc() };
+        let Some(count) = single_plane_subresources(&desc) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
             refused += 1;
             COMPACTED[3].fetch_add(1, Relaxed);
+            newly_refused.push(Arc::as_ptr(&g.hosted) as usize);
             continue;
         };
+        if bytes.saturating_add(size) > COMPACT_MOST_BYTES && !placed.is_empty() {
+            drop(texture);
+            newly_refused.push(Arc::as_ptr(&g.hosted) as usize);
+            continue;
+        }
         let new = g.hosted.moved(texture, size);
+        bytes = bytes.saturating_add(size);
+        placed.push(PlacedMove {
+            old: g.hosted,
+            new,
+            name: g.name,
+            handles: g.handles,
+            subresources: count,
+            size,
+        });
+    }
+    if !newly_refused.is_empty() {
+        let mut guard = COMPACT_REFUSALS.lock().unwrap_or_else(|e| e.into_inner());
+        let rf = guard.get_or_insert_with(Refusals::default);
+        for key in newly_refused {
+            rf.record(key, frame);
+        }
+    }
+    placed
+}
+
+fn publish_ready(placed: Vec<PlacedMove>) -> Vec<Arc<Hosted>> {
+    let mut stale = Vec::new();
+    let Ok(mut guard) = MIPS.try_lock() else {
+        return placed.into_iter().map(|p| p.new).collect();
+    };
+    let Some(m) = guard.as_mut() else {
+        return placed.into_iter().map(|p| p.new).collect();
+    };
+    let (mut moved, mut bytes) = (0u64, 0u64);
+    for p in placed {
+        let still_ok = p.handles.iter().all(|&handle| {
+            record_in(&mut m.slots, handle).ok().is_some_and(|r| {
+                r.changes.is_empty()
+                    && r.shown_name == p.name
+                    && r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &p.old))
+                    && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+            })
+        }) && match p.name {
+            Some(name) => m
+                .store
+                .by_name
+                .get(&name)
+                .is_some_and(|s| Arc::ptr_eq(&s.hosted, &p.old) && s.users as usize == p.handles.len()),
+            None => p.handles.len() == 1,
+        };
+        if !still_ok {
+            stale.push(p.new);
+            continue;
+        }
         let mut ops = vec![Op::Copy {
-            from: g.hosted.clone(),
-            into: new.clone(),
-            subresources: (0..count).map(|i| (i, i)).collect(),
+            from: p.old.clone(),
+            into: p.new.clone(),
+            subresources: (0..p.subresources).map(|i| (i, i)).collect(),
         }];
-        for &handle in &g.handles {
+        for &handle in &p.handles {
             let Ok(r) = record_in(&mut m.slots, handle) else { continue };
             let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
-            r.shown = Some((first, shape, new.clone()));
+            exchange(handle, r, first, shape.clone(), p.new.clone(), std::mem::take(&mut ops));
+            r.shown = Some((first, shape, p.new.clone()));
         }
-        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &g.hosted)
+        if let Some(s) = p.name.and_then(|name| m.store.by_name.get_mut(&name))
+            && Arc::ptr_eq(&s.hosted, &p.old)
         {
-            s.hosted = new;
+            s.hosted = p.new;
         }
         moved += 1;
-        bytes += size;
+        bytes = bytes.saturating_add(p.size);
     }
-    COMPACTED[0].fetch_add(moved as u64, Relaxed);
+    COMPACTED[0].fetch_add(moved, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    stale
 }
 
 /// Since start: `[textures_moved, bytes_moved, kept_dropped_from_sparse, moves_refused]`.
@@ -3226,6 +3605,10 @@ struct Loading {
     /// The layer's resource objects at the handle that live
     /// (`crate::resource` `at_handle`).
     objects: u32,
+    /// Whether a resource object was ever created at this handle (`LARP_RAMP_KEEP` / `LARP_VIEW_KEEP`).
+    had_object: bool,
+    /// Optional detiled colour-ramp level 0 image (`LARP_RAMP_KEEP`).
+    ramp: Option<crate::rampkeep::Ramp>,
     /// Original bytes, including tile padding that no GPU readback can supply.
     /// Discarded when a resource object can start changing the texture.
     row_prefix: Option<Arc<[u8]>>,
@@ -3309,6 +3692,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             field: false,
             told: false,
             objects: 0,
+            had_object: false,
+            ramp: None,
             row_prefix,
             cpu_level0: None,
             unsent: None,
@@ -3399,6 +3784,75 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
 /// Whether `handle` is a loaded handle that lives.
 pub fn is_loaded(handle: u64) -> bool {
     with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.is_some()))
+}
+
+/// `LARP_RAMP_KEEP` ([`rampkeep`]): level 0 of loaded handle `handle` as a
+/// plain image for the colour ramp, from `placed` (the whole placement, read
+/// right after [`hand_out_loaded`], before any resource object can be asked
+/// for); `format` is the title's format byte. Another format is only noted.
+pub fn keep_ramp(handle: u64, format: u8, placed: &[u8]) {
+    keep_ramp_in(crate::rampkeep::mode(), handle, format, placed);
+}
+
+/// [`keep_ramp`] with the switch at `mode`.
+pub fn keep_ramp_in(mode: u8, handle: u64, format: u8, placed: &[u8]) {
+    use crate::rampkeep::{Ev, Kept, Not, Ramp};
+    if mode == crate::rampkeep::OFF {
+        return;
+    }
+    let (ramp, kept) = if format != crate::rampkeep::FORMAT {
+        (Ramp::OtherFormat, None)
+    } else {
+        let began = std::time::Instant::now();
+        let key = with_mips(|m| record(m, handle).ok().map(|r| r.key));
+        let shape = key.and_then(|key| crate::texevents::handle_shape(&key, 0));
+        let image = shape
+            .ok_or(Not::Shape)
+            .and_then(|s| crate::rampkeep::level0(s.layout(), placed));
+        let image = match image {
+            Ok(image) => image,
+            Err(Not::Large) => return crate::rampkeep::count(Ev::Large, 1),
+            Err(Not::Shape) => return crate::rampkeep::count(Ev::Shape, 1),
+        };
+        crate::rampkeep::count(Ev::DetileUs, began.elapsed().as_micros() as u64);
+        let len = image.bytes.len();
+        let Some(kept) = Kept::new(image) else {
+            return crate::rampkeep::count(Ev::OverMost, 1);
+        };
+        (Ramp::Image(kept), Some(len))
+    };
+    let set = with_mips(|m| {
+        let Ok(r) = record(m, handle) else { return false };
+        let Some(l) = r.loaded.as_mut().filter(|l| !l.had_object) else { return false };
+        l.ramp = Some(ramp);
+        true
+    });
+    if set && let Some(len) = kept {
+        crate::rampkeep::count(crate::rampkeep::class(len), 1);
+        crate::rampkeep::count(Ev::KeptBytes, len as u64);
+    }
+}
+
+/// What [`keep_ramp`] has for loaded handle `handle`.
+pub fn kept_ramp(handle: u64) -> crate::rampkeep::Answer {
+    use crate::rampkeep::{Answer, Ramp};
+    with_mips(|m| {
+        match record(m, handle)
+            .ok()
+            .and_then(|r| r.loaded.as_ref())
+            .and_then(|l| l.ramp.as_ref())
+        {
+            None => Answer::Nothing,
+            Some(Ramp::OtherFormat) => Answer::OtherFormat,
+            Some(Ramp::Image(k)) => Answer::Image(k.image()),
+        }
+    })
+}
+
+/// Whether a resource object was ever made at loaded handle `handle` (its
+/// kept level-0 bytes are then not valid any more).
+pub fn had_object(handle: u64) -> bool {
+    with_mips(|m| record(m, handle).is_ok_and(|r| r.loaded.as_ref().is_some_and(|l| l.had_object)))
 }
 
 /// Whether the texture's memory field names loaded handle `handle`: true
@@ -3498,6 +3952,11 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
         };
         if let Some(l) = r.loaded.as_mut() {
             l.objects += 1;
+            l.had_object = true;
+            if matches!(l.ramp, Some(crate::rampkeep::Ramp::Image(_))) {
+                l.ramp = None;
+                crate::rampkeep::count(crate::rampkeep::Ev::DroppedObject, 1);
+            }
         }
         hosted.mark_urgent();
         HAS_URGENT_OPS.store(true, Ordering::Release);
@@ -4284,9 +4743,131 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
+/// `RAVANA_LEVEL_PACE` (`46-ravana db8b66a5`): frame-interval-driven level
+/// streaming job scaler. Smoothly steps down background mip-job concurrency
+/// in quarters (`4` -> `3` -> `2` -> `1`) when frame intervals rise past
+/// `22 ms`, and recovers back toward `4` when frame intervals stay fast
+/// (`<= 14 ms`). Default ON; disable with `RAVANA_LEVEL_PACE=0`.
+pub mod level_pace {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    /// Full pace: 4/4 quarters (100% of title job allowance).
+    pub const FULL: u32 = 4;
+    /// Slowest pace: 1/4 quarter (25%, always >= 1 job when `count > 0`).
+    pub const MIN: u32 = 1;
+
+    const SLOW_FRAME: Duration = Duration::from_millis(22);
+    const FAST_FRAME: Duration = Duration::from_millis(14);
+    const STEP_DOWN_COOLDOWN: Duration = Duration::from_millis(250);
+    const STEP_UP_HOLD: Duration = Duration::from_millis(1500);
+
+    static QUARTERS: AtomicU32 = AtomicU32::new(FULL);
+    static LAST_STEP_MS: AtomicU64 = AtomicU64::new(0);
+    static FAST_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+
+    fn parse_enabled(raw: Option<&str>) -> bool {
+        !matches!(
+            raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+            Some("0" | "false" | "off" | "no")
+        )
+    }
+
+    pub fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = parse_enabled(std::env::var("RAVANA_LEVEL_PACE").ok().as_deref());
+            if !on {
+                tracing::info!("mips level_pace: off (RAVANA_LEVEL_PACE=0)");
+            }
+            on
+        })
+    }
+
+    /// Initializes the monotonic origin for [`frame`].
+    pub fn start() {
+        let _ = ORIGIN.get_or_init(Instant::now);
+    }
+
+    /// Current pacing multiplier in quarters (`1..=4`).
+    #[inline]
+    pub fn quarters() -> u32 {
+        if !enabled() {
+            return FULL;
+        }
+        QUARTERS.load(Relaxed).clamp(MIN, FULL)
+    }
+
+    /// Pure state transition for [`frame`], testable without globals.
+    pub(crate) fn step(
+        quarters: u32,
+        now_ms: u64,
+        last_step_ms: u64,
+        fast_since_ms: u64,
+        interval: Duration,
+    ) -> (u32, u64, u64) {
+        let q = quarters.clamp(MIN, FULL);
+        if interval >= SLOW_FRAME {
+            if q > MIN && now_ms.saturating_sub(last_step_ms) >= STEP_DOWN_COOLDOWN.as_millis() as u64 {
+                (q - 1, now_ms, 0)
+            } else {
+                (q, last_step_ms, 0)
+            }
+        } else if interval <= FAST_FRAME {
+            if q >= FULL {
+                (FULL, last_step_ms, 0)
+            } else if fast_since_ms == 0 {
+                (q, last_step_ms, now_ms.max(1))
+            } else if now_ms.saturating_sub(fast_since_ms) >= STEP_UP_HOLD.as_millis() as u64 {
+                (q + 1, now_ms, 0)
+            } else {
+                (q, last_step_ms, fast_since_ms)
+            }
+        } else {
+            // Neutral band (14 ms .. 22 ms): hold current pace and reset recovery timer.
+            (q, last_step_ms, 0)
+        }
+    }
+
+    /// Records a presented frame timestamp and interval to update [`quarters`].
+    pub fn frame(at: Instant, interval: Duration) {
+        if !enabled() {
+            return;
+        }
+        let origin = *ORIGIN.get_or_init(|| at);
+        let now_ms = at.saturating_duration_since(origin).as_millis() as u64;
+        let q = QUARTERS.load(Relaxed);
+        let last_step = LAST_STEP_MS.load(Relaxed);
+        let fast_since = FAST_SINCE_MS.load(Relaxed);
+        let (next_q, next_step, next_fast) = step(q, now_ms, last_step, fast_since, interval);
+        QUARTERS.store(next_q, Relaxed);
+        LAST_STEP_MS.store(next_step, Relaxed);
+        FAST_SINCE_MS.store(next_fast, Relaxed);
+    }
+
+    /// Scales a mip-job batch `count` by `quarters / 4`, keeping at least 1 when `count > 0`.
+    #[inline]
+    pub fn scaled(count: usize, quarters: u32) -> usize {
+        if count == 0 {
+            return 0;
+        }
+        let q = quarters.clamp(MIN, FULL) as usize;
+        ((count * q).div_ceil(FULL as usize)).max(1)
+    }
+
+    /// Scales `count` using the active [`quarters`] pace.
+    #[inline]
+    pub fn scaled_now(count: usize) -> usize {
+        scaled(count, quarters())
+    }
+}
+
 #[cfg(test)]
 mod paced_tests {
-    use super::{MIPS_BACKLOG_CEILING, choose_paced_cut};
+    use super::{MIPS_BACKLOG_CEILING, choose_paced_cut, leave_slice_budget, level_pace};
+    use std::time::Duration;
 
     #[test]
     fn choose_paced_cut_aligns_shows_respects_frame_budget_and_bypasses_loaded() {
@@ -4312,5 +4893,60 @@ mod paced_tests {
             choose_paced_cut(MIPS_BACKLOG_CEILING + 300, |i| i % 2 == 1, 0, 512, 256, 512),
             300
         );
+    }
+
+    #[test]
+    fn ravana_level_pace_and_leave_slices_step_cleanly() {
+        assert_eq!(leave_slice_budget(false, false), Duration::from_millis(1));
+        assert_eq!(leave_slice_budget(true, false), Duration::from_millis(1));
+        assert_eq!(leave_slice_budget(false, true), Duration::from_millis(2));
+        assert_eq!(leave_slice_budget(true, true), Duration::from_millis(4));
+
+        // Level pace steps down on slow frames after 250ms cooldown, recovers after 1500ms of fast frames.
+        let (q, step, fast) = level_pace::step(4, 300, 0, 0, Duration::from_millis(25));
+        assert_eq!((q, step, fast), (3, 300, 0));
+        // Cooldown prevents instant double drop.
+        let (q, step, fast) = level_pace::step(q, 400, step, fast, Duration::from_millis(30));
+        assert_eq!((q, step, fast), (3, 300, 0));
+        // After cooldown, steps down again to 2.
+        let (q, step, fast) = level_pace::step(q, 600, step, fast, Duration::from_millis(30));
+        assert_eq!((q, step, fast), (2, 600, 0));
+        // Fast frame starts recovery timer, holds until 1500ms elapsed.
+        let (q, step, fast) = level_pace::step(q, 1000, step, fast, Duration::from_millis(10));
+        assert_eq!((q, fast), (2, 1000));
+        let (q, _, _) = level_pace::step(q, 2600, step, fast, Duration::from_millis(10));
+        assert_eq!(q, 3);
+        // Scaling always returns >= 1 for positive counts.
+        assert_eq!(level_pace::scaled(0, 1), 0);
+        assert_eq!(level_pace::scaled(1, 1), 1);
+        assert_eq!(level_pace::scaled(8, 2), 4);
+        assert_eq!(level_pace::scaled(8, 4), 8);
+    }
+
+    #[test]
+    fn footprint_tls_cache_inserts_and_evicts_round_robin() {
+        use super::{FOOTPRINT_TLS_SLOTS, FootprintCache, FootprintKey};
+        use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+        let mut cache = FootprintCache::new();
+        let mk = |w: u64| FootprintKey {
+            dimension: 3,
+            width: w,
+            height: 64,
+            depth_or_array: 1,
+            mip_levels: 1,
+            format: 71,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+            sub: 0,
+        };
+        for i in 0..(FOOTPRINT_TLS_SLOTS as u64 + 4) {
+            cache.put(mk(i), (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 16, 256, i + 1));
+        }
+        assert_eq!(cache.entries.len(), FOOTPRINT_TLS_SLOTS);
+        assert!(cache.get(mk(0)).is_none(), "oldest slot overwritten round-robin");
+        assert_eq!(cache.get(mk(FOOTPRINT_TLS_SLOTS as u64 + 3)).map(|v| v.3), Some(FOOTPRINT_TLS_SLOTS as u64 + 4));
     }
 }
