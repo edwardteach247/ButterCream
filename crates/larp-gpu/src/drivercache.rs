@@ -34,10 +34,10 @@ use std::time::{Duration, Instant};
 const DEFAULT_EVERY: u64 = 60;
 /// Looks after which a view found new is said to be mapped late.
 const LOOKS: u32 = 5;
-/// 4 MiB per `VirtualUnlock` chunk (was 64 MiB): cuts Windows `WorkingSetMutex`
-/// / `AddressCreationLock` hold duration ~16x so page faults (`Handler`),
-/// `vm_split`/`vm_map`, and `CreateHeap` never stall 65-144 ms mid-gameplay.
-const PIECE: usize = 4 << 20;
+/// 1 MiB per `VirtualUnlock` chunk (was 4 MiB / 64 MiB): bounds single-call
+/// Windows `WorkingSetMutex` / `AddressCreationLock` holds so `Red`-band trims
+/// respect 20–50 ms time budgets instead of stalling gameplay.
+const PIECE: usize = 1 << 20;
 /// Skip trimming tiny mapped driver-cache views (< 32 MiB) so periodic scans
 /// do not acquire Windows' `WorkingSetMutex` (`VirtualUnlock`) for ~0 MB gain.
 const MIN_VIEW_BYTES: usize = 32 << 20;
@@ -236,15 +236,12 @@ fn run_probe_bounded() -> &'static str {
     }
 }
 
-/// Startup NVIDIA DXCache warm-map (`01-vodka a40d8cf`): if cold pipeline
-/// compilation actually occurred (`blobs::MADE > 0`, or explicit `LARP_DXCACHE_WARM=1`)
-/// and no `>= 1 GiB` `DXCache\*.nvph` mapping exists yet on native Windows NVIDIA,
-/// compiles a unique never-dispatched probe PSO (bounded 15 s) so the driver maps its
-/// cache now instead of freezing mid-gameplay, then lets [`drivercache`] trim newly
-/// mapped views out of the working set without starving `WorkingSetMutex`.
-/// When all boot pipelines loaded warm from `ID3D12PipelineLibrary1` (`MADE == 0`),
-/// forcing a dummy compile would gratuitously map multi-GiB `*.nvph` into RAM (+3-4 GB)
-/// and contend on `WorkingSetMutex` for zero benefit (`auto` skips it cleanly).
+/// Startup NVIDIA DXCache warm-map (`01-vodka a40d8cf`): if no `>= 1 GiB`
+/// `DXCache\*.nvph` mapping exists yet on native Windows NVIDIA (`needs_probe`),
+/// compiles a unique never-dispatched probe PSO (bounded 15 s) so the driver maps
+/// its cache once at startup instead of freezing mid-gameplay for 4–9s on the
+/// first uncached PSO, then trims newly mapped views with a 2 ms yield budget so
+/// `WorkingSetMutex` never stalls gameplay. Skippable via `LARP_DXCACHE_WARM=0`.
 pub(crate) fn warm_at_startup() {
     if crate::host::on_wine() || !crate::host::host().is_some_and(|h| h.is_nvidia()) {
         return;
@@ -252,13 +249,10 @@ pub(crate) fn warm_at_startup() {
     let env_warm = std::env::var("LARP_DXCACHE_WARM").ok();
     let mode = env_warm.as_deref().map(str::trim);
     if matches!(mode, Some("0" | "off" | "false" | "no")) {
+        tracing::info!("driver shader cache: startup warm-map disabled (LARP_DXCACHE_WARM=0)");
         return;
     }
     let force_on = matches!(mode, Some("1" | "on" | "true" | "yes"));
-    if !force_on && crate::pipeline::blobs::MADE.load(Ordering::Relaxed) == 0 {
-        tracing::info!("driver shader cache: startup warm-map skipped (all boot pipelines warm in ID3D12PipelineLibrary1)");
-        return;
-    }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         // Keep background VAS scans + shader cache probe below render/encode threads.
@@ -271,7 +265,7 @@ pub(crate) fn warm_at_startup() {
         }
         let started = Instant::now();
         let mut views = find_full();
-        let forced = needs_probe(&views);
+        let forced = force_on || needs_probe(&views);
         let status = if forced {
             let s = run_probe_bounded();
             views = find_full();

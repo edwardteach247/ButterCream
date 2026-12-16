@@ -590,12 +590,16 @@ try {
 
             $lbl1440 = "$safeSlug-$Tag-1440p"
             $t1 = (Get-Date).ToUniversalTime()
-            $benchArgs2 = @{ Tour = "explosion"; Profile = "release"; Mode = "1440p"; Cycle = $Cycle; Label = $lbl1440; OutRoot = $BenchOutRoot; CaptureWorld = $true }
+            $benchArgs2 = @{ Tour = "explosion"; Profile = "release"; Mode = "1440p"; Cycle = $Cycle; Label = $lbl1440; OutRoot = $BenchOutRoot }
             if ($resolvedBase1440p) { $benchArgs2.BaselineDir = $resolvedBase1440p }
             & $benchScript @benchArgs2
             if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p Tour-Explosion failed (exit $LASTEXITCODE)." }
             $after1440 = Find-NewestRunAfter $BenchOutRoot $lbl1440 $t1
             if ($after1440) { $recordedRuns += [PSCustomObject]@{ Mode = "1440p"; AfterDir = $after1440; BaseDir = $resolvedBase1440p } }
+
+            $lblVis = "$safeSlug-$Tag-1440p-visual"
+            & $benchScript -Tour smoke -Profile release -Mode 1440p -Cycle $Cycle -Label $lblVis -OutRoot $BenchOutRoot -CaptureWorld
+            if ($LASTEXITCODE -ne 0) { throw "Tier 3 1440p visual smoke failed (exit $LASTEXITCODE)." }
         } else {
             $secMode = if ($PrimaryMode -eq "1440p") { "maxfps" } else { "1440p" }
             $primaryBase = if ($PrimaryMode -eq "1440p") { $resolvedBase1440p } else { $resolvedBaseMaxFps }
