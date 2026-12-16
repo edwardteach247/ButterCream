@@ -73,6 +73,16 @@ pub(crate) struct Shader {
     lists: OnceLock<Option<Translated>>,
     /// Unpromoted (`lean`) quad-mask pixel variant (`Whiskey` `host_shader_quad_unpromoted`).
     quad_lean: OnceLock<Option<Translated>>,
+    /// Unpacked (`hpairs::Level::Off`) translation for replaced-partner / non-triangle stages (`26-mandy`).
+    unpacked: OnceLock<Option<Translated>>,
+    /// Unpacked quad-mask pixel variant (`26-mandy`).
+    quad_unpacked: OnceLock<Option<Translated>>,
+    /// Unpacked lean (`with_lists`) translation (`26-mandy`).
+    lists_unpacked: OnceLock<Option<Translated>>,
+    /// Unpacked lean quad-mask pixel variant (`26-mandy`).
+    quad_lean_unpacked: OnceLock<Option<Translated>>,
+    /// Cached `hpairs::program_packs_outputs` result for vertex/mesh stages.
+    packs_outputs: OnceLock<bool>,
     /// Part of the title's culling chain, by its program's name (`crate::cullfirst`).
     pub(crate) cull: bool,
     /// One of the title's final scene-composite pixel shaders (`crate::postfx`).
@@ -122,11 +132,25 @@ impl Shader {
     /// Per-shader translation rules + active replacement identity for `warm-manifest-v2.bin`.
     pub(crate) fn rules_hash(&self) -> [u8; 32] {
         *self.rules_hash.get_or_init(|| {
+            let _ = crate::hdr::hdr_enabled();
             let mut h = blake3::Hasher::new();
             let container = self.container.get(crate::memman::Kind::Container);
             h.update(&larp_shader::emit::rules_for(&container));
             h.update(&crate::shader_replace::entry_identity(&self.hash, self.stage));
             *h.finalize().as_bytes()
+        })
+    }
+
+    /// Whether this vertex/mesh shader exports packed 16-bit pairs under the active `LARP_HALF_PAIRS` level.
+    pub(crate) fn packs_outputs(&self) -> bool {
+        if !matches!(self.stage, "vertex" | "mesh")
+            || larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::Off
+        {
+            return false;
+        }
+        *self.packs_outputs.get_or_init(|| {
+            let container = self.container.get(crate::memman::Kind::Container);
+            !container.is_empty() && larp_shader::emit::hpairs::program_packs_outputs(&container)
         })
     }
 }
@@ -237,6 +261,15 @@ pub(crate) fn evict_disk_backed() {
                 n_dxil += 1;
             }
         }
+        for extra in [&shader.unpacked, &shader.quad_unpacked, &shader.lists_unpacked, &shader.quad_lean_unpacked] {
+            if let Some(Some(t)) = extra.get() {
+                let n = t.dxil.evict_disk_backed();
+                if n > 0 {
+                    freed_dxil += n;
+                    n_dxil += 1;
+                }
+            }
+        }
     }
     if freed_containers + freed_dxil > 0 {
         tracing::info!(
@@ -293,6 +326,11 @@ fn shader_hashed_backed(
                 quad: OnceLock::new(),
                 lists: OnceLock::new(),
                 quad_lean: OnceLock::new(),
+                unpacked: OnceLock::new(),
+                quad_unpacked: OnceLock::new(),
+                lists_unpacked: OnceLock::new(),
+                quad_lean_unpacked: OnceLock::new(),
+                packs_outputs: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
                 composite,
                 taa2: stage == "compute" && crate::gametaa::is_resolve(bytes),
@@ -328,14 +366,75 @@ pub(crate) struct Translated {
     /// Only standalone mesh translations exceeding the 32 KiB D3D12 mesh output budget
     /// (`37-legend fc9bb4c`, `W8D-5`).
     pub(crate) link_mesh: bool,
+    /// Direct BLAKE3-verified disk-cache DXIL reload metadata (`12-funk-larp e0e770e3`, `W9C-7`).
+    reload: Option<Reload>,
+    /// Optional DXIL store provenance when `LARP_STORE_PROVENANCE=1` (`57-larp-more-better`).
+    #[allow(dead_code)]
+    pub(crate) store_provenance: Option<larp_shader::StoreProvenance>,
     /// Cached binding plan, computed once on demand when a host pipeline is actually kept.
     plan: OnceLock<Arc<host::Plan>>,
+}
+
+/// Verified shed-DXIL reload entry (`12-funk-larp e0e770e3`, `W9C-7`): reads only the
+/// cached DXIL bytes on disk and accepts them only when length and BLAKE3 digest match.
+#[derive(Clone)]
+struct Reload {
+    path: Arc<std::path::Path>,
+    len: usize,
+    digest: [u8; 32],
+}
+
+impl Reload {
+    fn of(path: Arc<std::path::Path>, dxil: &[u8]) -> Self {
+        Self { path, len: dxil.len(), digest: *blake3::hash(dxil).as_bytes() }
+    }
+
+    fn matches(&self, dxil: &[u8]) -> bool {
+        dxil.len() == self.len && blake3::hash(dxil).as_bytes() == &self.digest
+    }
+}
+
+/// Single-flight map coalescing concurrent shed-DXIL reloads of the same translation.
+type ReloadSlot = Arc<OnceLock<Option<Arc<[u8]>>>>;
+static RELOADS: Mutex<Option<HashMap<usize, ReloadSlot>>> = Mutex::new(None);
+
+fn coalesced_reload(key: usize, load: impl FnOnce() -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
+    let slot = {
+        let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(reloads.get_or_insert_with(HashMap::new).entry(key).or_default())
+    };
+    let bytes = slot.get_or_init(load).clone();
+    let mut reloads = RELOADS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = reloads.as_mut()
+        && map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &slot))
+    {
+        map.remove(&key);
+    }
+    bytes
 }
 
 impl Translated {
     #[inline]
     pub(crate) fn dxil(&self) -> crate::memman::Code<'_> {
         self.dxil.get(crate::memman::Kind::Dxil)
+    }
+
+    /// Single-flight BLAKE3-verified direct DXIL reload from the shader cache entry
+    /// when resident bytes were evicted (`12-funk-larp e0e770e3`, `W9C-7`).
+    #[allow(dead_code)]
+    pub(crate) fn reload_verified_dxil(&self) -> Option<Arc<[u8]>> {
+        if let Some(reload) = &self.reload {
+            let key = std::ptr::from_ref(self) as usize;
+            let loaded = coalesced_reload(key, || {
+                let bytes = crate::shader_cache::reload_dxil_at(&reload.path)?;
+                reload.matches(&bytes).then(|| Arc::<[u8]>::from(bytes))
+            });
+            if loaded.is_some() {
+                return loaded;
+            }
+        }
+        let code = self.dxil();
+        (!code.is_empty()).then(|| Arc::<[u8]>::from(&*code))
     }
 
     #[inline]
@@ -353,12 +452,62 @@ impl Translated {
     }
 
     fn seal_dxil(&mut self, cache_path: Option<std::path::PathBuf>) {
-        let backing = cache_path.map(|p| (Arc::from(p.into_boxed_path()), crate::shader_cache::DXIL_OFFSET));
+        let path_arc: Option<Arc<std::path::Path>> = cache_path.map(|p| Arc::from(p.into_boxed_path()));
+        self.reload = path_arc.as_ref().map(|p| Reload::of(Arc::clone(p), &self.host.dxil));
+        let backing = path_arc.map(|p| (p, crate::shader_cache::DXIL_OFFSET));
         self.dxil = crate::memman::Spillable::disk_backed(std::mem::take(&mut self.host.dxil), None, backing);
     }
 }
 
 impl Shader {
+    /// A/B shader variant (`42-yotikz 3785751`, `W8E-2`): substitutes `shader-ab/<hash>.<stage>.dxil`
+    /// while preserving the translation's host binding interface, named `<hash>~b`.
+    fn ab_of(&self) -> Option<Arc<Shader>> {
+        let code = crate::host::shader_ab::code(&self.hash, self.stage)?;
+        let t = self.translated()?;
+        if t.replaced {
+            return None;
+        }
+        let mut host = t.host.clone();
+        host.dxil = Vec::new();
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            host,
+            dxil: crate::memman::Spillable::new(code.to_vec()),
+            used: t.used.clone(),
+            stores: t.stores,
+            stores_by_address: t.stores_by_address,
+            stores_images: t.stores_images,
+            threads: t.threads,
+            replaced: false,
+            link_mesh: false,
+            reload: None,
+            store_provenance: None,
+            plan: OnceLock::new(),
+        }));
+        Some(Arc::new(Shader {
+            stage: self.stage,
+            hash: format!("{}{}", self.hash, crate::host::shader_ab::B_SUFFIX),
+            container: crate::memman::Spillable::empty(),
+            translated,
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+            lists: OnceLock::new(),
+            quad_lean: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+            lists_unpacked: OnceLock::new(),
+            quad_lean_unpacked: OnceLock::new(),
+            packs_outputs: OnceLock::new(),
+            cull: self.cull,
+            composite: self.composite,
+            taa2: self.taa2,
+            gloss: None,
+            ambient: self.ambient,
+            rules_hash: OnceLock::new(),
+            counted: false,
+        }))
+    }
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -375,10 +524,14 @@ impl Shader {
                 if spec_report {
                     let _ = larp_shader::emit::flag_gates_lowered();
                 }
-                let mut done = translate(&container, false, force_space0, with_lists).map(|(t, path)| {
-                    dxil_cache_path = path;
-                    t
-                });
+                let parsed = parse_native_programs(&container);
+                let mut done = match &parsed {
+                    Ok(programs) => translate_with_programs(&container, programs, false, force_space0, with_lists, false).map(|(t, path)| {
+                        dxil_cache_path = path;
+                        t
+                    }),
+                    Err(e) => Err(e.clone()),
+                };
                 if spec_report {
                     let gates = larp_shader::emit::flag_gates_lowered();
                     if let Ok(t) = &done {
@@ -387,10 +540,12 @@ impl Shader {
                 }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
-                // from the console layout (`shader_replace::without_translation`).
+                // from the console layout (`shader_replace::without_translation`), reusing the
+                // single container parse above (`12-funk-larp e0e770e3`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&container, &self.hash, self.stage)
+                    && let Ok(programs) = parsed
+                    && let Some(t) = untranslated_from_programs(programs, &self.hash, self.stage)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -513,30 +668,58 @@ impl Shader {
         )
     }
 
+    // Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
-    /// (`larp_shader::emit::translate_quad_masked`). None for other stages, for
-    /// a program that does not translate, and for one whose code is a
-    /// replacement's (a replacement has no variant): its draws with a quad
-    /// sample mask are drawn whole. Each is said once.
+    /// (`larp_shader::emit::translate_quad_masked`), or for a replaced pixel
+    /// program, its `.quad.dxil` variant (`shader_replace::quad_variant`, `W9B-6`).
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
         timed(
             &self.quad,
             || {
-                if self.stage != "pixel" || self.translated()?.replaced {
-                    if self.stage == "pixel" {
-                        tracing::warn!(
-                            hash = %self.hash,
-                            "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                             mask are drawn whole"
-                        );
-                    }
+                if self.stage != "pixel" {
                     return None;
+                }
+                let base = self.translated()?;
+                if base.replaced {
+                    match crate::shader_replace::quad_variant(&self.hash, self.stage, &base.host) {
+                        Ok(host) => {
+                            let mut t = Translated {
+                                host,
+                                dxil: crate::memman::Spillable::empty(),
+                                used: base.used.clone(),
+                                stores: base.stores,
+                                stores_by_address: base.stores_by_address,
+                                stores_images: base.stores_images,
+                                threads: base.threads,
+                                replaced: true,
+                                link_mesh: false,
+                                reload: None,
+                                store_provenance: None,
+                                plan: OnceLock::new(),
+                            };
+                            t.seal_dxil(None);
+                            tracing::debug!(
+                                hash = %self.hash,
+                                "quad mask variant: using replaced pixel program's .quad.dxil variant"
+                            );
+                            return Some(t);
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                hash = %self.hash,
+                                reason = %e,
+                                "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                                 mask are drawn whole"
+                            );
+                            return None;
+                        }
+                    }
                 }
                 let container = self.container.get(crate::memman::Kind::Container);
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&container, true, false, false);
+                let done = translate(&container, true, false, false, false);
                 drop(zone);
                 match done {
                     Ok((mut t, path)) => {
@@ -575,7 +758,7 @@ impl Shader {
                 return None;
             }
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&container, false, false, false);
+            let done = translate(&container, false, false, false, false);
             drop(zone);
             match done {
                 Ok((mut t, path)) => {
@@ -604,7 +787,7 @@ impl Shader {
                 return None;
             }
             let zone = larp_tracy::zone!("shader translation (lists lean)", "{} {}", self.stage, self.hash);
-            let done = translate(&container, false, false, true);
+            let done = translate(&container, false, false, true, false);
             drop(zone);
             match done {
                 Ok((mut t, path)) => {
@@ -627,15 +810,35 @@ impl Shader {
     /// Unpromoted (`lean`) quad-mask pixel variant (`Whiskey` `host_shader_quad_unpromoted`).
     pub(crate) fn quad_unpromoted_translated(&self) -> Option<&Translated> {
         timed(&self.quad_lean, || {
-            if self.stage != "pixel" || self.translated()?.replaced {
+            if self.stage != "pixel" {
                 return None;
+            }
+            let base = self.translated()?;
+            if base.replaced {
+                let host = crate::shader_replace::quad_variant(&self.hash, self.stage, &base.host).ok()?;
+                let mut t = Translated {
+                    host,
+                    dxil: crate::memman::Spillable::empty(),
+                    used: base.used.clone(),
+                    stores: base.stores,
+                    stores_by_address: base.stores_by_address,
+                    stores_images: base.stores_images,
+                    threads: base.threads,
+                    replaced: true,
+                    link_mesh: false,
+                    reload: None,
+                    store_provenance: None,
+                    plan: OnceLock::new(),
+                };
+                t.seal_dxil(None);
+                return Some(t);
             }
             let container = self.container.get(crate::memman::Kind::Container);
             if container.is_empty() {
                 return None;
             }
             let zone = larp_tracy::zone!("shader translation (quad mask lean)", "{}", self.hash);
-            let done = translate(&container, true, false, true);
+            let done = translate(&container, true, false, true, false);
             drop(zone);
             match done {
                 Ok((mut t, path)) => {
@@ -647,6 +850,124 @@ impl Shader {
                         hash = %self.hash,
                         error = %e,
                         "quad mask variant (lean): does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Unpacked (`hpairs::Level::Off`) translation for stages paired with a replaced partner
+    /// or non-triangle topology (`26-mandy 3b20bede0`).
+    pub(crate) fn unpacked_translated(&self) -> Option<&Translated> {
+        timed(&self.unpacked, || {
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (unpacked)", "{} {}", self.stage, self.hash);
+            let force_space0 = crate::shader_replace::binds_space0_sampler(&self.hash, self.stage);
+            let done = translate(&container, false, force_space0, false, true);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: unpacked form does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Unpacked (`hpairs::Level::Off`) quad-mask pixel variant (`26-mandy 3b20bede0`).
+    pub(crate) fn quad_unpacked_translated(&self) -> Option<&Translated> {
+        timed(&self.quad_unpacked, || {
+            if self.stage != "pixel" {
+                return None;
+            }
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (quad mask unpacked)", "{}", self.hash);
+            let done = translate(&container, true, false, false, true);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant (unpacked): does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Unpacked (`hpairs::Level::Off`) lean (`with_lists`) translation.
+    pub(crate) fn lists_unpacked_translated(&self) -> Option<&Translated> {
+        timed(&self.lists_unpacked, || {
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (lists unpacked)", "{} {}", self.stage, self.hash);
+            let done = translate(&container, false, false, true, true);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "shader: lean unpacked form does not translate"
+                    );
+                    None
+                }
+            }
+        })
+    }
+
+    /// Unpacked (`hpairs::Level::Off`) lean quad-mask pixel variant.
+    pub(crate) fn quad_unpromoted_unpacked_translated(&self) -> Option<&Translated> {
+        timed(&self.quad_lean_unpacked, || {
+            if self.stage != "pixel" {
+                return None;
+            }
+            let container = self.container.get(crate::memman::Kind::Container);
+            if container.is_empty() {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (quad mask lean unpacked)", "{}", self.hash);
+            let done = translate(&container, true, false, true, true);
+            drop(zone);
+            match done {
+                Ok((mut t, path)) => {
+                    t.seal_dxil(path);
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        hash = %self.hash,
+                        error = %e,
+                        "quad mask variant (lean unpacked): does not translate"
                     );
                     None
                 }
@@ -724,6 +1045,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         threads: None,
         replaced: false,
         link_mesh: false,
+        reload: None,
+        store_provenance: None,
         plan: OnceLock::new(),
     }));
     Some(Arc::new(Shader {
@@ -736,6 +1059,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         quad: OnceLock::new(),
         lists: OnceLock::new(),
         quad_lean: OnceLock::new(),
+        unpacked: OnceLock::new(),
+        quad_unpacked: OnceLock::new(),
+        lists_unpacked: OnceLock::new(),
+        quad_lean_unpacked: OnceLock::new(),
+        packs_outputs: OnceLock::new(),
         cull: first.cull,
         composite: first.composite,
         taa2: false,
@@ -746,17 +1074,30 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     }))
 }
 
+/// Parses the console container once into its native programs (`12-funk-larp e0e770e3`).
+fn parse_native_programs(container: &[u8]) -> Result<Vec<larp_shader::NativeProgram>, String> {
+    use larp_shader::{Container, FourCC};
+    let c = Container::parse(container).map_err(|e| e.to_string())?;
+    match c.part(FourCC::DXIL) {
+        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string()),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
-/// and the console resources its code reads, as [`translate`] gives them.
-fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
-    use larp_shader::{Container, FourCC};
-    let c = Container::parse(container).ok()?;
-    let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+/// reusing already-parsed native programs.
+fn untranslated_from_programs(
+    programs: Vec<larp_shader::NativeProgram>,
+    hash: &str,
+    stage: &str,
+) -> Option<Translated> {
     use larp_shader::HwStage;
-    let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
+    let native = programs
+        .iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    Some(native_half(host, programs, None))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -766,26 +1107,51 @@ fn translate(
     quad_masked: bool,
     force_space0: bool,
     with_lists: bool,
+    unpacked: bool,
 ) -> Result<(Translated, Option<std::path::PathBuf>), String> {
-    use larp_shader::{Container, FourCC};
+    let programs = parse_native_programs(container)?;
+    translate_with_programs(container, &programs, quad_masked, force_space0, with_lists, unpacked)
+}
+
+fn translate_with_programs(
+    container: &[u8],
+    programs: &[larp_shader::NativeProgram],
+    quad_masked: bool,
+    force_space0: bool,
+    with_lists: bool,
+    unpacked: bool,
+) -> Result<(Translated, Option<std::path::PathBuf>), String> {
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
-    let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL) {
-        Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
-        None => Vec::new(),
+    let (host, path, store_provenance) = if unpacked {
+        let (h, p) = match (quad_masked, with_lists) {
+            (true, true) => crate::shader_cache::host_shader_quad_unpromoted_unpacked_cached(container)?,
+            (true, false) => crate::shader_cache::host_shader_quad_masked_unpacked_cached(container)?,
+            (false, true) => crate::shader_cache::host_shader_with_lists_unpacked_cached(container, force_space0)?,
+            (false, false) => crate::shader_cache::host_shader_unpacked_cached(container, force_space0)?,
+        };
+        (h, p, None)
+    } else if !quad_masked && !with_lists && crate::shader_cache::store_provenance_enabled() {
+        let (h, prov, p) = crate::shader_cache::host_shader_with_stores_cached(container, force_space0)?;
+        (h, p, Some(prov))
+    } else {
+        let (h, p) = match (quad_masked, with_lists) {
+            (true, true) => crate::shader_cache::host_shader_quad_unpromoted_cached(container)?,
+            (true, false) => crate::shader_cache::host_shader_quad_masked_cached(container)?,
+            (false, true) => crate::shader_cache::host_shader_with_lists_cached(container, force_space0)?,
+            (false, false) => crate::shader_cache::host_shader_cached_opts(container, force_space0)?,
+        };
+        (h, p, None)
     };
-    let (host, path) = match (quad_masked, with_lists) {
-        (true, true) => crate::shader_cache::host_shader_quad_unpromoted_cached(container)?,
-        (true, false) => crate::shader_cache::host_shader_quad_masked_cached(container)?,
-        (false, true) => crate::shader_cache::host_shader_with_lists_cached(container, force_space0)?,
-        (false, false) => crate::shader_cache::host_shader_cached_opts(container, force_space0)?,
-    };
-    Ok((native_half(host, programs), path))
+    Ok((native_half(host, programs.to_vec(), store_provenance.flatten()), path))
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
+fn native_half(
+    host: larp_shader::emit::HostShader,
+    programs: Vec<larp_shader::NativeProgram>,
+    store_provenance: Option<larp_shader::StoreProvenance>,
+) -> Translated {
     use larp_shader::HwStage;
     let (stores, stores_by_address, stores_images) = classify_stores(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
@@ -820,6 +1186,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         threads,
         replaced: false,
         link_mesh,
+        reload: None,
+        store_provenance,
         plan: OnceLock::new(),
     }
 }
@@ -1048,6 +1416,8 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Its A/B variant's (`crate::host::shader_ab`, `W8E-2`), where a stage has `shader-ab/` code.
+    ab: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
 }
@@ -1109,7 +1479,21 @@ pub(crate) fn bind_and_peek(this: This) -> Option<&'static host::HostPipeline> {
     if has_skip_pipelines() && skipped_shader(p.host.shaders()).is_some() {
         return None;
     }
-    make::peek_for_bind(&p.host)
+    if crate::host::shader_ab::on()
+        && crate::host::shader_ab::second()
+        && let Some(ab) = p.ab.get_or_init(|| ab_variant(p))
+        && let Some(made) = make::ab_ready(ab)
+    {
+        return Some(made);
+    }
+    let ready = make::peek_for_bind(&p.host);
+    if let Some(hp) = ready
+        && hp.mesh
+        && quad_prewarm_mode() == QuadPrewarm::Mesh
+    {
+        prewarm_quad(this);
+    }
+    ready
 }
 
 #[cold]
@@ -1132,7 +1516,29 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if crate::host::shader_ab::on()
+        && crate::host::shader_ab::second()
+        && !p.builder
+        && let Some(ab) = p.ab.get_or_init(|| ab_variant(p))
+        && let Some(made) = make::ab_ready(ab)
+    {
+        return Some(made);
+    }
+    make::ready(&p.host)
+}
+
+/// Builds the A/B variant `Pending` for `p` if any of its stages has an entry in `shader-ab/`.
+fn ab_variant(p: &Pipeline) -> Option<Arc<make::Pending>> {
+    let base_shaders = p.host.shaders();
+    let shaders: Vec<Arc<Shader>> = base_shaders
+        .iter()
+        .map(|s| s.ab_of().unwrap_or_else(|| s.clone()))
+        .collect();
+    if shaders.iter().zip(base_shaders).all(|(a, s)| Arc::ptr_eq(a, s)) {
+        return None;
+    }
+    Some(make::shared(make::Pending::ab_of(&p.host, shaders)))
 }
 
 /// Non-blocking peek of a title pipeline's host pipeline: returns `Some` only
@@ -1162,7 +1568,20 @@ pub(crate) fn resolve_ready<'a>(this: This) -> Option<&'a host::HostPipeline> {
         note_drop(this);
         return None;
     }
+    if crate::host::shader_ab::on()
+        && crate::host::shader_ab::second()
+        && let Some(ab) = p.ab.get_or_init(|| ab_variant(p))
+        && let Some(made) = make::ab_ready(ab)
+    {
+        return Some(made);
+    }
     let ready = make::ready(&p.host);
+    if let Some(hp) = ready
+        && hp.mesh
+        && quad_prewarm_mode() == QuadPrewarm::Mesh
+    {
+        prewarm_quad(this);
+    }
     #[cfg(feature = "diagnostics")]
     if ready.is_none() {
         note_drop(this);
@@ -1181,6 +1600,59 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// `LARP_QUAD_PREWARM` (`20-tequila 856a875`, `W9C-7`, opt-in off): queues quad-mask
+/// variants ahead of the first screen-door LOD fade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuadPrewarm {
+    Off,
+    Masked,
+    Mesh,
+}
+
+fn parse_quad_prewarm(value: Option<&str>) -> QuadPrewarm {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarm::Masked,
+        Some("mesh" | "all") => QuadPrewarm::Mesh,
+        _ => QuadPrewarm::Off,
+    }
+}
+
+pub(crate) fn quad_prewarm_mode() -> QuadPrewarm {
+    static MODE: OnceLock<QuadPrewarm> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
+        if mode != QuadPrewarm::Off {
+            tracing::info!(
+                ?mode,
+                "pipelines: quad mask variants prewarmed ahead of first fade (LARP_QUAD_PREWARM)"
+            );
+        }
+        mode
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn wants_quad_prewarm(masked: bool, mesh: bool) -> bool {
+    match quad_prewarm_mode() {
+        QuadPrewarm::Off => false,
+        QuadPrewarm::Masked => masked,
+        QuadPrewarm::Mesh => masked || mesh,
+    }
+}
+
+/// Queues the quad mask variant of `this` in the background without waiting.
+pub(crate) fn prewarm_quad(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.quad.get().is_some() || p.builder {
+        return;
+    }
+    let q = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
+    let _ = make::prewarm(q);
 }
 
 /// Host pipelines queued and not made yet.
@@ -1460,6 +1932,7 @@ fn hand_out(
         packet: [0; 8],
         host,
         quad,
+        ab: OnceLock::new(),
         builder,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1670,6 +2143,7 @@ pub(crate) mod host;
 mod make;
 mod manifest;
 pub(crate) mod opening;
+pub mod precompile;
 pub(crate) mod roots;
 pub use make::{on_preload_exit, preload_done, set_distant_rt_shadows};
 pub(crate) use make::set_driver_version;
@@ -1716,6 +2190,12 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
+}
+
+/// Feeds the title's watchdog heartbeat once during long host GPU waits (`host::card_wait_feeds`).
+#[allow(dead_code)]
+pub(crate) fn card_wait_feeds() {
+    make::card_wait_feeds();
 }
 
 /// Set once `frame_render_phases_create` detour is installed (`01-vodka b419376` /
@@ -1767,6 +2247,7 @@ pub(crate) fn render_phases_ready() -> bool {
 
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
+    host::arm_half_pairs_pairing();
     blobs::prepare_host();
 }
 
@@ -1955,5 +2436,50 @@ mod stream_tests {
         let dec2 = super::decode_store_flags(&truncated);
         assert_eq!(dec2.len(), 1);
         assert_eq!(dec2.get(&k1), Some(&0b101));
+    }
+
+    #[test]
+    fn quad_prewarm_parses_modes() {
+        use super::{QuadPrewarm, parse_quad_prewarm};
+        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarm::Masked);
+        assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
+        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
+        assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::Mesh);
+    }
+
+    #[test]
+    fn coalesced_reload_shares_single_flight_and_clears_slot() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const CALLERS: usize = 6;
+        let loads = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(CALLERS);
+        let key = 0x5eed_cafe_1234usize;
+        let got: Vec<Arc<[u8]>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..CALLERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        super::coalesced_reload(key, || {
+                            loads.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(60));
+                            Some(Arc::from(&[9u8, 8, 7][..]))
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+        assert!(got.iter().all(|b| Arc::ptr_eq(b, &got[0])));
+        assert!(!super::RELOADS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&key)));
+        let r = super::Reload::of(Arc::from(std::path::Path::new("dummy.vsh")), b"DXBC-payload");
+        assert!(r.matches(b"DXBC-payload"));
+        assert!(!r.matches(b"DXBC-payloaX"));
+        assert!(!r.matches(b"DXBC"));
     }
 }

@@ -2005,6 +2005,7 @@ fn schedule_warm_arena() {
 }
 
 fn warm_arena_worker() {
+    let _no_wait = crate::work_queue::upload_arena_one::NoArenaWait::enter();
     let made = make_upload(Want::Arena);
     let mut spare: Option<Arena> = None;
     {
@@ -2037,38 +2038,56 @@ fn warm_arena_worker() {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
-    let want = {
-        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let q = g.get_or_insert_with(Queue::default);
-        if !may(q) {
-            return None;
-        }
-        match q.cut(len, None) {
-            Ok((cut, spare, warm)) => {
-                let r = then(q, cut);
-                drop(g);
-                if let Some(spare) = spare {
-                    crate::host::reap_now(0, spare.into_resource());
-                }
-                if warm {
-                    schedule_warm_arena();
-                }
-                return Some(r);
+    use crate::work_queue::upload_arena_one::{Turn, enter};
+    let mut waits = 0u32;
+    let (want, _arena_turn) = loop {
+        let want = {
+            let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            let q = g.get_or_insert_with(Queue::default);
+            if !may(q) {
+                return None;
             }
-            Err(want) => want,
+            match q.cut(len, None) {
+                Ok((cut, spare, warm)) => {
+                    let r = then(q, cut);
+                    drop(g);
+                    if let Some(spare) = spare {
+                        crate::host::reap_now(0, spare.into_resource());
+                    }
+                    if warm {
+                        schedule_warm_arena();
+                    }
+                    return Some(r);
+                }
+                Err(want) => want,
+            }
+        };
+        if matches!(want, Want::Arena) && waits < 4 {
+            match enter() {
+                Turn::Maker(guard) => break (want, Some(guard)),
+                Turn::Retry => {
+                    waits += 1;
+                    continue;
+                }
+                Turn::Bypass => break (want, None),
+            }
         }
+        break (want, None);
     };
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
         drop(g);
+        drop(_arena_turn);
         crate::host::reap_now(0, made.into_resource());
         return None;
     }
     let (cut, spare, warm) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    // The new arena is published in `QUEUE`: wake peer threads waiting on it.
+    drop(_arena_turn);
     if let Some(spare) = spare {
         crate::host::reap_now(0, spare.into_resource());
     }
