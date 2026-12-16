@@ -366,6 +366,32 @@ pub fn amd_card() -> bool {
     crate::vendor::vendor() == crate::vendor::AMD
 }
 
+/// Honest runtime state for the F9 perf overlay (`39-larp-amd` `cf78829`, W8C-3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    On,
+    Paused,
+    Unavailable,
+    Waiting,
+}
+
+/// Structured status for the F9 perf overlay (`None` when Anti-Lag 2 is off).
+pub fn panel_status() -> Option<(State, u64)> {
+    if !WANTED.load(Relaxed) {
+        return None;
+    }
+    if !HOOKED.load(Relaxed) || matches!(API.get(), Some(Err(_))) {
+        return Some((State::Unavailable, 0));
+    }
+    if ENABLED.load(Relaxed) {
+        Some((State::On, PACED.load(Relaxed)))
+    } else if generating_fg() && !with_fg() {
+        Some((State::Paused, PACED.load(Relaxed)))
+    } else {
+        Some((State::Waiting, PACED.load(Relaxed)))
+    }
+}
+
 /// Status string for the F10 settings menu.
 pub fn status() -> String {
     if !HOOKED.load(Relaxed) {
@@ -388,7 +414,7 @@ pub fn status() -> String {
             ""
         };
         format!("On{with}: {} frames paced.", PACED.load(Relaxed))
-    } else if generating_fg() {
+    } else if generating_fg() && !with_fg() {
         "Paused while frame generation runs (LARP_ANTILAG2_FG=0).".to_owned()
     } else {
         "On from the next game tick (not in menus or loading screens).".to_owned()

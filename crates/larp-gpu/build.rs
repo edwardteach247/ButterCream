@@ -25,6 +25,7 @@ fn main() {
         .to_path_buf();
     emit_pipeline_fingerprint(&here, &root);
     natives(&root);
+    fgcar_passes(&here);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -228,6 +229,115 @@ fn natives(root: &Path) {
     }
     text.push_str("];\n");
     std::fs::write(&table, text).expect("native table");
+}
+
+/// Compiles the 4 patched FidelityFX SDK v2.4.0 (MIT) frame-interpolation passes
+/// swapped by `src/fgcar/swap.rs` (`39-larp-amd`) into `OUT_DIR` with mtime caching.
+/// 0% impact on core `larp-shader` cache.
+fn fgcar_passes(here: &Path) {
+    const PASSES: [(&str, &str, Option<&str>); 4] = [
+        ("disocclusion.dxil", "disocclusion_mask_pass", None),
+        (
+            "disocclusion-inverted.dxil",
+            "disocclusion_mask_pass",
+            Some("FFX_FRAMEINTERPOLATION_OPTION_INVERTED_DEPTH=1"),
+        ),
+        ("interpolation.dxil", "pass", None),
+        ("interpolation-no-edge.dxil", "pass", Some("LARP_NO_EDGE_FADE=1")),
+    ];
+    let ffx_root = here.join("ffx");
+    let fsr3 = ffx_root.join("Kits/FidelityFX/framegeneration/fsr3");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    println!("cargo:rerun-if-changed=ffx");
+    println!("cargo:rerun-if-env-changed=DXC");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        for &(name, _, _) in &PASSES {
+            let to = out.join(name);
+            if !to.is_file() {
+                std::fs::write(&to, b"").expect("fgcar placeholder");
+            }
+        }
+        return;
+    }
+    fn max_mtime(dir: &Path) -> Option<SystemTime> {
+        let mut latest = None;
+        let Ok(rd) = std::fs::read_dir(dir) else { return None };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let t = if p.is_dir() { max_mtime(&p) } else { mtime(&p) };
+            latest = [latest, t].into_iter().flatten().max();
+        }
+        latest
+    }
+    let src_mtime = max_mtime(&ffx_root);
+    let compiler = native_dxc();
+    let to_build: Vec<_> = PASSES
+        .iter()
+        .filter(|&&(name, _, _)| {
+            let to = out.join(name);
+            let fresh = mtime(&to).is_some_and(|out_t| {
+                std::fs::metadata(&to).is_ok_and(|m| m.len() >= 28)
+                    && src_mtime.is_none_or(|src_t| out_t >= src_t)
+            });
+            !fresh
+        })
+        .copied()
+        .collect();
+    if to_build.is_empty() {
+        return;
+    }
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let jobs: Vec<_> = to_build
+            .into_iter()
+            .map(|(name, shader, define)| {
+                let (fsr3, to, compiler) = (&fsr3, out.join(name), &compiler);
+                scope.spawn(move || {
+                    let mut command = std::process::Command::new(compiler);
+                    command.args([
+                        "-nologo",
+                        "-T",
+                        "cs_6_2",
+                        "-E",
+                        "CS",
+                        "-O3",
+                        "-HV",
+                        "2018",
+                        "-Qstrip_rootsignature",
+                        "-DFFX_GPU=1",
+                        "-DFFX_HLSL=1",
+                        "-DFFX_HALF=0",
+                    ]);
+                    if let Some(define) = define {
+                        command.arg(format!("-D{define}"));
+                    }
+                    let run = command
+                        .arg("-I")
+                        .arg(fsr3.join("include/gpu"))
+                        .arg("-Fo")
+                        .arg(&to)
+                        .arg(fsr3.join(format!("internal/shaders/ffx_frameinterpolation_{shader}.hlsl")))
+                        .output()
+                        .map_err(|e| format!("{name}: dxc ({}) did not start: {e}", compiler.display()))?;
+                    if !run.status.success() {
+                        return Err(format!("{name}:\n{}", String::from_utf8_lossy(&run.stderr)));
+                    }
+                    let bytes = std::fs::read(&to).map_err(|e| format!("{name}: {e}"))?;
+                    if bytes.get(..4) != Some(b"DXBC") {
+                        return Err(format!("{name}: not a DXBC container"));
+                    }
+                    if bytes.len() < 20 || bytes[4..20].iter().all(|&b| b == 0) {
+                        return Err(format!(
+                            "{name}: unsigned (zero checksum): no dxil.dll beside {}",
+                            compiler.display()
+                        ));
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        jobs.into_iter().filter_map(|j| j.join().unwrap().err()).collect()
+    });
+    assert!(failed.is_empty(), "fgcar frame-interpolation passes:\n{}", failed.join("\n"));
 }
 
 /// dxc: `DXC`, else the newest of the Windows Kits, else `dxc` on PATH.

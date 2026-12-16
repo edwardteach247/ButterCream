@@ -154,7 +154,24 @@ static LIMIT_GIVEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 /// in-game tick eliminates the ~40s 30-FPS splash/boot stall even when
 /// Reflex is explicitly enabled.
 static TICKED: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `Submitting::active` so `frame::wait()` never locks `SUBMITTING`.
+static ACTIVE_ATOMIC: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+
+/// True when Reflex `NvAPI_D3D_Sleep` is actively pacing frame starts on the update thread.
+#[inline]
+pub(crate) fn is_sleep_pacing() -> bool {
+    TICKED.load(Relaxed)
+        && sleep_enabled()
+        && ACTIVE_ATOMIC.load(Relaxed)
+        && GIVEN.load(Relaxed) != Mode::Off as u8
+}
+
+/// True when Reflex `minimum_interval_us` is actively enforcing a frame cap.
+#[inline]
+pub(crate) fn has_limit() -> bool {
+    LIMIT_GIVEN.load(Relaxed) > 0
+}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
@@ -338,6 +355,7 @@ fn give() {
         }
     };
     submitting().active = active;
+    ACTIVE_ATOMIC.store(active, Relaxed);
     LIMIT_GIVEN.store(limit, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
@@ -639,6 +657,7 @@ impl Submitting {
             return None;
         }
         // Never reuse a number, including after a refused mode change.
+        ACTIVE_ATOMIC.store(false, Relaxed);
         *self = Self { last: self.last, ..Self::default() };
         Some(self.last)
     }

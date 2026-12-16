@@ -1857,6 +1857,7 @@ struct StageListsSlowReq<'a> {
     stores: bool,
     needs_slot_views: bool,
     strip_packed: bool,
+    probe_target: Option<(usize, u32)>,
 }
 
 struct StageListsPackReq<'a> {
@@ -3923,6 +3924,41 @@ fn table_constants(
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
     Some(Constants::Scratch(buffer.as_raw(), offset, gpu_base, width))
+}
+
+/// Hash of the program of `pipeline` translated as `t` (`LARP_PROBE_FRAME_WORD`).
+fn program_hash(pipeline: usize, t: &crate::pipeline::Translated) -> Option<String> {
+    crate::pipeline::host_pipeline(pipeline as This)
+        .and_then(|p| p.stages.iter().find(|s| std::ptr::eq(s.translated(), t)))
+        .map(|s| s.shader.hash.to_string())
+}
+
+/// Copies a constant view into an isolated per-bind GPU `card_constants` slice
+/// so `LARP_PROBE_FRAME_WORD` can patch its frame word without mutating title RAM
+/// or affecting any other shader bind.
+fn own_constants_for_frameword(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    memo: &mut Memo,
+    fed_held_list: &mut u64,
+    address: u64,
+    size: u32,
+) -> Option<(ID3D12Resource, u64)> {
+    let len = u64::from(size);
+    match table_constants(list, host, memo, fed_held_list, address, size)? {
+        Constants::InHeap(_) | Constants::Card(..) => {
+            let shadow = memo.find_ref(address, len, Asker::Constants)?;
+            let (buf, off, ..) = list.card_constants_at(shadow, address, len)?;
+            Some((buf, off))
+        }
+        Constants::Scratch(raw, offset, ..) => {
+            // SAFETY: `raw` is a live scratch `ID3D12Resource` owned by `list`.
+            let src = unsafe { ID3D12Resource::from_raw_borrowed(&raw) }?;
+            let (buf, off, ..) = list.card_constants_of_raw(src, offset, len)?;
+            Some((buf, off))
+        }
+        Constants::Owned(buf, offset, ..) => Some((buf, offset)),
+    }
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -12840,7 +12876,29 @@ impl State {
             stores,
             needs_slot_views,
             strip_packed,
+            probe_target,
         } = *req;
+        // W8C-3 (`LARP_PROBE_FRAME_WORD`): isolate & patch this screen-probe target's
+        // constant buffer copy on the GPU without touching title RAM or slot-table caches.
+        let frame_word = probe_target.and_then(|(target, entry)| {
+            let Some(View::Constant(address, size)) = crate::descriptor::view(table + u64::from(entry) * 32) else {
+                return None;
+            };
+            if address == 0 || size < crate::frameword::AT + 4 {
+                return None;
+            }
+            let change = crate::frameword::next_change(target, crate::queue::presented())?;
+            let (buffer, offset) = own_constants_for_frameword(
+                list,
+                host,
+                &mut self.memo,
+                &mut self.fed_held_list,
+                address,
+                size,
+            )?;
+            let patched = list.card_constants_patch(&buffer, offset, u64::from(size), u64::from(change.at), change.bytes());
+            patched.then(|| (entry, buffer, offset, u64::from(size).next_multiple_of(256)))
+        });
         // The entries at which the shader is shown the unsigned twin of
         // a 16-bit float or signed view (`crate::halves`).
         twins.clear();
@@ -12887,7 +12945,7 @@ impl State {
         }
         let needs_strip = strip_packed && built.has_packed_shift;
         let pack_t252 = packed_t252_fast();
-        if !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+        if !needs_strip && twins.is_empty() && viewed.is_empty() && reach as usize <= len && frame_word.is_none() {
             let c = built.chunk;
             if chunk_state.0 == 0 {
                 chunk_state.0 = c;
@@ -12896,6 +12954,7 @@ impl State {
             }
             starts.push(Placed { slot, source: Source::Table(at), len, chunk: c, offset: built.offset });
         } else if twins.is_empty()
+            && frame_word.is_none()
             && reach as usize <= len
             && (viewed.is_empty() || bytes_len <= 64)
             && built.slot_chunk != 0
@@ -12964,7 +13023,17 @@ impl State {
                     *w = if strip_packed { word } else { pack_table_word(host, word, pack_t252) };
                 }
             }
-            if twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
+            let had_frame_word = frame_word.is_some();
+            if let Some((entry, buffer, offset, cb_size)) = frame_word {
+                let at_idx = start + entry as usize;
+                let index = if at_idx < words.len() { self.single(heap_key, host) } else { None };
+                if let Some(index) = index {
+                    host.raw_at(index, &buffer, offset, cb_size);
+                    words[at_idx] = if strip_packed { index } else { pack_table_word(host, index, pack_t252) };
+                }
+                crate::frameword::WATCH.placed(index.is_some());
+            }
+            if !had_frame_word && twins.is_empty() && (needs_strip || !viewed.is_empty()) && reach as usize <= len && (viewed.is_empty() || bytes_len <= 64) {
                 let (chunk, offset) = self.put(list, heap_key, host, &words[start..start + len])?;
                 let b = self.built_existing_mut(compute, at);
                 b.slot_words.clear();
@@ -13124,6 +13193,22 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        // W8C-3 (`LARP_PROBE_FRAME_WORD`): zero-cost when off (1 OnceLock load).
+        let probe = if compute && crate::frameword::on() {
+            crate::frameword::tick_present(crate::queue::presented());
+            crate::frameword::target_of(self.pipeline, std::ptr::from_ref(t) as usize, || {
+                program_hash(self.pipeline, t)
+            })
+            .zip(
+                t.host
+                    .user_data
+                    .iter()
+                    .find(|u| u.index == crate::frameword::TABLE_DWORD && u.root == RootType::Table)
+                    .map(|u| u.slot),
+            )
+        } else {
+            None
+        };
         let mut first_chunk: usize = 0;
         let mut all_same_chunk = true;
         for table_plan in &plan.tables {
@@ -13172,6 +13257,7 @@ impl State {
             };
             let needs_slot_views = table_plan.every_slot || !table_plan.slot_bits.is_empty();
             let strip_packed = !t.host.packed_t252;
+            let probe_target = probe.and_then(|(target, pslot)| (pslot == slot).then_some(target));
             // Fast path: table already stands under `now` and owes no work for `reads`.
             // Keeps the single `&Built` lookup live for the common un-twinned/un-viewed path,
             // avoiding `lent` swap, `stand()`, and a redundant second `built_ref` lookup.
@@ -13199,7 +13285,10 @@ impl State {
                     let no_byte_slots = !needs_slot_views
                         || b.bytes.is_empty()
                         || bytes_disjoint_from_slot_views(b, table_plan, reads);
-                    let placed_if_simple = if !table_plan.half_dwords.is_empty() || reach as usize > len {
+                    let placed_if_simple = if probe_target.is_some()
+                        || !table_plan.half_dwords.is_empty()
+                        || reach as usize > len
+                    {
                         None
                     } else if !needs_strip && no_byte_slots {
                         Some(Placed {
@@ -13265,6 +13354,7 @@ impl State {
                 };
                 let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, stand_reads, stand_stores, &mut built, stage_ctx_cache);
                 let stood_placed = if stood.is_some()
+                    && probe_target.is_none()
                     && !(strip_packed && built.has_packed_shift)
                     && (!needs_slot_views
                         || built.bytes.is_empty()
@@ -13323,6 +13413,7 @@ impl State {
                 stores,
                 needs_slot_views,
                 strip_packed,
+                probe_target,
             };
             let mut place_scratch = PlaceScratch { words, starts, viewed, twins, twin_kinds };
             let mut chunk_state = (first_chunk, all_same_chunk);
