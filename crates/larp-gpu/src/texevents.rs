@@ -4052,6 +4052,92 @@ pub fn video_skipped(why: VideoSkip) {
     );
 }
 
+/// `LARP_WATER_CLEAR` (default ON; `0`/`off`/`false`/`no` disables; `37-legend f097f56`):
+/// initializes the 10 shallow-water Set A targets via one shared GPU zero upload.
+pub(crate) fn water_clear_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_WATER_CLEAR").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "water set A: GPU zero-clear (LARP_WATER_CLEAR)");
+        on
+    })
+}
+
+/// Queues one shared zeroed upload sourcing all ten shallow-water Set A targets
+/// (`W9C-8` / `37-legend f097f56`, GPL-3.0-or-later).
+pub(crate) fn zero_water_set(
+    size: [u32; 2],
+    hosts: Vec<Arc<crate::resource::HostTexture>>,
+) -> Result<u64, &'static str> {
+    if hosts.len() != 10 || size.contains(&0) {
+        return Err("invalid water set size");
+    }
+    let mut copies = Vec::with_capacity(10);
+    let mut bytes = 0u64;
+    let mut largest = 0u64;
+    let mut formats = [0i32; 10];
+    for (i, host) in hosts.into_iter().enumerate() {
+        // SAFETY: owned host texture outlives this query and the pending upload.
+        let d = unsafe { host.texture.GetDesc() };
+        if !water_shape(i, size, &d) {
+            tracing::warn!(i, ?d, "water set A: unexpected target");
+            return Err("unexpected water target shape or format");
+        }
+        formats[i] = d.Format.0;
+        let f = footprints(&d, 0, 0).ok_or("missing water footprint")?;
+        if f.total == 0
+            || f.total > isize::MAX as u64
+            || f.parts.len() != 1
+            || f.parts[0].footprint.Offset != 0
+        {
+            return Err("invalid water footprint");
+        }
+        bytes = bytes.checked_add(f.total).ok_or("water size overflow")?;
+        largest = largest.max(f.total);
+        copies.push((host, f.parts[0].footprint, f.total));
+    }
+    let (buffer, offset, data) =
+        upload_then(largest, |_| true, |_, cut| cut).ok_or("water zero upload unavailable")?;
+    // SAFETY: private mapped upload cut of `largest` bytes.
+    unsafe { std::ptr::write_bytes(data, 0, largest as usize) };
+    with_queue(|q| {
+        for (host, mut footprint, len) in copies {
+            footprint.Offset = offset;
+            let first_feed = !host.fed();
+            q.objects.push(ObjectUpload {
+                host,
+                buffer: buffer.clone(),
+                at: offset,
+                len,
+                copies: vec![(0, footprint)],
+                first_feed,
+            });
+        }
+        OBJECTS_WAITING.store(true, std::sync::atomic::Ordering::Release);
+    });
+    tracing::info!(?formats, largest, "water set A: one shared zero source");
+    Ok(bytes)
+}
+
+fn water_shape(i: usize, size: [u32; 2], d: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    // R32_FLOAT (41/39 typeless) and R32G32_FLOAT (16/15 typeless), alternating.
+    let format = if i.is_multiple_of(2) {
+        matches!(d.Format.0, 39 | 41)
+    } else {
+        matches!(d.Format.0, 15 | 16)
+    };
+    format
+        && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width == u64::from(size[0])
+        && d.Height == size[1]
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1
+}
+
 /// An upload into a title texture object's host copy, which the lists'
 /// state tracking moves ([`take_objects`]).
 pub(crate) struct ObjectUpload {
@@ -4063,6 +4149,8 @@ pub(crate) struct ObjectUpload {
     pub(crate) at: u64,
     pub(crate) len: u64,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Whether this is the texture's first upload (`!host.fed()`, `W9C-4` `53-vercetti 21d31d3a`).
+    pub(crate) first_feed: bool,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -4717,10 +4805,11 @@ fn feed_made(
                 .collect();
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
+            let first_feed = !host.fed();
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
             with_queue(|q| {
-                q.objects.push(ObjectUpload { host: host.clone(), buffer, at: offset, len: f.total, copies });
+                q.objects.push(ObjectUpload { host: host.clone(), buffer, at: offset, len: f.total, copies, first_feed });
                 OBJECTS_WAITING.store(true, std::sync::atomic::Ordering::Release);
             });
             fed.push((resource, host));
@@ -4992,14 +5081,85 @@ static OBJECTS_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
+/// `LARP_OBJECT_DEDUP` (default ON; `0`/`off`/`false`/`no` disables; `20-tequila 27d787d` / VODKA v0.7.1):
+/// drops overwritten contiguous same-texture `ObjectUpload` copies before recording.
+fn object_dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_OBJECT_DEDUP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "texture events: drop overwritten same-texture object copies (LARP_OBJECT_DEDUP)");
+        on
+    })
+}
+
+type ObjectCopy = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+
+/// Drops from `uploads` (in recording order) each copy that a later upload in
+/// the same contiguous run into one texture (`same`) overwrites whole, and drops
+/// any upload left with zero copies (`W9C-4` / `20-tequila 27d787d`).
+fn drop_overwritten_copies<T>(
+    uploads: &mut Vec<T>,
+    same: impl Fn(&T, &T) -> bool,
+    copies: impl Fn(&mut T) -> &mut Vec<ObjectCopy>,
+) {
+    let before = uploads.len();
+    let mut dropped = 0u64;
+    for run in uploads.chunk_by_mut(|a, b| same(a, b)) {
+        if run.len() < 2 {
+            continue;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for upload in run.iter_mut().rev() {
+            let c = copies(upload);
+            let had = c.len();
+            retain_object_copies(c, &mut seen);
+            dropped += (had - c.len()) as u64;
+        }
+    }
+    if dropped != 0 {
+        uploads.retain_mut(|u| !copies(u).is_empty());
+        tracing::trace!(
+            dropped,
+            uploads_dropped = before - uploads.len(),
+            "texture events: overwritten object copies dropped"
+        );
+    }
+}
+
+fn retain_object_copies(
+    copies: &mut Vec<ObjectCopy>,
+    seen: &mut std::collections::BTreeSet<(u32, i32, u32, u32, u32)>,
+) {
+    let keep: Vec<bool> = copies
+        .iter()
+        .rev()
+        .map(|(sub, at)| {
+            let f = at.Footprint;
+            seen.insert((*sub, f.Format.0, f.Width, f.Height, f.Depth))
+        })
+        .collect();
+    let mut keep = keep.into_iter().rev();
+    copies.retain(|_| keep.next().unwrap_or(true));
+}
+
+fn dedup_taken_objects(mut uploads: Vec<ObjectUpload>) -> Vec<ObjectUpload> {
+    if uploads.len() > 1 && object_dedup_enabled() {
+        drop_overwritten_copies(&mut uploads, |a, b| Arc::ptr_eq(&a.host, &b.host), |u| &mut u.copies);
+    }
+    uploads
+}
+
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     if !OBJECTS_WAITING.load(std::sync::atomic::Ordering::Acquire) {
         return Vec::new();
     }
-    with_queue(|q| {
+    let uploads = with_queue(|q| {
         OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut q.objects)
-    })
+    });
+    dedup_taken_objects(uploads)
 }
 
 /// Conditional variant of [`take_objects`] for `COMPUTE` submissions: leaves
@@ -5010,7 +5170,7 @@ pub(crate) fn take_objects_if(pred: impl FnOnce(&[ObjectUpload]) -> bool) -> Vec
     if !OBJECTS_WAITING.load(std::sync::atomic::Ordering::Acquire) {
         return Vec::new();
     }
-    with_queue(|q| {
+    let uploads = with_queue(|q| {
         if q.objects.is_empty() {
             OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
             return Vec::new();
@@ -5020,7 +5180,8 @@ pub(crate) fn take_objects_if(pred: impl FnOnce(&[ObjectUpload]) -> bool) -> Vec
         }
         OBJECTS_WAITING.store(false, std::sync::atomic::Ordering::Release);
         std::mem::take(&mut q.objects)
-    })
+    });
+    dedup_taken_objects(uploads)
 }
 
 /// An upload a drain records.
@@ -6434,5 +6595,86 @@ mod view_age_tests {
         assert_eq!(view_age_mode_of(None, false, true), VIEW_AGE_UNWATCHED);
         assert_eq!(view_age_mode_of(Some("0"), true, true), VIEW_AGE_COUNTED);
         assert_eq!(view_age_mode_of(Some("1"), false, false), VIEW_AGE_HELD);
+    }
+}
+
+#[cfg(test)]
+mod object_dedup_and_water_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn copy(sub: u32, width: u32, offset: u64) -> ObjectCopy {
+        let mut at = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, ..Default::default() };
+        at.Footprint.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        (at.Footprint.Width, at.Footprint.Height, at.Footprint.Depth) = (width, width, 1);
+        at.Footprint.RowPitch = width * 4;
+        (sub, at)
+    }
+
+    fn run(uploads: &mut Vec<(u32, Vec<ObjectCopy>)>) {
+        drop_overwritten_copies(uploads, |a, b| a.0 == b.0, |u| &mut u.1);
+    }
+
+    fn offsets(uploads: &[(u32, Vec<ObjectCopy>)]) -> Vec<(u32, Vec<(u32, u64)>)> {
+        uploads.iter().map(|(t, c)| (*t, c.iter().map(|(s, at)| (*s, at.Offset)).collect())).collect()
+    }
+
+    #[test]
+    fn a_whole_rewrite_of_the_same_destination_drops_only_the_earlier_copy() {
+        let mut uploads = vec![
+            (1, vec![copy(0, 64, 0), copy(1, 32, 100)]),
+            (1, vec![copy(0, 64, 200)]),
+        ];
+        run(&mut uploads);
+        assert_eq!(offsets(&uploads), [(1, vec![(1, 100)]), (1, vec![(0, 200)])]);
+    }
+
+    #[test]
+    fn an_upload_left_with_no_copy_goes() {
+        let mut uploads = vec![(1, vec![copy(0, 64, 0)]), (1, vec![copy(0, 64, 10)]), (1, vec![copy(0, 64, 20)])];
+        run(&mut uploads);
+        assert_eq!(offsets(&uploads), [(1, vec![(0, 20)])]);
+    }
+
+    #[test]
+    fn other_textures_between_or_other_extents_keep_every_copy() {
+        let mut between = vec![(1, vec![copy(0, 64, 0)]), (2, vec![copy(0, 64, 10)]), (1, vec![copy(0, 64, 20)])];
+        let expected = offsets(&between);
+        run(&mut between);
+        assert_eq!(offsets(&between), expected);
+        let mut other = vec![(1, vec![copy(0, 64, 0)]), (1, vec![copy(1, 64, 10), copy(0, 32, 20)])];
+        let expected = offsets(&other);
+        run(&mut other);
+        assert_eq!(offsets(&other), expected);
+    }
+
+    #[test]
+    fn within_one_upload_the_last_write_wins() {
+        let mut seen = BTreeSet::new();
+        let mut copies = vec![copy(0, 64, 0), copy(1, 64, 10), copy(0, 64, 20)];
+        retain_object_copies(&mut copies, &mut seen);
+        assert_eq!(copies.iter().map(|c| c.1.Offset).collect::<Vec<_>>(), [10, 20]);
+    }
+
+    #[test]
+    fn water_set_alternates_single_and_dual_channel_targets() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        for i in 0..10 {
+            d.Format.0 = if i % 2 == 0 { 41 } else { 16 };
+            assert!(water_shape(i, [256; 2], &d));
+            assert!(!water_shape(i ^ 1, [256; 2], &d));
+            assert!(!water_shape(i, [256, 128], &d));
+        }
+        d.MipLevels = 2;
+        assert!(!water_shape(1, [256; 2], &d));
     }
 }

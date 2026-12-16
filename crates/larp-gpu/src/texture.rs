@@ -153,14 +153,15 @@ enum AliasPlan {
 }
 
 struct CachedAliasPlan {
+    source_id: u64,
     written: D3D12_RESOURCE_DESC,
     read: D3D12_RESOURCE_DESC,
     plan: AliasPlan,
 }
 
 impl CachedAliasPlan {
-    fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
-        through_fits(&self.written, &self.read, written, read)
+    fn fits(&self, source_id: u64, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
+        self.source_id == source_id && through_fits(&self.written, &self.read, written, read)
     }
 }
 
@@ -219,7 +220,9 @@ static PLANS: Mutex<Option<HashMap<usize, Arc<CachedAliasPlan>>>> = Mutex::new(N
 /// since (wrote it).
 /// False if the copy cannot be made: the view shows what `placed`'s own
 /// host copy holds.
-pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+pub(crate) fn alias(list: &HostList, placed: This, owner: crate::resource::TextureRef) -> bool {
+    let source = owner.get();
+    let source_id = owner.id();
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
     let (Some(to), Some(from)) = (
@@ -235,7 +238,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         let mut map = PLANS.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
         let stale = match map.get(&(placed as usize)) {
-            Some(entry) if entry.fits(&of_from, &of_to) => None,
+            Some(entry) if entry.fits(source_id, &of_from, &of_to) => None,
             Some(_) => map.remove(&(placed as usize)),
             None => None,
         };
@@ -334,6 +337,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     })
                 };
                 let entry = Arc::new(CachedAliasPlan {
+                    source_id,
                     written: of_from,
                     read: of_to,
                     plan,
@@ -852,5 +856,16 @@ mod alias_tests {
         let msaa_d = tex_desc(DXGI_FORMAT_D32_FLOAT, 256, 256, 4, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
         let msaa_c = tex_desc(DXGI_FORMAT_R32_FLOAT, 256, 256, 4, D3D12_RESOURCE_FLAG_NONE);
         assert!(!direct_copy_compatible(&msaa_d, &msaa_c));
+    }
+
+    #[test]
+    fn through_fits_rejects_mismatched_written_or_read_descs() {
+        let w = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let r = tex_desc(DXGI_FORMAT_R32_UINT, 256, 256, 1, D3D12_RESOURCE_FLAG_NONE);
+        assert!(super::through_fits(&w, &r, &w, &r));
+        let w2 = tex_desc(DXGI_FORMAT_R8G8B8A8_UNORM, 512, 256, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let r2 = tex_desc(DXGI_FORMAT_R32_FLOAT, 256, 256, 1, D3D12_RESOURCE_FLAG_NONE);
+        assert!(!super::through_fits(&w, &r, &w2, &r));
+        assert!(!super::through_fits(&w, &r, &w, &r2));
     }
 }

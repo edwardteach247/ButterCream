@@ -18,6 +18,8 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod indirect_drops;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -2849,6 +2851,9 @@ fn host_barrier(
         }
         return None;
     }
+    if b.kind == 1 {
+        list.twin_forget(None);
+    }
     // Retain owned textures and depth colour/plane twins on `list` until reset
     // so legacy aliasing/UAV barriers never reference a host resource released
     // before GPU execution (`#4011`).
@@ -4994,7 +4999,9 @@ pub(crate) fn note_indirect_dropped(
     address: u64,
     counted: bool,
 ) {
+    indirect_drops::note(Some(kind), indirect_drops::Reason::Dropped, || (None, None));
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_DROPPED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -5010,32 +5017,14 @@ pub(crate) fn note_indirect_dropped(
     }
 }
 
-/// The byte range read by the supported single-argument host signatures.
-/// Padded records are allowed, but each record must contain its argument and
-/// stay 4-byte aligned.
+#[cfg(test)]
 fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
-    let [[kind, ..]] = args else {
-        return None;
-    };
-    let minimum = match *kind {
-        0 => 16,            // draw
-        1 => 20,            // indexed draw
-        2 | 10 | 105 => 12, // dispatch, mesh, single-pass dispatch
-        _ => return None,
-    };
-    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
-        .then(|| u64::from(stride) * u64::from(max))
+    crate::indirect::record_bytes(args, stride, max)
 }
 
-/// Validates an indirect arguments or count buffer offset and byte extent
-/// against the buffer's own size without integer overflow.
+#[cfg(test)]
 fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
-    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
-        return None;
-    }
-    let address = base.checked_add(offset)?;
-    address.checked_add(bytes)?;
-    Some(address)
+    crate::indirect::Records::new(base, width, offset, bytes)?.address(0, 0)
 }
 
 extern "system" fn execute_indirect(
@@ -5055,29 +5044,32 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
-        crate::resource::buffer_bytes(arguments)
-            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
-    });
+    let make_records = |buffer, at, bytes| {
+        let (base, width) = crate::resource::buffer_bytes(buffer)?;
+        crate::indirect::Records::new(base as u64, width, at, bytes)
+    };
+    let records = crate::indirect::record_bytes(args, stride, max)
+        .and_then(|bytes| make_records(arguments, offset, bytes));
     let counter = if count.is_null() {
         None
     } else {
-        crate::resource::buffer_bytes(count)
-            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4))
+        make_records(count, count_offset, 4).and_then(|r| r.address(0, 0))
     };
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let ([[kind, ..]], Some(records)) = (args, records)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         if try_split_draw(this, |enc| {
+            let records_idx = enc.cur.indirect_records.len() as u32;
+            enc.cur.indirect_records.push(records);
             enc.cur.ops.push(crate::encode::EncodeOp::ExecuteIndirect {
                 kind,
                 stride,
                 max,
-                address,
+                records_idx,
                 counter: counter.unwrap_or(0),
                 has_counter: counter.is_some(),
                 sig_raw: signature as usize,
@@ -5086,7 +5078,7 @@ extern "system" fn execute_indirect(
             return;
         }
         with_state(this, |list, s| {
-            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            outcome = s.execute_indirect(list, (kind, stride, max), records, counter);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
             }
@@ -5096,7 +5088,7 @@ extern "system" fn execute_indirect(
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
-            address.is_some(),
+            records.is_some(),
             count.is_null() || counter.is_some()
         ));
     }
@@ -5106,7 +5098,19 @@ extern "system" fn execute_indirect(
         | crate::draw::IndirectOutcome::PipelinePending => return,
         crate::draw::IndirectOutcome::Dropped => {}
     }
+    let drop_kind = args.first().map(|a| a[0]);
+    let drop_reason = if args.len() != 1 {
+        indirect_drops::Reason::UnsupportedSignature
+    } else if records.is_none() {
+        indirect_drops::Reason::ArgumentsOutsideBuffers
+    } else if !count.is_null() && counter.is_none() {
+        indirect_drops::Reason::CountOutsideBuffers
+    } else {
+        indirect_drops::Reason::Dropped
+    };
+    indirect_drops::note(drop_kind, drop_reason, || (None, None));
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_DROPPED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -5115,7 +5119,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?records.and_then(|r| r.address(0, 0)).map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
             "indirect execution: dropped (said once per signature)"
         );
@@ -5137,23 +5141,24 @@ extern "system" fn execute_indirect_gfx_va(
     }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        indirect_drops::note(None, indirect_drops::Reason::InvalidSignature, || (None, None));
         return;
     };
-    let valid_va = indirect_record_bytes(args, stride, max)
-        .is_some_and(|bytes| address.is_multiple_of(4) && address.checked_add(bytes).is_some());
+    let records = crate::indirect::record_bytes(args, stride, max)
+        .and_then(|bytes| crate::indirect::Records::from_va(address, bytes));
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
-    if let [[kind, ..]] = args
-        && valid_va
-    {
+    if let ([[kind, ..]], Some(records)) = (args, records) {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         if try_split_draw(this, |enc| {
+            let records_idx = enc.cur.indirect_records.len() as u32;
+            enc.cur.indirect_records.push(records);
             enc.cur.ops.push(crate::encode::EncodeOp::ExecuteIndirect {
                 kind,
                 stride,
                 max,
-                address,
+                records_idx,
                 counter: 0,
                 has_counter: false,
                 sig_raw: signature as usize,
@@ -5162,7 +5167,7 @@ extern "system" fn execute_indirect_gfx_va(
             return;
         }
         with_state(this, |list, s| {
-            outcome = s.execute_indirect(list, (kind, stride, max), address, None);
+            outcome = s.execute_indirect(list, (kind, stride, max), records, None);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
             }
@@ -5180,7 +5185,17 @@ extern "system" fn execute_indirect_gfx_va(
         | crate::draw::IndirectOutcome::PipelinePending => return,
         crate::draw::IndirectOutcome::Dropped => {}
     }
+    let drop_kind = args.first().map(|a| a[0]);
+    let drop_reason = if args.len() != 1 {
+        indirect_drops::Reason::UnsupportedSignature
+    } else if records.is_none() {
+        indirect_drops::Reason::ArgumentsOutsideBuffers
+    } else {
+        indirect_drops::Reason::Dropped
+    };
+    indirect_drops::note(drop_kind, drop_reason, || (None, None));
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_DROPPED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -5210,21 +5225,23 @@ extern "system" fn execute_indirect_gfx_buf(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = indirect_record_bytes(args, stride, 1).and_then(|bytes| {
-        crate::resource::buffer_bytes(arguments)
-            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    let records = crate::indirect::record_bytes(args, stride, 1).and_then(|bytes| {
+        let (base, width) = crate::resource::buffer_bytes(arguments)?;
+        crate::indirect::Records::new(base as u64, width, offset, bytes)
     });
     let mut outcome = crate::draw::IndirectOutcome::Dropped;
-    if let ([[kind, ..]], Some(address)) = (args, address) {
+    if let ([[kind, ..]], Some(records)) = (args, records) {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         if try_split_draw(this, |enc| {
+            let records_idx = enc.cur.indirect_records.len() as u32;
+            enc.cur.indirect_records.push(records);
             enc.cur.ops.push(crate::encode::EncodeOp::ExecuteIndirect {
                 kind,
                 stride,
                 max: 1,
-                address,
+                records_idx,
                 counter: 0,
                 has_counter: false,
                 sig_raw: signature as usize,
@@ -5233,7 +5250,7 @@ extern "system" fn execute_indirect_gfx_buf(
             return;
         }
         with_state(this, |list, s| {
-            outcome = s.execute_indirect(list, (kind, stride, 1), address, None);
+            outcome = s.execute_indirect(list, (kind, stride, 1), records, None);
             if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
                 s.queried(list, outcome == crate::draw::IndirectOutcome::Ran);
             }
@@ -5243,7 +5260,7 @@ extern "system" fn execute_indirect_gfx_buf(
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer true",
-            address.is_some()
+            records.is_some()
         ));
     }
     match outcome {
@@ -5253,6 +5270,7 @@ extern "system" fn execute_indirect_gfx_buf(
         crate::draw::IndirectOutcome::Dropped => {}
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    INDIRECT_DROPPED_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -5261,7 +5279,7 @@ extern "system" fn execute_indirect_gfx_buf(
             stride,
             ?args,
             max = 1u32,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?records.and_then(|r| r.address(0, 0)).map(|a| format!("{a:#x}")),
             counted = false,
             "indirect execution: dropped (said once per signature)"
         );
@@ -5273,6 +5291,14 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Every indirect execution counted in [`INDIRECT`] since the start, never reset
+/// (`37-legend 4357d25` F9 `drops / misses` integrity row).
+static INDIRECT_DROPPED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Indirect executions dropped since process start.
+pub(crate) fn indirect_dropped_total() -> u64 {
+    INDIRECT_DROPPED_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
 fn count_dispatch() {
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }

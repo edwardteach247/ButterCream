@@ -52,22 +52,24 @@ pub(super) fn wait(event: HANDLE, what: &'static str) {
     }
     let started = Instant::now() - Duration::from_secs(1);
     loop {
+        let elapsed = started.elapsed();
+        super::maybe_feed_card_wait_watchdog(elapsed);
         if let Some(host) = super::host()
             // SAFETY: plain device-status query.
             && let Err(reason) = unsafe { host.device.GetDeviceRemovedReason() }
         {
-            let ms = started.elapsed().as_millis() as u64;
+            let ms = elapsed.as_millis() as u64;
             tracing::error!(what, ms, error = %reason, "card wait: host device removed while waiting");
             super::fail(format_args!(
                 "card wait: host device removed ({reason}) while waiting on {what} ({ms} ms)"
             ));
         }
         if let Some(b) = bound()
-            && started.elapsed() >= b
+            && elapsed >= b
         {
             super::fail(format_args!(
                 "card wait: {what} hung past {} s (LARP_CARD_WAIT_BOUND_S); host submissions started {}, finished {}",
-                started.elapsed().as_secs(),
+                elapsed.as_secs(),
                 super::STARTED.load(std::sync::atomic::Ordering::Relaxed),
                 super::FINISHED.load(std::sync::atomic::Ordering::Relaxed),
             ));

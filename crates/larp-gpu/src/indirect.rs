@@ -563,22 +563,90 @@ fn big_render_for(w: u32, h: u32, scale: f32) -> bool {
 }
 
 /// Whether the current render target exceeds [`BIG_RENDER`] effective pixels
-/// (override with `LARP_SPLIT_UNREAD=1|0`).
+/// (above ~1440p / 4K Quality, e.g. 4K native or 4K Ultra Quality / DLAA).
 pub(crate) fn big_render() -> bool {
-    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    if let Some(v) = *OVERRIDE.get_or_init(|| {
-        std::env::var("LARP_SPLIT_UNREAD")
-            .ok()
-            .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" => Some(false),
-                _ => None,
-            })
-    }) {
-        return v;
-    }
     let (w, h) = larp_core::NATIVE_OUTPUT.get().copied().unwrap_or((3840, 2160));
     big_render_for(w, h, crate::dlss::effective_scale())
+}
+
+/// `LARP_SPLIT_UNREAD=1` (opt-in, default OFF; `W9A-2` / `09-darner bf9947db`):
+/// splits `Bound::Unread` indirect dispatches into multiple parts even though
+/// no bound was read for them. Off by default so particle/batch-builder
+/// dispatches run directly without ~5 ms/frame of clamp+barrier overhead at 4K,
+/// while [`OVER`] and [`OVER_Q3`] (when `q3_split() || big_render()`) stay split.
+pub(crate) fn split_unread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SPLIT_UNREAD").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
+        tracing::info!(
+            on,
+            "indirect: split Bound::Unread dispatches into parts (LARP_SPLIT_UNREAD=1)"
+        );
+        on
+    })
+}
+
+/// Validates a supported single-argument indirect command signature and returns
+/// the total byte range `stride * max` (`W9C-6` / `50-larp-nerr 32382ef`).
+pub(crate) fn record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,            // draw
+        1 => 20,            // indexed draw
+        2 | 10 | 105 => 12, // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    if max == 0 || stride < minimum || !stride.is_multiple_of(4) {
+        return None;
+    }
+    u64::from(stride).checked_mul(u64::from(max))
+}
+
+/// Keeps the original indirect argument resource window through reflection
+/// record shift corrections (`+64` / `-64`), because a host shadow can be
+/// wider than the title's argument resource or span adjacent buffers
+/// (`W9C-6` / `50-larp-nerr 32382ef`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Records {
+    base: u64,
+    width: u64,
+    offset: u64,
+    pub(crate) bytes: u64,
+}
+
+impl Records {
+    /// Builds a validated resource-bounded record window.
+    pub(crate) fn new(base: u64, width: u64, offset: u64, bytes: u64) -> Option<Self> {
+        let records = Self { base, width, offset, bytes };
+        records.address(0, 0)?;
+        Some(records)
+    }
+
+    /// Builds a validated raw virtual-address window (for `execute_indirect_gfx_va`
+    /// where the caller supplies a validated virtual address without a resource width).
+    pub(crate) fn from_va(address: u64, bytes: u64) -> Option<Self> {
+        if address == 0 || bytes == 0 || !address.is_multiple_of(4) {
+            return None;
+        }
+        address.checked_add(bytes)?;
+        Some(Self { base: address, width: bytes, offset: 0, bytes })
+    }
+
+    /// Resolves the shifted virtual address after applying `(forward, back)` byte
+    /// adjustments while enforcing 4-byte alignment and original resource bounds.
+    pub(crate) fn address(self, forward: u64, back: u64) -> Option<u64> {
+        let offset = self.offset.checked_add(forward)?.checked_sub(back)?;
+        if self.bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(self.bytes)? > self.width {
+            return None;
+        }
+        let address = self.base.checked_add(offset)?;
+        address.checked_add(self.bytes)?;
+        (self.base != 0 && address.is_multiple_of(4)).then_some(address)
+    }
 }
 
 /// Number of `ExecuteIndirect` parts to issue for a generic split dispatch:
@@ -966,17 +1034,18 @@ impl BoundClass {
                 if hw_covers_all {
                     return (Some(Bound::Screen), 1);
                 }
-                if q3_split() {
+                if q3_split() || big_render() {
+                    (None, split_parts())
+                } else if let Some(b) = fallback {
+                    (Some(b), 1)
+                } else if split_unread() {
                     (None, split_parts())
                 } else {
-                    match fallback.or_else(|| (!big_render()).then_some(Bound::Unread)) {
-                        Some(b) => (Some(b), 1),
-                        None => (None, split_parts()),
-                    }
+                    (Some(Bound::Unread), 1)
                 }
             }
             Self::Unread => {
-                if hw_covers_all || !big_render() {
+                if hw_covers_all || !split_unread() {
                     (Some(Bound::Unread), 1)
                 } else {
                     (None, split_parts())
@@ -992,13 +1061,15 @@ impl BoundClass {
 }
 
 #[cfg(test)]
-fn bounded_at(hash: &str, q3: bool, big: bool) -> Option<Bound> {
-    if OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok() || (q3 && OVER_Q3.binary_search(&hash).is_ok()) {
+fn bounded_at(hash: &str, q3: bool, big: bool, unread_split: bool) -> Option<Bound> {
+    if OVER.binary_search_by_key(&hash, |&(h, _)| h).is_ok()
+        || ((q3 || big) && OVER_Q3.binary_search(&hash).is_ok())
+    {
         return None;
     }
     match BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)) {
         Ok(i) => Some(BOUNDED[i].1),
-        Err(_) => (!big).then_some(Bound::Unread),
+        Err(_) => (!unread_split).then_some(Bound::Unread),
     }
 }
 
@@ -2426,8 +2497,8 @@ mod tests {
     #[test]
     fn trail_map_runs_the_last_group_in_a_second_dispatch() {
         assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0));
-        assert_eq!(bounded_at("0f303afc7d91c03a", false, false), None);
-        assert_eq!(bounded_at("0f303afc7d91c03b", false, false), Some(Bound::Unread));
+        assert_eq!(bounded_at("0f303afc7d91c03a", false, false, false), None);
+        assert_eq!(bounded_at("0f303afc7d91c03b", false, false, false), Some(Bound::Unread));
     }
 
     #[test]
@@ -2437,9 +2508,49 @@ mod tests {
         assert!(BOUNDED.windows(2).all(|w| w[0].0 < w[1].0), "BOUNDED must stay sorted");
         for &h in OVER_Q3 {
             assert!(OVER.binary_search_by_key(&h, |&(k, _)| k).is_err(), "{h} is already in OVER");
-            assert_ne!(bounded_at(h, false, false), None, "{h} is not split below GI Ultra");
-            assert_eq!(bounded_at(h, true, false), None, "{h} must split when Q3 is active");
+            assert_ne!(bounded_at(h, false, false, false), None, "{h} is not split below GI Ultra / 4K");
+            assert_eq!(bounded_at(h, true, false, false), None, "{h} must split when Q3 is active");
+            assert_eq!(bounded_at(h, false, true, false), None, "{h} must split at 4K (big_render)");
         }
+        // W9A-2: Bound::Unread stays unsplit at 4K by default unless LARP_SPLIT_UNREAD=1.
+        assert_eq!(bounded_at("deadbeef00000001", false, true, false), Some(Bound::Unread));
+        assert_eq!(bounded_at("deadbeef00000001", true, true, false), Some(Bound::Unread));
+        assert_eq!(bounded_at("deadbeef00000001", false, false, true), None);
+    }
+
+    #[test]
+    fn indirect_records_require_a_supported_aligned_signature() {
+        let bytes = |kind, stride, count| record_bytes(&[[kind, 0, 0, 0]], stride, count);
+        for (kind, minimum) in [(0, 16), (1, 20), (2, 12), (10, 12), (105, 12)] {
+            assert_eq!(bytes(kind, minimum, 3), Some(3 * u64::from(minimum)));
+            assert_eq!(bytes(kind, 32, 2), Some(64));
+            assert_eq!(bytes(kind, minimum - 4, 1), None);
+            assert_eq!(bytes(kind, minimum + 1, 1), None);
+            assert_eq!(bytes(kind, minimum, 0), None);
+        }
+        assert_eq!(bytes(99, 16, 1), None);
+        assert_eq!(record_bytes(&[[0; 4]; 2], 32, 1), None);
+        assert_eq!(bytes(2, 16, u32::MAX), Some(16 * u64::from(u32::MAX)));
+    }
+
+    #[test]
+    fn indirect_offsets_stay_in_the_original_argument_and_count_buffers() {
+        let at = |offset, len| Records::new(0x1000, 76, offset, len);
+        let first = at(0, 12).unwrap();
+        let last = at(64, 12).unwrap();
+        assert_eq!(first.address(64, 0), Some(0x1040));
+        assert_eq!(last.address(0, 64), Some(0x1000));
+        assert_eq!(first.address(0, 64), None);
+        assert_eq!(last.address(64, 0), None);
+        assert_eq!(last.address(u64::MAX, 0), None);
+        assert!(at(64, 24).is_none());
+        assert!(at(72, 4).is_some());
+        for offset in [2, 73, 76, u64::MAX - 3] {
+            assert!(at(offset, 4).is_none());
+        }
+        assert!(Records::new(0x1001, 4, 0, 4).is_none());
+        assert!(Records::new(u64::MAX - 7, 16, 8, 4).is_none());
+        assert!(Records::new(u64::MAX - 3, 4, 0, 4).is_none());
     }
 
     #[test]
