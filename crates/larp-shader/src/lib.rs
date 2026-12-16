@@ -93,6 +93,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mesh_bounds.rs"),
+        include_str!("emit/mesh_link.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),
         include_str!("emit/mod.rs"),

@@ -116,6 +116,7 @@ mod levers;
 mod lower;
 mod made;
 mod mesh_bounds;
+pub mod mesh_link;
 mod meshexact;
 mod own_bits;
 mod postfx;
@@ -1372,7 +1373,7 @@ pub fn emit(
     }
     // `LARP_F16_NATIVE` (report or 1): the narrowings of the form that stands, counted once.
     f16native::begin();
-    let gone = by_hash::stripped_gone(c);
+    let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
     let loops_open = by_hash::loops_open(c);
     let r = ir::with_gone(gone, || {
         ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {

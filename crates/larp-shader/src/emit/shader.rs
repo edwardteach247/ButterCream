@@ -1093,6 +1093,24 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        let (ud_size, opt_summary) = self.prepare();
+        self.serialize(ud_size, opt_summary)
+    }
+
+    /// Finished container with optional `mesh_link` stage interface specialization
+    /// (`37-legend fc9bb4c`, `W8D-5`).
+    pub fn finish_stage(mut self) -> Result<Vec<u8>, &'static str> {
+        let (ud_size, opt_summary) = self.prepare();
+        if self.pixel || self.mesh.is_some() {
+            super::mesh_link::apply(&mut self)?;
+        }
+        Ok(self.serialize(ud_size, opt_summary))
+    }
+
+    fn prepare(&mut self) -> (u32, super::bitcode::opt::OptSummary) {
+        if self.pixel {
+            align_unread_pixel_inputs(&mut self.inputs);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1175,6 +1193,10 @@ impl Shader {
         } else if self.m.usage().native_16bit {
             self.flags |= flags::NATIVE_16BIT;
         }
+        (ud_size, opt_summary)
+    }
+
+    fn serialize(mut self, ud_size: u32, opt_summary: super::bitcode::opt::OptSummary) -> Vec<u8> {
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1733,6 +1755,23 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// A per-vertex fetch can make a packed float constant during lowering
+/// (`37-legend 1b44365`, `W8D-5`). DXIL requires a single interpolation mode for
+/// the row, so align unread generic linear floats with unambiguous flat siblings.
+fn align_unread_pixel_inputs(inputs: &mut [SigElement]) {
+    for i in 0..inputs.len() {
+        let field = &inputs[i];
+        let Some(row) = field.row else { continue };
+        if field.kind != 0 || field.comp != 9 || field.usage != 0 || field.interp != 2 {
+            continue;
+        }
+        let mut reads = inputs.iter().filter(|e| e.row == Some(row) && e.usage != 0);
+        if reads.next().is_some_and(|e| e.interp == 1) && reads.all(|e| e.interp == 1) {
+            inputs[i].interp = 1;
+        }
     }
 }
 

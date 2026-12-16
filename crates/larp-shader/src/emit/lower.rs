@@ -8657,6 +8657,16 @@ impl<'a> Lower<'a> {
         } else {
             r
         };
+        // `[CLEAN-ROOM ONLY]` (`W8D-5` / `0x4af5fbd9`, `0xed4cf75b`): in pixel-shader
+        // "next distinct value" waterfall loops, `WaveActiveMin` excludes helper lanes and
+        // returns identity (`u32::MAX`) once all non-helper lanes leave, trapping active
+        // helper lanes until `LOOP_LIMIT`. Returning the helper lane's own `arg` lets it
+        // match on pass 1 and exit immediately while inactive helpers still see `u32::MAX`.
+        let r = if self.s.pixel && prefix.is_none() && op == Op::MinU {
+            self.helper_reads_own(arg, r)
+        } else {
+            r
+        };
         Ok(if float { self.as_int(r) } else { r })
     }
 
@@ -9071,7 +9081,7 @@ impl<'a> Lower<'a> {
         let packed_t252 = super::packed_t252_enabled();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_stage().map_err(|why| unsupported(0, why))?
         };
         Ok(Lowered {
             wave_size,
@@ -17262,20 +17272,13 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 int(self, r)
             }
-            "v_mov_b32" if super::levers::isa_exact() => {
+            "v_mov_b32" => {
+                // Bitwise sign-bit moves (`#2095` / `17-revive 70f0e6a`, `W8D-5`): unconditional.
                 let a = self.src_bits(inst, 0)?;
                 if v.clamp || v.omod != 0 {
                     let a = self.as_float(a);
                     return float(self, a);
                 }
-                int(self, a)
-            }
-            "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
-                    return float(self, a);
-                }
-                let a = s(self, 0)?;
                 int(self, a)
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
@@ -17600,9 +17603,9 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
-                if name == "v_cvt_rpi_i32_f32" && super::levers::isa_exact() {
-                    // floor(x) + 1 where x - floor(x) >= 0.5, else floor(x): the exact
-                    // floor(x + 0.5), without the f32 add's rounding (`LARP_ISA_EXACT`).
+                if name == "v_cvt_rpi_i32_f32" {
+                    // floor(x) + 1 where x - floor(x) >= 0.5, else floor(x): exact
+                    // floor(x + 0.5), without the f32 add's rounding (`#2095` / `W8D-5`).
                     let down = self.unary(27, a);
                     let frac = self.s.m.bin(c, Bin::Sub, a, down);
                     let h = self.s.m.f32(0.5f32.to_bits());
@@ -17610,14 +17613,8 @@ impl<'a> Lower<'a> {
                     let one = self.s.m.f32(1.0f32.to_bits());
                     let next = self.s.m.bin(c, Bin::Add, down, one);
                     a = self.s.m.select(c, up, next, down);
-                } else {
-                    if name == "v_cvt_rpi_i32_f32" {
-                        let h = self.s.m.f32(0.5f32.to_bits());
-                        a = self.s.m.bin(c, Bin::Add, a, h);
-                    }
-                    if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
-                        a = self.unary(27, a);
-                    }
+                } else if name == "v_cvt_flr_i32_f32" {
+                    a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
@@ -17852,16 +17849,11 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if (v.abs != 0 || v.neg != 0) && super::levers::isa_exact() {
-                    // Sign-bit moves on the bits the select passes through (`LARP_ISA_EXACT`).
+                if v.abs != 0 || v.neg != 0 {
+                    // Sign-bit moves on the bits the select passes through (`#2095` / `W8D-5`).
                     let (a, bb) = (self.src_bits(inst, 0)?, self.src_bits(inst, 1)?);
                     let r = self.s.m.select(c, cond, bb, a);
                     return int(self, r);
-                }
-                if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                    let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
@@ -17960,6 +17952,14 @@ impl<'a> Lower<'a> {
                     lane
                 };
                 let r = self.read_lane(a, lane);
+                // `[CLEAN-ROOM ONLY]` (`W8D-5` / `0x4af5fbd9`, `0xed4cf75b`): dynamic
+                // ballot-driven `v_readlane_b32` in pixel waterfalls sees `lane = -1` once
+                // non-helper lanes exit; give helper lanes their own `a` so they exit on pass 1.
+                let r = if !matches!(lane, V::Const(_)) {
+                    self.helper_reads_own(a, r)
+                } else {
+                    r
+                };
                 int(self, r)
             }
             "v_writelane_b32" => {
@@ -20840,6 +20840,15 @@ impl<'a> Lower<'a> {
             };
             match call {
                 Some((op_name, opcode)) => {
+                    // `18-larpcity-neo 4300e9fc` (`W8D-5`): non-pixel `sample`/`sampleBias`
+                    // lowered to `sampleLevel.f32` (opcode 62) with `has_cl` must still clamp
+                    // its explicit LOD by `FMax(lod, clamp)`.
+                    if opcode == 62
+                        && has_cl
+                        && let Some(lod) = args.last_mut()
+                    {
+                        *lod = self.binary(35, *lod, clamp);
+                    }
                     let mut rs = Vec::new();
                     for &sh in &shs {
                         args[1] = sh;
