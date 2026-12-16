@@ -112,6 +112,7 @@ mod f16native;
 pub mod hdr_join;
 #[cfg(feature = "host")]
 pub mod host;
+pub mod hpairs;
 mod interphigh;
 mod join;
 mod levers;
@@ -163,12 +164,13 @@ pub use lower::{
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, DirectPlan, DirectSource,
-    GLOBAL_SAMPLER_SPACE, MAX_DIRECT_SLOTS, MEMORY_FAULTS, MEMORY_PAGES, PS_USER_DATA_REG,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT,
-    TABLE_SLOT_MASK, TABLE_STRUCTURE, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE,
-    USER_QUAD_MASK, USER_REFLECTIONS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT,
-    REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, VIEW_INTEGER,
+    GLOBAL_SAMPLER_SPACE, IN_HEAP_UNITS, MAX_DIRECT_SLOTS, MEMORY_FAULTS, MEMORY_PAGES,
+    PS_USER_DATA_REG, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_MASK, SHIFT_STRUCTURE,
+    SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
+    SLOT_TABLES, SLOT_TABLES_PS, TABLE_SHIFT_SHIFT, TABLE_SLOT_MASK, TABLE_STRUCTURE,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_CONSTANT, REFLECTION_FRAME,
+    REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES, VIEW_INTEGER,
     VIEW_SHIFT_MASK, VIEW_SHIFT_SHIFT, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRUCTURE,
     VIRTUAL_VIEWS_MAX, direct_plan, heap_view_slot, indirection_table_enabled,
     indirection_view_slot, is_direct_constant_slot, set_indirection_table, set_view_heap_limit,
@@ -1031,6 +1033,17 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 
 /// [`translate`] with all table views kept in [`SLOT_TABLES`] (no `direct_constants`),
 /// for shader replacements or multi-stage pipelines exceeding the 64-dword root budget.
+/// [`translate`] with 16-bit attribute pairs unpacked whatever `LARP_HALF_PAIRS` says
+/// (`hpairs`; for pipelines beside replaced shaders or non-triangle topologies).
+pub fn translate_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    hpairs::with_level(hpairs::Level::Off, || translate(container))
+}
+
+/// [`translate_quad_masked`] with 16-bit attribute pairs unpacked (`hpairs`).
+pub fn translate_quad_masked_unpacked(container: &[u8]) -> Result<HostShader, ShaderError> {
+    hpairs::with_level(hpairs::Level::Off, || translate_quad_masked(container))
+}
+
 pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_lists(|| translate(container))
 }
@@ -1301,6 +1314,13 @@ pub(crate) fn w4_early_counts_for_current() -> bool {
     by_hash::tune_table::current_tune()
         .and_then(|tv| tv.early_counts)
         .unwrap_or_else(w4_early_counts)
+}
+
+/// Whether adjacent 1-dword `rawBufferLoad` coalescing + host offset masks (`bitcode::groups`,
+/// `LARP_LOAD_GROUPS`, default ON; `26-mandy` W9D+-3) are enabled.
+pub(crate) fn load_groups_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_LOAD_GROUPS", true))
 }
 
 pub(crate) fn mesh_guard_merge() -> bool {
