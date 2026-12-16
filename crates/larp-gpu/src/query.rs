@@ -3,7 +3,7 @@
 //! A title heap keeps one answer per query ([`Answers`]). The title's
 //! occlusion queries run as host queries in segments ([`OnList`]): at every
 //! title Begin or End the host query open on the host list is ended, and if
-//! title queries are still open a new one is begun, so at most one host
+//! still needed a new one begins at the next draw, so at most one host
 //! occlusion query is active at a time although the title nests them
 //! (Vulkan forbids two active queries of one type). Each segment's count is
 //! added to every title query that was open for it when the list has run;
@@ -300,9 +300,10 @@ impl Queries {
         }
     }
 
-    /// Begins a segment for the open queries, if there are any.
+    /// Begins a segment for the open queries, if there are any and none is open
+    /// (`W9C-6` / `50-larp-nerr f87f30c`: lazily opened at raster draws).
     fn begin_segment(&mut self, list: &crate::host::HostList) {
-        if self.open.is_empty() {
+        if self.segment.is_some() || self.open.is_empty() {
             return;
         }
         let slot = self.used;
@@ -433,7 +434,6 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
     if q.open.len() >= OPEN_MOST {
         count(C_FULL, 1);
         list.defer_write(heap.answers.answer(index) as *mut u8, crate::queue::Written::Own(OLD), 8);
-        q.begin_segment(list);
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -452,7 +452,6 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         cut: false,
         lost: false,
     });
-    q.begin_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 
@@ -478,7 +477,6 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
             let mut o = q.open.remove(at);
             q.flush(list, &mut o);
             finish(list, &o);
-            q.begin_segment(list);
         }
     }
     list.queries().open.store(!q.open.is_empty(), Ordering::Relaxed);
@@ -487,6 +485,16 @@ pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u3
         heap.answers.pending(index).store(1, Ordering::Relaxed);
         let at = std::ptr::from_ref(heap.answers.pending(index)) as *mut u8;
         list.defer_write(at, crate::queue::Written::Own(0), 8);
+    }
+}
+
+/// Only raster work can contribute samples (`W9C-6` / `50-larp-nerr f87f30c`).
+/// Nested boundaries around compute or structure builds need no driver
+/// `BeginQuery` calls or readback slots until an actual raster draw runs.
+#[inline]
+pub(crate) fn before_draw(list: &crate::host::HostList) {
+    if list.queries().open() {
+        list.queries().state().begin_segment(list);
     }
 }
 
@@ -519,15 +527,14 @@ pub(crate) fn drawn(list: &crate::host::HostList, ran: bool, what: impl FnOnce()
 }
 
 /// Records `work`, a draw of the layer's own, into `list` outside the
-/// title's queries: the open segment ends before it and another begins
-/// after, so no query counts its samples.
+/// title's queries: the open segment ends before it and resumes lazily on the
+/// next title raster draw (`before_draw`), so no query counts its samples.
 pub(crate) fn outside(list: &crate::host::HostList, work: impl FnOnce()) {
     if !list.queries().open() {
         return work();
     }
     list.queries().state().end_segment(list);
     work();
-    list.queries().state().begin_segment(list);
 }
 
 /// `list` is closed where its title list waits for a memory value
@@ -559,7 +566,6 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
         q.hold(&o.answers);
     }
     q.open = open;
-    q.begin_segment(list);
     list.queries().open.store(true, Ordering::Relaxed);
 }
 

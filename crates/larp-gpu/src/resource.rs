@@ -429,6 +429,52 @@ impl Twin {
     }
 }
 
+/// `LARP_TWIN_KEEP` (default ON; `0`/`off`/`false`/`no` disables; `W9C+-1` /
+/// `44-lumegx-rdna1 c626343`): elides redundant per-list depth<->twin copies
+/// and depth-plane restore passes when the twin is already synced and no write
+/// modified the depth texture or twin since.
+pub(crate) fn twin_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_TWIN_KEEP").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "depth twins: per-list twin sync & write elision (LARP_TWIN_KEEP)");
+        on
+    })
+}
+
+/// Per-frame counts of elided depth-twin operations (`[0]` = colour/stencil copies,
+/// `[1]` = depth-plane restore passes) under `LARP_TWIN_KEEP`.
+pub(crate) static TWINS_KEPT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Which of the twins of a depth texture an unordered view with the title's
+/// description `desc` names: `1` = colour twin (single plane, or stencil plane
+/// when the view names plane 1 or a stencil format), `2` = depth plane's twin.
+pub(crate) fn twin_view_planes(twin: &Twin, desc: Option<&[u32; 10]>) -> u8 {
+    if twin.through.is_none() || twin.plane.is_none() {
+        return 1;
+    }
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2DARRAY: u32 = 5;
+    let Some(w) = desc else {
+        return 2;
+    };
+    let plane = match w[1] {
+        TEXTURE2D => w[3],
+        TEXTURE2DARRAY => w[5],
+        _ => 0,
+    };
+    let fmt = pc_format(w[0]);
+    // Stencil formats: R8_UINT (62), X24_TYPELESS_G8_UINT (47), X32_TYPELESS_G8X24_UINT (22).
+    if plane == 1 || matches!(fmt, 22 | 47 | 62) {
+        1
+    } else {
+        2
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -1419,6 +1465,9 @@ impl Drop for Backing {
 #[repr(C)]
 struct Resource {
     object: Object,
+    /// Monotonic allocation identity: unlike a title pointer it does not recur
+    /// on address reuse (`W9C-6` / `50-larp-nerr d0a1346`).
+    identity: u64,
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
@@ -1491,9 +1540,24 @@ pub(crate) struct HostTexture {
     /// Placed in the shared alias-pool heap (`crate::poolheap`): unwritten
     /// render-target pixels may inherit stale VRAM from aliased siblings unless
     /// cleared on `LAYOUT_UNDEFINED` / `DISCARD` acquisition (`crate::barriers`).
+    /// Whether this texture was placed inside the shared alias-pool heap
+    /// (`crate::poolheap`) or shared-depth heap.
     aliased: bool,
+    /// Whether this texture's guest address lies inside a title alias pool
+    /// (`crate::regions::pool_range_of`), whether placed in a shared pool heap
+    /// or committed with memory of its own (e.g., 16-32 GB GPUs with
+    /// `LARP_ALIAS_SHARE=0`).
+    in_alias_pool: bool,
+    /// Title-specified clear color (if non-depth & finite) for `LARP_DISCARD_ZERO=auto`
+    /// and hardware fast-clear matching (`W9A+-2`, `57-larp-more-better`).
+    clear_color: Option<[f32; 4]>,
+    /// True only while a freshly committed (`!aliased`) host texture is still
+    /// guaranteed WDDM/D3D12 zero-initialized at birth. Currently kept disabled
+    /// via `take_known_zero_at_birth()` returning `false` (soundness under
+    /// out-of-order submission & DISCARD compression invalidation).
+    known_zero_at_birth: std::sync::atomic::AtomicBool,
     /// True when this aliased UAV-only texture was promoted with
-    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3`) so
+    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET` (`#6604` / `V3-4.3` / S3) so
     /// `barriers::texture_aliased` routes it through `taken()` (skipping
     /// `Kept`/`Written` while fast-clearing `Cleared`).
     promoted_rt: bool,
@@ -1841,7 +1905,7 @@ fn targets_at() -> &'static std::sync::RwLock<crate::host::FastMap<u64, usize>> 
 /// With `crate::formatviews` such a view of a pair its table casts is a
 /// view of the written texture itself ([`cast_at`]), and has no texture of
 /// its own.
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<TextureRef> {
     use std::sync::atomic::Ordering::Relaxed;
     if this.is_null() {
         return None;
@@ -1850,10 +1914,47 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one_texture(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    same_shape(&resource(other).desc, &r.desc).then_some(other)
+    // Pin the current owner before releasing `targets_at()`'s lock (`W9C-6` /
+    // `50-larp-nerr d0a1346`). Final release unlinks under `targets_at().write()`
+    // before reclaiming the Box. Drop the lock before even a shape rejection
+    // could drop the last reference (avoiding re-entrant write-lock deadlock!).
+    let other = {
+        let targets = targets_at().read().unwrap_or_else(|e| e.into_inner());
+        TextureRef::acquire(*targets.get(&(r.data() as u64))?)?
+    };
+    same_shape(&resource(other.get()).desc, &r.desc).then_some(other)
+}
+
+/// Pinned reference to a live title texture resource (`W9C-6` / `50-larp-nerr d0a1346`),
+/// preventing release/reuse races while recording render-target alias copies.
+pub(crate) struct TextureRef(usize);
+
+impl TextureRef {
+    fn acquire(at: usize) -> Option<Self> {
+        if at == 0 {
+            return None;
+        }
+        // SAFETY: caller holds `targets_at()` read lock; `Drop for Resource`
+        // takes `targets_at().write()` before deallocating `Box<Resource>`, and
+        // `add_ref_alive` returns `false` if refcount already reached 0.
+        unsafe { object::add_ref_alive(at as This) }.then_some(Self(at))
+    }
+
+    #[inline]
+    pub(crate) fn get(&self) -> This {
+        self.0 as This
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        resource(self.get()).identity
+    }
+}
+
+impl Drop for TextureRef {
+    fn drop(&mut self) {
+        resource_release(self.0 as This);
+    }
 }
 
 /// Whether `d` describes a texture of a counted level chain and layers
@@ -2098,7 +2199,21 @@ fn hosted_make<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     let mut host = HostTexture::new(texture, layout);
     host.filled = fills(&r.desc);
     host.aliased = aliased;
-    host.promoted_rt = aliased && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
+    host.in_alias_pool = aliased || (at != 0 && crate::regions::pool_range_of(at).is_some());
+    if (r.desc.flags & 2) == 0
+        && let Some(cv) = r.host.clear
+    {
+        let c = [
+            f32::from_bits(cv[1]),
+            f32::from_bits(cv[2]),
+            f32::from_bits(cv[3]),
+            f32::from_bits(cv[4]),
+        ];
+        if c.iter().all(|v| v.is_finite()) {
+            host.clear_color = Some(c);
+        }
+    }
+    host.promoted_rt = host.in_alias_pool && (r.desc.flags & 1) == 0 && (host.flags & 1) != 0;
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
         add(N::Made, 1);
@@ -2453,6 +2568,9 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             aliased: false,
+            in_alias_pool: false,
+            clear_color: None,
+            known_zero_at_birth: std::sync::atomic::AtomicBool::new(false),
             promoted_rt: false,
             aliased_rtvs: std::sync::OnceLock::new(),
             vrs_watched: std::sync::atomic::AtomicBool::new(false),
@@ -2577,6 +2695,67 @@ impl HostTexture {
     #[inline]
     pub(crate) fn aliased(&self) -> bool {
         self.aliased
+    }
+
+    /// Alias for [`Self::aliased`] (shared pool-heap placement).
+    #[inline]
+    pub(crate) fn pooled(&self) -> bool {
+        self.aliased
+    }
+
+    /// Whether this texture's guest address lies inside a title alias pool
+    /// (`crate::regions::pool_range_of`), whether pooled or committed.
+    #[inline]
+    pub(crate) fn in_alias_pool(&self) -> bool {
+        self.in_alias_pool
+    }
+
+    /// Title-specified clear color, if any (non-depth & finite).
+    #[inline]
+    pub(crate) fn clear_color(&self) -> Option<[f32; 4]> {
+        self.clear_color
+    }
+
+    /// True when the texture's effective discard-clear value is all zero bits.
+    #[inline]
+    pub(crate) fn clear_color_is_zero(&self) -> bool {
+        self.clear_color
+            .is_none_or(|c| c.iter().all(|v| v.to_bits() == 0))
+    }
+
+    /// Consumes the birth-zero guarantee if active.
+    ///
+    /// Kept disabled (`false`) per `57-larp-more-better` v0.6.1 Opus P1-1:
+    /// recording-time elision is unsafe under out-of-order command list
+    /// submission, list re-execution, and DISCARD color-compression invalidation;
+    /// S3 ROP fast-clear handles the clear safely in hardware.
+    #[inline]
+    pub(crate) fn take_known_zero_at_birth(&self) -> bool {
+        let _ = self
+            .known_zero_at_birth
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        false
+    }
+
+    /// Invalidates any birth-zero guarantee once a write, bind, or barrier touches this texture.
+    #[inline]
+    pub(crate) fn clear_known_zero_at_birth(&self) {
+        if self.known_zero_at_birth.load(std::sync::atomic::Ordering::Relaxed) {
+            self.known_zero_at_birth
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_known_zero_at_birth(&self) -> bool {
+        self.known_zero_at_birth.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn s3_upgraded_rtv(&self) -> bool {
+        self.promoted_rt
     }
 
     /// Whether this host texture is a render target placed in the shared
@@ -3068,11 +3247,11 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let aliased_pool = std::cell::Cell::new(false);
-    // `#6604` / `V3-4.3`: promote clearable single-sample UAV alias-pool members with
-    // `ALLOW_RENDER_TARGET` matching `create_at_address` so discards use hardware
-    // `ClearRenderTargetView` instead of DMA `copy_zeros`. Non-pool/fallback textures
-    // keep the unmodified `plain` / `desc1` / `clear_value`.
-    let flagged = at != 0 && clearable_desc(d).flags != d.flags;
+    let in_alias_pool = at != 0 && crate::regions::pool_range_of(at).is_some();
+    // `#6604` / `V3-4.3` / `W9A+-2` S3: promote clearable single-sample UAV alias-pool
+    // members (pooled or committed when `s3_fast_clear_enabled()`) with `ALLOW_RENDER_TARGET`
+    // so discards use hardware `ClearRenderTargetView` instead of DMA `copy_zeros`.
+    let flagged = at != 0 && crate::barriers::s3_fast_clear_enabled() && clearable_desc(d).flags != d.flags;
     let pool_plain = if flagged {
         D3D12_RESOURCE_DESC {
             Flags: D3D12_RESOURCE_FLAGS(plain.Flags.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0),
@@ -3089,6 +3268,9 @@ fn host_texture(
     } else {
         clear_value
     };
+    let commit_s3_upgrade = flagged && in_alias_pool;
+    let commit_desc1 = if commit_s3_upgrade { pool_desc1 } else { desc1 };
+    let commit_clear = if commit_s3_upgrade { pool_clear } else { clear_value };
     let in_pool = if at != 0 {
         crate::poolheap::texture(at, &pool_plain)
             .or_else(|| crate::poolheap::shared_depth::texture(at, &plain))
@@ -3177,9 +3359,9 @@ fn host_texture(
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
-                &desc1,
+                &commit_desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
@@ -3337,8 +3519,10 @@ fn new_resource(
     clear: *const c_void,
     casts: &[u32],
 ) -> Box<Resource> {
+    static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
+        identity: NEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         desc,
         heap,
         heap_flags,
@@ -4748,5 +4932,53 @@ mod clearable_desc_tests {
             false
         });
         assert_eq!(seen.get(), Some((UNORDERED, 26, 1)));
+    }
+
+    #[test]
+    fn alias_source_survives_release_and_replacement_at_the_same_address() {
+        let mut bytes = [0u8; 256];
+        let data = bytes.as_mut_ptr();
+        let make = |flags| {
+            let desc = ResourceDesc {
+                dimension: 3,
+                alignment: 0,
+                width: 8,
+                height: 8,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                flags,
+            };
+            let heap = HeapProperties {
+                kind: 1,
+                cpu_pages: 0,
+                pool: 0,
+                creation_nodes: 1,
+                visible_nodes: 1,
+            };
+            let r = new_resource(desc, heap, 0, Backing::Address(data), 0, std::ptr::null(), &[]);
+            r.host.placed.store(flags == 0, std::sync::atomic::Ordering::Relaxed);
+            let ptr = Box::into_raw(r) as This;
+            object::add_ref(ptr); // title's reference, as in hand_out
+            textures().insert(ptr as usize);
+            if flags != 0 {
+                targets_at().write().unwrap().insert(data as u64, ptr as usize);
+            }
+            ptr
+        };
+        let view = make(0);
+        let old = make(1);
+        let held = alias_of(view).unwrap();
+        assert_eq!(resource_release(old), 1);
+        let replacement = make(1);
+        assert_ne!(alias_of(view).unwrap().id(), held.id());
+        drop(held);
+        assert_eq!(alias_of(view).unwrap().get(), replacement);
+        assert_eq!(resource_release(replacement), 0);
+        assert!(alias_of(view).is_none());
+        resource_release(view);
     }
 }

@@ -1612,6 +1612,27 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// The fed heap's `Shadow` copy once initialized (lock-free, for `W9A-5`
+/// `fills_after::plan` GPU-written CBV fill recovery).
+#[inline(always)]
+pub(crate) fn fed_shadow() -> Option<&'static Arc<Shadow>> {
+    FED.get()
+}
+
+/// Sorted, non-overlapping title ranges in the fed heap that only the GPU writes
+/// (`cards_own`), snapped lock-free when `<= CARDS_OWN_INLINE_CAP` (`W9A-5`).
+pub(crate) fn card_owned_snapshot() -> Vec<(u64, u64)> {
+    if let Some((len, buf)) = try_read_cards_own_inline() {
+        return buf[..len].iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+    }
+    CARDS_OWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|&(a, b)| (a as u64, b as u64))
+        .collect()
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
@@ -3153,6 +3174,81 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
+/// Sweep-line deduplication planner for overlapping staged fed-heap copies
+/// (`W9C-8` / `04-jaxe 0d0dc76`): resolves each destination byte to the newest
+/// covering write before recording D3D12 `CopyBufferRegion`s.
+mod plan {
+    use std::collections::BinaryHeap;
+
+    #[derive(Default)]
+    pub(super) struct Plan {
+        starts: Vec<(u64, usize)>,
+        active: BinaryHeap<(usize, u64)>,
+        pub(super) spans: Vec<Span>,
+    }
+
+    pub(super) struct Span {
+        pub(super) index: usize,
+        pub(super) at: u64,
+        pub(super) len: u64,
+    }
+
+    impl Plan {
+        pub(super) fn build(&mut self, n: usize, range: impl Fn(usize) -> (u64, u64)) {
+            self.starts.clear();
+            self.active.clear();
+            self.spans.clear();
+            self.starts.extend((0..n).map(|i| (range(i).0, i)));
+            self.starts.sort_unstable_by_key(|&(at, _)| at);
+            let mut next = self.starts.iter().copied().peekable();
+            let mut at = 0u64;
+            loop {
+                if self.active.is_empty() {
+                    let Some(&(start, _)) = next.peek() else {
+                        break;
+                    };
+                    at = start;
+                }
+                while let Some((_, i)) = next.next_if(|&(start, _)| start == at) {
+                    let (_, len) = range(i);
+                    self.active.push((i, at + len));
+                }
+                let Some(&(index, end)) = self.active.peek() else {
+                    break;
+                };
+                if end <= at {
+                    self.active.pop();
+                    continue;
+                }
+                let until = next.peek().map_or(end, |&(start, _)| end.min(start));
+                if let Some(last) = self.spans.last_mut()
+                    && last.index == index
+                    && last.at + last.len == at
+                {
+                    last.len += until - at;
+                } else {
+                    self.spans.push(Span { index, at, len: until - at });
+                }
+                at = until;
+            }
+        }
+    }
+}
+
+fn resolve_uploads_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_RESOLVE_UPLOADS")
+            .or_else(|_| std::env::var("JAXE_RESOLVE_UPLOADS"))
+            .ok();
+        let on = !raw.as_deref().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "heapfeed: sweep-line upload dedup (LARP_RESOLVE_UPLOADS)");
+        on
+    })
+}
+
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send_refs` call.
 /// Returns `(queued, arena_buffers, card_buffer, copy_gen)`; callers must call
@@ -3160,7 +3256,7 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(
     number: u64,
 ) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource, u64)> {
-    let (queued, arenas, buffer, copy_gen, drain_epoch) = {
+    let (mut queued, arenas, buffer, copy_gen, drain_epoch) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
@@ -3211,6 +3307,27 @@ pub(crate) fn take_for_send(
     if crate::cardzones::times() {
         lie(&queued);
     }
+    if queued.len() > 1 && resolve_uploads_enabled() {
+        thread_local! {
+            static PLAN: std::cell::RefCell<plan::Plan> = std::cell::RefCell::default();
+        }
+        queued = PLAN.with_borrow_mut(|p| {
+            p.build(queued.len(), |i| (queued[i].at, queued[i].len));
+            p.spans
+                .iter()
+                .map(|span| {
+                    let q = &queued[span.index];
+                    Queued {
+                        own_buffer: q.own_buffer.clone(),
+                        offset: q.offset + (span.at - q.at),
+                        arena: q.arena,
+                        at: span.at,
+                        len: span.len,
+                    }
+                })
+                .collect()
+        });
+    }
     Some((queued, arenas, buffer, copy_gen))
 }
 
@@ -3243,6 +3360,41 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_spans_match_sequential_writes() {
+        let mut p = plan::Plan::default();
+        let mut state = 17u32;
+        let mut rand = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as usize
+        };
+        for n in (0..128).cycle().take(512) {
+            let mut reference = [None; 512];
+            let mut actual = [None; 512];
+            let mut copies = Vec::new();
+            for index in 0..n {
+                let start = rand() % 448;
+                let len = rand() % 65;
+                copies.push((start as u64, len as u64));
+                for byte in 0..len {
+                    reference[start + byte] = Some((index, byte));
+                }
+            }
+            p.build(n, |i| copies[i]);
+            let mut cursor = 0;
+            for span in &p.spans {
+                let (start, len) = copies[span.index];
+                assert!(span.at >= cursor && span.len > 0);
+                cursor = span.at + span.len;
+                assert!(span.at >= start && cursor <= start + len);
+                for at in span.at..cursor {
+                    actual[at as usize] = Some((span.index, (at - start) as usize));
+                }
+            }
+            assert_eq!(reference, actual);
+        }
+    }
 
     #[test]
     fn direct_stripe_locks_cover_single_and_contended_stripes_without_deadlock() {
