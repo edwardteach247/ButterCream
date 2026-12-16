@@ -943,49 +943,14 @@ pub(crate) fn flush_store_flags_cache() {
     }
 }
 
-/// Per-(encoding, opcode) fast cache for GFX10 store classification (`0 = uncached`,
-/// `1 = no`, `2 = yes`) so `Instruction::name()` + `str::contains` runs at most once
-/// per distinct opcode in the process lifetime.
-#[inline(always)]
-fn classify_opcode_store_bit(i: &larp_shader::gfx10::Instruction, enc_idx: usize) -> bool {
-    use std::sync::atomic::AtomicU8;
-    // 7 encodings x 256 opcodes = 1,792 bytes total (fits in 28 L1 cache lines).
-    static OP_CACHE: [AtomicU8; 7 * 256] = [const { AtomicU8::new(0) }; 7 * 256];
-    let op = usize::from(i.opcode);
-    if op < 256 {
-        let slot = &OP_CACHE[enc_idx * 256 + op];
-        let v = slot.load(Ordering::Relaxed);
-        if v != 0 {
-            return v == 2;
-        }
-        let hit = classify_opcode_slow(i, enc_idx);
-        slot.store(if hit { 2 } else { 1 }, Ordering::Relaxed);
-        hit
-    } else {
-        classify_opcode_slow(i, enc_idx)
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn classify_opcode_slow(i: &larp_shader::gfx10::Instruction, enc_idx: usize) -> bool {
-    match enc_idx {
-        // 0..=4: Mubuf, Mtbuf, Smem, Flat, Global
-        0..=4 => i.name().is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")),
-        // 5: Mimg
-        5 => i.name().is_none_or(|n| n.contains("store") || n.contains("atomic")),
-        // 6: Sop1
-        _ => i.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-    }
-}
-
 /// Single-pass GFX10 instruction decode computing `(stores, stores_by_address,
 /// stores_images)` across `programs` instead of decoding every program three
 /// times (`VIctory-xmem` `c7878cd`, adapted to ButterCreme's exact 3 flags).
 /// Memoized per program bytecode hash in memory AND persisted in `store_flags_v1.bin`
-/// beside the pipeline cache so warm boots skip `gfx10::decode` completely.
+/// beside the pipeline cache; uses `gfx10::writes` single-pass reachable walk (`40-delusion 214f32a`, `W8D-6`)
+/// so cold cache misses skip building a full `Vec<Instruction>`.
 fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool) {
-    use larp_shader::gfx10::{Encoding, decode};
+    use larp_shader::gfx10::{Writes, writes};
     if programs.is_empty() {
         return (true, true, true);
     }
@@ -1003,54 +968,8 @@ fn classify_stores(programs: &[larp_shader::NativeProgram]) -> (bool, bool, bool
         let bits = if let Some(&cached) = cache.map.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             cached
         } else {
-            let mut b = 0u8;
-            if let Ok(code) = decode(&program.code) {
-                for i in &code {
-                    match i.encoding {
-                        Encoding::Mubuf => {
-                            if (b & 1) == 0 && classify_opcode_store_bit(i, 0) {
-                                b |= 1;
-                            }
-                        }
-                        Encoding::Mtbuf => {
-                            if (b & 1) == 0 && classify_opcode_store_bit(i, 1) {
-                                b |= 1;
-                            }
-                        }
-                        Encoding::Smem => {
-                            if (b & 3) != 3 && classify_opcode_store_bit(i, 2) {
-                                b |= 3;
-                            }
-                        }
-                        Encoding::Flat => {
-                            if (b & 3) != 3 && classify_opcode_store_bit(i, 3) {
-                                b |= 3;
-                            }
-                        }
-                        Encoding::Global => {
-                            if (b & 3) != 3 && classify_opcode_store_bit(i, 4) {
-                                b |= 3;
-                            }
-                        }
-                        Encoding::Mimg => {
-                            if (b & 4) == 0 && classify_opcode_store_bit(i, 5) {
-                                b |= 4;
-                            }
-                        }
-                        Encoding::Sop1 => {
-                            if (b & 3) != 3 && classify_opcode_store_bit(i, 6) {
-                                b |= 3;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if b == 7 {
-                        break;
-                    }
-                }
-            } else {
-                b = 7;
-            }
+            let w = writes(&program.code).unwrap_or(Writes::UNKNOWN);
+            let b = u8::from(w.buffer) | (u8::from(w.address) << 1) | (u8::from(w.image) << 2);
             cache.map.write().unwrap_or_else(|e| e.into_inner()).insert(key, b);
             cache.dirty.store(true, Ordering::Release);
             b
