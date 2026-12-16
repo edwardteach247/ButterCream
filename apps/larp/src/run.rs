@@ -326,6 +326,7 @@ pub fn run(
         None
     };
     larp_loader::report_crashes();
+    larp_loader::report_fixup_misses(image.base(), &source_hash);
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|v| v == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
             tracing::info!("parachute mission guard enabled (LARP_PARACHUTE_GUARD=1)");
@@ -406,6 +407,7 @@ pub fn run(
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::hooks::mip_level_pace(&hash, image.base());
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -427,7 +429,10 @@ pub fn run(
     }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
-    crate::hooks::settings(&hash, image.base());
+    if crate::hooks::settings(&hash, image.base()) {
+        // SAFETY: mapped retail image; no title thread runs yet; bytes verified inside `install`.
+        unsafe { crate::rr_reflections::install(&hash, image.base(), image.info().size_of_image as usize) };
+    }
     crate::hooks::ultra_reflection_ranges(&hash, image.base());
     crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
@@ -560,6 +565,7 @@ pub fn run(
     larp_hle::overlay::playtime::checkpoint();
     larp_hle::bench_ipc::flush_on_exit();
     larp_hle::joinwake::at_exit();
+    larp_hle::mips::viewkeep::log_summary();
     crate::subrender_order::at_exit();
     println!("title exited with {code}");
     Ok(())
