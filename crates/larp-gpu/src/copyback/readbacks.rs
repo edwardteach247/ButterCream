@@ -553,21 +553,24 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
-            ranges.retain_mut(|(from, to)| {
-                *from = from.saturating_sub(rb.start);
-                *to = to.saturating_sub(rb.start).min(rb.len);
-                *from < *to
-            });
-            if ranges.is_empty() {
-                continue;
+        run.visit_readback_writes(|w| {
+            let Some(rb) = w.shadow.readback().cloned() else { return };
+            let mut clipped = Vec::new();
+            for &(from, to) in &w.ranges {
+                let f = from.saturating_sub(rb.start);
+                let t = to.saturating_sub(rb.start).min(rb.len);
+                if f < t {
+                    clipped.push((f, t));
+                }
+            }
+            if clipped.is_empty() {
+                return;
             }
             match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
-                Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+                Some((_, _, merged)) => merged.extend(clipped),
+                None => writes.push((rb, w.shadow.clone(), clipped)),
             }
-        }
+        });
     }
     if !writes.is_empty() {
         add(WRITER_SUBMISSIONS, 1);

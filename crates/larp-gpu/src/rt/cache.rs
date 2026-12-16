@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{Lease, PostBuild, Range};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+use super::{Lease, PostBuild, Range, Span};
 use crate::host::FastMap;
 
 pub(crate) const OFF: u8 = 0;
@@ -195,6 +197,20 @@ fn content(h: &mut Hasher, at: u64, len: u64, full: bool) -> Result<(), usize> {
     })
 }
 
+/// Clean-room extension (`W8C-4` #19): also cache static immutable `built()`
+/// BLASes (`!top && !ALLOW_UPDATE && posts.is_empty()`), defaulting ON whenever
+/// `LARP_RT_STRUCT_CACHE` is `LIVE` (`LARP_RT_BUILT_CACHE=0` disables).
+#[inline]
+pub(super) fn built_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        mode() == LIVE
+            && !std::env::var("LARP_RT_BUILT_CACHE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+            })
+    })
+}
+
 pub(super) fn key(d: u64) -> Option<Keyed> {
     match key_of(d) {
         Ok(k) => {
@@ -208,8 +224,26 @@ pub(super) fn key(d: u64) -> Option<Keyed> {
     }
 }
 
+pub(super) fn key_from_header(hdr_words: [u32; 6]) -> Option<Keyed> {
+    let h = super::header_words(hdr_words).ok()?;
+    match key_of_header(h) {
+        Ok(k) => {
+            add(K_KEYED, 1);
+            Some(k)
+        }
+        Err(w) => {
+            add(K_UNKEYED + w, 1);
+            None
+        }
+    }
+}
+
 fn key_of(d: u64) -> Result<Keyed, usize> {
     let h = super::header(d + 8).map_err(|_| W_UNREADABLE)?;
+    key_of_header(h)
+}
+
+fn key_of_header(h: super::Header) -> Result<Keyed, usize> {
     if h.top {
         return Err(W_TOP);
     }
@@ -289,8 +323,30 @@ struct Entry {
     kept: Option<Kept>,
 }
 
+/// Clean-room backing storage for a cached immutable BLAS: either a slab lease
+/// (`rehydrated()`) or a placed block resource + optional sparse span (`built()`).
+#[derive(Clone)]
+pub(super) enum Backing {
+    Lease(Arc<Lease>),
+    Placed {
+        resource: ID3D12Resource,
+        gpu: u64,
+        size: u64,
+        span: Option<Arc<Span>>,
+    },
+}
+
+impl Backing {
+    fn bytes(&self) -> u64 {
+        match self {
+            Backing::Lease(l) => l.len,
+            Backing::Placed { size, .. } => *size,
+        }
+    }
+}
+
 struct Kept {
-    lease: Arc<Lease>,
+    backing: Backing,
     range: Option<Arc<Range>>,
     compacted: Option<(Arc<PostBuild>, u32)>,
     compactable: bool,
@@ -394,7 +450,7 @@ fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
 }
 
 pub(super) struct Hit {
-    pub(super) lease: Arc<Lease>,
+    pub(super) backing: Backing,
     pub(super) range: Option<Arc<Range>>,
     pub(super) compacted: Option<(Arc<PostBuild>, u32)>,
     pub(super) compactable: bool,
@@ -426,7 +482,7 @@ pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
         }
         let hit = match &e.kept {
             Some(k) if k.sent.load(Ordering::Acquire) => Some(Hit {
-                lease: k.lease.clone(),
+                backing: k.backing.clone(),
                 range: k.range.clone(),
                 compacted: k.compacted.clone(),
                 compactable: k.compactable,
@@ -449,15 +505,41 @@ pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
 }
 
 pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_bytes: u64) {
+    let sent = Arc::new(AtomicBool::new(false));
+    let mark = Arc::clone(&sent);
+    if built_with_sent(sent, dest, keyed, result_bytes) {
+        l.defer_host(move || mark.store(true, Ordering::Release));
+    }
+}
+
+/// Inserts a newly built/rehydrated immutable BLAS into the cache using a caller-owned
+/// `sent` completion flag (allowing `larp-rt-record` async batches to populate the cache
+/// without forcing `allow_async = false` or stalling the title thread!).
+pub(super) fn built_with_sent(
+    sent: Arc<AtomicBool>,
+    dest: u64,
+    keyed: Keyed,
+    result_bytes: u64,
+) -> bool {
     let now = std::time::Instant::now();
     let kept = if mode() == LIVE {
         let m = super::map_read();
-        let Some(s) = m.as_ref().and_then(|m| m.get(&dest)).filter(|s| !s.top && !s.updatable) else { return };
-        let Some(lease) = s.lease.clone() else { return };
-        lease.cached.store(true, Ordering::Relaxed);
-        let sent = Arc::new(AtomicBool::new(false));
+        let Some(s) = m.as_ref().and_then(|m| m.get(&dest)).filter(|s| !s.top && !s.updatable) else {
+            return false;
+        };
+        let backing = if let Some(lease) = s.lease.clone() {
+            lease.cached.store(true, Ordering::Relaxed);
+            Backing::Lease(lease)
+        } else {
+            Backing::Placed {
+                resource: s.resource.clone(),
+                gpu: s.gpu,
+                size: s.size,
+                span: s.span.clone(),
+            }
+        };
         Some(Kept {
-            lease,
+            backing,
             range: s.range.as_ref().map(super::RangeOwner::arc),
             compacted: s.compacted.clone(),
             compactable: s.compactable,
@@ -466,11 +548,8 @@ pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_b
     } else {
         None
     };
-    if let Some(k) = &kept {
-        let sent = k.sent.clone();
-        l.defer_host(move || sent.store(true, Ordering::Release));
-    }
-    let bytes = kept.as_ref().map_or(result_bytes, |k| k.lease.len + k.range.as_ref().map_or(0, |r| r.len));
+    let has_kept = kept.is_some();
+    let bytes = kept.as_ref().map_or(result_bytes, |k| k.backing.bytes() + k.range.as_ref().map_or(0, |r| r.len));
     let gone = with(|c| {
         add(K_KEPT, 1);
         c.insert_entry(
@@ -480,6 +559,7 @@ pub(super) fn built(l: &crate::host::HostList, dest: u64, keyed: Keyed, result_b
         )
     });
     drop(gone);
+    has_kept
 }
 
 fn age_out(c: &mut Cache, now: std::time::Instant) -> Vec<Entry> {

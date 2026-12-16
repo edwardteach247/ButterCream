@@ -6,7 +6,45 @@
 //! guards).
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Monotonic generation bumped on every `title_memory_view` / `views_gone` mutation
+/// so `shown()` checks an immutable coalesced sorted interval snapshot cached in TLS
+/// with ZERO mutex locks on the hot path (`W8C-4` `#1260`).
+static VIEWS_GEN: AtomicU64 = AtomicU64::new(0);
+static SNAPSHOT: OnceLock<Mutex<Arc<[(usize, usize)]>>> = OnceLock::new();
+
+fn snapshot_lock() -> std::sync::MutexGuard<'static, Arc<[(usize, usize)]>> {
+    SNAPSHOT
+        .get_or_init(|| Mutex::new(Arc::from([])))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn publish_snapshot(views: &BTreeMap<usize, (usize, usize, u64)>) {
+    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(views.len().min(64));
+    for (&base, &(bytes, ..)) in views {
+        if bytes == 0 {
+            continue;
+        }
+        let end = base.saturating_add(bytes);
+        match coalesced.last_mut() {
+            Some((_, prev_end)) if base <= *prev_end => {
+                *prev_end = (*prev_end).max(end);
+            }
+            _ => coalesced.push((base, end)),
+        }
+    }
+    let arc: Arc<[(usize, usize)]> = Arc::from(coalesced);
+    *snapshot_lock() = arc;
+    VIEWS_GEN.fetch_add(1, Ordering::Release);
+}
+
+thread_local! {
+    static LOCAL_SNAP: std::cell::RefCell<(u64, Arc<[(usize, usize)]>)> =
+        std::cell::RefCell::new((u64::MAX, Arc::from([])));
+}
 
 struct SectionViews {
     /// Sorted by `(section_offset, va_at) -> aligned_len` for O(log N) insert/remove
@@ -176,6 +214,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.index(at, old, false);
         }
         v.index(at, (len, section, offset), true);
+        publish_snapshot(&v.views);
     }
     // Writable from now on: guarded blocks at other addresses of these
     // bytes are noted written (`crate::watch`; not under our lock, which
@@ -194,29 +233,33 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     let end = at.saturating_add(len);
     let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
     let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
+    if gone.is_empty() {
+        return;
+    }
     for base in gone {
         if let Some(view) = v.views.remove(&base) {
             v.index(base, view, false);
         }
     }
+    publish_snapshot(&v.views);
 }
 
 /// Whether views the runtime mapped show every byte of `[at, at + len)`
 /// now (`crate::safecopy::read`: what makes a step's source readable
-/// in place). Holds only while the caller excludes changes of the mapping
-/// over the range (`crate::watch::title_memory_reading_now`).
+/// in place). Lock-free TLS-cached coalesced interval lookup (`W8C-4` `#1260`).
 pub(crate) fn shown(at: usize, len: usize) -> bool {
-    let v = views();
-    let end = at + len.max(1);
-    let Some((&base, &(bytes, ..))) = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at) else {
-        return false;
-    };
-    let mut reached = base + bytes;
-    while reached < end {
-        let Some(&(bytes, ..)) = v.views.get(&reached) else {
+    let cur_gen = VIEWS_GEN.load(Ordering::Acquire);
+    let end = at.saturating_add(len.max(1));
+    LOCAL_SNAP.with_borrow_mut(|(local_gen, snap)| {
+        if *local_gen != cur_gen {
+            *snap = snapshot_lock().clone();
+            *local_gen = cur_gen;
+        }
+        let idx = snap.partition_point(|&(start, _)| start <= at);
+        if idx == 0 {
             return false;
-        };
-        reached += bytes;
-    }
-    true
+        }
+        let (start, hi) = snap[idx - 1];
+        start <= at && hi >= end
+    })
 }

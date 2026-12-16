@@ -846,6 +846,13 @@ impl Pending {
             drop(made);
         }
         self.completion.notify();
+        if keep
+            && compute
+            && crate::native::ahead_on()
+            && let Some(Some(p)) = self.made.get()
+        {
+            crate::native::ahead(p);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(

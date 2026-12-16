@@ -2323,6 +2323,13 @@ impl Shadow {
         self.gpu + (address - self.start)
     }
 
+    /// Cached base GPU virtual address of `self.buffer` (`0` offset in the
+    /// underlying `ID3D12Resource`), avoiding per-draw `GetGPUVirtualAddress()`.
+    #[inline(always)]
+    pub(crate) fn buffer_gpu(&self) -> u64 {
+        self.gpu.wrapping_sub(self.base)
+    }
+
     /// The title memory the copy is of: its start and length.
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)

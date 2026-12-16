@@ -327,7 +327,11 @@ pub fn run(
     // LARP_DIV4_PATCH, LARP_FAST_TANF, LARP_FAST_SCAN_4DA9EC0) on byte-verified retail build.
     if larp_game::hooks::hooks(&hash).and_then(|h| h.subrender).is_some() {
         // SAFETY: mapped title image; no title thread runs yet; each hook byte-verifies its site.
-        unsafe { crate::rage_opt::install(image.base(), image.info()) };
+        unsafe {
+            crate::rage_opt::install(image.base(), image.info());
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            crate::zeroing::install(image.base(), image.info());
+        }
     }
     // RtBvhHeap expansion (`LARP_RT_BVH_HEAP_MB=auto|0|501..=1536`; auto-scales to
     // 1024 MiB on >=24 GB VRAM and 1536 MiB on >=32 GB RTX 5090, stock 500 MiB on <=16 GB).

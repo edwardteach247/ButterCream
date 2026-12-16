@@ -2760,7 +2760,7 @@ fn unpack_bcpack(
     if bcpack_fast() {
         bcpack::unpack_in(bc, source, out, tables, bcpack_helpers(), records)
     } else {
-        bcpack::decode(bc, source, out, tables)
+        bcpack::decode_streaming(bc, source, out, tables)
     }
 }
 

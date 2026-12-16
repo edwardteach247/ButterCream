@@ -340,6 +340,147 @@ pub fn records_len(bc: u8, dst_len: usize) -> Option<usize> {
 /// after the end are ignored (ALFRED refuses a nonzero one; larp keeps the
 /// first decoder's leniency there, which changes no output). Gives the bytes
 /// written: all of `dst`.
+/// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst` streaming 512-block
+/// batches through a fixed `<= 16 KiB` L1-resident record buffer while keeping
+/// a single `HISTORY` (256-block) ring across chunks (`W8C-4` `40-delusion 214f32a`).
+/// Produces bit-identical output to [`decode`] with 500× smaller scratch memory.
+pub fn decode_streaming(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<usize, Error> {
+    const STREAM_BATCH: usize = 512;
+    let (block, widths, per) = layout(bc)?;
+    if dst.is_empty() || !dst.len().is_multiple_of(block) {
+        return Err(Error("destination is not a whole number of blocks"));
+    }
+    let blocks = dst.len() / block;
+    let stride = widths.len() * per;
+    let batch_blocks = blocks.min(STREAM_BATCH);
+    let mut records = vec![0u8; batch_blocks * stride];
+    let mut next = src.iter().copied();
+    let total = blocks * per;
+    let mut lane_state = [Lane::default(); 16];
+    let lane_slice = &mut lane_state[..widths.len()];
+    for (lane, &width) in lane_slice.iter_mut().zip(widths) {
+        lane.width = width;
+        lane.need = true;
+        lane.remaining = total;
+    }
+    let full = (1u32 << widths.len()) - 1;
+    let mut pos = 0usize;
+    let mut done_mask = 0u32;
+    let mut idle = 0u32;
+    let mut block_base = 0usize;
+
+    let mut plain_hist = if matches!(bc, 1 | 3 | 4 | 5) {
+        vec![Plain::default(); HISTORY]
+    } else {
+        Vec::new()
+    };
+    let mut bc6_hist = if bc == 6 {
+        vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY]
+    } else {
+        Vec::new()
+    };
+    let mut bc7_hist = if bc == 7 {
+        vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY]
+    } else {
+        Vec::new()
+    };
+
+    while block_base < blocks {
+        let take = (blocks - block_base).min(batch_blocks);
+        let want_pos = (block_base + take) * per;
+        let mut at = 0usize;
+        while pos < want_pos {
+            let (mut taken, mut moved) = (0usize, false);
+            for lane in lane_slice.iter_mut().filter(|lane| !lane.stalled) {
+                let phase = lane.phase;
+                lane.step(tables)?;
+                moved |= lane.phase != phase;
+            }
+            for (j, lane) in lane_slice.iter_mut().enumerate() {
+                let bit = 1u32 << j;
+                let waiting = lane.out.is_some() && done_mask & bit != 0;
+                let granted = if lane.need && taken < ROUND_BYTES && !waiting {
+                    let Some(b) = next.next() else {
+                        return Err(Error("unexpected end of stream"));
+                    };
+                    lane.latch = Some(b);
+                    lane.need = false;
+                    taken += 1;
+                    true
+                } else {
+                    false
+                };
+                lane.stalled = waiting || (lane.need && !granted);
+                if !lane.stalled
+                    && let Some(sym) = lane.out.take()
+                {
+                    records[at + j * per] = sym;
+                    done_mask |= bit;
+                    moved = true;
+                }
+            }
+            if done_mask == full {
+                pos += 1;
+                at += if pos.is_multiple_of(per) {
+                    stride - per + 1
+                } else {
+                    1
+                };
+                done_mask = 0;
+                moved = true;
+            }
+            idle = if taken > 0 || moved { 0 } else { idle + 1 };
+            if idle > IDLE_ROUNDS {
+                return Err(Error("the stream ends early or is corrupt"));
+            }
+        }
+        let rec_iter = records[..take * stride].chunks_exact(stride);
+        let out_iter = dst[block_base * block..(block_base + take) * block].chunks_exact_mut(block);
+        let t = tables;
+        match bc {
+            1 => plain_into(block_base, &mut plain_hist, rec_iter, out_iter, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+            3 => plain_into(block_base, &mut plain_hist, rec_iter, out_iter, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
+            4 => plain_into(block_base, &mut plain_hist, rec_iter, out_iter, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
+            5 => plain_into(block_base, &mut plain_hist, rec_iter, out_iter, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
+            6 => bc6_into(block_base, &mut bc6_hist, rec_iter, out_iter, &t.bc6),
+            _ => bc7_into(block_base, &mut bc7_hist, rec_iter, out_iter, t),
+        }?;
+        block_base += take;
+    }
+
+    // Drain any final lane terminal state transitions after all symbols are emitted.
+    while lane_slice.iter().any(|lane| lane.phase != 5) {
+        let (mut taken, mut moved) = (0usize, false);
+        for lane in lane_slice.iter_mut().filter(|lane| !lane.stalled) {
+            let phase = lane.phase;
+            lane.step(tables)?;
+            moved |= lane.phase != phase;
+        }
+        for lane in lane_slice.iter_mut() {
+            let granted = if lane.need && taken < ROUND_BYTES {
+                let Some(b) = next.next() else {
+                    return Err(Error("unexpected end of stream"));
+                };
+                lane.latch = Some(b);
+                lane.need = false;
+                taken += 1;
+                true
+            } else {
+                false
+            };
+            lane.stalled = lane.need && !granted;
+        }
+        idle = if taken > 0 || moved { 0 } else { idle + 1 };
+        if idle > IDLE_ROUNDS {
+            return Err(Error("the stream ends early or is corrupt"));
+        }
+    }
+    if lane_slice.iter().any(|lane| !matches!(lane.x, LOW | 0x10000 | 0x100)) {
+        return Err(Error("invalid lane terminal state"));
+    }
+    Ok(dst.len())
+}
+
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<usize, Error> {
     let (block, widths, per) = layout(bc)?;
     let Some(len) = records_len(bc, dst.len()) else {
@@ -670,13 +811,28 @@ fn plain<'a>(
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
     let mut history = vec![Plain::default(); HISTORY];
+    plain_into(0, &mut history, records, out, dictionary, w, residual, pack)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plain_into<'a>(
+    base: usize,
+    history: &mut [Plain],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[Plain],
+    w: &Widths,
+    residual: impl Fn(&[u8]) -> Plain,
+    pack: fn(&Plain, &mut [u8]),
+) -> Result<(), Error> {
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (k, (s, block)) in records.zip(out).enumerate() {
+        let i = base + k;
         let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero)
+        let ep_ref = &pick(i, ep_ref, history, dictionary, &zero)
             .ok_or(Error("reference past dictionary"))?
             .ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero)
+        let ix_ref = &pick(i, ix_ref, history, dictionary, &zero)
             .ok_or(Error("reference past dictionary"))?
             .ix;
         let mut v = residual(s);
@@ -907,8 +1063,19 @@ fn bc7<'a>(
     t: &Tables,
 ) -> Result<(), Error> {
     let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    bc7_into(0, &mut history, records, out, t)
+}
+
+fn bc7_into<'a>(
+    base: usize,
+    history: &mut [(Bc7Ep, Bc7Ix)],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    t: &Tables,
+) -> Result<(), Error> {
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (k, (s, block)) in records.zip(out).enumerate() {
+        let i = base + k;
         let (ep_ref, ix_ref) = references(s, true);
         let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
         if ctrl == 0 {
@@ -943,7 +1110,7 @@ fn bc7<'a>(
                 0,
             ],
         ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero)
+        let r = &pick(i, ep_ref, history, &t.bc7, &zero)
             .ok_or(Error("reference past dictionary"))?
             .0;
         let mut ep = Bc7Ep {
@@ -968,7 +1135,7 @@ fn bc7<'a>(
             }
         }
         let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero)
+        let rx = &pick(i, ix_ref, history, &t.bc7, &zero)
             .ok_or(Error("reference past dictionary"))?
             .1;
         let mut ix = Bc7Ix {
@@ -1213,6 +1380,16 @@ fn bc6<'a>(
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
     let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    bc6_into(0, &mut history, records, out, dictionary)
+}
+
+fn bc6_into<'a>(
+    base: usize,
+    history: &mut [(Bc6Ep, Bc6Ix)],
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+    dictionary: &[(Bc6Ep, Bc6Ix)],
+) -> Result<(), Error> {
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1226,7 +1403,8 @@ fn bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
+    for (k, (s, block)) in records.zip(out).enumerate() {
+        let i = base + k;
         let (ep_ref, ix_ref) = references(s, true);
         let mode = s[30].wrapping_add(1);
         if !(1..=14).contains(&mode) {
@@ -1244,7 +1422,7 @@ fn bc6<'a>(
         } else {
             (e0, e1)
         };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero)
+        let r = &pick(i, ep_ref, history, dictionary, &zero)
             .ok_or(Error("reference past dictionary"))?
             .0;
         let mut ep = Bc6Ep::default();
@@ -1270,7 +1448,7 @@ fn bc6<'a>(
             }
             ep.e[3] = ep.e[1];
         }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero)
+        let rx = &pick(i, ix_ref, history, dictionary, &zero)
             .ok_or(Error("reference past dictionary"))?
             .1;
         let bits = bc6_index_bits(mode);
@@ -2788,6 +2966,22 @@ mod tests {
     }
 
     /// `#1855`'s BC1 and BC4 streams (verified against GDK `BCPackDecompress` output).
+    #[test]
+    fn decode_streaming_matches_decode_across_all_formats() {
+        let t = Tables::builtin().unwrap();
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let (_, _, block) = synth::layout(bc);
+            for blocks in [1usize, 300, 1200] {
+                let (src, _) = synth::stream(&t, bc, blocks, 9000 + u64::from(bc) * 100 + blocks as u64);
+                let mut want = vec![0u8; blocks * block];
+                let mut got = vec![0u8; blocks * block];
+                assert_eq!(decode(bc, &src, &mut want, &t), Ok(want.len()));
+                assert_eq!(decode_streaming(bc, &src, &mut got, &t), Ok(got.len()));
+                assert_eq!(got, want, "BC{bc} {blocks} blocks streaming mismatch");
+            }
+        }
+    }
+
     #[test]
     fn decodes_the_bc1_and_bc4_streams_of_issue_1855() {
         fn unhex(s: &str) -> Vec<u8> {

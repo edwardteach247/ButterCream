@@ -353,12 +353,29 @@ fn dxil(i: usize, variant: &str) -> Option<&'static [u8]> {
         .map(|(.., d)| *d)
 }
 
+/// `LARP_NATIVE_AHEAD` (default ON; `0`/`off`/`false`/`no` disables): prebuild
+/// enabled native compute PSO variants off-thread during host pipeline creation
+/// (`Mangrove 5765dd7`), eliminating first-dispatch shader compile hitches.
+#[inline]
+pub(crate) fn ahead_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_NATIVE_AHEAD").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+    })
+}
+
 /// Program `i`'s `variant` as a PSO with host pipeline `p`'s root signature, cached for the run.
+/// Releases `MADE` across `CreateComputePipelineState` so background `ahead()` builds never
+/// block recording threads looking up already-built native PSOs.
 pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::HostPipeline) -> Option<ID3D12PipelineState> {
     let (pso_of, root_of) = (p.pso.as_raw() as usize, p.root.as_raw() as usize);
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = made.iter().find(|m| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant) {
-        return Some(m.pso.clone());
+    {
+        let made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = made.iter().find(|m| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant) {
+            return Some(m.pso.clone());
+        }
     }
     let code = dxil(i, variant)?;
     let host = crate::host::host()?;
@@ -374,6 +391,10 @@ pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::Ho
     // SAFETY: live device and bytecode slice.
     match unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) } {
         Ok(pso) => {
+            let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(m) = made.iter().find(|m| m.pso_of == pso_of && m.root_of == root_of && m.variant == variant) {
+                return Some(m.pso.clone());
+            }
             tracing::info!(
                 program = NATIVES[i].hash,
                 variant,
@@ -399,6 +420,30 @@ pub(crate) fn pso(i: usize, variant: &'static str, p: &crate::pipeline::host::Ho
             );
             None
         }
+    }
+}
+
+/// Prebuild enabled native compute PSO variants for `p` off the render thread
+/// when `LARP_NATIVE_AHEAD` is on.
+pub(crate) fn ahead(p: &crate::pipeline::host::HostPipeline) {
+    if !p.compute || !ahead_on() || !any_on() {
+        return;
+    }
+    let Some(stage) = p.stages.first() else {
+        return;
+    };
+    let Some(i) = index_of(&stage.shader.hash) else {
+        return;
+    };
+    if mode(i) == Mode::Off {
+        return;
+    }
+    if static_keys(i, p).is_err() {
+        return;
+    }
+    let _ = pso(i, variant(i), p);
+    if let Some(cmp) = compare_variant(i) {
+        let _ = pso(i, cmp, p);
     }
 }
 

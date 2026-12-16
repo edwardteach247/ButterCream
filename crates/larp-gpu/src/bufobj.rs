@@ -164,7 +164,8 @@ pub(crate) struct Object {
     /// Non-owning link to this object's uploaded `Shadow` (zero `Arc` cycle since
     /// `Shadow::uploaded` holds `Option<Arc<Object>>`).
     cached_shadow: Mutex<Option<Weak<crate::shadow::Shadow>>>,
-    /// Write locks open on it now.
+    /// Opt-in dirty-span sub-range tracker (`LARP_DIRTY_SPANS=1`, `Mangrove 5765dd7`).
+    dirty_spans: Option<Mutex<crate::dirtyspans::DirtySpans>>,
     open: AtomicU32,
     /// Write-lock closes whose upload is currently in flight (`close_begins`..`close_ends`).
     closing: AtomicU32,
@@ -220,6 +221,7 @@ impl Object {
             left: AtomicU8::new(0),
             shadow_state: AtomicU8::new(SHADOW_NONE),
             cached_shadow: Mutex::new(None),
+            dirty_spans: crate::dirtyspans::on().then(|| Mutex::new(crate::dirtyspans::DirtySpans::new())),
             open: AtomicU32::new(0),
             closing: AtomicU32::new(0),
             events: AtomicU64::new(0),
@@ -288,6 +290,22 @@ impl Object {
             }
             _ => CachedShadow::Lookup,
         }
+    }
+
+    /// Opt-in (`LARP_DIRTY_SPANS=1`): records a sub-range write `[offset, offset+len)`.
+    #[allow(dead_code)]
+    pub(crate) fn note_dirty_span(&self, offset: usize, len: usize) {
+        if let Some(ds) = &self.dirty_spans {
+            ds.lock().unwrap_or_else(|e| e.into_inner()).record(offset, len, self.len);
+        }
+    }
+
+    /// Opt-in (`LARP_DIRTY_SPANS=1`): drains accumulated dirty spans since the last upload.
+    #[allow(dead_code)]
+    pub(crate) fn take_dirty_spans(&self) -> Option<crate::dirtyspans::DirtyResult> {
+        self.dirty_spans
+            .as_ref()
+            .map(|ds| ds.lock().unwrap_or_else(|e| e.into_inner()).take())
     }
 
     /// Whether a write lock on it is open now.

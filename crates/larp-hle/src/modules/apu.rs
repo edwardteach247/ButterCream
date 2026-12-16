@@ -150,7 +150,7 @@ struct ApuJob {
 }
 
 struct StreamSlot {
-    stream: Option<Stream>,
+    stream: Option<Box<Stream>>,
     running: bool,
     pending: VecDeque<ApuJob>,
 }
@@ -224,10 +224,10 @@ impl Decoder {
 }
 
 struct ConnQueue {
-    /// Deactivated Opus decoders and scratch buffers pooled for reuse so
-    /// stream activation/deactivation avoids heap traffic on the audio thread.
-    spare: Vec<Decoder>,
-    spare_pcm: Vec<Vec<f32>>,
+    /// Deactivated boxed `Stream`s pooled per channel count (1ch / 2ch) so
+    /// `Decoder`, `pcm`, AND `Converter` (`input`/`output` vecs) stay warm across
+    /// activations (`W8C-4` `#1955`).
+    spare_streams: [Vec<Box<Stream>>; 2],
     results: VecDeque<ApuResult>,
     completed_oob: BTreeMap<u64, (ApuResult, bool)>,
     next_publish: u64,
@@ -319,6 +319,30 @@ fn register_pro_audio_mmcss() {
     }
 }
 
+/// Enables x86-64 SSE FTZ + DAZ (`MXCSR |= 0x8040`) on audio DSP/decode worker
+/// threads so decaying silence tails never trigger 100-cycle subnormal traps
+/// (`LARP_DENORMALS=keep` disables, `W8C-4` `#1955`).
+pub(crate) fn enable_audio_ftz_daz() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static KEEP: OnceLock<bool> = OnceLock::new();
+        let keep = *KEEP.get_or_init(|| {
+            std::env::var("LARP_DENORMALS")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("keep"))
+        });
+        if !keep {
+            // SAFETY: setting MXCSR FTZ (bit 15) + DAZ (bit 6) on our dedicated audio worker thread.
+            unsafe {
+                let mut csr: u32 = 0;
+                std::arch::asm!("stmxcsr [{0}]", in(reg) &mut csr, options(nostack, preserves_flags));
+                csr |= 0x8040;
+                std::arch::asm!("ldmxcsr [{0}]", in(reg) &csr, options(nostack, preserves_flags));
+            }
+        }
+    }
+}
+
 fn apu_pool() -> &'static ApuPool {
     static POOL: OnceLock<Arc<ApuPool>> = OnceLock::new();
     POOL.get_or_init(|| {
@@ -332,6 +356,7 @@ fn apu_pool() -> &'static ApuPool {
                 .name(format!("larp-apu-{i}"))
                 .spawn(move || {
                     register_pro_audio_mmcss();
+                    enable_audio_ftz_daz();
                     loop {
                         let (conn, stream_idx) = {
                             let mut q = p.ready.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,7 +383,7 @@ impl ConnectionInner {
         self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn execute_job(&self, stream_idx: usize, slot: &mut Option<Stream>, job: &ApuJob) -> ApuResult {
+    fn execute_job(&self, stream_idx: usize, slot: &mut Option<Box<Stream>>, job: &ApuJob) -> ApuResult {
         let id = job.id;
         let mut result = ApuResult {
             id,
@@ -381,8 +406,7 @@ impl ConnectionInner {
                     ALREADY_ACTIVE
                 } else {
                     let mut q = self.lock_queue();
-                    let ConnQueue { spare, spare_pcm, .. } = &mut *q;
-                    match Stream::new(self.process, channels, start_pitch, spare, spare_pcm) {
+                    match Stream::acquire(self.process, channels, start_pitch, &mut q.spare_streams) {
                         Some(s) => {
                             *slot = Some(s);
                             S_OK
@@ -396,14 +420,10 @@ impl ConnectionInner {
             }
             ApuCmd::Deactivate => {
                 if let Some(old) = slot.take() {
+                    let ch_idx = old.channels().saturating_sub(1).min(1);
                     let mut q = self.lock_queue();
-                    if let Some(d) = old.decoder
-                        && q.spare.len() < q.spare.capacity()
-                    {
-                        q.spare.push(d);
-                    }
-                    if !old.pcm.is_empty() && q.spare_pcm.len() < q.spare_pcm.capacity() {
-                        q.spare_pcm.push(old.pcm);
+                    if q.spare_streams[ch_idx].len() < q.spare_streams[ch_idx].capacity() {
+                        q.spare_streams[ch_idx].push(old);
                     }
                 }
                 #[cfg(feature = "diagnostics")]
@@ -416,7 +436,7 @@ impl ConnectionInner {
             }
             ApuCmd::Notify => {}
             ApuCmd::Process(command) => {
-                match slot {
+                match slot.as_deref_mut() {
                     Some(Stream { decoder: Some(d), converter: None, pcm }) => {
                         process(d, pcm, self.options, command, &mut result);
                     }
@@ -571,8 +591,7 @@ pub extern "system" fn XApuConnect(
             })
             .collect(),
         queue: Mutex::new(ConnQueue {
-            spare: Vec::with_capacity(streams),
-            spare_pcm: Vec::with_capacity(streams),
+            spare_streams: [Vec::with_capacity(streams), Vec::with_capacity(streams)],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
             completed_oob: BTreeMap::new(),
             next_publish: 0,
@@ -736,43 +755,44 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(
+    fn channels(&self) -> usize {
+        self.converter
+            .as_ref()
+            .map(|c| c.channels)
+            .or_else(|| self.decoder.as_ref().map(|d| d.channels()))
+            .unwrap_or(1)
+    }
+
+    fn acquire(
         process: u32,
         channels: u32,
         start_pitch: f32,
-        spare: &mut Vec<Decoder>,
-        spare_pcm: &mut Vec<Vec<f32>>,
-    ) -> Option<Stream> {
+        spare: &mut [Vec<Box<Stream>>; 2],
+    ) -> Option<Box<Stream>> {
         if !(1..=2).contains(&channels) {
             return None;
         }
         let channels = channels as usize;
+        if let Some(mut s) = spare[channels - 1].pop() {
+            if let Some(d) = &mut s.decoder {
+                d.reset_state();
+            }
+            if let Some(c) = &mut s.converter {
+                c.reinit(start_pitch);
+            }
+            return Some(s);
+        }
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => {
-                if let Some(at) = spare.iter().rposition(|d| d.channels() == channels) {
-                    let mut d = spare.swap_remove(at);
-                    d.reset_state();
-                    Some(d)
-                } else {
-                    Some(Decoder::new(48_000, channels).ok()?)
-                }
-            }
+            _ => Some(Decoder::new(48_000, channels).ok()?),
         };
         let pcm = if decoder.is_some() {
-            let need = MAX_FRAMES * channels;
-            if let Some(at) = spare_pcm.iter().rposition(|b| b.len() >= need) {
-                let mut b = spare_pcm.swap_remove(at);
-                b.resize(need, 0.0);
-                b
-            } else {
-                vec![0f32; need]
-            }
+            vec![0f32; MAX_FRAMES * channels]
         } else {
             Vec::new()
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter, pcm })
+        Some(Box::new(Stream { decoder, converter, pcm }))
     }
 
     /// Back to as activated: the decoder and the converter, or with
@@ -1303,6 +1323,16 @@ impl Converter {
             history: [[0.0; 2]; HISTORY_FRAMES],
             output: Vec::new(),
         }
+    }
+
+    fn reinit(&mut self, start_pitch: f32) {
+        let sp = if start_pitch.is_finite() {
+            start_pitch.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            1.0
+        };
+        self.start_pitch = sp;
+        self.reset();
     }
 
     fn reset(&mut self) {

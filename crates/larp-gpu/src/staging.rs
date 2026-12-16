@@ -390,9 +390,176 @@ pub(crate) struct Made {
     len: u64,
 }
 
+/// Pure fence-tracked circular ring core for persistent pinned upload arenas
+/// (`02-larpcity #6796`). Tracks per-cut tickets in allocation order so out-of-order
+/// multi-threaded producers can never mark a still-writing cut as retired early,
+/// while retired prefixes recycle continuously without waiting for the entire arena.
+pub(crate) struct RingCore {
+    cap: u64,
+    /// Next write byte offset (`0..cap`).
+    write: u64,
+    /// Oldest live byte offset still readable by in-flight GPU work (`0..cap`).
+    read: u64,
+    /// Number of bytes currently pinned (either unsent or in-flight on GPU).
+    used: u64,
+    /// Next monotonic cut ticket.
+    next_ticket: u64,
+    /// `(ticket, pinned_bytes, sent_submission)` in strict allocation order;
+    /// `sent_submission == u64::MAX` while the cut is still being filled or queued.
+    in_flight: std::collections::VecDeque<(u64, u64, u64)>,
+}
+
+impl RingCore {
+    pub(crate) const fn new(cap: u64) -> Self {
+        Self {
+            cap,
+            write: 0,
+            read: 0,
+            used: 0,
+            next_ticket: 1,
+            in_flight: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Reclaims every front cut whose `sent_submission <= finished`.
+    pub(crate) fn reclaim(&mut self, finished: u64) {
+        while let Some(&(_, bytes, sub)) = self.in_flight.front() {
+            if sub > finished {
+                break;
+            }
+            self.in_flight.pop_front();
+            self.read = (self.read + bytes) % self.cap;
+            self.used = self.used.saturating_sub(bytes);
+        }
+        if self.used == 0 {
+            self.read = 0;
+            self.write = 0;
+        }
+    }
+
+    /// Allocates a contiguous `len`-byte slice aligned to `align` (power of two).
+    /// Returns `Some((offset, ticket))` inside `[0, cap)`, or `None` if full.
+    pub(crate) fn alloc(&mut self, len: u64, align: u64) -> Option<(u64, u64)> {
+        let len = len.max(1);
+        let align = align.max(1);
+        debug_assert!(align.is_power_of_two());
+        let mask = align - 1;
+        let aligned = (self.write + mask) & !mask;
+        let pad_before = aligned - self.write;
+        if aligned.saturating_add(len) <= self.cap {
+            let need = pad_before + len;
+            if self.used.saturating_add(need) <= self.cap {
+                self.write = aligned + len;
+                if self.write == self.cap {
+                    self.write = 0;
+                }
+                self.used += need;
+                let ticket = self.next_ticket;
+                self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+                self.in_flight.push_back((ticket, need, u64::MAX));
+                return Some((aligned, ticket));
+            }
+            return None;
+        }
+        // Wrap to offset 0, accounting for the skipped tail bytes as padding.
+        let tail_pad = self.cap - self.write;
+        let need = tail_pad.saturating_add(len);
+        if len <= self.cap && self.used.saturating_add(need) <= self.cap {
+            self.write = if len == self.cap { 0 } else { len };
+            self.used += need;
+            let ticket = self.next_ticket;
+            self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+            self.in_flight.push_back((ticket, need, u64::MAX));
+            return Some((0, ticket));
+        }
+        None
+    }
+
+    /// Marks `ticket` as sent in `submission` (`0` = cancelled/immediately reclaimable).
+    pub(crate) fn mark_ticket(&mut self, ticket: u64, submission: u64) {
+        if let Ok(idx) = self.in_flight.binary_search_by_key(&ticket, |&(t, ..)| t) {
+            self.in_flight[idx].2 = submission;
+        }
+    }
+}
+
+/// Persistent fence-tracked upload ring buffer (`02-larpcity #6796`).
+pub(crate) struct PinnedStaging {
+    buffer: Option<(ID3D12Resource, *mut u8)>,
+    ring: RingCore,
+    name: &'static str,
+}
+
+// SAFETY: guarded by caller's mutex; D3D12 upload resource is free-threaded.
+unsafe impl Send for PinnedStaging {}
+
+impl PinnedStaging {
+    pub(crate) const fn new(cap: u64, name: &'static str) -> Self {
+        Self { buffer: None, ring: RingCore::new(cap), name }
+    }
+
+    /// Attempts to cut `len` bytes (`align`-aligned) from the persistent ring,
+    /// lazily creating the backing upload buffer once. Returns `None` if `len`
+    /// exceeds half the ring capacity or the ring is momentarily full.
+    pub(crate) fn try_cut(&mut self, len: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8, u64)> {
+        if len > self.ring.cap / 2 {
+            return None;
+        }
+        if self.buffer.is_none() {
+            let host = host()?;
+            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, self.ring.cap)?;
+            let label = self.name;
+            crate::host::name(&buffer, || label.into());
+            self.buffer = Some((buffer, data));
+        }
+        self.ring.reclaim(crate::host::finished());
+        let (off, ticket) = self.ring.alloc(len, align)?;
+        let (buf, base) = self.buffer.as_ref()?;
+        // SAFETY: `off + len <= self.ring.cap`.
+        Some((buf.clone(), off, unsafe { base.add(off as usize) }, ticket))
+    }
+
+    /// Marks `ticket` as sent in `submission` (`0` = cancelled) and reclaims retired cuts.
+    pub(crate) fn mark_ticket(&mut self, ticket: u64, submission: u64) {
+        self.ring.mark_ticket(ticket, submission);
+        self.ring.reclaim(crate::host::finished());
+    }
+
+    /// Batch-marks a slice of tickets as sent in `submission` and reclaims retired cuts.
+    pub(crate) fn mark_tickets(&mut self, tickets: &[u64], submission: u64) {
+        for &t in tickets {
+            self.ring.mark_ticket(t, submission);
+        }
+        self.ring.reclaim(crate::host::finished());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_core_wraps_and_reclaims_by_fence() {
+        let mut r = RingCore::new(1024);
+        let (off1, t1) = r.alloc(400, 16).unwrap();
+        assert_eq!(off1, 0);
+        let (off2, t2) = r.alloc(400, 16).unwrap();
+        assert_eq!(off2, 400);
+        // Mark t2 sent before t1 (out-of-order producers): t1 still pins head!
+        r.mark_ticket(t2, 1);
+        r.reclaim(1);
+        assert_eq!(r.alloc(400, 16), None);
+        // Once t1 is sent in submission 1 and reclaimed, both reclaim and wrap to 0.
+        r.mark_ticket(t1, 1);
+        r.reclaim(1);
+        let (off3, t3) = r.alloc(400, 16).unwrap();
+        assert_eq!(off3, 0);
+        r.mark_ticket(t3, 3);
+        r.reclaim(3);
+        assert_eq!(r.used, 0);
+        assert_eq!(r.write, 0);
+        assert_eq!(r.read, 0);
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {

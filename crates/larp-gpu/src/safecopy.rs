@@ -472,14 +472,17 @@ pub(crate) mod how {
     pub(crate) const HEAPS: u8 = 7;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
+    #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = 9;
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -487,7 +490,8 @@ thread_local! {
 }
 
 /// While it lives, reads of title memory on this thread are a copy or
-/// fill step's ([`step`]).
+/// fill step's ([`step`]). In release builds (`!diagnostics`), elided to a
+/// zero-cost no-op (`02-larpcity #1260`).
 pub(crate) struct Step(());
 
 impl Step {
@@ -498,6 +502,7 @@ impl Step {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Step {
     fn drop(&mut self) {
         STEP.with(|s| s.set(NOT_STEP));
@@ -506,18 +511,24 @@ impl Drop for Step {
 
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
+#[inline(always)]
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
+#[inline(always)]
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer
