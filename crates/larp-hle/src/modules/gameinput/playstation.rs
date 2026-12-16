@@ -260,11 +260,20 @@ fn lock_triggers(slot: &'static std::sync::Mutex<Triggers>) -> Triggers {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(super) fn clear_triggers() {
+    *HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+    *LEVELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Triggers::default();
+}
+
 /// The effects to send: the title's own effects (from the hook) when it
 /// built any this frame, otherwise the trigger levels GameInput's
 /// `SetRumble` carries.
 pub(super) fn triggers() -> Triggers {
-    if !enabled() {
+    if !enabled() || !super::Feedback::current().enabled() {
         return Triggers::default();
     }
     match trigger_mode_override() {
@@ -299,10 +308,13 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
 }
 
 /// The title's trigger levels from `SetRumble` (`params[2]`, `params[3]`).
-pub(super) fn set_levels(left: f32, right: f32) {
+pub(super) fn set_levels(feedback: super::Feedback, left: f32, right: f32) {
     let mut levels = LEVELS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !feedback.allows() {
+        return;
+    }
     *levels = Triggers {
         left: vibration(left),
         right: vibration(right),
@@ -441,8 +453,9 @@ unsafe extern "system" fn apply_hook(
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
     if let Some(base) = crate::runtime::main_image() {
+        let feedback = super::Feedback::current();
         // SAFETY: the list is the title's, and `capture` checks every pointer.
-        unsafe { capture(base, list) };
+        unsafe { capture(base, list, feedback) };
     }
     result
 }
@@ -461,7 +474,7 @@ fn note_target(ty: i32, target: u32) {
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
-unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+unsafe fn capture(base: usize, list: *const std::ffi::c_void, feedback: super::Feedback) {
     // The title sends an effect when it changes, not every frame: a trigger
     // keeps its effect until the title sends another or releases it.
     if list.is_null() {
@@ -519,6 +532,9 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             }
             continue;
         }
+        if !feedback.enabled() {
+            continue;
+        }
         let slot = match target {
             2 => &mut found.left,
             3 => &mut found.right,
@@ -535,9 +551,14 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let bytes = super::ps5_trigger::encode(scaled);
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
     }
-    *HOOKED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    if feedback.enabled() {
+        let mut hooked = HOOKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if feedback.allows() {
+            *hooked = found;
+        }
+    }
 }
 
 /// Adaptive trigger resistance strength percentage (`25..=100`, default `100`).

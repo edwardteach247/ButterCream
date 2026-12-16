@@ -761,6 +761,26 @@ impl Ui {
         }
         out
     }
+
+    /// Lets go of the buttons a move's `wparam` no longer has down. Without
+    /// mouse capture a button let go outside the window sends that window no
+    /// `WM_*BUTTONUP`, so the next move back inside is the first word of it (`#6921`).
+    fn drop_released(&mut self, wparam: usize) {
+        const MK_LBUTTON: usize = 0x0001;
+        const MK_RBUTTON: usize = 0x0002;
+        const MK_MBUTTON: usize = 0x0010;
+        if wparam & MK_LBUTTON == 0 {
+            self.lmb = None;
+            self.swallow_lmb = false;
+        }
+        if wparam & MK_RBUTTON == 0 {
+            self.swallow_rmb = false;
+        }
+        if wparam & MK_MBUTTON == 0 {
+            self.mmb = None;
+            self.swallow_mmb = false;
+        }
+    }
 }
 
 fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
@@ -805,6 +825,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            ui.drop_released(wparam);
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };

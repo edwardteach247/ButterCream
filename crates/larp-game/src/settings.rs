@@ -387,6 +387,53 @@ const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c(
 const QUALITY_MEDIUM_UP: &[Choice] = &[c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
 /// Ray-tracing structure quality also offers level 4 (`ultra+`, `13-larp-rt` / `sov87/larp-rt-ultra`).
 const BVH_QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0), c("ultra+", 4.0)];
+/// Nits for the title's native HDR peak brightness (`+0x484`).
+const HDR_PEAKS: &[Choice] = &[
+    c("400", 400.0),
+    c("500", 500.0),
+    c("600", 600.0),
+    c("700", 700.0),
+    c("800", 800.0),
+    c("900", 900.0),
+    c("1000", 1000.0),
+    c("1100", 1100.0),
+    c("1200", 1200.0),
+    c("1300", 1300.0),
+    c("1400", 1400.0),
+    c("1500", 1500.0),
+    c("1600", 1600.0),
+    c("1700", 1700.0),
+    c("1800", 1800.0),
+    c("1900", 1900.0),
+    c("2000", 2000.0),
+    c("2500", 2500.0),
+    c("3000", 3000.0),
+    c("4000", 4000.0),
+];
+/// The title's 0..=100 native HDR black-level / brightness sliders (`+0x488`, `+0x474`), steps of 5.
+const HDR_LEVELS: &[Choice] = &[
+    c("0", 0.0),
+    c("5", 5.0),
+    c("10", 10.0),
+    c("15", 15.0),
+    c("20", 20.0),
+    c("25", 25.0),
+    c("30", 30.0),
+    c("35", 35.0),
+    c("40", 40.0),
+    c("45", 45.0),
+    c("50", 50.0),
+    c("55", 55.0),
+    c("60", 60.0),
+    c("65", 65.0),
+    c("70", 70.0),
+    c("75", 75.0),
+    c("80", 80.0),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -594,6 +641,39 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("HDR swap-chain and display luminance negotiation happen at start"),
         env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR game peak brightness",
+        about: "Brightest highlights rendered by the title in HDR, in nits. Set to your display's peak brightness (game default: 1000). Works immediately.",
+        // graphics.hdrPeakBrightness (+0x484, u32): live HDR peak luminance in nits (`01-vodka 1c0235c`).
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR game black level",
+        about: "How dark shadows get in HDR. Lower gives deeper blacks (game default: 50). Works immediately.",
+        // graphics.hdrBlackLevels (+0x488, u32): live HDR black level (`01-vodka 1c0235c`).
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR game brightness",
+        about: "Overall picture brightness in HDR while highlights stay under peak brightness (game default: 50). Works immediately.",
+        // graphics.hdrIntensity (+0x474, u32): live HDR brightness (`01-vodka 1c0235c`).
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "hdr_paper_white",
@@ -1198,9 +1278,24 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    // graphics.ambientLightingQuality (+0x494, default medium): controls ambient lighting texture sizes
+    // (16, 32, 64, 64), rebuilt on frame reset (`13-larp-rt f42667c1`, W8E-1).
+    untested("ambient_lighting_quality", "Ambient lighting quality", "Quality of the ambient lighting.", 0x494, Kind::I32, QUALITY, When::Reset),
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("92", 92.0), c("120", 120.0), c("144", 144.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
-    untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
+    // Not When::Reset: the title's minimum GI probe spacing (`DAT_146b4dc88`)
+    // latches one-way (`min(dc88, spacing)` in `FUN_141ee7bc0`) and never rises
+    // back after Ultra (8 px -> 32 px), so a live tier change can leave stale
+    // probe state until a fresh process start (`37-legend 8562474`).
+    untested(
+        "global_illumination_quality",
+        "Global illumination quality",
+        "Quality of the global illumination.",
+        0x4a8,
+        Kind::I32,
+        QUALITY,
+        When::Start("the title latches its minimum GI probe spacing for the whole session"),
+    ),
     untested("graphics_quality_preset", "Graphics quality preset", "The title's graphics preset number; no reader of it was found.", 0x4ac, Kind::F32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Now),
     untested("lighting_quality", "Lighting quality", "Quality of the lighting.", 0x4b4, Kind::I32, QUALITY, When::Now),
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
@@ -1242,6 +1337,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("max_tex_upgrades_per_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
+    // advancedGraphics.particleLightingQuality (+0x578, default low): particle lighting quality (`13-larp-rt f42667c1`, W8E-1).
+    untested("particle_lighting_quality", "Particle lighting quality", "Quality of the lighting of particles.", 0x578, Kind::I32, QUALITY, When::Reset),
     untested("ped_max_texture_quality", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
     untested("ped_prop_max_texture_quality", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
@@ -1265,6 +1362,8 @@ pub const SETTINGS: &[Setting] = &[
     untested("vehicle_max_texture_quality", "Vehicle texture limit", "Highest texture quality of vehicles.", 0x5d8, Kind::I32, QUALITY, When::Now),
     untested("vehicle_hd_count", "High-detail vehicles", "Vehicles in high detail at once.", 0x5dc, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("6", 6.0), c("8", 8.0)], When::Now),
     untested("volumetrics_lighting_quality", "Volumetric lighting quality", "Quality of the lighting of volumetric effects.", 0x5e0, Kind::I32, QUALITY, When::Reset),
+    // advancedGraphics.volumetricsRaymarchQuality (+0x5E4, default medium): distinct ray-march table per level (`13-larp-rt f42667c1`, W8E-1).
+    untested("volumetrics_raymarch_quality", "Volumetric ray-march quality", "Quality of the ray marching of volumetric effects.", 0x5e4, Kind::I32, QUALITY, When::Reset),
     untested("volumetrics_raymarch_resolution_unclamped", "Volumetric full resolution", "Ray marching of volumetric effects at an unclamped resolution.", 0x5e8, Kind::Bool, SWITCH, When::Reset),
     untested("water_lighting_quality", "Water lighting quality", "Quality of the lighting of water.", 0x5ec, Kind::I32, QUALITY, When::Reset),
     untested("water_reflection_res_x", "Water reflection width", "Width of the water reflection.", 0x5f0, Kind::I32, &[c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("2048", 2048.0)], When::Now),
@@ -1298,5 +1397,35 @@ mod level_tests {
         let bvh = SETTINGS.iter().find(|s| s.key == "bvh_quality").expect("bvh_quality");
         assert_eq!(bvh.choices, BVH_QUALITY);
         assert_eq!(bvh.target, field(0x4f8, Kind::I32));
+    }
+
+    #[test]
+    fn w8e1_three_engine_quality_fields_are_exposed() {
+        for (key, at) in [
+            ("ambient_lighting_quality", 0x494),
+            ("particle_lighting_quality", 0x578),
+            ("volumetrics_raymarch_quality", 0x5e4),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.target, field(at, Kind::I32), "{key}");
+            assert_eq!(s.choices, QUALITY, "{key}");
+            assert_eq!(s.when, super::When::Reset, "{key}");
+        }
+    }
+
+    #[test]
+    fn w9e2_three_native_hdr_fields_are_live_on_picture_page() {
+        for (key, at, first, last) in [
+            ("hdr_peak_brightness", 0x484, 400.0, 4000.0),
+            ("hdr_black_level", 0x488, 0.0, 100.0),
+            ("hdr_brightness", 0x474, 0.0, 100.0),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.page, super::Page::Picture, "{key}");
+            assert_eq!(s.target, field(at, Kind::U32), "{key}");
+            assert_eq!(s.when, super::When::Now, "{key}");
+            assert_eq!(s.choices.first().unwrap().value, first, "{key}");
+            assert_eq!(s.choices.last().unwrap().value, last, "{key}");
+        }
     }
 }

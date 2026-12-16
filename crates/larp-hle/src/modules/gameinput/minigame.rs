@@ -19,15 +19,70 @@
 //! vehicle's, would read as a minigame). Read-only: `super::copy` reads, the mapping list again
 //! every 2 s, the states every 100 ms.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const BUILD_1_0_2_1: &str = "b99f876b74d4a77f";
 const CONTROLS_COUNT: usize = 0xab7_7bd4;
 const CONTROL_SIZE: usize = 0x160;
 const SOURCES_CAP: usize = 0xab7_7e80;
+const LEFT_TRIGGER: u32 = 0x3009;
+const RIGHT_TRIGGER: u32 = 0x300c;
+const LEFT_X: u32 = 0x3010;
+const LEFT_Y: u32 = 0x3011;
 const RIGHT_X: u32 = 0x3012;
 const RIGHT_Y: u32 = 0x3013;
+
+const HASH_SCRIPT_LT: u32 = 0x2b31_4a1e; // joaat("INPUT_SCRIPT_LT")
+const HASH_SCRIPT_RT: u32 = 0x26e9_cd17; // joaat("INPUT_SCRIPT_RT")
+/// Safe-drilling control signature (`01-vodka 8ee72db` / @Strykus PR #1084):
+/// discriminates analog safe-drilling from gym weightlifting workouts, which
+/// expose `INPUT_SCRIPT_LT` + `INPUT_SCRIPT_RT` alone.
+const DEFAULT_DRILL_SIGNATURE: [u32; 3] = [0x296A_FCEA, 0xB291_5FE0, 0x597C_337F];
+
+/// Trigger minigame classification (`01-vodka 8ee72db`):
+/// - `Idle`: normal gameplay.
+/// - `Digital`: gym weightlifting workout — immediate digital clicks (no ramp delay).
+/// - `Drill`: safe-drilling — analog pressure preserved across transient F10/pause overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum TriggerContext {
+    Idle = 0,
+    Digital = 1,
+    Drill = 2,
+}
+
+impl TriggerContext {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Digital,
+            2 => Self::Drill,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Resolves trigger minigame context from scan findings, keeping confirmed
+/// safe-drilling active across transient F10/pause overlays (`01-vodka 8ee72db`).
+pub(super) fn classify_triggers(
+    on_foot: bool,
+    overlay_paused: bool,
+    trigger_pair: bool,
+    drill_marker: bool,
+    previous: TriggerContext,
+) -> TriggerContext {
+    if !on_foot {
+        TriggerContext::Idle
+    } else if overlay_paused {
+        previous
+    } else if !trigger_pair {
+        TriggerContext::Idle
+    } else if drill_marker || previous == TriggerContext::Drill {
+        TriggerContext::Drill
+    } else {
+        TriggerContext::Digital
+    }
+}
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -144,12 +199,15 @@ pub(super) fn on() -> bool {
     })
 }
 
-/// What a right-stick mapping is.
+/// What a right-stick or trigger-minigame mapping is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Minigame,
     Camera,
     Other,
+    ScriptLt,
+    ScriptRt,
+    DrillMarker,
 }
 
 /// The right stick's mappings: (mapping, control index, its hash, what it is), and the controls'
@@ -207,9 +265,16 @@ fn read_mappings(base: u64) -> Option<Mappings> {
         let blk = &m[g * 0x790..(g + 1) * 0x790];
         for j in 0..16 {
             let r = &blk[0x10 + j * 0x78..0x10 + (j + 1) * 0x78];
-            if blk[j] >= 0x80 || !matches!(rd_u32(r, 0), RIGHT_X | RIGHT_Y) {
+            let key = rd_u32(r, 0);
+            if blk[j] >= 0x80
+                || !matches!(
+                    key,
+                    RIGHT_X | RIGHT_Y | LEFT_TRIGGER | RIGHT_TRIGGER | LEFT_X | LEFT_Y
+                )
+            {
                 continue;
             }
+            let is_trigger_source = matches!(key, LEFT_TRIGGER | RIGHT_TRIGGER | LEFT_X | LEFT_Y);
             for (n, p) in [
                 (rd_u32(r, 0xc) as usize, rd_u64(r, 0x10)),
                 (rd_u32(r, 0x1c) as usize, rd_u64(r, 0x20)),
@@ -224,9 +289,7 @@ fn read_mappings(base: u64) -> Option<Mappings> {
                         continue;
                     };
                     let ctl = u16::from_le_bytes([mb[0], mb[1]]);
-                    if usize::from(ctl) >= count
-                        || list.iter().any(|x: &(u64, u16, u32, Kind)| x.0 == mapping)
-                    {
+                    if usize::from(ctl) >= count {
                         continue;
                     }
                     let Some(hb) = copy(
@@ -236,13 +299,26 @@ fn read_mappings(base: u64) -> Option<Mappings> {
                         continue;
                     };
                     let hash = rd_u32(&hb, 0);
-                    let kind = if minigame.contains(&hash) {
+                    let kind = if is_trigger_source {
+                        if key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT {
+                            Kind::ScriptLt
+                        } else if key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT {
+                            Kind::ScriptRt
+                        } else if DEFAULT_DRILL_SIGNATURE.contains(&hash) {
+                            Kind::DrillMarker
+                        } else {
+                            continue;
+                        }
+                    } else if minigame.contains(&hash) {
                         Kind::Minigame
                     } else if camera.contains(&hash) {
                         Kind::Camera
                     } else {
                         Kind::Other
                     };
+                    if list.iter().any(|x: &(u64, u16, u32, Kind)| x.0 == mapping && x.3 == kind) {
+                        continue;
+                    }
                     list.push((mapping, ctl, hash, kind));
                 }
             }
@@ -268,8 +344,24 @@ fn state_of(maps: &Mappings, mapping: u64, ctl: u16) -> Option<State> {
     Some((b[0x29] == 1, flags[0] & ENABLED != 0))
 }
 
+static TRIGGER_CTX: AtomicU8 = AtomicU8::new(TriggerContext::Idle as u8);
+
+/// Latest trigger-minigame classification (`Idle` / `Digital` gym / `Drill` safe).
+pub(super) fn trigger_context(on_foot: bool, overlay_paused: bool) -> TriggerContext {
+    let prev = TriggerContext::from_u8(TRIGGER_CTX.load(Ordering::Acquire));
+    if !on_foot {
+        TRIGGER_CTX.store(TriggerContext::Idle as u8, Ordering::Release);
+        return TriggerContext::Idle;
+    }
+    if overlay_paused {
+        return prev;
+    }
+    prev
+}
+
 /// Whether the right stick is a minigame's now (looked at every 100 ms, mappings refreshed
-/// every 2 s). Always false unless `LARP_NATIVE_MINIGAME_POINTING=1`.
+/// every 2 s). Always false unless `LARP_NATIVE_MINIGAME_POINTING=1`. Also updates
+/// `trigger_context` (gym weightlifting vs safe-drilling) whenever mappings are scanned.
 pub(super) fn active() -> bool {
     static MAPS: Mutex<Option<(u64, Mappings)>> = Mutex::new(None);
     static LOOKED: AtomicU64 = AtomicU64::new(0);
@@ -302,16 +394,32 @@ pub(super) fn active() -> bool {
     {
         *maps = read_mappings(base).map(|m| (now, m));
     }
+    let mut script_lt = false;
+    let mut script_rt = false;
+    let mut drill_marker = false;
     let found = maps.as_ref().and_then(|(_, m)| {
-        let states: Vec<(Kind, State)> = m
-            .list
-            .iter()
-            .map(|&(mapping, ctl, _, kind)| {
-                (kind, state_of(m, mapping, ctl).unwrap_or((false, false)))
-            })
-            .collect();
-        minigame_of(&states).map(|i| m.list[i].2)
+        let mut stick_states: Vec<(Kind, State, u32)> = Vec::new();
+        for &(mapping, ctl, hash, kind) in &m.list {
+            let st = state_of(m, mapping, ctl).unwrap_or((false, false));
+            let live = st.0 && st.1;
+            match kind {
+                Kind::ScriptLt => script_lt |= live,
+                Kind::ScriptRt => script_rt |= live,
+                Kind::DrillMarker => drill_marker |= live,
+                _ => stick_states.push((kind, st, hash)),
+            }
+        }
+        let pairs: Vec<(Kind, State)> = stick_states.iter().map(|&(k, s, _)| (k, s)).collect();
+        minigame_of(&pairs).map(|i| stick_states[i].2)
     });
+    let on_foot = crate::vehicle::seat() == crate::vehicle::Seat::None;
+    let paused = crate::settings::is_open() || crate::mousehook::is_paused_or_frontend();
+    let prev_ctx = TriggerContext::from_u8(TRIGGER_CTX.load(Ordering::Acquire));
+    let next_ctx = classify_triggers(on_foot, paused, script_lt && script_rt, drill_marker, prev_ctx);
+    if next_ctx != prev_ctx {
+        TRIGGER_CTX.store(next_ctx as u8, Ordering::Release);
+        tracing::info!(?next_ctx, "native input: trigger minigame context switched");
+    }
     let is = found.is_some();
     if ACTIVE.swap(is, Ordering::Relaxed) != is {
         tracing::info!(
@@ -382,5 +490,23 @@ mod tests {
         assert_eq!(action_hash(MINIGAME[0]), 0xbd20_44f6);
         assert_eq!(action_hash(MINIGAME[1]), 0x1aaa_e62a);
         assert_eq!(action_hash(MINIGAME[4]), 0x39ce_21f8);
+        assert_eq!(joaat("INPUT_SCRIPT_LT"), HASH_SCRIPT_LT);
+        assert_eq!(joaat("INPUT_SCRIPT_RT"), HASH_SCRIPT_RT);
+    }
+
+    #[test]
+    fn gym_workouts_stay_digital_while_safe_drilling_persists_across_overlays() {
+        use TriggerContext::*;
+        // Gym workout: script LT+RT pair without drill signature -> Digital.
+        assert_eq!(classify_triggers(true, false, true, false, Idle), Digital);
+        // Safe drill: pair + drill signature -> Drill.
+        let drill = classify_triggers(true, false, true, true, Digital);
+        assert_eq!(drill, Drill);
+        // Transient F10/pause overlay preserves confirmed Drill state.
+        assert_eq!(classify_triggers(true, true, false, false, drill), Drill);
+        assert_eq!(classify_triggers(true, false, true, false, drill), Drill);
+        // Ending the pair or entering a vehicle clears Drill cleanly.
+        assert_eq!(classify_triggers(true, false, false, false, drill), Idle);
+        assert_eq!(classify_triggers(false, true, true, true, drill), Idle);
     }
 }

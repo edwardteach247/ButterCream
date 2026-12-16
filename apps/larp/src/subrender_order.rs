@@ -1,3 +1,5 @@
+// Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+
 //! The order in which the recording threads take a row's recording tasks:
 //! the longest first.
 //!
@@ -64,6 +66,8 @@
 //! `subrender.rs` changes the rank bounds inside the task maker); the calls
 //! are hooked after that ([`install`]): they are calls `subrender.rs` leaves
 //! alone, and the words read here are not among the arrays it moves.
+
+mod ready;
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -442,9 +446,21 @@ extern "system" fn lf_ring_push_hook(task: u64) {
 
 /// Lock-free ready-aware LPT task pop called from patched worker loop `0x043C_42A9`.
 extern "system" fn lf_ring_pop_hook() -> u64 {
+    let base = BASE.load(Relaxed);
     LF_RING.pop_with(REACH as u32, |task| unsafe {
-        crate::subrender_lpt::is_task_ready(task)
+        crate::subrender_lpt::is_task_ready(task) && ready::phase90_ready(base, task)
     })
+}
+
+/// Returns `true` when `LARP_RECORD_READY` owns `0x043C_42AC` on the `RING_LOCK` path.
+#[inline]
+pub(crate) fn ready_owns_take_call() -> bool {
+    ready::owns_take_call()
+}
+
+/// Logs `LARP_RECORD_READY` exit summary when checking is enabled.
+pub fn at_exit() {
+    ready::at_exit();
 }
 
 /// Patches a contiguous guest code block `[at .. at + len)` with `patch` followed
@@ -607,9 +623,10 @@ static KEYS: [AtomicU64; KEY_TABLE_LEN] = [const { AtomicU64::new(0) }; KEY_TABL
 static MICROS: [AtomicU32; KEY_TABLE_LEN] = [const { AtomicU32::new(0) }; KEY_TABLE_LEN];
 
 thread_local! {
-    /// The task a thread is running: where its run returns to, its key, and
-    /// the raw `_rdtsc()` timestamp when it began (zero `Instant::now()` / QPC!).
-    static RUNNING: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
+    /// The task a thread is running: where its run returns to, its key,
+    /// the raw `_rdtsc()` timestamp when it began (zero `Instant::now()` / QPC!),
+    /// its task number in the row, and optional saved priority (`LARP_RECORD_BOOST`).
+    static RUNNING: Cell<Option<(u64, u64, u64, usize, Option<i32>)>> = const { Cell::new(None) };
     /// Where the dealing out of a row's shares returns to.
     static DEALING: Cell<u64> = const { Cell::new(0) };
 }
@@ -944,16 +961,22 @@ unsafe fn order_locked(base: usize) {
 unsafe extern "C" fn made(_regs: *mut Regs) {
     // SAFETY: the render thread's row, before it takes the ring's lock for
     // the new task.
-    unsafe { order() };
-    if (RING_FLAGS.0.load(Relaxed) & FLAG_DIRTY_PUSH) == 0 {
-        RING_FLAGS.0.fetch_or(FLAG_DIRTY_PUSH, Relaxed);
+    if !LF_RING_ACTIVE.load(Relaxed) {
+        unsafe { order() };
+        if (RING_FLAGS.0.load(Relaxed) & FLAG_DIRTY_PUSH) == 0 {
+            RING_FLAGS.0.fetch_or(FLAG_DIRTY_PUSH, Relaxed);
+        }
     }
+    ready::made();
 }
 
 /// (Before the render thread waits for a task.) Skips `RING_LOCK` completely
 /// when the ring is already clean-sorted with no unready or reach-clipped tasks.
-unsafe extern "C" fn awaited(_regs: *mut Regs) {
-    if ring_is_clean_sorted() {
+unsafe extern "C" fn awaited(regs: *mut Regs) {
+    // SAFETY: `regs.rcx` is the task waited on.
+    let number = (unsafe { (*regs).rcx } as usize).wrapping_sub(BASE.load(Relaxed) + TASKS) / TASK;
+    ready::awaited(number);
+    if LF_RING_ACTIVE.load(Relaxed) || ring_is_clean_sorted() {
         return;
     }
     // SAFETY: the render thread's row, between its waits.
@@ -965,23 +988,34 @@ unsafe extern "C" fn running(regs: *mut Regs) {
     // SAFETY: the thunk's saved registers; `ret` is the return address,
     // which the stub takes.
     let regs = unsafe { &mut *regs };
+    let base = BASE.load(Relaxed);
     // SAFETY: the task the thread took from the ring.
-    let key = unsafe { key_of(BASE.load(Relaxed), regs.rcx) };
+    let key = unsafe { key_of(base, regs.rcx) };
+    let number = (regs.rcx as usize).wrapping_sub(base + TASKS) / TASK;
     crate::subrender_lpt::on_exec_enter(regs.rcx as usize);
-    RUNNING.set(Some((regs.ret, key, rdtsc_now())));
+    // SAFETY: live task pointer.
+    let was = unsafe {
+        ready::begins(regs.rcx, number);
+        ready::raise(regs.rcx)
+    };
+    let _ = ready::waited();
+    RUNNING.set(Some((regs.ret, key, rdtsc_now(), number, was)));
     regs.ret = AFTER.load(Relaxed) as u64;
 }
 
 /// (A task's run returned.) How long its list took.
 unsafe extern "C" fn ran(_rax: u64, slot: *mut u64) {
-    let Some((ret, key, began_tsc)) = RUNNING.take() else {
+    let Some((ret, key, began_tsc, number, was)) = RUNNING.take() else {
         // Nowhere to return to: cannot happen (each run that returns here
         // was noted).
         std::process::abort();
     };
     // SAFETY: the stub's slot for the return address.
     unsafe { *slot = ret };
-    let dt_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
+    ready::ended(number);
+    ready::lower(was);
+    let raw_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
+    let dt_us = raw_us.saturating_sub(ready::waited());
     crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
     learn(key, dt_us);
 }
@@ -992,6 +1026,7 @@ unsafe extern "C" fn row(regs: *mut Regs) {
     // SAFETY: the thunk's saved registers; `ret` is the return address,
     // which the stub takes.
     let regs = unsafe { &mut *regs };
+    ready::row();
     DEALING.set(regs.ret);
     regs.ret = DEALT.load(Relaxed) as u64;
 }
@@ -1061,11 +1096,14 @@ pub unsafe fn install(base: usize) -> bool {
     AFTER.store(stub, Relaxed);
     DEALT.store(stub_dealt, Relaxed);
     let lf_active = lf_ring_enabled() && unsafe { install_lf_ring(base) };
+    // SAFETY: the caller's promise; installs `LARP_RECORD_READY` / `WAITS_APART` / `BOOST`.
+    unsafe { ready::install(base, lf_active) };
+    let need_made_awaited = !lf_active || ready::checking();
     let mut run_hooked = false;
     for (site, target, before) in CALLS {
-        // When the 256-slot lock-free ring is active, workers pick the heaviest ready task
-        // directly in `lf_ring_pop_hook` — no `RING_LOCK` sorting in `MADE_CALL` / `AWAITED_CALL`!
-        if lf_active && (site == MADE_CALL || site == AWAITED_CALL) {
+        // When the 256-slot lock-free ring is active and `LARP_RECORD_READY` checking is off,
+        // workers pick the heaviest ready task directly in `lf_ring_pop_hook` — no `MADE`/`AWAITED` hooks needed!
+        if !need_made_awaited && (site == MADE_CALL || site == AWAITED_CALL) {
             continue;
         }
         // SAFETY: all 4 hooked call sites (`ROW`, `RUN`, `MADE`, `AWAITED`) are

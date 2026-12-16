@@ -18,11 +18,12 @@
 
 mod dev;
 mod lock;
+pub(in crate::modules) mod scheduling;
 
 use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -157,6 +158,190 @@ impl Heap {
         }
         self.free.insert(start, end);
     }
+
+    /// Bytes from `apu` to the end of the heap block holding it, if one does.
+    fn room(&self, apu: u32) -> Option<usize> {
+        let (&start, &host) = self.by_apu.range(..=apu).next_back()?;
+        let size = self.blocks[&host].size;
+        let offset = (apu - start) as usize;
+        (offset < size).then(|| size - offset)
+    }
+}
+
+/// Values turning a `LARP_*` audio switch off: `0`, `off`, `false`, `no`.
+fn off_word(v: &str) -> bool {
+    let v = v.trim();
+    v == "0" || ["off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w))
+}
+
+fn default_on_value(var: Option<&str>) -> bool {
+    var.is_none_or(|v| !off_word(v))
+}
+
+macro_rules! default_on_switch {
+    ($fn:ident, $name:literal) => {
+        fn $fn() -> bool {
+            static ON: OnceLock<bool> = OnceLock::new();
+            *ON.get_or_init(|| {
+                let on = default_on_value(std::env::var($name).ok().as_deref());
+                if !on {
+                    tracing::info!(concat!("audio: ", $name, "=0, previous behaviour"));
+                }
+                on
+            })
+        }
+    };
+}
+
+// SMT audio stability switches (adapted from 26-mandy / skuza-oss/vodka v0.7.3, GPL-3.0-or-later).
+default_on_switch!(atomic_context, "LARP_XMA_ATOMIC_CONTEXT");
+default_on_switch!(notify_wait, "LARP_AUDIO_NOTIFY_WAIT");
+default_on_switch!(alloc_unlocked, "LARP_APU_ALLOC_UNLOCKED");
+
+/// Behavior of `LARP_XMA_RING_BOUNDS` when a voice's declared output ring
+/// exceeds its own APU heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RingBounds {
+    /// `0`/`off`/`false`/`no`: unchecked.
+    Off,
+    /// Unset/empty: write as before, count at INFO, warn once.
+    Count,
+    /// `1`/`on`/`true`: refuse writing blocks to an out-of-bounds ring.
+    Refuse,
+}
+
+fn ring_bounds_value(var: Option<&str>) -> RingBounds {
+    match var {
+        None => RingBounds::Count,
+        Some(v) if v.trim().is_empty() => RingBounds::Count,
+        Some(v) if off_word(v) => RingBounds::Off,
+        Some(_) => RingBounds::Refuse,
+    }
+}
+
+fn ring_bounds() -> RingBounds {
+    static MODE: OnceLock<RingBounds> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = ring_bounds_value(std::env::var("LARP_XMA_RING_BOUNDS").ok().as_deref());
+        if mode != RingBounds::Count {
+            tracing::info!(?mode, "audio: LARP_XMA_RING_BOUNDS");
+        }
+        mode
+    })
+}
+
+/// Maximum time a notification word waits for an overlapping XMA frame copy.
+const NOTIFY_WAIT: Duration = Duration::from_millis(1);
+
+fn count_fix(counter: &AtomicU64, switch: &'static str, what: &'static str) {
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(count = n, switch, "{what}");
+    }
+}
+
+/// Context words where a concurrent title write forced a CAS retry (`LARP_XMA_ATOMIC_CONTEXT`).
+static CONTEXT_RACES: AtomicU64 = AtomicU64::new(0);
+/// Notification words that waited for an overlapping XMA frame copy (`LARP_AUDIO_NOTIFY_WAIT`).
+static NOTIFY_OVERLAPS: AtomicU64 = AtomicU64::new(0);
+/// Notification words still overlapping a pinned frame at write time (`LARP_AUDIO_NOTIFY_WAIT`).
+static NOTIFY_WAIT_EXPIRED: AtomicU64 = AtomicU64::new(0);
+/// Output blocks whose declared ring exceeded its allocation (`LARP_XMA_RING_BOUNDS`).
+static RING_OUTSIDE: AtomicU64 = AtomicU64::new(0);
+/// APU heap blocks >= 1 MiB zeroed/locked outside `HEAP` (`LARP_APU_ALLOC_UNLOCKED`).
+static UNLOCKED_ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+/// Host byte spans of XMA frames currently being copied out by decoder threads.
+/// Kept in a dedicated mutex separate from `HEAP` (`RwLock`) so decoder frame
+/// pins never block concurrent `HEAP.read()` lookups.
+static FRAME_PINS: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
+
+fn pins_overlap(pins: &[std::ops::Range<usize>], start: usize, len: usize) -> bool {
+    let end = start.saturating_add(len);
+    pins.iter().any(|r| r.start < end && start < r.end)
+}
+
+/// Reads `n` MSB-first bits (`n <= 32`) starting at bit `pos` of `data`.
+fn read_xma_bits(data: &[u8], pos: usize, n: usize) -> Option<u32> {
+    let end_bit = pos.checked_add(n)?;
+    if end_bit.div_ceil(8) > data.len() {
+        return None;
+    }
+    let mut val = 0u32;
+    for i in 0..n {
+        let bit_pos = pos + i;
+        let bit = (data[bit_pos / 8] >> (7 - (bit_pos % 8))) & 1;
+        val = (val << 1) | u32::from(bit);
+    }
+    Some(val)
+}
+
+/// Exact bit just past the XMA frame starting at bit `start` in `data` (walking
+/// packet headers and inter-stream skip counts, without decoding payload).
+fn xma_frame_end(data: &[u8], start: usize) -> Option<usize> {
+    const LENGTH_BITS: usize = 15;
+    const HEADER_BITS: usize = 32;
+    const PACKET_BITS: usize = xma::PACKET_BYTES * 8;
+
+    let bits = read_xma_bits(data, start, LENGTH_BITS)? as usize;
+    if bits <= LENGTH_BITS || bits == 0x7fff {
+        return None;
+    }
+    let mut pos = start;
+    let mut rem = bits;
+    while rem > 0 {
+        if pos.is_multiple_of(PACKET_BITS) {
+            let previous = pos / PACKET_BITS;
+            if previous > 0 {
+                pos = (previous + xma::packet(data, previous - 1)?.skip as usize) * PACKET_BITS;
+            }
+            pos += HEADER_BITS;
+        }
+        let n = rem.min(PACKET_BITS - pos % PACKET_BITS);
+        pos += n;
+        rem -= n;
+    }
+    (pos.div_ceil(8) <= data.len()).then_some(pos)
+}
+
+/// Pins the exact byte span of an XMA frame being copied out (`LARP_AUDIO_NOTIFY_WAIT`)
+/// so overlapping coprocessor notifications yield briefly (<= 1 ms) before writing.
+struct FramePin {
+    range: Option<std::ops::Range<usize>>,
+}
+
+impl FramePin {
+    fn frame(input: &HeapSlice, at: usize, register: bool) -> Self {
+        if !register {
+            return Self { range: None };
+        }
+        let data = input.as_bytes();
+        let range = xma_frame_end(data, at).map(|end| {
+            let first = at / (xma::PACKET_BYTES * 8) * xma::PACKET_BYTES;
+            let last = (end.div_ceil(8) + 4).min(data.len());
+            input.ptr as usize + first..input.ptr as usize + last
+        });
+        Self::range(range)
+    }
+
+    fn range(range: Option<std::ops::Range<usize>>) -> Self {
+        if let Some(range) = &range {
+            lock(&FRAME_PINS).push(range.clone());
+        }
+        Self { range }
+    }
+}
+
+impl Drop for FramePin {
+    fn drop(&mut self) {
+        let Some(range) = &self.range else {
+            return;
+        };
+        let mut pins = lock(&FRAME_PINS);
+        if let Some(at) = pins.iter().position(|r| r == range) {
+            pins.swap_remove(at);
+        }
+    }
 }
 
 /// Why the APU heap could not give a block.
@@ -200,15 +385,34 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    // Zeroing and VirtualLocking large APU buffers takes milliseconds. Since
+    // `apu` is already reserved, release `HEAP` during allocation/zero/lock so
+    // mixer notifications and XMA decoders never stall behind a big allocation
+    // (`LARP_APU_ALLOC_UNLOCKED`).
+    let unlocked = alloc_unlocked();
+    let mut held = Some(heap);
+    if unlocked {
+        held = None;
+    }
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if !ptr.is_null() {
+        self::lock::heap_block(ptr as usize, layout.size());
+    }
+    let mut heap = held.unwrap_or_else(heap_write);
     if ptr.is_null() {
         heap.give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
-    self::lock::heap_block(ptr as usize, layout.size());
+    if unlocked && layout.size() >= 1 << 20 {
+        count_fix(
+            &UNLOCKED_ALLOCS,
+            "LARP_APU_ALLOC_UNLOCKED",
+            "audio heap: big blocks zeroed without holding the heap lock",
+        );
+    }
     heap.blocks.insert(
         ptr as usize,
         Block {
@@ -907,15 +1111,31 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
-    fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
-        // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+    /// The word as an atomic, borrowed no longer than this `Context` value.
+    fn cell(&self, word: usize) -> &AtomicU32 {
+        // SAFETY: inside the 64-byte aligned context array; the XMA read guard
+        // keeps it alive for the command or decoding pass.
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }
     }
 
+    fn get(self, word: usize) -> u32 {
+        if atomic_context() {
+            self.cell(word).load(Ordering::Acquire)
+        } else {
+            // SAFETY: inside the context array; the title reads and writes it
+            // concurrently, like the hardware's.
+            unsafe { self.0.add(word).read_volatile() }
+        }
+    }
+
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        if atomic_context() {
+            self.cell(word).store(value, Ordering::Release);
+        } else {
+            // SAFETY: as above.
+            unsafe { self.0.add(word).write_volatile(value) }
+        }
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
@@ -923,8 +1143,37 @@ impl Context {
     }
 
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
+        self.set_field_with(word, shift, bits, value, atomic_context());
+    }
+
+    /// Merges one bitfield via `compare_exchange` (`LARP_XMA_ATOMIC_CONTEXT`) so
+    /// concurrent title writes in the same word (e.g. input refill valid bit in
+    /// word 0 while the decoder publishes write block bits 27..31) are never lost.
+    fn set_field_with(self, word: usize, shift: u32, bits: u32, value: u32, atomic: bool) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let merge = |old: u32| (old & !mask) | ((value << shift) & mask);
+        if !atomic {
+            // SAFETY: as in `cell`.
+            unsafe {
+                let at = self.0.add(word);
+                at.write_volatile(merge(at.read_volatile()));
+            }
+            return;
+        }
+        let cell = self.cell(word);
+        let mut old = cell.load(Ordering::Acquire);
+        let mut raced = false;
+        while let Err(now) = cell.compare_exchange(old, merge(old), Ordering::AcqRel, Ordering::Acquire) {
+            old = now;
+            raced = true;
+        }
+        if raced {
+            count_fix(
+                &CONTEXT_RACES,
+                "LARP_XMA_ATOMIC_CONTEXT",
+                "XMA context: title writes kept that a plain update would have lost",
+            );
+        }
     }
 
     /// Snapshots the 10 active context words (`0..10`) while holding `Slot::ring`.
@@ -1204,7 +1453,7 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                step(context, voice, &slot.ring, lead_ms)
+                step(index, context, voice, &slot.ring, lead_ms)
             });
             // Revisit newly enabled or refilled voices after each full round so
             // continuously drained rings cannot starve a new voice (`18-larpcity-neo e3d46501`).
@@ -1226,7 +1475,7 @@ impl Xma {
     }
 }
 
-fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms: u32) -> bool {
+fn step(index: u32, context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms: u32) -> bool {
     let mut ctx = DecoderContext::new(context, ring);
     let size = ctx.field(0, 22, 5);
     if size == 0 {
@@ -1263,7 +1512,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, lead_ms: u32) 
             empty_steps = 0;
         }
     }
-    let Some(write) = fill_block(ctx.words, voice) else {
+    let Some(write) = fill_block(index, ctx.words, voice) else {
         return busy;
     };
     let _ring = lock(ring);
@@ -1278,7 +1527,54 @@ fn step_output_address(base: u32, write: u32) -> Option<u32> {
         .and_then(|offset| base.checked_add(offset))
 }
 
-fn fill_block(context: ContextWords, voice: &mut Voice) -> Option<u32> {
+/// Resolves block `write` of voice `index`'s output ring when the whole ring did
+/// not fit in one allocation, applying `LARP_XMA_RING_BOUNDS` (`Count`/`Refuse`/`Off`).
+fn ring_block_fallback(index: u32, base: u32, size: u32, write: u32, mode: RingBounds) -> Option<HeapSlice> {
+    let address = step_output_address(base, write)?;
+    let (block, over) = {
+        let heap = heap_read();
+        let declared = size as usize * BLOCK_BYTES;
+        let over = (mode != RingBounds::Off)
+            .then(|| heap.room(base))
+            .flatten()
+            .filter(|&room| room < declared)
+            .map(|room| (declared, room));
+        let slice = heap.by_apu.range(..=address).next_back().and_then(|(&start, &host)| {
+            let blk = &heap.blocks[&host];
+            let offset = (address - start) as usize;
+            heap_range_fits(blk.size, offset, BLOCK_BYTES).then(|| HeapSlice {
+                _backing: Arc::clone(&blk.backing),
+                // SAFETY: `heap_range_fits` guarantees `offset + BLOCK_BYTES <= blk.size`.
+                ptr: unsafe { blk.backing.ptr.add(offset) },
+                len: BLOCK_BYTES,
+            })
+        });
+        (slice, over)
+    };
+    if let Some((declared, allocated)) = over {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                voice = index,
+                declared,
+                allocated,
+                refused = mode == RingBounds::Refuse,
+                "XMA output ring longer than its allocation (LARP_XMA_RING_BOUNDS)"
+            );
+        }
+        count_fix(
+            &RING_OUTSIDE,
+            "LARP_XMA_RING_BOUNDS",
+            "XMA output blocks for a ring longer than its allocation",
+        );
+        if mode == RingBounds::Refuse {
+            return None;
+        }
+    }
+    block
+}
+
+fn fill_block(index: u32, context: ContextWords, voice: &mut Voice) -> Option<u32> {
     let size = context.field(0, 22, 5);
     if size == 0
         || context.field(1, 31, 1) == 0
@@ -1304,8 +1600,7 @@ fn fill_block(context: ContextWords, voice: &mut Voice) -> Option<u32> {
     let (out, base_off) = if let Some((_, _, _, ring)) = voice.ring_cache.as_ref() {
         (ring, write as usize * BLOCK_BYTES)
     } else {
-        let address = step_output_address(ring_addr, write)?;
-        owned_slice = heap_slice(address, BLOCK_BYTES)?;
+        owned_slice = ring_block_fallback(index, ring_addr, size, write, ring_bounds())?;
         (&owned_slice, 0)
     };
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
@@ -1465,7 +1760,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         voice.frame_cursor = xma::PacketCursor::default();
     }
     let mut raw = std::mem::take(&mut voice.raw);
-    let Some(frame) = xma::read_frame_into_with_cursor(data, at, &mut raw, &mut voice.frame_cursor) else {
+    let frame = {
+        let _pin = FramePin::frame(&cached_input.3, at, notify_wait());
+        xma::read_frame_into_with_cursor(data, at, &mut raw, &mut voice.frame_cursor)
+    };
+    let Some(frame) = frame else {
         voice.raw = raw;
         voice.frame_cursor = xma::PacketCursor::default();
         // This input is used up.
@@ -1803,7 +2102,11 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            #[cfg(windows)]
+            scheduling::mixer_read();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0));
+        }
         _ => return false,
     }
     true
@@ -1950,18 +2253,78 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
 
 /// Writes the 4-byte completion marker `1` when `notification` is non-zero,
 /// 4-byte aligned, and fits completely inside a single live APU heap block.
+#[cfg(test)]
 fn write_notification(notification: u32) -> bool {
+    notify(notification, notify_wait())
+}
+
+#[cfg(test)]
+fn notify(notification: u32, wait: bool) -> bool {
+    if wait {
+        wait_for_frame_copies(notification, NOTIFY_WAIT);
+    }
+    write_notification_with(notification, wait)
+}
+
+/// While `notification` lies on an XMA frame the decoder is copying out
+/// (`FramePin`), yields outside both `FRAME_PINS` and `Acp::state` for up to
+/// `limit` (`LARP_AUDIO_NOTIFY_WAIT`). Returns whether it waited.
+fn wait_for_frame_copies(notification: u32, limit: Duration) -> bool {
     if notification == 0 || !notification.is_multiple_of(4) {
         return false;
     }
     let Some(word) = heap_slice(notification, size_of::<u32>()) else {
         return false;
     };
+    let (start, len) = (word.ptr as usize, word.len);
+    drop(word);
+    let since = Instant::now();
+    let mut waited = false;
+    loop {
+        let over = pins_overlap(&lock(&FRAME_PINS), start, len);
+        if !over {
+            return waited;
+        }
+        if !waited {
+            waited = true;
+            count_fix(
+                &NOTIFY_OVERLAPS,
+                "LARP_AUDIO_NOTIFY_WAIT",
+                "audio: notification words that waited for an XMA frame copy",
+            );
+        }
+        if since.elapsed() >= limit {
+            return waited;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Always writes the notification word when valid, as on console. The store
+/// executes under `FRAME_PINS` so no XMA frame copy begins over those bytes
+/// during the write; a word still overlapping a pin is counted at INFO.
+fn write_notification_with(notification: u32, checked: bool) -> bool {
+    if notification == 0 || !notification.is_multiple_of(4) {
+        return false;
+    }
+    let Some(word) = heap_slice(notification, size_of::<u32>()) else {
+        return false;
+    };
+    let pins = lock(&FRAME_PINS);
+    let pinned = checked && pins_overlap(&pins, word.ptr as usize, word.len);
     debug_assert!(word.ptr.cast::<u32>().is_aligned());
     // SAFETY: `heap_alloc` aligns block bases to >= 16 bytes, `notification`
     // is 4-byte aligned, `word._backing` retains the allocation across this
     // write, and `heap_slice(..., 4)` ensures all 4 bytes lie within the block.
     unsafe { &*word.ptr.cast::<AtomicU32>() }.store(1, Ordering::Release);
+    drop(pins);
+    if pinned {
+        count_fix(
+            &NOTIFY_WAIT_EXPIRED,
+            "LARP_AUDIO_NOTIFY_WAIT",
+            "audio: notification words written on an XMA frame still being copied",
+        );
+    }
     true
 }
 
@@ -1984,6 +2347,12 @@ extern "system" fn submit(
         {
             tracing::info!(command, "first coprocessor command of this kind");
         }
+    }
+    // Wait for any overlapping XMA frame copy BEFORE taking `Acp::state` so
+    // other coprocessor calls never wait behind it (`LARP_AUDIO_NOTIFY_WAIT`).
+    let wait = notify_wait();
+    if wait {
+        wait_for_frame_copies(notification, NOTIFY_WAIT);
     }
     let word = |at: usize| -> Option<u32> {
         // SAFETY: the command's data starts with these u32 fields.
@@ -2039,7 +2408,7 @@ extern "system" fn submit(
             }
         }
     }
-    write_notification(notification);
+    write_notification_with(notification, wait);
     S_OK
 }
 
@@ -2847,7 +3216,7 @@ mod tests {
         let mut voice = test_voice(4 * SAMPLES_PER_BLOCK + 50);
         let ring = Mutex::new(Taken::default());
         let mut blocks = 0;
-        while let Some(write) = fill_block(context.snapshot(&lock(&ring)), &mut voice) {
+        while let Some(write) = fill_block(0, context.snapshot(&lock(&ring)), &mut voice) {
             publish(context, write);
             blocks += 1;
         }
@@ -2857,9 +3226,9 @@ mod tests {
         assert_eq!(unsafe { output.cast::<u8>().add(2 * BLOCK_BYTES).cast::<i16>().read() }, 1);
         context.set_field(9, 0, 5, 0);
         context.set_field(1, 31, 1, 1);
-        assert_eq!(fill_block(context.snapshot(&lock(&ring)), &mut voice), None);
+        assert_eq!(fill_block(0, context.snapshot(&lock(&ring)), &mut voice), None);
         voice.ended = true;
-        let write = fill_block(context.snapshot(&lock(&ring)), &mut voice).expect("the padded tail");
+        let write = fill_block(0, context.snapshot(&lock(&ring)), &mut voice).expect("the padded tail");
         publish(context, write);
         assert_eq!((write, context.field(1, 31, 1), voice.pcm.len()), (3, 1, 0));
         ApuFree(output);
@@ -2912,6 +3281,102 @@ mod tests {
         assert_eq!(slice.as_bytes(), &payload);
         drop(slice);
         assert!(weak.upgrade().is_none());
+    }
+
+    fn put_bits(data: &mut [u8], at: usize, n: u32, value: u32) {
+        for i in 0..n as usize {
+            let bit = (value >> (n as usize - 1 - i)) & 1;
+            let pos = at + i;
+            data[pos / 8] = (data[pos / 8] & !(0x80 >> (pos % 8))) | ((bit as u8) << (7 - pos % 8));
+        }
+    }
+
+    #[test]
+    fn smt_switches_and_ring_bounds_parse_cleanly() {
+        assert!(default_on_value(None));
+        assert!(default_on_value(Some("")));
+        assert!(default_on_value(Some("1")));
+        assert!(!default_on_value(Some("0")));
+        assert!(!default_on_value(Some(" OFF ")));
+        assert!(!default_on_value(Some("false")));
+        assert!(!default_on_value(Some("no")));
+        assert_eq!(ring_bounds_value(None), RingBounds::Count);
+        assert_eq!(ring_bounds_value(Some(" ")), RingBounds::Count);
+        assert_eq!(ring_bounds_value(Some("0")), RingBounds::Off);
+        assert_eq!(ring_bounds_value(Some("no")), RingBounds::Off);
+        assert_eq!(ring_bounds_value(Some("1")), RingBounds::Refuse);
+    }
+
+    #[test]
+    fn atomic_set_field_keeps_concurrent_title_writes() {
+        let words: &'static mut [u32; 16] = Box::leak(Box::new([0; 16]));
+        let at = words.as_mut_ptr() as usize;
+        let context = Context(words.as_mut_ptr());
+        let flips = 20_000u32;
+        for _ in 0..3 {
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let title = {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let cell = unsafe { AtomicU32::from_ptr(at as *mut u32) };
+                    start.wait();
+                    for _ in 0..flips {
+                        cell.fetch_xor(1 << 20, Ordering::AcqRel);
+                    }
+                })
+            };
+            start.wait();
+            for i in 0..flips {
+                context.set_field_with(0, 27, 5, i % 32, true);
+            }
+            title.join().unwrap();
+            assert_eq!(context.field(0, 20, 1), 0);
+            assert_eq!(context.field(0, 27, 5), (flips - 1) % 32);
+        }
+    }
+
+    #[test]
+    fn frame_pin_extent_and_notification_wait_and_ring_bounds() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (ptr, apu) = heap_alloc(2 * xma::PACKET_BYTES, 16, false).unwrap();
+        let data = unsafe { std::slice::from_raw_parts_mut(ptr, 2 * xma::PACKET_BYTES) };
+        put_bits(data, 0, 32, (1 << 26) | (100 << 11));
+        let at = 32 + 100;
+        put_bits(data, at, 15, 200);
+        let input = heap_slice(apu, 2 * xma::PACKET_BYTES).unwrap();
+        let pin = FramePin::frame(&input, at, true);
+        let end = (at + 200).div_ceil(8) + 4;
+        assert_eq!(pin.range, Some(ptr as usize..ptr as usize + end));
+        {
+            let pins = lock(&FRAME_PINS);
+            assert!(pins_overlap(&pins, ptr as usize + 20, 4));
+            assert!(!pins_overlap(&pins, ptr as usize + 1024, 4));
+        }
+        // Outside pinned range -> immediate write without waiting.
+        assert!(!wait_for_frame_copies(apu + 1024, NOTIFY_WAIT));
+        assert!(notify(apu + 1024, true));
+        assert_eq!(unsafe { ptr.add(1024).cast::<u32>().read() }, 1);
+        // Inside pinned range -> waits at least NOTIFY_WAIT then writes anyway.
+        let expired = NOTIFY_WAIT_EXPIRED.load(Ordering::Relaxed);
+        let t0 = Instant::now();
+        assert!(notify(apu + 8, true));
+        assert!(t0.elapsed() >= NOTIFY_WAIT);
+        assert_eq!(unsafe { ptr.add(8).cast::<u32>().read() }, 1);
+        assert!(NOTIFY_WAIT_EXPIRED.load(Ordering::Relaxed) > expired);
+        drop(pin);
+        drop(input);
+        heap_free(ptr);
+
+        // Ring bounds: Count writes, Refuse drops, Off skips check.
+        let (ring, ring_apu) = heap_alloc(BLOCK_BYTES, 256, false).unwrap();
+        let counted = RING_OUTSIDE.load(Ordering::Relaxed);
+        assert!(ring_block_fallback(3, ring_apu, 2, 0, RingBounds::Count).is_some());
+        assert!(RING_OUTSIDE.load(Ordering::Relaxed) > counted);
+        assert!(ring_block_fallback(3, ring_apu, 2, 0, RingBounds::Refuse).is_none());
+        let counted2 = RING_OUTSIDE.load(Ordering::Relaxed);
+        assert!(ring_block_fallback(3, ring_apu, 2, 0, RingBounds::Off).is_some());
+        assert_eq!(RING_OUTSIDE.load(Ordering::Relaxed), counted2);
+        heap_free(ring);
     }
 }
 
