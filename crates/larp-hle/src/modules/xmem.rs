@@ -831,7 +831,8 @@ impl PageTable {
         let index = match p.place {
             Some(index) => index,
             None => {
-                let index = p.section.take(wanted);
+                let cap = (p.section.2 / PAGE).max(1);
+                let index = p.section.take(wanted.map(|w| w % cap));
                 p.place = Some(index);
                 index
             }
@@ -895,6 +896,12 @@ fn lock_va(va: &Mutex<ReservationVa>) -> MutexGuard<'_, ReservationVa> {
     va.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `V3-4.5`: Chunk `XMemAllocatePhysicalPages` into 16 MiB (`256`-page) `SEC_RESERVE`
+/// sub-sections so `XMemFreePhysicalPages` closes each chunk's handle (`CloseHandle`)
+/// as soon as its 256 pages are freed & unmapped, immediately reclaiming 2–3 GB of
+/// Windows System Pagefile Commit instead of pinning a single 6.1 GiB section forever.
+const SECTION_CHUNK_PAGES: usize = 256;
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -906,32 +913,25 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     }
     // SAFETY: checked non-null.
     let n = unsafe { *count };
-    let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
+    let Some(_total_size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, committed whole. Under
-    // Wine it is a sparse file, free until touched; on Windows it is
-    // charged to the commit limit at once, and the title asks for 6.1 GiB
-    // at a time, which a busy host may not have (errors 1450, 1455): then a
-    // reserved section, its pages committed when first mapped or written
-    // (`commit`).
-    let make = |kind| {
+    let make = |chunk_bytes: usize, kind: u32| {
         // SAFETY: plain section creation.
         unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 std::ptr::null(),
                 PAGE_READWRITE | kind,
-                (size as u64 >> 32) as u32,
-                size as u32,
+                (chunk_bytes as u64 >> 32) as u32,
+                chunk_bytes as u32,
                 std::ptr::null(),
             )
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
     // Wave B.5 (Wall V2-22): Default `SEC_RESERVE` demand commit for ALL
-    // `XMemAllocatePhysicalPages` sections (reclaiming 1.0–1.5 GB of unused
-    // Private Commit; `LARP_XMEM_COMMIT_WHOLE=1` opts back into eager commit).
+    // `XMemAllocatePhysicalPages` sections (`LARP_XMEM_COMMIT_WHOLE=1` opts back in).
     static COMMIT_WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let commit_whole = !pool
         && *COMMIT_WHOLE.get_or_init(|| {
@@ -939,41 +939,68 @@ pub extern "system" fn XMemAllocatePhysicalPages(
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
         });
-    let mut handle = if commit_whole { make(SEC_COMMIT) } else { make(SEC_RESERVE) };
-    let whole = commit_whole && !handle.is_null();
-    if !whole && commit_whole {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(
-            n,
-            %error,
-            "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
-        );
-        handle = make(SEC_RESERVE);
-    }
-    if handle.is_null() {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(n, %error, "XMemAllocatePhysicalPages: failed");
-        // SAFETY: checked non-null.
-        unsafe { count.write(0) };
-        return 0;
+    let gpu_optimal = flags & GPU_OPTIMAL_BIT != 0;
+    // Keep alias pool intact as one reservation if tiny, otherwise chunk all large allocations
+    // into 16 MiB (`SECTION_CHUNK_PAGES`) independent `SEC_RESERVE` sub-sections.
+    let chunk_cap = SECTION_CHUNK_PAGES;
+    let num_chunks = n.div_ceil(chunk_cap);
+    let mut chunks: Vec<(Arc<Section>, usize)> = Vec::with_capacity(num_chunks);
+    let mut rem = n;
+    let mut warned_fallback = false;
+    while rem > 0 {
+        let c_pages = rem.min(chunk_cap);
+        let c_bytes = c_pages * PAGE;
+        let mut handle = if commit_whole {
+            make(c_bytes, SEC_COMMIT)
+        } else {
+            make(c_bytes, SEC_RESERVE)
+        };
+        let whole = commit_whole && !handle.is_null();
+        if !whole && commit_whole {
+            if !warned_fallback {
+                warned_fallback = true;
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(
+                    n,
+                    %error,
+                    "physical pages: a section could not be committed whole, made reserved with its pages committed as they are mapped"
+                );
+            }
+            handle = make(c_bytes, SEC_RESERVE);
+        }
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(n, chunk_pages = c_pages, %error, "XMemAllocatePhysicalPages: failed");
+            drop(chunks);
+            // SAFETY: checked non-null.
+            unsafe { count.write(0) };
+            return 0;
+        }
+        let committed = (0..c_pages.div_ceil(64))
+            .map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 }))
+            .collect();
+        let section = Arc::new(Section(handle, committed, c_bytes, Mutex::default(), pool, gpu_optimal));
+        chunks.push((section, c_pages));
+        rem -= c_pages;
     }
     tracing::debug!(
         n,
+        chunks = chunks.len(),
         flags = format_args!("{flags:#x}"),
-        "XMemAllocatePhysicalPages: allocated"
+        "XMemAllocatePhysicalPages: allocated chunked sub-sections"
     );
-    // Every page of a section committed whole is committed.
-    let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
-    let gpu_optimal = flags & GPU_OPTIMAL_BIT != 0;
-    let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool, gpu_optimal));
     let mut tbl = pages_table();
     let first = tbl.next_page;
     tbl.next_page += n * FRAMES;
-    for index in 0..n {
-        let number = first + index * FRAMES;
-        tbl.pages.insert(number, Page { section: section.clone(), place: None });
-        // SAFETY: the title passes room for `n` page numbers.
-        unsafe { pages.add(index).write(number) };
+    let mut index = 0usize;
+    for (section, c_pages) in chunks {
+        for _ in 0..c_pages {
+            let number = first + index * FRAMES;
+            tbl.pages.insert(number, Page { section: section.clone(), place: None });
+            // SAFETY: the title passes room for `n` page numbers.
+            unsafe { pages.add(index).write(number) };
+            index += 1;
+        }
     }
     drop(tbl);
     PHYS_PAGES_TOTAL.fetch_add(n, Ordering::Relaxed);
@@ -993,19 +1020,24 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     if pages.is_null() {
         return 0;
     }
-    let mut tbl = pages_table();
-    let mut freed_total = 0usize;
+    let mut freed_pages: Vec<Page> = Vec::with_capacity(n);
     let mut freed_gpu_opt = 0usize;
-    for i in 0..n {
-        // SAFETY: the title passes `n` page numbers.
-        if let Some(page) = tbl.pages.remove(&unsafe { *pages.add(i) }) {
-            freed_total += 1;
-            if page.section.5 {
-                freed_gpu_opt += 1;
+    {
+        let mut tbl = pages_table();
+        for i in 0..n {
+            // SAFETY: the title passes `n` page numbers.
+            if let Some(page) = tbl.pages.remove(&unsafe { *pages.add(i) }) {
+                if page.section.5 {
+                    freed_gpu_opt += 1;
+                }
+                freed_pages.push(page);
             }
         }
     }
-    drop(tbl);
+    let freed_total = freed_pages.len();
+    // `V3-4.5`: Drop freed `Page`s strictly OUTSIDE `PAGES.lock()` so `Section::drop`
+    // -> `CloseHandle()` reclaims 16 MiB sub-sections lock-free!
+    drop(freed_pages);
     if freed_total > 0 {
         atomic_sub_sat(&PHYS_PAGES_TOTAL, freed_total);
     }

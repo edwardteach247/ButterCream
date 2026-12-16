@@ -460,10 +460,13 @@ type SmallList = (
     crate::allocators::Lease,
     SmallCmd,
     Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    Vec<ID3D12Resource>,
 );
 static SMALL_LISTS: Mutex<std::collections::VecDeque<SmallList>> = Mutex::new(std::collections::VecDeque::new());
 static SMALL_LISTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READY_SMALL_LISTS: Mutex<Vec<SmallCmd>> = Mutex::new(Vec::new());
+/// Cap idle direct helper lists (Wave 4D-1 / V3-4.5) so transient spikes never pin hundreds of lists.
+const READY_SMALL_LISTS_MAX: usize = 32;
 
 /// The copy queue's allocator leases ([`Host::copy_send`]): the closed
 /// `ID3D12GraphicsCommandList` is recycled into [`READY_COPY_LISTS`] immediately
@@ -473,17 +476,30 @@ type CopyList = (u64, crate::allocators::Lease);
 static COPY_LISTS: Mutex<std::collections::VecDeque<CopyList>> = Mutex::new(std::collections::VecDeque::new());
 static COPY_LISTS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READY_COPY_LISTS: Mutex<Vec<ID3D12GraphicsCommandList>> = Mutex::new(Vec::new());
+/// Cap idle copy helper lists (Wave 4D-1 / V3-4.5).
+const READY_COPY_LISTS_MAX: usize = 16;
 
 /// Keeps `small`, closed and sent ahead of submission `number`, with the
 /// copies it names ([`SMALL_LISTS`]).
-fn keep_small(number: u64, (lease, cmd): Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+fn keep_small(number: u64, small: Small, held: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+    keep_small_with_resources(number, small, held, Vec::new());
+}
+
+/// Keeps `small`, plus any additional COM resources (`retained`) that must stay
+/// alive until submission `number` retires (e.g. `placedrt` pre-batch clears).
+fn keep_small_with_resources(
+    number: u64,
+    (lease, cmd): Small,
+    held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    retained: Vec<ID3D12Resource>,
+) {
     lease.closed();
     let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if pool.back().is_some_and(|e| e.0 > number) {
         let pos = pool.partition_point(|e| e.0 <= number);
-        pool.insert(pos, (number, lease, cmd, held));
+        pool.insert(pos, (number, lease, cmd, held, retained));
     } else {
-        pool.push_back((number, lease, cmd, held));
+        pool.push_back((number, lease, cmd, held, retained));
     }
     SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
@@ -498,24 +514,32 @@ fn keep_small_batch(number: u64, batch: Vec<Small>) {
     for (lease, cmd) in batch {
         lease.closed();
         if ordered {
-            pool.push_back((number, lease, cmd, Vec::new()));
+            pool.push_back((number, lease, cmd, Vec::new(), Vec::new()));
         } else {
             let pos = pool.partition_point(|e| e.0 <= number);
-            pool.insert(pos, (number, lease, cmd, Vec::new()));
+            pool.insert(pos, (number, lease, cmd, Vec::new(), Vec::new()));
         }
     }
     SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
 /// Immediately recycles the closed copy command list into [`READY_COPY_LISTS`]
-/// after `ExecuteCommandLists` returns, and keeps only its allocator `lease`
-/// until submission `number` finishes.
+/// after `ExecuteCommandLists` returns (up to [`READY_COPY_LISTS_MAX`]), and
+/// keeps only its allocator `lease` until submission `number` finishes.
 fn keep_copy(number: u64, (lease, list): CopySmall) {
     lease.closed();
-    READY_COPY_LISTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(list);
+    let overflow = {
+        let mut ready = READY_COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+        if ready.len() < READY_COPY_LISTS_MAX {
+            ready.push(list);
+            None
+        } else {
+            Some(list)
+        }
+    };
+    if let Some(list) = overflow {
+        reap_now(0, list);
+    }
     let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     if pool.back().is_some_and(|e| e.0 > number) {
         let pos = pool.partition_point(|e| e.0 <= number);
@@ -538,24 +562,38 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
         let mut leases: Vec<crate::allocators::Lease> = Vec::new();
         let mut ready_small: Vec<SmallCmd> = Vec::new();
         let mut held_shadows: Vec<Vec<std::sync::Arc<crate::shadow::Shadow>>> = Vec::new();
+        let mut held_resources: Vec<Vec<ID3D12Resource>> = Vec::new();
         if check_small {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             while pool.front().is_some_and(|e| e.0 <= finished) {
-                if let Some((_, lease, cmd, held)) = pool.pop_front() {
+                if let Some((_, lease, cmd, held, retained)) = pool.pop_front() {
                     leases.push(lease);
                     ready_small.push(cmd);
                     if !held.is_empty() {
                         held_shadows.push(held);
+                    }
+                    if !retained.is_empty() {
+                        held_resources.push(retained);
                     }
                 }
             }
             SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
         }
         if !ready_small.is_empty() {
-            READY_SMALL_LISTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(ready_small);
+            let mut excess: Vec<SmallCmd> = Vec::new();
+            {
+                let mut ready = READY_SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+                let room = READY_SMALL_LISTS_MAX.saturating_sub(ready.len());
+                if ready_small.len() <= room {
+                    ready.extend(ready_small);
+                } else {
+                    excess = ready_small.split_off(room);
+                    ready.extend(ready_small);
+                }
+            }
+            if !excess.is_empty() {
+                reap_now(0, excess);
+            }
         }
         if check_copy {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,6 +609,9 @@ fn reap_finished_small_and_copy_lists(finished: u64) {
         }
         if !held_shadows.is_empty() {
             reap_now(0, held_shadows);
+        }
+        if !held_resources.is_empty() {
+            reap_now(0, held_resources);
         }
     }
     reap_completed_copy_retirements();
@@ -5999,6 +6040,7 @@ struct PreBatch<'a> {
     number: u64,
     open: Option<Small>,
     held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    retained: Vec<ID3D12Resource>,
     lists: Vec<Option<ID3D12CommandList>>,
     needs_sends_at: bool,
 }
@@ -6010,12 +6052,13 @@ impl<'a> PreBatch<'a> {
             number,
             open: None,
             held: Vec::new(),
+            retained: Vec::new(),
             lists: Vec::new(),
             needs_sends_at: false,
         }
     }
 
-    fn open_list(&mut self) -> &ID3D12GraphicsCommandList {
+    fn open_cmd(&mut self) -> &SmallCmd {
         if self.open.is_none() {
             let Some(small) = self.host.small_list() else {
                 fail(format_args!("no host list for the pre-submission upload batch"));
@@ -6023,12 +6066,21 @@ impl<'a> PreBatch<'a> {
             crate::cardzones::layer_at(&small.1.list, 0, "layer: pre-submit uploads");
             self.open = Some(small);
         }
-        &self.open.as_ref().unwrap().1.list
+        &self.open.as_ref().unwrap().1
+    }
+
+    fn open_list(&mut self) -> &ID3D12GraphicsCommandList {
+        &self.open_cmd().list
     }
 
     fn list(&mut self) -> &ID3D12GraphicsCommandList {
         self.needs_sends_at = true;
         self.open_list()
+    }
+
+    fn list7(&mut self) -> &ID3D12GraphicsCommandList7 {
+        self.needs_sends_at = true;
+        &self.open_cmd().list7
     }
 
     fn list_without_sends_at(&mut self) -> &ID3D12GraphicsCommandList {
@@ -6037,6 +6089,10 @@ impl<'a> PreBatch<'a> {
 
     fn hold_shadows(&mut self, shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
         self.held.extend(shadows);
+    }
+
+    fn hold_resources(&mut self, resources: Vec<ID3D12Resource>) {
+        self.retained.extend(resources);
     }
 
     fn flush_open(&mut self) {
@@ -6048,7 +6104,8 @@ impl<'a> PreBatch<'a> {
                 Err(e) => fail(format_args!("the pre-submission upload batch did not close ({e})")),
             }
             let held = std::mem::take(&mut self.held);
-            keep_small(self.number, (lease, cmd), held);
+            let retained = std::mem::take(&mut self.retained);
+            keep_small_with_resources(self.number, (lease, cmd), held, retained);
         }
     }
 
@@ -20024,17 +20081,38 @@ impl Host {
         unsafe { queue_wait(&self.queues[crate::queues::GRAPHICS], fence, value) }
     }
 
-    /// Orders both host graphics and compute queues behind an external init fence
-    /// without stalling any CPU thread (Stage 2.2 async `placedrt` init).
-    pub(crate) fn wait_all_queues_fence(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        self.queue_op(crate::queues::GRAPHICS);
-        self.queue_op(crate::queues::COMPUTE);
-        // SAFETY: our graphics and compute queues and caller's live fence.
-        unsafe {
-            queue_wait(&self.queues[crate::queues::GRAPHICS], fence, value)?;
-            queue_wait(&self.queues[crate::queues::COMPUTE], fence, value)?;
+    /// Flushes any queued `placedrt` discard+clear ops onto `GRAPHICS` directly
+    /// when a non-`PreBatch` submission (`COMPUTE` or `!late`) runs (Wave 4D-1 / D-OFF #3).
+    fn flush_pending_placedrt(&self, number: u64) {
+        if !crate::placedrt::has_pending() {
+            return;
         }
-        Ok(())
+        let Some((lease, cmd)) = self.small_list() else {
+            return;
+        };
+        let mut retained = Vec::new();
+        let count = crate::placedrt::drain_into(self, &cmd.list7, &mut retained);
+        if count == 0 {
+            let _ = unsafe { cmd.list.Close() };
+            keep_small(number, (lease, cmd), Vec::new());
+            return;
+        }
+        let sent = crate::submitzones::host(|| -> windows::core::Result<()> {
+            // SAFETY: open `small_list` owned exclusively by this call.
+            unsafe { cmd.list.Close()? };
+            self.exec_leaving(
+                crate::queues::GRAPHICS,
+                &[Some(cmd.list.clone().into())],
+                crate::sendjoin::Leaves::States,
+            );
+            Ok(())
+        });
+        if let Err(e) = sent {
+            fail(format_args!("placedrt pre-clear list did not close ({e})"));
+        }
+        self.sends_made.store(true, Ordering::Relaxed);
+        self.card_sent(crate::queues::GRAPHICS);
+        keep_small_with_resources(number, (lease, cmd), Vec::new(), retained);
     }
 
     #[inline]
@@ -20581,6 +20659,18 @@ impl Host {
         // on the graphics queue, eliminating 1-4 separate Reset/Close + WDDM submits.
         let mut pre_lists: Option<PreBatch<'_>> =
             (late && queue == crate::queues::GRAPHICS).then(|| PreBatch::new(self, this_submission));
+        // Wave 4D-1 (D-OFF #3): drain any newly placed committed-fallback RTs
+        // onto `PreBatch` (0 ns atomic check when empty; zero 4th DIRECT queue).
+        if crate::placedrt::has_pending() {
+            if let Some(pre) = pre_lists.as_mut() {
+                let mut retained = Vec::new();
+                if crate::placedrt::drain_into(self, pre.list7(), &mut retained) > 0 {
+                    pre.hold_resources(retained);
+                }
+            } else {
+                self.flush_pending_placedrt(this_submission);
+            }
+        }
         // Uploads into title texture objects at the title's events (`crate::texevents`,
         // video planes): skip for `present_copy` (`own`) and for compute submissions
         // that bind neither a view heap nor named textures (so they stay batched into
@@ -30673,7 +30763,7 @@ impl Host {
     /// is: the heap is new and made zeroed. The heap is counted in `pool`
     /// (`crate::hostmem`).
     /// Cached query for `D3D12_FEATURE_DATA_D3D12_OPTIONS16::GPUUploadHeapSupported` (ReBAR).
-    fn gpu_upload_supported(&self) -> bool {
+    pub(crate) fn gpu_upload_supported(&self) -> bool {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         *SUPPORTED.get_or_init(|| {
             if !crate::hostcaps::cpu_visible_vram_enabled() || crate::hostcaps::pretend_pascal() {

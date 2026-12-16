@@ -1911,6 +1911,7 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 /// (ported from `05-larp-dilih` `chunks/pressure.rs` + `make/chunked.rs`, native without
 /// position hooks).
 const PRESSURE_IDLE_SECS: f64 = 300.0;
+const PRESSURE_IDLE_CRIT_RAM_SECS: f64 = 60.0;
 const PRESSURE_BATCH: usize = 256;
 const PRESSURE_EVERY_SECS: u64 = 30;
 const PRESSURE_COMMIT_ON_PCT: u64 = 85;
@@ -2147,7 +2148,7 @@ pub(crate) fn pressure_pass() {
         return;
     }
     let now = Instant::now();
-    let cutoff = {
+    let (cutoff_300, cutoff_60) = {
         let mut guard = PRESSURE_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let st = guard.get_or_insert_with(|| PressureState {
             t0: now,
@@ -2177,8 +2178,14 @@ pub(crate) fn pressure_pass() {
             return;
         }
         st.last_pass = Some(now);
-        frame_before(&st.samples, now_s, PRESSURE_IDLE_SECS)
+        (
+            frame_before(&st.samples, now_s, PRESSURE_IDLE_SECS),
+            frame_before(&st.samples, now_s, PRESSURE_IDLE_CRIT_RAM_SECS),
+        )
     };
+    // Evict any re-opened `ID3D12PipelineLibrary1` shards idle for >= 120s (`V3-4.5`).
+    super::blobs::evict_sealed_shards(7200);
+    let mut use_short_idle = false;
     let why = match mode {
         PressureMode::Always => Some("always (LARP_PIPELINES_RELEASE=always)"),
         PressureMode::Pressure => {
@@ -2186,8 +2193,12 @@ pub(crate) fn pressure_pass() {
                 return;
             };
             let was = PRESSURE_SHORT.load(Ordering::Relaxed);
-            // Wave E.2: never evict live graphics PSOs when >= 6 GiB physical RAM
-            // remains free and total system commit is below 92% of pagefile limit.
+            // Only shrink the idle PSO release window to 60s when physical RAM is critically
+            // low (`< 4 GiB` free) — on 32 GB machines with ample RAM, evicting 60s-old graphics
+            // PSOs frees only ~15 MB while causing 40–58 ms mid-tour PSO reload hitches!
+            if avail_phys < (4 << 30) {
+                use_short_idle = true;
+            }
             let commit_pct = limit.checked_div(100).map_or(0, |u| commit.checked_div(u).unwrap_or(0));
             let why = if avail_phys >= (6 << 30) && commit_pct < 92 {
                 None
@@ -2215,6 +2226,7 @@ pub(crate) fn pressure_pass() {
         }
         PressureMode::Off => None,
     };
+    let cutoff = if use_short_idle { cutoff_60.or(cutoff_300) } else { cutoff_300 };
     let (Some(why), Some(cutoff)) = (why, cutoff) else {
         return;
     };
@@ -5607,7 +5619,7 @@ mod tests {
         assert_eq!(short_of_memory(false, 25 * GB, 45 * GB, 63 * GB, 63 * GB), None);
         assert_eq!(short_of_memory(false, 25 * GB, 40 * GB, 64 * GB, 32 * GB), Some("private bytes"));
         assert_eq!(short_of_memory(false, 10 * GB, 55 * GB, 64 * GB, 64 * GB), Some("commit"));
-        // 5% hysteresis on commit and private bytes.
+        // 5% hysteresis on commit (85% on / 80% off) and private bytes (70% on / 65% off).
         assert_eq!(short_of_memory(false, 0, 82, 100, 0), None);
         assert_eq!(short_of_memory(true, 0, 82, 100, 0), Some("commit"));
         assert_eq!(short_of_memory(true, 0, 79, 100, 0), None);

@@ -2671,6 +2671,8 @@ fn read_buffer_single_copy(
 
 #[inline(never)]
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u8) {
+    // `V3-4.5`: Batch all nested `ShadowDir` lookups across a barrier batch into ONE `XCHG`.
+    let _dir_pin = crate::shadow::dir_pin();
     if !read.kept.is_empty() {
         read.kept.clear();
     }

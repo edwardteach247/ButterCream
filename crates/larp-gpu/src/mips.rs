@@ -1815,7 +1815,7 @@ fn detile(
             }
         }
         if all_ok && !jobs.is_empty() {
-            let pack_len = u64::from(tiled_base) + bytes.len().next_multiple_of(4) as u64;
+            let (pack_len, batch_table) = crate::gpu_detile::pack_layout_for_jobs(tiled_base, bytes.len(), &jobs);
             let Some((buffer, at, data)) = crate::texevents::upload_memory(pack_len) else {
                 add(NO_UPLOAD, 1);
                 return d;
@@ -1823,6 +1823,9 @@ fn detile(
             // SAFETY: `upload_memory(pack_len)` returned at least `pack_len` writable bytes.
             unsafe {
                 crate::gpu_detile::write_upload_pack(layout, bytes, data);
+                if let Some((jobs_base, _)) = batch_table {
+                    crate::gpu_detile::write_batch_jobs(&jobs, data, jobs_base);
+                }
             }
             d.done = done;
             add(count, counted);
@@ -1832,6 +1835,7 @@ fn detile(
                     src_buffer: buffer,
                     src_offset: at,
                     dst_total: total,
+                    batch_table,
                     jobs,
                     copies,
                 },

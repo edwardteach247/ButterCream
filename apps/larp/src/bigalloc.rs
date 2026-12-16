@@ -171,13 +171,11 @@ fn class(size: usize) -> usize {
     size.div_ceil(step) * step
 }
 
-/// Wave C.3: Raised `KEPT_BYTES` 64 MiB -> 256 MiB and sharded across 8
-/// cache-line-aligned size-class pools (`32 MiB` / `32` slots per shard) to
-/// eliminate single-mutex contention and `VirtualAlloc`/`VirtualFree` churn
-/// on concurrent large streaming/staging allocations.
+/// `V3-4.5`: Trimmed `KEPT_SHARD_BYTES` 32 -> 8 MiB (8 * 8 MiB = 64 MiB total,
+/// reclaiming 192 MiB of pinned heap while retaining 8-shard lock-free caching).
 const KEPT_SHARDS: usize = 8;
-const KEPT_SHARD_BYTES: usize = 32 << 20; // 8 * 32 MiB = 256 MiB total
-const KEPT_LARGEST: usize = 32 << 20;
+const KEPT_SHARD_BYTES: usize = 8 << 20; // 8 * 8 MiB = 64 MiB total
+const KEPT_LARGEST: usize = 8 << 20;
 const KEPT_SHARD_PLACES: usize = 32; // 8 * 32 = 256 total cached blocks
 
 struct Kept {
