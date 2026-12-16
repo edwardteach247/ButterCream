@@ -229,13 +229,13 @@ fn place(near_to: usize, code: &[u8]) -> Result<usize> {
 unsafe fn write_code(at: usize, bytes: &[u8]) -> Result<()> {
     let mut old = 0;
     // SAFETY: the caller's range.
-    if unsafe { VirtualProtect(at as _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+    if !unsafe { crate::windows::protect_for_patch(at, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } {
         bail!("VirtualProtect(code) failed: {}", std::io::Error::last_os_error());
     }
     // SAFETY: writable now; see the caller's promise.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        VirtualProtect(at as _, bytes.len(), old, &mut old);
+        crate::windows::restore_after_patch(at, bytes.len(), old);
         FlushInstructionCache(GetCurrentProcess(), at as _, bytes.len());
     }
     Ok(())

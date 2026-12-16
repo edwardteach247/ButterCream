@@ -29,6 +29,98 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
+/// Resolves an export by name or ordinal (`< 0x10000`) directly from a mapped
+/// PE32+ image's `IMAGE_EXPORT_DIRECTORY` in memory, without requiring the image
+/// to be registered in `PEB->Ldr` (essential for `V3-2.4` `2 MiB MEM_LARGE_PAGES`
+/// manually mapped title images where Win32 `GetProcAddress` returns `NULL`).
+///
+/// # Safety
+/// `base` must point to a readable mapped PE32+ image header + export directory,
+/// and if `symbol as usize >= 0x10000`, `symbol` must point to a NUL-terminated
+/// ASCII export name.
+pub unsafe fn resolve_image_export(base: usize, symbol: *const u8) -> Option<usize> {
+    if base == 0 || symbol.is_null() {
+        return None;
+    }
+    let img = base as *const u8;
+    // SAFETY: caller guarantees `base` is a readable mapped PE image.
+    unsafe {
+        if *img != b'M' || *img.add(1) != b'Z' {
+            return None;
+        }
+        let e_lfanew = (img.add(0x3C) as *const u32).read_unaligned() as usize;
+        let nt = img.add(e_lfanew);
+        if (nt as *const u32).read_unaligned() != 0x0000_4550 {
+            return None;
+        }
+        let opt = nt.add(24);
+        if (opt as *const u16).read_unaligned() != 0x20B {
+            return None;
+        }
+        let img_size = (opt.add(56) as *const u32).read_unaligned() as usize;
+        let num_dirs = (opt.add(108) as *const u32).read_unaligned();
+        if num_dirs == 0 || img_size < 0x1000 {
+            return None;
+        }
+        let exp_rva = (opt.add(112) as *const u32).read_unaligned() as usize;
+        let exp_size = (opt.add(116) as *const u32).read_unaligned() as usize;
+        if exp_rva == 0 || exp_size < 40 || exp_rva.saturating_add(40) > img_size {
+            return None;
+        }
+        let exp = img.add(exp_rva);
+        let ordinal_base = (exp.add(0x10) as *const u32).read_unaligned();
+        let num_funcs = (exp.add(0x14) as *const u32).read_unaligned() as usize;
+        let num_names = (exp.add(0x18) as *const u32).read_unaligned() as usize;
+        let funcs_rva = (exp.add(0x1C) as *const u32).read_unaligned() as usize;
+        let names_rva = (exp.add(0x20) as *const u32).read_unaligned() as usize;
+        let ords_rva = (exp.add(0x24) as *const u32).read_unaligned() as usize;
+
+        if num_funcs == 0 || funcs_rva.saturating_add(num_funcs.saturating_mul(4)) > img_size {
+            return None;
+        }
+        let funcs = img.add(funcs_rva) as *const u32;
+        let func_idx = if (symbol as usize) < 0x1_0000 {
+            let ord = symbol as u32;
+            ord.checked_sub(ordinal_base)? as usize
+        } else {
+            if num_names == 0
+                || names_rva.saturating_add(num_names.saturating_mul(4)) > img_size
+                || ords_rva.saturating_add(num_names.saturating_mul(2)) > img_size
+            {
+                return None;
+            }
+            let target = std::ffi::CStr::from_ptr(symbol.cast()).to_bytes();
+            let names = img.add(names_rva) as *const u32;
+            let ords = img.add(ords_rva) as *const u16;
+            let mut found = None;
+            for i in 0..num_names {
+                let name_rva = names.add(i).read_unaligned() as usize;
+                if name_rva == 0 || name_rva >= img_size {
+                    continue;
+                }
+                let cand = std::ffi::CStr::from_ptr(img.add(name_rva).cast()).to_bytes();
+                if cand == target {
+                    found = Some(usize::from(ords.add(i).read_unaligned()));
+                    break;
+                }
+            }
+            found?
+        };
+        if func_idx >= num_funcs {
+            return None;
+        }
+        let fn_rva = funcs.add(func_idx).read_unaligned() as usize;
+        if fn_rva == 0 || fn_rva >= img_size {
+            return None;
+        }
+        // Forwarded export string inside the export directory: let Win32 handle it.
+        if fn_rva >= exp_rva && fn_rva < exp_rva.saturating_add(exp_size) {
+            return None;
+        }
+        Some(base + fn_rva)
+    }
+}
+
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 

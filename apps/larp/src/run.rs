@@ -59,7 +59,9 @@ pub fn run(
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
     #[cfg(windows)]
-    prefetch_and_lock_guest_text(image.base());
+    if !image.is_large_page() {
+        prefetch_and_lock_guest_text(image.base());
+    }
     let want_zrox = crate::zrox_load::requested();
     let zrox_res = if want_zrox {
         crate::zrox_load::reserve_near(image.base(), image.info().size_of_image, 8 << 20)
@@ -434,6 +436,9 @@ pub fn run(
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Finalize 2 MiB (or 4 KiB manual-test) section protections + stub slab right
+    // after all pre-launch detours/hooks are placed and right before `spawn_main`.
+    image.finalize_large_page_protections();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main

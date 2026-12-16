@@ -171,6 +171,12 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        if !module.is_null() && runtime::image_path(module as usize).is_some() {
+            // SAFETY: `module` is a registered title image mapped in our address space.
+            if let Some(addr) = unsafe { runtime::resolve_image_export(module as usize, name) } {
+                return addr as *mut c_void;
+            }
+        }
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only. A miss

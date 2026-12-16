@@ -168,7 +168,7 @@ pub unsafe fn detour(
         pages[index].1 = used + SLOT;
         original.store(copy, Ordering::Release);
 
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if !crate::windows::protect_for_patch(target, len, PAGE_EXECUTE_READWRITE, &mut old) {
             return Err(DetourError::Protect(target));
         }
         let entry = std::slice::from_raw_parts_mut(target as *mut u8, len);
@@ -176,7 +176,7 @@ pub unsafe fn detour(
         entry[0] = 0xE9;
         entry[1..5].copy_from_slice(&jump.to_le_bytes());
         entry[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
+        crate::windows::restore_after_patch(target, len, old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     tracing::trace!(
@@ -264,14 +264,14 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
     // jump and given their protection back.
     unsafe {
         let mut old = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if !crate::windows::protect_for_patch(target, len, PAGE_EXECUTE_READWRITE, &mut old) {
             return Err(DetourError::Protect(target));
         }
         let bytes = std::slice::from_raw_parts_mut(target as *mut u8, len);
         bytes[0] = 0xE9;
         bytes[1..5].copy_from_slice(&jump.to_le_bytes());
         bytes[5..].fill(0xCC);
-        VirtualProtect(target as *const _, len, old, &mut old);
+        crate::windows::restore_after_patch(target, len, old);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     tracing::trace!(
@@ -334,11 +334,11 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
             return Err(DetourError::OtherCode(target));
         }
         let mut before = 0u32;
-        if VirtualProtect(target as *const _, len, PAGE_EXECUTE_READWRITE, &mut before) == 0 {
+        if !crate::windows::protect_for_patch(target, len, PAGE_EXECUTE_READWRITE, &mut before) {
             return Err(DetourError::Protect(target));
         }
         std::ptr::copy_nonoverlapping(new.as_ptr(), target as *mut u8, len);
-        VirtualProtect(target as *const _, len, before, &mut before);
+        crate::windows::restore_after_patch(target, len, before);
         FlushInstructionCache(GetCurrentProcess(), target as *const _, len);
     }
     Ok(())

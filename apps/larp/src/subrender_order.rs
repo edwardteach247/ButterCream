@@ -452,7 +452,7 @@ extern "system" fn lf_ring_pop_hook() -> u64 {
 unsafe fn patch_ring_block(at: usize, len: usize, expected_prefix: &[u8], patch: &[u8]) -> Result<(), &'static str> {
     use std::ffi::c_void;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     if patch.len() > len || expected_prefix.len() > len {
@@ -464,7 +464,7 @@ unsafe fn patch_ring_block(at: usize, len: usize, expected_prefix: &[u8], patch:
         return Err("expected prefix mismatch");
     }
     let mut old = 0u32;
-    if unsafe { VirtualProtect(at as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+    if !unsafe { larp_loader::protect_for_patch(at, len, PAGE_EXECUTE_READWRITE, &mut old) } {
         return Err("VirtualProtect(RWX) failed");
     }
     unsafe {
@@ -473,8 +473,7 @@ unsafe fn patch_ring_block(at: usize, len: usize, expected_prefix: &[u8], patch:
         for b in &mut dst[patch.len()..] {
             *b = 0x90;
         }
-        let mut ignored = 0u32;
-        let _ = VirtualProtect(at as *const c_void, len, old, &mut ignored);
+        larp_loader::restore_after_patch(at, len, old);
         FlushInstructionCache(GetCurrentProcess(), at as *const c_void, len);
     }
     Ok(())

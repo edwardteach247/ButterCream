@@ -88,8 +88,9 @@ pub use tls::{
 #[cfg(feature = "diagnostics")]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
-    load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, alloc_from_stub_slab,
+    is_large_page_image, load, load_title_dll, load_title_dlls, protect_for_patch,
+    restore_after_patch,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

@@ -34,7 +34,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, FlushInstructionCa
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
     PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    PAGE_WRITECOMBINE, PAGE_WRITECOPY, VirtualQuery,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
@@ -1179,14 +1179,14 @@ unsafe fn jump_over(at: u64, len: usize) -> bool {
     // the code sees the old instruction or the jump.
     let replaced = unsafe {
         let mut sites = PATCHED_SITES.lock().unwrap_or_else(|e| e.into_inner());
-        let writable = VirtualProtect(word as *const _, 8, PAGE_EXECUTE_READWRITE, &mut old) != 0;
+        let writable = crate::windows::protect_for_patch(word as usize, 8, PAGE_EXECUTE_READWRITE, &mut old);
         if writable {
             PATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let cell = AtomicU64::from_ptr(word as *mut u64);
             let _ = cell.try_update(Relaxed, Relaxed, |v| Some((v & !mask) | jump));
             sites.retain(|(site, _)| *site != at);
             sites.push((at, vec![0xeb, displacement as u8]));
-            VirtualProtect(word as *const _, 8, old, &mut old);
+            crate::windows::restore_after_patch(word as usize, 8, old);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, 2);
             PATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1513,7 +1513,7 @@ unsafe fn patch<const N: usize>(at: u64, was: [u8; N], new: [u8; N]) -> bool {
     // SAFETY: aligned 16 bytes in one mapped code page, patched atomically with cmpxchg16b.
     let done = unsafe {
         let mut sites = PATCHED_SITES.lock().unwrap_or_else(|e| e.into_inner());
-        if VirtualProtect(word.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+        if !crate::windows::protect_for_patch(word as usize, 16, PAGE_EXECUTE_READWRITE, &mut old) {
             false
         } else {
             PATCH_EPOCH.fetch_add(1, SeqCst);
@@ -1534,7 +1534,7 @@ unsafe fn patch<const N: usize>(at: u64, was: [u8; N], new: [u8; N]) -> bool {
                 }
                 now = there;
             };
-            VirtualProtect(word.cast(), 16, old, &mut old);
+            crate::windows::restore_after_patch(word as usize, 16, old);
             FlushInstructionCache(GetCurrentProcess(), word.cast(), 16);
             PATCH_EPOCH.fetch_add(1, SeqCst);
             done

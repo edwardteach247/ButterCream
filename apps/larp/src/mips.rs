@@ -1467,14 +1467,11 @@ static NO_IMAGE: AtomicU64 = AtomicU64::new(0);
 /// The calling thread's static TLS block exists: as the title tests it
 /// (byte +8 of the block) before it uses a readback item, and makes it.
 fn tls_ready(t: &At) {
-    let array: usize;
-    // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
-    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
-    // SAFETY: the thread's TLS array and the title's slot in it; the title's
-    // `TlsIndex`.
+    // SAFETY: reads the calling thread's title static TLS block (supports both
+    // `V3-2.4` manual large-page TLS and OS loader TLS).
     unsafe {
-        let block = get::<usize>(array + 8 * get::<u32>(t.g(t.m.globals.tls_index)) as usize);
-        if get::<u8>(block + 8) == 0 {
+        let block = crate::hooks::title_tls_block();
+        if block != 0 && get::<u8>(block + 8) == 0 {
             t.call0(t.m.calls.tls_init);
         }
     }

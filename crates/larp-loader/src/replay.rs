@@ -410,8 +410,14 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
     const STUB: usize = 24;
     let entries: &'static [Entry] = Vec::leak(functions.iter().map(|&(.., dirty)| Entry { original: AtomicUsize::new(0), dirty }).collect());
     let bytes = (functions.len() * STUB).max(1);
-    // SAFETY: a fresh allocation of ours.
-    let stubs = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    let (stubs, from_slab) = match crate::windows::alloc_from_stub_slab(bytes, 64) {
+        Some(addr) => (addr, true),
+        None => {
+            // SAFETY: a fresh allocation of ours.
+            let p = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+            (p, false)
+        }
+    };
     let mut failed = Vec::new();
     if stubs == 0 {
         return functions.iter().map(|&(target, ..)| (target, DetourError::NoRoom(target))).collect();
@@ -426,9 +432,11 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
         // SAFETY: inside the allocation above, still writable.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), (stubs + i * STUB) as *mut u8, STUB) };
     }
-    let mut old = 0u32;
-    // SAFETY: the allocation above.
-    unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
+    if !from_slab {
+        let mut old = 0u32;
+        // SAFETY: the allocation above.
+        unsafe { VirtualProtect(stubs as *const _, bytes, PAGE_EXECUTE_READ, &mut old) };
+    }
     for (i, &(target, end, _)) in functions.iter().enumerate() {
         // SAFETY: a whole function of mapped code, by contract; the detour
         // displaces whole instructions with no branch among them and none
