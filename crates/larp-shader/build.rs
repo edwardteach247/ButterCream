@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 const SCOPED_SOURCES: &[&str] = &[
     "emit/hdr_join.rs",
     "emit/join.rs",
+    "emit/bitcode/mesh_fold.rs",
+    "emit/bitcode/opt/mesh_fold_v2.rs",
 ];
 
 /// The files `larp_shader::sources()` includes (its `include_str!`s, in

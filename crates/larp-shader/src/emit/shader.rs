@@ -726,6 +726,7 @@ impl Shader {
             None
         };
         self.m.pair_lanes(counter)?;
+        self.m.lane_pairs = true;
         self.threads = Some([group / 2, 1, 1]);
         self.wave_size = Some(32);
         self.flags |= flags::WAVE_OPS;
@@ -1259,6 +1260,65 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// `W14-MESH-WORKGROUP-FOLD` + `W14-MESH-WORKGROUP-FOLD-V2` (`57-larp-more-better` W9D+-2):
+    /// on Wave32 hosts, folds a 64/96/128-lane mesh shader whose lanes never interact
+    /// into a single 32-lane warp looping `threads / 32` times, then hoists every-iteration
+    /// lane-free reads into block 0 while preserving occupancy.
+    pub(crate) fn try_fold_mesh_wave32(&mut self, passes: u32) -> bool {
+        use super::by_hash::tune_table::MeshFoldMode;
+        let tune_mf = super::by_hash::tune_table::current_tune().and_then(|tv| tv.mesh_fold);
+        let enable_fold = match tune_mf {
+            Some(MeshFoldMode::Off) => false,
+            Some(MeshFoldMode::V1 | MeshFoldMode::V1DynTrip | MeshFoldMode::V2UniformHoist) => true,
+            None => super::w14_mesh_workgroup_fold_enabled(),
+        };
+        if passes & super::bitcode::opt::FOLD == 0
+            || !enable_fold
+            || !super::host_uses_wave32()
+        {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let fold_passes = threads / 32;
+        if let Some((preheader, header, latch)) = self.m.fold_mesh_wave32_ex(fold_passes, self.t.i32) {
+            let do_v2 = match tune_mf {
+                Some(MeshFoldMode::V2UniformHoist) => true,
+                Some(MeshFoldMode::Off | MeshFoldMode::V1 | MeshFoldMode::V1DynTrip) => false,
+                None => super::w14_mesh_workgroup_fold_v2_enabled(),
+            };
+            if do_v2 {
+                self.m.hoist_folded_mesh_reads_at(preheader, header, latch);
+            }
+            if super::mesh_fold_dyn() {
+                let post = passes
+                    & (super::bitcode::opt::FOLD
+                        | super::bitcode::opt::DEAD
+                        | super::bitcode::opt::LOADS);
+                if post != 0 {
+                    self.m.optimise_cleanup(post);
+                }
+            }
+            self.threads = Some([32, 1, 1]);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let (ud_size, opt_summary) = self.prepare();
@@ -1338,8 +1398,37 @@ impl Shader {
                 title_lds_dwords: self.lds_dwords,
                 total_lds_dwords: self.lds_dwords,
             };
+            self.m.set_pixel(self.pixel);
             opt_summary = self.m.optimise_with(passes, &ctx);
             self.m.verify_after("optimise");
+            let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
+            if self.mesh.is_some()
+                && passes & super::bitcode::opt::FOLD != 0
+                && super::mesh_guard_merge()
+                && self.m.checked_rewrite(|m| m.merge_mesh_guards())
+            {
+                self.m.optimise_cleanup(cleanup);
+                self.m.verify_after("merge_mesh_guards");
+                self.sync_lds_size();
+            }
+            let exact = self.m.exact_mesh_counts
+                && !self.m.lane_pairs
+                && self.mesh.is_some_and(|mesh| mesh.topology == 2)
+                && passes & super::bitcode::opt::FOLD != 0;
+            let mesh_folded = self.try_fold_mesh_wave32(passes);
+            if mesh_folded {
+                self.m.verify_after("fold_mesh_wave32");
+            }
+            if exact
+                && !mesh_folded
+                && self.threads == Some([128, 1, 1])
+                && self.lds_dwords == 0
+                && super::w4_early_counts_for_current()
+                && self.m.checked_rewrite(|m| m.early_mesh_counts())
+            {
+                self.m.optimise_cleanup(cleanup);
+                self.m.verify_after("early_mesh_counts");
+            }
             if !self.pixel && super::skip_gates_enabled() {
                 self.m.skip_gates();
                 self.m.verify_after("skip_gates");

@@ -54,9 +54,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
+mod bounded_loops;
 mod fpclass;
+mod gfx_flow;
 mod guarded_facts;
+mod half_lanes;
+mod mesh_fold_v2;
+pub(super) mod pressure;
 mod signs;
+mod trial;
 
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
@@ -944,6 +950,9 @@ impl Module {
     /// by default via `LARP_SHADER_D2`) and per-shader `OptProfile` pressure tuning.
     pub(crate) fn optimise_with(&mut self, passes: u32, ctx: &OptContext) -> OptSummary {
         let mut p = super::pass::Pipeline::start(super::pass::Instrument::from_env(), self);
+        self.allow_byte_loop = self.exact_mesh_counts
+            && !self.lane_pairs
+            && crate::emit::w4_byte_loop_for_current();
         let profile = crate::emit::by_hash::current_opt_profile();
         let pressure = if passes & DEAD != 0 && !self.blocks.is_empty() {
             // V3-5.2 (triaged in Wave 5E): run `drop_dead_insts()` + local `FOLD`-only
@@ -1081,8 +1090,37 @@ impl Module {
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
             let _ = p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds);
         }
+        // Provably bounded natural-loop guard elimination (`57-larp-more-better` / `Native-Runtime-AMD`, W9D+-2).
+        if passes & (FOLD | DEAD) == (FOLD | DEAD)
+            && crate::emit::bounded_loops_enabled()
+            && !self.blocks.is_empty()
+            && p.run(self, "strip_bounded_loop_guards", Self::strip_bounded_loop_guards)
+        {
+            for _ in 0..4 {
+                let mut changed = p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+                if passes & FOLD != 0 {
+                    changed |= p.run(self, "prune", Self::prune);
+                    if passes & DEAD != 0 {
+                        p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+                    }
+                    changed |= p.run(self, "simplify_cfg", |m| m.simplify_cfg(None));
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
-            let _ = p.run(self, "retype_float_joins", Self::retype_float_joins);
+            let mut post = p.run(self, "retype_float_joins", Self::retype_float_joins);
+            if crate::emit::native_f16_ext_on() {
+                post |= p.run(self, "retype_half_joins", Self::retype_half_joins);
+            }
+            if crate::emit::f16_ssa_enabled() {
+                post |= p.run(self, "split_f16x2_joins", Self::split_f16x2_joins);
+            }
+            if post && passes & (FOLD | REUSE) != 0 {
+                p.run(self, "merge", |m| m.merge(passes, cfg, &mut None));
+            }
             if !self.whole_quad.is_empty() {
                 p.run(self, "fold_quad_derivatives", Self::fold_quad_derivatives);
             }
@@ -1246,12 +1284,47 @@ impl Module {
         if passes & TAILS != 0 && !self.blocks.is_empty() {
             p.run(self, "tails", Self::tails);
         }
+        self.allow_byte_loop = false;
         p.finish();
         OptSummary {
             used_sink_remat,
             est_vgprs: pressure.est_vgprs,
             peak_predicates: pressure.peak_predicates,
             has_rt_proceed: pressure.has_rt_proceed,
+        }
+    }
+
+    /// Runs ONLY the requested `DEAD`, `FOLD`, and/or `LOADS` cleanup passes
+    /// after post-optimise structural rewrites (`merge_mesh_guards`, `fold_mesh_wave32`,
+    /// `early_mesh_counts`).
+    pub(crate) fn optimise_cleanup(&mut self, passes: u32) {
+        let cleanup = passes & (DEAD | FOLD | LOADS);
+        if cleanup == 0 {
+            return;
+        }
+        let merge_mask = cleanup & (FOLD | LOADS);
+        if merge_mask != 0 {
+            let cfg = OptConfig {
+                cse: CseScope::AllBlockLocal,
+                dom_loads: false,
+                hoist_heap_handles: false,
+                licm: LicmMode::None,
+                descriptors: DescMode::None,
+                sink_remat: SinkRematMode::None,
+                wide_shifted_loads: false,
+            };
+            for _ in 0..4 {
+                let mut changed = self.merge(merge_mask, cfg, &mut None);
+                if cleanup & FOLD != 0 {
+                    changed |= self.prune();
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        if cleanup & DEAD != 0 {
+            self.drop_dead();
         }
     }
 

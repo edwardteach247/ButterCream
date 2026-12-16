@@ -99,6 +99,7 @@ impl Lower<'_> {
                 let void = self.s.t.void;
                 self.s.op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
                 self.mesh_counted(c);
+                self.s.m.exact_mesh_counts = true;
                 // Skip pre-cull entirely when `p == 0` (avoids extra passes and guarantees
                 // zero `emitIndices` when the group emits no primitives).
                 let has_prims = self.s.m.cmp(self.cur, pred::NE, p, zero);
