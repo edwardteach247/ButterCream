@@ -14,6 +14,7 @@ mod d2;
 mod gates;
 mod group;
 mod groups;
+mod joins;
 mod latency;
 mod legacy;
 mod loops;

@@ -131,6 +131,8 @@ mod shader;
 mod threading;
 pub(crate) mod tile_balance;
 mod tiles;
+mod unseen_old;
+pub use unseen_old::{same_loads, trim_guards};
 pub mod validator;
 mod wave;
 
@@ -1328,6 +1330,78 @@ pub(crate) fn mesh_guard_merge() -> bool {
     host_nvidia()
         && host_uses_wave32()
         && *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_GUARD_MERGE", false))
+}
+
+/// AMD-only native float forms (`LARP_AMD_NATIVE_FLOAT`, default ON on AMD; `44-lumegx-rdna1 6548792`, W9D+-4).
+pub fn amd_native_float() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_AMD_NATIVE_FLOAT", true))
+}
+
+/// Whether AMD-only native float forms are active on this host.
+pub fn host_native_float() -> bool {
+    lower::native_float()
+}
+
+/// Joins a branch's region shares with code outside it split (`bitcode::joins`, `LARP_STRUCTURED_EXITS`;
+/// `44-lumegx-rdna1 6548792`, W9D+-4). Unset defaults to the 5 proven `CS_Gather_Classified` hashes;
+/// `0` disables; `1` enables for all programs; comma-separated 16-hex list enables those programs.
+pub fn structured_exits() -> bool {
+    !structured_exits_programs().is_empty()
+}
+
+const STRUCTURED_EXITS_DEFAULT: &str =
+    "ce30cb330ef34306,776d835da5ffa646,8bbcbda6008eaa37,c7feccae4e01e454,0184869d6e47e5fa";
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_STRUCTURED_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn structured_exits_programs() -> &'static [u64] {
+    #[cfg(test)]
+    if let Some(on) = TEST_STRUCTURED_EXITS.get() {
+        return if on { &[0] } else { &[] };
+    }
+    static ON: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    ON.get_or_init(|| parse_structured_exits(&std::env::var("LARP_STRUCTURED_EXITS").unwrap_or_default()))
+}
+
+pub(crate) fn parse_structured_exits(value: &str) -> Vec<u64> {
+    match value.trim() {
+        "" => parse_structured_exits(STRUCTURED_EXITS_DEFAULT),
+        "0" | "off" | "false" | "no" => Vec::new(),
+        "1" | "on" | "true" | "yes" => vec![0],
+        list => {
+            let mut v: Vec<u64> = list
+                .split(',')
+                .filter_map(|t| u64::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+                .filter(|&h| h != 0)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+    }
+}
+
+pub(crate) fn structured_exits_here() -> bool {
+    let programs = structured_exits_programs();
+    programs == [0] || programs.contains(&by_hash::current_hash())
+}
+
+pub fn structured_exits_key() -> Option<String> {
+    let programs = structured_exits_programs();
+    match programs {
+        [] => None,
+        [0] => Some("1".to_owned()),
+        list => Some(
+            list.iter()
+                .map(|h| format!("{h:016x}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    }
 }
 
 /// Returning LDS counter/exchange/CAS/append/consume operations whose ordering across two
