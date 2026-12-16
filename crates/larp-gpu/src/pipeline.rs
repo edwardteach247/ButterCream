@@ -83,6 +83,8 @@ pub(crate) struct Shader {
     pub(crate) gloss: Option<crate::ambient::gloss::Layout>,
     /// RT-off indirect-light stand-in role (`crate::ambient`, never cached on disk).
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Cached per-shader rules + active replacement identity for `warm-manifest-v2.bin`.
+    rules_hash: OnceLock<[u8; 32]>,
     counted: bool,
 }
 
@@ -115,6 +117,17 @@ impl Shader {
         let dxil = self.translated.get().and_then(Option::as_ref).and_then(|t| t.dxil.slot()).map(|s| (Kind::Dxil, s));
         let quad = self.quad.get().and_then(Option::as_ref).and_then(|t| t.dxil.slot()).map(|s| (Kind::Dxil, s));
         [container, dxil, quad]
+    }
+
+    /// Per-shader translation rules + active replacement identity for `warm-manifest-v2.bin`.
+    pub(crate) fn rules_hash(&self) -> [u8; 32] {
+        *self.rules_hash.get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            let container = self.container.get(crate::memman::Kind::Container);
+            h.update(&larp_shader::emit::rules_for(&container));
+            h.update(&crate::shader_replace::entry_identity(&self.hash, self.stage));
+            *h.finalize().as_bytes()
+        })
     }
 }
 
@@ -282,6 +295,7 @@ fn shader_hashed_backed(
                 taa2: stage == "compute" && crate::gametaa::is_resolve(bytes),
                 gloss,
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                rules_hash: OnceLock::new(),
                 counted: true,
             })
         })
@@ -720,6 +734,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         taa2: false,
         gloss: None,
         ambient: None,
+        rules_hash: OnceLock::new(),
         counted: false,
     }))
 }
@@ -1715,6 +1730,7 @@ mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
 mod created;
+mod drivercomp;
 pub(crate) mod host;
 mod make;
 mod manifest;

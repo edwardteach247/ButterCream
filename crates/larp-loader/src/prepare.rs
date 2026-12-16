@@ -41,9 +41,17 @@ impl PreparedImage {
 ///   the image, but callbacks only run when we call them (after binding);
 ///   its base relocation is made a no-op so the 0 survives a rebase;
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
+/// Produces the patched copy from a borrowed slice (delegating to [`prepare_owned`]).
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
-    let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    prepare_owned(original.to_vec())
+}
+
+/// Produces the patched copy in place (`02-larpcity #6868`), computing
+/// `original_hash` and parsing `ImageInfo` BEFORE mutating `bytes` so startup
+/// avoids a 115 MiB duplicate `to_vec()` clone of the guest executable.
+pub fn prepare_owned(mut bytes: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let original_hash = blake3::hash(&bytes);
+    let info = ImageInfo::parse(&bytes)?;
 
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
@@ -109,7 +117,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 

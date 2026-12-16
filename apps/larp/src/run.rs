@@ -54,11 +54,15 @@ pub fn run(
         let auto = images.join(format!("larp-bolt-{}.exe", &source_hash.to_hex()[..16]));
         auto.is_file().then_some(auto)
     };
+    // Prepare the startup executable in place (`02-larpcity #6868`), avoiding a
+    // 115 MiB duplicate buffer copy on normal launches; `hud_virtual` and `zrox`
+    // re-read & verify the original exe on demand only when enabled.
     let mut prepared = if let Some(bolt_path) = bolt_candidate {
         match std::fs::read(&bolt_path) {
             Ok(bolt_bytes) => match larp_bolt::read_provenance(&bolt_bytes) {
                 Some(prov) if prov.source_hash == *source_hash.as_bytes() => {
-                    let mut p = larp_loader::prepare(&bolt_bytes)
+                    drop(original);
+                    let mut p = larp_loader::prepare::prepare_owned(bolt_bytes)
                         .with_context(|| format!("preparing BOLT image {}", bolt_path.display()))?;
                     p.original_hash = source_hash;
                     tracing::info!(
@@ -82,16 +86,16 @@ pub fn run(
                         path = %bolt_path.display(),
                         "V3-2.5 BOLT image hash mismatch or missing provenance; falling back to stock exe"
                     );
-                    larp_loader::prepare(&original)?
+                    larp_loader::prepare::prepare_owned(original)?
                 }
             },
             Err(e) => {
                 tracing::warn!(path = %bolt_path.display(), error = %e, "V3-2.5 failed to read BOLT image; falling back to stock exe");
-                larp_loader::prepare(&original)?
+                larp_loader::prepare::prepare_owned(original)?
             }
         }
     } else {
-        larp_loader::prepare(&original)?
+        larp_loader::prepare::prepare_owned(original)?
     };
     prepared.original_hash = source_hash;
     let hash = prepared.original_hash.to_hex();
@@ -268,6 +272,23 @@ pub fn run(
     let settings_file = larp_hle::runtime::title().settings_file();
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
     larp_hle::settings::load(settings_file);
+    let mut original_cache: Option<Vec<u8>> = None;
+    fn load_verified_original<'a>(
+        cache: &'a mut Option<Vec<u8>>,
+        exe: &Path,
+        source_hash: blake3::Hash,
+    ) -> Result<&'a [u8]> {
+        if cache.is_none() {
+            let bytes = std::fs::read(exe).with_context(|| format!("re-reading {}", exe.display()))?;
+            anyhow::ensure!(
+                blake3::hash(&bytes) == source_hash,
+                "executable changed on disk since startup: {}",
+                exe.display()
+            );
+            *cache = Some(bytes);
+        }
+        Ok(cache.as_deref().unwrap())
+    }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
         if !larp_game::settings::title_lists(res.0, res.1) {
@@ -275,7 +296,8 @@ pub fn run(
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
+                let orig_bytes = load_verified_original(&mut original_cache, exe, source_hash)?;
+                crate::hud_virtual::install(image.base(), &hash, orig_bytes, res)?;
                 size
             } else {
                 (3840, 2160)
@@ -292,9 +314,10 @@ pub fn run(
         larp_hle::dlss::render_pools_ready(1920, 1080);
     }
     let original_for_zrox = if want_zrox {
-        Some(original)
+        let _ = load_verified_original(&mut original_cache, exe, source_hash)?;
+        original_cache.take()
     } else {
-        drop(original);
+        drop(original_cache);
         None
     };
     larp_loader::report_crashes();

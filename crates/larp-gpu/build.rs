@@ -18,7 +18,12 @@ fn main() {
     let cache_digest = src_hash::digest(&here, &[PathBuf::from("src/shader_cache.rs")])
         .expect("src/shader_cache.rs read");
     println!("cargo:rustc-env=LARP_SHADER_CACHE_SOURCE={cache_digest}");
-    let root = here.join("..").join("..");
+    let root = here
+        .parent()
+        .and_then(Path::parent)
+        .expect("larp-gpu workspace root")
+        .to_path_buf();
+    emit_pipeline_fingerprint(&here, &root);
     natives(&root);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -240,4 +245,148 @@ fn native_dxc() -> PathBuf {
         .collect();
     found.sort();
     found.pop().unwrap_or_else(|| "dxc".into())
+}
+
+fn collect_rs_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, root, out);
+        } else if path.extension().is_some_and(|e| e == "rs")
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+}
+
+/// Emits deterministic build-time source-closure fingerprints (`LARP_PIPELINE_SOURCES`,
+/// `LARP_PIPELINE_SOURCE_FILES`, `LARP_BUILD_CONFIG`, `LARP_RUSTC_VERSION`) for
+/// `pipeline/manifest.rs` (`warm-manifest-v2.bin`, `01-vodka dcd9837` / `12-funk-larp d84cc6ed`).
+/// Allows CPU/HLE/loader/draw rebuilds to keep `warm-manifest-v2.bin` valid across builds.
+fn emit_pipeline_fingerprint(here: &Path, root: &Path) {
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=RUSTC");
+
+    let rustc_bin = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc_version = std::process::Command::new(&rustc_bin)
+        .args(["--version", "--verbose"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=LARP_RUSTC_VERSION={rustc_version}");
+
+    // Build configuration that can affect pipeline/shader codegen (features, target,
+    // target_feature, and any `--cfg` rustflags; intentionally excludes profile/opt-level/PGO
+    // flags so switching between fast-rel / release / PGO preserves warm-manifest-v2.bin).
+    let mut cfg_parts: Vec<String> = Vec::new();
+    if let Ok(target) = std::env::var("TARGET") {
+        cfg_parts.push(format!("target={target}"));
+    }
+    let mut features: Vec<String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("CARGO_FEATURE_"))
+        .map(|(k, _)| k)
+        .collect();
+    features.sort();
+    for f in features {
+        cfg_parts.push(f);
+    }
+    if let Ok(tf) = std::env::var("CARGO_CFG_TARGET_FEATURE") {
+        let mut feats: Vec<&str> = tf.split(',').filter(|s| !s.is_empty()).collect();
+        feats.sort_unstable();
+        cfg_parts.push(format!("target_feature={}", feats.join(",")));
+    }
+    if let Ok(flags) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+        let mut cfgs: Vec<String> = Vec::new();
+        let parts: Vec<&str> = flags.split('\x1f').collect();
+        let mut i = 0;
+        while i < parts.len() {
+            if parts[i] == "--cfg" && i + 1 < parts.len() {
+                cfgs.push(parts[i + 1].to_owned());
+                i += 2;
+                continue;
+            } else if let Some(rest) = parts[i].strip_prefix("--cfg=") {
+                cfgs.push(rest.to_owned());
+            }
+            i += 1;
+        }
+        cfgs.sort();
+        if !cfgs.is_empty() {
+            cfg_parts.push(format!("cfg={}", cfgs.join(",")));
+        }
+    }
+    let build_config = cfg_parts.join("|");
+    println!("cargo:rustc-env=LARP_BUILD_CONFIG={build_config}");
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_rs_files(&here.join("src").join("pipeline"), root, &mut files);
+    collect_rs_files(&here.join("src").join("ambient"), root, &mut files);
+    collect_rs_files(&root.join("crates").join("larp-shader").join("src"), root, &mut files);
+
+    const EXTRA_GPU_FILES: &[&str] = &[
+        "src/pipeline.rs",
+        "src/shader_cache.rs",
+        "src/shader_replace.rs",
+        "src/root.rs",
+        "src/rootsize.rs",
+        "src/sampler.rs",
+        "src/descriptor.rs",
+        "src/descriptor/host.rs",
+        "src/postfx.rs",
+        "src/native.rs",
+        "src/ambient.rs",
+        "src/hostcaps.rs",
+        "src/vendor.rs",
+        "src/cullfirst.rs",
+        "src/gametaa.rs",
+        "src/halves.rs",
+    ];
+    for rel_gpu in EXTRA_GPU_FILES {
+        let full = here.join(rel_gpu);
+        if full.is_file()
+            && let Ok(rel) = full.strip_prefix(root)
+        {
+            files.push(rel.to_path_buf());
+        }
+    }
+    files.sort();
+    files.dedup();
+
+    for rel in &files {
+        println!("cargo:rerun-if-changed={}", root.join(rel).display());
+    }
+    let lock_path = root.join("Cargo.lock");
+    if lock_path.is_file() {
+        println!("cargo:rerun-if-changed={}", lock_path.display());
+    }
+
+    let rust_digest = src_hash::digest(root, &files).expect("pipeline source closure digest");
+    let mut final_hash = blake3::Hasher::new();
+    final_hash.update(b"larp-pipeline-sources-v2\0");
+    final_hash.update(rust_digest.as_bytes());
+    final_hash.update(b"\0");
+    final_hash.update(rustc_version.as_bytes());
+    if let Ok(lock_bytes) = std::fs::read(&lock_path) {
+        final_hash.update(b"\0Cargo.lock\0");
+        final_hash.update(&lock_bytes);
+    }
+    let sources_hex = final_hash.finalize().to_hex().to_string();
+    let file_list = files
+        .iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>()
+        .join(";");
+    println!("cargo:rustc-env=LARP_PIPELINE_SOURCES={sources_hex}");
+    println!("cargo:rustc-env=LARP_PIPELINE_SOURCE_FILES={file_list}");
 }

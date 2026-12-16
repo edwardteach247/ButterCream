@@ -523,6 +523,9 @@ pub(crate) struct Pending {
     /// Non-opening compute PSO (`04-jaxe` `735b23a`): warmed onto disk at boot
     /// so first dispatch never stalls on cold compile, then released until asked.
     lazy: AtomicBool,
+    /// Cached per-pipeline `warm-manifest-v2.bin` scope (rules + active replacements +
+    /// quad/rect topology) so unrelated replacement edits leave unaffected entries warm.
+    entry_scope: OnceLock<[u8; 16]>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -641,6 +644,7 @@ impl Pending {
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
+            entry_scope: OnceLock::new(),
         }
     }
 
@@ -679,12 +683,41 @@ impl Pending {
             retry_at: AtomicU64::new(0),
             maker_tid: AtomicU32::new(0),
             lazy: AtomicBool::new(false),
+            entry_scope: OnceLock::new(),
         }
     }
 
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         self.key.as_str()
+    }
+
+    /// Per-pipeline scope for `warm-manifest-v2.bin`: hashes each stage's shader
+    /// rules + active replacement identity, quad-mask flag, and topology.
+    pub(crate) fn entry_scope(&self) -> [u8; 16] {
+        *self.entry_scope.get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(&(self.shaders.len() as u32).to_le_bytes());
+            for s in &self.shaders {
+                h.update(s.stage.as_bytes());
+                h.update(&[0]);
+                h.update(s.hash.as_bytes());
+                h.update(&s.rules_hash());
+            }
+            h.update(&[u8::from(self.base.is_some())]);
+            let topo = self
+                .base
+                .as_deref()
+                .unwrap_or(self)
+                .graphics
+                .as_deref()
+                .map_or(0i32, |g| g.topology.0);
+            h.update(&topo.to_le_bytes());
+            let full = h.finalize();
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&full.as_bytes()[..16]);
+            out
+        })
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -741,7 +774,8 @@ impl Pending {
         let lazy = self.lazy.load(Ordering::Relaxed);
         let warming = (!self.computes() || lazy) && !resident && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let defer = warming && !offline && defer_warmup();
-        let expected = if warming && !defer { super::manifest::expected(&self.key) } else { None };
+        let scope = self.entry_scope();
+        let expected = if warming && !defer { super::manifest::expected(&self.key, scope) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming && !defer,
@@ -763,7 +797,7 @@ impl Pending {
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(&self.key, scope, name, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -784,7 +818,7 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(&self.key, scope, name, super::samplers::take_run_own());
                 }
                 made
             },
@@ -1831,6 +1865,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
     let started = Instant::now();
+    let _driver_boost = super::drivercomp::boost_guard();
     let tid = p.maker_tid.load(Ordering::Acquire);
     if tid != 0 {
         boost_maker_thread(tid);
@@ -2385,6 +2420,7 @@ fn finish_warm_hold() {
         if let Some(cb) = WARM_HOLD_ENDED_CB.get() {
             cb();
         }
+        super::drivercomp::start();
         start_post_warm_prebind();
     }
 }
@@ -2469,7 +2505,7 @@ fn start_post_warm_prebind() {
                         && !p.keep_resident.load(Ordering::Relaxed)
                         && (!blocking_only || !p.is_async_geometry() || p.base.is_some())
                         && !is_bad_key(p.key())
-                        && super::manifest::expected(p.key())
+                        && super::manifest::expected(p.key(), p.entry_scope())
                             .as_deref()
                             .is_some_and(super::blobs::has_blob_on_disk)
                 })
@@ -4034,7 +4070,8 @@ static URGENT_BLOB: Condvar = Condvar::new();
 fn has_blob(p: &Pending) -> bool {
     super::blobs::dir().is_some()
         && (p.warmed.load(Ordering::Relaxed)
-            || super::manifest::expected(p.key()).is_some_and(|name| super::blobs::has_blob_on_disk(&name)))
+            || super::manifest::expected(p.key(), p.entry_scope())
+                .is_some_and(|name| super::blobs::has_blob_on_disk(&name)))
 }
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
