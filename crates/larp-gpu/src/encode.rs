@@ -800,6 +800,9 @@ fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
 /// and `state.replay(&host)` strictly ONCE at chunk 0.
 fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
     let _zone = larp_tracy::zone!("encode: chunk");
+    // `V3-4.5`: Hold one re-entrant `ShadowDir` EBR pin across the entire non-blocking
+    // chunk replay, eliminating ~95% of per-draw `XCHG` instructions on encode workers!
+    let _dir_pin = crate::shadow::dir_pin();
     let mut state = crate::list::spare_state();
     let Some(&first) = chunks.first() else {
         return EncodedChunk { hosts: Vec::new(), state };

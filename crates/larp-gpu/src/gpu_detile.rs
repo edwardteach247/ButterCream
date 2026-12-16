@@ -18,8 +18,20 @@ use larp_formats::texture::{Dimension, Layout, Swizzle};
 
 /// Maximum single-op tiled or detiled size routed through GPU compute detile (64 MiB).
 const MAX_OP_BYTES: u64 = 64 * 1024 * 1024;
-/// Maximum pooled VRAM kept across frames for transient detile staging buffers (32 MiB).
-const POOL_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum pooled VRAM kept across frames for transient detile staging buffers:
+/// `128 MiB` on `>= 20 GiB` GPUs (RTX 4090/5090), `32 MiB` below (Wave 4D-1 / V3-4.5).
+const POOL_BUDGET_LOW_BYTES: u64 = 32 * 1024 * 1024;
+const POOL_BUDGET_HIGH_BYTES: u64 = 128 * 1024 * 1024;
+
+#[inline]
+fn pool_budget_bytes() -> u64 {
+    let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if vram >= AUTO_VRAM_THRESHOLD { POOL_BUDGET_HIGH_BYTES } else { POOL_BUDGET_LOW_BYTES }
+}
+
+/// Stride of each packed batch job record in `u32` words (21 params + `groups_x` + `groups_y` + `group_start`).
+pub(crate) const BATCH_JOB_WORDS: usize = 24;
+pub(crate) const BATCH_JOB_BYTES: usize = BATCH_JOB_WORDS * 4;
 /// Alignment between sub-op linear regions inside a shared staging scratch buffer.
 pub(crate) const SCRATCH_ALIGN: u64 = 512;
 
@@ -33,13 +45,17 @@ pub(crate) struct Job {
 
 /// Packed GPU detile batch for one `mips::detile` read (`Op::GpuDetile`).
 pub(crate) struct Batch {
-    /// Upload buffer holding `[pat_x, pat_y, pat_z, pad, raw_tiled_bytes]`.
+    /// Upload buffer holding `[pat_x, pat_y, pat_z, pad, raw_tiled_bytes, (optional packed job table)]`.
     pub(crate) src_buffer: std::sync::Arc<crate::host::PooledUpload>,
     /// Byte offset inside `src_buffer` where `[pat_x, ...]` begins (512-byte aligned).
     pub(crate) src_offset: u64,
     /// Total linear bytes required in the transient VRAM staging buffer.
     pub(crate) dst_total: u64,
-    /// One compute dispatch per subresource in this read.
+    /// Optional byte offset from `src_offset` to the packed `BATCH_JOB_WORDS` table
+    /// and total 1D thread-group count when `jobs.len() > 1` and `total_groups <= 65535`
+    /// (enables single batched multi-subresource compute dispatch).
+    pub(crate) batch_table: Option<(u32, u32)>,
+    /// One compute dispatch descriptor per subresource in this read.
     pub(crate) jobs: Vec<Job>,
     /// Target subresources and their footprints relative to the start of this batch's
     /// slice in the staging buffer (`CopyTextureRegion` adds the slice's base offset).
@@ -93,6 +109,8 @@ pub(crate) fn threshold_bytes() -> Option<u64> {
 struct Pipeline {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    batch_root: ID3D12RootSignature,
+    batch_pso: ID3D12PipelineState,
 }
 
 // SAFETY: D3D12 root signatures and PSOs are immutable & thread-safe.
@@ -159,15 +177,109 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
-fn compile_shader() -> windows::core::Result<ID3DBlob> {
+const BATCH_SOURCE: &str = r#"
+ByteAddressBuffer Src : register(t0);
+RWByteAddressBuffer Dst : register(u0);
+
+cbuffer BatchParams : register(b0) {
+    uint jobs_base;
+    uint job_count;
+};
+
+[numthreads(8, 8, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint g = gid.x;
+    uint lo = 0u;
+    uint hi = job_count;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        uint start_g = Src.Load(jobs_base + mid * 96u + 92u);
+        if (g >= start_g) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    uint jb = jobs_base + lo * 96u;
+    uint gx = Src.Load(jb + 84u);
+    uint gy = Src.Load(jb + 88u);
+    uint start_g = Src.Load(jb + 92u);
+    uint local_g = g - start_g;
+    uint gxy = gx * gy;
+    uint gz_idx = local_g / gxy;
+    uint rem = local_g - gz_idx * gxy;
+    uint gy_idx = rem / gx;
+    uint gx_idx = rem - gy_idx * gx;
+
+    uint3 id = uint3(gx_idx * 8u + gtid.x, gy_idx * 8u + gtid.y, gz_idx);
+
+    uint4 p0 = Src.Load4(jb + 0u);
+    uint4 p1 = Src.Load4(jb + 16u);
+    uint4 p2 = Src.Load4(jb + 32u);
+    uint4 p3 = Src.Load4(jb + 48u);
+    uint4 p4 = Src.Load4(jb + 64u);
+    uint pat_z_off = Src.Load(jb + 80u);
+
+    uint width = p0.x;
+    uint height = p0.y;
+    uint depth = p0.z;
+    if (id.x >= width || id.y >= height || id.z >= depth) return;
+
+    uint first_slice = p0.w;
+    uint elem_bytes = p1.x;
+    uint bw_log2 = p1.y;
+    uint bh_log2 = p1.z;
+    uint bd_log2 = p1.w;
+    uint log2_align = p2.x;
+    uint thick = p2.y;
+    uint slice_size = p2.z;
+    uint mip_offset = p2.w;
+    uint pitch_blocks = p3.x;
+    uint tail_x = p3.y;
+    uint tail_y = p3.z;
+    uint row_pitch = p3.w;
+    uint depth_pitch = p4.x;
+    uint tiled_base = p4.y;
+    uint dst_base = p4.z;
+    uint pat_y_off = p4.w;
+
+    uint z_idx = first_slice + id.z;
+    uint slice = thick != 0u ? (z_idx >> bd_log2) : z_idx;
+    uint inner = thick != 0u ? (z_idx & ((1u << bd_log2) - 1u)) : 0u;
+
+    uint x_t = id.x + tail_x;
+    uint y_t = id.y + tail_y;
+
+    uint pat_x = Src.Load((x_t & ((1u << bw_log2) - 1u)) << 2);
+    uint pat_y = Src.Load(pat_y_off + ((y_t & ((1u << bh_log2) - 1u)) << 2));
+    uint pat_z = Src.Load(pat_z_off + (inner << 2));
+
+    uint row_blocks = (y_t >> bh_log2) * pitch_blocks;
+    uint row_off = (row_blocks << log2_align) + (pat_y | pat_z);
+    uint col_off = ((x_t >> bw_log2) << log2_align) + pat_x;
+
+    uint src_off = tiled_base + slice * slice_size + mip_offset + row_off + col_off;
+    uint dst_off = dst_base + id.z * depth_pitch + id.y * row_pitch + id.x * elem_bytes;
+
+    if (elem_bytes == 16u) {
+        Dst.Store4(dst_off, Src.Load4(src_off));
+    } else if (elem_bytes == 8u) {
+        Dst.Store2(dst_off, Src.Load2(src_off));
+    } else {
+        Dst.Store(dst_off, Src.Load(src_off));
+    }
+}
+"#;
+
+fn compile_hlsl(source: &str, name: windows::core::PCSTR) -> windows::core::Result<ID3DBlob> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: static source bytes; out pointers owned by us.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("gpu_detile"),
+            source.as_ptr().cast(),
+            source.len(),
+            name,
             None,
             None,
             s!("main"),
@@ -194,8 +306,17 @@ fn compile_shader() -> windows::core::Result<ID3DBlob> {
     code.ok_or_else(windows::core::Error::empty)
 }
 
+fn compile_shader() -> windows::core::Result<ID3DBlob> {
+    compile_hlsl(SOURCE, s!("gpu_detile"))
+}
+
+fn compile_batch_shader() -> windows::core::Result<ID3DBlob> {
+    compile_hlsl(BATCH_SOURCE, s!("gpu_detile_batch"))
+}
+
 fn make_pipeline(device: &ID3D12Device) -> windows::core::Result<Pipeline> {
     let code = compile_shader()?;
+    let batch_code = compile_batch_shader()?;
     let root = crate::host::root_signature_from_params(
         device,
         &[
@@ -204,7 +325,15 @@ fn make_pipeline(device: &ID3D12Device) -> windows::core::Result<Pipeline> {
             crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         ],
     )?;
-    // SAFETY: valid compiled DXBC blob and live root signature.
+    let batch_root = crate::host::root_signature_from_params(
+        device,
+        &[
+            crate::host::root_param_constants(0, 2),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )?;
+    // SAFETY: valid compiled DXBC blobs and live root signatures.
     unsafe {
         let bytes = std::slice::from_raw_parts(
             code.GetBufferPointer().cast::<u8>(),
@@ -218,7 +347,19 @@ fn make_pipeline(device: &ID3D12Device) -> windows::core::Result<Pipeline> {
             },
             ..Default::default()
         })?;
-        Ok(Pipeline { root, pso })
+        let batch_bytes = std::slice::from_raw_parts(
+            batch_code.GetBufferPointer().cast::<u8>(),
+            batch_code.GetBufferSize(),
+        );
+        let batch_pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&batch_root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: batch_bytes.as_ptr().cast(),
+                BytecodeLength: batch_bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok(Pipeline { root, pso, batch_root, batch_pso })
     }
 }
 
@@ -316,6 +457,50 @@ pub(crate) unsafe fn write_upload_pack(layout: &Layout, tiled_bytes: &[u8], dst:
         }
     }
     (pat_y_off, pat_z_off, tiled_base)
+}
+
+/// Computes `(total_pack_bytes, optional_batch_table)` for `write_batch_jobs`.
+/// When `jobs.len() > 1` and total 1D groups fit in `<= 65535`, appends a 16-byte-aligned
+/// packed `JobDesc` table (`jobs.len() * 96` bytes) so `record_dispatches` executes the
+/// entire multi-subresource texture in ONE compute `Dispatch(total_groups, 1, 1)`.
+pub(crate) fn pack_layout_for_jobs(tiled_base: u32, tiled_len: usize, jobs: &[Job]) -> (u64, Option<(u32, u32)>) {
+    let data_end = u64::from(tiled_base) + tiled_len.next_multiple_of(4) as u64;
+    if jobs.len() <= 1 {
+        return (data_end, None);
+    }
+    let mut total_groups: u64 = 0;
+    for j in jobs {
+        let g = u64::from(j.groups[0]) * u64::from(j.groups[1]) * u64::from(j.groups[2]);
+        total_groups = total_groups.saturating_add(g);
+    }
+    let jobs_off = data_end.next_multiple_of(16);
+    if total_groups == 0 || total_groups > 65535 || u32::try_from(jobs_off).is_err() {
+        return (data_end, None);
+    }
+    let table_bytes = (jobs.len() * BATCH_JOB_BYTES) as u64;
+    (jobs_off + table_bytes, Some((jobs_off as u32, total_groups as u32)))
+}
+
+/// Writes the packed `BATCH_JOB_WORDS` table for `jobs` at `dst.add(jobs_base)`.
+///
+/// # Safety
+/// `dst.add(jobs_base)` must have at least `jobs.len() * BATCH_JOB_BYTES` writable bytes.
+pub(crate) unsafe fn write_batch_jobs(jobs: &[Job], dst: *mut u8, jobs_base: u32) {
+    let mut cursor = jobs_base as usize;
+    let mut group_start = 0u32;
+    for j in jobs {
+        let mut rec = [0u32; BATCH_JOB_WORDS];
+        rec[..21].copy_from_slice(&j.params);
+        rec[21] = j.groups[0];
+        rec[22] = j.groups[1];
+        rec[23] = group_start;
+        // SAFETY: caller sized buffer via `pack_layout_for_jobs`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(rec.as_ptr().cast::<u8>(), dst.add(cursor), BATCH_JOB_BYTES);
+        }
+        cursor += BATCH_JOB_BYTES;
+        group_start += j.groups[0] * j.groups[1] * j.groups[2];
+    }
 }
 
 /// Builds a compute dispatch [`Job`] for one subresource `(mip, slice)` of `layout`.
@@ -468,9 +653,10 @@ pub(crate) fn take_scratch(
 
 /// Returns a staging buffer to the pool after submission `submission` finishes.
 pub(crate) fn return_scratch(buffer: ID3D12Resource, size: u64, state: D3D12_RESOURCE_STATES, submission: u64) {
+    let budget = pool_budget_bytes();
     let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
     let current_bytes: u64 = pool.iter().map(|e| e.size).sum();
-    if current_bytes.saturating_add(size) <= POOL_BUDGET_BYTES {
+    if current_bytes.saturating_add(size) <= budget {
         pool.push(ScratchEntry { ready_after: submission, size, state, buffer });
     } else {
         // Drop off-thread via reaper (keep alive until submission completes by caller's `buffers`).
@@ -508,16 +694,35 @@ pub(crate) unsafe fn record_dispatches(
             let to_uav = crate::host::transition(scratch, scratch_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list.ResourceBarrier(&[to_uav]);
         }
-        list.SetPipelineState(&pipe.pso);
-        list.SetComputeRootSignature(&pipe.root);
         let scratch_gpu = scratch.GetGPUVirtualAddress();
+        // Track which compute PSO is bound (`0` = none, `1` = single-job, `2` = batched)
+        // so consecutive batches share PSO + root signature state without redundant binds.
+        let mut bound_mode = 0u8;
         for (batch, &slice_base) in batches.iter().zip(&offsets) {
             let src_gpu = batch.src_buffer.resource().GetGPUVirtualAddress() + batch.src_offset;
-            list.SetComputeRootShaderResourceView(1, src_gpu);
-            list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
-            for job in &batch.jobs {
-                list.SetComputeRoot32BitConstants(0, 21, job.params.as_ptr().cast(), 0);
-                list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+            if let Some((jobs_base, total_groups)) = batch.batch_table {
+                if bound_mode != 2 {
+                    list.SetPipelineState(&pipe.batch_pso);
+                    list.SetComputeRootSignature(&pipe.batch_root);
+                    bound_mode = 2;
+                }
+                let constants = [jobs_base, batch.jobs.len() as u32];
+                list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, src_gpu);
+                list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
+                list.Dispatch(total_groups, 1, 1);
+            } else {
+                if bound_mode != 1 {
+                    list.SetPipelineState(&pipe.pso);
+                    list.SetComputeRootSignature(&pipe.root);
+                    bound_mode = 1;
+                }
+                list.SetComputeRootShaderResourceView(1, src_gpu);
+                list.SetComputeRootUnorderedAccessView(2, scratch_gpu + slice_base);
+                for job in &batch.jobs {
+                    list.SetComputeRoot32BitConstants(0, 21, job.params.as_ptr().cast(), 0);
+                    list.Dispatch(job.groups[0], job.groups[1], job.groups[2]);
+                }
             }
         }
         let to_copy_src = crate::host::transition(
@@ -579,6 +784,10 @@ mod tests {
         // SAFETY: valid blob.
         let len = unsafe { blob.GetBufferSize() };
         assert!(len > 64, "compiled DXBC should be non-empty, got {len}");
+        let batch_blob = compile_batch_shader().expect("gpu_detile_batch cs_5_1 shader must compile via D3DCompile");
+        // SAFETY: valid blob.
+        let batch_len = unsafe { batch_blob.GetBufferSize() };
+        assert!(batch_len > 64, "compiled batch DXBC should be non-empty, got {batch_len}");
     }
 
     #[test]

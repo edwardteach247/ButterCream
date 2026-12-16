@@ -11,18 +11,17 @@
 //! dedicated init queue before returning. Any refusal warns once and falls back
 //! cleanly to `CreateCommittedResource3`.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, HANDLE};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
-use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
-use windows::core::Interface;
 
 /// Whether `LARP_COMMITTED_RT_PLACED_TEST` is on (Wave B.5 / D-OFF #3:
 /// auto-enabled on `low_vram()` NVIDIA GPUs `<= 10 GiB` where committed RTs
@@ -124,12 +123,14 @@ pub(crate) fn make(
     clear: Option<*const D3D12_CLEAR_VALUE>,
     casts: &[u32],
 ) -> Option<Placed> {
-    let made = if ready(&host.device) {
+    let made = if mips(plain) <= RTV_SLOTS && rtv_heap_ready(&host.device) {
         let castable = crate::poolheap::castable_info(host, plain, casts);
-        place(device, plain, desc1, layout, clear, casts, castable)
-            .and_then(|p| init(host, &p.texture, layout).map(|()| p))
+        place(device, plain, desc1, layout, clear, casts, castable).map(|p| {
+            enqueue_clear(&p.texture, plain, layout);
+            p
+        })
     } else {
-        Err(("Init", E_FAIL.into()))
+        Err(("ClearRtvHeap", E_FAIL.into()))
     };
     match made {
         Ok(p) => {
@@ -222,312 +223,204 @@ fn place(
     Ok(Placed { texture, heap })
 }
 
-/// The RTV slots per async ring entry: one per mip level (15 at most).
+/// Max mip levels cleared per placed render target.
 const RTV_SLOTS: u32 = 16;
-/// Async ring depth for placed-RT initializations so CPU threads never stall
-/// on `SetEventOnCompletion` (Stage 2.2 Wall 16).
-const RING_SLOTS: usize = 4;
+/// Non-shader-visible CPU RTV heap capacity for batching placed-RT clears
+/// onto `Host::submit`'s `PreBatch` (Wave 4D-1 / D-OFF #3: zero 4th DIRECT
+/// queue, zero cross-queue `queue.Wait()`, zero `INIT.lock()` contention).
+const CLEAR_RTV_HEAP_SIZE: usize = 256;
 
-struct InitSlot {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList7,
-    fence_value: u64,
-    /// Keeps the initialized texture alive until this ring slot completes on the GPU.
-    retained: Option<ID3D12Resource>,
+struct PendingClear {
+    texture: ID3D12Resource,
+    layout: u32,
+    mips: u32,
+    format: DXGI_FORMAT,
+    array_size: u16,
 }
 
-/// What initialises placed textures: a direct queue, 4-deep async allocator/list
-/// ring, fence, and a CPU heap of render target views. Used under [`INIT`]'s lock.
-struct Init {
-    queue: ID3D12CommandQueue,
-    slots: Vec<InitSlot>,
-    next_slot: usize,
-    fence: ID3D12Fence,
-    value: u64,
-    rtv: ID3D12DescriptorHeap,
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PendingClear {}
+
+static PENDING_RT_CLEARS: Mutex<Vec<PendingClear>> = Mutex::new(Vec::new());
+static HAS_PENDING: AtomicBool = AtomicBool::new(false);
+
+struct ClearRtvHeap {
+    _heap: ID3D12DescriptorHeap,
+    base: usize,
     step: usize,
-    broken: bool,
-    in_flight: bool,
+    cursor: usize,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the lists and allocators are
-// used by one thread at a time ([`INIT`]'s lock).
-unsafe impl Send for Init {}
+// SAFETY: CPU-only descriptor heap mutated solely under `CLEAR_RTV_HEAP`'s mutex.
+unsafe impl Send for ClearRtvHeap {}
 
-impl Init {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Init> {
-        let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        let rtv = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        // SAFETY: plain creations on a live device.
-        let mut init = unsafe {
-            let queue_desc = D3D12_COMMAND_QUEUE_DESC {
-                Type: direct,
-                ..Default::default()
-            };
-            let mut slots = Vec::with_capacity(RING_SLOTS);
-            for _ in 0..RING_SLOTS {
-                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
-                let list: ID3D12GraphicsCommandList7 =
-                    device.CreateCommandList(0, direct, &allocator, None::<&ID3D12PipelineState>)?;
-                list.Close()?;
-                slots.push(InitSlot {
-                    allocator,
-                    list,
-                    fence_value: 0,
-                    retained: None,
-                });
-            }
-            let rtv_desc = D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: rtv,
-                NumDescriptors: RTV_SLOTS * RING_SLOTS as u32,
-                ..Default::default()
-            };
-            Init {
-                queue: device.CreateCommandQueue(&queue_desc)?,
-                slots,
-                next_slot: 0,
-                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
-                value: 0,
-                rtv: device.CreateDescriptorHeap(&rtv_desc)?,
-                step: device.GetDescriptorHandleIncrementSize(rtv) as usize,
-                broken: false,
-                in_flight: false,
-            }
+static CLEAR_RTV_HEAP: Mutex<Option<Result<ClearRtvHeap, ()>>> = Mutex::new(None);
+
+fn rtv_heap_ready(device: &ID3D12Device) -> bool {
+    let mut g = CLEAR_RTV_HEAP.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = g.get_or_insert_with(|| {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: CLEAR_RTV_HEAP_SIZE as u32,
+            ..Default::default()
         };
-        if let Err(e) = init.probe_queue() {
-            if init.in_flight {
-                std::mem::forget(init);
-            }
-            return Err(e);
-        }
-        Ok(init)
-    }
-
-    fn probe_queue(&mut self) -> windows::core::Result<()> {
-        self.submit_async(None, None, |_, _| ())?;
-        // Verify fence progression once at init.
-        // SAFETY: our live fence and value.
-        unsafe {
-            self.fence.SetEventOnCompletion(self.value, HANDLE::default())?;
-        }
-        self.finished(self.value)
-    }
-
-    fn wait_slot(&mut self, slot_idx: usize) -> windows::core::Result<()> {
-        let need = self.slots[slot_idx].fence_value;
-        if need == 0 {
-            return Ok(());
-        }
-        // SAFETY: plain fence query.
-        let done = unsafe { self.fence.GetCompletedValue() };
-        if done == u64::MAX {
-            self.broken = true;
-            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
-        }
-        if done < need {
-            // Only blocks if all 4 async ring slots are simultaneously in flight.
-            // SAFETY: our live fence and value.
+        // SAFETY: plain CPU-only RTV descriptor heap creation on live device.
+        let res = (|| -> windows::core::Result<ClearRtvHeap> {
             unsafe {
-                self.fence.SetEventOnCompletion(need, HANDLE::default())?;
+                let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&desc)?;
+                let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+                Ok(ClearRtvHeap { _heap: heap, base, step, cursor: 0 })
             }
-            self.finished(need)?;
-        }
-        self.slots[slot_idx].retained = None;
-        Ok(())
-    }
+        })();
+        res.map_err(|e| tracing::warn!(error = %e, "placedrt: could not create ClearRtvHeap"))
+    });
+    entry.is_ok()
+}
 
-    fn submit_async(
-        &mut self,
-        host: Option<&crate::host::Host>,
-        retain: Option<ID3D12Resource>,
-        record: impl FnOnce(&ID3D12GraphicsCommandList7, usize),
-    ) -> windows::core::Result<()> {
-        if self.broken {
-            return Err(E_FAIL.into());
-        }
-        let slot_idx = self.next_slot;
-        if let Err(e) = self.wait_slot(slot_idx) {
-            self.broken = true;
-            self.in_flight = true;
-            return Err(e);
-        }
-        // SAFETY: `wait_slot` ensured `slots[slot_idx]`'s allocator is idle.
-        unsafe {
-            let slot = &mut self.slots[slot_idx];
-            let recorded = (|| -> windows::core::Result<ID3D12CommandList> {
-                slot.allocator.Reset()?;
-                slot.list.Reset(&slot.allocator, None::<&ID3D12PipelineState>)?;
-                record(&slot.list, slot_idx);
-                slot.list.Close()?;
-                slot.list.cast()
-            })();
-            let list = match recorded {
-                Ok(list) => list,
-                Err(e) => {
-                    self.broken = true;
-                    return Err(e);
-                }
-            };
-            crate::host::queue_execute(&self.queue, &[Some(list)]);
-            self.value += 1;
-            let signal_val = self.value;
-            if let Err(e) = crate::host::queue_signal(&self.queue, &self.fence, signal_val) {
-                self.broken = true;
-                self.in_flight = true;
-                return Err(e);
-            }
-            // GPU-only queue ordering: graphics & compute queues wait for this
-            // clear on the GPU timeline with ZERO CPU `SetEventOnCompletion` stall!
-            if let Some(host) = host
-                && let Err(e) = host.wait_all_queues_fence(&self.fence, signal_val)
-            {
-                self.broken = true;
-                self.in_flight = true;
-                return Err(e);
-            }
-            self.slots[slot_idx].fence_value = signal_val;
-            self.slots[slot_idx].retained = retain;
-            self.next_slot = (slot_idx + 1) % RING_SLOTS;
-            Ok(())
-        }
-    }
+fn enqueue_clear(texture: &ID3D12Resource, plain: &D3D12_RESOURCE_DESC, layout: u32) {
+    let mut q = PENDING_RT_CLEARS.lock().unwrap_or_else(|e| e.into_inner());
+    q.push(PendingClear {
+        texture: texture.clone(),
+        layout,
+        mips: mips(plain),
+        format: plain.Format,
+        array_size: plain.DepthOrArraySize,
+    });
+    HAS_PENDING.store(true, Ordering::Release);
+}
 
-    fn finished(&self, target: u64) -> windows::core::Result<()> {
-        // SAFETY: a plain query of our fence.
-        match unsafe { self.fence.GetCompletedValue() } {
-            u64::MAX => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
-            v if v < target => Err(E_FAIL.into()),
-            _ => Ok(()),
-        }
-    }
+/// Lock-free fast check: true iff any newly placed render targets await
+/// discard + clear before the next GPU submission uses them.
+#[inline]
+pub(crate) fn has_pending() -> bool {
+    HAS_PENDING.load(Ordering::Acquire)
+}
 
-    fn run(
-        &mut self,
-        host: &crate::host::Host,
-        texture: &ID3D12Resource,
-        layout: u32,
-    ) -> windows::core::Result<()> {
-        if self.broken {
-            return Err(E_FAIL.into());
+/// Drains all pending placed-RT discard+clear operations directly into `list7`
+/// (the submission's `PreBatch` command list on `GRAPHICS`), appending the
+/// cleared textures to `retain` so they stay alive until that submission finishes.
+pub(crate) fn drain_into(
+    host: &crate::host::Host,
+    list7: &ID3D12GraphicsCommandList7,
+    retain: &mut Vec<ID3D12Resource>,
+) -> usize {
+    if !HAS_PENDING.load(Ordering::Acquire) {
+        return 0;
+    }
+    let items = {
+        let mut q = PENDING_RT_CLEARS.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_PENDING.store(false, Ordering::Release);
+        if q.is_empty() {
+            return 0;
         }
-        // SAFETY: a live texture.
-        let d = unsafe { texture.GetDesc() };
-        let mips = mips(&d);
-        if mips > RTV_SLOTS {
-            return Err(E_INVALIDARG.into());
-        }
-        let slot_idx = self.next_slot;
-        self.wait_slot(slot_idx)?;
-        // SAFETY: a plain query of our heap.
-        let start = unsafe { self.rtv.GetCPUDescriptorHandleForHeapStart() }.ptr
-            + slot_idx * (RTV_SLOTS as usize) * self.step;
-        let step = self.step;
-        let slot = |m: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: start + m as usize * step,
-        };
-        for m in 0..mips {
-            let view = D3D12_RENDER_TARGET_VIEW_DESC {
-                Format: d.Format,
-                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
-                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
-                        MipSlice: m,
-                        ArraySize: u32::from(d.DepthOrArraySize),
-                        ..Default::default()
-                    },
-                },
-            };
-            // SAFETY: a view of one mip level (all slices) of a live texture
-            // in its own format, in a slot of our heap.
-            unsafe { host.device.CreateRenderTargetView(texture, Some(&view), slot(m)) };
-        }
-        let target = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
-        let (none, rt) = (
-            (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS),
-            (
-                D3D12_BARRIER_SYNC_RENDER_TARGET,
-                D3D12_BARRIER_ACCESS_RENDER_TARGET,
-            ),
-        );
-        let barrier = |before: (_, _, _), after: (_, _, _), flags| D3D12_TEXTURE_BARRIER {
-            SyncBefore: before.0,
-            SyncAfter: after.0,
-            AccessBefore: before.1,
-            AccessAfter: after.1,
-            LayoutBefore: before.2,
-            LayoutAfter: after.2,
-            // SAFETY: borrowed, no reference taken: `retained` keeps `texture`
-            // alive in the ring slot until GPU completion.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
+        std::mem::take(&mut *q)
+    };
+    let began = Instant::now();
+    let count = items.len();
+    let mut heap_guard = CLEAR_RTV_HEAP.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Ok(rtv)) = heap_guard.as_mut() else {
+        return 0;
+    };
+    let target = D3D12_BARRIER_LAYOUT_RENDER_TARGET;
+    let (none, rt) = (
+        (D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS),
+        (
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        ),
+    );
+    let mut pre_barriers = Vec::with_capacity(count);
+    let mut post_barriers = Vec::with_capacity(count);
+    let mut handles = Vec::with_capacity(count * 4);
+    for item in &items {
+        pre_barriers.push(D3D12_TEXTURE_BARRIER {
+            SyncBefore: none.0,
+            SyncAfter: rt.0,
+            AccessBefore: none.1,
+            AccessAfter: rt.1,
+            LayoutBefore: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            LayoutAfter: target,
+            // SAFETY: borrowed; `retain` keeps `item.texture` alive until GPU completion.
+            pResource: unsafe { std::mem::transmute_copy(&item.texture) },
             Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
                 IndexOrFirstMipLevel: u32::MAX,
                 ..Default::default()
             },
-            Flags: flags,
-        };
-        let barriers = [
-            barrier(
-                (none.0, none.1, D3D12_BARRIER_LAYOUT_UNDEFINED),
-                (rt.0, rt.1, target),
-                D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
-            ),
-            barrier(
-                (rt.0, rt.1, target),
-                (none.0, none.1, D3D12_BARRIER_LAYOUT(layout as i32)),
-                Default::default(),
-            ),
-        ];
-        let group = |b: &D3D12_TEXTURE_BARRIER| D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pTextureBarriers: b,
-            },
-        };
-        let done = self.submit_async(Some(host), Some(texture.clone()), |list, _| {
-            // SAFETY: barriers of a live texture, views in our heap.
-            unsafe {
-                list.Barrier(&[group(&barriers[0])]);
-                for m in 0..mips {
-                    list.ClearRenderTargetView(slot(m), &[0.0; 4], None);
-                }
-                if layout != target.0 as u32 {
-                    list.Barrier(&[group(&barriers[1])]);
-                }
-            }
+            Flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
         });
-        if done.is_err() && self.in_flight {
-            std::mem::forget(texture.clone());
+        for m in 0..item.mips {
+            let slot_idx = rtv.cursor;
+            rtv.cursor = (rtv.cursor + 1) % CLEAR_RTV_HEAP_SIZE;
+            let h = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: rtv.base + slot_idx * rtv.step,
+            };
+            let view = D3D12_RENDER_TARGET_VIEW_DESC {
+                Format: item.format,
+                ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                        MipSlice: m,
+                        ArraySize: u32::from(item.array_size),
+                        ..Default::default()
+                    },
+                },
+            };
+            // SAFETY: valid live texture and CPU RTV descriptor handle inside `rtv.heap`.
+            unsafe { host.device.CreateRenderTargetView(&item.texture, Some(&view), h) };
+            handles.push(h);
         }
-        done
+        if item.layout != target.0 as u32 {
+            post_barriers.push(D3D12_TEXTURE_BARRIER {
+                SyncBefore: rt.0,
+                SyncAfter: none.0,
+                AccessBefore: rt.1,
+                AccessAfter: none.1,
+                LayoutBefore: target,
+                LayoutAfter: D3D12_BARRIER_LAYOUT(item.layout as i32),
+                // SAFETY: borrowed; `retain` keeps `item.texture` alive until GPU completion.
+                pResource: unsafe { std::mem::transmute_copy(&item.texture) },
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    ..Default::default()
+                },
+                Flags: Default::default(),
+            });
+        }
     }
-}
-
-static INIT: Mutex<Option<Result<Init, ()>>> = Mutex::new(None);
-
-fn ready(device: &ID3D12Device) -> bool {
-    let mut g = INIT.lock().unwrap_or_else(|e| e.into_inner());
-    let init = g.get_or_insert_with(|| {
-        Init::new(device)
-            .map_err(|e| tracing::warn!(error = %e, "no queue to initialise placed render targets"))
-    });
-    init.as_ref().is_ok_and(|i| !i.broken)
-}
-
-fn init(host: &crate::host::Host, texture: &ID3D12Resource, layout: u32) -> Result<(), Refused> {
-    let began = Instant::now();
-    let mut g = INIT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(Ok(init)) = g.as_mut() else {
-        return Err(("Init", E_FAIL.into()));
+    let pre_group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: pre_barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pTextureBarriers: pre_barriers.as_ptr(),
+        },
     };
-    let done = init
-        .run(host, texture, layout)
-        .map_err(|e| ("initialisation", e));
-    drop(g);
+    // SAFETY: open DIRECT `list7`; all textures retained in `retain`; all RTV CPU descriptors
+    // are copied by D3D12 at `ClearRenderTargetView` record time.
+    unsafe {
+        list7.Barrier(&[pre_group]);
+        for h in handles {
+            list7.ClearRenderTargetView(h, &[0.0; 4], None);
+        }
+        if !post_barriers.is_empty() {
+            let post_group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: post_barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pTextureBarriers: post_barriers.as_ptr(),
+                },
+            };
+            list7.Barrier(&[post_group]);
+        }
+    }
+    drop(heap_guard);
+    for item in items {
+        retain.push(item.texture);
+    }
     let us = began.elapsed().as_micros() as u64;
     COUNTS[INIT_US].fetch_add(us, Relaxed);
     COUNTS[INIT_US_MAX].fetch_max(us, Relaxed);
-    done
+    count
 }
 
 /// Once a second: with the switch on, what was placed, when it changed, at

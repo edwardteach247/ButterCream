@@ -259,6 +259,9 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// Interior 4 KiB CPU backing pages were soft-decommitted after GPU upload
+    /// (Wave 4D-1 / V3-4.5); CPU readers must treat this piece as GPU-only.
+    decommitted: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -320,18 +323,33 @@ fn piece_merge_enabled() -> bool {
     })
 }
 
-/// Opt-in `LARP_PIECES_DIRECT=1` (`04-jaxe c3a9cd2d`, default OFF until profiled):
-/// places non-sparse piece buffers in CPU-visible VRAM (`card_mapped_buffer_as`)
-/// so initial uploads write directly without staging + DMA copies.
+/// `LARP_PIECES_DIRECT` (`04-jaxe c3a9cd2d`, Wave 4D-1 / V3-4.5): places
+/// non-sparse piece buffers in CPU-visible ReBAR VRAM (`card_mapped_buffer_as`)
+/// so initial uploads (`!overwrite`) write directly without staging + DMA copies.
+/// Auto-enabled on `>= 20 GiB` VRAM & `>= 20 GiB` RAM systems with ReBAR
+/// `GPU_UPLOAD` support; explicit `=1`/`=0` overrides.
 #[inline]
 fn pieces_direct_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PIECES_DIRECT").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        });
+        let on = match std::env::var("LARP_PIECES_DIRECT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("1" | "on" | "true" | "yes") => true,
+            Some("0" | "off" | "false" | "no") => false,
+            _ => {
+                let vram_ok = crate::host::host()
+                    .is_some_and(|h| h.gpu_upload_supported() && h.adapter_memory() >= (20 << 30));
+                let ram_ok = crate::host::total_physical_ram().is_some_and(|r| r >= (20 << 30));
+                vram_ok && ram_ok
+            }
+        };
         if on {
-            tracing::info!("LARP_PIECES_DIRECT=1: opt-in direct CPU-visible VRAM piece writes enabled");
+            tracing::info!("LARP_PIECES_DIRECT active: direct CPU-visible ReBAR VRAM piece writes enabled");
         }
         on
     })
@@ -682,9 +700,11 @@ struct PieceTlsEntry {
     system: u64,
     id: u64,
     written: u8,
+    decommitted: u8,
 }
 
-const PIECE_TLS_EMPTY: PieceTlsEntry = PieceTlsEntry { addr: 0, end: 0, used: 0, system: 0, id: 0, written: 0 };
+const PIECE_TLS_EMPTY: PieceTlsEntry =
+    PieceTlsEntry { addr: 0, end: 0, used: 0, system: 0, id: 0, written: 0, decommitted: 0 };
 const PIECE_TLS_SLOTS: usize = 16;
 
 struct PieceTlsCache {
@@ -777,6 +797,7 @@ fn lookup_piece_cached(at: u64) -> Option<PieceTlsEntry> {
             system: p.system as u64,
             id: p.id,
             written: u8::from(p.written),
+            decommitted: u8::from(p.decommitted),
         }
     };
     if PIECES_GEN.load(Ordering::Acquire) == epoch {
@@ -1264,6 +1285,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                         bind,
                         kind,
                         written: false,
+                        decommitted: false,
                         span,
                         #[cfg(feature = "diagnostics")]
                         bound: false,
@@ -1416,6 +1438,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bind,
                     kind,
                     written: false,
+                    decommitted: false,
                     span,
                     #[cfg(feature = "diagnostics")]
                     bound: false,
@@ -1485,6 +1508,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     bind,
                     kind,
                     written: false,
+                    decommitted: false,
                     span: Some(span),
                     #[cfg(feature = "diagnostics")]
                     bound: false,
@@ -1506,11 +1530,62 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0, false);
+    let uploaded = go_up(address, id, system, len, 0, false);
+    // Opt-in `LARP_DECOMMIT_GEOMETRY=1` (default OFF: RAGE reads `bind=9` `VB|SRV`
+    // placed buffers on CPU; excluded via `bind & 8`).
+    if uploaded
+        && kind == Kind::Placed
+        && len >= 16 * 1024
+        && (bind & (2 | 4 | 8 | 0x80)) == 0
+        && crate::pager::decommit_geometry_enabled()
+    {
+        let p_start = system.next_multiple_of(4096);
+        let p_end = (system + len) & !4095;
+        if p_end > p_start {
+            let can_decommit = {
+                let mut g = state_write();
+                if let Some(s) = g.as_mut() {
+                    let sole_owner = s
+                        .pieces
+                        .get(&address)
+                        .is_some_and(|p| p.id == id && !p.written)
+                        && {
+                            let meeting = s.meeting(p_start, p_end);
+                            meeting.len() == 1 && meeting[0] == address
+                        };
+                    if sole_owner {
+                        if let Some(p) = s.pieces.get_mut(&address) {
+                            p.decommitted = true;
+                        }
+                        PIECES_GEN.fetch_add(1, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if can_decommit {
+                crate::pager::enqueue_soft_decommit(p_start, p_end - p_start);
+            }
+        }
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// Diagnostic lookup for `pager.rs` VEH read-fault canary: finds any live piece
+/// whose CPU system backing contains `at` (uses `try_read` so VEH never deadlocks!).
+pub(crate) fn debug_owner_at_system(at: usize) -> Option<(u16, usize, u8, bool)> {
+    let g = STATE.try_read().ok()?;
+    let s = g.as_ref()?;
+    let m = s.meeting(at, at.saturating_add(1));
+    let addr = m.first()?;
+    let p = s.pieces.get(addr)?;
+    Some((p.bind, p.used, p.kind as u8, p.decommitted))
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -1553,12 +1628,13 @@ pub fn ended(object: usize, system: usize) {
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: bool) {
+/// piece is gone by then. Returns `true` iff the bytes were read and staged
+/// (or written directly to ReBAR VRAM) cleanly.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: bool) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
-    // Opt-in `LARP_PIECES_DIRECT=1`: direct write into CPU-visible VRAM backing.
+    // `LARP_PIECES_DIRECT`: direct write into CPU-visible ReBAR VRAM backing.
     if !overwrite && pieces_direct_enabled() {
         let g = state_read();
         if let Some(dst_ptr) = g.as_ref().and_then(|s| {
@@ -1567,11 +1643,13 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
             // SAFETY: `[p.offset + at, p.offset + at + len)` lies inside the buffer mapping.
             Some(unsafe { base.add((p.offset + at) as usize) })
         }) {
+            let mut read_ok = true;
             if !crate::safecopy::copy_known(system as *const u8, dst_ptr, len) {
                 // SAFETY: writable CPU-visible VRAM slice of `len` bytes.
                 let into = unsafe { std::slice::from_raw_parts_mut(dst_ptr, len) };
                 if !crate::host::read_title(system as *const u8, into) {
                     add(UNREADABLE, 1);
+                    read_ok = false;
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -1579,7 +1657,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
             unsafe {
                 std::arch::x86_64::_mm_sfence();
             }
-            return;
+            return read_ok;
         }
     }
     wait_for_room(len as u64);
@@ -1595,7 +1673,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
                 add(NO_UPLOAD, 1);
                 said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
                 release_room(len as u64);
-                return;
+                return false;
             };
             let res = buffer.resource().clone();
             (res, offset, data, Some(buffer), None)
@@ -1604,10 +1682,12 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     // SAFETY: the upload memory cut for these `len` bytes.
     // `system` lies inside the pager arena (verified in `made`), so try the
     // leaf AVX2 VEH-protected copy directly before falling back to `read_title`.
+    let mut read_ok = true;
     if !crate::safecopy::copy_known(system as *const u8, data, len) {
         let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
         if !crate::host::read_title(system as *const u8, into) {
             add(UNREADABLE, 1);
+            read_ok = false;
         }
     }
     // Lock order: `STATE.read()` -> `COPY_QUEUE.lock()`. Holding `STATE.read()`
@@ -1621,7 +1701,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         drop(g);
         drop(ring_hold);
         release_room(len as u64);
-        return;
+        return false;
     };
     let mut q = copy_queue();
     q.copies.push(PendingCopy {
@@ -1643,6 +1723,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         HAS_FILLED_COPIES.store(true, Ordering::Release);
     }
     HAS_COPIES.store(true, Ordering::Release);
+    read_ok
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -2023,9 +2104,26 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     e.system + (at - e.addr)
 }
 
+/// Fast bounds validation for RT quantised vertex headers (`rt.rs`) on
+/// soft-decommitted `Kind::Placed` pieces so verifying readability never
+/// faults on reclaimed CPU backing pages. Returns `Some(true)` if `[at, at+len)`
+/// is covered by a live soft-decommitted piece, `Some(false)` if out of bounds,
+/// or `None` to fall back to the normal CPU probe.
+pub(crate) fn header_readable(at: u64, len: u64) -> Option<bool> {
+    if !holds(at, len) {
+        return None;
+    }
+    let e = lookup_piece_cached(at)?;
+    if e.decommitted != 0 {
+        add(READS + Reader::Header as usize, 1);
+        return Some((at - e.addr).saturating_add(len) <= e.used);
+    }
+    None
+}
+
 /// [`readable`] for a piece no program was declared to write: None for
 /// the address of one that was (its bytes on the card are not the system
-/// copy's).
+/// copy's), or whose CPU backing pages were soft-decommitted after GPU upload.
 pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u64> {
     if !holds(at, len) {
         return Some(at);
@@ -2034,7 +2132,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if e.written != 0 {
+    if e.written != 0 || e.decommitted != 0 {
         return None;
     }
     add(READS + reader as usize, 1);
@@ -2066,7 +2164,7 @@ pub(crate) fn check_unwritten_range(at: u64, len: u64) -> UnwrittenRead {
     let Some(e) = lookup_piece_cached(at) else {
         return UnwrittenRead::Unreadable;
     };
-    if e.written != 0 {
+    if e.written != 0 || e.decommitted != 0 {
         return UnwrittenRead::Owned;
     }
     if (at - e.addr).saturating_add(len) > e.used {
@@ -2109,12 +2207,13 @@ pub(crate) fn read_unwritten_into(at: u64, from: u64, dst: &mut [u8]) -> Unwritt
                 system: p.system as u64,
                 id: p.id,
                 written: u8::from(p.written),
+                decommitted: u8::from(p.decommitted),
             };
             tls_put_piece(entry, epoch);
             entry
         }
     };
-    if e.written != 0 {
+    if e.written != 0 || e.decommitted != 0 {
         return UnwrittenRead::Owned;
     }
     let rel = (at - e.addr).saturating_add(from);

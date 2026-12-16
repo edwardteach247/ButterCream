@@ -4764,14 +4764,16 @@ thread_local! {
     static DIR_READER: DirReaderGuard = DirReaderGuard::acquire();
 }
 
-/// Stack-bound RAII EBR reader pin (zero `LOCK` instructions on x86-64).
-struct DirPin {
+/// Stack-bound RAII EBR reader pin (re-entrant via TLS `depth`, batching nested
+/// `ShadowDir` lookups across `bind_inner` / `encode_chunk` / `read_into` into
+/// a single `XCHG`!).
+pub(crate) struct DirPin {
     slot: &'static DirReaderSlot,
     _not_send: std::marker::PhantomData<*mut ()>,
 }
 
 #[inline(always)]
-fn dir_pin() -> Option<DirPin> {
+pub(crate) fn dir_pin() -> Option<DirPin> {
     DIR_READER
         .try_with(|r| {
             let idx = r.slot?;

@@ -398,10 +398,20 @@ struct ActiveLibShard {
 // or moved single-owner to the background writer thread for serialization.
 unsafe impl Send for ActiveLibShard {}
 
+/// One sealed shard slot that can be evicted post-warmup (`loaded = None`) to
+/// release its `ID3D12PipelineLibrary1` + file mapping (`-532 MB` RAM/WS) while
+/// keeping its `[u8; 16] -> shard_id` index in RAM for transparent lazy re-open.
+struct ShardSlot {
+    path: PathBuf,
+    len: usize,
+    loaded: RwLock<Option<Arc<SealedLibShard>>>,
+    last_used_frame: AtomicU64,
+}
+
 struct LibShardVault {
     dir: PathBuf,
-    /// Sealed immutable mmap-backed shards, indexed by `shard_id: u32`.
-    sealed: RwLock<Vec<Arc<SealedLibShard>>>,
+    /// Sealed immutable mmap-backed shard slots, indexed by `shard_id: u32`.
+    sealed: RwLock<Vec<Arc<ShardSlot>>>,
     /// 16-way sharded map `[u8; 16] -> sealed shard_id`.
     index: [RwLock<crate::host::FastMap<[u8; 16], u32>>; PACK_INDEX_SHARDS],
     /// Next sequential on-disk shard number (`shard-NNNN.lib`).
@@ -472,7 +482,12 @@ impl LibShardVault {
                     for k in keys {
                         idx_maps[(k[0] as usize) & (PACK_INDEX_SHARDS - 1)].insert(k, shard_idx);
                     }
-                    sealed.push(Arc::new(SealedLibShard { lib, _mapping: mapping }));
+                    sealed.push(Arc::new(ShardSlot {
+                        path: lib_path,
+                        len: map_len,
+                        loaded: RwLock::new(Some(Arc::new(SealedLibShard { lib, _mapping: mapping }))),
+                        last_used_frame: AtomicU64::new(crate::frame::current()),
+                    }));
                 }
                 Err(_) => {
                     drop(mapping);
@@ -557,8 +572,58 @@ impl LibShardVault {
     fn lookup_shard(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
         let s = (key[0] as usize) & (PACK_INDEX_SHARDS - 1);
         let shard_idx = *self.index[s].read().unwrap_or_else(|e| e.into_inner()).get(key)?;
-        let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
-        sealed.get(shard_idx as usize).cloned()
+        let slot = {
+            let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+            sealed.get(shard_idx as usize)?.clone()
+        };
+        let frame = crate::frame::current();
+        if let Some(loaded) = slot.loaded.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            slot.last_used_frame.store(frame, Relaxed);
+            return Some(Arc::clone(loaded));
+        }
+        // Lazy re-open after post-warmup eviction (`V3-4.5`).
+        let mut w = slot.loaded.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(loaded) = w.as_ref() {
+            slot.last_used_frame.store(frame, Relaxed);
+            return Some(Arc::clone(loaded));
+        }
+        let host = crate::host::host()?;
+        use windows::core::Interface;
+        let device1 = host.device.cast::<ID3D12Device1>().ok()?;
+        let mapping = PackMapping::open(&slot.path, slot.len).ok()?;
+        let slice = mapping.as_slice();
+        // SAFETY: `lib` drops strictly before `_mapping` inside `SealedLibShard`.
+        let lib = unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) }.ok()?;
+        let arc = Arc::new(SealedLibShard { lib, _mapping: mapping });
+        slot.last_used_frame.store(frame, Relaxed);
+        *w = Some(Arc::clone(&arc));
+        Some(arc)
+    }
+
+    /// Evicts loaded `ID3D12PipelineLibrary1` + file-mapping handles for all sealed
+    /// shards (or only those idle for `>= idle_frames` when `idle_frames > 0`),
+    /// reclaiming ~532 MB of mapped/driver RAM immediately post-warmup while keeping
+    /// the tiny key index in RAM for transparent lazy reload (`V3-4.5`).
+    fn evict_sealed(&self, idle_frames: u64) -> (usize, usize) {
+        let slots: Vec<Arc<ShardSlot>> = self.sealed.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let now_frame = crate::frame::current();
+        let mut evicted = 0usize;
+        let mut bytes = 0usize;
+        for slot in slots {
+            if idle_frames > 0 {
+                let last = slot.last_used_frame.load(Relaxed);
+                if now_frame.saturating_sub(last) < idle_frames {
+                    continue;
+                }
+            }
+            let prev = slot.loaded.write().unwrap_or_else(|e| e.into_inner()).take();
+            if prev.is_some() {
+                drop(prev);
+                evicted += 1;
+                bytes += slot.len;
+            }
+        }
+        (evicted, bytes)
     }
 
     fn try_load(
@@ -724,7 +789,12 @@ impl LibShardVault {
                     let shard_idx = {
                         let mut sealed = self.sealed.write().unwrap_or_else(|e| e.into_inner());
                         let idx = sealed.len() as u32;
-                        sealed.push(Arc::new(SealedLibShard { lib, _mapping: mapping }));
+                        sealed.push(Arc::new(ShardSlot {
+                            path: lib_path,
+                            len: size,
+                            loaded: RwLock::new(Some(Arc::new(SealedLibShard { lib, _mapping: mapping }))),
+                            last_used_frame: AtomicU64::new(crate::frame::current()),
+                        }));
                         idx
                     };
                     for k in keys {
@@ -2698,6 +2768,34 @@ pub(crate) fn save_soon() {
     let _ = send(Job::Created);
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
+}
+
+/// `V3-4.5`: Unmaps sealed `ID3D12PipelineLibrary1` shards on RAM-constrained hosts
+/// (`available_physical_ram < 4 GiB` or explicit `LARP_EVICT_PIPELINE_LIB=1`),
+/// reclaiming ~540 MB of mapped/driver RAM while preserving lazy re-open on miss.
+/// On 16–32+ GB hosts with ample free RAM, keeping read-only file-backed shards
+/// mapped costs `0 MB` Private Commit and prevents 40–82 ms `CreatePipelineLibrary`
+/// reload hitches when entering new districts (4-Bucket Triage, V3 §8).
+pub(crate) fn evict_sealed_shards(idle_frames: u64) {
+    if matches!(std::env::var("LARP_KEEP_PIPELINE_LIB").ok().as_deref(), Some("1" | "true" | "on")) {
+        return;
+    }
+    let force = matches!(std::env::var("LARP_EVICT_PIPELINE_LIB").ok().as_deref(), Some("1" | "true" | "on"));
+    const LOW_RAM_EVICT_BYTES: u64 = 4 << 30;
+    if !force && crate::host::available_physical_ram().is_none_or(|avail| avail >= LOW_RAM_EVICT_BYTES) {
+        return;
+    }
+    if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
+        let (shards, bytes) = vault.evict_sealed(idle_frames);
+        if shards > 0 {
+            tracing::info!(
+                shards,
+                mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+                idle_frames,
+                "pipeline library: evicted sealed mmap shards from RAM (lazy re-open on miss; LARP_KEEP_PIPELINE_LIB=1 to retain)"
+            );
+        }
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

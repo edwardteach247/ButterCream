@@ -5695,7 +5695,14 @@ fn geometry_from_words(
             // buffer's piece is counted.
             #[cfg(feature = "diagnostics")]
             crate::pieces::header(header, vb);
-            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            match crate::pieces::header_readable(header, HEADER) {
+                Some(true) => {}
+                Some(false) => return Err(Refusal::Header),
+                None => {
+                    read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header))
+                        .ok_or(Refusal::Header)?;
+                }
+            }
             let c = find_shadow(header, HEADER + len)?;
             let g = c.gpu(header);
             copies.push((c, header, HEADER + len));

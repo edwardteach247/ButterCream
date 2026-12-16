@@ -1153,24 +1153,38 @@ static IDLE_COUNT: [std::sync::atomic::AtomicUsize; 3] =
 static IDLE_BYTES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The most host lists kept idle, and the most upload memory they may keep
-/// between them (a list keeps no scratch chunks over a reset). The count is
-/// above what a frame's flights hold at once, not a budget: a list dropped
-/// here is made again at the next need, with its prelude's list and its
-/// budget and argument buffers, and on Microsoft's runtime each
-/// of those is an allocation of the graphics kernel's own, mapped into the
-/// card's address space and unmapped again (one run, native Windows, at
-/// 128: 45 host lists made a frame, 250 allocations a second, the card
-/// running packets 8% of the time; under vkd3d-proton they are pieces of
-/// larger allocations and 7 lists a frame were made).
-const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
+/// Maximum idle host lists kept per allocator kind (`DIRECT`, `COPY`, `COMPUTE`)
+/// and maximum retained upload memory across idle lists (Wave 4D-1 / V3-4.5).
+/// Override via `LARP_IDLE_LISTS_MAX=<N>` (default: 256 `DIRECT`, 48 `COMPUTE`/`COPY`,
+/// 64 MiB byte cap — 4x tighter than the original 1024 cap without triggering
+/// `CreateCommandList` kernel allocation churn at 60-144 FPS).
+const IDLE_BYTES_MOST: u64 = 64 << 20;
+
+#[inline]
+fn idle_most(kind: usize) -> (usize, u64) {
+    static MAX_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let over = *MAX_OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_IDLE_LISTS_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 16)
+    });
+    let count = match over {
+        Some(n) if kind == crate::allocators::DIRECT => n,
+        Some(n) => n.min(64),
+        None if kind == crate::allocators::DIRECT => 256,
+        None => 48,
+    };
+    (count, IDLE_BYTES_MOST)
+}
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]). The
 /// pool is bounded by both state count and estimated retained allocation bytes.
 // Keep normal heavy-scene list states warm without letting outlier leaks pin memory.
+const SPARE_STATES_COUNT_MOST: usize = 256;
 const SPARE_STATE_BYTES_MOST: usize = 16 << 20;
-const SPARE_STATES_BYTES_MOST: usize = 256 << 20;
+const SPARE_STATES_BYTES_MOST: usize = 128 << 20;
 
 #[derive(Default)]
 struct SpareStates {
@@ -1200,7 +1214,7 @@ impl SpareStates {
     #[cfg_attr(not(test), allow(dead_code))]
     fn keep(&mut self, state: Box<crate::draw::State>, bytes: usize) -> Result<(), Box<crate::draw::State>> {
         if bytes > SPARE_STATE_BYTES_MOST
-            || self.states.len() >= IDLE_MOST.0
+            || self.states.len() >= SPARE_STATES_COUNT_MOST
             || self.bytes.saturating_add(bytes) > SPARE_STATES_BYTES_MOST
         {
             return Err(state);
@@ -1479,7 +1493,7 @@ fn keep_spare_states(sized: Vec<(Box<crate::draw::State>, usize)>) {
         thread_shard(),
         sized,
         SPARE_STATE_BYTES_MOST,
-        IDLE_MOST.0,
+        SPARE_STATES_COUNT_MOST,
         SPARE_STATES_BYTES_MOST,
     );
     if !rejected.is_empty() {
@@ -1504,7 +1518,7 @@ fn keep_spare_state(state: Box<crate::draw::State>) {
             &SPARE_STATES_BYTES,
             bytes,
             SPARE_STATE_BYTES_MOST,
-            IDLE_MOST.0,
+            SPARE_STATES_COUNT_MOST,
             SPARE_STATES_BYTES_MOST,
         ) {
             spare.push_reserved(state, bytes);
@@ -1595,7 +1609,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     continue;
                 }
                 let kind = host.alloc_kind();
-                if IDLE_COUNT[kind].load(std::sync::atomic::Ordering::Relaxed) >= IDLE_MOST.0 {
+                let (max_count, max_bytes) = idle_most(kind);
+                if IDLE_COUNT[kind].load(std::sync::atomic::Ordering::Relaxed) >= max_count {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                     continue;
@@ -1608,8 +1623,8 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                     &IDLE_BYTES[kind],
                     shard,
                     Idle(host, bytes),
-                    IDLE_MOST.0,
-                    IDLE_MOST.1,
+                    max_count,
+                    max_bytes,
                 )
                 .is_err()
                 {
@@ -1698,7 +1713,7 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 continue;
             }
             let kind = host.alloc_kind();
-            if projected[kind] >= IDLE_MOST.0 {
+            if projected[kind] >= idle_most(kind).0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 dropped_hosts.push(Idle(host, 0));
@@ -1730,14 +1745,15 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
                 continue;
             }
             let before = dropped_hosts.len();
+            let (max_count, max_bytes) = idle_most(kind);
             push_idle_batch_into(
                 &IDLE[kind],
                 &IDLE_COUNT[kind],
                 &IDLE_BYTES[kind],
                 shard,
                 hosts,
-                IDLE_MOST.0,
-                IDLE_MOST.1,
+                max_count,
+                max_bytes,
                 &mut dropped_hosts,
             );
             #[cfg(feature = "diagnostics")]
@@ -2710,6 +2726,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     reap.flush();
                 }
                 let kind = old.alloc_kind();
+                let (max_count, max_bytes) = idle_most(kind);
                 let bytes = old.scratch_kept();
                 if let Err(rejected) = push_idle_one_into(
                     &IDLE[kind],
@@ -2717,8 +2734,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     &IDLE_BYTES[kind],
                     thread_shard(),
                     Idle(old, bytes),
-                    IDLE_MOST.0,
-                    IDLE_MOST.1,
+                    max_count,
+                    max_bytes,
                 ) {
                     crate::host::reap_now(0, rejected);
                 }
@@ -5735,10 +5752,10 @@ mod spare_state_pool_tests {
     #[test]
     fn spare_state_pool_still_enforces_the_state_count_limit() {
         let mut pool = SpareStates::default();
-        for _ in 0..IDLE_MOST.0 {
+        for _ in 0..SPARE_STATES_COUNT_MOST {
             assert!(pool.keep(Box::default(), 0).is_ok());
         }
-        assert_eq!(pool.states.len(), IDLE_MOST.0);
+        assert_eq!(pool.states.len(), SPARE_STATES_COUNT_MOST);
         assert!(pool.keep(Box::default(), 0).is_err());
     }
 

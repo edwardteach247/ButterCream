@@ -264,10 +264,34 @@ fn discard_tex_pages_now() -> bool {
 
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
-    if pages.is_empty() || !discard_tex_pages_now() {
+    if pages.is_empty() {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
+    // `V3-4.5`: Prefer off-thread `VirtualFree(MEM_DECOMMIT)` on `larp-vm-reaper`
+    // (reclaims Private Commit AND Working Set on ALL RAM tiers; zero title-thread
+    // PFN/VAD stall; `LARP_DECOMMIT_UPLOADED=0` falls back to `DiscardVirtualMemory`).
+    if crate::pager::decommit_uploaded_enabled() {
+        let mut decommitted = 0u64;
+        let mut i = 0usize;
+        while i < pages.len() {
+            let a = pages[i].0;
+            let mut b = pages[i].1;
+            i += 1;
+            while i < pages.len() && pages[i].0 == b {
+                b = pages[i].1;
+                i += 1;
+            }
+            decommitted += crate::pager::enqueue_soft_decommit(a, b - a);
+        }
+        if decommitted > 0 {
+            crate::mips::given_up(decommitted, 0, 0);
+        }
+        return;
+    }
+    if !discard_tex_pages_now() {
+        return;
+    }
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
     // Coalesce contiguous `(a, b)` ranges into minimal `DiscardVirtualMemory`
     // syscalls to cut kernel PFN/VAD lock acquisitions & TLB shootdowns!

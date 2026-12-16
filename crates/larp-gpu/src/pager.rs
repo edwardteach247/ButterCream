@@ -88,8 +88,8 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// The pager's page and a small page's slot.
@@ -407,6 +407,362 @@ fn lower_budget() {
     }
 }
 
+/// `V3-4.5`: Soft-decommit (`VirtualFree(MEM_DECOMMIT)`) metadata for uploaded
+/// streamed texture/geometry chunks inside the live pager arena.
+///
+/// Each 64 KiB arena page packs one `AtomicU64`:
+/// - bits `0..16`: 16-bit `soft_mask` (bit `k == 1` iff 4 KiB sub-page `k` is `MEM_RESERVE`).
+/// - bits `16..63`: 47-bit monotonic ownership generation (`SOFT_GEN_STEP = 1 << 16`).
+/// - bit `63`: `SOFT_QUEUED_BIT` (set before pushing to `larp-vm-reaper`, cleared on free).
+const SOFT_SUB_MASK: u64 = 0xFFFF;
+const SOFT_GEN_STEP: u64 = 1u64 << 16;
+const SOFT_QUEUED_BIT: u64 = 1u64 << 63;
+const SOFT_GEN_MASK: u64 = !(SOFT_QUEUED_BIT | SOFT_SUB_MASK);
+
+struct SoftMeta {
+    base: usize,
+    pages: usize,
+    meta: Box<[AtomicU64]>,
+}
+
+static SOFT_META: OnceLock<SoftMeta> = OnceLock::new();
+static PAGE_LOCKS: [RwLock<()>; 64] = [const { RwLock::new(()) }; 64];
+static SOFT_DECOMMIT_BYTES: AtomicU64 = AtomicU64::new(0);
+static SOFT_WRITE_FAULTS: AtomicU64 = AtomicU64::new(0);
+static SOFT_READ_FAULTS: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_DECOMMIT_TRIPPED: AtomicBool = AtomicBool::new(false);
+
+/// Default ON (`LARP_DECOMMIT_UPLOADED=0` falls back to `DiscardVirtualMemory`).
+pub(crate) fn decommit_uploaded_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_DECOMMIT_UPLOADED").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "streamed: off-thread VirtualFree(MEM_DECOMMIT) for uploaded arena chunks (LARP_DECOMMIT_UPLOADED)"
+        );
+        on
+    })
+}
+
+/// Geometry soft-decommit toggle (`LARP_DECOMMIT_GEOMETRY`, default OFF: RAGE CPU
+/// code reads `bind=9` `Kind::Placed` vertex buffers directly, so destroying their
+/// bytes via `MEM_DECOMMIT` risks zero-corruption; opt-in `=1` guarded by VEH canary).
+pub(crate) fn decommit_geometry_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !decommit_uploaded_enabled() || GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed) {
+        return false;
+    }
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DECOMMIT_GEOMETRY").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        if on {
+            tracing::info!(
+                on,
+                "streamed: opt-in placed-geometry soft-decommit w/ VEH read-fault canary (LARP_DECOMMIT_GEOMETRY=1)"
+            );
+        }
+        on
+    })
+}
+
+fn install_soft_decommit_veh() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+
+        unsafe extern "system" fn on_soft_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: kernel-provided exception pointers.
+            let r = unsafe { &*(*info).ExceptionRecord };
+            if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let what = r.ExceptionInformation[0];
+            let at = r.ExceptionInformation[1];
+            if what != 0 && what != 1 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let Some(sm) = SOFT_META.get() else {
+                return EXCEPTION_CONTINUE_SEARCH;
+            };
+            let Some(off) = at.checked_sub(sm.base) else {
+                return EXCEPTION_CONTINUE_SEARCH;
+            };
+            let p64 = off >> 16;
+            if p64 >= sm.pages {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let sub = (off >> 12) & 15;
+            let bit = 1u64 << sub;
+            // Lock-free 3-instruction fast rejection for non-soft-decommitted faults.
+            if (sm.meta[p64].load(Ordering::Acquire) & bit) == 0 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            // Serialize against any concurrent `larp-vm-reaper` `VirtualFree` on this stripe.
+            let _w = PAGE_LOCKS[p64 & 63].write().unwrap_or_else(|e| e.into_inner());
+            if (sm.meta[p64].load(Ordering::Acquire) & bit) == 0 {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let page_addr = at & !4095usize;
+            // SAFETY: inside our live arena reservation.
+            let done = unsafe { VirtualAlloc(page_addr as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) };
+            if done.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            sm.meta[p64].fetch_and(!bit, Ordering::Release);
+            COMMITTED.fetch_add(4096, Relaxed);
+            SOFT_DECOMMIT_BYTES.fetch_sub(4096, Relaxed);
+            if what == 1 {
+                SOFT_WRITE_FAULTS.fetch_add(1, Relaxed);
+            } else {
+                let n = SOFT_READ_FAULTS.fetch_add(1, Relaxed) + 1;
+                GEOMETRY_DECOMMIT_TRIPPED.store(true, Ordering::Release);
+                if n <= 8 || n.is_power_of_two() {
+                    let owner = crate::pieces::debug_owner_at_system(at);
+                    tracing::warn!(
+                        n,
+                        at = format_args!("{at:#x}"),
+                        code = format_args!("{:#x}", r.ExceptionAddress as usize),
+                        piece_owner = ?owner,
+                        "pager soft-decommit: unexpected READ fault on soft-decommitted page; re-committed & paused geometry soft-decommit"
+                    );
+                }
+            }
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: fast lock-free bitmap check; commits only live soft-decommitted pages.
+        ONCE.call_once(|| unsafe {
+            AddVectoredExceptionHandler(1, Some(on_soft_fault));
+        });
+    }
+}
+
+/// Enqueues strictly interior 4 KiB pages of `[at, at + len)` for off-thread
+/// `VirtualFree(MEM_DECOMMIT)` on `larp-vm-reaper`, stamping each 64 KiB page's
+/// `SOFT_QUEUED_BIT` and ownership generation so freeing/reallocation never races.
+pub(crate) fn enqueue_soft_decommit(at: usize, len: usize) -> u64 {
+    if len < 4096 || !decommit_uploaded_enabled() {
+        return 0;
+    }
+    let Some(sm) = SOFT_META.get() else {
+        return 0;
+    };
+    let start = at.next_multiple_of(4096);
+    let Some(raw_end) = at.checked_add(len) else {
+        return 0;
+    };
+    let end = raw_end & !4095usize;
+    if start >= end || start < sm.base || end > sm.base + sm.pages * PAGE {
+        return 0;
+    }
+    let mut jobs: Vec<(u32, u16, u64)> = Vec::new();
+    let mut queued_bytes = 0u64;
+    let mut cur = start;
+    while cur < end {
+        let p64 = (cur - sm.base) >> 16;
+        let page_end = (sm.base + (p64 + 1) * PAGE).min(end);
+        let first_sub = ((cur - sm.base) >> 12) & 15;
+        let count_sub = (page_end - cur) >> 12;
+        let sub_mask = (((1u32 << count_sub) - 1) << first_sub) as u16;
+        // Atomically set `SOFT_QUEUED_BIT` and snapshot current ownership generation.
+        let mut old = sm.meta[p64].load(Ordering::Acquire);
+        let snap_gen = loop {
+            if (old as u16) & sub_mask == sub_mask {
+                break None;
+            }
+            let next = old | SOFT_QUEUED_BIT;
+            match sm.meta[p64].compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break Some(old & SOFT_GEN_MASK),
+                Err(actual) => old = actual,
+            }
+        };
+        if let Some(g) = snap_gen {
+            jobs.push((p64 as u32, sub_mask, g));
+            queued_bytes += (count_sub * 4096) as u64;
+        }
+        cur = page_end;
+    }
+    if !jobs.is_empty() {
+        let r = vm_reaper();
+        let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = q.is_empty();
+        for (p64, sub_mask, snap_gen) in jobs {
+            q.push(ReapJob::Soft { p64, sub_mask, snap_gen });
+        }
+        drop(q);
+        if was_empty {
+            r.wake.notify_one();
+        }
+    }
+    queued_bytes
+}
+
+/// Clears any soft-decommit metadata and bumps the ownership generation on 64 KiB
+/// pages `[page..page+count)` when a block or small page is freed.
+/// Returns `(had_soft_activity, already_decommitted_bytes)`.
+fn clear_pages_soft_on_free(page: u32, count: u32) -> (bool, u64) {
+    let Some(sm) = SOFT_META.get() else {
+        return (false, 0);
+    };
+    let mut had_soft = false;
+    let mut already_decommitted = 0u64;
+    let start = page as usize;
+    let end = (start + count as usize).min(sm.pages);
+    for p64 in start..end {
+        let cur = sm.meta[p64].load(Ordering::Acquire);
+        if (cur & (SOFT_QUEUED_BIT | SOFT_SUB_MASK)) == 0 {
+            let next_gen = (cur.wrapping_add(SOFT_GEN_STEP)) & SOFT_GEN_MASK;
+            sm.meta[p64].store(next_gen, Ordering::Release);
+            continue;
+        }
+        had_soft = true;
+        let _w = PAGE_LOCKS[p64 & 63].write().unwrap_or_else(|e| e.into_inner());
+        let prev = sm.meta[p64].load(Ordering::Acquire);
+        let bits = (prev & SOFT_SUB_MASK).count_ones() as u64;
+        let next_gen = (prev.wrapping_add(SOFT_GEN_STEP)) & SOFT_GEN_MASK;
+        sm.meta[p64].store(next_gen, Ordering::Release);
+        if bits > 0 {
+            let bytes = bits * 4096;
+            already_decommitted += bytes;
+            SOFT_DECOMMIT_BYTES.fetch_sub(bytes, Relaxed);
+        }
+    }
+    (had_soft, already_decommitted)
+}
+
+/// Ensures 4 KiB slots `[slot..slot+n)` of small page `page` are `MEM_COMMIT`
+/// before handing them out to a new allocation (so DirectStorage / IoRing kernel
+/// reads never target an uncommitted soft-decommitted slot!).
+fn ensure_small_slots_committed(page: u32, slot: u32, n: u32) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    let Some(sm) = SOFT_META.get() else {
+        return;
+    };
+    let p64 = page as usize;
+    if p64 >= sm.pages {
+        return;
+    }
+    let mask = (((1u32 << n) - 1) << slot) as u64;
+    let cur = sm.meta[p64].load(Ordering::Acquire);
+    if (cur & (SOFT_QUEUED_BIT | mask)) == 0 {
+        return;
+    }
+    let _w = PAGE_LOCKS[p64 & 63].write().unwrap_or_else(|e| e.into_inner());
+    let prev = sm.meta[p64].load(Ordering::Acquire);
+    let need = (prev & mask) as u16;
+    if need != 0 {
+        let mut rem = need;
+        while rem != 0 {
+            let s = rem.trailing_zeros();
+            let shifted = rem >> s;
+            let run = (!shifted).trailing_zeros().min(16 - s);
+            let run_mask = (((1u32 << run) - 1) << s) as u16;
+            rem &= !run_mask;
+            let addr = sm.base + p64 * PAGE + (s as usize) * 4096;
+            let bytes = (run as usize) * 4096;
+            // SAFETY: inside live arena reservation; serialized under `PAGE_LOCKS`.
+            let done = unsafe { VirtualAlloc(addr as *const _, bytes, MEM_COMMIT, PAGE_READWRITE) };
+            if !done.is_null() {
+                COMMITTED.fetch_add(bytes as u64, Relaxed);
+                SOFT_DECOMMIT_BYTES.fetch_sub(bytes as u64, Relaxed);
+            }
+        }
+    }
+    let remaining_soft = (prev & SOFT_SUB_MASK) & !mask;
+    let next_gen = (prev.wrapping_add(SOFT_GEN_STEP)) & SOFT_GEN_MASK;
+    sm.meta[p64].store(next_gen | remaining_soft, Ordering::Release);
+}
+
+/// Executes a single `ReapJob::Soft` on `larp-vm-reaper` under `PAGE_LOCKS[p64 & 63].read()`.
+fn execute_soft_decommit(p64: u32, sub_mask: u16, snap_gen: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+    let Some(sm) = SOFT_META.get() else {
+        return;
+    };
+    let idx = p64 as usize;
+    if idx >= sm.pages || sub_mask == 0 {
+        return;
+    }
+    let _r = PAGE_LOCKS[idx & 63].read().unwrap_or_else(|e| e.into_inner());
+    let cur = sm.meta[idx].load(Ordering::Acquire);
+    if (cur & SOFT_GEN_MASK) != snap_gen {
+        return;
+    }
+    let page_base = sm.base + idx * PAGE;
+    if State::written(page_base, 0) {
+        return;
+    }
+    // Atomically claim the 4 KiB bits BEFORE `VirtualFree` so VEH always sees them.
+    let mut old = cur;
+    let newly_set = loop {
+        if (old & SOFT_GEN_MASK) != snap_gen {
+            return;
+        }
+        let add_bits = sub_mask & !(old as u16);
+        if add_bits == 0 {
+            return;
+        }
+        let next = old | u64::from(add_bits);
+        match sm.meta[idx].compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break add_bits,
+            Err(actual) => old = actual,
+        }
+    };
+    let mut rem = newly_set;
+    while rem != 0 {
+        let s = rem.trailing_zeros();
+        let shifted = rem >> s;
+        let run = (!shifted).trailing_zeros().min(16 - s);
+        let run_mask = (((1u32 << run) - 1) << s) as u16;
+        rem &= !run_mask;
+        let addr = page_base + (s as usize) * 4096;
+        let bytes = (run as usize) * 4096;
+        // SAFETY: interior 4 KiB pages of live uploaded chunk; VEH guards any fault.
+        if unsafe { VirtualFree(addr as *mut _, bytes, MEM_DECOMMIT) } != 0 {
+            COMMITTED.fetch_sub(bytes as u64, Relaxed);
+            let total = SOFT_DECOMMIT_BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+            add(DECOMMITS, 1);
+            // Periodic release-visible telemetry every 256 MiB peak milestone (1 atomic load fast path).
+            static PEAK_MILESTONE: AtomicU64 = AtomicU64::new(0);
+            let step = total >> 28; // 256 MiB chunks
+            if step > PEAK_MILESTONE.load(Relaxed) {
+                let prev = PEAK_MILESTONE.fetch_max(step, Relaxed);
+                if step > prev {
+                    tracing::info!(
+                        soft_decommitted_mb = total >> 20,
+                        arena_committed_mb = COMMITTED.load(Relaxed) >> 20,
+                        write_faults = SOFT_WRITE_FAULTS.load(Relaxed),
+                        read_faults = SOFT_READ_FAULTS.load(Relaxed),
+                        geom_tripped = GEOMETRY_DECOMMIT_TRIPPED.load(Relaxed),
+                        "pager: soft-decommit milestone"
+                    );
+                }
+            }
+        } else {
+            sm.meta[idx].fetch_and(!u64::from(run_mask), Ordering::Release);
+        }
+    }
+}
+
+/// Snapshot of `(soft_decommitted_bytes, write_faults, read_faults)` for telemetry.
+#[allow(dead_code)]
+pub(crate) fn soft_decommit_stats() -> (u64, u64, u64) {
+    (
+        SOFT_DECOMMIT_BYTES.load(Relaxed),
+        SOFT_WRITE_FAULTS.load(Relaxed),
+        SOFT_READ_FAULTS.load(Relaxed),
+    )
+}
+
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
 pub fn open(base: usize, len: usize) {
@@ -414,6 +770,12 @@ pub fn open(base: usize, len: usize) {
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Ordering::Release);
+    let _ = SOFT_META.set(SoftMeta {
+        base,
+        pages: pages as usize,
+        meta: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
+    });
+    install_soft_decommit_veh();
     let mut st = State::new(base, pages);
     st.async_decommit = true;
     *state() = Some(st);
@@ -772,9 +1134,9 @@ struct State {
     small: BTreeMap<u32, Small>,
     runs: [[BTreeSet<u32>; 17]; 2],
     /// Blocks given back while a storage read still wrote them (first
-    /// page, order and committed pages): free again once it does not
-    /// ([`State::settle`]).
-    resting: Vec<(u32, usize, u32)>,
+    /// page, order, committed pages, and already soft-decommitted bytes):
+    /// free again once it does not ([`State::settle`]).
+    resting: Vec<(u32, usize, u32, u64)>,
     /// Bounded cache of recently freed full-order committed blocks (`order <=
     /// RECYCLE_MAX_ORDER`) that never held a `crate::pieces` system copy.
     /// Reusing these avoids `VirtualFree(MEM_DECOMMIT)` cross-core TLB
@@ -793,11 +1155,26 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-/// Background VM reaper (`larp-vm-reaper`, Wave B.5 / Wall V2-20):
-/// Executes `VirtualFree(MEM_DECOMMIT)` completely outside `STATE.lock()` so
-/// cross-core TLB shootdowns never cause 100 ms stalls on streaming workers!
+enum ReapJob {
+    Block {
+        address: usize,
+        page: u32,
+        order: usize,
+        committed: u32,
+        already_decommitted: u64,
+    },
+    Soft {
+        p64: u32,
+        sub_mask: u16,
+        snap_gen: u64,
+    },
+}
+
+/// Background VM reaper (`larp-vm-reaper`, Wave B.5 / V3-4.5):
+/// Executes `VirtualFree(MEM_DECOMMIT)` completely outside `STATE.lock()` for
+/// both freed buddy blocks AND live uploaded texture/geometry soft-decommits!
 struct VmReaper {
-    queue: Mutex<Vec<(usize, u32, usize, u32)>>,
+    queue: Mutex<Vec<ReapJob>>,
     wake: std::sync::Condvar,
 }
 
@@ -819,7 +1196,8 @@ fn vm_reaper() -> &'static VmReaper {
                     };
                     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                let mut batch = Vec::new();
+                let mut batch: Vec<ReapJob> = Vec::new();
+                let mut to_give: Vec<(u32, usize)> = Vec::new();
                 loop {
                     {
                         let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -829,29 +1207,45 @@ fn vm_reaper() -> &'static VmReaper {
                         std::mem::swap(&mut *q, &mut batch);
                     }
                     // Execute ALL `VirtualFree(MEM_DECOMMIT)` syscalls OUTSIDE `STATE.lock()`!
-                    for &(address, _, _, committed) in &batch {
-                        State::decommit(address, committed);
-                    }
-                    // Return freed buddy pages back to `STATE` in one brief lock.
-                    let mut st = state();
-                    if let Some(s) = st.as_mut() {
-                        for &(_, page, order, _) in &batch {
-                            s.buddy.give(page, order);
+                    for job in batch.drain(..) {
+                        match job {
+                            ReapJob::Block { address, page, order, committed, already_decommitted } => {
+                                State::decommit_with_soft(address, committed, already_decommitted);
+                                to_give.push((page, order));
+                            }
+                            ReapJob::Soft { p64, sub_mask, snap_gen } => {
+                                execute_soft_decommit(p64, sub_mask, snap_gen);
+                            }
                         }
                     }
-                    drop(st);
-                    batch.clear();
+                    // Return freed buddy pages back to `STATE` in one brief lock.
+                    if !to_give.is_empty() {
+                        let mut st = state();
+                        if let Some(s) = st.as_mut() {
+                            for (page, order) in to_give.drain(..) {
+                                s.buddy.give(page, order);
+                            }
+                        } else {
+                            to_give.clear();
+                        }
+                    }
                 }
             });
     });
     r
 }
 
-fn enqueue_decommit(address: usize, page: u32, order: usize, committed: u32) {
+fn enqueue_decommit(address: usize, page: u32, order: usize, committed: u32, already_decommitted: u64) {
     let r = vm_reaper();
     let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
     let was_empty = q.is_empty();
-    q.push((address, page, order, committed));
+    q.push(ReapJob::Block {
+        address,
+        page,
+        order,
+        committed,
+        already_decommitted,
+    });
     drop(q);
     if was_empty {
         r.wake.notify_one();
@@ -864,9 +1258,16 @@ fn drain_vm_reaper_into(st: &mut State) {
         let mut q = r.queue.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
-    for (address, page, order, committed) in batch {
-        State::decommit(address, committed);
-        st.buddy.give(page, order);
+    for job in batch {
+        match job {
+            ReapJob::Block { address, page, order, committed, already_decommitted } => {
+                State::decommit_with_soft(address, committed, already_decommitted);
+                st.buddy.give(page, order);
+            }
+            ReapJob::Soft { p64, sub_mask, snap_gen } => {
+                execute_soft_decommit(p64, sub_mask, snap_gen);
+            }
+        }
     }
 }
 
@@ -961,13 +1362,15 @@ impl State {
     /// writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32, had_pieces: bool) {
         let address = self.address(page);
+        let (had_soft, already_decommitted) = clear_pages_soft_on_free(page, committed);
         if Self::written(address, order) {
-            self.resting.push((page, order, committed));
+            self.resting.push((page, order, committed, already_decommitted));
             add(RESTED, 1);
             return;
         }
         let block_bytes = committed as usize * PAGE;
         if !had_pieces
+            && !had_soft
             && order <= RECYCLE_MAX_ORDER
             && committed == (1u32 << order)
             && self.recycled_bytes.saturating_add(block_bytes) <= self.recycle_cap
@@ -977,9 +1380,9 @@ impl State {
             return;
         }
         if self.async_decommit {
-            enqueue_decommit(address, page, order, committed);
+            enqueue_decommit(address, page, order, committed, already_decommitted);
         } else {
-            Self::decommit(address, committed);
+            Self::decommit_with_soft(address, committed, already_decommitted);
             self.buddy.give(page, order);
         }
     }
@@ -989,15 +1392,15 @@ impl State {
         let base = self.base;
         let async_decommit = self.async_decommit;
         let buddy = &mut self.buddy;
-        self.resting.retain(|&(page, order, committed)| {
+        self.resting.retain(|&(page, order, committed, already_decommitted)| {
             let address = base + page as usize * PAGE;
             if Self::written(address, order) {
                 return true;
             }
             if async_decommit {
-                enqueue_decommit(address, page, order, committed);
+                enqueue_decommit(address, page, order, committed, already_decommitted);
             } else {
-                Self::decommit(address, committed);
+                Self::decommit_with_soft(address, committed, already_decommitted);
                 buddy.give(page, order);
             }
             false
@@ -1036,12 +1439,17 @@ impl State {
     /// committed and counted, a later hand-out's commit finds them so, and
     /// the count of committed bytes runs high by them from then on.
     fn decommit(at: usize, pages: u32) {
+        Self::decommit_with_soft(at, pages, 0);
+    }
+
+    fn decommit_with_soft(at: usize, pages: u32, already_decommitted: u64) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
         let len = pages as usize * PAGE;
         // SAFETY: pages of the arena's reservation that nothing is handed
-        // out in and no storage read writes (`give`, `settle`).
+        // out in and no storage read writes (`give`, `settle`). Windows
+        // `MEM_DECOMMIT` is idempotent over mixed committed + soft-decommitted sub-pages.
         let done = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if !done {
@@ -1054,7 +1462,10 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        let sub = (len as u64).saturating_sub(already_decommitted);
+        if sub > 0 {
+            COMMITTED.fetch_sub(sub, Relaxed);
+        }
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
@@ -1160,6 +1571,7 @@ impl State {
             if let Some(page) = found {
                 let mut s = self.small[&page];
                 let slot = first_fit(s.used, n).expect("a page indexed by its longest free run has it");
+                ensure_small_slots_committed(page, slot, n);
                 s.used |= (((1u32 << n) - 1) as u16) << slot;
                 self.set_small(page, s);
                 return Some(self.address(page) + slot as usize * SLOT);
@@ -1849,15 +2261,16 @@ pub(crate) fn line(frames: f64) {
     let mb = |b: u64| b as f64 / (1 << 20) as f64;
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
+    let (soft_bytes, soft_w, soft_r) = soft_decommit_stats();
     tracing::debug!(
         "streamed memory per frame (the layer's allocator): handed out {:.1} CPU blocks, {:.1} GPU blocks, {:.1} CPU \
          slot runs, {:.1} GPU slot runs ({:.1} new small pages); given back {:.1} CPU blocks, {:.1} GPU blocks, \
          {:.1} CPU slot runs, {:.1} GPU slot runs ({:.1} small pages emptied, {:.2} trims, {:.2} blocks made small \
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
-         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
-         textures placed in it now {} of \
+         (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB (soft-decommitted {:.1} MB, wfaults {}, \
+         rfaults {}; {:.1} commits and {:.1} decommits a frame, {:.3} ms in them); {:.1} asks whether a storage read \
+         writes a block, {:.3} ms in them; textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
         c[BLOCKS_CPU],
@@ -1881,6 +2294,9 @@ pub(crate) fn line(frames: f64) {
         mb(used),
         mb(budget),
         mb(COMMITTED.load(Relaxed)),
+        mb(soft_bytes),
+        soft_w,
+        soft_r,
         c[COMMITS],
         c[DECOMMITS],
         c[SYSTEM_NS] / 1e6,
@@ -2040,5 +2456,69 @@ mod tests {
         assert_eq!(repaid(3000 * MIB, 2000 * MIB, 2500 * MIB + 1), 2500 * MIB + 0x10000);
         assert_eq!(repaid(3000 * MIB, 2000 * MIB, 1800 * MIB), 2000 * MIB);
         assert_eq!(repaid(2500 * MIB, 2000 * MIB, 2600 * MIB), 2500 * MIB);
+    }
+
+    #[test]
+    fn soft_decommit_and_veh_recommit_preserve_committed_accounting() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        install_soft_decommit_veh();
+        let pages = 8usize;
+        let len = pages * PAGE;
+        // SAFETY: test-owned reservation freed before returning.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        // SAFETY: committing two 64 KiB pages inside our reservation.
+        let c = unsafe { VirtualAlloc(base as *mut _, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!c.is_null());
+
+        let old_committed = COMMITTED.swap((2 * PAGE) as u64, Ordering::AcqRel);
+        let old_soft = SOFT_DECOMMIT_BYTES.swap(0, Ordering::AcqRel);
+        let old_wf = SOFT_WRITE_FAULTS.swap(0, Ordering::AcqRel);
+        let _ = SOFT_META.set(SoftMeta {
+            base,
+            pages,
+            meta: (0..pages).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice(),
+        });
+        let sm = SOFT_META.get().expect("SOFT_META initialized");
+        assert_eq!(sm.base, base);
+
+        // Soft-decommit 12 KiB (3 × 4 KiB slots: sub-pages 1, 2, 3) on page 0.
+        let snap_gen = sm.meta[0].load(Ordering::Acquire) & SOFT_GEN_MASK;
+        execute_soft_decommit(0, 0b1110, snap_gen);
+        assert_eq!((sm.meta[0].load(Ordering::Acquire) & SOFT_SUB_MASK) as u16, 0b1110);
+        assert_eq!(COMMITTED.load(Relaxed), (2 * PAGE - 3 * 4096) as u64);
+        assert_eq!(SOFT_DECOMMIT_BYTES.load(Relaxed), 3 * 4096);
+
+        // Write to sub-page 1 -> VEH transparently re-commits that 4 KiB page and clears bit 1.
+        let sub1 = base + 4096;
+        // SAFETY: address lies inside our reservation and is tracked by `SOFT_META`.
+        unsafe {
+            *(sub1 as *mut u32) = 0xCAFE_BABE;
+            assert_eq!(*(sub1 as *const u32), 0xCAFE_BABE);
+        }
+        assert_eq!((sm.meta[0].load(Ordering::Acquire) & SOFT_SUB_MASK) as u16, 0b1100);
+        assert_eq!(COMMITTED.load(Relaxed), (2 * PAGE - 2 * 4096) as u64);
+        assert_eq!(SOFT_WRITE_FAULTS.load(Relaxed), 1);
+
+        // Re-commit slots 2..4 via `ensure_small_slots_committed` -> restores full 2 * PAGE committed.
+        ensure_small_slots_committed(0, 2, 2);
+        assert_eq!((sm.meta[0].load(Ordering::Acquire) & SOFT_SUB_MASK) as u16, 0);
+        assert_eq!(COMMITTED.load(Relaxed), (2 * PAGE) as u64);
+
+        // Soft-decommit sub-page 4 on page 1, then verify `clear_pages_soft_on_free` reports exact 4 KiB.
+        let snap_gen1 = sm.meta[1].load(Ordering::Acquire) & SOFT_GEN_MASK;
+        execute_soft_decommit(1, 1 << 4, snap_gen1);
+        let (had_soft, already) = clear_pages_soft_on_free(1, 1);
+        assert!(had_soft);
+        assert_eq!(already, 4096);
+        assert_eq!((sm.meta[1].load(Ordering::Acquire) & SOFT_SUB_MASK) as u16, 0);
+
+        COMMITTED.store(old_committed, Ordering::Release);
+        SOFT_DECOMMIT_BYTES.store(old_soft, Ordering::Release);
+        SOFT_WRITE_FAULTS.store(old_wf, Ordering::Release);
+        // SAFETY: matching reservation from VirtualAlloc above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }

@@ -703,6 +703,7 @@ pub extern "C" fn larp_texheap_record_sync_create_heap(us: u64, bytes: u64) {
 }
 
 unsafe extern "C" {
+    fn larp_d3d12ma_set_low_vram(low_vram: i32);
     fn larp_d3d12ma_create(
         device: *mut c_void,
         adapter: *mut c_void,
@@ -1001,6 +1002,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
+            larp_d3d12ma_set_low_vram(i32::from(crate::cardmem::low_vram()));
             larp_d3d12ma_create(
                 host.device.as_raw(),
                 adapter.as_raw(),

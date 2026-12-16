@@ -71,14 +71,26 @@ static bool probe_tight_alignment(ID3D12Device* device) {
     return SUCCEEDED(hr) && feat.SupportTier >= 1;
 }
 
-// Opt-in only (`LARP_TEXHEAP_FIT=min`): BC keeps O(1) TLSF first-fit default to avoid
-// exclusive pool-mutex lock convoys measured at 35-51 ms during streaming bursts.
+// `V3-4.5` (D-OFF #8): Auto-gate `ALLOCATION_FLAG_STRATEGY_MIN_MEMORY` on
+// `cardmem::low_vram()` (`< 10 GiB` GPUs) when `LARP_TEXHEAP_FIT` is unset,
+// preserving O(1) TLSF first-fit (`ALLOCATION_FLAG_NONE`) on `>= 10 GiB` cards.
+static std::atomic<int> g_texheap_low_vram{0};
+
+extern "C" void larp_d3d12ma_set_low_vram(int low_vram) {
+    g_texheap_low_vram.store(low_vram ? 1 : 0, std::memory_order_relaxed);
+}
+
 static D3D12MA::ALLOCATION_FLAGS texheap_fit_strategy() {
-    static const D3D12MA::ALLOCATION_FLAGS flag =
-        env_eq_ci("LARP_TEXHEAP_FIT", "min", "min_memory", "min-memory")
-            ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
-            : D3D12MA::ALLOCATION_FLAG_NONE;
-    return flag;
+    static const int env_override = []() -> int {
+        if (env_eq_ci("LARP_TEXHEAP_FIT", "min", "min_memory", "min-memory")) return 1;
+        if (env_eq_ci("LARP_TEXHEAP_FIT", "0", "none", "fast", "default")) return 2;
+        return 0;
+    }();
+    if (env_override == 1) return D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+    if (env_override == 2) return D3D12MA::ALLOCATION_FLAG_NONE;
+    return g_texheap_low_vram.load(std::memory_order_relaxed)
+        ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY
+        : D3D12MA::ALLOCATION_FLAG_NONE;
 }
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}

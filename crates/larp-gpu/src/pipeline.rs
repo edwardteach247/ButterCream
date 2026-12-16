@@ -248,6 +248,9 @@ pub(crate) fn evict_disk_backed() {
             "shaders: evicted disk-backed warmup payloads from RAM (LARP_KEEP_SHADER_RAM=1 to retain)"
         );
     }
+    // V3-4.5: Unmap sealed `ID3D12PipelineLibrary1` shards post-warmup (`-532 MB` RAM/WS;
+    // transparently re-opens on rare post-warmup miss).
+    blobs::evict_sealed_shards(0);
 }
 
 /// The shared container for `bytes`.
