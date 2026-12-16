@@ -39,6 +39,17 @@ pub const GLOBAL_SAMPLER_SPACE: u32 = 2;
 /// - bit `29` ([`VIEW_STRUCTURE`]): slot holds a host ray-tracing structure;
 /// - bit `30` ([`VIEW_SIGNED`]): signed (`SINT`) typed integer buffer view;
 /// - bit `31` ([`VIEW_INTEGER`]): typed integer buffer view (`UINT`/`SINT`).
+/// Opt-in `LARP_FMF_ARCP=1` (`04-jaxe 9d68a0d7`): emits LLVM 3.7 `arcp` (`1 << 4`)
+/// on non-strict float divisions while preserving `strict_fp_insts()`.
+fn fmf_arcp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_FMF_ARCP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
@@ -1118,6 +1129,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let fast_fp = super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
+        self.m.set_allow_arcp(fmf_arcp_enabled());
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()

@@ -112,14 +112,14 @@ const SAMPLE_LEVEL: i64 = 62;
 const SAMPLE_GRAD: i64 = 63;
 const SAMPLE_CMP_LEVEL_ZERO: i64 = 65;
 const TEXTURE_LOAD: i64 = 66;
-const BUFFER_LOAD: i64 = 68;
+pub(super) const BUFFER_LOAD: i64 = 68;
 const TEXTURE_GATHER: i64 = 73;
 const TEXTURE_GATHER_CMP: i64 = 74;
-const RAW_BUFFER_LOAD: i64 = 139;
+pub(super) const RAW_BUFFER_LOAD: i64 = 139;
 pub(super) const ANNOTATE_HANDLE: i64 = 216;
 pub(super) const HANDLE_FROM_HEAP: i64 = 218;
 // the stores `LARP_LOOP_PREFETCH=2` lets a loop make (through a UAV view of the heap)
-const TEXTURE_STORE: i64 = 67;
+pub(super) const TEXTURE_STORE: i64 = 67;
 const BUFFER_STORE: i64 = 69;
 const RAW_BUFFER_STORE: i64 = 140;
 /// `annotateHandle` properties, first dword: the UAV bit.
@@ -376,7 +376,7 @@ impl Module {
     }
 
     /// Per block, the views and samplers its calls take (as a resource or a sampler).
-    fn lat_views_read(&self) -> Vec<HashSet<V>> {
+    pub(super) fn lat_views_read(&self) -> Vec<HashSet<V>> {
         let mut out = vec![HashSet::new(); self.blocks.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &i in &blk.body {
@@ -509,7 +509,7 @@ impl Module {
     }
 
     /// The block each instruction is made in (`usize::MAX`: none reached).
-    fn lat_homes(&self) -> Vec<usize> {
+    pub(super) fn lat_homes(&self) -> Vec<usize> {
         let mut home = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -540,7 +540,7 @@ impl Module {
     /// with `subst` replacing values: a pure instruction made below is copied (into `list`,
     /// ids from `base`), up to [`SLICE`] of them; `read` lets the top value be a read.
     #[allow(clippy::too_many_arguments)]
-    fn lat_copy(
+    pub(super) fn lat_copy(
         &self,
         effects: &[Effect],
         v: V,

@@ -298,6 +298,37 @@ fn f32_class_test(s: &mut Shader, block: usize, x: V, mask: u32) -> Option<V> {
     })
 }
 
+/// Opt-in `LARP_SMEM_PACK=1` (`03-gimzzy 99e4ec61`, GPL-3.0): pack contiguous,
+/// naturally-aligned read-only scalar table SRV dwords when `LARP_SMEM_VEC=0`.
+fn smem_pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SMEM_PACK").is_some_and(|v| v == "1"))
+}
+
+fn smem_pack_width(stage: HwStage, src: &Source, fixed: Option<i32>, count: u32) -> u32 {
+    let Some(base) = fixed else { return 1 };
+    if !matches!(stage, HwStage::Ms | HwStage::Cs)
+        || !matches!(src, Source::Loaded { .. })
+        || base < 0
+    {
+        return 1;
+    }
+    match count {
+        2 if base & 7 == 0 => 2,
+        4 | 8 | 16 if base & 15 == 0 => 4,
+        _ => 1,
+    }
+}
+
+/// Opt-in `LARP_SMEM_RANGE=1` (`03-gimzzy 99e4ec61`, GPL-3.0): when a direct
+/// table SRV offset is provably dword-aligned and `< 1 GiB`, fold `addr + bias`
+/// once before chunked loads (eliminating per-chunk `UMax` wrap guards even with
+/// `LARP_SMEM_VEC=1`) and pack up to 4 dwords per read.
+fn smem_range_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SMEM_RANGE").is_some_and(|v| v == "1"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -10943,77 +10974,67 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, r, sign)
     }
 
-    /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
-    /// top bit when `signed`; widths from 32 on take every bit. A signed
-    /// field that runs past bit 31 extends from bit 31, as the hardware
-    /// does: the shift is arithmetic then.
-    fn bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+    /// DXIL `dx.op.binary.i32` (`IMax=37`, `IMin=38`, `UMax=39`, `UMin=40`).
+    fn int_binary(&mut self, op: u32, a: V, b: V) -> V {
         let c = self.cur;
-        if let Some(w) = self.s.m.int_value(width) {
-            let w = w as u32;
-            if w == 0 {
+        self.s
+            .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
+    }
+
+    /// DXIL `dx.op.tertiary.i32` (`Ibfe=51`, `Ubfe=52`).
+    fn int_tertiary(&mut self, op: u32, a: V, b: V, d: V) -> V {
+        let c = self.cur;
+        self.s
+            .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b, d])
+    }
+
+    /// Vector bitfield extract (`v_bfe_u32` / `v_bfe_i32`, `37-legend 9ed968a`):
+    /// both `off` and `width` mask to 5 bits (`0..=31`), matching DXIL `Ubfe`/`Ibfe`
+    /// bit-for-bit across all inputs.
+    fn v_bfe(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        self.int_tertiary(if signed { 51 } else { 52 }, width, off, a)
+    }
+
+    /// Scalar bitfield extract (`s_bfe_u32` / `s_bfe_i32`, `37-legend 9ed968a`):
+    /// `b[4:0]` is 5-bit offset, `b[22:16]` is 7-bit width (`0..=127`). Widths
+    /// `>= 32` shift through bit 31 while widths `< 32` lower to native `Ubfe`/`Ibfe`.
+    fn s_bfe(&mut self, a: V, b: V, signed: bool) -> V {
+        let c = self.cur;
+        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        if let Some(kb) = self.s.m.int_value(b) {
+            let kb = kb as u32;
+            let off_u = kb & 31;
+            let wid_u = (kb >> 16) & 0x7F;
+            if wid_u == 0 {
                 return self.s.m.i32(0);
             }
-            if w < 32 {
-                let const_off = self.s.m.int_value(off).map(|o| (o as u32) & 31);
-                if !signed {
-                    if const_off == Some(0) {
-                        let mask = self.s.m.i32((1u32 << w) - 1);
-                        return self.s.m.bin(c, Bin::And, a, mask);
-                    }
-                    if let Some(o) = const_off
-                        && o + w >= 32
-                    {
-                        let sh = self.s.m.i32(o);
-                        return self.s.m.bin(c, Bin::LShr, a, sh);
-                    }
-                    return self.s.op(
-                        c,
-                        "tertiary.i32",
-                        Attr::ReadNone,
-                        self.s.t.i32,
-                        52,
-                        &[width, off, a],
-                    );
-                } else if const_off.is_some_and(|o| o + w <= 32) {
-                    return self.s.op(
-                        c,
-                        "tertiary.i32",
-                        Attr::ReadNone,
-                        self.s.t.i32,
-                        51,
-                        &[width, off, a],
-                    );
+            if wid_u >= 32 || off_u + wid_u >= 32 {
+                if off_u == 0 {
+                    return a;
                 }
+                let off = self.s.m.i32(off_u);
+                return self.s.m.bin(c, shift, a, off);
             }
+            if !signed && off_u == 0 {
+                let mask = self.s.m.i32((1u32 << wid_u) - 1);
+                return self.s.m.bin(c, Bin::And, a, mask);
+            }
+            let (wid, off) = (self.s.m.i32(wid_u), self.s.m.i32(off_u));
+            return self.int_tertiary(if signed { 51 } else { 52 }, wid, off, a);
         }
-        let (k31, k32, zero, one, ones) = (
+        let (k16, k31, k32, k127) = (
+            self.s.m.i32(16),
             self.s.m.i32(31),
             self.s.m.i32(32),
-            self.s.m.i32(0),
-            self.s.m.i32(1),
-            self.s.m.i32(u32::MAX),
+            self.s.m.i32(0x7F),
         );
-        let off = self.s.m.bin(c, Bin::And, off, k31);
-        let shift = if signed { Bin::AShr } else { Bin::LShr };
+        let off = self.s.m.bin(c, Bin::And, b, k31);
+        let w = self.s.m.bin(c, Bin::LShr, b, k16);
+        let w = self.s.m.bin(c, Bin::And, w, k127);
+        let full = self.s.m.cmp(c, pred::IUGE, w, k32);
         let shifted = self.s.m.bin(c, shift, a, off);
-        let full = self.s.m.cmp(c, pred::IUGE, width, k32);
-        let w = self.s.m.bin(c, Bin::And, width, k31);
-        let mask = self.s.m.bin(c, Bin::Shl, one, w);
-        let mask = self.s.m.bin(c, Bin::Sub, mask, one);
-        let mask = self.s.m.select(c, full, ones, mask);
-        let r = self.s.m.bin(c, Bin::And, shifted, mask);
-        if !signed {
-            return r;
-        }
-        // Sign-extend a field narrower than 32 bits (none for width 0).
-        let left = self.s.m.bin(c, Bin::Sub, k32, w);
-        let left = self.s.m.bin(c, Bin::And, left, k31);
-        let t = self.s.m.bin(c, Bin::Shl, r, left);
-        let t = self.s.m.bin(c, Bin::AShr, t, left);
-        let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
-        let keep = self.s.m.bin(c, Bin::Or, full, is0);
-        self.s.m.select(c, keep, r, t)
+        let extracted = self.int_tertiary(if signed { 51 } else { 52 }, w, off, a);
+        self.s.m.select(c, full, shifted, extracted)
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -12793,46 +12814,27 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    fn quad_pick(&mut self, x: V, src: V) -> V {
-        self.s.flags |= flags::WAVE_OPS;
-        let c = self.cur;
-        let three = self.s.m.i32(3);
-        let q = self.s.m.bin(c, Bin::And, src, three);
-        let mut r = x;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(
-                c,
-                "quadReadLaneAt.i32",
-                Attr::NoUnwind,
-                self.s.t.i32,
-                122,
-                &[x, kn],
-            );
-            let is = self.s.m.cmp(c, pred::EQ, q, kn);
-            r = self.s.m.select(c, is, read, r);
-        }
-        r
+    /// Whether this compute program's declared DXIL threadgroup uses SM 6.6's
+    /// 1D linear quad layout (`numthreads(X, 1, 1)` with `X >= 4 && X % 4 == 0`,
+    /// not `LANE_PAIRS`), ported from `37-legend 1914c5b` (GPL-3.0-or-later).
+    fn linear_1d_quad_compute(&self) -> bool {
+        self.s.mesh.is_none()
+            && !LANE_PAIRS.get()
+            && matches!(self.s.host_threads(), Some([x, 1, 1]) if x >= 4 && x % 4 == 0)
     }
 
-    /// A pixel program's read of `x` across its quad: the lane at quad position `p` takes `x`
-    /// of quad position `pick[p]`, the same pattern in every quad. On the console a cross-lane
-    /// read takes its source lane's value whether or not that lane is a helper lane; the
-    /// host's quad operations read helper lanes as any other, where a wave read of a helper
-    /// lane (`WaveReadLaneAt`) has no defined value. A pattern that is one lane for the
-    /// whole quad is a quad read of that lane; one that is a fixed exchange (across x,
-    /// across y, the diagonal) is that quad operation; any other takes, by this lane's
-    /// position, its own value or that of one such exchange.
-    fn quad_read(&mut self, x: V, pick: [u32; 4]) -> V {
+    /// Reads `x` across each 4-lane quad (`37-legend 1914c5b`, preserving pixel
+    /// `mark_whole_quad` and factoring half-quad patterns to a single bit test + select).
+    fn quad_read_with_pos(&mut self, x: V, pick: [u32; 4], linear_pos: bool) -> V {
+        if pick == [0, 1, 2, 3] {
+            return x;
+        }
         self.s.flags |= flags::WAVE_OPS;
         let c = self.cur;
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
-            // A synthetic DXIL split can be lane-divergent even if its
-            // original IR block executes in whole quads.
             if self.s.pixel
+                && !linear_pos
                 && self.block[self.cur_ir] == Some(c)
                 && super::shader_opt() & super::bitcode::opt::IDIOMS != 0
                 && self
@@ -12848,26 +12850,43 @@ impl<'a> Lower<'a> {
                 .s
                 .op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
         }
-        // the exchange each position reads through: 0 its own lane, 1 across x, 2 across y,
-        // 3 the diagonal
         let by: [u32; 4] = std::array::from_fn(|p| pick[p] ^ p as u32);
         let mut across = [None; 4];
         across[0] = Some(x);
         for &d in &by {
             if across[d as usize].is_none() {
                 let op = self.s.m.i8(d as u8 - 1);
-                across[d as usize] =
-                    Some(
-                        self.s
-                            .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, op]),
-                    );
+                across[d as usize] = Some(
+                    self.s
+                        .op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, op]),
+                );
             }
         }
         let read = |d: u32| across[d as usize].expect("made above");
         if by.iter().all(|&d| d == by[0]) {
             return read(by[0]);
         }
-        let pos = self.quad_position();
+        let pos = if linear_pos {
+            let lane = self.lane_index();
+            let three = self.s.m.i32(3);
+            self.s.m.bin(c, Bin::And, lane, three)
+        } else {
+            self.quad_position()
+        };
+        if by[0] == by[2] && by[1] == by[3] {
+            let one = self.s.m.i32(1);
+            let z = self.s.m.i32(0);
+            let odd = self.s.m.bin(c, Bin::And, pos, one);
+            let is = self.s.m.cmp(c, pred::NE, odd, z);
+            return self.s.m.select(c, is, read(by[1]), read(by[0]));
+        }
+        if by[0] == by[1] && by[2] == by[3] {
+            let two = self.s.m.i32(2);
+            let z = self.s.m.i32(0);
+            let hi = self.s.m.bin(c, Bin::And, pos, two);
+            let is = self.s.m.cmp(c, pred::NE, hi, z);
+            return self.s.m.select(c, is, read(by[2]), read(by[0]));
+        }
         let mut r = read(by[0]);
         for p in 1..4u32 {
             if by[p as usize] != by[0] {
@@ -12877,6 +12896,16 @@ impl<'a> Lower<'a> {
             }
         }
         r
+    }
+
+    /// A pixel program's read of `x` across its quad (see [`Self::quad_read_with_pos`]).
+    fn quad_read(&mut self, x: V, pick: [u32; 4]) -> V {
+        self.quad_read_with_pos(x, pick, false)
+    }
+
+    /// A linear 1D compute or mesh program's read of `x` across its 4-lane quad.
+    fn quad_read_linear(&mut self, x: V, pick: [u32; 4]) -> V {
+        self.quad_read_with_pos(x, pick, true)
     }
 
     /// `x`, the value of the VGPR value `v`, in lanes 0, 1 and 2 of this lane's quad (lanes
@@ -12919,6 +12948,16 @@ impl<'a> Lower<'a> {
                 }
             }
         };
+        if self.linear_1d_quad_compute() {
+            let mut r = [x; 3];
+            for (k, slot) in r.iter_mut().enumerate() {
+                let kk = self.s.m.i32(k as u32);
+                *slot = self
+                    .s
+                    .op(at, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, kk]);
+            }
+            return r;
+        }
         let lane = self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let not3 = self.s.m.i32(!3);
         let first = self.s.m.bin(at, Bin::And, lane, not3);
@@ -13220,7 +13259,8 @@ impl<'a> Lower<'a> {
                 }
                 _ => x,
             };
-            if self.s.pixel && quad {
+            let linear_quad = mesh_quad || (quad && self.linear_1d_quad_compute());
+            if (self.s.pixel && quad) || linear_quad {
                 // the quad position each position reads: the 2-bit selectors, or the
                 // and/or/xor masks on the two low bits (the others keep the quad)
                 let pick: [u32; 4] = std::array::from_fn(|p| {
@@ -13232,7 +13272,11 @@ impl<'a> Lower<'a> {
                         ((p & and) | or) ^ xor
                     }
                 });
-                let r = self.quad_read(x, pick);
+                let r = if linear_quad {
+                    self.quad_read_linear(x, pick)
+                } else {
+                    self.quad_read(x, pick)
+                };
                 let reg = dst_reg.ok_or("a swizzle result")?;
                 self.write(inst, Reg::V(reg), r, guard);
                 return Ok(());
@@ -13257,11 +13301,7 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
-                self.quad_pick(x, src)
-            } else {
-                self.read_lane(x, src)
-            };
+            let r = self.read_lane(x, src);
             let reg = dst_reg.ok_or("a swizzle result")?;
             self.write(inst, Reg::V(reg), r, guard);
             return Ok(());
@@ -14386,19 +14426,7 @@ impl<'a> Lower<'a> {
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let signed = name == "s_bfe_i32";
-                let r = if let Some(k) = self.s.m.int_value(b) {
-                    let k = k as u32;
-                    let off = self.s.m.i32(k & 31);
-                    let w = self.s.m.i32((k >> 16) & 0x7F);
-                    self.bfe(a, off, w, signed)
-                } else {
-                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                    let w = self.s.m.bin(c, Bin::And, w, k127);
-                    self.bfe(a, b, w, signed)
-                };
-                (r, None)
+                (self.s_bfe(a, b, name == "s_bfe_i32"), None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
@@ -14447,15 +14475,15 @@ impl<'a> Lower<'a> {
             }
             "s_min_u32" | "s_max_u32" | "s_min_i32" | "s_max_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
-                let p = match name {
-                    "s_min_u32" => pred::IULT,
-                    "s_max_u32" => pred::IUGT,
-                    "s_min_i32" => pred::SLT,
-                    _ => pred::SGT,
+                let (op, p) = match name {
+                    "s_min_u32" => (40, pred::IULT),
+                    "s_max_u32" => (39, pred::IUGT),
+                    "s_min_i32" => (38, pred::SLT),
+                    _ => (37, pred::SGT),
                 };
+                // SCC is 1 iff src0 won the comparison; when SCC is unused, DEAD drops `t`.
                 let t = self.s.m.cmp(c, p, a, b);
-                // SCC is 1 iff src0 won the comparison (`src0 < src1` or `src0 > src1`).
-                (self.s.m.select(c, t, a, b), Some(t))
+                (self.int_binary(op, a, b), Some(t))
             }
             "s_abs_i32" => {
                 let a = src32(self, 0)?;
@@ -14789,21 +14817,49 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let c = self.cur;
-            if super::smem_vec() && count > 1 {
+            // Opt-in `LARP_SMEM_RANGE=1` (`03-gimzzy 99e4ec61`): fold `addr + bias` once
+            // when the direct table offset is provably aligned and `< 1 GiB` (eliminating
+            // per-chunk `self.shifted` wrap guards even with `LARP_SMEM_VEC=1`).
+            let (range_active, addr, shift) = if smem_range_enabled()
+                && let Some(bias) = shift
+                && matches!(self.x.native.stage, HwStage::Ms | HwStage::Cs | HwStage::Ps)
+                && let Source::Loaded { load, .. } = src
+                && !self.x.res.waterfall.loads.contains(load)
+                && self.table_place(src).is_some()
+                && !super::by_hash::current_lowering().bounded_scalar_reads
+                && super::by_hash::opt_passes_of(super::by_hash::current_hash()).is_none()
+                && self.s.m.small_smem_offset(addr)
+            {
+                (true, self.s.m.bin(c, Bin::Add, addr, bias), None)
+            } else {
+                (false, addr, shift)
+            };
+            if (super::smem_vec() || range_active) && count > 1 {
                 let mut vals = Vec::with_capacity(count as usize);
                 self.raw_load_dwords(c, h, addr, shift, count, &mut vals);
                 for (k, x) in vals.into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
             } else {
-                for k in 0..count {
+                let width = if smem_pack_enabled()
+                    && !super::by_hash::current_lowering().bounded_scalar_reads
+                    && super::by_hash::opt_passes_of(super::by_hash::current_hash()).is_none()
+                {
+                    let fixed = (extra.is_none()
+                        && matches!(soffset, Operand::Scalar { code: NULL, .. }))
+                    .then_some(*offset);
+                    smem_pack_width(self.x.native.stage, src, fixed, count)
+                } else {
+                    1
+                };
+                for k in (0..count).step_by(width as usize) {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
                     let a = match shift {
                         Some(shift) => self.shifted(a, shift),
                         None => a,
                     };
-                    let mask = self.s.m.i8(1);
+                    let mask = self.s.m.i8((1u8 << width) - 1);
                     let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                     let r = self.s.op(
                         c,
@@ -14813,9 +14869,11 @@ impl<'a> Lower<'a> {
                         139,
                         &[h, a, u, mask, al],
                     );
-                    let x = self.s.m.extract(c, r, 0);
-                    let x = self.as_int(x);
-                    self.write(inst, Reg::S(code + k as u8), x, None);
+                    for j in 0..width {
+                        let x = self.s.m.extract(c, r, j);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
+                    }
                 }
             }
             return Ok(());
@@ -17014,15 +17072,31 @@ impl<'a> Lower<'a> {
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
-        // A pixel program's quad permutation goes through quad operations ([`Self::quad_read`]).
-        let pixel_quad: Option<[u32; 4]> = match dpp {
+        let linear_quad_compute = self.linear_1d_quad_compute();
+        // A pixel program's quad permutation goes through quad operations ([`Self::quad_read`]);
+        // 1D compute & mesh programs with linear 1D quads lower via [`Self::quad_read_linear`].
+        let quad_pattern: Option<([u32; 4], bool)> = match dpp {
             Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } if self.s.pixel => {
-                Some(std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3))
+                Some((std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3), false))
+            }
+            Dpp::Row { ctrl: ctrl @ 0..=0xFF, .. } if mesh_quad || linear_quad_compute => {
+                Some((std::array::from_fn(|p| u32::from(ctrl) >> (2 * p) & 3), true))
+            }
+            Dpp::Row { ctrl: ctrl @ 0x160..=0x163, .. } if linear_quad_compute => {
+                let n = u32::from(ctrl & 3);
+                Some((std::array::from_fn(|p| (p as u32) ^ n), true))
             }
             _ => None,
         };
-        if let (Some(pick), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) = (pixel_quad, dpp) {
-            return Ok((self.quad_read(x, pick), None));
+        if let (Some((pick, linear)), Dpp::Row { row_mask: 0xF, bank_mask: 0xF, .. }) =
+            (quad_pattern, dpp)
+        {
+            let r = if linear {
+                self.quad_read_linear(x, pick)
+            } else {
+                self.quad_read(x, pick)
+            };
+            return Ok((r, None));
         }
         let c = self.cur;
         let lane = self.lane_index();
@@ -17099,10 +17173,12 @@ impl<'a> Lower<'a> {
                 (src, inside, masks, bound_ctrl)
             }
         };
-        let mut r = if let Some(pick) = pixel_quad {
-            self.quad_read(x, pick)
-        } else if mesh_quad {
-            self.quad_pick(x, src)
+        let mut r = if let Some((pick, linear)) = quad_pattern {
+            if linear {
+                self.quad_read_linear(x, pick)
+            } else {
+                self.quad_read(x, pick)
+            }
         } else {
             self.read_lane(x, src)
         };
@@ -19332,11 +19408,7 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = match self.s.m.int_value(w) {
-                    Some(k) => self.s.m.i32((k as u32) & 31),
-                    None => m31(self, w),
-                };
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                self.v_bfe(a, off, w, name == "v_bfe_i32")
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -19404,8 +19476,8 @@ impl<'a> Lower<'a> {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name == "v_mad_i32_i24";
                 let (off, width) = (k(self, 0), k(self, 24));
-                let a = self.bfe(a, off, width, signed);
-                let b = self.bfe(b, off, width, signed);
+                let a = self.v_bfe(a, off, width, signed);
+                let b = self.v_bfe(b, off, width, signed);
                 let opcode = if signed { 48 } else { 49 };
                 self.s.op(
                     c,
@@ -19419,25 +19491,33 @@ impl<'a> Lower<'a> {
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                // Reorder constant pairs first so `FOLD` collapses them into 1-2 ops
+                // (`37-legend 9ed968a`, totally ordered integer operations).
+                let (a, b, d) = match (
+                    self.s.m.int_value(a).is_some(),
+                    self.s.m.int_value(b).is_some(),
+                    self.s.m.int_value(d).is_some(),
+                ) {
+                    (false, true, true) => (b, d, a),
+                    (true, false, true) => (a, d, b),
+                    _ => (a, b, d),
+                };
                 let signed = name.ends_with("i32");
                 let (min, max) = if signed { (38, 37) } else { (40, 39) };
-                let pick = |l: &mut Self, opcode, x, y| {
-                    l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, opcode, &[x, y])
-                };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, min, a, b);
-                        pick(self, min, t, d)
+                        let t = self.int_binary(min, a, b);
+                        self.int_binary(min, d, t)
                     }
                     "max3" => {
-                        let t = pick(self, max, a, b);
-                        pick(self, max, t, d)
+                        let t = self.int_binary(max, a, b);
+                        self.int_binary(max, d, t)
                     }
                     _ => self.integer_median_bounds(signed, [a, b, d]).unwrap_or_else(|| {
-                        let lo = pick(self, min, a, b);
-                        let hi = pick(self, max, a, b);
-                        let t = pick(self, min, hi, d);
-                        pick(self, max, lo, t)
+                        let lo = self.int_binary(min, a, b);
+                        let hi = self.int_binary(max, a, b);
+                        let t = self.int_binary(min, d, hi);
+                        self.int_binary(max, t, lo)
                     }),
                 }
             }
