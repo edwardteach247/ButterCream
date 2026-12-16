@@ -807,6 +807,155 @@ fn report() {
     );
 }
 
+/// Mask of logical processors available for critical title threads (used by
+/// `spin_floor` to measure spare-core headroom before busy-spinning).
+pub(crate) fn critical_title_mask(process_mask: usize) -> usize {
+    if let Some(bound) = bound_to() {
+        let masked = bound & process_mask;
+        if masked != 0 {
+            return masked;
+        }
+    }
+    process_mask
+}
+
+/// Maps `CreateThread` handle -> real guest engine thread entry RVA (when started
+/// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority` can
+/// preserve the audio mixer's `TIME_CRITICAL` + MMCSS `"Pro Audio"` scheduling.
+static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
+
+fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mut c_void) {
+    if thread.is_null() || parameter.is_null() {
+        return;
+    }
+    let Some(base) = crate::runtime::main_image() else {
+        return;
+    };
+    if (start as usize).wrapping_sub(base) != 0x221_5ea0 {
+        return;
+    }
+    // SAFETY: title's thread-start wrapper block `[real_fn, real_arg, handle]`.
+    let real_fn = unsafe { (parameter as *const usize).read_unaligned() };
+    let rva = real_fn.wrapping_sub(base);
+    let mut map = THREAD_ENTRY_RVA.lock().unwrap_or_else(|e| e.into_inner());
+    map.get_or_insert_with(std::collections::HashMap::new)
+        .insert(thread as usize, rva);
+}
+
+const SMALL_PROCESSOR_LIMIT: u32 = 12;
+const PRIORITY_TIME_CRITICAL: i32 = 15;
+
+/// `Some(false)` for explicit off, `Some(true)` for explicit on, `None` for auto
+/// (`usable <= 12 || hybrid`, strictly NO-OP on homogeneous `>12T` CPUs — `47-clancy-larp 31e1334`).
+fn parse_title_priority_cap(raw: Option<&str>) -> Option<bool> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => Some(false),
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        _ => None,
+    }
+}
+
+fn should_cap_title_priority(explicit: Option<bool>, usable_cpus: u32, is_hybrid: bool) -> bool {
+    explicit.unwrap_or(usable_cpus <= SMALL_PROCESSOR_LIMIT || is_hybrid)
+}
+
+fn cap_title_priority(priority: i32) -> i32 {
+    if priority > PRIORITY_ABOVE_NORMAL && priority < PRIORITY_TIME_CRITICAL {
+        PRIORITY_ABOVE_NORMAL
+    } else {
+        priority
+    }
+}
+
+fn is_hybrid_host(process_mask: usize) -> bool {
+    let Ok(cores) = classed_cores() else {
+        return false;
+    };
+    let mut seen = [false; 256];
+    let mut count = 0usize;
+    for &(class, mask) in &cores {
+        if process_mask != 0 && (mask & (process_mask as u64)) == 0 {
+            continue;
+        }
+        if !seen[class as usize] {
+            seen[class as usize] = true;
+            count += 1;
+        }
+    }
+    count > 1
+}
+
+fn title_priority_cap_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        let raw = std::env::var("LARP_TITLE_PRIORITY_CAP")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CLANCY_TITLE_PRIORITY_CAP")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        let explicit = parse_title_priority_cap(raw.as_deref());
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        let mask = if get(process, &mut allowed, &mut system) != 0 && allowed != 0 {
+            allowed
+        } else {
+            0
+        };
+        let usable = if mask != 0 {
+            mask.count_ones()
+        } else {
+            std::thread::available_parallelism().map_or(16, |n| n.get() as u32)
+        };
+        let hybrid = is_hybrid_host(mask);
+        let active = should_cap_title_priority(explicit, usable, hybrid);
+        if active {
+            tracing::info!(
+                usable,
+                hybrid,
+                "thread priority: capping title priorities above ABOVE_NORMAL (TIME_CRITICAL audio mixer untouched; LARP_TITLE_PRIORITY_CAP=0 disables)"
+            );
+        } else {
+            tracing::info!(
+                usable,
+                hybrid,
+                "thread priority: homogeneous >12T pass-through (LARP_TITLE_PRIORITY_CAP=1 forces cap)"
+            );
+        }
+        active
+    })
+}
+
+/// Intercepts the title's `SetThreadPriority`:
+/// 1. Preserves title audio mixer (`0x221_c1f0`) `TIME_CRITICAL` + registers it
+///    for MMCSS `"Pro Audio"` (skipped on Wine, W9C+-4).
+/// 2. On hybrid P+E or `<=12T` CPUs only, caps non-audio priorities above
+///    `ABOVE_NORMAL` (strictly pass-through on homogeneous `>12T` CPUs, W9E-2).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
+    use super::audio::scheduling;
+
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let rva = THREAD_ENTRY_RVA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&(thread as usize)).copied());
+    if let Some(rva) = rva
+        && let Some(policy) = scheduling::title_policy(rva, priority)
+    {
+        let result = set(thread, policy.priority);
+        scheduling::note_mixer(thread, policy, result != 0);
+        return result;
+    }
+    if title_priority_cap_active() {
+        priority = cap_title_priority(priority);
+    }
+    set(thread, priority)
+}
+
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
@@ -843,12 +992,17 @@ pub extern "system" fn CreateThread(
         thread
     };
     if bound_to().is_none() && !recordside::on() {
-        return free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        if !thread.is_null() {
+            record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
+        }
+        return thread;
     }
     let thread = free_if_not_made(create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id));
     if thread.is_null() {
         return thread;
     }
+    record_thread_entry(thread, original.0 as *const c_void, original.1 as *mut c_void);
     let class = if recordside::on() {
         let c = recordside::title_class(original.0, original.1);
         recordside::register(thread, c);
@@ -1189,6 +1343,7 @@ pub(crate) fn module() -> HleModule {
         exports: vec![
             hle_export!(SetThreadGroupAffinity),
             hle_export!(SetThreadAffinityMask),
+            hle_export!(SetThreadPriority),
             hle_export!(CreateThread),
             hle_export!(SetProcessPriorityBoost),
         ],
@@ -1287,5 +1442,31 @@ mod tests {
         assert_eq!(parse_boost(Some("report")), Boost::Report);
         assert_eq!(parse_boost(Some(" keep ")), Boost::Keep);
         assert_eq!(parse_boost(Some("bogus")), Boost::Keep);
+    }
+
+    #[test]
+    fn title_priority_cap_is_strict_noop_on_homogeneous_above_12t() {
+        use super::{
+            PRIORITY_ABOVE_NORMAL, PRIORITY_HIGHEST, PRIORITY_TIME_CRITICAL, cap_title_priority,
+            parse_title_priority_cap, should_cap_title_priority,
+        };
+        // Homogeneous >12T (e.g. 16T 7700X/9800X3D, 32T 9950X3D): auto OFF (strictly pass-through!).
+        assert!(!should_cap_title_priority(None, 16, false));
+        assert!(!should_cap_title_priority(None, 32, false));
+        // Small <=12T homogeneous (6C/12T, 8C/8T): auto ON.
+        assert!(should_cap_title_priority(None, 12, false));
+        assert!(should_cap_title_priority(None, 8, false));
+        // Hybrid P+E (e.g. 20T i7-14700K / 24T i9): auto ON.
+        assert!(should_cap_title_priority(None, 20, true));
+        assert!(should_cap_title_priority(None, 24, true));
+        // Explicit env overrides win.
+        assert!(should_cap_title_priority(parse_title_priority_cap(Some("1")), 32, false));
+        assert!(!should_cap_title_priority(parse_title_priority_cap(Some("0")), 12, true));
+        assert_eq!(parse_title_priority_cap(Some("auto")), None);
+        // Cap clamps HIGHEST (+2) -> ABOVE_NORMAL (+1), preserves TIME_CRITICAL (15) & <= ABOVE_NORMAL.
+        assert_eq!(cap_title_priority(PRIORITY_HIGHEST), PRIORITY_ABOVE_NORMAL);
+        assert_eq!(cap_title_priority(PRIORITY_ABOVE_NORMAL), PRIORITY_ABOVE_NORMAL);
+        assert_eq!(cap_title_priority(0), 0);
+        assert_eq!(cap_title_priority(PRIORITY_TIME_CRITICAL), PRIORITY_TIME_CRITICAL);
     }
 }

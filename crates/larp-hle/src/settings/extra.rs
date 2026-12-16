@@ -53,6 +53,7 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("LARP_WHEEL_SCROLL_INVERT") },
+    Start { key: "mouse_linear_look", store: Store::Controls, values: ON_OFF, first: Some("LARP_MOUSE_LINEAR_LOOK") },
     Start {
         key: "prompts",
         store: Store::Menu,
@@ -319,7 +320,9 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
+            if o.key == "mouse_linear_look" {
+                let _ = crate::modules::gameinput::mouse::set_linear_look(value == "1");
+            } else if let Err(e) = set_controls_value(o.key, value) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }

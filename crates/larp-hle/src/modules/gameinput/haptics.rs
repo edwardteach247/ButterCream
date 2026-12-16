@@ -507,6 +507,15 @@ fn gain_from_env() -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// Drops queued `PadHaptics` audio when the title's Vibration & Haptics Strength
+/// slider is moved to 0 (#17).
+pub(super) fn clear_pending() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+    set_rumble(0.0, 0.0);
+}
+
 /// The `PadHaptics` group, once the title has made it.
 ///
 /// # Safety
@@ -536,7 +545,10 @@ unsafe extern "C" fn output_step_before(regs: *mut larp_loader::callhook::Regs) 
     unsafe {
         let group = (*regs).rcx as usize;
         if pad_haptics_group(base) == Some(group) {
-            take(group);
+            let feedback = super::Feedback::current();
+            if feedback.enabled() {
+                take(group, feedback);
+            }
         }
     }
 }
@@ -545,7 +557,7 @@ unsafe extern "C" fn output_step_before(regs: *mut larp_loader::callhook::Regs) 
 ///
 /// # Safety
 /// `group` is the title's `PadHaptics` group, during its output step.
-unsafe fn take(group: usize) {
+unsafe fn take(group: usize, feedback: super::Feedback) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -573,6 +585,9 @@ unsafe fn take(group: usize) {
         let capture = Capture::current();
         let bt = super::bt_haptics::feeding();
         if capture.is_none() && !bt {
+            return;
+        }
+        if !feedback.allows() {
             return;
         }
         let left = std::slice::from_raw_parts(left, FRAME);

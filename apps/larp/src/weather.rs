@@ -11,7 +11,7 @@
 //! `LARP_WEATHER_FIX` defaults OFF (opt-in via `LARP_WEATHER_FIX=1` / `on` / `true`,
 //! citing MiniXS RC4 `#668` TDR reports); `LARP_RAIN_FIX` remains independent and ON by default.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,22 @@ struct RuntimeSeasonMap {
     b_to_a: [i16; MAX_WEATHER_TYPES],
     /// Seasonal (`arr_b`) index for `(generic_idx, subseason_rank)`, or `-1`.
     a_to_b: [[i16; MAX_SUBSEASONS]; MAX_WEATHER_TYPES],
+    /// Whether a weather type appears in any of the four seasonal schedules (`arr_a` or `arr_b`).
+    in_schedule: [bool; MAX_WEATHER_TYPES],
+    /// True once at least one seasonal `DayPattern` entry populated `in_schedule`.
+    any_populated: bool,
+}
+
+impl RuntimeSeasonMap {
+    /// Returns true when `type_idx` is a valid weather type absent from all four
+    /// normal seasonal schedules (e.g. scripted hurricane / chapter weather).
+    fn is_scripted_only_weather(&self, type_idx: i32) -> bool {
+        if !self.any_populated || type_idx < 0 {
+            return false;
+        }
+        let idx = type_idx as usize;
+        idx < MAX_WEATHER_TYPES && !self.in_schedule[idx]
+    }
 }
 
 static SEASON_MAP: OnceLock<RuntimeSeasonMap> = OnceLock::new();
@@ -65,6 +81,9 @@ static DAY0_WRAPS_FIXED: AtomicU32 = AtomicU32::new(0);
 // Game-thread state.
 static PENDING_SEASON_SYNC: AtomicBool = AtomicBool::new(true);
 static WEATHER_FIX_ON: AtomicBool = AtomicBool::new(false);
+/// Tracks a weather type whose overtime persistence was explicitly cancelled via
+/// `CLEAR_WEATHER_TYPE_PERSIST` mid-transition, or `-1` when none was cleared.
+static EXPLICIT_OVER_CLEAR: AtomicI32 = AtomicI32::new(-1);
 
 struct WatchdogState {
     last_story_rank: i32,
@@ -218,6 +237,16 @@ impl At {
         f(self.g(self.w.globals.script_mutex));
     }
 
+    unsafe fn lock_weather_mutex(&self) {
+        let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.f(self.w.calls.lock_mutex)) };
+        f(self.g(self.w.globals.weather_mutex));
+    }
+
+    unsafe fn unlock_weather_mutex(&self) {
+        let f: extern "system" fn(usize) = unsafe { std::mem::transmute(self.f(self.w.calls.unlock_mutex)) };
+        f(self.g(self.w.globals.weather_mutex));
+    }
+
     unsafe fn condition_is_active(&self, hash: u32) -> bool {
         let f: extern "system" fn(u32) -> u8 =
             unsafe { std::mem::transmute(self.f(self.w.calls.condition_is_active)) };
@@ -362,6 +391,8 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
         let mut map = RuntimeSeasonMap {
             b_to_a: [-1; MAX_WEATHER_TYPES],
             a_to_b: [[-1; MAX_SUBSEASONS]; MAX_WEATHER_TYPES],
+            in_schedule: [false; MAX_WEATHER_TYPES],
+            any_populated: false,
         };
         let g = &t.w.globals;
         let set_count = unsafe { get::<u16>(t.g(g.weather_set_count)) }.min(4);
@@ -392,6 +423,24 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
                         continue;
                     }
                     let pat = unsafe { *pats.add(pat_idx) };
+                    if !pat.arr_a.is_null() {
+                        for j in 0..usize::from(pat.count_a) {
+                            let a = unsafe { *pat.arr_a.add(j) } as usize;
+                            if a < MAX_WEATHER_TYPES {
+                                map.in_schedule[a] = true;
+                                map.any_populated = true;
+                            }
+                        }
+                    }
+                    if !pat.arr_b.is_null() {
+                        for j in 0..usize::from(pat.count_b) {
+                            let b = unsafe { *pat.arr_b.add(j) } as usize;
+                            if b < MAX_WEATHER_TYPES {
+                                map.in_schedule[b] = true;
+                                map.any_populated = true;
+                            }
+                        }
+                    }
                     if pat.arr_a.is_null() || pat.arr_b.is_null() {
                         continue;
                     }
@@ -413,6 +462,120 @@ unsafe fn ensure_season_map(t: &At) -> &'static RuntimeSeasonMap {
         }
         map
     })
+}
+
+unsafe fn is_scripted_only_weather(t: &At, type_idx: i32) -> bool {
+    if type_idx < 0 || !unsafe { weather_tables_ready(t) } {
+        return false;
+    }
+    unsafe { ensure_season_map(t) }.is_scripted_only_weather(type_idx)
+}
+
+#[inline]
+fn is_mission_or_preset_active(on_mission: u8, active_presets: u32) -> bool {
+    on_mission != 0 || active_presets > 0
+}
+
+#[inline]
+fn overtime_will_complete(over_rem_ms: f32, dur_ms: f32, dt: f32) -> bool {
+    let next_rem = over_rem_ms - 1000.0 * dt;
+    let ratio = next_rem / dur_ms;
+    let interp = if ratio < 0.0 { 1.0 } else { 1.0 - ratio.min(1.0) };
+    interp >= 1.0
+}
+
+#[inline]
+fn should_preserve_overtime_as_persist(
+    on_mission: u8,
+    active_presets: u32,
+    rel_pending: u8,
+    pers_before: u8,
+    over_type: i32,
+    is_scripted_only: bool,
+    explicitly_cleared: bool,
+) -> bool {
+    rel_pending == 0
+        && pers_before == 0
+        && over_type >= 0
+        && !explicitly_cleared
+        && (is_mission_or_preset_active(on_mission, active_presets) || is_scripted_only)
+}
+
+#[inline]
+fn should_fallback_unmapped_handoff(
+    allow_fallback: u8,
+    force: i32,
+    over: i32,
+    on_mission: u8,
+    active_presets: u32,
+    is_scripted_only: bool,
+) -> bool {
+    allow_fallback == 0
+        && force >= 0
+        && over == -1
+        && !is_mission_or_preset_active(on_mission, active_presets)
+        && !is_scripted_only
+}
+
+#[inline]
+fn should_reset_overrides_run(on_mission: u8, active_presets: u32) -> bool {
+    !is_mission_or_preset_active(on_mission, active_presets)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn should_sync_season(
+    cur_ci: u32,
+    override_type: i32,
+    on_mission: u8,
+    active_presets: u32,
+    force_type: i32,
+    frozen: u8,
+    over_type: i32,
+    script_trans_active: bool,
+) -> bool {
+    cur_ci < 4
+        && override_type < 0
+        && !is_mission_or_preset_active(on_mission, active_presets)
+        && force_type < 0
+        && frozen == 0
+        && over_type == -1
+        && !script_trans_active
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn watchdog_policy(
+    cur_ci: u32,
+    on_mission: u8,
+    active_presets: u32,
+    release_in_flight: bool,
+    script_trans_active: bool,
+    force_type: i32,
+    frozen: u8,
+    is_scripted_only_lock: bool,
+    recent_mission: bool,
+    recent_save: bool,
+) -> Option<(f32, &'static str)> {
+    let has_lock = force_type >= 0 || frozen != 0;
+    if !has_lock
+        || cur_ci >= 4
+        || is_mission_or_preset_active(on_mission, active_presets)
+        || release_in_flight
+        || script_trans_active
+    {
+        return None;
+    }
+    if is_scripted_only_lock && !recent_mission {
+        return None;
+    }
+    if recent_mission {
+        Some((POST_MISSION_GRACE_SEC, "post-mission grace elapsed"))
+    } else if recent_save {
+        Some((POST_SAVE_GRACE_SEC, "post-save grace elapsed"))
+    } else {
+        Some((FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed"))
+    }
 }
 
 /// Scans the active subseason's generic `arr_a` slots directly for `type_idx`.
@@ -570,7 +733,9 @@ extern "system" fn hook_find_weather_in_season(type_idx: i32, out_day_off: *mut 
     ok
 }
 
-/// Fix 2b: Never leave `force_type_idx` stuck when `allow_fallback == 0` fails lookup.
+/// Fix 2b: Never leave `force_type_idx` stuck when `allow_fallback == 0` fails lookup
+/// in free roam, while preserving active mission, atmosphere preset, and scripted-only
+/// (e.g. hurricane) weather transitions.
 extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
     let t = at();
     let orig: extern "system" fn(i32, u8) =
@@ -581,7 +746,10 @@ extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
         let g = &t.w.globals;
         let force = get::<i32>(t.g(g.force_type_idx));
         let over = get::<i32>(t.g(g.over_type_idx));
-        if allow_fallback == 0 && force >= 0 && over == -1 {
+        let on_mission = get::<u8>(t.g(g.on_mission_flag));
+        let active_presets = get_active_preset_count(t);
+        let scripted_only = is_scripted_only_weather(t, type_idx) || is_scripted_only_weather(t, force);
+        if should_fallback_unmapped_handoff(allow_fallback, force, over, on_mission, active_presets, scripted_only) {
             tracing::debug!("weather: unmapped handoff for type #{type_idx}, falling back to dynamic");
             orig(type_idx, 1);
             if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
@@ -592,7 +760,7 @@ extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
 }
 
 /// Fix 2c: Also clear `persist_after_over` when `CLEAR_WEATHER_TYPE_PERSIST`
-/// runs mid-overtime transition.
+/// runs mid-overtime transition, and record explicit clear for scripted-weather guard.
 extern "system" fn hook_clear_weather_persist() {
     let t = at();
     unsafe {
@@ -600,6 +768,9 @@ extern "system" fn hook_clear_weather_persist() {
         let force = get::<i32>(t.g(g.force_type_idx));
         let over = get::<i32>(t.g(g.over_type_idx));
         let pers_after = get::<u8>(t.g(g.persist_after_over));
+        if over != -1 {
+            EXPLICIT_OVER_CLEAR.store(over, Ordering::Release);
+        }
         if force < 0 && over != -1 && pers_after == 1 {
             put::<u8>(t.g(g.persist_after_over), 0);
             tracing::debug!("weather: cleared mid-overtime persist flag for type #{over}");
@@ -610,7 +781,8 @@ extern "system" fn hook_clear_weather_persist() {
     orig();
 }
 
-/// Fix 5: Implement `_RESET_WEATHER_OVERRIDES` (empty lock/unlock stub in this build).
+/// Fix 5: Implement `_RESET_WEATHER_OVERRIDES` (empty lock/unlock stub in this build),
+/// without clobbering active mission or atmosphere-preset weather.
 extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
     let t = at();
     let orig: extern "system" fn(usize) -> i64 =
@@ -621,27 +793,30 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
     }
 
     unsafe {
-        // Negative arg count at ctx+16 is a native-ID discovery query, not a script call.
         let arg_count = get::<i32>(ctx + 16);
         if arg_count < 0 {
             return ret;
         }
         t.lock_mutex();
         let g = &t.w.globals;
-        let force = get::<i32>(t.g(g.force_type_idx));
-        let over = get::<i32>(t.g(g.over_type_idx));
-        let freeze = get::<u8>(t.g(g.freeze_weather));
-        let pers_after = get::<u8>(t.g(g.persist_after_over));
-        if force >= 0 || freeze != 0 || (over != -1 && pers_after == 1) {
-            put::<u8>(t.g(g.freeze_weather), 0);
-            if over != -1 && pers_after == 1 {
-                put::<u8>(t.g(g.persist_after_over), 0);
+        let on_mission = get::<u8>(t.g(g.on_mission_flag));
+        let active_presets = get_active_preset_count(t);
+        if should_reset_overrides_run(on_mission, active_presets) {
+            let force = get::<i32>(t.g(g.force_type_idx));
+            let over = get::<i32>(t.g(g.over_type_idx));
+            let freeze = get::<u8>(t.g(g.freeze_weather));
+            let pers_after = get::<u8>(t.g(g.persist_after_over));
+            if force >= 0 || freeze != 0 || (over != -1 && pers_after == 1) {
+                put::<u8>(t.g(g.freeze_weather), 0);
+                if over != -1 && pers_after == 1 {
+                    put::<u8>(t.g(g.persist_after_over), 0);
+                }
+                hook_clear_weather_persist();
+                if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
+                    t.clear_forced_weather();
+                }
+                tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
             }
-            hook_clear_weather_persist();
-            if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                t.clear_forced_weather();
-            }
-            tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
         }
         t.unlock_mutex();
     }
@@ -712,7 +887,12 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
         let g = &t.w.globals;
         let over_before = get::<i32>(t.g(g.over_type_idx));
         if over_before == -1 {
+            EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
             return 0;
+        }
+        let saved_clear = EXPLICIT_OVER_CLEAR.load(Ordering::Acquire);
+        if saved_clear != -1 && saved_clear != over_before {
+            EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
         }
 
         // Guard against 0/0 NaN if duration <= 0 or NaN.
@@ -725,38 +905,70 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
 
         let pers_before = get::<u8>(t.g(g.persist_after_over));
         let rel_pending_before = get::<u8>(t.g(g.release_pending));
+        let dt = get::<f32>(t.g(g.frame_dt));
+        let rem_before = get::<f32>(t.g(g.over_rem_ms));
 
         if allow_complete == 0 || rel_pending_before != 1 {
+            let on_mission = get::<u8>(t.g(g.on_mission_flag));
+            let active_presets = get_active_preset_count(t);
+            let scripted_only = is_scripted_only_weather(t, over_before);
+            let explicitly_cleared = EXPLICIT_OVER_CLEAR.load(Ordering::Acquire) == over_before;
+
+            let promoted_persist = allow_complete != 0
+                && overtime_will_complete(rem_before, dur_ms, dt)
+                && should_preserve_overtime_as_persist(
+                    on_mission,
+                    active_presets,
+                    rel_pending_before,
+                    pers_before,
+                    over_before,
+                    scripted_only,
+                    explicitly_cleared,
+                );
+            if promoted_persist {
+                put::<u8>(t.g(g.persist_after_over), 1);
+            }
+
             let done = orig(allow_complete);
-            // Fix 2b (overtime completion path): if Stage 1 finished with
-            // persist_after_over == 0 and HandoffToDynamic(over_before, 0)
-            // left force_type_idx set, release smoothly now that over_type_idx is -1.
-            if done != 0
-                && allow_complete != 0
-                && rel_pending_before == 0
-                && pers_before == 0
-                && get::<i32>(t.g(g.force_type_idx)) >= 0
-                && get::<i32>(t.g(g.over_type_idx)) == -1
-            {
-                let handoff: extern "system" fn(i32, u8) =
-                    std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire));
-                handoff(over_before, 1);
-                if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                    t.clear_forced_weather();
+            if done != 0 {
+                EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
+                if promoted_persist {
+                    tracing::debug!(
+                        "weather: preserved scripted/mission overtime type #{over_before} as persistent"
+                    );
                 }
-                tracing::debug!("weather: released unmapped overtime handoff for type #{over_before}");
+            } else if promoted_persist {
+                put::<u8>(t.g(g.persist_after_over), 0);
+            }
+
+            if done != 0 && !promoted_persist && allow_complete != 0 && rel_pending_before == 0 && pers_before == 0 {
+                let force_after = get::<i32>(t.g(g.force_type_idx));
+                let over_after = get::<i32>(t.g(g.over_type_idx));
+                let scripted_after = scripted_only || is_scripted_only_weather(t, force_after);
+                if should_fallback_unmapped_handoff(
+                    0,
+                    force_after,
+                    over_after,
+                    on_mission,
+                    active_presets,
+                    scripted_after,
+                ) {
+                    let handoff: extern "system" fn(i32, u8) =
+                        std::mem::transmute(ORIG_HANDOFF_TO_DYNAMIC.load(Ordering::Acquire));
+                    handoff(over_before, 1);
+                    if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
+                        t.clear_forced_weather();
+                    }
+                    tracing::debug!("weather: released unmapped overtime handoff for type #{over_before}");
+                }
             }
             return done;
         }
 
-        let dt = get::<f32>(t.g(g.frame_dt));
-        let next_rem = get::<f32>(t.g(g.over_rem_ms)) - 1000.0 * dt;
-        // Match the title's exact completion threshold (`1.0 - min(1.0, next_rem / dur_ms) >= 1.0`).
-        if (1.0f32 - (next_rem / dur_ms).min(1.0f32)) < 1.0f32 {
+        if !overtime_will_complete(rem_before, dur_ms, dt) {
             return orig(allow_complete);
         }
 
-        // Let the title finish Stage 1 cleanly without running its mismatched Stage-2 block.
         let rel_dur = get::<f32>(t.g(g.release_dur));
         put::<u8>(t.g(g.release_pending), 0);
         let done = orig(allow_complete);
@@ -764,6 +976,7 @@ extern "system" fn hook_update_overtime(allow_complete: u8) -> u8 {
             put::<u8>(t.g(g.release_pending), 1);
             return 0;
         }
+        EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
 
         let cur_clock = get::<DateTime>(t.g(g.clock));
         if !clock_is_valid(&cur_clock) {
@@ -854,6 +1067,7 @@ extern "system" fn hook_weather_clock_load(save_buf: usize) -> u64 {
         unsafe { std::mem::transmute(ORIG_WEATHER_CLOCK_LOAD.load(Ordering::Acquire)) };
     let ret = orig(save_buf);
     PENDING_SEASON_SYNC.store(true, Ordering::Release);
+    EXPLICIT_OVER_CLEAR.store(-1, Ordering::Release);
     RAIN_RECHECK.store(true, Ordering::Release);
     if let Ok(mut wd) = watchdog().lock() {
         wd.lock_accum_sec = 0.0;
@@ -907,9 +1121,9 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
         let cur_ci = get::<u32>(t.g(g.active_cycle_idx));
         let cur_si = get::<u32>(t.g(g.active_season_idx));
 
-        t.lock_mutex();
+        t.lock_weather_mutex();
         t.set_weather_cycle_season(set.hash, cyc.hash);
-        t.unlock_mutex();
+        t.unlock_weather_mutex();
         tracing::info!(
             "weather: synced season ({cur_ci}, {cur_si}) -> ({dst_ci}, {dst_si}) (DOY {})",
             cyc.day_of_year
@@ -979,12 +1193,14 @@ extern "system" fn hook_update_dynamic() {
         let pers_after = get::<u8>(t.g(g.persist_after_over));
         let rel_pending = get::<u8>(t.g(g.release_pending));
         let frozen = get::<u8>(t.g(g.freeze_weather));
+        let override_type = get::<i32>(t.g(g.override_type_idx));
         let script_prev = get::<i32>(t.g(g.script_trans_prev));
         let script_next = get::<i32>(t.g(g.script_trans_next));
         let cur_ci = get::<u32>(t.g(g.active_cycle_idx));
         let cur_si = get::<u32>(t.g(g.active_season_idx));
         let cur_rank = (cur_ci * 2 + cur_si) as i32;
         let story_min_rank = query_story_min_rank(t);
+        let is_scripted_only_lock = force_type >= 0 && is_scripted_only_weather(t, force_type);
 
         let release_in_flight = rel_pending != 0 || (over_type != -1 && pers_after == 0);
         let script_trans_active = script_prev != -1 && script_next != -1;
@@ -1025,45 +1241,50 @@ extern "system" fn hook_update_dynamic() {
                 wd.last_story_rank = story_min_rank;
             }
 
-            // Fix 6: Monotonic season reconciliation (never demotes subseasons).
+            // Fix 6: Monotonic season reconciliation (never demotes subseasons and never
+            // overrides special non-seasonal cycle sets or explicit weather overrides).
             if PENDING_SEASON_SYNC.load(Ordering::Acquire) {
-                if story_min_rank <= cur_rank {
+                if cur_ci < 4 && story_min_rank <= cur_rank {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
-                } else if on_mission == 0
-                    && active_presets == 0
-                    && force_type < 0
-                    && frozen == 0
-                    && over_type == -1
-                    && !script_trans_active
-                {
+                } else if should_sync_season(
+                    cur_ci,
+                    override_type,
+                    on_mission,
+                    active_presets,
+                    force_type,
+                    frozen,
+                    over_type,
+                    script_trans_active,
+                ) {
                     PENDING_SEASON_SYNC.store(false, Ordering::Release);
                     sync_target = Some(story_min_rank);
                 }
             }
 
-            // Fix 7: Free-roam orphaned-lock / freeze watchdog.
-            let has_lock = force_type >= 0 || frozen != 0;
-            let in_freeroam =
-                on_mission == 0 && active_presets == 0 && !release_in_flight && !script_trans_active;
-            if has_lock && in_freeroam {
+            // Fix 7: Free-roam orphaned-lock / freeze watchdog (guards scripted-only weather).
+            let recent_mission = wd
+                .mission_ended_at
+                .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
+            let recent_save = wd
+                .last_save_at
+                .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
+            if let Some((target_sec, why)) = watchdog_policy(
+                cur_ci,
+                on_mission,
+                active_presets,
+                release_in_flight,
+                script_trans_active,
+                force_type,
+                frozen,
+                is_scripted_only_lock,
+                recent_mission,
+                recent_save,
+            ) {
                 if force_type != wd.tracked_lock_type || frozen != wd.tracked_frozen {
                     wd.tracked_lock_type = force_type;
                     wd.tracked_frozen = frozen;
                     wd.lock_accum_sec = 0.0;
                 }
-                let recent_mission = wd
-                    .mission_ended_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                let recent_save = wd
-                    .last_save_at
-                    .is_some_and(|t0| now.saturating_duration_since(t0) < RECENT_WINDOW);
-                let (target_sec, why) = if recent_mission {
-                    (POST_MISSION_GRACE_SEC, "post-mission grace elapsed")
-                } else if recent_save {
-                    (POST_SAVE_GRACE_SEC, "post-save grace elapsed")
-                } else {
-                    (FREEROAM_TIMEOUT_SEC, "free-roam timeout elapsed")
-                };
                 if clock_running {
                     wd.lock_accum_sec += elapsed_sec;
                     if wd.lock_accum_sec >= target_sec {

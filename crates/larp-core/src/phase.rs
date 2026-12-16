@@ -7,14 +7,44 @@
 //! Submit (`Host::submit` + `copy_send`), and `Present` relative to the
 //! previous `PresentEnd` (`t = 0.00 ms`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static TRACK_RUN_PHASES: AtomicBool = AtomicBool::new(false);
+static RUN_PHASES_DEPTH: AtomicU32 = AtomicU32::new(0);
+
+struct LocalPhaseDepth(Cell<u32>);
+impl Drop for LocalPhaseDepth {
+    fn drop(&mut self) {
+        if self.0.get() > 0 {
+            self.0.set(0);
+            let _ = RUN_PHASES_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
+                Some(d.saturating_sub(1))
+            });
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_RUN_PHASES_DEPTH: LocalPhaseDepth = const { LocalPhaseDepth(Cell::new(0)) };
+}
+
+/// Enables lightweight process-wide `in_run_phases()` tracking independently of `LARP_PHASE_LOG`.
+pub fn enable_run_phases_tracking() {
+    TRACK_RUN_PHASES.store(true, Ordering::Relaxed);
+}
+
+/// Returns `true` while any thread is inside `run_phases` (the render half).
+#[inline]
+pub fn in_run_phases() -> bool {
+    RUN_PHASES_DEPTH.load(Ordering::Acquire) != 0
+}
 static GANTT_ARMED: AtomicBool = AtomicBool::new(false);
 static T0: OnceLock<Instant> = OnceLock::new();
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -194,6 +224,20 @@ pub fn frame_posted() {
 }
 
 pub fn run_phases_enter() {
+    crate::flight::note_phases_begin();
+    let became_active = TRACK_RUN_PHASES.load(Ordering::Relaxed)
+        && LOCAL_RUN_PHASES_DEPTH.with(|d| {
+            let cur = d.0.get();
+            if let Some(next) = cur.checked_add(1) {
+                d.0.set(next);
+                cur == 0
+            } else {
+                false
+            }
+        });
+    if became_active {
+        RUN_PHASES_DEPTH.fetch_add(1, Ordering::Release);
+    }
     if !enabled() {
         return;
     }
@@ -205,6 +249,22 @@ pub fn run_phases_enter() {
 }
 
 pub fn run_phases_exit() {
+    let became_inactive = TRACK_RUN_PHASES.load(Ordering::Relaxed)
+        && LOCAL_RUN_PHASES_DEPTH.with(|d| {
+            let cur = d.0.get();
+            if cur > 0 {
+                let next = cur - 1;
+                d.0.set(next);
+                next == 0
+            } else {
+                false
+            }
+        });
+    if became_inactive {
+        let _ = RUN_PHASES_DEPTH.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
+            Some(d.saturating_sub(1))
+        });
+    }
     if !enabled() {
         return;
     }

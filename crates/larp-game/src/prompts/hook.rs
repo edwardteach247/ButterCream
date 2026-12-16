@@ -60,6 +60,43 @@ const UPDATE_BUNDLE_REBUILD: u32 = 0x0200_0000;
 /// Number of consecutive `EntryChanges` frames swept after a live style change
 /// so even animating/fading icons cloned mid-frame in the UI snapshot are caught.
 const LIVE_SWEEP_FRAMES: u8 = 3;
+/// Minimum stable hold time and minimum interval between live Scaleform icon
+/// swaps so dual-input tools (e.g. wired DualSense + DS4Windows virtual Xbox)
+/// cannot thrash icon rebuilds every frame and crash Scaleform (`12-funk-larp 793f3d41`).
+const SWAP_DEBOUNCE_MS: u64 = 200;
+const SWAP_COOLDOWN_MS: u64 = 500;
+static APPLIED_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+static LAST_SWAP_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+static PENDING_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn allow_live_swap(applied: u8, want: u8, now_ms: u64) -> bool {
+    if applied == want {
+        PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+        return true;
+    }
+    // First swap at startup applies immediately without delay.
+    if applied == u8::MAX {
+        LAST_SWAP_MS.store(now_ms, Ordering::Relaxed);
+        PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+        return true;
+    }
+    if PENDING_STYLE.load(Ordering::Relaxed) != want {
+        PENDING_STYLE.store(want, Ordering::Relaxed);
+        PENDING_SINCE_MS.store(now_ms, Ordering::Relaxed);
+        return false;
+    }
+    let since = PENDING_SINCE_MS.load(Ordering::Relaxed);
+    let last = LAST_SWAP_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(since) < SWAP_DEBOUNCE_MS
+        || now_ms.saturating_sub(last) < SWAP_COOLDOWN_MS
+    {
+        return false;
+    }
+    LAST_SWAP_MS.store(now_ms, Ordering::Relaxed);
+    PENDING_STYLE.store(u8::MAX, Ordering::Relaxed);
+    true
+}
 /// Hard recursion cap when walking Scaleform's `TreeCacheNode` hierarchy.
 const MAX_TREE_DEPTH: usize = 128;
 
@@ -1242,11 +1279,17 @@ unsafe fn sweep_live_icons(rt: &LiveRuntime, notify: *mut c_void, from_frame_hoo
     }
     let _guard = SweepGuard;
 
+    let target = active_style();
+    let applied = APPLIED_STYLE.load(Ordering::Acquire);
+    if !allow_live_swap(applied, target as u8, sweep_clock_ms()) {
+        // Keep a pending sweep queued so the debounced style applies once stable.
+        return;
+    }
+    APPLIED_STYLE.store(target as u8, Ordering::Release);
+
     let _ = PENDING_SWEEPS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
         (n > 0).then_some(n - 1)
     });
-
-    let target = active_style();
     let (groups, provider_to_group) = {
         let reg = live_registry();
         if reg.groups.is_empty() {

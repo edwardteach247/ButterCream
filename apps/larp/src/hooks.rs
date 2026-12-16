@@ -7,6 +7,161 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+static SYSDEP_FUTEX_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const SYSDEP_WAIT_TIMEOUT_MS: u32 = 50;
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const std::ffi::c_void,
+        compare_address: *const std::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_JOB_FUTEX").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
+/// `WakeByAddressSingle` on `[slot + 0x10]` using Dekker-fenced exact wake.
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !job_futex_enabled() || !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
+        let orig: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        orig(pool, count);
+        return;
+    }
+    // SAFETY: `pool` is the engine's `SysDependency` worker pool struct.
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if crate::thread_policy::exact_wake_enabled()
+            && crate::thread_policy::wake_exact(
+                n,
+                count,
+                |i| &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32),
+                |i| WakeByAddressSingle((slots + i * 0x40 + 0x10) as *const std::ffi::c_void),
+            )
+            .is_some()
+        {
+            return;
+        }
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            count -= awake.load(Ordering::Acquire) as i32;
+        }
+        if count <= 0 {
+            return;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
+/// in `SysDependency` worker sleep with phase-aware spin + linked-pool recheck + `WaitOnAddress`.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    if !job_futex_enabled() {
+        let base = SYSDEP_BASE.load(Ordering::Relaxed);
+        unsafe {
+            let ev = ((slot + 0x18) as *const usize).read();
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
+            wait_fn(ev);
+        }
+        return;
+    }
+    unsafe {
+        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
+        for _ in 0..crate::thread_policy::sysdep_spin_iters() {
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        if crate::thread_policy::linked_recheck_enabled()
+            && crate::thread_policy::linked_job_waiting(slot)
+        {
+            awake.store(1, Ordering::SeqCst);
+            crate::thread_policy::note_linked_recheck_hit();
+            return;
+        }
+        let zero: u32 = 0;
+        let _ = WaitOnAddress(
+            (awake as *const std::sync::atomic::AtomicU32).cast(),
+            (&zero as *const u32).cast(),
+            4,
+            SYSDEP_WAIT_TIMEOUT_MS,
+        );
+    }
+}
+
+/// Installs the `SysDependency` `WaitOnAddress` futex + Dekker exact wake + linked-pool
+/// recheck on retail build 1.0.2.1 (`LARP_JOB_FUTEX=0` disables).
+/// Must be called AFTER `joinwake::install` (which verifies `0x4da4240` bytes first).
+pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
+    if larp_game::hooks::hooks(blake3_hex).is_none() || !job_futex_enabled() {
+        return;
+    }
+    SYSDEP_BASE.store(base, Ordering::Release);
+    const WAKE_ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85,
+        0xF6,
+    ];
+    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    // SAFETY: exact 1.0.2.1 prologue/call bytes verified before patching; no title threads run yet.
+    unsafe {
+        if let Err(e) = larp_loader::detour(
+            base + 0x4DA_4240,
+            WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!("SysDependency futex: wake detour not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_stub(base + 0x221_C3B9, WAIT_OLD, &stub) {
+            tracing::warn!("SysDependency futex: wait stub not placed: {e}");
+            return;
+        }
+    }
+    SYSDEP_FUTEX_READY.store(true, Ordering::Release);
+    tracing::info!("SysDependency futex: installed (WaitOnAddress + exact_wake + linked_recheck)");
+}
 #[cfg(feature = "diagnostics")]
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
@@ -778,13 +933,14 @@ unsafe extern "system" fn slot_ensure_locked(this: usize, size: u32, slot: usize
     let object = ALLOCATOR_LOCK_OBJECT.load(Ordering::Relaxed);
     range_geometry_once();
     // SAFETY: the allocator's own object and entry points, and the body as it
-    // was with its own arguments.
-    unsafe {
+    // was with its own arguments. Also holds `vehlock` (re-entrant SRWLOCK) so
+    // `sub_140BC0380` and `vehfree`'s alloc/free detours never interleave.
+    crate::vehlock::held(|| unsafe {
         lock(object);
         let out = original(this, size, slot);
         unlock(object);
         out
-    }
+    })
 }
 
 /// Wraps the title's 16-bit range allocator's slot ensure in the allocator's

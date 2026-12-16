@@ -17,11 +17,13 @@
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use crate::modules::gameinput::mouse;
+
+pub(crate) mod linearlook;
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -146,12 +148,55 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
-/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
-pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+/// Result of probing the title's pause/shop HUD state (`#6718`, `02-larpcity 0fea2354`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HudMenuState {
+    /// Title HUD probe is not available (another build or uninitialized base):
+    /// do not suppress vehicle overrides.
+    Unavailable = 0,
+    /// HUD table resolved and no pause/shop menu is open.
+    Closed = 1,
+    /// Frontend/pause flag or `pause_menu` / `shop_menu` component is visible.
+    Open = 2,
+    /// HUD probe is active on build 1.0.2.1, but the local player pointer is
+    /// null or `hud_table()` could not resolve: fail closed for vehicle overrides.
+    Unknown = 3,
+}
+
+impl HudMenuState {
+    /// Whether vehicle keyboard overrides (`driving` / `flying`) must yield.
+    pub fn blocks_vehicle_overrides(self) -> bool {
+        matches!(self, Self::Open | Self::Unknown)
+    }
+}
+
+/// Refreshes the cached HUD state `(radial_wheel, hud_menu)` from the 8 ms input poll thread.
+pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
+    let (wheel, hud_menu) = query_hud_state();
+    RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    static LAST_HUD_MENU: AtomicU8 = AtomicU8::new(u8::MAX);
+    note_hud_menu(&LAST_HUD_MENU, hud_menu);
+    (wheel, hud_menu)
+}
+
+fn note_hud_menu(last: &AtomicU8, state: HudMenuState) -> bool {
+    let changed = last.swap(state as u8, Ordering::Relaxed) != state as u8;
+    if changed {
+        tracing::info!(
+            ?state,
+            vehicle_keys_yield = state.blocks_vehicle_overrides(),
+            "vehicle controls: pause / shop menu state changed"
+        );
+    }
+    changed
+}
+
+/// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
+#[allow(dead_code)]
+pub fn refresh_radial_wheel_cache() -> bool {
+    refresh_hud_state_cache().0
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -395,33 +440,65 @@ pub fn is_paused_or_frontend() -> bool {
     false
 }
 
+/// Classifies `(radial_wheel_active, HudMenuState)` from probe inputs.
+fn resolve_hud_state(
+    hook_active: bool,
+    pause_flag: bool,
+    has_local_player: bool,
+    table_result: Option<(bool, bool)>,
+) -> (bool, HudMenuState) {
+    if !hook_active {
+        return (false, HudMenuState::Unavailable);
+    }
+    if pause_flag {
+        return (false, HudMenuState::Open);
+    }
+    if !has_local_player {
+        return (false, HudMenuState::Unknown);
+    }
+    match table_result {
+        Some((_, true)) => (false, HudMenuState::Open),
+        Some((wheel, false)) => (wheel, HudMenuState::Closed),
+        None => (false, HudMenuState::Unknown),
+    }
+}
+
+/// Queries `(radial_wheel_active, hud_menu_state)` from the title's HUD flags and table.
+fn query_hud_state() -> (bool, HudMenuState) {
+    let base = {
+        let p = PAUSE_BASE.load(Ordering::Acquire);
+        if p != 0 { p } else { BASE.load(Ordering::Acquire) }
+    };
+    if base == 0 {
+        return resolve_hud_state(false, false, false, None);
+    }
+    // SAFETY: `PAUSE_BASE`/`BASE` is set only for build 1.0.2.1; RVAs lie in `.data`.
+    unsafe {
+        let pause_flag = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0;
+        if pause_flag {
+            return resolve_hud_state(true, true, false, None);
+        }
+        let has_local_player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0;
+        if !has_local_player {
+            return resolve_hud_state(true, false, false, None);
+        }
+        let table_result = hud_table(base).map(|(entries, count)| {
+            let menu_or_shop = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+            let wheel = !menu_or_shop && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            (wheel, menu_or_shop)
+        });
+        resolve_hud_state(true, false, true, table_result)
+    }
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return false;
-    }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
-    unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
-            return false;
-        }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
-        }
-    }
-    false
+    query_hud_state().0
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
@@ -441,6 +518,19 @@ pub unsafe fn install(base: usize) {
         return;
     }
     PAUSE_BASE.store(base, Ordering::Release);
+    // Read PE SizeOfImage from DOS/NT headers at `base` so `linearlook::install` can bounds-check.
+    let img_size = unsafe {
+        let e_lfanew = ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        if e_lfanew < 0x1000 {
+            ((base + e_lfanew + 0x50) as *const u32).read_unaligned() as usize
+        } else {
+            0x0B00_0000
+        }
+    };
+    // PC linear mouse look (removes console stick turn-speed ramp when mouse/KB is active,
+    // `09-darner d1800bef` / `4bfd5327`, `LARP_MOUSE_LINEAR_LOOK=0` disables).
+    // SAFETY: mapped build 1.0.2.1 image; no title thread runs yet.
+    unsafe { linearlook::install(base, img_size) };
     if !*WANTED {
         return;
     }
