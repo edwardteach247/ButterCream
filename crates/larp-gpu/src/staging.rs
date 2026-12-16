@@ -501,7 +501,12 @@ impl PinnedStaging {
     /// Attempts to cut `len` bytes (`align`-aligned) from the persistent ring,
     /// lazily creating the backing upload buffer once. Returns `None` if `len`
     /// exceeds half the ring capacity or the ring is momentarily full.
-    pub(crate) fn try_cut(&mut self, len: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8, u64)> {
+    ///
+    /// Tickets returned by `try_cut_raii` are NEVER reclaimed on graphics
+    /// `host::finished()` — they remain pinned until explicitly released via
+    /// [`Self::release_ticket`] / [`Self::release_range`] (typically from an RAII
+    /// guard dropped strictly after the owning copy queue's fence completes!).
+    pub(crate) fn try_cut_raii(&mut self, len: u64, align: u64) -> Option<(ID3D12Resource, u64, *mut u8, u64)> {
         if len > self.ring.cap / 2 {
             return None;
         }
@@ -512,25 +517,33 @@ impl PinnedStaging {
             crate::host::name(&buffer, || label.into());
             self.buffer = Some((buffer, data));
         }
-        self.ring.reclaim(crate::host::finished());
+        self.ring.reclaim(0);
         let (off, ticket) = self.ring.alloc(len, align)?;
         let (buf, base) = self.buffer.as_ref()?;
         // SAFETY: `off + len <= self.ring.cap`.
         Some((buf.clone(), off, unsafe { base.add(off as usize) }, ticket))
     }
 
-    /// Marks `ticket` as sent in `submission` (`0` = cancelled) and reclaims retired cuts.
-    pub(crate) fn mark_ticket(&mut self, ticket: u64, submission: u64) {
-        self.ring.mark_ticket(ticket, submission);
-        self.ring.reclaim(crate::host::finished());
+    /// Marks `ticket` as released (`0`) and reclaims any completed head slices.
+    pub(crate) fn release_ticket(&mut self, ticket: u64) {
+        self.ring.mark_ticket(ticket, 0);
+        self.ring.reclaim(0);
     }
 
-    /// Batch-marks a slice of tickets as sent in `submission` and reclaims retired cuts.
-    pub(crate) fn mark_tickets(&mut self, tickets: &[u64], submission: u64) {
-        for &t in tickets {
-            self.ring.mark_ticket(t, submission);
+    /// Marks inclusive range `[first, last]` of tickets as released (`0`) and reclaims head slices.
+    pub(crate) fn release_range(&mut self, first: u64, last: u64) {
+        for t in first..=last {
+            self.ring.mark_ticket(t, 0);
         }
-        self.ring.reclaim(crate::host::finished());
+        self.ring.reclaim(0);
+    }
+
+    /// Batch-marks a slice of tickets as released (`0`) and reclaims head slices.
+    pub(crate) fn release_tickets(&mut self, tickets: &[u64]) {
+        for &t in tickets {
+            self.ring.mark_ticket(t, 0);
+        }
+        self.ring.reclaim(0);
     }
 }
 

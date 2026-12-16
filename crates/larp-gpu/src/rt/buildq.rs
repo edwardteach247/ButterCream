@@ -369,6 +369,10 @@ pub(crate) struct Pending {
     /// Deferred submission-time callbacks (e.g. `shown_built` `Remake` retirements)
     /// queued by `larp-rt-record` and executed inside `launch()` right before `queue_execute`.
     on_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Deferred post-launch callbacks (e.g. `rt::cache` `sent = true` publication)
+    /// executed inside `launch()` ONLY AFTER `queue_execute`, `q.last_blas_fence`, and
+    /// `q.signaled` have all published so any cache hit is strictly GPU-ordered behind `p`.
+    after_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
     /// by the compute `HostList` can inspect completion without creating a reference cycle.
@@ -393,9 +397,26 @@ impl Pending {
         self.on_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
     }
 
+    pub(super) fn defer_after_launch(&self, f: impl FnOnce() + Send + 'static) {
+        self.after_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
+    }
+
     fn run_on_launch(&self) {
         let callbacks = {
             let mut guard = self.on_launch.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        for cb in callbacks {
+            cb();
+        }
+    }
+
+    fn run_after_launch(&self) {
+        let callbacks = {
+            let mut guard = self.after_launch.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_empty() {
                 return;
             }
@@ -590,6 +611,7 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         launched: AtomicBool::new(false),
         record_seq: AtomicU64::new(0),
         on_launch: Mutex::new(Vec::new()),
+        after_launch: Mutex::new(Vec::new()),
         fence: Arc::new(AtomicU64::new(0)),
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
         abandoned: Arc::new(AtomicBool::new(false)),
@@ -802,6 +824,7 @@ fn launch(
     p.fence.store(sig, Ordering::Release);
     q.signaled.store(sig, Ordering::Release);
     drop(value);
+    p.run_after_launch();
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((sig, sending, IdleList(list)));
     RUNNING_COUNT.fetch_add(1, Ordering::Release);

@@ -12,9 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-
-use super::{Lease, PostBuild, Range, Span};
+use super::{Lease, PostBuild, Range};
 use crate::host::FastMap;
 
 pub(crate) const OFF: u8 = 0;
@@ -323,30 +321,14 @@ struct Entry {
     kept: Option<Kept>,
 }
 
-/// Clean-room backing storage for a cached immutable BLAS: either a slab lease
-/// (`rehydrated()`) or a placed block resource + optional sparse span (`built()`).
-#[derive(Clone)]
-pub(super) enum Backing {
-    Lease(Arc<Lease>),
-    Placed {
-        resource: ID3D12Resource,
-        gpu: u64,
-        size: u64,
-        span: Option<Arc<Span>>,
-    },
-}
-
-impl Backing {
-    fn bytes(&self) -> u64 {
-        match self {
-            Backing::Lease(l) => l.len,
-            Backing::Placed { size, .. } => *size,
-        }
-    }
-}
-
+/// Layer-owned slab backing for a cached immutable BLAS.
+///
+/// Only layer-owned `Lease` allocations may enter `CACHE`: title-arena placed
+/// blocks (`Structure::lease.is_none()`) are owned by the title's BVH arena
+/// allocator and can be freed & overwritten at any time while another cached
+/// alias is still live in a TLAS (causing infinite BVH traversal -> `0x887A0006`).
 struct Kept {
-    backing: Backing,
+    lease: Arc<Lease>,
     range: Option<Arc<Range>>,
     compacted: Option<(Arc<PostBuild>, u32)>,
     compactable: bool,
@@ -450,7 +432,7 @@ fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
 }
 
 pub(super) struct Hit {
-    pub(super) backing: Backing,
+    pub(super) lease: Arc<Lease>,
     pub(super) range: Option<Arc<Range>>,
     pub(super) compacted: Option<(Arc<PostBuild>, u32)>,
     pub(super) compactable: bool,
@@ -482,7 +464,7 @@ pub(super) fn look(keyed: &Keyed) -> Option<Hit> {
         }
         let hit = match &e.kept {
             Some(k) if k.sent.load(Ordering::Acquire) => Some(Hit {
-                backing: k.backing.clone(),
+                lease: k.lease.clone(),
                 range: k.range.clone(),
                 compacted: k.compacted.clone(),
                 compactable: k.compactable,
@@ -527,19 +509,12 @@ pub(super) fn built_with_sent(
         let Some(s) = m.as_ref().and_then(|m| m.get(&dest)).filter(|s| !s.top && !s.updatable) else {
             return false;
         };
-        let backing = if let Some(lease) = s.lease.clone() {
-            lease.cached.store(true, Ordering::Relaxed);
-            Backing::Lease(lease)
-        } else {
-            Backing::Placed {
-                resource: s.resource.clone(),
-                gpu: s.gpu,
-                size: s.size,
-                span: s.span.clone(),
-            }
+        let Some(lease) = s.lease.clone() else {
+            return false;
         };
+        lease.cached.store(true, Ordering::Relaxed);
         Some(Kept {
-            backing,
+            lease,
             range: s.range.as_ref().map(super::RangeOwner::arc),
             compacted: s.compacted.clone(),
             compactable: s.compactable,
@@ -549,7 +524,7 @@ pub(super) fn built_with_sent(
         None
     };
     let has_kept = kept.is_some();
-    let bytes = kept.as_ref().map_or(result_bytes, |k| k.backing.bytes() + k.range.as_ref().map_or(0, |r| r.len));
+    let bytes = kept.as_ref().map_or(result_bytes, |k| k.lease.len + k.range.as_ref().map_or(0, |r| r.len));
     let gone = with(|c| {
         add(K_KEPT, 1);
         c.insert_entry(

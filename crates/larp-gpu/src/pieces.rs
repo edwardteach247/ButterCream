@@ -374,6 +374,73 @@ static UPLOAD_BUF: Mutex<Option<Upload>> = Mutex::new(None);
 static UPLOAD_RING: Mutex<crate::staging::PinnedStaging> =
     Mutex::new(crate::staging::PinnedStaging::new(UPLOAD * 2, "the pieces' pinned upload ring"));
 
+/// Compact RAII ownership of one or more `UPLOAD_RING` tickets held on a
+/// `host::CopyUp` until the owning copy queue's fence (`copy_fence` or
+/// `stream_copy_fence`) actually completes (or the copy is cancelled).
+/// NEVER tied to graphics `host::finished()`, preventing async copy-queue
+/// use-after-overwrite (`DXGI_ERROR_DEVICE_HUNG`).
+pub(crate) struct RingHold {
+    tickets: RingTickets,
+}
+
+enum RingTickets {
+    Empty,
+    One(u64),
+    Range(u64, u64),
+    Many(Vec<u64>),
+}
+
+impl RingHold {
+    fn one(ticket: u64) -> Self {
+        Self { tickets: RingTickets::One(ticket) }
+    }
+
+    fn merge(&mut self, other: &mut Self) {
+        let rhs = std::mem::replace(&mut other.tickets, RingTickets::Empty);
+        let lhs = std::mem::replace(&mut self.tickets, RingTickets::Empty);
+        self.tickets = match (lhs, rhs) {
+            (RingTickets::Empty, r) => r,
+            (l, RingTickets::Empty) => l,
+            (RingTickets::One(a), RingTickets::One(b)) if b == a + 1 => RingTickets::Range(a, b),
+            (RingTickets::Range(a, b), RingTickets::One(c)) if c == b + 1 => RingTickets::Range(a, c),
+            (RingTickets::One(a), RingTickets::Range(b, c)) if b == a + 1 => RingTickets::Range(a, c),
+            (RingTickets::Range(a, b), RingTickets::Range(c, d)) if c == b + 1 => RingTickets::Range(a, d),
+            (l, r) => {
+                let mut v = match l {
+                    RingTickets::Empty => Vec::new(),
+                    RingTickets::One(x) => vec![x],
+                    RingTickets::Range(a, b) => (a..=b).collect(),
+                    RingTickets::Many(v) => v,
+                };
+                match r {
+                    RingTickets::Empty => {}
+                    RingTickets::One(x) => v.push(x),
+                    RingTickets::Range(a, b) => v.extend(a..=b),
+                    RingTickets::Many(v2) => v.extend(v2),
+                }
+                RingTickets::Many(v)
+            }
+        };
+    }
+}
+
+impl Drop for RingHold {
+    fn drop(&mut self) {
+        match &self.tickets {
+            RingTickets::Empty => {}
+            &RingTickets::One(t) => {
+                UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).release_ticket(t);
+            }
+            &RingTickets::Range(a, b) => {
+                UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).release_range(a, b);
+            }
+            RingTickets::Many(v) => {
+                UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).release_tickets(v);
+            }
+        }
+    }
+}
+
 fn cut_upload(slot: &mut Option<Upload>, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
     if len > OWN_UPLOAD {
         return match made {
@@ -426,7 +493,6 @@ struct PendingCopy {
     address: u64,
     id: u64,
     overwrite: bool,
-    ring_ticket: Option<u64>,
     copy: crate::host::CopyUp,
 }
 
@@ -959,17 +1025,17 @@ fn finish_released(items: &[(u64, u64, u64)]) {
         return;
     }
     let mut cancelled = 0u64;
-    let mut cancelled_tickets: Vec<u64> = Vec::new();
+    let mut dropped_holds: Vec<Arc<RingHold>> = Vec::new();
     let notify = {
         let mut q = copy_queue();
         if !q.copies.is_empty() {
             if items.len() <= 4 {
-                q.copies.retain(|pending| {
+                q.copies.retain_mut(|pending| {
                     let drop_it = items.iter().any(|&(a, _, id)| pending.address == a && pending.id == id);
                     if drop_it {
                         cancelled += pending.copy.len;
-                        if let Some(t) = pending.ring_ticket {
-                            cancelled_tickets.push(t);
+                        if let Some(h) = pending.copy.ring_hold.take() {
+                            dropped_holds.push(h);
                         }
                     }
                     !drop_it
@@ -979,12 +1045,12 @@ fn finish_released(items: &[(u64, u64, u64)]) {
                 for &(a, _, id) in items {
                     set.insert((a, id));
                 }
-                q.copies.retain(|pending| {
+                q.copies.retain_mut(|pending| {
                     let drop_it = set.contains(&(pending.address, pending.id));
                     if drop_it {
                         cancelled += pending.copy.len;
-                        if let Some(t) = pending.ring_ticket {
-                            cancelled_tickets.push(t);
+                        if let Some(h) = pending.copy.ring_hold.take() {
+                            dropped_holds.push(h);
                         }
                     }
                     !drop_it
@@ -1000,9 +1066,7 @@ fn finish_released(items: &[(u64, u64, u64)]) {
         }
         cancelled != 0
     };
-    if !cancelled_tickets.is_empty() {
-        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).mark_tickets(&cancelled_tickets, 0);
-    }
+    drop(dropped_holds);
     if notify {
         DRAINED.notify_all();
     }
@@ -1520,12 +1584,12 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
     }
     wait_for_room(len as u64);
     let ring_cut = if (len as u64) <= OWN_UPLOAD {
-        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut(len as u64, 16)
+        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).try_cut_raii(len as u64, 16)
     } else {
         None
     };
-    let (from_res, offset, data, upload_guard, ring_ticket) = match ring_cut {
-        Some((res, off, ptr, ticket)) => (res, off, ptr, None, Some(ticket)),
+    let (from_res, offset, data, upload_guard, ring_hold) = match ring_cut {
+        Some((res, off, ptr, ticket)) => (res, off, ptr, None, Some(Arc::new(RingHold::one(ticket)))),
         None => {
             let Some((buffer, offset, data)) = upload(len as u64) else {
                 add(NO_UPLOAD, 1);
@@ -1555,9 +1619,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         .and_then(|s| s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset))));
     let Some((to, offset_in)) = to else {
         drop(g);
-        if let Some(ticket) = ring_ticket {
-            UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).mark_ticket(ticket, 0);
-        }
+        drop(ring_hold);
         release_room(len as u64);
         return;
     };
@@ -1566,7 +1628,6 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
         address,
         id,
         overwrite,
-        ring_ticket,
         copy: crate::host::CopyUp {
             class: crate::host::CopyClass::Pieces,
             to,
@@ -1575,6 +1636,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, overwrite: b
             at: offset_in + at,
             len: len as u64,
             upload_guard,
+            ring_hold,
         },
     });
     if overwrite {
@@ -1633,7 +1695,13 @@ fn merge_copy_runs(copies: &mut Vec<crate::host::CopyUp>) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 _ => false,
             };
+            let mergeable_ring = match (&prev.ring_hold, &cur.ring_hold) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::strong_count(a) == 1 && Arc::strong_count(b) == 1,
+                _ => false,
+            };
             same_guard
+                && mergeable_ring
                 && prev.to.as_raw() == cur.to.as_raw()
                 && prev.from.as_raw() == cur.from.as_raw()
                 && prev.offset.checked_add(prev.len) == Some(cur.offset)
@@ -1641,6 +1709,12 @@ fn merge_copy_runs(copies: &mut Vec<crate::host::CopyUp>) {
         };
         if can_merge {
             copies[write].len += copies[read].len;
+            if let Some(mut rhs_arc) = copies[read].ring_hold.take()
+                && let Some(lhs_arc) = copies[write].ring_hold.as_mut()
+                && let (Some(lhs), Some(rhs)) = (Arc::get_mut(lhs_arc), Arc::get_mut(&mut rhs_arc))
+            {
+                lhs.merge(rhs);
+            }
         } else {
             write += 1;
             if write != read {
@@ -1651,9 +1725,10 @@ fn merge_copy_runs(copies: &mut Vec<crate::host::CopyUp>) {
     copies.truncate(write + 1);
 }
 
-/// Returns `(fresh_copies, overwrite_copies)` waiting for submission `submission`,
-/// coalescing contiguous same-buffer runs and retiring pinned-ring tickets cleanly.
-pub(crate) fn take_split_for(submission: u64) -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp>) {
+/// Returns `(fresh_copies, overwrite_copies)` waiting for submission,
+/// coalescing contiguous same-buffer runs while keeping RAII `RingHold` guards
+/// attached directly to each `CopyUp` so copy-queue fences gate reclamation.
+pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp>) {
     if !HAS_COPIES.load(Ordering::Acquire) {
         return (Vec::new(), Vec::new());
     }
@@ -1674,23 +1749,13 @@ pub(crate) fn take_split_for(submission: u64) -> (Vec<crate::host::CopyUp>, Vec<
     if taken_bytes != 0 {
         DRAINED.notify_all();
     }
-    let mut tickets: Vec<u64> = Vec::new();
     let (mut fresh, mut overwrites) = if !has_overwrite {
-        let mut out = Vec::with_capacity(copies.len());
-        for p in copies {
-            if let Some(t) = p.ring_ticket {
-                tickets.push(t);
-            }
-            out.push(p.copy);
-        }
+        let out = copies.into_iter().map(|p| p.copy).collect();
         (out, Vec::new())
     } else {
         let mut fresh = Vec::with_capacity(copies.len());
         let mut overwrites = Vec::new();
         for p in copies {
-            if let Some(t) = p.ring_ticket {
-                tickets.push(t);
-            }
             if p.overwrite {
                 overwrites.push(p.copy);
             } else {
@@ -1699,19 +1764,11 @@ pub(crate) fn take_split_for(submission: u64) -> (Vec<crate::host::CopyUp>, Vec<
         }
         (fresh, overwrites)
     };
-    if !tickets.is_empty() {
-        UPLOAD_RING.lock().unwrap_or_else(|e| e.into_inner()).mark_tickets(&tickets, submission);
-    }
     if piece_merge_enabled() {
         merge_copy_runs(&mut fresh);
         merge_copy_runs(&mut overwrites);
     }
     (fresh, overwrites)
-}
-
-#[allow(dead_code)]
-pub(crate) fn take_split() -> (Vec<crate::host::CopyUp>, Vec<crate::host::CopyUp>) {
-    take_split_for(u64::MAX - 1)
 }
 
 /// The copies waiting for the submission about to start, plus whether any copy
