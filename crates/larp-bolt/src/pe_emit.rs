@@ -1,0 +1,168 @@
+//! PE32+ section appender (`.pdata2` + 2 MiB-aligned `.text.hot`) and `BCBOLT01`
+//! provenance footer reader/writer.
+
+use anyhow::{Result, bail};
+use larp_pe::{ImageInfo, layout};
+
+/// 48-byte provenance trailer appended at EOF of every BOLT-optimized PE.
+/// Ignored by the Windows PE loader; verified by `apps/larp/src/run.rs` so all
+/// retail 1.0.2.1 hooks keep matching `original_hash` while mapping the optimized PE.
+pub const FOOTER_MAGIC: [u8; 8] = *b"BCBOLT01";
+pub const FOOTER_SIZE: usize = 52;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoltProvenance {
+    pub source_hash: [u8; 32],
+    pub moved_count: u32,
+    pub hot_bytes: u32,
+    pub hot_section_rva: u32,
+}
+
+impl BoltProvenance {
+    pub fn to_bytes(self) -> [u8; FOOTER_SIZE] {
+        let mut out = [0u8; FOOTER_SIZE];
+        out[0..32].copy_from_slice(&self.source_hash);
+        out[32..36].copy_from_slice(&self.moved_count.to_le_bytes());
+        out[36..40].copy_from_slice(&self.hot_bytes.to_le_bytes());
+        out[40..44].copy_from_slice(&self.hot_section_rva.to_le_bytes());
+        out[44..52].copy_from_slice(&FOOTER_MAGIC);
+        out
+    }
+
+    pub fn from_pe_bytes(pe: &[u8]) -> Option<Self> {
+        if pe.len() < FOOTER_SIZE {
+            return None;
+        }
+        let tail = &pe[pe.len() - FOOTER_SIZE..];
+        if tail[44..52] != FOOTER_MAGIC {
+            return None;
+        }
+        let mut source_hash = [0u8; 32];
+        source_hash.copy_from_slice(&tail[0..32]);
+        let moved_count = u32::from_le_bytes(tail[32..36].try_into().ok()?);
+        let hot_bytes = u32::from_le_bytes(tail[36..40].try_into().ok()?);
+        let hot_section_rva = u32::from_le_bytes(tail[40..44].try_into().ok()?);
+        Some(Self {
+            source_hash,
+            moved_count,
+            hot_bytes,
+            hot_section_rva,
+        })
+    }
+}
+
+/// Computes the virtual addresses of `.pdata2` (section-aligned) and `.text.hot`
+/// (`2 MiB`-aligned, placed LAST so it is adjacent to `V3-2.4`'s trailing stub slab).
+pub fn plan_new_section_vas(
+    info: &ImageInfo,
+    section_alignment: u32,
+    pdata2_len: u32,
+) -> (u32, u32) {
+    let max_va_end = info
+        .sections
+        .iter()
+        .map(|s| s.rva.saturating_add(s.virtual_size.max(s.file_size)))
+        .max()
+        .unwrap_or(info.size_of_image)
+        .max(info.size_of_image);
+    let align = section_alignment.max(0x1000);
+    let pdata2_va = max_va_end.next_multiple_of(align);
+    let after_pdata2 = pdata2_va.saturating_add(pdata2_len).next_multiple_of(align);
+    // Align `.text.hot` to 2 MiB so `MEM_LARGE_PAGES` maps it onto dedicated pure-RX huge pages!
+    let hot_va = after_pdata2.next_multiple_of(2 << 20);
+    (pdata2_va, hot_va)
+}
+
+/// Appends `.pdata2` (read-only merged `RUNTIME_FUNCTION` table) and `.text.hot`
+/// (2 MiB-aligned pure-RX hot code), updates PE headers (`NumberOfSections`,
+/// `SizeOfImage`, `CheckSum`, `DataDirectory[EXCEPTION]`), and writes the trailing
+/// `BCBOLT01` provenance footer.
+pub fn emit_bolt_pe(
+    mut pe: Vec<u8>,
+    pdata2_va: u32,
+    pdata2_bytes: &[u8],
+    hot_va: u32,
+    hot_bytes: &[u8],
+    provenance: BoltProvenance,
+) -> Result<Vec<u8>> {
+    let fh = layout::file_header_offset(&pe)
+        .ok_or_else(|| anyhow::anyhow!("missing PE file header"))?;
+    let opt = layout::optional_header_offset(&pe)
+        .ok_or_else(|| anyhow::anyhow!("missing PE optional header"))?;
+
+    let num_sections = u16::from_le_bytes(pe[fh + 2..fh + 4].try_into().unwrap());
+    let size_of_opt = u16::from_le_bytes(pe[fh + 16..fh + 18].try_into().unwrap()) as usize;
+    let section_align = layout::read_u32(&pe, opt + 32).unwrap_or(0x1000).max(0x1000);
+    let file_align = layout::read_u32(&pe, opt + 36).unwrap_or(0x200).max(0x200);
+    let size_of_headers = layout::read_u32(&pe, opt + 60).unwrap_or(0x1000) as usize;
+
+    let sec_table_end = opt + size_of_opt + usize::from(num_sections) * 40;
+    if sec_table_end + 80 > size_of_headers {
+        bail!(
+            "insufficient PE header slack for 2 new sections (end={sec_table_end:#x}, SizeOfHeaders={size_of_headers:#x})"
+        );
+    }
+
+    // Pad file to `file_align` before appending `.pdata2`.
+    let pdata2_raw_off = align_up_usize(pe.len(), file_align as usize);
+    pe.resize(pdata2_raw_off, 0);
+    pe.extend_from_slice(pdata2_bytes);
+    let pdata2_raw_size = align_up_usize(pdata2_bytes.len(), file_align as usize);
+    pe.resize(pdata2_raw_off + pdata2_raw_size, 0);
+
+    // Append `.text.hot` right after `.pdata2`.
+    let hot_raw_off = align_up_usize(pe.len(), file_align as usize);
+    pe.resize(hot_raw_off, 0);
+    pe.extend_from_slice(hot_bytes);
+    let hot_raw_size = align_up_usize(hot_bytes.len(), file_align as usize);
+    pe.resize(hot_raw_off + hot_raw_size, 0);
+
+    // Write section header 1: `.pdata2` (`IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ`).
+    // Extend VirtualSize cleanly up to `hot_va` so sections remain strictly virtually
+    // contiguous (required by Windows `MiParseImageSectionHeaders` / `LoadLibraryExW`)
+    // while keeping `.texthot` 2 MiB-aligned with zero extra disk padding!
+    let pdata2_vsize = hot_va.saturating_sub(pdata2_va).max(pdata2_bytes.len() as u32);
+    let mut hdr_pdata2 = [0u8; 40];
+    hdr_pdata2[0..7].copy_from_slice(b".pdata2");
+    hdr_pdata2[8..12].copy_from_slice(&pdata2_vsize.to_le_bytes());
+    hdr_pdata2[12..16].copy_from_slice(&pdata2_va.to_le_bytes());
+    hdr_pdata2[16..20].copy_from_slice(&(pdata2_raw_size as u32).to_le_bytes());
+    hdr_pdata2[20..24].copy_from_slice(&(pdata2_raw_off as u32).to_le_bytes());
+    hdr_pdata2[36..40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+    pe[sec_table_end..sec_table_end + 40].copy_from_slice(&hdr_pdata2);
+
+    // Write section header 2: `.text.hot` (`IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ`).
+    // PE section names are max 8 bytes: `b".texthot"` (8 ASCII bytes, NUL-free, standard PE).
+    let mut hdr_hot = [0u8; 40];
+    hdr_hot[0..8].copy_from_slice(b".texthot");
+    hdr_hot[8..12].copy_from_slice(&(hot_bytes.len() as u32).to_le_bytes());
+    hdr_hot[12..16].copy_from_slice(&hot_va.to_le_bytes());
+    hdr_hot[16..20].copy_from_slice(&(hot_raw_size as u32).to_le_bytes());
+    hdr_hot[20..24].copy_from_slice(&(hot_raw_off as u32).to_le_bytes());
+    hdr_hot[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    pe[sec_table_end + 40..sec_table_end + 80].copy_from_slice(&hdr_hot);
+
+    // Update NumberOfSections (+2), SizeOfImage, CheckSum (= 0), and EXCEPTION data directory.
+    let new_num_sections = num_sections + 2;
+    pe[fh + 2..fh + 4].copy_from_slice(&new_num_sections.to_le_bytes());
+
+    let new_size_of_image = hot_va
+        .saturating_add(hot_bytes.len() as u32)
+        .next_multiple_of(section_align);
+    pe[opt + 56..opt + 60].copy_from_slice(&new_size_of_image.to_le_bytes());
+    pe[opt + layout::OPT_CHECKSUM..opt + layout::OPT_CHECKSUM + 4].copy_from_slice(&0u32.to_le_bytes());
+
+    let exc_dir = layout::data_directory_offset(&pe, layout::dir::EXCEPTION)
+        .ok_or_else(|| anyhow::anyhow!("missing EXCEPTION directory"))?;
+    pe[exc_dir..exc_dir + 4].copy_from_slice(&pdata2_va.to_le_bytes());
+    pe[exc_dir + 4..exc_dir + 8].copy_from_slice(&(pdata2_bytes.len() as u32).to_le_bytes());
+
+    // Append provenance trailer at EOF (outside all PE sections).
+    pe.extend_from_slice(&provenance.to_bytes());
+    Ok(pe)
+}
+
+#[inline]
+fn align_up_usize(v: usize, align: usize) -> usize {
+    (v + align - 1) & !(align - 1)
+}

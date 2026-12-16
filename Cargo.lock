@@ -213,6 +213,7 @@ dependencies = [
  "blake3",
  "clap",
  "iced-x86",
+ "larp-bolt",
  "larp-core",
  "larp-game",
  "larp-hle",
@@ -227,6 +228,19 @@ dependencies = [
  "walkdir",
  "windows-sys",
  "zrox-link",
+]
+
+[[package]]
+name = "larp-bolt"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "iced-x86",
+ "larp-pe",
+ "memchr",
+ "walkdir",
 ]
 
 [[package]]

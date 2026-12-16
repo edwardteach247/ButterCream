@@ -38,8 +38,62 @@ pub fn run(
     if let Ok(pt_dir) = cfg.data_subdir("playtime") {
         larp_hle::overlay::playtime::start_in(pt_dir.join("playtime.txt"));
     }
+    let images = cfg.cache_subdir("images")?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = larp_loader::prepare(&original)?;
+    let source_hash = blake3::hash(&original);
+    let bolt_disabled = matches!(
+        std::env::var("LARP_BOLT").ok().as_deref().map(str::trim),
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+    );
+    let bolt_candidate = if bolt_disabled {
+        None
+    } else if let Ok(p) = std::env::var("LARP_BOLT_IMAGE") {
+        let p = p.trim();
+        (!p.is_empty()).then(|| std::path::PathBuf::from(p))
+    } else {
+        let auto = images.join(format!("larp-bolt-{}.exe", &source_hash.to_hex()[..16]));
+        auto.is_file().then_some(auto)
+    };
+    let mut prepared = if let Some(bolt_path) = bolt_candidate {
+        match std::fs::read(&bolt_path) {
+            Ok(bolt_bytes) => match larp_bolt::read_provenance(&bolt_bytes) {
+                Some(prov) if prov.source_hash == *source_hash.as_bytes() => {
+                    let mut p = larp_loader::prepare(&bolt_bytes)
+                        .with_context(|| format!("preparing BOLT image {}", bolt_path.display()))?;
+                    p.original_hash = source_hash;
+                    tracing::info!(
+                        moved_funcs = prov.moved_count,
+                        hot_kib = prov.hot_bytes >> 10,
+                        hot_rva = format_args!("{:#x}", prov.hot_section_rva),
+                        path = %bolt_path.display(),
+                        "V3-2.5 BOLT-optimized guest PE active (LARP_BOLT=0 disables)"
+                    );
+                    println!(
+                        "bolt           {} hot funcs ({} KiB at +{:#x}) from {}",
+                        prov.moved_count,
+                        prov.hot_bytes >> 10,
+                        prov.hot_section_rva,
+                        bolt_path.display()
+                    );
+                    p
+                }
+                _ => {
+                    tracing::warn!(
+                        path = %bolt_path.display(),
+                        "V3-2.5 BOLT image hash mismatch or missing provenance; falling back to stock exe"
+                    );
+                    larp_loader::prepare(&original)?
+                }
+            },
+            Err(e) => {
+                tracing::warn!(path = %bolt_path.display(), error = %e, "V3-2.5 failed to read BOLT image; falling back to stock exe");
+                larp_loader::prepare(&original)?
+            }
+        }
+    } else {
+        larp_loader::prepare(&original)?
+    };
+    prepared.original_hash = source_hash;
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
     match build {
@@ -47,7 +101,6 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines_dir = resolve_pipelines_dir(&cfg, &shaders_dir);
     larp_hle::modules::d3d12x::set_dred_mark_folder(pipelines_dir.clone());
@@ -1066,31 +1119,33 @@ fn prefetch_and_lock_guest_text(base: usize) {
     ) {
         return;
     }
-    // Parse guest PE `.text` bounds directly from the mapped image header.
-    let text_range: Option<(usize, usize)> = unsafe {
+    // Parse guest PE `.text` (and optional V3-2.5 `.texthot`) bounds directly from mapped header.
+    let (text_range, hot_range): (Option<(usize, usize)>, Option<(usize, usize)>) = unsafe {
         if *(base as *const u16) != 0x5A4D {
-            None
+            (None, None)
         } else {
             let e_lfanew = *((base + 0x3C) as *const u32) as usize;
             let nt = base + e_lfanew;
             if *(nt as *const u32) != 0x0000_4550 {
-                None
+                (None, None)
             } else {
                 let n_sections = *((nt + 6) as *const u16) as usize;
                 let opt_size = *((nt + 20) as *const u16) as usize;
                 let sec_table = nt + 24 + opt_size;
-                let mut found = None;
+                let mut found_text = None;
+                let mut found_hot = None;
                 for i in 0..n_sections {
                     let sec = sec_table + i * 40;
                     let name = std::slice::from_raw_parts(sec as *const u8, 8);
                     let vsize = *((sec + 8) as *const u32) as usize;
                     let rva = *((sec + 12) as *const u32) as usize;
-                    if vsize > 0 && name.starts_with(b".text") {
-                        found = Some((base + rva, vsize));
-                        break;
+                    if vsize > 0 && name == b".texthot" {
+                        found_hot = Some((base + rva, vsize));
+                    } else if vsize > 0 && name.starts_with(b".text\0") && found_text.is_none() {
+                        found_text = Some((base + rva, vsize));
                     }
                 }
-                found
+                (found_text, found_hot)
             }
         }
     };
@@ -1098,13 +1153,20 @@ fn prefetch_and_lock_guest_text(base: usize) {
         return;
     };
 
-    // 1. Bulk sequential prefetch of the entire guest `.text` section.
+    // 1. Bulk sequential prefetch of the entire guest `.text` (and `.texthot` if BOLT-optimized).
     let proc = unsafe { GetCurrentProcess() };
-    let mut entry = WIN32_MEMORY_RANGE_ENTRY {
-        VirtualAddress: text_addr as *mut _,
-        NumberOfBytes: text_len,
-    };
-    let prefetched = unsafe { PrefetchVirtualMemory(proc, 1, &mut entry, 0) != 0 };
+    let mut entries = [
+        WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: text_addr as *mut _,
+            NumberOfBytes: text_len,
+        },
+        WIN32_MEMORY_RANGE_ENTRY {
+            VirtualAddress: hot_range.map_or(std::ptr::null_mut(), |(a, _)| a as *mut _),
+            NumberOfBytes: hot_range.map_or(0, |(_, l)| l),
+        },
+    ];
+    let n_entries = if hot_range.is_some() { 2 } else { 1 };
+    let prefetched = unsafe { PrefetchVirtualMemory(proc, n_entries, entries.as_mut_ptr(), 0) != 0 };
 
     // 2. Pin guest `.text` into working set ONLY on >= 48 GiB workstations with >= 24 GiB free
     //    (or explicit `LARP_LOCK_GUEST_TEXT=1`): on 32 GiB hosts, calling `SetProcessWorkingSetSize`
