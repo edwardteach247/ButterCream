@@ -431,7 +431,13 @@ pub(super) fn compact_waiting(
             }
         }
     }
-    let compute_fence = compute_pending.map(|p| buildq::fence_handle(p));
+    let compute_fence = compute_pending.map(|p| {
+        // Background rehydrate compaction copies target brand-new `SLABS` leases that are not
+        // published into `MAP` until `Swap::drop` after fence completion — record on the
+        // streaming BLAS lane (`V3-6.2`) so earlier per-frame TLAS traces never stall on them.
+        buildq::note_writes(p, false, true, false);
+        buildq::fence_handle(p)
+    });
     for (job, new) in jobs {
         // SAFETY: an open list; both buffers stay alive via `keep`/`hold` until the list retires.
         unsafe {

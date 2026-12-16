@@ -44,9 +44,20 @@ pub(crate) fn asked_preview() -> bool {
     std::env::var("LARP_RT_POSITION_FETCH").is_ok_and(|v| v.trim() == "1")
 }
 
+/// Parses `LARP_SM_6_10=0` (`0`/`off`/`false`/`no`) kill switch for GA SM 6.10 position fetch.
+fn parse_sm_6_10_disabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// `LARP_SM_6_10=0` kill switch for GA SM 6.10 position fetch.
 fn disabled_by_env() -> bool {
-    std::env::var("LARP_SM_6_10").is_ok_and(|v| v.trim() == "0")
+    parse_sm_6_10_disabled(std::env::var("LARP_SM_6_10").ok().as_deref())
+}
+
+/// Native GA SM 6.10 position fetch activation predicate (Agility 1.621+ / RTX 5090 native drivers).
+#[inline]
+fn ga_active(disabled: bool, sm: i32, tier: i32) -> bool {
+    !disabled && sm >= SM_6_10 && tier >= D3D12_RAYTRACING_TIER_1_1.0
 }
 
 fn sdk_dir() -> Option<PathBuf> {
@@ -143,7 +154,7 @@ pub(crate) fn after_device(device: &ID3D12Device) {
                 false
             }
         }
-    } else if !disabled_by_env() && sm >= SM_6_10 && tier >= D3D12_RAYTRACING_TIER_1_1.0 {
+    } else if ga_active(disabled_by_env(), sm, tier) {
         tracing::info!(
             sdk,
             sm = format!("{}.{}", sm >> 4, sm & 0xf),
@@ -263,5 +274,22 @@ mod tests {
     #[test]
     fn the_data_access_flag_is_its_own_bit() {
         assert_eq!(ALLOW_DATA_ACCESS & 0x3f, 0);
+    }
+
+    #[test]
+    fn ga_sm_6_10_rtx_5090_path_and_kill_switch() {
+        // Blackwell RTX 5090 (SM 6.10 `0x6a`, DXR Tier 1.2 = 12) activates natively without preview flag.
+        assert!(ga_active(false, SM_6_10, 12));
+        assert!(ga_active(false, SM_6_10, D3D12_RAYTRACING_TIER_1_1.0));
+        // Below SM 6.10 or RT Tier 1.1 stays off.
+        assert!(!ga_active(false, 0x69, 12));
+        assert!(!ga_active(false, SM_6_10, 10));
+        // Explicit `LARP_SM_6_10=0` disables GA path.
+        assert!(!ga_active(true, SM_6_10, 12));
+        assert!(!parse_sm_6_10_disabled(None));
+        assert!(!parse_sm_6_10_disabled(Some("1")));
+        assert!(parse_sm_6_10_disabled(Some("0")));
+        assert!(parse_sm_6_10_disabled(Some("off")));
+        assert!(parse_sm_6_10_disabled(Some("FALSE")));
     }
 }

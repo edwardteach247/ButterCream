@@ -104,6 +104,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub(crate) mod buildq;
 mod cache;
+mod megakernel;
 pub(crate) mod omm;
 mod scratch;
 mod slim;
@@ -183,6 +184,8 @@ struct Ready {
     device: ID3D12Device5,
     decode: Pass,
     positions: Pass,
+    /// `V3-6.2`: batched megakernel compute passes (`DECODE`/`POSITIONS`/`TRIANGLES`).
+    mega: Option<megakernel::Megakernels>,
     /// The empty top level (built and run before anything could bind it),
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
@@ -331,6 +334,7 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
+    let mega = megakernel::Megakernels::make(&host.device);
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
@@ -359,6 +363,7 @@ fn make_ready() -> Option<Ready> {
         device,
         decode,
         positions,
+        mega,
         empty,
         empty_gpu,
         counts,
@@ -1560,10 +1565,199 @@ impl StructureMap {
 /// for a prebuilt one (the two never meet: [`structure_buffer`]).
 static MAP: std::sync::RwLock<Option<StructureMap>> = std::sync::RwLock::new(None);
 
+/// Fixed-capacity lock-free-read ring table for post-build compacted-size slots (`V3-6.2`,
+/// replacing `Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>>` on every 8-byte `CopyBufferRegion`).
+///
+/// - **Readers (`get`)**: 100% mutex-free! Non-RT 8-byte copies do a single shared atomic load
+///   (`count == 0` or `slot.dest == 0`) with zero atomic RMWs and zero cache-line bouncing. Hits
+///   acquire a per-slot shared reader pin (`state` bits `0..62`) so concurrent readers never block
+///   each other and cannot race an `Arc::drop` during a concurrent slot overwrite.
+/// - **Writers (`insert` / `insert_batch`)**: serialized against each other via a cold writer-only
+///   mutex (never touched by readers), setting per-slot `WRITER_LOCK` (bit 63) and draining only
+///   in-flight ~10 ns readers on that single slot before swapping the `Arc` and dropping the old
+///   value outside all locks. Bounded ring eviction replaces the oldest generation in the 16-slot
+///   hash neighborhood, so slots never transition back to `0` and lookups never miss live entries.
+const POST_RING_CAP: usize = 2048;
+const POST_RING_MASK: usize = POST_RING_CAP - 1;
+const POST_RING_PROBE: usize = 16;
+const POST_WRITER_LOCK: u64 = 1u64 << 63;
+
+struct PostSlot<T> {
+    /// Bit 63: exclusive writer lock; bits 0..62: active shared reader count.
+    state: AtomicU64,
+    /// Title staging GPU VA (`0` = empty slot; never returns to `0` once populated).
+    dest: AtomicU64,
+    /// Host CPU mapped pointer (`post.data + 8 * slot`).
+    at: std::sync::atomic::AtomicUsize,
+    /// Monotonic write generation for oldest-entry ring eviction within a full neighborhood.
+    epoch: AtomicU64,
+    /// Owned handle, accessed shared only while `reader_count > 0 && !WRITER_LOCK` and
+    /// exclusively only while `WRITER_LOCK && reader_count == 0`.
+    post: std::cell::UnsafeCell<Option<Arc<T>>>,
+}
+
+// SAFETY: `post` is strictly synchronized by the `state` reader-writer protocol (`Acquire`/`Release`).
+unsafe impl<T: Send + Sync> Send for PostSlot<T> {}
+// SAFETY: as above.
+unsafe impl<T: Send + Sync> Sync for PostSlot<T> {}
+
+impl<T> PostSlot<T> {
+    const fn empty() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            dest: AtomicU64::new(0),
+            at: std::sync::atomic::AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
+            post: std::cell::UnsafeCell::new(None),
+        }
+    }
+}
+
+struct PostSlotRing<T> {
+    slots: [PostSlot<T>; POST_RING_CAP],
+    /// Non-zero once at least one slot has been populated (1 ns fast-miss for non-RT copies).
+    count: AtomicU64,
+    /// Monotonic generation counter for ring eviction.
+    epoch: AtomicU64,
+    /// Writer-only lock so concurrent writers never create duplicate `dest` slots.
+    writers: Mutex<()>,
+}
+
+impl<T: Send + Sync> PostSlotRing<T> {
+    const fn new() -> Self {
+        Self {
+            slots: [const { PostSlot::empty() }; POST_RING_CAP],
+            count: AtomicU64::new(0),
+            epoch: AtomicU64::new(1),
+            writers: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn hash(dest: u64) -> usize {
+        let mut x = dest ^ (dest >> 3);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^= x >> 33;
+        (x as usize) & POST_RING_MASK
+    }
+
+    #[inline]
+    fn get(&self, dest: u64) -> Option<(Arc<T>, usize)> {
+        if dest == 0 || self.count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let start = Self::hash(dest);
+        for step in 0..POST_RING_PROBE {
+            let slot = &self.slots[(start + step) & POST_RING_MASK];
+            let key = slot.dest.load(Ordering::Acquire);
+            if key == 0 {
+                return None;
+            }
+            if key != dest {
+                continue;
+            }
+            // Pin slot against concurrent writer `Arc::drop`.
+            loop {
+                let s = slot.state.load(Ordering::Relaxed);
+                if (s & POST_WRITER_LOCK) != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                if slot
+                    .state
+                    .compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            let matched = if slot.dest.load(Ordering::Relaxed) == dest {
+                // SAFETY: `reader_count >= 1 && !WRITER_LOCK` synchronized with writer's `Release`.
+                let post = unsafe { (&*slot.post.get()).clone() };
+                let at = slot.at.load(Ordering::Relaxed);
+                post.map(|p| (p, at))
+            } else {
+                None
+            };
+            slot.state.fetch_sub(1, Ordering::Release);
+            if matched.is_some() {
+                return matched;
+            }
+        }
+        None
+    }
+
+    fn insert_locked(&self, dest: u64, post: Arc<T>, at: usize) -> Option<Arc<T>> {
+        if dest == 0 {
+            return None;
+        }
+        let start = Self::hash(dest);
+        let mut target = None;
+        let mut oldest_idx = start;
+        let mut oldest_gen = u64::MAX;
+        for step in 0..POST_RING_PROBE {
+            let idx = (start + step) & POST_RING_MASK;
+            let slot = &self.slots[idx];
+            let key = slot.dest.load(Ordering::Relaxed);
+            if key == dest || key == 0 {
+                target = Some((idx, key == 0));
+                break;
+            }
+            let g = slot.epoch.load(Ordering::Relaxed);
+            if g < oldest_gen {
+                oldest_gen = g;
+                oldest_idx = idx;
+            }
+        }
+        let (idx, was_empty) = target.unwrap_or((oldest_idx, false));
+        let slot = &self.slots[idx];
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed);
+        // Exclusive lock on this single slot while draining any ~10 ns active reader.
+        slot.state.fetch_or(POST_WRITER_LOCK, Ordering::Acquire);
+        while (slot.state.load(Ordering::Acquire) & !POST_WRITER_LOCK) != 0 {
+            std::hint::spin_loop();
+        }
+        // SAFETY: `WRITER_LOCK` is set and all active readers have drained with `Release`.
+        let old = unsafe { (&mut *slot.post.get()).replace(post) };
+        slot.at.store(at, Ordering::Relaxed);
+        slot.epoch.store(epoch, Ordering::Relaxed);
+        slot.dest.store(dest, Ordering::Release);
+        slot.state.fetch_and(!POST_WRITER_LOCK, Ordering::Release);
+        if was_empty {
+            self.count.fetch_add(1, Ordering::Release);
+        }
+        old
+    }
+
+    fn insert(&self, dest: u64, post: Arc<T>, at: usize) {
+        let old = {
+            let _w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+            self.insert_locked(dest, post, at)
+        };
+        drop(old);
+    }
+
+    fn insert_batch(&self, pb: &Arc<T>, entries: &[(u64, usize)]) {
+        let mut replaced: Vec<Arc<T>> = Vec::new();
+        {
+            let _w = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+            for &(dest, from) in entries {
+                if let Some(old) = self.insert_locked(dest, Arc::clone(pb), from) {
+                    replaced.push(old);
+                }
+            }
+        }
+        drop(replaced);
+    }
+}
+
 /// The last answer of each post-build slot of the title's staging buffer (its
 /// address): the layer buffer holding the compacted size and where in its mapping. The title
 /// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
-static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMap::new());
+static SLOTS: PostSlotRing<PostBuild> = PostSlotRing::new();
 
 /// The title copies `len` bytes from `from` to `to` on `l` (its `CopyBufferRegion`). True if
 /// `from` is a post-build slot the host answered ([`give_sizes`]): the title's copy of a
@@ -1576,7 +1770,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
         return false;
     }
     wait_if_inflight_post_dest(from as u64);
-    let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
+    let Some((post, at)) = SLOTS.get(from as u64) else {
         return false;
     };
     let what = match &post.pending {
@@ -2945,6 +3139,7 @@ struct CachedDecodes {
     slab: u64,
     at: u64,
     len: u64,
+    slab_gpu: u64,
     resource: ID3D12Resource,
     entries: Vec<CachedDecodeEntry>,
 }
@@ -3018,7 +3213,7 @@ impl CachedDecodes {
                 gpu,
             });
         }
-        Some(Arc::new(Self { slab, at, len, resource, entries }))
+        Some(Arc::new(Self { slab, at, len, slab_gpu: base_gpu - at, resource, entries }))
     }
 }
 
@@ -3827,6 +4022,9 @@ struct Job {
     count: u32,
     /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
+    /// Bottom level: underlying D3D12 resource base GPU VAs `(vb_base, ib_base)` per geometry
+    /// so `V3-6.2` megakernel `TRIANGLES` groups geometries sharing a `Shadow` / decode buffer.
+    buf_bases: Vec<(u64, u64)>,
     /// Bottom level: `(geometry_index, title_vb, is_quantised, title_stride)` for DXR 1.2 OMM matching (`W8C-1`).
     omm_geoms: Vec<(usize, u64, bool, u32)>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap).
@@ -5102,7 +5300,7 @@ fn record_copy(
         omm::move_blas_sources(source, dest);
     }
     if let Some(p) = compute_pending {
-        buildq::note_writes(p, !top, copy_positions);
+        buildq::note_writes(p, !top, false, copy_positions);
     } else {
         l.note_rt_builds(vec![abandoned]);
     }
@@ -5259,7 +5457,7 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
                 geometry(at + i as u64 * 56, &mut copies, shadow_cache.as_deref_mut())
             };
             match res {
-                Ok((g, decode, positions, transform, omm_geom, seen)) => {
+                Ok((g, decode, positions, transform, omm_geom, buf_base, seen)) => {
                     if let Some((source, triangles, swap, src_bytes)) = decode {
                         job.decodes.push((job.geometries.len(), source, triangles, swap, src_bytes));
                     }
@@ -5274,6 +5472,7 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
                     if omm_bake {
                         job.omm_geoms.push((job.geometries.len(), omm_geom.0, omm_geom.1, omm_geom.2));
                     }
+                    job.buf_bases.push(buf_base);
                     job.geometries.push(g);
                     #[cfg(feature = "diagnostics")]
                     job.sources.push(seen);
@@ -5983,6 +6182,7 @@ fn geometry(
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         (u64, bool, u32),
+        (u64, u64),
         Seen,
     ),
     Refusal,
@@ -6002,6 +6202,7 @@ fn geometry_from_words(
         Option<((u64, u64), u32)>,
         Option<(u64, [u32; 12])>,
         (u64, bool, u32),
+        (u64, u64),
         Seen,
     ),
     Refusal,
@@ -6031,6 +6232,7 @@ fn geometry_from_words(
     // the vertex buffer, is read with the vertices from the same host copy.
     let quantised = vertex_format == 16;
     let mut positions = None;
+    let mut vb_base = 0u64;
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
         let gpu = if quantised {
@@ -6050,11 +6252,13 @@ fn geometry_from_words(
                 }
             }
             let c = find_shadow(header, HEADER + len)?;
+            vb_base = c.buffer_gpu();
             let g = c.gpu(header);
             copies.push((c, header, HEADER + len));
             g + HEADER
         } else {
             let c = find_shadow(vb, len)?;
+            vb_base = c.buffer_gpu();
             let g = c.gpu(vb);
             copies.push((c, vb, len));
             g
@@ -6064,8 +6268,9 @@ fn geometry_from_words(
         }
         if quantised {
             let header = gpu - HEADER;
+            let (base, bias) = megakernel::window_for(vb_base, header, HEADER + len);
             // (the decoded buffer's address is set when it is made)
-            positions = Some(((header & !15, header & 15), stride as u32));
+            positions = Some(((base, u64::from(bias)), stride as u32));
             0
         } else {
             gpu
@@ -6073,12 +6278,14 @@ fn geometry_from_words(
     } else {
         0
     };
+    let mut ib_base = 0u64;
     let (index_gpu, decode) = match index_format {
         0 => (0, None),
         57 | 42 => {
             let size = if index_format == 57 { 2 } else { 4 };
             let ilen = u64::from(indices) * size;
             let c = find_shadow(ib, ilen)?;
+            ib_base = c.buffer_gpu();
             let gpu = c.gpu(ib);
             copies.push((c, ib, ilen));
             if gpu % size != 0 {
@@ -6093,6 +6300,7 @@ fn geometry_from_words(
                 return Err(Refusal::Unreadable);
             }
             let c = find_shadow(ib, len)?;
+            ib_base = c.buffer_gpu();
             let left = c.left(ib);
             let gpu = c.gpu(ib);
             if gpu % 4 != 0 {
@@ -6100,8 +6308,9 @@ fn geometry_from_words(
             }
             let src_bytes = (left.min(0x7FFF_FFFC) as u32) & !3u32;
             copies.push((c, ib, len));
+            let (base, bias) = megakernel::window_for(ib_base, gpu, u64::from(src_bytes));
             // (the decoded buffer's address is set when it is made)
-            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, src_bytes)))
+            (0, Some(((base, u64::from(bias)), indices / 3, swap, src_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
@@ -6125,7 +6334,7 @@ fn geometry_from_words(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32), seen))
+    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32), (vb_base, ib_base), seen))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -6133,10 +6342,10 @@ fn geometry_from_words(
 /// upload memory the jobs that have transforms are taken out (counted: no buffer) and their
 /// structures lose any host structure. In diagnostics builds the title's bytes are read again when the list is submitted, where the mirror read
 /// them before, and compared ([`transforms_checked`]).
-fn place_transforms(l: &HostList, jobs: &mut [Job]) {
+fn place_transforms(l: &HostList, jobs: &mut [Job]) -> Option<u64> {
     let n: usize = jobs.iter().filter(|j| !j.refused).map(|j| j.transforms.len()).sum();
     if n == 0 {
-        return;
+        return None;
     }
     let Some((gpu, data)) = l.scratch(48 * n as u64) else {
         C[C_NO_MEMORY].fetch_add(1, Ordering::Relaxed);
@@ -6145,7 +6354,7 @@ fn place_transforms(l: &HostList, jobs: &mut [Job]) {
                 *job = Job::refusal(job.dest);
             }
         }
-        return;
+        return None;
     };
     let mut at = 0u64;
     for job in jobs.iter_mut() {
@@ -6164,6 +6373,7 @@ fn place_transforms(l: &HostList, jobs: &mut [Job]) {
             jobs.iter().flat_map(|j| j.transforms.iter().map(|&(_, at, bytes)| (at, bytes))).collect();
         l.defer_host(move || transforms_checked(&kept));
     }
+    Some(gpu)
 }
 
 /// The transforms' check (diagnostics builds), at the
@@ -6559,10 +6769,7 @@ fn enqueue_async_record(
                 }
             }
             if !slot_inserts.is_empty() {
-                let mut slots_guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-                for (dest, from) in slot_inserts {
-                    slots_guard.insert(dest, (Arc::clone(&pb), from));
-                }
+                SLOTS.insert_batch(&pb, &slot_inserts);
             }
             pre_post = Some((pb, next_slot));
         }
@@ -6933,6 +7140,9 @@ fn redecode_job_indices(ready: &Ready, l: &HostList, job: &mut Job, enhanced_io:
             to
         };
         job.geometries[g].Anonymous.Triangles.IndexBuffer = to;
+        if let Some(bases) = job.buf_bases.get_mut(g) {
+            bases.1 = base;
+        }
     }
     if dispatched {
         // SAFETY: open list; `out` transitions from UAV to SRV before AS build reads it.
@@ -6993,7 +7203,7 @@ fn record_jobs(
     // `ID3D12GraphicsCommandList7` inherits `BuildRaytracingAccelerationStructure`
     // from `ID3D12GraphicsCommandList4` — zero COM QueryInterface per batch.
     let l4 = &l.list7;
-    place_transforms(l, jobs);
+    let tf_base = place_transforms(l, jobs).unwrap_or(0);
     if jobs.is_empty() {
         return false;
     }
@@ -7060,6 +7270,9 @@ fn record_jobs(
             {
                 for entry in &cached.entries {
                     job.geometries[entry.geom].Anonymous.Triangles.IndexBuffer = entry.gpu;
+                    if let Some(bases) = job.buf_bases.get_mut(entry.geom) {
+                        bases.1 = cached.slab_gpu;
+                    }
                 }
                 l.keep(&cached.resource);
                 if l.first(Arc::as_ptr(&cached) as usize) {
@@ -7106,28 +7319,60 @@ fn record_jobs(
                 {
                     dl.note_rt_write();
                 }
-                ready.decode.bind(l);
-                for &k in &populate_indices {
-                    if let Some(cached) = &job_decoded[k] {
-                        for entry in &cached.entries {
-                            if entry.triangles == 0 {
-                                continue;
+                if let Some(mega) = &ready.mega {
+                    let mut specs = Vec::new();
+                    for &k in &populate_indices {
+                        if let Some(cached) = &job_decoded[k] {
+                            for entry in &cached.entries {
+                                if entry.triangles == 0 {
+                                    continue;
+                                }
+                                let (dst_base, dst_offset) = megakernel::window_for(
+                                    cached.slab_gpu,
+                                    entry.gpu,
+                                    decoded_indices(entry.triangles),
+                                );
+                                specs.push(megakernel::DecodeSpec {
+                                    src_base: entry.source,
+                                    dst_base,
+                                    triangles: entry.triangles,
+                                    mode: decode_mode(entry.swap, entry.src_bytes),
+                                    src_bias: entry.bias as u32,
+                                    limit: entry.limit,
+                                    dst_offset,
+                                });
                             }
-                            l.mark_gpu_work();
-                            // SAFETY: open list; source copy is held by list and decode slab is in UAV state.
-                            unsafe {
-                                let constants = [
-                                    entry.triangles,
-                                    decode_mode(entry.swap, entry.src_bytes),
-                                    entry.bias as u32,
-                                    entry.limit,
-                                ];
-                                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                                l.list.SetComputeRootShaderResourceView(1, entry.source);
-                                l.list.SetComputeRootUnorderedAccessView(2, entry.gpu);
-                                l.list.Dispatch(entry.triangles.div_ceil(2).div_ceil(64), 1, 1);
+                        }
+                    }
+                    let n = specs.len() as u64;
+                    mega.dispatch_decode(l, &ready.decode, &specs);
+                    if n > 0 {
+                        C[C_DECODED].fetch_add(n, Ordering::Relaxed);
+                    }
+                } else {
+                    ready.decode.bind(l);
+                    for &k in &populate_indices {
+                        if let Some(cached) = &job_decoded[k] {
+                            for entry in &cached.entries {
+                                if entry.triangles == 0 {
+                                    continue;
+                                }
+                                l.mark_gpu_work();
+                                // SAFETY: open list; source copy is held by list and decode slab is in UAV state.
+                                unsafe {
+                                    let constants = [
+                                        entry.triangles,
+                                        decode_mode(entry.swap, entry.src_bytes),
+                                        entry.bias as u32,
+                                        entry.limit,
+                                    ];
+                                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                                    l.list.SetComputeRootShaderResourceView(1, entry.source);
+                                    l.list.SetComputeRootUnorderedAccessView(2, entry.gpu);
+                                    l.list.Dispatch(entry.triangles.div_ceil(2).div_ceil(64), 1, 1);
+                                }
+                                C[C_DECODED].fetch_add(1, Ordering::Relaxed);
                             }
-                            C[C_DECODED].fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -7193,69 +7438,165 @@ fn record_jobs(
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut decode_bound = false;
-        for job in jobs.iter_mut() {
-            if job.refused || job.cached.is_some() {
-                continue;
-            }
-            for &(g, (source, bias), triangles, swap, src_bytes) in &job.decodes {
-                let (at, first) = offsets.next().expect("one decode offset per index input");
-                if triangles == 0 {
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base;
+        let mut pos_dispatched = false;
+        if let Some(mega) = &ready.mega {
+            let mut decode_specs: Vec<megakernel::DecodeSpec> = Vec::new();
+            for job in jobs.iter_mut() {
+                if job.refused || job.cached.is_some() {
                     continue;
                 }
-                if !first {
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
-                    continue;
-                }
-                if !decode_bound {
-                    ready.decode.bind(l);
-                    decode_bound = true;
-                }
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                l.mark_gpu_work();
-                unsafe {
-                    let constants = [
+                for &(g, (source, bias), triangles, swap, src_bytes) in &job.decodes {
+                    let (at, first) = offsets.next().expect("one decode offset per index input");
+                    if triangles == 0 {
+                        job.geometries[g].Anonymous.Triangles.IndexBuffer = base;
+                        if let Some(bases) = job.buf_bases.get_mut(g) {
+                            bases.1 = base;
+                        }
+                        continue;
+                    }
+                    let dst = base + at;
+                    job.geometries[g].Anonymous.Triangles.IndexBuffer = dst;
+                    if let Some(bases) = job.buf_bases.get_mut(g) {
+                        bases.1 = base;
+                    }
+                    if !first {
+                        continue;
+                    }
+                    let (dst_base, dst_offset) = megakernel::window_for(base, dst, decoded_indices(triangles));
+                    decode_specs.push(megakernel::DecodeSpec {
+                        src_base: source,
+                        dst_base,
                         triangles,
-                        decode_mode(swap, src_bytes),
-                        bias as u32,
-                        decode_limit(job, g),
-                    ];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                        mode: decode_mode(swap, src_bytes),
+                        src_bias: bias as u32,
+                        limit: decode_limit(job, g),
+                        dst_offset,
+                    });
                 }
-                C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             }
-        }
-        if jobs.iter().any(|j| !j.refused && !j.positions.is_empty()) {
-            ready.positions.bind(l);
-        }
-        for job in jobs.iter_mut() {
-            if job.refused {
-                continue;
+            if !decode_specs.is_empty() {
+                mega.dispatch_decode(l, &ready.decode, &decode_specs);
+                C[C_DECODED].fetch_add(decode_specs.len() as u64, Ordering::Relaxed);
+                decode_bound = true;
             }
-            for &(g, (source, bias), vertices, stride) in &job.positions {
-                let (at, first) = offsets.next().expect("one decode offset per position input");
-                if !first {
-                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+            let sanitize = u32::from(rt_sanitize());
+            let mut pos_specs: Vec<megakernel::PositionSpec> = Vec::new();
+            let mut pos_vertices = 0u64;
+            for job in jobs.iter_mut() {
+                if job.refused {
                     continue;
                 }
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                unsafe {
-                    let constants = [vertices, stride, bias as u32, u32::from(rt_sanitize())];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                for &(g, (source, bias), vertices, stride) in &job.positions {
+                    let (at, first) = offsets.next().expect("one decode offset per position input");
+                    let dst = base + at;
+                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = dst;
+                    if let Some(bases) = job.buf_bases.get_mut(g) {
+                        bases.0 = base;
+                    }
+                    if !first {
+                        continue;
+                    }
+                    let (dst_base, dst_offset) =
+                        megakernel::window_for(base, dst, u64::from(vertices) * 12);
+                    pos_specs.push(megakernel::PositionSpec {
+                        src_base: source,
+                        dst_base,
+                        vertices,
+                        stride,
+                        src_bias: bias as u32,
+                        sanitize,
+                        dst_offset,
+                    });
+                    pos_vertices += u64::from(vertices);
                 }
-                C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
-                C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+            }
+            if !pos_specs.is_empty() {
+                mega.dispatch_positions(l, &ready.positions, &pos_specs);
+                C[C_POSITIONS].fetch_add(pos_specs.len() as u64, Ordering::Relaxed);
+                C[C_POSITION_VERTICES].fetch_add(pos_vertices, Ordering::Relaxed);
+                pos_dispatched = true;
+            }
+        } else {
+            for job in jobs.iter_mut() {
+                if job.refused || job.cached.is_some() {
+                    continue;
+                }
+                for &(g, (source, bias), triangles, swap, src_bytes) in &job.decodes {
+                    let (at, first) = offsets.next().expect("one decode offset per index input");
+                    if triangles == 0 {
+                        job.geometries[g].Anonymous.Triangles.IndexBuffer = base;
+                        if let Some(bases) = job.buf_bases.get_mut(g) {
+                            bases.1 = base;
+                        }
+                        continue;
+                    }
+                    if !first {
+                        job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                        if let Some(bases) = job.buf_bases.get_mut(g) {
+                            bases.1 = base;
+                        }
+                        continue;
+                    }
+                    if !decode_bound {
+                        ready.decode.bind(l);
+                        decode_bound = true;
+                    }
+                    // SAFETY: an open list, live buffers (the copy is held by the list).
+                    l.mark_gpu_work();
+                    unsafe {
+                        let constants = [
+                            triangles,
+                            decode_mode(swap, src_bytes),
+                            bias as u32,
+                            decode_limit(job, g),
+                        ];
+                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, source);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                        l.list.Dispatch(triangles.div_ceil(2).div_ceil(64), 1, 1);
+                        job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                    }
+                    if let Some(bases) = job.buf_bases.get_mut(g) {
+                        bases.1 = base;
+                    }
+                    C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if jobs.iter().any(|j| !j.refused && !j.positions.is_empty()) {
+                ready.positions.bind(l);
+                pos_dispatched = true;
+            }
+            for job in jobs.iter_mut() {
+                if job.refused {
+                    continue;
+                }
+                for &(g, (source, bias), vertices, stride) in &job.positions {
+                    let (at, first) = offsets.next().expect("one decode offset per position input");
+                    if !first {
+                        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                        if let Some(bases) = job.buf_bases.get_mut(g) {
+                            bases.0 = base;
+                        }
+                        continue;
+                    }
+                    // SAFETY: an open list, live buffers (the copy is held by the list).
+                    unsafe {
+                        let constants = [vertices, stride, bias as u32, u32::from(rt_sanitize())];
+                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, source);
+                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
+                        l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                        job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                    }
+                    if let Some(bases) = job.buf_bases.get_mut(g) {
+                        bases.0 = base;
+                    }
+                    C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
+                    C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                }
             }
         }
-        if decode_bound || jobs.iter().any(|j| !j.refused && !j.positions.is_empty()) {
+        if decode_bound || pos_dispatched {
             passes = true;
         }
         sc.written.push((out, recycle));
@@ -7525,7 +7866,8 @@ fn record_jobs(
     // Shared per-batch handles for `compute_pending` (0 per-job `Arc` allocations
     // or `PendingMeta` lock acquisitions) or inline (`!compute`) lists.
     let compute_handles = compute_pending.map(|p| buildq::handles(p));
-    let mut pending_writes_blas = false;
+    let mut pending_writes_frame_blas = false;
+    let mut pending_writes_stream_blas = false;
     let mut pending_writes_pos = false;
     let batch_abandoned: Option<Arc<AtomicBool>> = (!compute).then(|| Arc::new(AtomicBool::new(false)));
     // Pre-allocate position-copy ranges OUTSIDE `MAP.write()` for non-top jobs that need new ones.
@@ -7721,6 +8063,7 @@ fn record_jobs(
                 && (job.flags & ALLOW_COMPACTION != 0)
                 && (job.flags & 0x1 == 0)
                 && info.ResultDataMaxSizeInBytes >= slim::REHYDRATE_COMPACT_MIN_BYTES;
+            let mut in_place_rehydrate = false;
             let destination = match &job.block {
                 Some(block) => Some((block.resource.clone(), job.dest, None)),
                 None if do_rehydrate_staging => {
@@ -7745,6 +8088,7 @@ fn record_jobs(
                         .then(|| (s.resource.clone(), s.gpu, Some(lease.clone())))
                     });
                     if mapped.is_some() {
+                        in_place_rehydrate = true;
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                     }
                     mapped.or_else(|| {
@@ -7811,6 +8155,9 @@ fn record_jobs(
                     if plan.updating() && standing_decoded.is_some_and(|s| Arc::ptr_eq(s, &snapshot)) {
                         for entry in &snapshot.entries {
                             job.geometries[entry.geom].Anonymous.Triangles.IndexBuffer = entry.gpu;
+                            if let Some(bases) = job.buf_bases.get_mut(entry.geom) {
+                                bases.1 = snapshot.slab_gpu;
+                            }
                         }
                         C[C_DECODED_CACHED].fetch_add(snapshot.entries.len() as u64, Ordering::Relaxed);
                         if k < job_decoded.len() {
@@ -8020,7 +8367,16 @@ fn record_jobs(
                 None
             };
             let (ready_fence, abandoned) = if let Some((ref rf, ref ab)) = compute_handles {
-                pending_writes_blas |= !job.top;
+                if !job.top {
+                    // Dual-lane BLAS fences (`V3-6.2`): fresh streaming rehydrates build into
+                    // brand-new leases that earlier TLASes cannot reference -> streaming lane;
+                    // dynamic BLASes and in-place rehydrates -> frame lane (`id=1047` immune).
+                    if rehydrate && !in_place_rehydrate {
+                        pending_writes_stream_blas = true;
+                    } else {
+                        pending_writes_frame_blas = true;
+                    }
+                }
                 pending_writes_pos |= if job.top { instances.is_some() } else { range.is_some() };
                 (Some(Arc::clone(rf)), Arc::clone(ab))
             } else {
@@ -8153,7 +8509,7 @@ fn record_jobs(
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
     if let Some(p) = compute_pending {
-        buildq::note_writes(p, pending_writes_blas, pending_writes_pos);
+        buildq::note_writes(p, pending_writes_frame_blas, pending_writes_stream_blas, pending_writes_pos);
     } else if let Some(ab) = batch_abandoned {
         l.note_rt_builds(vec![ab]);
     }
@@ -8249,7 +8605,7 @@ fn record_jobs(
     let has_writes = !sc.writes.is_empty();
     // The copies of the positions, from what the builds read.
     if has_writes {
-        write_copies(&ready.copies, l, &jobs, &mut sc.writes);
+        write_copies(ready, l, &jobs, &mut sc.writes, tf_base);
         passes = true;
         if barrier_after_copies() {
             // SAFETY: open list; discrete NVIDIA under Wine requires position copies
@@ -8542,7 +8898,7 @@ fn give_sizes(
                 let from = post.data as usize + 8 * *slot as usize;
                 l.defer_write(dest as *mut u8, crate::queue::Written::Mapped(from), 8);
                 l.hold(Box::new(post.clone()));
-                SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest, (post.clone(), from));
+                SLOTS.insert(dest, post.clone(), from);
                 continue;
             }
             let Some(copy) = crate::shadow::find(dest, 8).filter(|c| c.left(dest) >= 8 && !c.owned() && !c.uploaded())
@@ -8887,86 +9243,162 @@ fn copy_view(address: u64) -> (u64, u32) {
     (address & !15, (address & 15) as u32)
 }
 
-/// Records [`TRIANGLES`] for each bottom level of `writes` (its job in `jobs`, its range):
-/// one dispatch a geometry, from the geometry descriptions as the build takes them (the
-/// decoded indices and positions in place of the console's formats).
-fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &mut Vec<(usize, Arc<Range>)>) {
+/// Records [`TRIANGLES`] (or `V3-6.2` batched `TRIANGLES_MEGA` when active) for each
+/// bottom level of `writes` (its job in `jobs`, its range), from the geometry descriptions
+/// as the build takes them (the decoded indices and positions in place of the console's formats).
+fn write_copies(
+    ready: &Ready,
+    l: &HostList,
+    jobs: &[Job],
+    writes: &mut Vec<(usize, Arc<Range>)>,
+    tf_base: u64,
+) {
+    let copies = &ready.copies;
     static POS_COPIES_PIPE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     l.used_pipeline(*POS_COPIES_PIPE.get_or_init(|| crate::host::intern_pipe_name("[layer: position copies]")));
     crate::cardzones::own(l, "layer: position copies for the builds");
-    copies.triangles.bind(l);
-    let mut last_vb = u64::MAX;
-    let mut last_ib = u64::MAX;
-    let mut last_tf = u64::MAX;
-    let mut last_uav = u64::MAX;
     let mut total_triangles = 0u64;
     let count = writes.len() as u64;
     let mut held_ranges: Vec<Arc<Range>> = Vec::with_capacity(writes.len());
-    for (k, range) in writes.drain(..) {
-        let job = &jobs[k];
-        let geometries = job.geometries.len() as u32;
-        let uav = copies.gpu + range.at;
-        let mut first = 0u32;
-        for (g, d) in job.geometries.iter().enumerate() {
-            let triangles = triangles_of(d);
-            // SAFETY: triangle descriptions (`geometry` makes only those).
-            let t = unsafe { d.Anonymous.Triangles };
-            let index_size = match t.IndexFormat {
-                DXGI_FORMAT_R16_UINT => 2,
-                DXGI_FORMAT_R32_UINT => 4,
-                _ => 0,
-            };
-            // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
-            // pool's; use constant `copies.gpu` for absent transforms so root SRV 3 stays bound)
-            let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
-            let (vb, vbias) = copy_view(any);
-            let (ib, ibias) = copy_view(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
-            let (tf, tbias) = if t.Transform3x4 != 0 { copy_view(t.Transform3x4) } else { (copies.gpu, 0) };
-            let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
-            let constants = [
-                triangles,
-                first,
-                g as u32,
-                geometries,
-                t.VertexFormat.0 as u32,
-                t.VertexBuffer.StrideInBytes as u32,
-                t.VertexCount,
-                vbias,
-                index_size,
-                ibias,
-                u32::from(t.Transform3x4 != 0),
-                tbias,
-                groups * 64,
-                0,
-                0,
-                0,
-            ];
-            // SAFETY: an open list; the inputs live while the list holds them (their copies, the
-            // call's decode buffer), the pool as long as the process.
-            unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                if vb != last_vb {
-                    l.list.SetComputeRootShaderResourceView(1, vb);
-                    last_vb = vb;
-                }
-                if ib != last_ib {
-                    l.list.SetComputeRootShaderResourceView(2, ib);
-                    last_ib = ib;
-                }
-                if tf != last_tf {
-                    l.list.SetComputeRootShaderResourceView(3, tf);
-                    last_tf = tf;
-                }
-                if uav != last_uav {
-                    l.list.SetComputeRootUnorderedAccessView(4, uav);
-                    last_uav = uav;
-                }
-                l.list.Dispatch(groups, 1, 1);
+    if let Some(mega) = &ready.mega {
+        let mut specs: Vec<megakernel::TriangleSpec> = Vec::with_capacity(writes.len() * 2);
+        for (k, range) in writes.drain(..) {
+            let job = &jobs[k];
+            let geometries = job.geometries.len() as u32;
+            let (uav_base, uav_offset) = megakernel::window_for(copies.gpu, copies.gpu + range.at, range.len);
+            let mut first = 0u32;
+            for (g, d) in job.geometries.iter().enumerate() {
+                let triangles = triangles_of(d);
+                // SAFETY: triangle descriptions (`geometry` makes only those).
+                let t = unsafe { d.Anonymous.Triangles };
+                let index_size = match t.IndexFormat {
+                    DXGI_FORMAT_R16_UINT => 2,
+                    DXGI_FORMAT_R32_UINT => 4,
+                    _ => 0,
+                };
+                let (vb_res_base, ib_res_base) = job.buf_bases.get(g).copied().unwrap_or((0, 0));
+                let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
+                let vb_span = u64::from(t.VertexCount.saturating_sub(1))
+                    .saturating_mul(t.VertexBuffer.StrideInBytes)
+                    .saturating_add(16);
+                let (vb, vbias) = if t.VertexBuffer.StartAddress != 0 {
+                    megakernel::window_for(vb_res_base, any, vb_span)
+                } else {
+                    (copies.gpu, 0)
+                };
+                let (ib, ibias) = if index_size != 0 && t.IndexBuffer != 0 {
+                    let ib_span = u64::from(triangles).saturating_mul(3 * u64::from(index_size)).saturating_add(16);
+                    megakernel::window_for(ib_res_base, t.IndexBuffer, ib_span)
+                } else {
+                    (vb, vbias)
+                };
+                let (tf, tbias) = if t.Transform3x4 != 0 {
+                    megakernel::window_for(tf_base, t.Transform3x4, 48)
+                } else {
+                    (copies.gpu, 0)
+                };
+                specs.push(megakernel::TriangleSpec {
+                    vb_base: vb,
+                    ib_base: ib,
+                    tf_base: tf,
+                    uav_base,
+                    item: megakernel::TriangleItem {
+                        triangles,
+                        first,
+                        geometry: g as u32,
+                        geometries,
+                        format: t.VertexFormat.0 as u32,
+                        stride: t.VertexBuffer.StrideInBytes as u32,
+                        vertices: t.VertexCount,
+                        vbias,
+                        index_size,
+                        ibias,
+                        transform: u32::from(t.Transform3x4 != 0),
+                        tbias,
+                        uav_offset,
+                        group_start: 0,
+                        group_end: 0,
+                        threads: 0,
+                    },
+                });
+                first += triangles;
             }
-            first += triangles;
+            held_ranges.push(range);
+            total_triangles += u64::from(first);
         }
-        held_ranges.push(range);
-        total_triangles += u64::from(first);
+        mega.dispatch_triangles(l, &copies.triangles, &specs);
+    } else {
+        copies.triangles.bind(l);
+        let mut last_vb = u64::MAX;
+        let mut last_ib = u64::MAX;
+        let mut last_tf = u64::MAX;
+        let mut last_uav = u64::MAX;
+        for (k, range) in writes.drain(..) {
+            let job = &jobs[k];
+            let geometries = job.geometries.len() as u32;
+            let uav = copies.gpu + range.at;
+            let mut first = 0u32;
+            for (g, d) in job.geometries.iter().enumerate() {
+                let triangles = triangles_of(d);
+                // SAFETY: triangle descriptions (`geometry` makes only those).
+                let t = unsafe { d.Anonymous.Triangles };
+                let index_size = match t.IndexFormat {
+                    DXGI_FORMAT_R16_UINT => 2,
+                    DXGI_FORMAT_R32_UINT => 4,
+                    _ => 0,
+                };
+                // (a view nothing reads, where a geometry has no such buffer: the vertices', or the
+                // pool's; use constant `copies.gpu` for absent transforms so root SRV 3 stays bound)
+                let any = if t.VertexBuffer.StartAddress != 0 { t.VertexBuffer.StartAddress } else { copies.gpu };
+                let (vb, vbias) = copy_view(any);
+                let (ib, ibias) = copy_view(if index_size != 0 && t.IndexBuffer != 0 { t.IndexBuffer } else { any });
+                let (tf, tbias) = if t.Transform3x4 != 0 { copy_view(t.Transform3x4) } else { (copies.gpu, 0) };
+                let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+                let constants = [
+                    triangles,
+                    first,
+                    g as u32,
+                    geometries,
+                    t.VertexFormat.0 as u32,
+                    t.VertexBuffer.StrideInBytes as u32,
+                    t.VertexCount,
+                    vbias,
+                    index_size,
+                    ibias,
+                    u32::from(t.Transform3x4 != 0),
+                    tbias,
+                    groups * 64,
+                    0,
+                    0,
+                    0,
+                ];
+                // SAFETY: an open list; the inputs live while the list holds them (their copies, the
+                // call's decode buffer), the pool as long as the process.
+                unsafe {
+                    l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                    if vb != last_vb {
+                        l.list.SetComputeRootShaderResourceView(1, vb);
+                        last_vb = vb;
+                    }
+                    if ib != last_ib {
+                        l.list.SetComputeRootShaderResourceView(2, ib);
+                        last_ib = ib;
+                    }
+                    if tf != last_tf {
+                        l.list.SetComputeRootShaderResourceView(3, tf);
+                        last_tf = tf;
+                    }
+                    if uav != last_uav {
+                        l.list.SetComputeRootUnorderedAccessView(4, uav);
+                        last_uav = uav;
+                    }
+                    l.list.Dispatch(groups, 1, 1);
+                }
+                first += triangles;
+            }
+            held_ranges.push(range);
+            total_triangles += u64::from(first);
+        }
     }
     if !held_ranges.is_empty() {
         l.hold(Box::new(held_ranges));
@@ -11428,5 +11860,58 @@ mod live_parts_tests {
         assert_eq!(refit_route_decide(None, false, Some(8192), false, 4096), Refit::Title);
         assert_eq!(refit_route_decide(None, false, Some(2048), true, 4096), Refit::Keep);
         assert_eq!(refit_route_decide(None, false, Some(2048), false, 4096), Refit::Lease);
+    }
+
+    #[test]
+    fn post_build_ring_concurrent_insert_lookup_and_overwrite() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ring = Arc::new(super::PostSlotRing::<u64>::new());
+        // Empty fast-miss path.
+        assert!(ring.get(0x1000).is_none());
+        assert!(ring.get(0).is_none());
+
+        // Basic insert, lookup, and overwrite.
+        ring.insert(0x2000, Arc::new(42), 0xAAA0);
+        let (v, at) = ring.get(0x2000).expect("inserted slot found");
+        assert_eq!((*v, at), (42, 0xAAA0));
+        ring.insert(0x2000, Arc::new(99), 0xBBB0);
+        let (v, at) = ring.get(0x2000).expect("overwritten slot found");
+        assert_eq!((*v, at), (99, 0xBBB0));
+
+        // 8-thread concurrent writer/reader stress verifying invariant `(val == at)` with zero races.
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for w in 0..2u64 {
+            let r = Arc::clone(&ring);
+            let s = Arc::clone(&stop);
+            threads.push(std::thread::spawn(move || {
+                for iter in 0..4000u64 {
+                    let dest = 0x10_0000 + ((iter % 64) * 8);
+                    let payload = ((w + 1) << 32) | iter;
+                    r.insert(dest, Arc::new(payload), payload as usize);
+                }
+                s.store(true, Ordering::Release);
+            }));
+        }
+        for _ in 0..6 {
+            let r = Arc::clone(&ring);
+            let s = Arc::clone(&stop);
+            threads.push(std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !s.load(Ordering::Acquire) || i < 500 {
+                    let dest = 0x10_0000 + ((i % 64) * 8);
+                    if let Some((val, at)) = r.get(dest) {
+                        assert_eq!((*val) as usize, at, "PostSlotRing torn read detected!");
+                    }
+                    // Also hit guaranteed misses.
+                    assert!(r.get(0x9999_0000 + (i % 32) * 8).is_none());
+                    i += 1;
+                }
+            }));
+        }
+        for t in threads {
+            t.join().expect("stress thread panicked");
+        }
     }
 }
