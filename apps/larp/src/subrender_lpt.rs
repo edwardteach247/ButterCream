@@ -897,6 +897,12 @@ static P78_PROF_BUCKETS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_BUCKETS_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_ITEMS_634C: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_3261FD0_US: AtomicU64 = AtomicU64::new(0);
+static P78_PROF_BUCKET_US: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
 static P78_PROF_BUILD_A_US: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_BUILD_B_US: AtomicU64 = AtomicU64::new(0);
 static P78_PROF_BUILD_A_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -921,6 +927,11 @@ extern "system" fn p78_prof_3261fd0(bucket: usize) -> u64 {
     let dt = crate::subrender_order::tsc_delta_us(crate::subrender_order::rdtsc_now().wrapping_sub(t0));
     P78_PROF_BUCKETS_ACTIVE.fetch_add(1, Ordering::Relaxed);
     P78_PROF_3261FD0_US.fetch_add(u64::from(dt), Ordering::Relaxed);
+    let arr_base = base + 0x0840_A500;
+    if bucket >= arr_base {
+        let bidx = ((bucket - arr_base) / 0x460).min(3);
+        P78_PROF_BUCKET_US[bidx].fetch_add(u64::from(dt), Ordering::Relaxed);
+    }
     r
 }
 
@@ -950,6 +961,9 @@ extern "system" fn p78_hook_build_a(a1: usize, a2: usize, a3: usize, a4: usize, 
                 buckets_active = format_args!("{:.1}", P78_PROF_BUCKETS_ACTIVE.load(Ordering::Relaxed) as f64 / n),
                 items_634c = format_args!("{:.1}", P78_PROF_ITEMS_634C.load(Ordering::Relaxed) as f64 / n),
                 fn_3261fd0_ms = format_args!("{:.2}", P78_PROF_3261FD0_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                b0_ms = format_args!("{:.2}", P78_PROF_BUCKET_US[0].load(Ordering::Relaxed) as f64 / n / 1000.0),
+                b1_ms = format_args!("{:.2}", P78_PROF_BUCKET_US[1].load(Ordering::Relaxed) as f64 / n / 1000.0),
+                b2_ms = format_args!("{:.2}", P78_PROF_BUCKET_US[2].load(Ordering::Relaxed) as f64 / n / 1000.0),
                 build_a_ms = format_args!("{:.2}", P78_PROF_BUILD_A_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
                 build_b_ms = format_args!("{:.2}", P78_PROF_BUILD_B_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
                 build_a_calls = P78_PROF_BUILD_A_CALLS.load(Ordering::Relaxed),
@@ -987,6 +1001,9 @@ extern "system" fn p78_hook_build_b(a1: usize, a2: usize, a3: usize, a4: usize, 
                 buckets_active = format_args!("{:.1}", P78_PROF_BUCKETS_ACTIVE.load(Ordering::Relaxed) as f64 / n),
                 items_634c = format_args!("{:.1}", P78_PROF_ITEMS_634C.load(Ordering::Relaxed) as f64 / n),
                 fn_3261fd0_ms = format_args!("{:.2}", P78_PROF_3261FD0_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
+                b0_ms = format_args!("{:.2}", P78_PROF_BUCKET_US[0].load(Ordering::Relaxed) as f64 / n / 1000.0),
+                b1_ms = format_args!("{:.2}", P78_PROF_BUCKET_US[1].load(Ordering::Relaxed) as f64 / n / 1000.0),
+                b2_ms = format_args!("{:.2}", P78_PROF_BUCKET_US[2].load(Ordering::Relaxed) as f64 / n / 1000.0),
                 build_a_ms = format_args!("{:.2}", P78_PROF_BUILD_A_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
                 build_b_ms = format_args!("{:.2}", P78_PROF_BUILD_B_US.load(Ordering::Relaxed) as f64 / n / 1000.0),
                 build_a_calls = P78_PROF_BUILD_A_CALLS.load(Ordering::Relaxed),

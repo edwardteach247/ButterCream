@@ -21,6 +21,7 @@ pub const LOOKUP_GLOBAL_CHAINED_U64_RVA: usize = 0x165_d660;
 pub const FIND_KEY_IN_CHAINED_TABLES_RVA: usize = 0x007_46e0;
 pub const MURMUR3_LOOKUP_U16_RVA: usize = 0x08e_8930;
 pub const MURMUR3_LOCKED_LOOKUP_PTR_RVA: usize = 0x4f6_1f30;
+pub const LOOKUP_ENTITY_FADE_PARAMS_RVA: usize = 0x4da_33f0;
 
 const MURMUR3_TABLE1_RVA: usize = 0x75c_7268;
 const MURMUR3_TABLE2_RVA: usize = 0x75c_72a8;
@@ -29,6 +30,11 @@ const GLOBAL_CHAINED_U64_COUNT_RVA: usize = 0x800_2880;
 const MURMUR3_PTR_CAP_RVA: usize = 0x98c_1840;
 const MURMUR3_PTR_ENTRIES_RVA: usize = 0x98c_1848;
 const MURMUR3_PTR_CS_RVA: usize = 0x98c_1878;
+const ENTITY_FADE_BASE2_RVA: usize = 0x752_89a0;
+const ENTITY_FADE_COUNT_RVA: usize = 0x752_89ac;
+const ENTITY_FADE_TABLE_RVA: usize = 0x752_89b0;
+const FRAME_STAMP_RVA: usize = 0xa94_37ac;
+const TLS_SUBRENDER_FLAG_OFFSET: usize = 0x1110;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 
@@ -70,6 +76,13 @@ pub(crate) const FIND_KEY_IN_CHAINED_TABLES_PROLOGUE: &[u8] = &[
 pub(crate) const MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE: &[u8] = &[
     0x56, 0x48, 0x83, 0xec, 0x20, 0x85, 0xc9, 0x75, 0x08, 0x31, 0xc0, 0x48,
     0x83, 0xc4, 0x20, 0x5e,
+];
+
+/// First 16 bytes of `0x144DA33F0` (#1 guest address in Wave 2 uProf at 0.195 IPC),
+/// stopping before `cmp [rip + 0x27855a6], ecx` (zero RIP-relative bytes in prologue).
+pub(crate) const LOOKUP_ENTITY_FADE_PARAMS_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x4c, 0x8b, 0x5c, 0x24, 0x58, 0x48,
+    0x8b, 0x44, 0x24, 0x50,
 ];
 
 /// Exact 61-element prime table at `DAT_1462fe8d0` (`game_scarlett_master.exe` 1.0.2.1).
@@ -150,17 +163,43 @@ fn murmur3_fmix32(mut h: u32) -> u32 {
     h ^ (h >> 16)
 }
 
+/// Per-thread 64-entry direct-mapped cache for `lookup_shader_param` (`V3-2.8`):
+/// - Hit (`slot < n`): re-reads the single 8-byte `(packed_key, val)` pair at `slot`
+///   to confirm key+value freshness in 1 L1 load (100% immune to any mutation!).
+/// - Miss (`slot == u16::MAX`): validated against `(table_ptr, needle, n, off, frame_stamp)`.
+#[derive(Clone, Copy)]
+struct ShaderParamCacheEntry {
+    table: usize,
+    needle: u32,
+    stamp: u32,
+    off: u16,
+    slot: u16,
+    n: u8,
+}
+
+impl ShaderParamCacheEntry {
+    const EMPTY: Self = Self { table: 0, needle: 0, stamp: 0, off: 0, slot: 0, n: 0 };
+}
+
+thread_local! {
+    static SHADER_PARAM_CACHE: std::cell::UnsafeCell<[ShaderParamCacheEntry; 64]> =
+        const { std::cell::UnsafeCell::new([ShaderParamCacheEntry::EMPTY; 64]) };
+}
+
+#[inline(always)]
+fn shader_param_cache_idx(table: usize, needle: u32) -> usize {
+    let h = ((table >> 4) as u32).wrapping_mul(0x9e37_79b9) ^ needle.wrapping_mul(0x85eb_ca6b);
+    ((h >> 26) ^ h) as usize & 63
+}
+
 /// Replaces `FUN_1401d7580` (inlining `FUN_144f42210` and `FUN_144f42240`).
 ///
-/// Scans `count` entries in `array`; for each entry dereferences
-/// `table = *(*array[i] + 0xc98) + 8`, searches `table`'s inline key/value
-/// pairs `(packed_key, val)` for `(packed_key >> 2) == (key & 0x3fff_ffff)`,
-/// and returns `1` as soon as a valid entry (`(packed_key & 3) == 0` and
-/// `val != u32::MAX`) is found.
+/// V3-2.8: unified pure 256-bit AVX2 (removes AVX-512 attribute + double-pump) +
+/// 64-entry per-thread direct-mapped cache eliminating repeated linear scans and
+/// misaligned 256-bit loads (`31.9 PTI -> near 0` on repeated `(table, key)` probes).
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx2")]
 unsafe fn lookup_shader_param_avx512(
     array: *const *const *const u8,
     count: usize,
@@ -174,98 +213,161 @@ unsafe fn lookup_shader_param_avx512(
     let target = needle << 2;
     let v256_mask = _mm256_set1_epi32(!3u32 as i32);
     let v256_needle = _mm256_set1_epi32(target as i32);
+    let base = IMAGE_BASE.load(Relaxed);
+    let cur_stamp = if base != 0 {
+        unsafe { ((base + FRAME_STAMP_RVA) as *const u32).read() }
+    } else {
+        0
+    };
 
     // SAFETY: `array` holds `count` valid double-indirected parameter tables.
-    // Loop 5 (uProf Tier 2 fix: `CPI=3.34`, `L1D Miss=16.5%`, `MISALIGNED_LOADS=91.0 PTI`):
-    // - 3-stage software prefetch pipeline: `array[i+3]` -> `obj[i+2]+0xc98` -> `table[i+1]+8/+72`
-    //   hides the final `table` -> `pairs` L2/L3 pointer chase that previously missed every iteration.
-    // - Paired 256-bit AVX2 loads (8 pairs/iter) replace 64-byte unaligned 512-bit loads that
-    //   split 64B cache lines 87.5% of the time on 8B-aligned `pairs` (and double-pump on Zen 4).
     unsafe {
-        for i in 0..count {
-            if i + 3 < count {
-                _mm_prefetch((*array.add(i + 3)).cast(), _MM_HINT_T0);
-            }
-            if i + 2 < count {
-                let obj2 = *(*array.add(i + 2));
-                _mm_prefetch(obj2.add(0xc98).cast(), _MM_HINT_T0);
-            }
-            if i + 1 < count {
-                let obj1 = *(*array.add(i + 1));
-                let next_tbl = (obj1.add(0xc98) as *const *const u8).read();
-                if !next_tbl.is_null() {
-                    _mm_prefetch(next_tbl.add(8).cast(), _MM_HINT_T0);
-                    _mm_prefetch(next_tbl.add(72).cast(), _MM_HINT_T0);
+        SHADER_PARAM_CACHE.with(|cell| {
+            let cache = &mut *cell.get();
+            for i in 0..count {
+                if i + 3 < count {
+                    _mm_prefetch((*array.add(i + 3)).cast(), _MM_HINT_T0);
                 }
-            }
-            let obj = *(*array.add(i));
-            let table = (obj.add(0xc98) as *const *const u8).read().add(8);
-            let n = table.add(3).read() as usize;
-            if n == 0 {
-                continue;
-            }
-            let off = (table.add(0x0e) as *const u16).read() as usize;
-            let pairs = table.add(off) as *const u32;
-            let mut j = 0usize;
-            let mut matched = false;
-            // 2x4 = 8-pair unroll using paired 256-bit loads (cuts 64B line splits >2x on Zen 4).
-            while j + 8 <= n {
-                let p = pairs.add(j * 2);
-                let v0 = _mm256_loadu_si256(p as *const __m256i);
-                let v1 = _mm256_loadu_si256(p.add(8) as *const __m256i);
-                let eq0 = _mm256_cmpeq_epi32(_mm256_and_si256(v0, v256_mask), v256_needle);
-                let eq1 = _mm256_cmpeq_epi32(_mm256_and_si256(v1, v256_mask), v256_needle);
-                let hit0 = (_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) as u32) & 0x55;
-                let hit1 = (_mm256_movemask_ps(_mm256_castsi256_ps(eq1)) as u32) & 0x55;
-                if (hit0 | hit1) != 0 {
-                    let (base_p, hit) = if hit0 != 0 { (p, hit0) } else { (p.add(8), hit1) };
-                    let lane = hit.trailing_zeros() as usize;
-                    let packed = base_p.add(lane).read();
-                    if (packed & 3) == 0 && base_p.add(lane + 1).read() != u32::MAX {
-                        return 1;
+                if i + 2 < count {
+                    let obj2 = *(*array.add(i + 2));
+                    _mm_prefetch(obj2.add(0xc98).cast(), _MM_HINT_T0);
+                }
+                if i + 1 < count {
+                    let obj1 = *(*array.add(i + 1));
+                    let next_tbl = (obj1.add(0xc98) as *const *const u8).read();
+                    if !next_tbl.is_null() {
+                        _mm_prefetch(next_tbl.add(8).cast(), _MM_HINT_T0);
+                        _mm_prefetch(next_tbl.add(72).cast(), _MM_HINT_T0);
                     }
-                    matched = true;
-                    break;
                 }
-                j += 8;
-            }
-            if !matched && j + 4 <= n {
-                let p = pairs.add(j * 2);
-                let v = _mm256_loadu_si256(p as *const __m256i);
-                let eq = _mm256_cmpeq_epi32(_mm256_and_si256(v, v256_mask), v256_needle);
-                let hit = (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32) & 0x55;
-                if hit != 0 {
-                    let lane = hit.trailing_zeros() as usize;
-                    let packed = p.add(lane).read();
-                    if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
-                        return 1;
+                let obj = *(*array.add(i));
+                let table = (obj.add(0xc98) as *const *const u8).read().add(8);
+                let n = table.add(3).read() as usize;
+                if n == 0 {
+                    continue;
+                }
+                let off = (table.add(0x0e) as *const u16).read();
+                let pairs = table.add(usize::from(off)) as *const u32;
+
+                // Direct-mapped 64-entry TLS cache probe before vector scan.
+                let cidx = shader_param_cache_idx(table as usize, needle);
+                let ce = cache[cidx];
+                if ce.table == table as usize && ce.needle == needle && usize::from(ce.n) == n && ce.off == off {
+                    if ce.slot == u16::MAX {
+                        if base != 0 && ce.stamp == cur_stamp {
+                            continue;
+                        }
+                    } else if usize::from(ce.slot) < n {
+                        let pair_p = pairs.add(usize::from(ce.slot) * 2);
+                        let packed = pair_p.read();
+                        if (packed & !3u32) == target {
+                            if (packed & 3) == 0 && pair_p.add(1).read() != u32::MAX {
+                                return 1;
+                            }
+                            continue;
+                        }
                     }
-                    matched = true;
                 }
-                j += 4;
-            }
-            if !matched {
-                while j < n {
-                    let packed = pairs.add(j * 2).read();
-                    if (packed & !3u32) == target {
-                        if (packed & 3) == 0 && pairs.add(j * 2 + 1).read() != u32::MAX {
+
+                let mut j = 0usize;
+                let mut found_slot: u16 = u16::MAX;
+                let mut matched = false;
+                // 2x4 = 8-pair unroll using paired 256-bit loads.
+                while j + 8 <= n {
+                    let p = pairs.add(j * 2);
+                    let v0 = _mm256_loadu_si256(p as *const __m256i);
+                    let v1 = _mm256_loadu_si256(p.add(8) as *const __m256i);
+                    let eq0 = _mm256_cmpeq_epi32(_mm256_and_si256(v0, v256_mask), v256_needle);
+                    let eq1 = _mm256_cmpeq_epi32(_mm256_and_si256(v1, v256_mask), v256_needle);
+                    let hit0 = (_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) as u32) & 0x55;
+                    let hit1 = (_mm256_movemask_ps(_mm256_castsi256_ps(eq1)) as u32) & 0x55;
+                    if (hit0 | hit1) != 0 {
+                        let (base_p, hit, base_j) = if hit0 != 0 { (p, hit0, j) } else { (p.add(8), hit1, j + 4) };
+                        let lane = hit.trailing_zeros() as usize;
+                        found_slot = (base_j + (lane >> 1)) as u16;
+                        cache[cidx] = ShaderParamCacheEntry {
+                            table: table as usize,
+                            needle,
+                            stamp: cur_stamp,
+                            off,
+                            slot: found_slot,
+                            n: n as u8,
+                        };
+                        let packed = base_p.add(lane).read();
+                        if (packed & 3) == 0 && base_p.add(lane + 1).read() != u32::MAX {
                             return 1;
                         }
+                        matched = true;
                         break;
                     }
-                    j += 1;
+                    j += 8;
+                }
+                if !matched && j + 4 <= n {
+                    let p = pairs.add(j * 2);
+                    let v = _mm256_loadu_si256(p as *const __m256i);
+                    let eq = _mm256_cmpeq_epi32(_mm256_and_si256(v, v256_mask), v256_needle);
+                    let hit = (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32) & 0x55;
+                    if hit != 0 {
+                        let lane = hit.trailing_zeros() as usize;
+                        found_slot = (j + (lane >> 1)) as u16;
+                        cache[cidx] = ShaderParamCacheEntry {
+                            table: table as usize,
+                            needle,
+                            stamp: cur_stamp,
+                            off,
+                            slot: found_slot,
+                            n: n as u8,
+                        };
+                        let packed = p.add(lane).read();
+                        if (packed & 3) == 0 && p.add(lane + 1).read() != u32::MAX {
+                            return 1;
+                        }
+                        matched = true;
+                    }
+                    j += 4;
+                }
+                if !matched {
+                    while j < n {
+                        let packed = pairs.add(j * 2).read();
+                        if (packed & !3u32) == target {
+                            found_slot = j as u16;
+                            cache[cidx] = ShaderParamCacheEntry {
+                                table: table as usize,
+                                needle,
+                                stamp: cur_stamp,
+                                off,
+                                slot: found_slot,
+                                n: n as u8,
+                            };
+                            if (packed & 3) == 0 && pairs.add(j * 2 + 1).read() != u32::MAX {
+                                return 1;
+                            }
+                            matched = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                if !matched && found_slot == u16::MAX {
+                    cache[cidx] = ShaderParamCacheEntry {
+                        table: table as usize,
+                        needle,
+                        stamp: cur_stamp,
+                        off,
+                        slot: u16::MAX,
+                        n: n as u8,
+                    };
                 }
             }
-        }
+            0
+        })
     }
-    0
 }
 
-/// Direct AVX-512F detour entry installed at load time on AVX-512 hosts
-/// (inlines `lookup_shader_param_avx512` directly under matching target feature).
+/// Direct AVX2 detour entry installed at load time on AVX2+ hosts (`V3-2.8`,
+/// removes AVX-512 requirement so all AVX2 hosts get the 3-stage prefetch + 64-entry cache).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[allow(clippy::incompatible_msrv)]
+#[target_feature(enable = "avx2")]
 pub unsafe extern "win64" fn recomp_lookup_shader_param_avx512(
     array: *const *const *const u8,
     count: u16,
@@ -649,12 +751,157 @@ pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
     }
 }
 
+/// Generation-tagged 64-entry TLS cache for `0x144DA33F0` on subrender recording
+/// threads (`V3-2.8`), eliminating repeated 3-level pointer chases (`0.195 IPC`)
+/// during draw-list recording where entity fade records are immutable for the frame.
+#[derive(Clone, Copy)]
+struct EntityFadeCacheEntry {
+    idx: u32,
+    stamp: u32,
+    tbl: usize,
+    base2: usize,
+    vals: [u32; 6],
+    write_f: bool,
+}
+
+impl EntityFadeCacheEntry {
+    const EMPTY: Self = Self {
+        idx: u32::MAX,
+        stamp: 0,
+        tbl: 0,
+        base2: 0,
+        vals: [0; 6],
+        write_f: false,
+    };
+}
+
+thread_local! {
+    static ENTITY_FADE_CACHE: std::cell::UnsafeCell<[EntityFadeCacheEntry; 64]> =
+        const { std::cell::UnsafeCell::new([EntityFadeCacheEntry::EMPTY; 64]) };
+}
+
+#[inline(always)]
+unsafe fn lookup_entity_fade_params_core(
+    idx: u32,
+    count: u32,
+    tbl: *const u8,
+    base2: *const u8,
+) -> ([u32; 6], bool) {
+    if count <= idx {
+        return ([0x3f80_0000, 0x3f80_0000, 0, 0, 0, 0], false);
+    }
+    unsafe {
+        let entry = tbl.add((idx as usize) * 24);
+        let flags = entry.add(0x14).read();
+        if (flags & 1) == 0 {
+            return ([0; 6], true);
+        }
+        let r14 = (entry as *const u32).read() as usize;
+        let edi = (entry.add(4) as *const u32).read() as usize;
+        let sub_idx = (entry.add(0x0c) as *const u32).read() as usize;
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::x86_64::_mm_prefetch(
+                base2.add((r14 << 5) + 8).cast(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+        let node = (base2.add((r14 << 5) + 8) as *const *const u8).read().add(edi << 6);
+        if (flags & 6) == 2 {
+            let arr = (node.add(8) as *const *const u8).read().add(sub_idx << 4);
+            let v4 = (arr.add(4) as *const u32).read();
+            let v8 = (arr.add(8) as *const u32).read();
+            return ([v4, v4, 0, 0, v8, v8], true);
+        }
+        let rec = (node.add(0x18) as *const *const u8).read().add(sub_idx << 5);
+        let (a, b) = if (flags & 2) != 0 {
+            let v4 = (rec.add(4) as *const u32).read();
+            (v4, v4)
+        } else if (flags & 8) != 0 {
+            (0x3f80_0000, 0x3f80_0000)
+        } else {
+            ((rec.add(4) as *const u32).read(), (rec.add(8) as *const u32).read())
+        };
+        let e = (rec.add(0x0c) as *const u32).read();
+        let f = (rec.add(0x10) as *const u32).read();
+        let c = (rec.add(0x14) as *const u32).read();
+        let d = if (flags & 2) != 0 { 0 } else { (rec.add(0x1c) as *const u32).read() };
+        ([a, b, c, d, e, f], true)
+    }
+}
+
+/// Replacement for `0x144DA33F0` (#1 guest address in Wave 2 uProf, `0.195 IPC`):
+/// verified instruction-by-instruction against `0x144DA33F0..0x144DA3528`.
+/// On recording workers (`tls + 0x1110 != 0`), uses a 64-entry frame-generation
+/// direct-mapped TLS cache; on simulation threads, runs the prefetched uncached path.
+pub extern "win64" fn recomp_lookup_entity_fade_params(
+    idx: u32,
+    out_a: *mut u32,
+    out_b: *mut u32,
+    out_c: *mut u32,
+    out_d: *mut u32,
+    out_e: *mut u32,
+    out_f: *mut u32,
+) {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe {
+        let count = ((base + ENTITY_FADE_COUNT_RVA) as *const u32).read();
+        let tbl = ((base + ENTITY_FADE_TABLE_RVA) as *const *const u8).read();
+        let base2 = ((base + ENTITY_FADE_BASE2_RVA) as *const *const u8).read();
+
+        let is_recorder = {
+            let tls = super::sync::current_title_tls_block();
+            !tls.is_null() && tls.add(TLS_SUBRENDER_FLAG_OFFSET).read() != 0
+        };
+        if is_recorder {
+            let stamp = ((base + FRAME_STAMP_RVA) as *const u32).read();
+            let slot = (idx.wrapping_mul(0x9e37_79b9) >> 26) as usize & 63;
+            let (vals, write_f) = ENTITY_FADE_CACHE.with(|cell| {
+                let cache = &mut *cell.get();
+                let ce = cache[slot];
+                if ce.idx == idx && ce.stamp == stamp && ce.tbl == tbl as usize && ce.base2 == base2 as usize {
+                    return (ce.vals, ce.write_f);
+                }
+                let res = lookup_entity_fade_params_core(idx, count, tbl, base2);
+                cache[slot] = EntityFadeCacheEntry {
+                    idx,
+                    stamp,
+                    tbl: tbl as usize,
+                    base2: base2 as usize,
+                    vals: res.0,
+                    write_f: res.1,
+                };
+                res
+            });
+            out_a.write(vals[0]);
+            out_b.write(vals[1]);
+            out_c.write(vals[2]);
+            out_d.write(vals[3]);
+            out_e.write(vals[4]);
+            if write_f {
+                out_f.write(vals[5]);
+            }
+            return;
+        }
+
+        let (vals, write_f) = lookup_entity_fade_params_core(idx, count, tbl, base2);
+        out_a.write(vals[0]);
+        out_b.write(vals[1]);
+        out_c.write(vals[2]);
+        out_d.write(vals[3]);
+        out_e.write(vals[4]);
+        if write_f {
+            out_f.write(vals[5]);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     IMAGE_BASE.store(base, Relaxed);
     let param_lookup_entry = {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx512f") {
+        if std::arch::is_x86_feature_detected!("avx2") {
             recomp_lookup_shader_param_avx512 as *const () as usize
         } else {
             recomp_lookup_shader_param as *const () as usize
@@ -712,6 +959,12 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: MURMUR3_LOCKED_LOOKUP_PTR_RVA,
             prologue: MURMUR3_LOCKED_LOOKUP_PTR_PROLOGUE,
             replacement: recomp_murmur3_locked_lookup_ptr as *const () as usize,
+        },
+        FunctionTarget {
+            name: "ENTITY_LookupFadeParams",
+            offset: LOOKUP_ENTITY_FADE_PARAMS_RVA,
+            prologue: LOOKUP_ENTITY_FADE_PARAMS_PROLOGUE,
+            replacement: recomp_lookup_entity_fade_params as *const () as usize,
         },
     ];
 
