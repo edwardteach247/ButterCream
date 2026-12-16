@@ -7541,7 +7541,7 @@ impl Module {
 
     /// Whether the program holds a store to a buffer or an atomic (texture
     /// stores change no buffer).
-    fn stores_to_buffers(&self) -> bool {
+    pub(super) fn stores_to_buffers(&self) -> bool {
         let is_store: Vec<bool> = self
             .funcs
             .iter()

@@ -19,6 +19,7 @@ mod pairs;
 mod remat;
 mod sink;
 mod spec;
+mod uniform_analysis;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -336,6 +337,8 @@ pub(crate) struct Module {
     pub(crate) keep_first_lane: bool,
     /// Preserve `NonUniform` on `createHandleFromHeap` (`17-revive` `15e0e1b` / `iceboerg00/larp-amd`).
     pub(crate) keep_non_uniform: bool,
+    /// Cached cycle-aware uniformity analysis solutions (`uniform_analysis.rs`).
+    uniform_solutions: uniform_analysis::UniformityCache,
 }
 
 impl Module {
