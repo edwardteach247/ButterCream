@@ -194,6 +194,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // Optional spare-core-gated critical-section spin floor (`LARP_CS_SPIN_FLOOR`)
+    // must be configured BEFORE `bind_imports` resolves `EnterCriticalSection`.
+    larp_hle::spin_floor::configure();
     // The title's Bink exports go through the movie skipper when
     // LARP_SKIP_BINK / LARP_SKIP_INTRO ask for it (bound as before otherwise).
     let with_dlls = larp_hle::modules::bink::SkipMovies { inner: &with_dlls };
@@ -264,10 +267,12 @@ pub fn run(
                 }
             }
         }
-        larp_hle::modules::gameinput::install_dualsense_triggers();
+        larp_hle::modules::gameinput::install_dualsense_triggers(&hash, image.base());
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    // SysDependency render-half phase-aware spin tracking.
+    crate::thread_policy::start();
     // The settings file and pad remapping config before the hooks that read them.
     let settings_file = larp_hle::runtime::title().settings_file();
     larp_hle::modules::gameinput::padcfg::load(&settings_file);
@@ -337,15 +342,30 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     larp_core::phase::init();
+    larp_core::flight::init();
+    // Cutscene letterbox bar removal (`title+0x1914942`, auto on ultrawide >16:9 or `LARP_NO_LETTERBOX=1`).
+    crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     // Check untouched MADE bytes before subrender::recording_threads patches rank bounds,
     // then install longest-first recording order right after (P2: LARP_RECORD_ORDER).
     crate::subrender_order::check(image.base());
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    let subrender_threads = crate::subrender::recording_threads(&hash, image.base());
+    let subrender_threads =
+        crate::subrender::recording_threads(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    larp_hle::spin_floor::set_recorders(subrender_threads as u32, true);
     // SAFETY: image bytes verified by `check` above; no title thread runs yet.
     let order_active = unsafe { crate::subrender_order::install(image.base()) };
     // Install LarpCeption Waves 1-7 phase splits (4-way lighting, P11, RT phase=78 boost, dynamic ready-aware pop).
     crate::subrender_lpt::install(&hash, image.base(), subrender_threads, order_active);
+    // Scale frame task graph parallel-for batch contexts (default 4x via LARP_JOBPOOL_SCALE, 45-larp-frontier),
+    // expand 48B/32B GPU record pools (poolfix), convert full element-pool trap to empty return (poolfull),
+    // and guard vehicle GPU buffer pool free-list walks & double-allocs (vehfree + vehlock).
+    crate::jobpool::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
+    // Opt-in water disturber generation ordering (LARP_WATER_DISTURBER_ORDER=1, 49-sousa-larp PR #31).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { crate::water_order::install(&hash, image.base())? };
     // Install RAGE 9 CPU micro-arch optimizations (LARP_PSO_CACHE, LARP_CAS_TO_LOCK_ADD,
     // LARP_DIV4_PATCH, LARP_FAST_TANF, LARP_FAST_SCAN_4DA9EC0) on byte-verified retail build.
     if larp_game::hooks::hooks(&hash).and_then(|h| h.subrender).is_some() {
@@ -412,6 +432,9 @@ pub fn run(
     crate::hooks::rt_clarity(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // Null-vtable child entity guard (0xC0000005 read 0x28 at title+0xdab0ee/+0xdab157; LARP_CHILD_GUARD=0 disables).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     larp_hle::modules::gameinput::install_minigame(&hash, image.base());
@@ -458,6 +481,9 @@ pub fn run(
     // Task-graph join worker wake (`LARP_JOIN_WAKE`, default ON; 0/off disables).
     // SAFETY: mapped title image; no title thread runs yet; hash & all sites byte-checked.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    // SysDependency worker WaitOnAddress futex + Dekker exact wake + linked-pool recheck
+    // (installed AFTER joinwake verifies 0x4da4240 bytes; `LARP_JOB_FUTEX=0` disables).
+    crate::hooks::install_sysdep_futex(&hash, image.base());
     // Atomic `clzero` loop & `monitorx`/`mwaitx` patching on Intel CPUs (`LARP_PATCH_CLZERO`/`LARP_PATCH_WAITS`).
     #[cfg(windows)]
     larp_loader::patches_start(image.base());
@@ -503,6 +529,11 @@ pub fn run(
                 Some(larp_hle::rootsize::learned),
                 crate::subrender::wait_semaphores_info(),
             );
+            // Opt-in BLAKE3-verified pre-render record prefetch (`LARP_RECOMP_TUPDATE_OPT=1`).
+            larp_recomp::tupdate::install(
+                image.base(),
+                image.info().size_of_image as usize,
+            );
         }
         #[cfg(target_arch = "x86_64")]
         let _ = crate::p78_parallel::install(&hash, image.base());
@@ -529,6 +560,7 @@ pub fn run(
     larp_hle::overlay::playtime::checkpoint();
     larp_hle::bench_ipc::flush_on_exit();
     larp_hle::joinwake::at_exit();
+    crate::subrender_order::at_exit();
     println!("title exited with {code}");
     Ok(())
 }

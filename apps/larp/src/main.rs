@@ -16,10 +16,28 @@ macro_rules! eprintln {
 
 mod advisor;
 mod agility;
+
+/// Exported title static TLS slot index for native script hosts (VISE 0.6.0,
+/// `50-larp-nerr a122699`). Returns `u32::MAX` before the title image is mapped.
+/// Exported under both `NerrTitleTlsIndex` (VISE `Prepare-ViseCore.py` name)
+/// and `LarpTitleTlsIndex`.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "system" fn NerrTitleTlsIndex() -> u32 {
+    larp_loader::title_tls_index().unwrap_or(u32::MAX)
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "system" fn LarpTitleTlsIndex() -> u32 {
+    larp_loader::title_tls_index().unwrap_or(u32::MAX)
+}
 #[cfg(not(feature = "diagnostics"))]
 mod bigalloc;
 mod census;
 mod copyback;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod cpu_guard;
 mod effects;
 mod hair;
 mod heap_events;
@@ -27,6 +45,8 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
+mod letterbox;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -35,6 +55,10 @@ mod nvprofile;
 mod p78_parallel;
 mod pieces;
 mod play_log;
+mod poolfix;
+mod poolfull;
+mod precompile;
+mod prompt_switch;
 mod rage_opt;
 mod ramhooks;
 mod run;
@@ -44,10 +68,15 @@ mod startup_report;
 mod subrender;
 mod subrender_lpt;
 mod subrender_order;
+mod texture_api;
+mod thread_policy;
 #[cfg(windows)]
 mod tdr_cmd;
 mod tintfix;
 mod translate;
+mod vehfree;
+mod vehlock;
+mod water_order;
 mod weather;
 mod zeroing;
 mod ziplogs;

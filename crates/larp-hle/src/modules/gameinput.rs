@@ -25,8 +25,18 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod drop_pause;
+mod feedback;
+mod grace;
+mod takeover;
 mod taps;
+pub(crate) use feedback::set_feedback_strength;
+use feedback::Feedback;
 mod bt_haptics;
+// Optional full DualSense PS5 parity backend (`LARP_DS_PARITY=1`, default OFF; `50-larp-nerr f7d603f`,
+// adapted from Chris346logo's dualsense-ps5-parity, GPL-3.0-or-later).
+#[cfg(windows)]
+mod dualsense;
 // The PS5 build's haptics on a DualSense's actuators (LARP_DS_HAPTICS), ported from Darner.
 mod haptics;
 mod hidwatch;
@@ -131,12 +141,19 @@ pub fn set_ds_trigger_strength(percent: u8) {
     playstation::set_trigger_strength(percent);
 }
 
-/// Updates the live prompt hook whenever the connected pad OR active input device changes.
+/// Updates the live prompt hook whenever the connected pad OR active input device changes,
+/// with a `400 ms` hold debounce (`57-larp-more-better` `prompt_switch.rs`) in `Auto` mode
+/// so simultaneous stick+mouse blips never flicker button prompts.
 fn sync_live_prompts(pad_kind: ConnectedPad) {
+    const PROMPT_HOLD_US: u64 = 400_000;
     static LAST_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+    static PENDING_STYLE: AtomicU8 = AtomicU8::new(u8::MAX);
+    static PENDING_SINCE_US: AtomicU64 = AtomicU64::new(0);
+
     let effective = padfile::pad_kind_override().unwrap_or(pad_kind);
     let mode = mouse::controls_mode();
-    let style = if mode == mouse::ControlsMode::Auto && padfile::pad_kind_override().is_none() {
+    let auto_live = mode == mouse::ControlsMode::Auto && padfile::pad_kind_override().is_none();
+    let style = if auto_live {
         match last_input() {
             LastInput::KeyboardMouse => larp_game::prompts::Style::KeyCaps,
             LastInput::PlayStationPad => larp_game::prompts::Style::PlayStation,
@@ -153,6 +170,22 @@ fn sync_live_prompts(pad_kind: ConnectedPad) {
         larp_game::prompts::Style::PlayStation => 2,
         larp_game::prompts::Style::Nintendo => 3,
     };
+    let cur = LAST_STYLE.load(Ordering::Relaxed);
+    if cur == raw {
+        PENDING_STYLE.store(raw, Ordering::Relaxed);
+        return;
+    }
+    if auto_live && cur != u8::MAX {
+        let t = now();
+        if PENDING_STYLE.swap(raw, Ordering::Relaxed) != raw {
+            PENDING_SINCE_US.store(t, Ordering::Relaxed);
+            return;
+        }
+        let since = PENDING_SINCE_US.load(Ordering::Relaxed);
+        if t.saturating_sub(since) < PROMPT_HOLD_US {
+            return;
+        }
+    }
     if LAST_STYLE.swap(raw, Ordering::Relaxed) == raw {
         return;
     }
@@ -226,8 +259,28 @@ pub fn test_rumble() {
     });
 }
 
+/// Opt-in full DualSense PS5 Parity backend (`LARP_DS_PARITY=1`, default OFF).
+///
+/// ButterCreme keeps its existing legacy/native DualSense triggers, lightbar,
+/// and USB PadHaptics active by default; users opting into `LARP_DS_PARITY=1`
+/// get the single-backend SDL3 parity driver (triggers, R2 notch, Adaptive
+/// Speed Limiter, PS5 rumble, USB haptics, and DualSense speaker audio).
+pub(crate) fn parity() -> bool {
+    static PARITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARITY.get_or_init(|| {
+        std::env::var("LARP_DS_PARITY").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")
+        })
+    })
+}
+
 /// Stops active controller vibration and DualSense haptics cleanly before exit.
 pub fn shutdown() {
+    #[cfg(windows)]
+    if parity() {
+        dualsense::release();
+        return;
+    }
     haptics::shutdown();
     #[cfg(windows)]
     {
@@ -255,11 +308,19 @@ pub fn xinput_pad_present() -> bool {
 
 /// Installs the DualSense adaptive-trigger hook (with the PS5 R2 vehicle notch and rumble
 /// curve) unless `LARP_DS_TRIGGERS=0`, the DualSense haptics unless `LARP_DS_HAPTICS=0`,
-/// and a console control handler so Ctrl+C / Ctrl+Break / console close run orderly shutdown
-/// hooks before releasing active triggers and rumble (`#6810`).
-pub fn install_dualsense_triggers() {
+/// or the opt-in full PS5 Parity backend when `LARP_DS_PARITY=1`, plus a console control
+/// handler so Ctrl+C / Ctrl+Break / console close run orderly shutdown hooks before
+/// releasing active triggers and rumble (`#6810`).
+pub fn install_dualsense_triggers(blake3_hex: &str, base: usize) {
     #[cfg(windows)]
     install_console_ctrl_handler();
+    #[cfg(windows)]
+    if parity() {
+        dualsense::install(blake3_hex, base);
+        return;
+    }
+    #[cfg(not(windows))]
+    let _ = (blake3_hex, base);
     playstation::install_hook();
     haptics::install();
 }
@@ -1608,8 +1669,9 @@ impl Device {
             root_id: id,
             supported_input: kind(index),
             // Low, high, left-trigger, right-trigger (`0xF`) when trigger rumble or PlayStation is enabled.
-            rumble_motors: if index < PADS {
-                if trigger_rumble_enabled() || playstation::enabled() { 0xF } else { 0x3 }
+            // Stand-in device (`FALLBACK`) also advertises rumble motors for a pad that takes it over (`#6779`).
+            rumble_motors: if index < PADS || (index == FALLBACK && grace::switch_on()) {
+                if trigger_rumble_enabled() || (!parity() && playstation::enabled()) { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1730,6 +1792,10 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    grace: grace::Grace,
+    drop_pause: drop_pause::DropPause,
+    takeover: takeover::Takeover,
+    view_chords: [ViewChord; PADS],
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -1791,6 +1857,20 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+static ACTIVE_HUB: std::sync::OnceLock<&'static Hub> = std::sync::OnceLock::new();
+
+pub(super) fn wake_rumble_for_feedback_change() {
+    if let Some(hub) = ACTIVE_HUB.get() {
+        for slot in &hub.rumble {
+            slot.store(0, Ordering::Relaxed);
+        }
+        hub.rumble_dirty.store((1u8 << PADS) - 1, Ordering::Release);
+        let mut pending = lock(&hub.rumble_pending);
+        *pending = true;
+        hub.rumble_wake.notify_one();
+    }
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
@@ -1813,6 +1893,10 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                grace: grace::Grace::new(grace::from_env()),
+                drop_pause: Default::default(),
+                takeover: Default::default(),
+                view_chords: [ViewChord::default(); PADS],
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1836,6 +1920,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        let _ = ACTIVE_HUB.set(hub);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -1884,7 +1969,11 @@ impl Hub {
         if dirty == 0 {
             return;
         }
+        let muted = !Feedback::current().enabled();
         let unpack = |packed: u64| -> [u16; 4] {
+            if muted {
+                return [0; 4];
+            }
             [
                 packed as u16,
                 (packed >> 16) as u16,
@@ -1961,6 +2050,7 @@ impl Hub {
         });
         if pad_active {
             note_pad_input(pad_kind);
+            keep_screen_awake();
             #[cfg(windows)]
             pad_cursor::on_controller_gesture();
             menumouse::on_pad_activity();
@@ -2038,10 +2128,25 @@ impl State {
             }
         }
         let now = now();
+        let now_inst = Instant::now();
         let mut events = std::mem::take(&mut self.pending);
+        #[cfg(windows)]
+        mouse::retake_after_release();
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        } else {
+            // `26-mandy` `ViewChord`: hold standalone View 100 ms so `View+Menu` /
+            // `LB+RB+View` F10 chords do not leak View (world map) to the title,
+            // handing back short taps for 150 ms.
+            for (slot, pad) in pads.iter_mut().enumerate() {
+                match pad {
+                    Some(p) => {
+                        p.buttons = self.view_chords[slot].step(p.buttons, p.buttons, now_inst);
+                    }
+                    None => self.view_chords[slot] = ViewChord::default(),
+                }
+            }
         }
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
@@ -2059,8 +2164,24 @@ impl State {
                 self.update(hub, devices, slot, None, now, &mut events);
             }
         } else {
+            // DS4Windows / Steam Input / ViGEm virtual-pad grace period (`26-mandy`),
+            // controller-disconnected hold (`#6582`), and seamless stand-in takeover (`#6779`).
+            let mut pads = self.grace.poll(pads, now_inst);
             let any_pad = pads.iter().any(Option::is_some);
-            let fallback = (!any_pad).then(PadState::default);
+            let held_back = self.grace.on()
+                && self.drop_pause.poll(drop_pause::Seen {
+                    any_pad,
+                    last: last_input(),
+                    blocked,
+                });
+            let own = std::array::from_fn(|slot| self.slots[slot].connected);
+            let taken_over = if self.grace.on() {
+                self.takeover
+                    .poll(&mut pads, own, self.slots[FALLBACK].connected)
+            } else {
+                None
+            };
+            let fallback = taken_over.or_else(|| (!any_pad && !held_back).then(PadState::default));
             for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
                 // The keyboard also presses every connected pad: hosts list
                 // pads that press nothing (a keyboard's analog-joystick
@@ -2150,9 +2271,150 @@ fn host() -> Box<dyn Source> {
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
+            grace::XINPUT_HOST.store(true, Ordering::Relaxed);
             tracing::info!("host pads: XInput + native HID ({why})");
             Box::new(host::Host::default())
         }
+    }
+}
+
+/// Keeps the display awake while a controller is actively in use (`26-mandy ca9e31646` / `39-larp-amd 3b762b7`).
+fn keep_screen_awake() {
+    #[cfg(windows)]
+    {
+        static LAST_US: AtomicU64 = AtomicU64::new(0);
+        let t = now();
+        let prev = LAST_US.load(Ordering::Relaxed);
+        if prev != 0 && t.saturating_sub(prev) < 30_000_000 {
+            return;
+        }
+        if LAST_US
+            .compare_exchange(prev, t, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            use windows_sys::Win32::System::Power::{
+                ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
+            };
+            // SAFETY: resets Windows' display/idle timer for this poll.
+            unsafe {
+                SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            }
+        }
+    }
+}
+
+/// Settings-menu opening chords (`View + Menu` or `LB + RB + View`).
+const CHORD_VIEW_MENU: u32 = VIEW | MENU;
+const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
+
+fn opening_chord(buttons: u32) -> u32 {
+    [CHORD_VIEW_MENU, CHORD_BUMPERS_VIEW]
+        .into_iter()
+        .filter(|&chord| buttons & chord == chord)
+        .fold(0, |all, chord| all | chord)
+}
+
+/// View pressed alone waits 100 ms for the rest of a settings-menu chord before
+/// reaching the title, and short taps are handed back for 150 ms (`26-mandy`).
+const VIEW_WAIT: Duration = Duration::from_millis(100);
+const VIEW_REPLAY: Duration = Duration::from_millis(150);
+const VIEW_REPLAYS_QUEUED: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewHandBack {
+    replay: Option<Instant>,
+    queued: u8,
+    rest: bool,
+    title_down: bool,
+}
+
+impl ViewHandBack {
+    fn queue(&mut self) {
+        self.queued = (self.queued + 1).min(VIEW_REPLAYS_QUEUED);
+    }
+
+    fn replaying(&self) -> bool {
+        self.replay.is_some()
+    }
+
+    fn hold_from(&mut self, from: Instant, now: Instant) {
+        if now < from + VIEW_REPLAY {
+            self.replay = Some(from + VIEW_REPLAY);
+        }
+    }
+
+    fn apply(&mut self, mut out: u32, bit: u32, now: Instant) -> u32 {
+        if self.replay.is_some_and(|until| now >= until) {
+            self.replay = None;
+            self.rest = true;
+        }
+        if self.replay.is_some() {
+            out |= bit;
+        } else if std::mem::take(&mut self.rest) {
+            out &= !bit;
+        } else if self.queued > 0 && !self.title_down && out & bit == 0 {
+            self.queued -= 1;
+            self.replay = Some(now + VIEW_REPLAY);
+            out |= bit;
+        }
+        self.title_down = out & bit != 0;
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ViewChord {
+    since: Option<Instant>,
+    chord: bool,
+    waited: bool,
+    seen: Option<Instant>,
+    hand_back: ViewHandBack,
+    view_was: bool,
+}
+
+impl ViewChord {
+    fn step(&mut self, buttons: u32, title: u32, now: Instant) -> u32 {
+        let view = buttons & VIEW != 0;
+        let was = std::mem::replace(&mut self.view_was, view);
+        let chord = opening_chord(buttons) & VIEW != 0;
+        if !view {
+            if self.since.take().is_some() {
+                self.hand_back.queue();
+            } else if self.waited {
+                match self.seen {
+                    Some(from) => self.hand_back.hold_from(from, now),
+                    None => self.hand_back.queue(),
+                }
+            }
+            self.chord = false;
+            self.waited = false;
+            self.seen = None;
+        } else if chord {
+            if !was || self.since.is_some() {
+                self.chord = true;
+            }
+            self.since = None;
+        } else if !was {
+            self.since = Some(now);
+        } else if self
+            .since
+            .is_some_and(|since| now.duration_since(since) >= VIEW_WAIT)
+        {
+            self.since = None;
+            self.waited = true;
+        }
+        let mut out = title;
+        if self.since.is_some() {
+            out &= !VIEW;
+        }
+        if self.chord {
+            out &= !(VIEW | MENU);
+        }
+        let out = self.hand_back.apply(out, VIEW, now);
+        if self.waited && self.seen.is_none() && out & VIEW != 0 && !self.hand_back.replaying() {
+            self.seen = Some(now);
+        }
+        out
     }
 }
 
@@ -2629,13 +2891,34 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped. XInput has none; SDL drives them
 // (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
 // The title sends trigger levels in slot 0x50.
+/// Resolves which host pad slot rumble on device `index` targets (`#6779` + `grace`).
+fn rumble_slot(
+    index: usize,
+    taken_over: impl FnOnce() -> Option<usize>,
+    grace_host: impl FnOnce(usize) -> usize,
+) -> Option<usize> {
+    let seat = match index {
+        FALLBACK => taken_over()?,
+        slot if slot < PADS => slot,
+        _ => return None,
+    };
+    let host = grace_host(seat);
+    (host < PADS).then_some(host)
+}
+
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    let hub = device.hub();
+    let Some(slot) = rumble_slot(
+        device.index,
+        || hub.state().takeover.slot(),
+        |seat| hub.state().grace.host(seat),
+    ) else {
         return;
-    }
-    let [low, high, left_trigger, right_trigger] = if params.is_null() {
+    };
+    let feedback = Feedback::current();
+    let [low, high, left_trigger, right_trigger] = if params.is_null() || !feedback.enabled() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
@@ -2645,10 +2928,12 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let high = padcfg::scaled(high);
     let left_trigger = padcfg::scaled(left_trigger);
     let right_trigger = padcfg::scaled(right_trigger);
-    if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
+    if !parity() && playstation::enabled() {
+        playstation::set_levels(feedback, left_trigger, right_trigger);
     }
-    haptics::set_rumble(low, high);
+    if !parity() {
+        haptics::set_rumble(low, high);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
     // the rumble thread, which sets the newest on the host. The title calls
@@ -2661,9 +2946,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         | u64::from(speed(high)) << 16
         | u64::from(lt) << 32
         | u64::from(rt) << 48;
-    let hub = device.hub();
-    hub.rumble[device.index].store(wanted, Ordering::Relaxed);
-    hub.rumble_dirty.fetch_or(1 << device.index, Ordering::Release);
+    hub.rumble[slot].store(wanted, Ordering::Relaxed);
+    hub.rumble_dirty.fetch_or(1 << slot, Ordering::Release);
     {
         let mut pending = lock(&hub.rumble_pending);
         if !*pending {
@@ -2759,13 +3043,22 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     n as u32
 }
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+    if out.is_null() {
+        return false;
+    }
     match &reading(this).value {
-        Value::Pad(state) if !out.is_null() => {
+        Value::Pad(state) => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
             true
         }
-        _ => false,
+        Value::Keys(_) => {
+            // Clear stale buttons and axes so callers querying a non-gamepad
+            // reading do not retain old pad state (`18-larpcity-neo #422`).
+            // SAFETY: checked non-null.
+            unsafe { out.write(PadState::default()) };
+            false
+        }
     }
 }
 /// Kinds our devices do not have: no count, no state.
@@ -2972,7 +3265,7 @@ mod host {
                 });
             });
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
+                if super::parity() || super::playstation::mode() == super::playstation::Mode::Off {
                     self.ps_cache.clear();
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);

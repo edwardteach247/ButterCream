@@ -1396,6 +1396,10 @@ fn render_scale(def: &Setting, value: Option<f64>) -> Option<(u32, u32)> {
 }
 
 pub unsafe fn applying(block: *mut u8) {
+    // In-game "Vibration & Haptics Strength" slider (`0..=10` at `block+0x230`, #17).
+    // SAFETY: the title's 0x6F8-byte settings block.
+    let feedback_strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::set_feedback_strength(feedback_strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;

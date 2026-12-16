@@ -726,10 +726,13 @@ pub extern "system" fn VirtualAllocEx(
     done
 }
 
-/// Pass-through `VirtualFree` for the memory API set.
+/// Pass-through `VirtualFree` for the memory API set, keeping `xmem`'s
+/// placeholder/private-commit bookkeeping synchronized (`#6901`).
 pub extern "system" fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32 {
-    // SAFETY: host export forwarded with identical arguments.
-    unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) }
+    super::xmem::on_title_virtual_free(address, size, kind, || {
+        // SAFETY: host export forwarded with identical arguments.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(address, size, kind) }
+    })
 }
 
 pub(crate) fn module() -> HleModule {

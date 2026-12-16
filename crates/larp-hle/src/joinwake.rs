@@ -1,3 +1,5 @@
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+
 //! `LARP_JOIN_WAKE=1|all|report|0` (default `1`; `0`/`off` disables: nothing
 //! placed, behaviour unchanged): when the title's main thread enters a
 //! task-graph join (`TaskGraph_WaitAndReset` `0x145098940`) whose graph is not
@@ -13,12 +15,13 @@
 //! - Verifies the executable BLAKE3 hash and all 7 code sites byte-for-byte
 //!   before patching a single byte, and guards all pointer derefs inside `hookguard`.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use larp_loader::callhook::{self, Regs};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 
 const KNOWN_BLAKE3: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -92,15 +95,15 @@ const QUEUE_POP: usize = 0x04d9_da60;
 const QUEUE_POP_BYTES: [u8; 15] = [
     0x8b, 0x41, 0x04, 0x41, 0x89, 0xc0, 0x89, 0xc2, 0x41, 0x81, 0xe0, 0xff, 0x07, 0x00, 0x00,
 ];
-const SIGNAL_PENDING: usize = 0x04da_4200;
-const SIGNAL_BYTES: [u8; 60] = [
+pub(crate) const SIGNAL_PENDING: usize = 0x04da_4200;
+pub(crate) const SIGNAL_BYTES: [u8; 60] = [
     0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0x83, 0xc6, 0x0f, 0xc1, 0xee,
     0x04, 0x89, 0xf2, 0xe8, 0x28, 0x00, 0x00, 0x00, 0x2b, 0x77, 0x14, 0x85, 0xf6, 0x7e, 0x09, 0x48,
     0x8b, 0x4f, 0x28, 0x48, 0x85, 0xc9, 0x75, 0x07, 0x48, 0x83, 0xc4, 0x28, 0x5f, 0x5e, 0xc3, 0x89,
     0xf2, 0x48, 0x83, 0xc4, 0x28, 0x5f, 0x5e, 0xe9, 0x04, 0x00, 0x00, 0x00,
 ];
-const WAKE_WORKERS: usize = 0x04da_4240;
-const WAKE_BYTES: [u8; 150] = [
+pub(crate) const WAKE_WORKERS: usize = 0x04da_4240;
+pub(crate) const WAKE_BYTES: [u8; 150] = [
     0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x71, 0x14, 0x48, 0x85, 0xf6,
     0x74, 0x79, 0x48, 0x8b, 0x01, 0x39, 0xf2, 0x49, 0x89, 0xf0, 0x0f, 0x4d, 0xd6, 0x49, 0xc1, 0xe0,
     0x06, 0x45, 0x31, 0xc9, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -112,6 +115,21 @@ const WAKE_BYTES: [u8; 150] = [
     0x48, 0xff, 0xc7, 0x48, 0x83, 0xc3, 0x40, 0x85, 0xd2, 0x7f, 0xc4, 0x48, 0x83, 0xc4, 0x20, 0x5b,
     0x5d, 0x5f, 0x5e, 0x41, 0x5e, 0xc3,
 ];
+
+/// Descriptor wait (`0x1405df600`) pre-wake call site (`0x1405df640`, W9C+-4 `LARP_JOINWAKE_5DF640`).
+const DESC_WAIT_FN: usize = 0x005d_f600;
+const DESC_WAIT_BODY: [u8; 81] = [
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x41, 0x0f, 0xb6, 0xc0, 0x48, 0x8d, 0x04, 0x80, 0x83, 0x7c, 0x81,
+    0x08, 0x00, 0x78, 0x37, 0x8a, 0x44, 0x81, 0x10, 0x84, 0xc0, 0x78, 0x2f, 0x0f, 0xb6, 0xc0, 0x48,
+    0x89, 0xd6, 0xc1, 0xe0, 0x04, 0x8b, 0x0c, 0x02, 0x85, 0xc9, 0x74, 0x1f, 0x48, 0x01, 0xc6, 0xb9,
+    0x00, 0x00, 0x00, 0x80, 0xf0, 0x0f, 0xc1, 0x0e, 0x85, 0xc9, 0x74, 0x09, 0x48, 0x8b, 0x4e, 0x08,
+    0xe8, 0x8b, 0x8e, 0xb9, 0xff, 0xc7, 0x06, 0x00, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4, 0x20, 0x5e,
+    0xc3,
+];
+const DESC_WAIT_CALL: usize = 0x005d_f640;
+const DESC_WAIT_CALL_BYTES: [u8; 5] = [0xe8, 0x8b, 0x8e, 0xb9, 0xff];
+const WAIT_THUNK: usize = 0x0017_84d0;
+const WAIT_THUNK_BYTES: [u8; 12] = [0xba, 0xff, 0xff, 0xff, 0xff, 0x48, 0xff, 0x25, 0x44, 0xb6, 0x61, 0x06];
 
 /// Four pool objects (0x40 bytes each) from `0x1471bfd00`.
 const POOLS: usize = 0x071b_fd00;
@@ -127,6 +145,14 @@ static TRACK_STATS: AtomicBool = AtomicBool::new(false);
 static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
+static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AFTER_WAIT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Return-address stack for `TaskGraph_WaitAndReset` when `LARP_JOIN_WAKE_PENDING=1`
+    /// intercepts function return via `after_stub_int` (never touches mid-function `WAIT_END`!).
+    static JOIN_RET_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
 static SEEN_MADE: [AtomicBool; 4] = [
     AtomicBool::new(false),
     AtomicBool::new(false),
@@ -146,6 +172,8 @@ struct Counters {
     bad_pool: AtomicU64,
     bad_link: AtomicU64,
     before_main: AtomicU64,
+    desc_waits: AtomicU64,
+    desc_wake_calls: AtomicU64,
 }
 
 static C: Counters = Counters {
@@ -165,6 +193,8 @@ static C: Counters = Counters {
     bad_pool: AtomicU64::new(0),
     bad_link: AtomicU64::new(0),
     before_main: AtomicU64::new(0),
+    desc_waits: AtomicU64::new(0),
+    desc_wake_calls: AtomicU64::new(0),
 };
 
 fn mode() -> Mode {
@@ -177,13 +207,21 @@ fn mode() -> Mode {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct PoolState {
-    n: u32,
-    busy: u32,
-    queued: u32,
+pub(crate) struct PoolState {
+    pub(crate) n: u32,
+    pub(crate) busy: u32,
+    pub(crate) queued: u32,
 }
 
-fn pool_addr(i: usize) -> usize {
+pub(crate) fn pools_ok() -> bool {
+    POOLS_OK.load(Relaxed)
+}
+
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
+pub(crate) fn pool_addr(i: usize) -> usize {
     BASE.load(Relaxed) + POOLS + i * POOL_STRIDE
 }
 
@@ -207,7 +245,7 @@ fn compute_wake_ask(m: Mode, p: PoolState) -> (u32, u32) {
     (ask, wake)
 }
 
-fn state(i: usize) -> Option<PoolState> {
+pub(crate) fn state(i: usize) -> Option<PoolState> {
     if !POOLS_OK.load(Relaxed) || i > 3 {
         return None;
     }
@@ -241,13 +279,217 @@ fn state(i: usize) -> Option<PoolState> {
 
 type WakeFn = unsafe extern "C" fn(u64, u32);
 
-fn title_wake(pool: usize, ask: u32) {
+pub(crate) fn title_wake(pool: usize, ask: u32) {
     // SAFETY: `Job_PoolWakeWorkers` bytes were verified whole at install;
     // `pool` was validated by `state()`.
     unsafe {
         let f: WakeFn = std::mem::transmute::<usize, WakeFn>(BASE.load(Relaxed) + WAKE_WORKERS);
         f(pool as u64, ask);
     }
+}
+
+/// For tests that lay the title's pools out in virtual memory.
+#[cfg(test)]
+pub(crate) fn set_for_test(base: usize) {
+    BASE.store(base, Relaxed);
+    POOLS_OK.store(true, Relaxed);
+}
+
+/// Computes `LARP_MAIN_PRIO` target priority (default `1` = `ABOVE_NORMAL` when
+/// active and not in report-only mode; only raises above `before`).
+fn main_priority(raw: Option<&str>, before: i32, report_only: bool) -> Option<i32> {
+    let p = match raw.map(str::trim) {
+        None | Some("") if report_only => return None,
+        None | Some("" | "on" | "true") => 1,
+        Some("0" | "off" | "false" | "no") => return None,
+        Some(v) => v.parse::<i32>().ok()?,
+    };
+    ((1..=2).contains(&p) && p > before).then_some(p)
+}
+
+#[cold]
+#[inline(never)]
+fn identify_main() {
+    // SAFETY: pseudo-handle of the current (title-main) thread.
+    let thread = unsafe { GetCurrentThread() };
+    let before = unsafe { GetThreadPriority(thread) };
+    if before == i32::MAX {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, "could not read title-main thread priority");
+        return;
+    }
+    tracing::info!(priority = before, "join wake: title-main identified");
+    let Some(p) = main_priority(
+        std::env::var("LARP_MAIN_PRIO").ok().as_deref(),
+        before,
+        mode() == Mode::Report,
+    ) else {
+        return;
+    };
+    if unsafe { SetThreadPriority(thread, p) } != 0 {
+        tracing::info!(from = before, to = p, "title-main priority raised (LARP_MAIN_PRIO)");
+    } else {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(%error, from = before, to = p, "could not raise title-main priority (LARP_MAIN_PRIO)");
+    }
+}
+
+fn acts_on(main: u32, tid: u32) -> bool {
+    main != 0 && main == tid
+}
+
+pub type WaitThunk = unsafe extern "system" fn(usize) -> u32;
+
+pub fn descriptor_wait_installed() -> bool {
+    DESC_ACTIVE.load(Relaxed)
+}
+
+pub fn descriptor_wait_requested() -> bool {
+    default_on(std::env::var("LARP_JOINWAKE_5DF640").ok().as_deref())
+}
+
+fn default_on(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+/// Descriptor wait (`0x1405df640`) with pre-wake policy on `title-main`.
+///
+/// # Safety
+/// The descriptor wait hook is installed and the guest handle is valid.
+pub unsafe extern "system" fn desc_wait(handle: usize) -> u32 {
+    if DESC_ACTIVE.load(Relaxed) {
+        desc_entered();
+    }
+    unsafe {
+        let wait = std::mem::transmute::<usize, WaitThunk>(BASE.load(Relaxed) + WAIT_THUNK);
+        wait(handle)
+    }
+}
+
+fn desc_entered() {
+    // SAFETY: plain Win32 query.
+    let tid = unsafe { GetCurrentThreadId() };
+    if !acts_on(MAIN_TID.load(Relaxed), tid) {
+        return;
+    }
+    let m = mode();
+    let track = TRACK_STATS.load(Relaxed);
+    let plan = crate::hookguard::guard("join wake (LARP_JOINWAKE_5DF640) at descriptor wait", || {
+        C.desc_waits.fetch_add(1, Relaxed);
+        compute_pool_plan(m, track)
+    });
+    if m.wakes() {
+        for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
+            C.desc_wake_calls.fetch_add(1, Relaxed);
+            title_wake(pool, ask);
+        }
+    }
+}
+
+unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
+    // SAFETY: mapped title image at `base`, verified before patching.
+    let body = unsafe { std::slice::from_raw_parts((base + DESC_WAIT_FN) as *const u8, DESC_WAIT_BODY.len()) };
+    let thunk = unsafe { std::slice::from_raw_parts((base + WAIT_THUNK) as *const u8, WAIT_THUNK_BYTES.len()) };
+    if body != DESC_WAIT_BODY || thunk != WAIT_THUNK_BYTES {
+        tracing::warn!("join wake: descriptor wait at 0x1405df640 did not match expected bytes; not placed");
+        return;
+    }
+    if let Err(e) = unsafe {
+        larp_loader::call_site(base + DESC_WAIT_CALL, &DESC_WAIT_CALL_BYTES, hook as *const () as usize)
+    } {
+        tracing::warn!("join wake: descriptor wait hook not placed ({e})");
+        return;
+    }
+    DESC_ACTIVE.store(true, Relaxed);
+    tracing::info!("join wake (LARP_JOINWAKE_5DF640=1): active on descriptor wait 0x1405df640 (main thread only)");
+}
+
+/// Safe function-return exit hook for `TaskGraph_WaitAndReset` (replaces
+/// `(*regs).ret` only when `LARP_JOIN_WAKE_PENDING=1`; never touches mid-function `WAIT_END`).
+unsafe extern "C" fn wait_exited(_rax: u64, slot: *mut u64) {
+    let saved = JOIN_RET_STACK.with(|s| {
+        let mut s = s.borrow_mut();
+        let ret = s.pop();
+        if s.is_empty() {
+            crate::joinpending::join_closed();
+        }
+        ret
+    });
+    let Some(ret) = saved else {
+        std::process::abort();
+    };
+    // SAFETY: `after_stub_int`'s return-address slot.
+    unsafe { *slot = ret };
+}
+
+fn compute_pool_plan(m: Mode, track: bool) -> [(usize, u32); 5] {
+    let mut plan = [(0usize, 0u32); 5];
+    let s: [Option<PoolState>; 4] = [state(0), state(1), state(2), state(3)];
+    for i in 0..4 {
+        if s[i].is_some() {
+            SEEN_MADE[i].store(true, Relaxed);
+        } else if SEEN_MADE[i].load(Relaxed) {
+            C.bad_pool.fetch_add(1, Relaxed);
+        }
+    }
+    if track {
+        if s[0].is_some_and(|p| p.queued > 0) {
+            C.queued0.fetch_add(1, Relaxed);
+        }
+        if s.iter().flatten().any(|p| p.queued > 0) {
+            C.queued_any.fetch_add(1, Relaxed);
+        }
+        if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
+            C.could_help.fetch_add(1, Relaxed);
+        }
+    }
+    for i in 0..4 {
+        if let Some(p) = s[i] {
+            let (ask, wake) = compute_wake_ask(m, p);
+            if m == Mode::Report {
+                let (_, would) = compute_wake_ask(Mode::Queued, p);
+                C.would_wake.fetch_add(u64::from(would), Relaxed);
+            } else if wake > 0 {
+                plan[i] = (pool_addr(i), ask);
+                C.woken[i].fetch_add(u64::from(wake), Relaxed);
+            }
+        }
+    }
+    // Pool 0's demand above its workers spills to its linked pool (+0x28).
+    if m == Mode::Queued
+        && let Some(p) = s[0]
+    {
+        let excess = p.busy.saturating_add(p.queued).saturating_sub(p.n);
+        if excess > 0 {
+            // SAFETY: pool 0 object was validated by `state(0)`.
+            let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
+            if link != 0 {
+                match (0..4).find(|&k| pool_addr(k) == link) {
+                    Some(k) if k != 0 => {
+                        if let Some(q) = state(k) {
+                            let ask = q.busy.saturating_add(excess).min(q.n);
+                            let wake = ask.saturating_sub(q.busy);
+                            if wake > 0 {
+                                if plan[k].0 != 0 {
+                                    plan[k].1 = plan[k].1.max(ask);
+                                } else {
+                                    plan[4] = (link, ask);
+                                }
+                                C.woken_spill.fetch_add(u64::from(wake), Relaxed);
+                            }
+                        } else {
+                            C.bad_pool.fetch_add(1, Relaxed);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        C.bad_link.fetch_add(1, Relaxed);
+                    }
+                }
+            }
+        }
+    }
+    plan
 }
 
 /// Computes scaled RAGE internal job-pool worker count for high-core PCs
@@ -362,7 +604,9 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if main == 0 {
         let ret_off = ret.wrapping_sub(BASE.load(Relaxed) as u64);
         if ret_off == MAIN_JOIN_RET {
-            MAIN_TID.store(tid, Relaxed);
+            if MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed).is_ok() {
+                identify_main();
+            }
         } else {
             crate::hookguard::guard("join wake (LARP_JOIN_WAKE) before main", || {
                 // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
@@ -386,86 +630,32 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     let m = mode();
 
     // Guard our Rust inspection (including graph+0x48/+0xb0 reads); invoke the title's wake loop outside catch_unwind.
-    let plan: [(usize, u32); 5] = crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join", || {
-        // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
-        let (count, nodes) = unsafe {
-            (
-                ((graph + 0x48) as *const u32).read_volatile(),
-                ((graph + 0xb0) as *const u32).read_volatile(),
-            )
-        };
-        if count == 0 || nodes == 0 {
-            return [(0usize, 0u32); 5];
+    let (active_join, plan): (bool, [(usize, u32); 5]) =
+        crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join", || {
+            // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
+            let (count, nodes) = unsafe {
+                (
+                    ((graph + 0x48) as *const u32).read_volatile(),
+                    ((graph + 0xb0) as *const u32).read_volatile(),
+                )
+            };
+            if count == 0 || nodes == 0 {
+                return (false, [(0usize, 0u32); 5]);
+            }
+            // Mark join open BEFORE reading queues (`LARP_JOIN_WAKE_PENDING`; no-op when off).
+            crate::joinpending::join_open();
+            C.joins.fetch_add(1, Relaxed);
+            (true, compute_pool_plan(m, track))
+        });
+
+    if active_join && crate::joinpending::active() {
+        let after = AFTER_WAIT.load(Relaxed);
+        if after != 0 {
+            JOIN_RET_STACK.with(|s| s.borrow_mut().push(ret));
+            // SAFETY: `callhook::before_thunk_int` stack return slot.
+            unsafe { (*regs).ret = after as u64 };
         }
-        C.joins.fetch_add(1, Relaxed);
-        let mut plan = [(0usize, 0u32); 5];
-        let s: [Option<PoolState>; 4] = [state(0), state(1), state(2), state(3)];
-        for i in 0..4 {
-            if s[i].is_some() {
-                SEEN_MADE[i].store(true, Relaxed);
-            } else if SEEN_MADE[i].load(Relaxed) {
-                C.bad_pool.fetch_add(1, Relaxed);
-            }
-        }
-        if track {
-            if s[0].is_some_and(|p| p.queued > 0) {
-                C.queued0.fetch_add(1, Relaxed);
-            }
-            if s.iter().flatten().any(|p| p.queued > 0) {
-                C.queued_any.fetch_add(1, Relaxed);
-            }
-            if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
-                C.could_help.fetch_add(1, Relaxed);
-            }
-        }
-        for i in 0..4 {
-            if let Some(p) = s[i] {
-                let (ask, wake) = compute_wake_ask(m, p);
-                if m == Mode::Report {
-                    let (_, would) = compute_wake_ask(Mode::Queued, p);
-                    C.would_wake.fetch_add(u64::from(would), Relaxed);
-                } else if wake > 0 {
-                    plan[i] = (pool_addr(i), ask);
-                    C.woken[i].fetch_add(u64::from(wake), Relaxed);
-                }
-            }
-        }
-        // Pool 0's demand above its workers spills to its linked pool (+0x28).
-        if m == Mode::Queued
-            && let Some(p) = s[0]
-        {
-            let excess = p.busy.saturating_add(p.queued).saturating_sub(p.n);
-            if excess > 0 {
-                // SAFETY: pool 0 object was validated by `state(0)`.
-                let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
-                if link != 0 {
-                    match (0..4).find(|&k| pool_addr(k) == link) {
-                        Some(k) if k != 0 => {
-                            if let Some(q) = state(k) {
-                                let ask = q.busy.saturating_add(excess).min(q.n);
-                                let wake = ask.saturating_sub(q.busy);
-                                if wake > 0 {
-                                    if plan[k].0 != 0 {
-                                        plan[k].1 = plan[k].1.max(ask);
-                                    } else {
-                                        plan[4] = (link, ask);
-                                    }
-                                    C.woken_spill.fetch_add(u64::from(wake), Relaxed);
-                                }
-                            } else {
-                                C.bad_pool.fetch_add(1, Relaxed);
-                            }
-                        }
-                        Some(_) => {}
-                        None => {
-                            C.bad_link.fetch_add(1, Relaxed);
-                        }
-                    }
-                }
-            }
-        }
-        plan
-    });
+    }
 
     if m.wakes() {
         for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
@@ -507,10 +697,16 @@ unsafe fn verify_all_sites(base: usize) -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread has started yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
-    let m = parse_mode(std::env::var("LARP_JOIN_WAKE").ok().as_deref());
+    let want_pending = crate::joinpending::requested();
+    let mut m = parse_mode(std::env::var("LARP_JOIN_WAKE").ok().as_deref());
     if m == Mode::Off {
-        tracing::info!("join wake (LARP_JOIN_WAKE=0): off");
-        return;
+        if want_pending {
+            // `LARP_JOIN_WAKE_PENDING=1` needs join entry/return hooks; place in report mode.
+            m = Mode::Report;
+        } else {
+            tracing::info!("join wake (LARP_JOIN_WAKE=0): off");
+            return;
+        }
     }
     if blake3_hex != KNOWN_BLAKE3 {
         tracing::debug!("join wake: unknown build hash {blake3_hex}; nothing placed");
@@ -521,7 +717,15 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !unsafe { verify_all_sites(base) } {
         return;
     }
-    let track = stats_requested(m);
+    let track = stats_requested(m) || want_pending;
+    if want_pending {
+        match callhook::after_stub_int(wait_exited) {
+            Ok(stub) => AFTER_WAIT.store(stub, Relaxed),
+            Err(e) => {
+                tracing::warn!("join wake pending: failed to allocate return stub ({e}); pending disabled");
+            }
+        }
+    }
     // Only hook function entry `TaskGraph_WaitAndReset` (`WAIT_RESET`); never hook
     // mid-function `WAIT_END` (its 16B-aligned stack caused 8B misalignment GPFs, `b856123`).
     // Uses thin integer-ABI `hook_entry_int` (`rcx = graph` only, zero YMM spills!).
@@ -536,12 +740,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     if let Err(e) = unsafe { callhook::hook_entry_int(base + CREATE_POOL, &CREATE_POOL_BYTES[..5], on_create_pool) } {
         tracing::warn!("job pool scaling: failed to hook Job_CreatePoolN ({e}); keeping stock pool sizes");
     }
-    // Stage 3.4: Proactive worker wake (`LARP_PROACTIVE_WAKE`, default ON when waking):
-    // retail `Job_PoolSignalPending` (`+0x4da4200`) computes `ask = (pending + 15) >> 4`,
-    // waking only 1 worker for up to 16 queued jobs until the main thread stalls at a join!
-    // Patch those 6 verified bytes (`+11..+17`) in-place to `(pending + 1) >> 1` (8x faster
-    // burst parallelization, zero hook overhead, `pending == 0 -> 0`).
+    // Stage 3.4: Proactive worker wake (`LARP_PROACTIVE_WAKE`, default ON when waking
+    // and `LARP_JOIN_WAKE_PENDING` is off): retail `Job_PoolSignalPending` (`+0x4da4200`)
+    // computes `ask = (pending + 15) >> 4`. When `LARP_JOIN_WAKE_PENDING=1`, keep the
+    // retail divisor so `joinpending`'s exact `16 * want` scaling matches unmodified bytes.
+    let pending_ready = want_pending && AFTER_WAIT.load(Relaxed) != 0;
     let proactive = m.wakes()
+        && !pending_ready
         && !matches!(
             std::env::var("LARP_PROACTIVE_WAKE").ok().as_deref().map(str::trim),
             Some("0" | "off" | "false" | "no")
@@ -572,11 +777,23 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     );
     TRACK_STATS.store(track, Relaxed);
     ACTIVE.store(true, Relaxed);
+    if pending_ready {
+        // SAFETY: `base` is mapped title image; `joinwake` verified all pool bytes and is active.
+        unsafe { crate::joinpending::setup(base) };
+    }
+    if descriptor_wait_requested() {
+        // SAFETY: `base` is mapped title image; bytes verified inside `install_desc_wait`.
+        unsafe { install_desc_wait(base, desc_wait) };
+    } else {
+        tracing::info!("join wake (LARP_JOINWAKE_5DF640=0): descriptor wait hook disabled");
+    }
     tracing::info!(
-        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}): hooked TaskGraph_WaitAndReset 0x145098940",
+        "join wake (LARP_JOIN_WAKE={}, stats={}, pools=4, proactive_signal={}, pending_hook={}, desc_wait={}): hooked TaskGraph_WaitAndReset 0x145098940",
         m.text(),
         if track { "on" } else { "off" },
         proactive_ok,
+        crate::joinpending::active(),
+        descriptor_wait_installed(),
     );
 
     if track {
@@ -584,6 +801,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             // SAFETY: lowering our own telemetry thread priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
             let mut before = take();
+            let mut pending_before = crate::joinpending::counts();
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let now = take();
@@ -591,6 +809,17 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
                 before = now;
                 if std::panic::catch_unwind(|| log_line(&d, ": 5 s")).is_err() {
                     return;
+                }
+                if let Some(pnow) = crate::joinpending::counts() {
+                    let pwas = pending_before.unwrap_or([0; crate::joinpending::KINDS]);
+                    pending_before = Some(pnow);
+                    if std::panic::catch_unwind(|| {
+                        crate::joinpending::line(&pnow, &pwas, d[0], ": 5 s")
+                    })
+                    .is_err()
+                    {
+                        return;
+                    }
                 }
             }
         });
@@ -657,7 +886,7 @@ pub fn at_exit() {
         log_line(&snap, ": summary at exit");
     } else {
         tracing::info!(
-            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, pool2 {}, pool3 {}, spill {}); bad_pool=0 bad_link=0",
+            "join wake (LARP_JOIN_WAKE={}): exit summary: joins {}, wake_calls {}, woken {} (pool0 {}, pool1 {}, pool2 {}, pool3 {}, spill {}), desc_waits {} (wakes {}); bad_pool=0 bad_link=0",
             mode().text(),
             snap[0],
             snap[4],
@@ -667,7 +896,12 @@ pub fn at_exit() {
             snap[7],
             snap[8],
             snap[9],
+            C.desc_waits.load(Relaxed),
+            C.desc_wake_calls.load(Relaxed),
         );
+    }
+    if let Some(pnow) = crate::joinpending::counts() {
+        crate::joinpending::line(&pnow, &[0; crate::joinpending::KINDS], snap[0], ": summary at exit");
     }
 }
 
@@ -726,5 +960,53 @@ mod tests {
         // Explicit env kill-switch and override.
         assert_eq!(scaled_job_pool_workers(0, 6, 32, Some("0")), 6);
         assert_eq!(scaled_job_pool_workers(0, 6, 16, Some("9")), 9);
+    }
+
+    #[test]
+    fn main_priority_defaults_to_above_normal_and_only_raises() {
+        assert_eq!(main_priority(None, 0, false), Some(1));
+        assert_eq!(main_priority(Some(""), 0, false), Some(1));
+        assert_eq!(main_priority(Some(" on "), 0, false), Some(1));
+        assert_eq!(main_priority(Some("2"), 0, false), Some(2));
+        assert_eq!(main_priority(Some("2"), 1, false), Some(2));
+        for raw in ["0", "off", "false", "no", "-1", "-2", "3", "15", "typo"] {
+            assert_eq!(main_priority(Some(raw), -15, false), None, "{raw}");
+        }
+        assert_eq!(main_priority(Some("1"), 1, false), None);
+        assert_eq!(main_priority(None, 2, false), None);
+    }
+
+    #[test]
+    fn report_mode_raises_main_only_when_asked_explicitly() {
+        assert_eq!(main_priority(None, 0, true), None);
+        assert_eq!(main_priority(Some(" "), 0, true), None);
+        assert_eq!(main_priority(Some("1"), 0, true), Some(1));
+        assert_eq!(main_priority(Some("on"), 0, true), Some(1));
+    }
+
+    #[test]
+    fn descriptor_wait_flag_defaults_on_and_zero_turns_it_off() {
+        for raw in [None, Some(""), Some("1"), Some("on")] {
+            assert!(default_on(raw), "{raw:?}");
+        }
+        for raw in ["0", " off ", "false", "no"] {
+            assert!(!default_on(Some(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn descriptor_wait_acts_only_on_the_learned_main_thread() {
+        assert!(!acts_on(0, 0));
+        assert!(!acts_on(0, 7));
+        assert!(!acts_on(7, 8));
+        assert!(acts_on(7, 7));
+    }
+
+    #[test]
+    fn descriptor_wait_call_is_inside_the_verified_body() {
+        let at = DESC_WAIT_CALL - DESC_WAIT_FN;
+        assert_eq!(DESC_WAIT_BODY[at..at + 5], DESC_WAIT_CALL_BYTES);
+        let rel = i32::from_le_bytes(DESC_WAIT_CALL_BYTES[1..].try_into().unwrap());
+        assert_eq!((DESC_WAIT_CALL as i64 + 5 + i64::from(rel)) as usize, WAIT_THUNK);
     }
 }
