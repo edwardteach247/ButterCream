@@ -108,6 +108,7 @@ pub mod sites;
 mod container;
 mod counted;
 pub(crate) mod dxc_opt;
+mod exchanges;
 mod f16native;
 pub mod hdr_join;
 #[cfg(feature = "host")]
@@ -128,6 +129,8 @@ pub use postfx::{Strips, postfx_grid_enabled, postfx_strips_for, with_postfx_str
 mod rect;
 mod sampler;
 mod shader;
+mod store_provenance;
+pub use store_provenance::{StoreKind, StoreProvenance};
 mod threading;
 pub(crate) mod tile_balance;
 mod tiles;
@@ -992,6 +995,24 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+/// [`translate`] returning both the [`HostShader`] and its static/post-optimization
+/// [`StoreProvenance`] (`57-larp-more-better`, W9D+-5).
+pub fn translate_with_stores(
+    container: &[u8],
+) -> Result<(HostShader, StoreProvenance), ShaderError> {
+    LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = None);
+    let shader = translate(container)?;
+    let stores = LAST_STORE_PROVENANCE
+        .with(|s| s.borrow_mut().take())
+        .unwrap_or_else(StoreProvenance::unknown);
+    Ok((shader, stores))
+}
+
+thread_local! {
+    static LAST_STORE_PROVENANCE: std::cell::RefCell<Option<StoreProvenance>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
@@ -1129,7 +1150,7 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 }
 
 /// Whether `LARP_SHADER_SINK_LCA` is enabled (default ON; used by `by_hash::tune_table`
-/// and Phase 6 `sink_to_lca`).
+/// and `opt::sink_to_lca`).
 pub fn sink_lca() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1141,18 +1162,6 @@ pub fn sink_lca() -> bool {
             Some("0" | "false" | "off" | "no")
         )
     })
-}
-
-/// Whether W4 Blackwell register-cliff capping (`LARP_W4_CLIFF`) is enabled.
-pub(crate) fn w4_cliff() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    host_nvidia()
-        && host_uses_wave32()
-        && *ON.get_or_init(|| {
-            std::env::var("LARP_W4_CLIFF")
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        })
 }
 
 fn parse_bool_env_default(key: &str, default: bool) -> bool {
@@ -1330,6 +1339,91 @@ pub(crate) fn mesh_guard_merge() -> bool {
     host_nvidia()
         && host_uses_wave32()
         && *ON.get_or_init(|| parse_bool_env_default("LARP_MESH_GUARD_MERGE", false))
+}
+
+static HOST_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host GPU is NVIDIA Blackwell (`sm_120`, `57-larp-more-better`, W9D+-5).
+/// An unknown adapter must not opt into architecture-specific scheduling.
+pub fn set_host_blackwell(available: bool) {
+    HOST_BLACKWELL.store(available, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn w4_cliff_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia()
+        && host_uses_wave32()
+        && *ON.get_or_init(|| parse_bool_env_default("LARP_W4_CLIFF", false))
+}
+
+pub(crate) fn w4_cliff() -> bool {
+    w4_cliff_requested()
+        && HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+        && !w32_cbv_remat_enabled()
+        && !demand_sink_explicitly_off()
+}
+
+pub(crate) fn w32_pressure_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_PRESSURE_HOIST", true))
+}
+
+pub(crate) fn w32_pressure_v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_PRESSURE_V2", true))
+}
+
+pub(crate) fn w32_cbv_remat_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_W32_CBV_REMAT", false))
+}
+
+pub(crate) fn e3_demand_sink_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_DEMAND_SINK", false))
+}
+
+pub(crate) fn demand_sink_explicitly_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_E3_DEMAND_SINK").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false" | "no"
+            )
+        })
+    })
+}
+
+pub(crate) fn demand_sink_exit_loads_on() -> bool {
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.demand_sink) {
+        Some(by_hash::tune_table::DemandSinkMode::Off) => false,
+        Some(by_hash::tune_table::DemandSinkMode::ExitLoadsOnly) => !demand_sink_explicitly_off(),
+        None => e3_demand_sink_enabled(),
+    }
+}
+
+pub(crate) fn sink_lca_enabled() -> bool {
+    if !sink_lca() {
+        return false;
+    }
+    match by_hash::tune_table::current_tune().and_then(|tv| tv.sink_lca) {
+        Some(by_hash::tune_table::SinkLcaMode::Off) => false,
+        Some(by_hash::tune_table::SinkLcaMode::Full | by_hash::tune_table::SinkLcaMode::CbvOnly) => {
+            true
+        }
+        None => std::env::var("LARP_SHADER_SINK_LCA").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        }),
+    }
+}
+
+pub(crate) fn e3_uniform_viewid_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env_default("LARP_E3_UNIFORM_VIEWID", false))
 }
 
 /// AMD-only native float forms (`LARP_AMD_NATIVE_FLOAT`, default ON on AMD; `44-lumegx-rdna1 6548792`, W9D+-4).
@@ -1853,13 +1947,22 @@ pub fn emit(
     let gone = by_hash::gone_all() || by_hash::stripped_gone(c);
     let loops_open = by_hash::loops_open(c);
     let r = ir::with_gone(gone, || {
-        ir::with_loops_open(loops_open, || match emit_forms(c, native, p, st, io, res) {
-            // A descriptor only measured: once more with eight-dword loads taken for 2D
-            // images ([`lower::with_measured_descriptors`]).
-            Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
-                lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+        ir::with_loops_open(loops_open, || {
+            let met = (native.stage == HwStage::Cs)
+                .then(|| met_at_entry_barrier(native, p, st))
+                .flatten();
+            let (p, st, io, res) = match &met {
+                Some((p, st, io, res)) => (p, st, io, res),
+                None => (p, st, io, res),
+            };
+            match emit_forms(c, native, p, st, io, res) {
+                // A descriptor only measured: once more with eight-dword loads taken for 2D
+                // images ([`lower::with_measured_descriptors`]).
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
+                }
+                r => r,
             }
-            r => r,
         })
     });
     if f16native::f16_native() != f16native::F16Native::Off
@@ -1868,6 +1971,47 @@ pub fn emit(
         f16native::settle(by_hash::hash(c), native.stage, &shader.dxil);
     }
     r
+}
+
+/// [`emit`] returning both the [`HostShader`] and its [`StoreProvenance`] (`W9D+-5`).
+pub fn emit_with_stores(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, StoreProvenance), ShaderError> {
+    LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = None);
+    let shader = emit(c, native, p, st, io, res)?;
+    let stores = LAST_STORE_PROVENANCE
+        .with(|s| s.borrow_mut().take())
+        .unwrap_or_else(StoreProvenance::unknown);
+    Ok((shader, stores))
+}
+
+fn met_at_entry_barrier(
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+) -> Option<(
+    ir::Program,
+    structure::Structured,
+    io::Io,
+    resource::Resources,
+)> {
+    let met = ir::reconverge_entry_barrier(p)?;
+    let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+        let ir::Exit::Branch { taken: meeting, .. } = met.blocks[0].exit else {
+            return None;
+        };
+        structure::structure_wide(&met, &[0, meeting].into_iter().collect()).ok()?
+    } else {
+        structure::structure(&met).ok()?
+    };
+    let res = resource::track(&met, &native.layout, native.stage, Some(&structured)).ok()?;
+    let io = io::raise(&met, native).ok()?;
+    Some((met, structured, io, res))
 }
 
 /// V3-5.6: automatically attempt `lane_pairs` for low-pressure wave64 compute shaders
@@ -3027,6 +3171,7 @@ fn emit_program(
         lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || lower::lower(&parts))
     })?;
     f16native::attempt(&l.dxil, std::mem::take(&mut l.f16_sites));
+    LAST_STORE_PROVENANCE.with(|s| *s.borrow_mut() = Some(l.store_provenance));
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

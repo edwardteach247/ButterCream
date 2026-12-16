@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// [`SCOPED_DIGESTS`] and fed only for the shaders they govern (so edits to
 /// HDR join do not invalidate SDR shader cache entries; `57-larp-more-better` `W9D+-6`).
 const SCOPED_SOURCES: &[&str] = &[
+    "emit/exchanges.rs",
     "emit/hdr_join.rs",
     "emit/join.rs",
     "emit/bitcode/mesh_fold.rs",
