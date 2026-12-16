@@ -40,7 +40,7 @@ pub(crate) mod abi;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -118,7 +118,33 @@ struct Functions {
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     reflex_sleep: Option<abi::SlReflexSleep>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+}
+
+/// Owned `sl::ReflexState` buffer guarded exclusively by `REFLEX_STATE_GATE.write()`;
+/// its `BaseStructure.next` pointer is always null.
+struct ReflexStateBuf(Box<abi::ReflexState>);
+// SAFETY: accessed exclusively under `REFLEX_STATE_GATE` write lock with null `next`.
+unsafe impl Send for ReflexStateBuf {}
+// SAFETY: accessed exclusively under `REFLEX_STATE_GATE` write lock with null `next`.
+unsafe impl Sync for ReflexStateBuf {}
+
+/// Serializes `slReflexGetState` (exclusive write lock) against `slReflexSleep`,
+/// `slReflexSetOptions`, and `slPCLSetMarker` (shared read locks), while `REFLEX_DIRECT`
+/// serializes Sleep/SetOptions without blocking PCL markers (`02-larpcity 330871d2` `#6897`).
+static REFLEX_STATE_GATE: RwLock<Option<ReflexStateBuf>> = RwLock::new(None);
+static REFLEX_DIRECT: Mutex<()> = Mutex::new(());
+
+fn with_reflex_direct<R>(f: impl FnOnce() -> R) -> R {
+    let _gate = REFLEX_STATE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    let _direct = REFLEX_DIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn with_pcl_marker<R>(f: impl FnOnce() -> R) -> R {
+    let _gate = REFLEX_STATE_GATE.read().unwrap_or_else(|e| e.into_inner());
+    f()
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
@@ -199,13 +225,9 @@ fn give_up_allowed() -> bool {
     })
 }
 
+#[cfg(test)]
 fn parse_rsync_iflip(text: &str) -> Option<bool> {
-    let at = text.find("fullscreen iFlip is ")?;
-    match text[at + 20..].trim_start().as_bytes().first() {
-        Some(b'1') => Some(true),
-        Some(b'0') => Some(false),
-        _ => None,
-    }
+    crate::overlay::perf::parse_streamline_iflip_line(text)
 }
 
 /// The device was handed to Streamline for frame generation (its swap chain
@@ -486,8 +508,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
         return;
     }
     // Streamline's RSYNC log reports whether frames reach the display via Independent Flip (`45-larp-frontier ae94d13`).
-    if let Some(iflip) = parse_rsync_iflip(&text) {
+    if let Some(iflip) = crate::overlay::perf::parse_streamline_iflip_line(&text) {
         SL_IFLIP.store(i8::from(iflip), Relaxed);
+        crate::overlay::perf::flip_from_streamline(iflip);
     }
     if crate::host::on_wine() && text.contains("setDynamicMFGParams failed") {
         static SAID_WINE_MFG: std::sync::Once = std::sync::Once::new();
@@ -648,6 +671,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
@@ -807,24 +831,48 @@ pub(crate) fn reflex_set(mode: u32, frame_limit_us: u32) -> i32 {
         virtual_key: 0,
         id_thread: 0,
     };
-    // SAFETY: filled options.
-    unsafe { set(&options) }
+    with_reflex_direct(|| {
+        // SAFETY: filled options, serialized against `slReflexGetState`.
+        unsafe { set(&options) }
+    })
+}
+
+/// Non-blocking sample of Streamline's `slReflexGetState` latency ring (`02-larpcity #6897`).
+pub(crate) fn reflex_latency_reports() -> Option<Vec<crate::reflex::FrameTiming>> {
+    let get = FUNCTIONS.get()?.reflex_get_state?;
+    let mut slot = match REFLEX_STATE_GATE.try_write() {
+        Ok(g) => g,
+        Err(TryLockError::WouldBlock) => return None,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+    };
+    let state = &mut slot
+        .get_or_insert_with(|| ReflexStateBuf(Box::new(abi::ReflexState::default())))
+        .0;
+    **state = abi::ReflexState::default();
+    // SAFETY: exclusive write lock over an initialized `ReflexState` v2 buffer.
+    let code = unsafe { get(&mut **state) };
+    (code == abi::RESULT_OK && state.latency_report_available)
+        .then(|| state.frame_report.iter().map(crate::reflex::FrameTiming::from_sl_report).collect())
 }
 
 /// `slReflexSleep` for frame `frame`.
 pub(crate) fn reflex_sleep(frame: u64) -> i32 {
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
-    // SAFETY: a live frame token.
-    unsafe { sleep(token) }
+    with_reflex_direct(|| {
+        // SAFETY: a live frame token, serialized against `slReflexGetState`.
+        unsafe { sleep(token) }
+    })
 }
 
 /// `slPCLSetMarker` of `kind` (NVAPI's numbering) for frame `frame`.
 pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
     let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker)) else { return -1 };
     let Some(token) = frame_token(sl, index(frame)) else { return -1 };
-    // SAFETY: a live frame token.
-    unsafe { marker(kind, token) }
+    with_pcl_marker(|| {
+        // SAFETY: a live frame token, serialized against `slReflexGetState`.
+        unsafe { marker(kind, token) }
+    })
 }
 
 // Frame generation at the present.

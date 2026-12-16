@@ -72,7 +72,16 @@ impl Fields {
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let point_1x = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
-        let aniso = !point_1x && (self.mag >= 2 || self.min >= 2);
+        // `LARP_ANISOTROPY_ALL=1` (`04-jaxe a3f6f5c`, `W9E-2`): promote plain
+        // trilinear samplers (no comparison or min/max reduction) to 16x AF
+        // (or `LARP_ANISOTROPY` floor if set).
+        let forced = crate::device::anisotropy_all()
+            && self.mag == 1
+            && self.min == 1
+            && self.mip == 2
+            && self.mode == 0
+            && !(2..=7).contains(&self.compare);
+        let aniso = (!point_1x && (self.mag >= 2 || self.min >= 2)) || forced;
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -111,7 +120,9 @@ impl Fields {
                 self.bias
                     .clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
             },
-            MaxAnisotropy: if aniso {
+            MaxAnisotropy: if forced {
+                anisotropy_floor().unwrap_or(16)
+            } else if aniso {
                 raised(self.anisotropy.clamp(1, 16), true, anisotropy_floor())
             } else {
                 1

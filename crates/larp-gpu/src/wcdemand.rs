@@ -203,7 +203,12 @@ pub(crate) fn ensure_committed(start: usize, len: usize) {
         COUNTS[COMMITS].fetch_add(1, Relaxed);
         if done.is_null() {
             let err = std::io::Error::last_os_error();
-            crate::commit_pressure::record_failure("wcdemand", from, to - from, err.raw_os_error().unwrap_or(0));
+            let _ = larp_core::commit::record_failure(
+                larp_core::commit::Subsystem::WriteCombinedHeap,
+                from,
+                to - from,
+                err.raw_os_error().unwrap_or(0),
+            );
             COUNTS[3].fetch_add(1, Relaxed);
             continue;
         }
@@ -322,14 +327,29 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     }
 
     let error = std::io::Error::last_os_error();
-    crate::commit_pressure::record_failure("wcdemand", from, to - from, error.raw_os_error().unwrap_or(0));
-    COUNTS[3].fetch_add(1, Relaxed);
-    tracing::error!(
-        at = format_args!("{at:#x}"),
-        len,
-        %error,
-        "write-combined heap: an allocation's pages could not be committed after retries"
+    let _ = larp_core::commit::record_failure(
+        larp_core::commit::Subsystem::WriteCombinedHeap,
+        from,
+        to - from,
+        error.raw_os_error().unwrap_or(0),
     );
+    COUNTS[3].fetch_add(1, Relaxed);
+    if larp_core::commit::is_commitment_limit(&error) {
+        let msg = larp_core::commit::format_limit_message(
+            "write-combined heap",
+            to - from,
+            &error,
+            larp_core::commit::system_commit_mib(),
+        );
+        tracing::error!(at = format_args!("{at:#x}"), len, "{msg}");
+    } else {
+        tracing::error!(
+            at = format_args!("{at:#x}"),
+            len,
+            %error,
+            "write-combined heap: an allocation's pages could not be committed after retries"
+        );
+    }
 }
 
 /// The allocator object `allocator` is about to free the allocation at
@@ -409,7 +429,12 @@ fn install() {
         // once more.
         if unsafe { VirtualAlloc(page as *const _, PAGE, MEM_COMMIT, PROTECT.load(Relaxed) as u32) }.is_null() {
             let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-            crate::commit_pressure::record_failure("wcdemand-fault", page, PAGE, code);
+            let _ = larp_core::commit::record_failure(
+                larp_core::commit::Subsystem::WriteCombinedFault,
+                page,
+                PAGE,
+                code,
+            );
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {

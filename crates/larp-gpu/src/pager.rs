@@ -2149,15 +2149,20 @@ impl State {
         if done.is_null() {
             let err = std::io::Error::last_os_error();
             let raw = err.raw_os_error().unwrap_or(0);
-            let commit_limit = raw == crate::commit_pressure::ERROR_COMMITMENT_LIMIT;
+            let commit_limit = larp_core::commit::is_commitment_limit(&err);
             if commit_limit {
-                crate::commit_pressure::record_failure("pager", at, len, raw);
+                let _ = larp_core::commit::record_failure(larp_core::commit::Subsystem::Pager, at, len, raw);
                 if !COMMIT_REFUSED_SAID.swap(true, Relaxed) {
+                    let msg = larp_core::commit::format_limit_message(
+                        "streamed memory arena",
+                        len,
+                        &err,
+                        larp_core::commit::system_commit_mib(),
+                    );
                     tracing::error!(
                         at = format_args!("{at:#x}"),
                         len = format_args!("{len:#x}"),
-                        error = %err,
-                        "streamed memory: Windows commit limit reached (os error 1455); refusing hand-out and starving streaming so decommits return commit (said once)"
+                        "{msg}; refusing hand-out and starving streaming so decommits return commit (said once)"
                     );
                 }
             } else {

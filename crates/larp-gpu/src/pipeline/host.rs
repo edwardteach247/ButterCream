@@ -114,6 +114,8 @@ pub(crate) struct GraphicsState {
     pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
+    /// Console depth format was 16-bit (`118..=120`), promoted to 24-bit on host (`CLANCY_D16_BIAS`, `W9A-12`).
+    depth_d16: bool,
     samples: DXGI_SAMPLE_DESC,
     /// Cached formatted description for `(self.rasterizer, quad=false, dynamic_bias=false)`
     /// (shared across all interned pipelines referencing this `Arc<GraphicsState>`).
@@ -181,6 +183,7 @@ impl Default for GraphicsState {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
             targets: D3D12_RT_FORMAT_ARRAY::default(),
             depth_format: DXGI_FORMAT_UNKNOWN,
+            depth_d16: false,
             samples: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
@@ -297,6 +300,7 @@ fn state_hash(g: &GraphicsState) -> u64 {
         f.0.hash(&mut h);
     }
     g.depth_format.0.hash(&mut h);
+    g.depth_d16.hash(&mut h);
     g.samples.Count.hash(&mut h);
     g.samples.Quality.hash(&mut h);
     h.finish()
@@ -321,6 +325,7 @@ fn state_eq(a: &GraphicsState, b: &GraphicsState) -> bool {
         && a.strip_cut == b.strip_cut
         && a.topology == b.topology
         && a.depth_format == b.depth_format
+        && a.depth_d16 == b.depth_d16
         && a.samples == b.samples
         && a.targets == b.targets
         && a.depth == b.depth
@@ -497,6 +502,7 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
+                    self.depth_d16 = matches!(f, 118..=120);
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
@@ -506,10 +512,32 @@ impl GraphicsState {
         true
     }
 
+    /// `CLANCY_D16_BIAS` (`47-clancy-larp 87084ed`, `W9A-12`, default ON): scales
+    /// console 16-bit depth (`118..=120`) constant `DepthBias` by `256` on host 24-bit DSVs.
+    fn host_depth_bias(&self) -> i32 {
+        if self.depth_d16 && d16_bias() {
+            self.rasterizer.DepthBias.saturating_mul(256)
+        } else {
+            self.rasterizer.DepthBias
+        }
+    }
+
+    /// Blob-name suffix for host-side rasterizer adjustments (not hashed into across-run pipeline keys).
+    pub(crate) fn host_changes(&self) -> &'static str {
+        if self.host_depth_bias() != self.rasterizer.DepthBias {
+            " d16 bias x256"
+        } else {
+            ""
+        }
+    }
+
     /// Only migrate biased shadows in the depth formats checked against static rendering.
     /// The common zero-bias path keeps its existing cache entry.
     pub(crate) fn host_raster(&self, dynamic_bias: bool) -> (D3D12_RASTERIZER_DESC, Option<[f32; 3]>) {
-        let r = self.rasterizer;
+        let r = D3D12_RASTERIZER_DESC {
+            DepthBias: self.host_depth_bias(),
+            ..self.rasterizer
+        };
         let bias = [r.DepthBias as f32, r.DepthBiasClamp, r.SlopeScaledDepthBias];
         if dynamic_bias
             && matches!(
@@ -617,8 +645,9 @@ impl GraphicsState {
         } else {
             None
         };
+        let changes = self.host_changes();
         if let Some(base) = cached_base {
-            if !quad && !dynamic_bias {
+            if !quad && !dynamic_bias && changes.is_empty() {
                 return f(base);
             }
             thread_local! {
@@ -634,6 +663,9 @@ impl GraphicsState {
                 if dynamic_bias {
                     out.push_str(" dynamic depth bias");
                 }
+                if !changes.is_empty() {
+                    out.push_str(changes);
+                }
                 f(out.as_str())
             });
         }
@@ -643,6 +675,9 @@ impl GraphicsState {
         }
         if dynamic_bias {
             s.push_str(" dynamic depth bias");
+        }
+        if !changes.is_empty() {
+            s.push_str(changes);
         }
         f(s.as_str())
     }
@@ -748,6 +783,39 @@ pub(crate) struct Input {
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
+
+/// `CLANCY_D16_BIAS` (`47-clancy-larp 87084ed`, `W9A-12`): default ON (`0`/`off`/`false` disables).
+fn d16_bias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("CLANCY_D16_BIAS").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Signals `larp_shader::emit::hpairs` that `HostPipeline::build` safely unpacks
+/// paired 16-bit stage outputs for replaced partners and non-triangle topologies
+/// (`26-mandy 3b20bede0`, `W9D+-3`).
+pub(super) fn arm_half_pairs_pairing() {
+    larp_shader::emit::hpairs::set_wine(crate::host::on_wine());
+    larp_shader::emit::hpairs::set_host_pairing_ready(true);
+}
+
+fn hpairs_primitive(g: Option<&GraphicsState>) -> larp_shader::emit::hpairs::Primitive {
+    use larp_shader::emit::hpairs::Primitive;
+    match g.map(|g| g.topology) {
+        Some(t) if t == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT => Primitive::Points,
+        Some(t) if t == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE => Primitive::Lines,
+        Some(t) if t.0 == RECTANGLES => Primitive::Rectangles,
+        _ => Primitive::Triangles,
+    }
+}
+
+fn hdr_join_needs_cbv(hash: &str) -> bool {
+    u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::hdr_join::needs_layer_constants)
+}
 
 /// How a `RECTANGLES` (`TOPO(19)`) pipeline turns each 3-vertex console
 /// rectangle into two triangles on the host.
@@ -907,9 +975,16 @@ pub(crate) struct Stage {
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
-    /// The root parameter of the layer's constants (`crate::tonemap`, `b13 space50`),
-    /// where its replacement binds them.
+    /// The stage runs its unpacked (`hpairs::Level::Off`) translation (`26-mandy 3b20bede0`).
+    #[allow(dead_code)]
+    pub(crate) unpacked: bool,
+    /// The root parameter of the layer's constants (`crate::tonemap`, `b13 space50`,
+    /// 32-bit root constants) where a `.hdr.dxil` replacement binds them.
     pub(crate) layer_constants: Option<u32>,
+    /// Root CBV parameter (`b13 space50`, 128 B / 32 dwords) for `larp_shader::emit::hdr_join`
+    /// (`W9D-15`), bound via scratch upload CBV when `hdr_join::needs_layer_constants` is active.
+    #[allow(dead_code)]
+    pub(crate) layer_constants_cbv: Option<u32>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
     /// Root-SRV `t252` span for the 37-word NVIDIA hair-strand compute PSO (`03-gimzzy b64ac7a`).
@@ -1272,6 +1347,7 @@ fn compute_simple_draw_eligible(
         && stages.iter().all(|s| {
             !s.plan.memory
                 && s.layer_constants.is_none()
+                && s.layer_constants_cbv.is_none()
                 && s.root_uavs.is_empty()
                 && s.root_cbvs.is_empty()
                 && !s.walks_listed
@@ -1416,25 +1492,58 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        // Each stage: `(shader, visibility, quad_masked, unpacked_hpairs)`.
+        let mut any_unpacked = false;
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false, false)]
         } else {
-            let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+            let (first_shader, first_vis) = match (mesh, find("vertex")) {
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
-            let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            let pixel = find("pixel");
+            let (first_unpacked, pixel_unpacked) =
+                if larp_shader::emit::hpairs::level() == larp_shader::emit::hpairs::Level::On {
+                    let first_t = first_shader.translated()?;
+                    let pixel_t = match pixel {
+                        Some(ps) => Some(ps.translated()?),
+                        None => None,
+                    };
+                    let first_replaced = !fallback && first_t.replaced;
+                    let pixel_replaced = pixel_t.map(|p| !fallback && p.replaced);
+                    larp_shader::emit::hpairs::unpacked_stages(
+                        first_shader.packs_outputs(),
+                        first_replaced,
+                        pixel_replaced,
+                        hpairs_primitive(g),
+                    )
+                } else {
+                    (false, false)
+                };
+            any_unpacked = first_unpacked || pixel_unpacked;
+            let mut stages = vec![(first_shader, first_vis, false, first_unpacked)];
+            stages.extend(pixel.map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad, pixel_unpacked)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
-            if lean {
+        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool, unpacked: bool) -> Option<&Translated> {
+            if unpacked {
+                if lean {
+                    if quad {
+                        s.quad_unpromoted_unpacked_translated()
+                    } else {
+                        s.lists_unpacked_translated()
+                    }
+                } else if quad {
+                    s.quad_unpacked_translated()
+                } else {
+                    s.unpacked_translated()
+                }
+            } else if lean {
                 if quad {
                     s.quad_unpromoted_translated()
                 } else {
@@ -1450,9 +1559,11 @@ impl HostPipeline {
         }
         let can_fallback = !fallback
             && !lean
-            && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback, lean)?;
+            && stages
+                .iter()
+                .any(|&(s, _, q, u)| !q && !u && s.translated().is_some_and(|t| t.replaced));
+        for &(s, _, quad, unpacked) in &stages {
+            translation(s, quad, fallback, lean, unpacked)?;
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
@@ -1467,16 +1578,18 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback, lean).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().all(|&(s, _, q, u)| {
+                    translation(s, q, fallback, lean, u).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
         // What the card lacks (`crate::hostcaps`): said here once a reason, not left to the
         // driver's refusal of each pipeline.
         let caps = crate::hostcaps::of(&host.device);
-        for &(s, _, quad) in &stages {
-            if let Some(why) = caps.lacks(crate::hostcaps::features(&translation(s, quad, fallback, lean)?.host.dxil)) {
+        for &(s, _, quad, unpacked) in &stages {
+            if let Some(why) =
+                caps.lacks(crate::hostcaps::features(&translation(s, quad, fallback, lean, unpacked)?.host.dxil))
+            {
                 return refuse(why, shaders);
             }
         }
@@ -1488,20 +1601,22 @@ impl HostPipeline {
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
-            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean) else {
+            && stages.first().is_some_and(|&(vs_shader, _, vs_quad, vs_unpacked)| {
+                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, lean, vs_unpacked) else {
                     return false;
                 };
                 let vs_dxil = vs_t.dxil();
                 let ps_dxil = stages
                     .get(1)
-                    .and_then(|&(ps_shader, _, ps_quad)| translation(ps_shader, ps_quad, fallback, lean))
+                    .and_then(|&(ps_shader, _, ps_quad, ps_unpacked)| {
+                        translation(ps_shader, ps_quad, fallback, lean, ps_unpacked)
+                    })
                     .map(|t| t.dxil());
                 zero_gs_rect_eligible(&vs_shader.hash, vs_t.replaced, &vs_dxil, ps_dxil.as_deref())
             });
         let cache = true;
-        let has_any_static_samplers = stages.iter().any(|&(s, _, quad)| {
-            translation(s, quad, fallback, lean)
+        let has_any_static_samplers = stages.iter().any(|&(s, _, quad, unpacked)| {
+            translation(s, quad, fallback, lean, unpacked)
                 .is_some_and(|tr| !tr.host.static_samplers.is_empty() || tr.host.global_samplers_mask != 0)
         });
         let fixed_list = if allow_fixed
@@ -1509,7 +1624,7 @@ impl HostPipeline {
             && !crate::host::on_wine()
         {
             compute.and_then(|cs| {
-                let tr = translation(cs, false, fallback, lean)?;
+                let tr = translation(cs, false, fallback, lean, false)?;
                 FixedList::prove(cs, tr, &tr.plan().tables)
             })
         } else {
@@ -1528,13 +1643,7 @@ impl HostPipeline {
             let mut samplers = Vec::new();
             let mut param_keys: Vec<RootParamKey> = Vec::new();
             let mut sampler_keys: Vec<StaticSamplerKey> = Vec::new();
-            let mut stage_bindings: Vec<(
-                Option<(u32, u32)>,
-                Option<u32>,
-                Vec<(u8, u32)>,
-                Vec<(u8, u32)>,
-                Vec<(u8, u32)>,
-            )> = Vec::with_capacity(stages.len());
+            let mut stage_bindings: Vec<StageBindingTuple> = Vec::with_capacity(stages.len());
             let mut sampler_places = Vec::new();
             let mut combined_global_samplers = 0u32;
             // On AMD (`is_amd()`), hoist every stage's user-data root constants ahead
@@ -1546,8 +1655,8 @@ impl HostPipeline {
             let hoisted_user_data = if constants_first(is_amd) {
                 let wanted = stages
                     .iter()
-                    .map(|&(shader, visibility, quad)| {
-                        let h = &translation(shader, quad, fallback, lean)?.host;
+                    .map(|&(shader, visibility, quad, unpacked)| {
+                        let h = &translation(shader, quad, fallback, lean, unpacked)?.host;
                         Some((h.user_data_dwords(), u32::from(h.user_data_reg), visibility))
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -1555,8 +1664,8 @@ impl HostPipeline {
             } else {
                 vec![None; stages.len()]
             };
-            for (stage_idx, &(shader, visibility, quad)) in stages.iter().enumerate() {
-                let translated = translation(shader, quad, fallback, lean)?;
+            for (stage_idx, &(shader, visibility, quad, unpacked)) in stages.iter().enumerate() {
+                let translated = translation(shader, quad, fallback, lean, unpacked)?;
                 let stage_stores = translated.stores;
                 let t = &translated.host;
                 combined_global_samplers |= t.global_samplers_mask;
@@ -1694,8 +1803,8 @@ impl HostPipeline {
                 for (n, s) in t.static_samplers.iter().enumerate() {
                     push_static_sampler(&mut samplers, &mut sampler_keys, s, n as u32, SAMPLER_SPACE, visibility);
                 }
-                let stage_fallback = fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
-                let layer_constants = if !stage_fallback && crate::shader_replace::layer_constants(&shader.hash) {
+                let stage_fallback = fallback && !quad && !lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
+                let (layer_constants, layer_constants_cbv) = if !stage_fallback && crate::shader_replace::layer_constants(&shader.hash) {
                     let param = params.len() as u32;
                     param_keys.push(RootParamKey::Constants {
                         shader_register: crate::tonemap::LAYER_CONSTANTS_REGISTER,
@@ -1714,11 +1823,34 @@ impl HostPipeline {
                         },
                         ShaderVisibility: visibility,
                     });
-                    Some(param)
+                    (Some(param), None)
+                } else if !translated.replaced && hdr_join_needs_cbv(&shader.hash) {
+                    // W9D-15 (`hdr_join`): root CBV at `b13, space50` (128 B / 32 dwords).
+                    let param = params.len() as u32;
+                    let flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                    param_keys.push(RootParamKey::Descriptor {
+                        param_type: D3D12_ROOT_PARAMETER_TYPE_CBV.0,
+                        shader_register: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                        register_space: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                        flags: flags.0,
+                        visibility: visibility.0,
+                    });
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                                RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                                Flags: flags,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                    (None, Some(param))
                 } else {
-                    None
+                    (None, None)
                 };
-                stage_bindings.push((user_data, layer_constants, root_cbvs, root_srvs, root_uavs));
+                stage_bindings.push((user_data, layer_constants, layer_constants_cbv, root_cbvs, root_srvs, root_uavs));
             }
             if combined_global_samplers != 0 {
                 let mut gmask = combined_global_samplers;
@@ -1741,15 +1873,15 @@ impl HostPipeline {
                 }
                 sampler_places.extend(super::samplers::places(&host.device, &g_descs));
             }
-            let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
+            let has_pixel = stages.iter().any(|&(_, vis, _, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
             let has_inputs =
                 compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
             let rs_flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
             note_root_cost(&params);
             let desc_key = RootSigKey { flags: rs_flags.0, params: param_keys, samplers: sampler_keys };
             let can_lean = !lean
-                && stages.iter().any(|&(s, _, q)| {
-                    translation(s, q, fallback, false).is_some_and(|t| !t.host.direct_constants.is_empty())
+                && stages.iter().any(|&(s, _, q, u)| {
+                    translation(s, q, fallback, false, u).is_some_and(|t| !t.host.direct_constants.is_empty())
                 });
             let (root, root_blob) = match root_signature(&host.device, &desc_key, &params, &samplers, rs_flags) {
                 Ok(root) => root,
@@ -1782,61 +1914,63 @@ impl HostPipeline {
             };
             (root, root_blob, stage_bindings, sampler_places)
         };
-        let build_stages = |stage_bindings: Vec<(
-            Option<(u32, u32)>,
-            Option<u32>,
-            Vec<(u8, u32)>,
-            Vec<(u8, u32)>,
-            Vec<(u8, u32)>,
-        )>|
-         -> Vec<Stage> {
+        let build_stages = |stage_bindings: Vec<StageBindingTuple>| -> Vec<Stage> {
             stages
                 .iter()
                 .zip(stage_bindings)
-                .map(|(&(shader, _, quad), (user_data, layer_constants, root_cbvs, mut root_srvs, root_uavs))| {
-                    let translated = translation(shader, quad, fallback, lean).expect("validated shader translation");
-                    let t = &translated.host;
-                    let stage_fallback = fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
-                    let mut tables_param = None;
-                    let mut strides_param = None;
-                    let mut shifts_param = None;
-                    root_srvs.retain(|&(slot, param)| match slot {
-                        larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_TABLES_PS => {
-                            tables_param = Some(param);
-                            false
+                .map(
+                    |(
+                        &(shader, _, quad, unpacked),
+                        (user_data, layer_constants, layer_constants_cbv, root_cbvs, mut root_srvs, root_uavs),
+                    )| {
+                        let translated =
+                            translation(shader, quad, fallback, lean, unpacked).expect("validated shader translation");
+                        let t = &translated.host;
+                        let stage_fallback =
+                            fallback && !quad && !lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
+                        let mut tables_param = None;
+                        let mut strides_param = None;
+                        let mut shifts_param = None;
+                        root_srvs.retain(|&(slot, param)| match slot {
+                            larp_shader::emit::SLOT_TABLES | larp_shader::emit::SLOT_TABLES_PS => {
+                                tables_param = Some(param);
+                                false
+                            }
+                            larp_shader::emit::SLOT_STRIDES => {
+                                strides_param = Some(param);
+                                false
+                            }
+                            larp_shader::emit::SLOT_SHIFTS => {
+                                shifts_param = Some(param);
+                                false
+                            }
+                            _ => true,
+                        });
+                        let translated_ptr: *const Translated = translated;
+                        Stage {
+                            shader: shader.clone(),
+                            translated_ptr,
+                            user_data,
+                            root_cbvs,
+                            root_srvs,
+                            tables_param,
+                            strides_param,
+                            shifts_param,
+                            root_uavs,
+                            walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                            heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
+                            quad,
+                            lean,
+                            fallback: stage_fallback,
+                            unpacked,
+                            layer_constants,
+                            layer_constants_cbv,
+                            plan: translated.plan(),
+                            fixed_list,
                         }
-                        larp_shader::emit::SLOT_STRIDES => {
-                            strides_param = Some(param);
-                            false
-                        }
-                        larp_shader::emit::SLOT_SHIFTS => {
-                            shifts_param = Some(param);
-                            false
-                        }
-                        _ => true,
-                    });
-                    let translated_ptr: *const Translated = translated;
-                    Stage {
-                        shader: shader.clone(),
-                        translated_ptr,
-                        user_data,
-                        root_cbvs,
-                        root_srvs,
-                        tables_param,
-                        strides_param,
-                        shifts_param,
-                        root_uavs,
-                        walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                            && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                        heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
-                        quad,
-                        lean,
-                        fallback: stage_fallback,
-                        layer_constants,
-                        plan: translated.plan(),
-                        fixed_list,
-                    }
-                })
+                    },
+                )
                 .collect()
         };
         // From here the serialized root only names cached PSO blobs; the driver
@@ -1851,7 +1985,7 @@ impl HostPipeline {
         };
         let codes: Vec<Option<crate::memman::Code<'_>>> = stages
             .iter()
-            .map(|&(s, _, quad)| translation(s, quad, fallback, lean).map(|t| t.dxil()))
+            .map(|&(s, _, quad, unpacked)| translation(s, quad, fallback, lean, unpacked).map(|t| t.dxil()))
             .collect();
         let code = |i: usize| {
             codes.get(i).and_then(Option::as_ref).map_or(D3D12_SHADER_BYTECODE::default(), |c| {
@@ -1862,20 +1996,55 @@ impl HostPipeline {
             })
         };
         if compute.is_some() {
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                CS: code(0),
-                ..Default::default()
+            let cs_stage = &stages[0];
+            let cs_tr = translation(cs_stage.0, cs_stage.2, fallback, lean, cs_stage.3)?;
+            let cs_fallback = fallback && !cs_stage.2 && !lean && !cs_stage.3 && cs_stage.0.translated().is_some_and(|t| t.replaced);
+            let cs_heap_structures = !cs_fallback && crate::shader_replace::heap_structures(&cs_stage.0.hash);
+            let omm_flag_raw = crate::rt::omm::pipeline_flag();
+            let wants_omm = omm_flag_raw != 0 && (cs_tr.plan().structures || cs_heap_structures);
+            let make_compute = |flags: D3D12_PIPELINE_STATE_FLAGS, tag: &str| {
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: a borrowed pointer the description never releases.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: code(0),
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], tag);
+                if !warming || !super::blobs::has_blob_on_disk(&name) {
+                    super::blobs::label(format!("{shaders:?}"));
+                }
+                // Before the host compiles it: a crash in the driver's compiler
+                // leaves this line without the "made" line after it.
+                tracing::trace!(?shaders, "host pipeline: creating");
+                compute_pipeline(&host.device, &desc, &name, has_any_static_samplers, cache)
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
-            if !warming || !super::blobs::has_blob_on_disk(&name) {
-                super::blobs::label(format!("{shaders:?}"));
+            let mut made = if wants_omm {
+                make_compute(D3D12_PIPELINE_STATE_FLAGS(omm_flag_raw), "omm")
+            } else {
+                make_compute(D3D12_PIPELINE_STATE_FLAG_NONE, "")
+            };
+            if wants_omm {
+                match &made {
+                    Ok(_) => crate::rt::omm::set_pipelines_allow(true),
+                    Err(e)
+                        if !super::blobs::passed_over()
+                            && !super::make::out_of_memory(e)
+                            && !super::blobs::device_lost(e.code()) =>
+                    {
+                        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(
+                                error = %e,
+                                "D3D12 refused RAYQUERY_ALLOW_OMM_PRE_SM69 (0x80) — Agility SDK 1.620+ missing or older; retrying compute pipelines without OMM flag"
+                            );
+                        }
+                        crate::rt::omm::set_pipelines_allow(false);
+                        made = make_compute(D3D12_PIPELINE_STATE_FLAG_NONE, "");
+                    }
+                    Err(_) => {}
+                }
             }
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let made = compute_pipeline(&host.device, &desc, &name, has_any_static_samplers, cache);
             let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -1997,8 +2166,8 @@ impl HostPipeline {
             D3D12_PIPELINE_STATE_FLAG_NONE
         };
         if let Some(first) = mesh {
-            let ms = first.translated()?;
-            let linked = if ms.link_mesh && !ms.replaced {
+            let ms = translation(stages[0].0, stages[0].2, fallback, lean, stages[0].3)?;
+            let linked = if ms.link_mesh && !ms.replaced && !any_unpacked {
                 match mesh_code(first, ms, find("pixel"), quad) {
                     Ok(pair) => Some(pair),
                     Err(error) => {
@@ -2132,9 +2301,9 @@ impl HostPipeline {
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
             let ps_dxil = stages
                 .get(1)
-                .and_then(|&(s, _, quad)| translation(s, quad, fallback, lean))
+                .and_then(|&(s, _, quad, unpacked)| translation(s, quad, fallback, lean, unpacked))
                 .map(|t| t.dxil());
-            let vs_dxil = translation(stages[0].0, stages[0].2, fallback, lean)?.dxil();
+            let vs_dxil = translation(stages[0].0, stages[0].2, fallback, lean, stages[0].3)?.dxil();
             match larp_shader::emit::rect_list_gs(&vs_dxil, ps_dxil.as_deref()) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -2801,6 +2970,7 @@ fn push_static_sampler(
 type StageBindingTuple = (
     Option<(u32, u32)>,
     Option<u32>,
+    Option<u32>,
     Vec<(u8, u32)>,
     Vec<(u8, u32)>,
     Vec<(u8, u32)>,
@@ -2817,10 +2987,10 @@ fn try_global_root_signature<'a>(
     host: &crate::host::Host,
     compute: bool,
     mesh: bool,
-    stages: &[(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+    stages: &[(&'a Arc<Shader>, D3D12_SHADER_VISIBILITY, bool, bool)],
     fallback: bool,
     lean: bool,
-    translation: fn(&'a Shader, bool, bool, bool) -> Option<&'a Translated>,
+    translation: fn(&'a Shader, bool, bool, bool, bool) -> Option<&'a Translated>,
 ) -> Option<(ID3D12RootSignature, Arc<[u8]>, Vec<StageBindingTuple>, Vec<u8>)> {
     if !larp_shader::emit::global_root_sig_enabled() {
         return None;
@@ -2836,12 +3006,14 @@ fn try_global_root_signature<'a>(
     let use_global_gfx = !compute && larp_shader::emit::global_gfx_rs_enabled();
 
     let mut bindings = Vec::with_capacity(stages.len());
-    for &(shader, visibility, quad) in stages {
-        let stage_fallback = fallback && !quad && !lean && shader.translated().is_some_and(|t| t.replaced);
-        if !stage_fallback && crate::shader_replace::layer_constants(&shader.hash) {
+    for &(shader, visibility, quad, unpacked) in stages {
+        let stage_fallback = fallback && !quad && !lean && !unpacked && shader.translated().is_some_and(|t| t.replaced);
+        if (!stage_fallback && crate::shader_replace::layer_constants(&shader.hash))
+            || hdr_join_needs_cbv(&shader.hash)
+        {
             return None;
         }
-        let t = &translation(shader, quad, fallback, lean)?.host;
+        let t = &translation(shader, quad, fallback, lean, unpacked)?.host;
         if !t.static_samplers.is_empty() || (!direct_cbv_global && !t.root_cbvs.is_empty()) {
             return None;
         }
@@ -2898,7 +3070,7 @@ fn try_global_root_signature<'a>(
                 root_uavs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((14, dwords));
-            bindings.push((user_data, None, root_cbvs, root_srvs, root_uavs));
+            bindings.push((user_data, None, None, root_cbvs, root_srvs, root_uavs));
         } else if use_global_gfx {
             if !t.root_uavs.is_empty() {
                 return None;
@@ -2951,7 +3123,7 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 6 } else { 7 }, dwords));
-            bindings.push((user_data, None, root_cbvs, root_srvs, Vec::new()));
+            bindings.push((user_data, None, None, root_cbvs, root_srvs, Vec::new()));
         } else {
             if !t.root_uavs.is_empty() || !t.root_cbvs.is_empty() {
                 return None;
@@ -2989,7 +3161,7 @@ fn try_global_root_signature<'a>(
                 root_srvs.push((slot, param));
             }
             let user_data = (dwords > 0).then_some((if is_primary { 7 } else { 8 }, dwords));
-            bindings.push((user_data, None, Vec::new(), root_srvs, Vec::new()));
+            bindings.push((user_data, None, None, Vec::new(), root_srvs, Vec::new()));
         }
     }
 
@@ -3678,5 +3850,26 @@ mod graphics_state_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clancy_d16_depth_bias_scales_only_console_d16_formats() {
+        let mut d16 = GraphicsState::default();
+        d16.rasterizer.DepthBias = 3;
+        d16.depth_d16 = true;
+        assert_eq!(d16.host_depth_bias(), 3 * 256);
+        assert_eq!(d16.host_changes(), " d16 bias x256");
+
+        let mut d32 = GraphicsState::default();
+        d32.rasterizer.DepthBias = 3;
+        d32.depth_d16 = false;
+        assert_eq!(d32.host_depth_bias(), 3);
+        assert_eq!(d32.host_changes(), "");
+
+        // Saturates cleanly on extreme bias values.
+        let mut extreme = GraphicsState::default();
+        extreme.rasterizer.DepthBias = i32::MAX;
+        extreme.depth_d16 = true;
+        assert_eq!(extreme.host_depth_bias(), i32::MAX);
     }
 }

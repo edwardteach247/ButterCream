@@ -93,10 +93,39 @@ pub const ROOMY_DELAY: u32 = 10;
 /// Windows' own `TdrDdiDelay` when the value is not set, seconds.
 pub const DEFAULT_DDI_DELAY: u32 = 5;
 
-/// Called on device removal with a short `TdrDelay` to suggest raising it.
+/// `DXGI_ERROR_DEVICE_HUNG` and `DXGI_ERROR_DEVICE_RESET` (`02-larpcity 390b460b` `#130`).
+pub(crate) const DXGI_DEVICE_HUNG: u32 = 0x887A_0006;
+pub(crate) const DXGI_DEVICE_RESET: u32 = 0x887A_0007;
+
+/// Whether a `GetDeviceRemovedReason` HRESULT may have been caused by a Windows GPU TDR
+/// timeout (`0x887A0006`, `0x887A0007`, or unknown `None`).
+pub(crate) fn may_be_timeout(reason: Option<u32>) -> bool {
+    matches!(reason, None | Some(DXGI_DEVICE_HUNG) | Some(DXGI_DEVICE_RESET))
+}
+
+/// Called on device removal with a short `TdrDelay` to suggest raising it
+/// (legacy 0-arg wrapper used by `host.rs` after filtering via `may_be_timeout`).
 #[allow(dead_code)]
 pub(crate) fn note_removal() {
+    note_removal_reason(None);
+}
+
+/// Called on device removal with the DXGI removal reason (`02-larpcity 390b460b` `#130`):
+/// suggests raising `TdrDelay` ONLY for `DXGI_ERROR_DEVICE_HUNG` (`0x887A0006`),
+/// `DXGI_ERROR_DEVICE_RESET` (`0x887A0007`), or an unknown reason (`None`).
+#[allow(dead_code)]
+pub(crate) fn note_removal_reason(reason: Option<u32>) {
     let tdr = Tdr::read();
+    if !may_be_timeout(reason) {
+        tracing::error!(
+            reason = %format_args!("{:#010X}", reason.unwrap_or_default()),
+            delay = %shown(tdr.delay),
+            "device removal with a reason a GPU timeout does not leave (that is \
+             {DXGI_DEVICE_HUNG:#010X} or {DXGI_DEVICE_RESET:#010X}, with a display driver event 4101 in \
+             Windows' System log): a longer TdrDelay is not expected to help this one"
+        );
+        return;
+    }
     if tdr.delay.unwrap_or(2) >= ROOMY_DELAY {
         return;
     }
@@ -204,5 +233,14 @@ mod tests {
     fn shown_names_the_default() {
         assert_eq!(shown(None), "default");
         assert_eq!(shown(Some(60)), "60");
+    }
+
+    #[test]
+    fn timeout_reason_filter_matches_hung_reset_and_unknown_only() {
+        assert!(may_be_timeout(None));
+        assert!(may_be_timeout(Some(DXGI_DEVICE_HUNG)));
+        assert!(may_be_timeout(Some(DXGI_DEVICE_RESET)));
+        assert!(!may_be_timeout(Some(0x887A_0005))); // DXGI_ERROR_DEVICE_REMOVED
+        assert!(!may_be_timeout(Some(0x887A_0020))); // DXGI_ERROR_DRIVER_INTERNAL_ERROR
     }
 }
