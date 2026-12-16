@@ -267,7 +267,18 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    let mut at = alloc(&mut parameter);
+    let mut at = if constrained
+        && flags & ADDRESS_32BIT != 0
+        && kind & MEM_RESERVE_PLACEHOLDER != 0
+        && kind & MEM_COMMIT == 0
+    {
+        take_low_window(size, requirements.Alignment)
+    } else {
+        std::ptr::null_mut()
+    };
+    if at.is_null() {
+        at = alloc(&mut parameter);
+    }
     if at.is_null() && constrained && highest <= LOW_END && low_room::give_up() {
         at = alloc(&mut parameter);
         low_room::hold();
@@ -1982,6 +1993,94 @@ pub(crate) fn module() -> HleModule {
 /// End of the 32-bit virtual address space.
 const LOW_END: usize = 0xffff_ffff;
 
+/// Pre-reserved placeholder window under 4 GiB (`(base, size)`) handed to
+/// 32-bit placeholder `XMemVirtualAlloc` calls without releasing `low_room`
+/// (`27-cnf-kittygasm d73298e`).
+static LOW_WINDOW: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+fn low_window_wanted() -> usize {
+    std::env::var("LARP_LOW_WINDOW_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(256)
+        * MIB
+}
+
+/// Reserves a contiguous placeholder window under 4 GiB early at startup
+/// (before driver DLLs/mods load) so 32-bit graphics placeholder allocations
+/// can split exact slices without racing `low_room::give_up()`.
+pub fn reserve_low_window() {
+    let wanted = low_window_wanted();
+    let mut slot = LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if wanted == 0 || slot.is_some() {
+        return;
+    }
+    let candidates = [wanted, 192 * MIB, 128 * MIB, 64 * MIB];
+    let mut prev = usize::MAX;
+    for sz in candidates {
+        let size = sz.min(wanted) & !0xffff;
+        if size == 0 || size >= prev {
+            continue;
+        }
+        prev = size;
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: LOW_END as *mut c_void,
+            Alignment: 2 * MIB,
+        };
+        let mut param = MEM_EXTENDED_PARAMETER::default();
+        param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+        param.Anonymous2.Pointer = (&raw mut req).cast();
+        // SAFETY: reserving an uncommitted placeholder under 4 GiB in our own process.
+        let at = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null_mut(),
+                size,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                &mut param,
+                1,
+            )
+        };
+        if !at.is_null() {
+            *slot = Some((at as usize, size));
+            tracing::info!(
+                base = format_args!("{:#x}", at as usize),
+                mb = size / MIB,
+                "memory: 32-bit placeholder window reserved under 4 GiB (LARP_LOW_WINDOW_MB)"
+            );
+            return;
+        }
+    }
+    tracing::warn!(wanted_mb = wanted / MIB, "memory: 32-bit placeholder window under 4 GiB not reserved");
+}
+
+fn take_low_window(size: usize, align: usize) -> *mut c_void {
+    if size == 0 || !size.is_multiple_of(64 << 10) {
+        return std::ptr::null_mut();
+    }
+    let mut slot = LOW_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((base, cap)) = *slot else {
+        return std::ptr::null_mut();
+    };
+    if size > cap || (align != 0 && !base.is_multiple_of(align)) {
+        return std::ptr::null_mut();
+    }
+    if size == cap {
+        *slot = None;
+        return base as *mut c_void;
+    }
+    // SAFETY: `base` is our live placeholder of length `cap`, `size < cap` is 64 KiB aligned;
+    // `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER` splits `[base, base+cap)` into two placeholders.
+    let ok = unsafe { VirtualFree(base as *mut c_void, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) };
+    if ok == 0 {
+        return std::ptr::null_mut();
+    }
+    *slot = Some((base + size, cap - size));
+    base as *mut c_void
+}
+
 /// Virtual-address-only reservation under 4 GiB held before D3D12 device
 /// creation so large driver mappings (e.g. AMD's `DxcCache`) cannot crowd out
 /// the title's 32-bit graphics allocations. Controlled by `LARP_LOW_ROOM_MB`
@@ -1991,9 +2090,11 @@ pub mod low_room {
     use std::sync::Mutex;
 
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc,
-        VirtualFree, VirtualQuery,
+        MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_FREE, MEM_RELEASE, MEM_RESERVE,
+        MEMORY_BASIC_INFORMATION, MemExtendedParameterAddressRequirements, PAGE_NOACCESS,
+        VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     use super::{LOW_END, MIB};
 
@@ -2026,7 +2127,9 @@ pub mod low_room {
         best
     }
 
-    /// Reserves the largest free VA run under 4 GiB, up to `LARP_LOW_ROOM_MB`.
+    /// Reserves the largest free VA run under 4 GiB, up to `LARP_LOW_ROOM_MB`,
+    /// falling back through `[512, 384, 256, 128, 64]` MiB via `VirtualAlloc2`
+    /// if the largest contiguous gap is contested (`27-cnf-kittygasm d73298e`).
     pub fn hold() {
         let wanted = wanted();
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -2036,27 +2139,62 @@ pub mod low_room {
         let (start, free) = largest();
         let base = (start + 0xffff) & !0xffff;
         let size = free.saturating_sub(base - start).min(wanted) & !0xffff;
-        if size == 0 {
-            return;
+        if size != 0 {
+            // SAFETY: reserving a free VA range in our own process (no physical commit).
+            let at = unsafe { VirtualAlloc(base as *const c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
+            if !at.is_null() {
+                *held = Some(at as usize);
+                tracing::info!(
+                    base = format_args!("{:#x}", at as usize),
+                    mb = size / MIB,
+                    "memory: room under 4 GiB held for 32-bit graphics memory (LARP_LOW_ROOM_MB)"
+                );
+                return;
+            }
         }
-        // SAFETY: reserving a free VA range in our own process (no physical commit).
-        let at = unsafe { VirtualAlloc(base as *const c_void, size, MEM_RESERVE, PAGE_NOACCESS) };
-        if at.is_null() {
-            // SAFETY: no arguments.
-            let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-            tracing::warn!(
-                error,
-                base = format_args!("{base:#x}"),
-                mb = size / MIB,
-                "memory: room under 4 GiB not held"
-            );
-            return;
+        let ladder = [512 * MIB, 384 * MIB, 256 * MIB, 128 * MIB, 64 * MIB];
+        for cand in ladder {
+            let sz = cand.min(wanted) & !0xffff;
+            if sz == 0 {
+                continue;
+            }
+            let mut req = MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: std::ptr::null_mut(),
+                HighestEndingAddress: LOW_END as *mut c_void,
+                Alignment: 0,
+            };
+            let mut param = MEM_EXTENDED_PARAMETER::default();
+            param.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+            param.Anonymous2.Pointer = (&raw mut req).cast();
+            // SAFETY: reserving an uncommitted VA cushion under 4 GiB in our own process.
+            let at = unsafe {
+                VirtualAlloc2(
+                    GetCurrentProcess(),
+                    std::ptr::null_mut(),
+                    sz,
+                    MEM_RESERVE,
+                    PAGE_NOACCESS,
+                    &mut param,
+                    1,
+                )
+            };
+            if !at.is_null() {
+                *held = Some(at as usize);
+                tracing::info!(
+                    base = format_args!("{:#x}", at as usize),
+                    mb = sz / MIB,
+                    "memory: room under 4 GiB held via fallback ladder for 32-bit graphics memory"
+                );
+                return;
+            }
         }
-        *held = Some(at as usize);
-        tracing::info!(
-            base = format_args!("{:#x}", at as usize),
+        // SAFETY: no arguments.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        tracing::warn!(
+            error,
+            base = format_args!("{base:#x}"),
             mb = size / MIB,
-            "memory: room under 4 GiB held for 32-bit graphics memory (LARP_LOW_ROOM_MB)"
+            "memory: room under 4 GiB not held"
         );
     }
 
@@ -2246,6 +2384,33 @@ mod working_set_tests {
         unsafe {
             VirtualFree(a_ptr, 0, MEM_RELEASE);
             VirtualFree(b_ptr, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn reserve_low_window_splits_placeholders_under_4gib() {
+        reserve_low_window();
+        let initial = *LOW_WINDOW.lock().unwrap();
+        let Some((base, cap)) = initial else {
+            // Environment may have no contiguous >=64 MiB free range under 4 GiB.
+            return;
+        };
+        assert!(base + cap - 1 <= LOW_END);
+        assert!(cap >= 64 * MIB);
+        let slice_len = 2 * MIB;
+        let p1 = take_low_window(slice_len, 2 * MIB);
+        assert_eq!(p1 as usize, base);
+        let p2 = take_low_window(64 << 10, 0);
+        assert_eq!(p2 as usize, base + slice_len);
+        // Clean up the split slices and remaining window so tests stay self-contained.
+        let rem = LOW_WINDOW.lock().unwrap().take();
+        // SAFETY: releasing our own split placeholder slices.
+        unsafe {
+            assert_ne!(VirtualFree(p1, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(p2, 0, MEM_RELEASE), 0);
+            if let Some((rbase, _)) = rem {
+                assert_ne!(VirtualFree(rbase as *mut c_void, 0, MEM_RELEASE), 0);
+            }
         }
     }
 }

@@ -2126,12 +2126,33 @@ pub(crate) mod shared_depth {
     }
 }
 
-/// `LARP_ALIAS_OVERLAP_LIMIT` (default ON; `=0` disables): bounds host-heap
-/// overlap between partially-sharing alias-pool members by the proportion of
-/// console physical bytes they actually share (`larpcity/larp#1816`).
+/// DXGI local budget threshold below which `alias_overlap_limit` auto-disables
+/// (`9.5 GiB`, `27-cnf-kittygasm 49ba589`), saving ~865 MiB non-evictable VRAM
+/// on 8 GB cards while keeping `>= 10 GB` GPUs protected.
+const ALIAS_OVERLAP_MIN_BUDGET: u64 = 9_728 << 20;
+
+fn alias_overlap_limit_for(env: Option<&str>, system_budget: Option<u64>) -> bool {
+    if let Some(v) = env {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => return false,
+            "1" | "on" | "true" | "yes" => return true,
+            _ => {}
+        }
+    }
+    system_budget.is_none_or(|b| b == 0 || b >= ALIAS_OVERLAP_MIN_BUDGET)
+}
+
+/// `LARP_ALIAS_OVERLAP_LIMIT` (default ON for `>= 9.5 GiB` DXGI budget, auto-OFF
+/// on 8 GB GPUs per `27-cnf-kittygasm 49ba589`; `=0`/`=1` overrides): bounds
+/// host-heap overlap between partially-sharing alias-pool members by the
+/// proportion of console physical bytes they actually share (`larpcity/larp#1816`).
 fn alias_overlap_limit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").map_or(true, |v| v.trim() != "0"))
+    static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| std::env::var("LARP_ALIAS_OVERLAP_LIMIT").ok());
+    let budget = crate::host::host_if_initialized()
+        .and_then(|h| h.video_memory())
+        .map(|[system, ..]| system);
+    alias_overlap_limit_for(env.as_deref(), budget)
 }
 
 /// Maximum host-heap bytes two members with `common` shared physical bytes
@@ -2389,5 +2410,16 @@ mod tests {
         let flagged = tex(D3D12_RESOURCE_FLAGS(unordered.0 | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0));
         assert!(super::same(&flagged, &flagged));
         assert!(!super::same(&flagged, &tex(unordered)));
+    }
+
+    #[test]
+    fn alias_overlap_limit_auto_disables_below_9_5_gib() {
+        assert!(!super::alias_overlap_limit_for(None, Some(7_400 << 20)));
+        assert!(!super::alias_overlap_limit_for(None, Some(8_192 << 20)));
+        assert!(super::alias_overlap_limit_for(None, Some(9_728 << 20)));
+        assert!(super::alias_overlap_limit_for(None, Some(11_229 << 20)));
+        assert!(super::alias_overlap_limit_for(None, None));
+        assert!(super::alias_overlap_limit_for(Some("1"), Some(7_400 << 20)));
+        assert!(!super::alias_overlap_limit_for(Some("0"), Some(16_384 << 20)));
     }
 }

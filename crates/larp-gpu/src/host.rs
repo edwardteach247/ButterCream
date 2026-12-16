@@ -2740,6 +2740,38 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     out
 }
 
+/// System-wide `(commit_total_bytes, commit_limit_bytes)` from `K32GetPerformanceInfo`,
+/// cached for 250 ms. Never call while holding allocator locks (`#6758` `WarmPool`).
+pub(crate) fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    static LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CACHED_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static CACHED_LIMIT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const TTL_US: u64 = 250_000;
+    let now = now_us();
+    let prev = LAST_US.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < TTL_US {
+        let limit = CACHED_LIMIT.load(Ordering::Relaxed);
+        return (limit != 0).then(|| (CACHED_TOTAL.load(Ordering::Relaxed), limit));
+    }
+    // SAFETY: plain POD struct filled by `K32GetPerformanceInfo`.
+    let mut pi: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
+    pi.cb = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
+    // SAFETY: sized structure.
+    let ok = unsafe { K32GetPerformanceInfo(&mut pi, pi.cb) } != 0;
+    if ok && pi.PageSize > 0 && pi.CommitLimit > 0 {
+        let page = pi.PageSize as u64;
+        let total = (pi.CommitTotal as u64).saturating_mul(page);
+        let limit = (pi.CommitLimit as u64).saturating_mul(page);
+        CACHED_TOTAL.store(total, Ordering::Relaxed);
+        CACHED_LIMIT.store(limit, Ordering::Relaxed);
+        LAST_US.store(now.max(1), Ordering::Relaxed);
+        Some((total, limit))
+    } else {
+        None
+    }
+}
+
 /// Total installed physical RAM on the host in bytes, queried once.
 pub(crate) fn total_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -2883,6 +2915,8 @@ fn sweep() {
         }
     }
     crate::shadow::let_go_idle();
+    crate::descriptor::keptsweep::sweep();
+    crate::compact::tick(crate::frame::current());
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -2936,15 +2970,33 @@ fn over_budget_reclaim(now: u64) {
             );
         }
     }
-    // Tier 2: full reclaim when > 100% budget (any GPU) or >= target (90% budget) on <= 12 GiB GPUs
-    // (latched with hysteresis until VRAM drops back below 85%).
-    let tier2_line = f.target();
-    let preempt_due = crate::cardmem::mid_or_low_vram()
-        && (f.used >= tier2_line || PREEMPT_TRIM_ACTIVE.load(Ordering::Relaxed));
+    // Tier 2: full reclaim when > 100% budget (any GPU, or `LARP_MEM_TRIM_PCT` if set).
+    // On 10–13 GiB (`!low_vram && mid_or_low_vram`), also preemptively reclaim at `f.target()`
+    // (90% budget) with hysteresis back to 85%. On `< 10 GiB` (`low_vram`) cards, NEVER fire
+    // Tier 2 while `f.used <= f.budget` (`40-delusion e7fcdcc` — 8 GB sits at 90–98% by design!).
+    static TRIM_PCT_OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let trim_pct = *TRIM_PCT_OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_MEM_TRIM_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&p| (50..=100).contains(&p))
+    });
+    let low = crate::cardmem::low_vram();
+    let mid_12gb = !low && crate::cardmem::mid_or_low_vram();
+    let tier2_line = match trim_pct {
+        Some(pct) => f.budget.saturating_mul(pct) / 100,
+        None if low => f.budget.saturating_add(1),
+        None => f.target(),
+    };
+    let preempt_due = if trim_pct.is_some() {
+        f.used >= tier2_line
+    } else {
+        mid_12gb && (f.used >= tier2_line || PREEMPT_TRIM_ACTIVE.load(Ordering::Relaxed))
+    };
     if f.used <= f.budget && !preempt_due {
         return;
     }
-    if f.used >= tier2_line && crate::cardmem::mid_or_low_vram() {
+    if f.used >= tier2_line && mid_12gb {
         PREEMPT_TRIM_ACTIVE.store(true, Ordering::Relaxed);
     }
     static LAST_RECLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -19753,6 +19805,35 @@ impl Host {
         self.tiles_sent.store(value, Ordering::Release);
     }
 
+    /// Opt-in sparse geometry chunk compaction (`LARP_CHUNK_COMPACT=1`, `#5692`):
+    /// copies fragmented `Class::Geometry` chunks into strictly fuller existing
+    /// `Kind::CardGeometry` heaps on `GRAPHICS` behind BOTH `copy_queue` and
+    /// `stream_copy_queue` (`tiles_send(true)` -> `behind_copies`), then signals
+    /// `geometry_tiles_sent()` so later geometry DMA waits behind the remap.
+    fn tiles_move(&self, number: u64) {
+        let Some(moves) = crate::sparse::moves() else { return };
+        let _zone = larp_tracy::zone!("sparse: chunks moved");
+        let Some((lease, list)) = self.small_list() else {
+            fail(format_args!("no host list for the moved chunks' copies"));
+        };
+        crate::cardzones::layer(&list.list, true, "layer: geometry chunks moved");
+        // SAFETY: `list` is open and `moves` holds live resources.
+        unsafe { moves.record(&list.list) };
+        crate::cardzones::layer_close(&list.list);
+        // SAFETY: open command list of ours.
+        if let Err(e) = unsafe { list.list.Close() } {
+            fail(format_args!("the moved chunks' copies could not be closed ({e})"));
+        }
+        let Ok(sent) = list.list.cast::<ID3D12CommandList>() else {
+            fail(format_args!("the moved chunks' list is no command list"));
+        };
+        self.tiles_send(true, |queue| moves.send(queue, &sent));
+        self.geometry_tiles_sent();
+        keep_small(number, (lease, list), Vec::new());
+        self.card_sent(crate::queues::GRAPHICS);
+        retire(moves.old);
+    }
+
     /// The copy queue runs nothing sent to it from here on before the
     /// graphics queue has mapped every chunk of the pieces' buffers whose
     /// mapping was sent to it so far: a wait on the copy queue for the mappings' fence,
@@ -21245,6 +21326,7 @@ impl Host {
         if stream_copy_queue_on() {
             self.signal_stream_copies();
         }
+        self.tiles_move(this_submission);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_PREP);
         let (card, card_pre_exec, mut card_order_guard) = match self.card_before(runs, flown, queue, tail.as_mut()) {
@@ -26732,6 +26814,29 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
         |_| crate::vmcalls::Vm::Read,
     ) != 0
+}
+
+/// Lock-free, UB-free 8-byte counter read from title memory via `ReadProcessMemory`
+/// (`37-legend c06aa73`: avoids Rust data-race UB concurrent with title writers).
+pub(crate) fn sample_counter(address: usize) -> Option<u64> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if address == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    let mut done = 0usize;
+    // SAFETY: stack buffer of 8 bytes; kernel validates `address`.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const std::ffi::c_void,
+            bytes.as_mut_ptr().cast(),
+            8,
+            &mut done,
+        )
+    };
+    (ok != 0 && done == 8).then(|| u64::from_le_bytes(bytes))
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]

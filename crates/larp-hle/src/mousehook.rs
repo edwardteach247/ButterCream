@@ -81,6 +81,9 @@ impl BlendLatch {
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Build-verified image base for pause/frontend probing even when
+/// `LARP_MOUSE_CAMERA=direct` is OFF (`38-neon-tequila 1fcbf04`).
+static PAUSE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// W8A-9: Trampoline to original `look_pull` via `larp_loader::detour` (eliminates
 /// `regs.ret` return-address mutation & Zen 4 RSB poisoning on every camera pull).
 static LOOK_ORIG: AtomicUsize = AtomicUsize::new(0);
@@ -333,7 +336,12 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 pub fn menu_or_paused() -> bool {
     let base = {
         let b = BASE.load(Ordering::Acquire);
-        if b != 0 { b } else { crate::vehicle::image_base() }
+        if b != 0 {
+            b
+        } else {
+            let p = PAUSE_BASE.load(Ordering::Acquire);
+            if p != 0 { p } else { crate::vehicle::image_base() }
+        }
     };
     if base == 0 {
         return false;
@@ -350,6 +358,36 @@ pub fn menu_or_paused() -> bool {
         if let Some((entries, count)) = hud_table(base)
             && (hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether the title is in the frontend, loading (no local player yet), or pause
+/// menu (`38-neon-tequila 1fcbf04`). Works even when `LARP_MOUSE_CAMERA=direct`
+/// is disabled, so the stream pager can grant bounded pause/map-tile headroom.
+pub fn is_paused_or_frontend() -> bool {
+    let base = {
+        let p = PAUSE_BASE.load(Ordering::Acquire);
+        if p != 0 { p } else { BASE.load(Ordering::Acquire) }
+    };
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: `PAUSE_BASE` / `BASE` is set only after build 1.0.2.1 prologue verification.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base)
+            && hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
         {
             return true;
         }
@@ -392,15 +430,18 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
-        return;
-    }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
-        tracing::warn!(
-            ?found,
-            "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
-        );
+        if *WANTED {
+            tracing::warn!(
+                ?found,
+                "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
+            );
+        }
+        return;
+    }
+    PAUSE_BASE.store(base, Ordering::Release);
+    if !*WANTED {
         return;
     }
     BASE.store(base, Ordering::Release);

@@ -2193,14 +2193,15 @@ pub(crate) fn pressure_pass() {
                 return;
             };
             let was = PRESSURE_SHORT.load(Ordering::Relaxed);
-            // Only shrink the idle PSO release window to 60s when physical RAM is critically
-            // low (`< 4 GiB` free) — on 32 GB machines with ample RAM, evicting 60s-old graphics
-            // PSOs frees only ~15 MB while causing 40–58 ms mid-tour PSO reload hitches!
-            if avail_phys < (4 << 30) {
+            // Only shrink the idle PSO release window to 60s when OOM is truly imminent
+            // (`avail_phys < 2 GiB` or `commit_pct >= 97`), and stay calm while `avail_phys >= 3 GiB`
+            // and `commit_pct < 96` — evicting 492 active district PSOs saves only ~64 MB while
+            // causing 20+ synchronous `30–60.5 ms` `PipelineMake` reload hitches!
+            let commit_pct = limit.checked_div(100).map_or(0, |u| commit.checked_div(u).unwrap_or(0));
+            if avail_phys < (2 << 30) || commit_pct >= 97 {
                 use_short_idle = true;
             }
-            let commit_pct = limit.checked_div(100).map_or(0, |u| commit.checked_div(u).unwrap_or(0));
-            let why = if avail_phys >= (6 << 30) && commit_pct < 92 {
+            let why = if avail_phys >= (3 << 30) && commit_pct < 96 {
                 None
             } else {
                 short_of_memory_with_free(was, private, commit, limit, ram, avail_phys, keep_min_free_bytes())

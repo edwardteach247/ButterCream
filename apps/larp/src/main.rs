@@ -36,6 +36,7 @@ mod p78_parallel;
 mod pieces;
 mod play_log;
 mod rage_opt;
+mod ramhooks;
 mod run;
 mod safe_mode;
 mod shader;
@@ -411,6 +412,12 @@ fn main() -> Result<()> {
                 prepare_safe_mode(true, &exe, safe, safe_strict, console, stream_budget, card_budget)?;
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             let own_exe = std::env::current_exe().ok();
+            // Opt-in `LARP_RAM=count|trim` syscall hooks (default `off` = no-op).
+            ramhooks::install();
+            // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE driver DLLs/mods load
+            // (`27-cnf-kittygasm d73298e`: `advisor::check` loads nvapi64/winmm and `mods::load_all` loads DLLs).
+            larp_hle::modules::xmem::reserve_low_window();
+            larp_hle::modules::xmem::low_room::hold();
             let host = host_name::apply();
             advisor::check(own_exe.as_deref());
             mods::load_all(host);
@@ -460,6 +467,11 @@ fn main() -> Result<()> {
             if execute {
                 // Capture the real executable path before `host_name::apply` masks PEB ImagePathName.
                 let own_exe = std::env::current_exe().ok();
+                // Opt-in `LARP_RAM=count|trim` syscall hooks (default `off` = no-op).
+                ramhooks::install();
+                // Reserve 32-bit placeholder window + low-4G VA cushion BEFORE driver DLLs/mods load.
+                larp_hle::modules::xmem::reserve_low_window();
+                larp_hle::modules::xmem::low_room::hold();
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
                 advisor::check(own_exe.as_deref());

@@ -605,6 +605,21 @@ pub(crate) fn held_back() -> (usize, usize) {
     (order.live.len(), order.ended.len())
 }
 
+/// The last list serial handed out (`ORDER`), for `super::keptsweep`.
+pub(super) fn order_serial() -> u64 {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).serial
+}
+
+/// Whether every recording list live at or before `stamp` has ended (`super::keptsweep`).
+pub(super) fn order_passed(stamp: u64) -> bool {
+    ORDER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .live
+        .first()
+        .is_none_or(|&oldest| oldest > stamp)
+}
+
 impl Order {
     /// What may be given back now: what ended with a stamp below every
     /// live list's serial (no list that could have found it is live).

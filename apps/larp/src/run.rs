@@ -431,6 +431,8 @@ pub fn run(
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Wire frontend/pause probe into stream pager for bounded pause-menu / map-tile loan (`38-neon-tequila 1fcbf04`).
+    larp_hle::pager::set_paused_probe(larp_hle::mousehook::is_paused_or_frontend);
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };

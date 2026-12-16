@@ -55,6 +55,7 @@ mod pix;
 mod made;
 pub(crate) mod native;
 mod heaps;
+mod compact;
 mod refill;
 mod sparse;
 pub mod cardmem;
@@ -70,6 +71,7 @@ pub mod heapfeed;
 mod passes;
 pub mod pager;
 pub mod pieces;
+pub mod ramcut;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod bufobj;
