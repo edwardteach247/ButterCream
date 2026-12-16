@@ -2054,6 +2054,123 @@ pub(crate) fn bracket_layer_copy(
     bracket_copy_with(list, texture, subresource, needs_layer_copy_bracket)
 }
 
+/// Coalesces single-subresource texture barriers in `barriers[start..]` for the
+/// same resource/state into `WHOLE` or minimal 3D `[mip, slice, plane]` boxes
+/// (`W9C-4` / Moonshot v6 `54-opex 2a2b7c6f`).
+fn coalesce_texture_barriers_tail(shape: [u32; 3], barriers: &mut Vec<Texture>, start: usize) {
+    if barriers.len().saturating_sub(start) <= 1 {
+        return;
+    }
+    let mips = shape[0].max(1);
+    let slices = shape[1].max(1);
+    let planes = shape[2].max(1);
+    let total = (mips as u64)
+        .saturating_mul(slices as u64)
+        .saturating_mul(planes as u64);
+    let tail = barriers.split_off(start);
+    let mut out: Vec<Texture> = Vec::with_capacity(tail.len());
+    let mut visited = vec![false; tail.len()];
+    for i in 0..tail.len() {
+        if visited[i] {
+            continue;
+        }
+        let base = tail[i];
+        if base.sub[1] != 0 || base.sub[0] == ALL_SUBRESOURCES {
+            visited[i] = true;
+            out.push(base);
+            continue;
+        }
+        let mut coords: Vec<(u32, u32, u32)> = Vec::new();
+        for j in i..tail.len() {
+            if visited[j] {
+                continue;
+            }
+            let cand = tail[j];
+            if cand.sub[1] == 0
+                && cand.sub[0] != ALL_SUBRESOURCES
+                && cand.resource == base.resource
+                && cand.sync == base.sync
+                && cand.access == base.access
+                && cand.layout == base.layout
+                && cand.flags == base.flags
+            {
+                visited[j] = true;
+                let idx = cand.sub[0];
+                let mip = idx % mips;
+                let slice = (idx / mips) % slices;
+                let plane = idx / (mips * slices);
+                coords.push((plane, slice, mip));
+            }
+        }
+        if coords.len() <= 1 {
+            out.push(base);
+            continue;
+        }
+        coords.sort_unstable();
+        coords.dedup();
+        if (coords.len() as u64) == total && total > 0 {
+            let mut whole = base;
+            whole.sub = WHOLE;
+            out.push(whole);
+            continue;
+        }
+        // Pass 1: merge contiguous mips per (plane, slice).
+        let mut mip_runs: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(coords.len());
+        for (plane, slice, mip) in coords {
+            if let Some(last) = mip_runs.last_mut()
+                && last.0 == plane
+                && last.1 == slice
+                && last.2 + last.3 == mip
+            {
+                last.3 += 1;
+            } else {
+                mip_runs.push((plane, slice, mip, 1));
+            }
+        }
+        // Pass 2: merge consecutive slices with identical (plane, mip_first, mip_cnt).
+        mip_runs.sort_unstable_by_key(|&(p, s, mf, mc)| (p, mf, mc, s));
+        let mut slice_runs: Vec<(u32, u32, u32, u32, u32)> = Vec::with_capacity(mip_runs.len());
+        for (plane, slice, mf, mc) in mip_runs {
+            if let Some(last) = slice_runs.last_mut()
+                && last.0 == plane
+                && last.3 == mf
+                && last.4 == mc
+                && last.1 + last.2 == slice
+            {
+                last.2 += 1;
+            } else {
+                slice_runs.push((plane, slice, 1, mf, mc));
+            }
+        }
+        // Pass 3: merge consecutive planes with identical (slice_first, slice_cnt, mip_first, mip_cnt).
+        slice_runs.sort_unstable_by_key(|&(p, sf, sc, mf, mc)| (sf, sc, mf, mc, p));
+        let mut boxes: Vec<(u32, u32, u32, u32, u32, u32)> = Vec::with_capacity(slice_runs.len());
+        for (plane, sf, sc, mf, mc) in slice_runs {
+            if let Some(last) = boxes.last_mut()
+                && last.2 == sf
+                && last.3 == sc
+                && last.4 == mf
+                && last.5 == mc
+                && last.0 + last.1 == plane
+            {
+                last.1 += 1;
+            } else {
+                boxes.push((plane, 1, sf, sc, mf, mc));
+            }
+        }
+        for (pf, pc, sf, sc, mf, mc) in boxes {
+            let mut b = base;
+            b.sub = if pc == 1 && sc == 1 && mc == 1 {
+                [mf + mips * sf + mips * slices * pf, 0, 0, 0, 0, 0]
+            } else {
+                [mf, mc, sf, sc, pf, pc]
+            };
+            out.push(b);
+        }
+    }
+    barriers.extend(out);
+}
+
 fn bracket_copy_with(
     list: &HostList,
     texture: &crate::resource::HostTexture,
@@ -2082,6 +2199,11 @@ fn bracket_copy_with(
                     there.push(to);
                     back.push(from);
                 }
+            }
+            if there.len() > 1 {
+                let shape = texture.shape();
+                coalesce_texture_barriers_tail(shape, &mut there, 0);
+                coalesce_texture_barriers_tail(shape, &mut back, 0);
             }
         }
     }
@@ -2165,6 +2287,11 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
         let [to, from] = around(&texture.texture, sub, layout, access);
         there.push(to);
         back.push(from);
+    }
+    if there.len() > 1 {
+        let shape = texture.shape();
+        coalesce_texture_barriers_tail(shape, &mut there, 0);
+        coalesce_texture_barriers_tail(shape, &mut back, 0);
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
@@ -2533,6 +2660,18 @@ impl Default for CopyLut {
     }
 }
 
+/// 4-slot per-call texture resolution ring cache (`W9C-4` / Moonshot v6
+/// `54-opex 2a2b7c6f`) avoiding repeated `resource::host_side_ref` +
+/// `depth_and_unordered` + `copy_lut` probes on multi-subresource barriers.
+#[derive(Default)]
+struct RecentTexSlot {
+    resource: usize,
+    at: usize,
+    tex_raw: usize,
+    depth_unordered: bool,
+    twin: Option<std::sync::Arc<crate::resource::Twin>>,
+}
+
 /// What a title call states, read.
 #[derive(Default)]
 pub(crate) struct Read {
@@ -2541,6 +2680,10 @@ pub(crate) struct Read {
     /// Direct-mapped 64-slot `(gen, arc_ptr, copy_idx)` cache eliminating O(N^2)
     /// linear scans over `self.copies` inside `Read::texture`.
     copy_lut: CopyLut,
+    /// 4-slot ring cache of recently resolved title textures within this call.
+    recent_tex: [RecentTexSlot; 4],
+    recent_len: u8,
+    recent_cursor: u8,
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
     /// Resolvable buffer entries lowered to resource-scoped `D3D12_BUFFER_BARRIER`s,
@@ -2579,6 +2722,9 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// Depth texture indices in `copies` whose kept twin state must be dropped
+    /// (`LAYOUT_UNDEFINED` or `DISCARD` on a depth-twin barrier, `LARP_TWIN_KEEP`).
+    forget: Vec<usize>,
     /// Aliased alias-pool render targets acquired from `LAYOUT_UNDEFINED` or
     /// with `DISCARD`: `(tex_barrier_idx, copy_idx, subresource_range)`.
     /// Hardware-cleared to `[0, 0, 0, 0]` right after the barrier so unwritten
@@ -2701,8 +2847,16 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     if !read.copies.is_empty() {
         read.copies.clear();
     }
+    if read.recent_len != 0 {
+        for slot in &mut read.recent_tex[..read.recent_len as usize] {
+            slot.twin = None;
+        }
+        read.recent_len = 0;
+        read.recent_cursor = 0;
+    }
     if (read.buffer_copies.len()
         | read.twins.len()
+        | read.forget.len()
         | read.aliased_clears.len()
         | read.aliased_copies.len()
         | read.twin_aliases.len()
@@ -3099,12 +3253,22 @@ impl Read {
         self.aliased_copies.clear();
         self.twin_aliases.clear();
         self.twin_uavs.clear();
+        self.forget.clear();
     }
 
     #[cold]
     #[inline(never)]
     fn texture_twin(&mut self, r: &TextureRecord, at: usize, twin: &std::sync::Arc<crate::resource::Twin>) {
         let [from, to] = r.layout;
+        // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
+        // explicitly discarded by the title, so copying them is a no-op and
+        // any kept twin state (`LARP_TWIN_KEEP`) must be invalidated.
+        let discard = (r.flags & 1) != 0;
+        if from == LAYOUT_UNDEFINED || to == LAYOUT_UNDEFINED || discard {
+            if !self.forget.contains(&at) {
+                self.forget.push(at);
+            }
+        }
         // The shaders' unordered access is the twin's, a texture the
         // entry does not name: emit its sync and access as a global
         // barrier ONLY when either layout touches UNORDERED_ACCESS.
@@ -3126,9 +3290,6 @@ impl Read {
                 self.take(Global { sync: r.sync, access: r.access });
             }
         }
-        // D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0): prior contents are
-        // explicitly discarded by the title, so copying them is a no-op.
-        let discard = (r.flags & 1) != 0;
         let elide = crate::perf_flags::opt_twin_elide();
         let asked = twin.uav_asked();
         if twin.aliased && to == LAYOUT_UNORDERED_ACCESS && from != LAYOUT_UNORDERED_ACCESS {
@@ -3219,67 +3380,100 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin_opt)) = (!resource.is_null()).then(|| crate::resource::host_side_ref(resource)).flatten() else {
-            self.refused += 1;
-            return;
-        };
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
-        if copy.rest().is_some() {
-            return;
+        let mut cached_hit = None;
+        for slot in &self.recent_tex[..self.recent_len as usize] {
+            if slot.resource == r.resource {
+                cached_hit = Some((
+                    slot.at,
+                    slot.tex_raw as *mut core::ffi::c_void,
+                    slot.depth_unordered,
+                    slot.twin.clone(),
+                ));
+                break;
+            }
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let (at, tex_raw, depth_unordered, twin_opt) = if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let Some((copy, twin_ref)) =
+                (!resource.is_null()).then(|| crate::resource::host_side_ref(resource)).flatten()
+            else {
+                self.refused += 1;
+                return;
+            };
+            // A texture of the layer's own (an object at a loaded handle,
+            // `crate::resource::HostTexture::rest`): its uses move it.
+            if copy.rest().is_some() {
+                return;
+            }
+            let depth_unordered = crate::resource::depth_and_unordered(resource);
+            let tex_raw = copy.texture.as_raw();
+            let copy_ptr = std::sync::Arc::as_ptr(copy);
+            let at = if self.copies.is_empty() {
+                // 1st texture in this barrier call: skip `copy_gen` / `copy_lut` completely.
+                self.copies.push(std::sync::Arc::clone(copy));
+                0
+            } else if std::sync::Arc::as_ptr(self.copies.last().unwrap()) == copy_ptr {
+                self.copies.len() - 1
+            } else {
+                // Transitioning to >=2 distinct textures: lazily bump `copy_gen` on `len == 1`
+                // and seed `copy_lut` with `copies[0]` so 0/1-texture calls never touch the 1 KiB LUT.
+                if self.copies.len() == 1 {
+                    self.copy_gen = self.copy_gen.wrapping_add(1);
+                    if self.copy_gen == 0 {
+                        self.copy_lut.0.fill((0, 0, 0));
+                        self.copy_gen = 1;
+                    }
+                    let k0 = std::sync::Arc::as_ptr(&self.copies[0]) as usize;
+                    let s0 = ((k0 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
+                    self.copy_lut.0[s0] = (self.copy_gen, k0, 0);
+                }
+                let copy_key = copy_ptr as usize;
+                let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
+                let epoch = self.copy_gen;
+                let entry = self.copy_lut.0[lut_slot];
+                if entry.0 == epoch && entry.1 == copy_key {
+                    entry.2 as usize
+                } else if entry.0 == epoch
+                    && let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr)
+                {
+                    if at <= u16::MAX as usize {
+                        self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
+                    }
+                    at
+                } else {
+                    let at = self.copies.len();
+                    self.copies.push(std::sync::Arc::clone(copy));
+                    if at <= u16::MAX as usize {
+                        self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
+                    }
+                    at
+                }
+            };
+            let twin_owned = twin_ref.clone();
+            let slot_idx = self.recent_cursor as usize;
+            self.recent_tex[slot_idx] = RecentTexSlot {
+                resource: r.resource,
+                at,
+                tex_raw: tex_raw as usize,
+                depth_unordered,
+                twin: twin_owned.clone(),
+            };
+            self.recent_cursor = (self.recent_cursor + 1) & 3;
+            if self.recent_len < 4 {
+                self.recent_len += 1;
+            }
+            (at, tex_raw, depth_unordered, twin_owned)
+        };
         let before = side(r.layout[0], r.access[0], r.sync[0], depth_unordered);
         let after = side(r.layout[1], r.access[1], r.sync[1], depth_unordered);
-        let tex_raw = copy.texture.as_raw();
-        let copy_ptr = std::sync::Arc::as_ptr(copy);
-        let at = if self.copies.is_empty() {
-            // 1st texture in this barrier call: skip `copy_gen` / `copy_lut` completely.
-            self.copies.push(std::sync::Arc::clone(copy));
-            0
-        } else if std::sync::Arc::as_ptr(self.copies.last().unwrap()) == copy_ptr {
-            self.copies.len() - 1
-        } else {
-            // Transitioning to >=2 distinct textures: lazily bump `copy_gen` on `len == 1`
-            // and seed `copy_lut` with `copies[0]` so 0/1-texture calls never touch the 1 KiB LUT.
-            if self.copies.len() == 1 {
-                self.copy_gen = self.copy_gen.wrapping_add(1);
-                if self.copy_gen == 0 {
-                    self.copy_lut.0.fill((0, 0, 0));
-                    self.copy_gen = 1;
-                }
-                let k0 = std::sync::Arc::as_ptr(&self.copies[0]) as usize;
-                let s0 = ((k0 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
-                self.copy_lut.0[s0] = (self.copy_gen, k0, 0);
-            }
-            let copy_key = copy_ptr as usize;
-            let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
-            let epoch = self.copy_gen;
-            let entry = self.copy_lut.0[lut_slot];
-            if entry.0 == epoch && entry.1 == copy_key {
-                entry.2 as usize
-            } else if entry.0 == epoch
-                && let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr)
-            {
-                if at <= u16::MAX as usize {
-                    self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
-                }
-                at
-            } else {
-                let at = self.copies.len();
-                self.copies.push(std::sync::Arc::clone(copy));
-                if at <= u16::MAX as usize {
-                    self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
-                }
-                at
-            }
-        };
-        if let Some(twin) = twin_opt {
+        let has_twin = twin_opt.is_some();
+        if let Some(ref twin) = twin_opt {
             self.texture_twin(r, at, twin);
         }
         let tex_idx = self.textures.len();
         #[cfg(feature = "diagnostics")]
-        if copy.aliased_depth() {
+        if self.copies[at].aliased_depth() {
             if r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0 {
                 crate::poolheap::shared_depth::note_depth_barrier(0);
             } else if r.layout[1] == LAYOUT_DEPTH_STENCIL_WRITE {
@@ -3292,15 +3486,15 @@ impl Read {
             && (r.layout[0] == LAYOUT_UNDEFINED || (r.flags & 1) != 0)
             && should_zero_on_discard(
                 discard_zero_mode(),
-                copy.aliased(),
-                copy.in_alias_pool(),
-                copy.clear_color().is_some(),
+                self.copies[at].aliased(),
+                self.copies[at].in_alias_pool(),
+                self.copies[at].clear_color().is_some(),
                 false,
             )
         {
             self.texture_aliased(r, tex_idx, at, after.0)
         } else {
-            copy.clear_known_zero_at_birth();
+            self.copies[at].clear_known_zero_at_birth();
             (false, false)
         };
         let tex = Texture {
@@ -3316,7 +3510,7 @@ impl Read {
         }
         self.textures.push(tex);
         self.tex_no_elide
-            .push(twin_opt.is_some() || is_aliased_clear || is_aliased_copy || tex.discards_contents());
+            .push(has_twin || is_aliased_clear || is_aliased_copy || tex.discards_contents());
         self.says.push((at, is_aliased_clear || is_aliased_copy || written_layout(r.layout[1])));
     }
 
@@ -4860,6 +5054,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let non_global_len = read.buffers.len()
             | read.textures.len()
             | read.twins.len()
+            | read.forget.len()
             | read.aliased_clears.len()
             | read.aliased_copies.len()
             | read.twin_aliases.len()
@@ -5073,6 +5268,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        if !read.forget.is_empty() {
+            for &at in &read.forget {
+                list.twin_forget(Some(&read.copies[at]));
+            }
+        }
         let has_side_effects =
             !read.twins.is_empty() || do_zeros || !read.twin_aliases.is_empty() || !read.twin_uavs.is_empty();
         let pure_global = read.buffers.is_empty() && read.textures.is_empty() && !has_side_effects;
@@ -5116,6 +5316,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         if !read.copies.is_empty() {
             read.copies.clear();
+        }
+        if read.recent_len != 0 {
+            for slot in &mut read.recent_tex[..read.recent_len as usize] {
+                slot.twin = None;
+            }
+            read.recent_len = 0;
+            read.recent_cursor = 0;
+        }
+        if !read.forget.is_empty() {
+            read.forget.clear();
         }
         if has_side_effects {
             read.twins.clear();
@@ -7900,5 +8110,35 @@ mod device_copy_source_tests {
             assert_eq!(wrong, 0, "card_copy_buffers_before_on left {wrong} stale reads");
             let _ = (SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY, Global { sync: [0, 0], access: [0, 0] });
         }
+    }
+
+    #[test]
+    fn coalesce_texture_barriers_tail_collapses_full_and_3d_boxes() {
+        use super::{
+            ACCESS_COMMON, ACCESS_COPY_DEST, LAYOUT_COMMON, LAYOUT_COPY_DEST, SYNC_ALL, SYNC_COPY, Texture, WHOLE,
+            coalesce_texture_barriers_tail,
+        };
+        let make = |sub: u32, layout: [u32; 2]| Texture {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COPY_DEST],
+            layout,
+            resource: 0x1000 as *mut core::ffi::c_void,
+            sub: [sub, 0, 0, 0, 0, 0],
+            flags: 0,
+        };
+        // Full 2 mips x 3 slices x 1 plane => WHOLE
+        let mut full: Vec<Texture> = (0..6).map(|s| make(s, [LAYOUT_COMMON, LAYOUT_COPY_DEST])).collect();
+        coalesce_texture_barriers_tail([2, 3, 1], &mut full, 0);
+        assert_eq!(full.len(), 1);
+        assert_eq!(full[0].sub, WHOLE);
+
+        // Partial 2 mips x 2 slices (slices 0..2 of 3) => 1 box [0, 2, 0, 2, 0, 1]
+        let mut partial: Vec<Texture> = [0, 1, 2, 3]
+            .into_iter()
+            .map(|s| make(s, [LAYOUT_COMMON, LAYOUT_COPY_DEST]))
+            .collect();
+        coalesce_texture_barriers_tail([2, 3, 1], &mut partial, 0);
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0].sub, [0, 2, 0, 2, 0, 1]);
     }
 }

@@ -423,6 +423,43 @@ pub fn water_target(resource: usize, width: u32, height: u32) -> usize {
     address
 }
 
+// Set A shallow-water GPU zero-clear (`W9C-8` / `37-legend f097f56`; after larp-dan via
+// DelusionFix@1aa6a9f8 and DropItLikeItsHot@3cce948, GPL-3.0-or-later).
+/// Resolves exactly the ten stock shallow-water readback target addresses still owned by
+/// the water readback registry and queues one shared GPU zero-upload across all ten.
+/// Controlled by `LARP_WATER_CLEAR` (default ON; `0`/`off`/`false`/`no` opts out).
+pub fn clear_water_set(size: [u32; 2], pointers: [usize; 10]) -> Result<u64, &'static str> {
+    if !crate::texevents::water_clear_enabled() {
+        return Ok(0);
+    }
+    let resources = {
+        let map = kept();
+        let mut resources = [0; 10];
+        for (i, &ptr) in pointers.iter().enumerate() {
+            if ptr == 0 || pointers[..i].contains(&ptr) {
+                return Err("null or duplicate water pointer");
+            }
+            resources[i] = *map
+                .by_resource
+                .iter()
+                .find(|(_, k)| k.case == Case::WaterTarget && k.data == ptr)
+                .ok_or("no matching water target")?
+                .0;
+        }
+        resources
+    };
+    let mut hosts = Vec::with_capacity(resources.len());
+    for r in resources {
+        let host = crate::resource::host_copy_made(r as crate::object::This)
+            .ok_or("water target has no live texture")?;
+        if hosts.iter().any(|other| std::sync::Arc::ptr_eq(other, &host)) {
+            return Err("duplicate water texture");
+        }
+        hosts.push(host);
+    }
+    crate::texevents::zero_water_set(size, hosts)
+}
+
 fn water_size(width: u32, height: u32, row: Option<(u32, u32)>) -> (usize, usize) {
     let (stride, element) = row.unwrap_or((width, 16));
     let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize;

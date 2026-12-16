@@ -18,6 +18,8 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod indirect_drops;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -2849,6 +2851,9 @@ fn host_barrier(
         }
         return None;
     }
+    if b.kind == 1 {
+        list.twin_forget(None);
+    }
     // Retain owned textures and depth colour/plane twins on `list` until reset
     // so legacy aliasing/UAV barriers never reference a host resource released
     // before GPU execution (`#4011`).
@@ -4994,6 +4999,7 @@ pub(crate) fn note_indirect_dropped(
     address: u64,
     counted: bool,
 ) {
+    indirect_drops::note(Some(kind), indirect_drops::Reason::Dropped, || (None, None));
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -5091,6 +5097,17 @@ extern "system" fn execute_indirect(
         | crate::draw::IndirectOutcome::PipelinePending => return,
         crate::draw::IndirectOutcome::Dropped => {}
     }
+    let drop_kind = args.first().map(|a| a[0]);
+    let drop_reason = if args.len() != 1 {
+        indirect_drops::Reason::UnsupportedSignature
+    } else if records.is_none() {
+        indirect_drops::Reason::ArgumentsOutsideBuffers
+    } else if !count.is_null() && counter.is_none() {
+        indirect_drops::Reason::CountOutsideBuffers
+    } else {
+        indirect_drops::Reason::Dropped
+    };
+    indirect_drops::note(drop_kind, drop_reason, || (None, None));
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -5122,6 +5139,7 @@ extern "system" fn execute_indirect_gfx_va(
     }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        indirect_drops::note(None, indirect_drops::Reason::InvalidSignature, || (None, None));
         return;
     };
     let records = crate::indirect::record_bytes(args, stride, max)
@@ -5165,6 +5183,15 @@ extern "system" fn execute_indirect_gfx_va(
         | crate::draw::IndirectOutcome::PipelinePending => return,
         crate::draw::IndirectOutcome::Dropped => {}
     }
+    let drop_kind = args.first().map(|a| a[0]);
+    let drop_reason = if args.len() != 1 {
+        indirect_drops::Reason::UnsupportedSignature
+    } else if records.is_none() {
+        indirect_drops::Reason::ArgumentsOutsideBuffers
+    } else {
+        indirect_drops::Reason::Dropped
+    };
+    indirect_drops::note(drop_kind, drop_reason, || (None, None));
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());

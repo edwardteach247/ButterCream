@@ -1212,6 +1212,54 @@ const UNCAPPED_VIEWS: u32 = 1 << 21;
 /// the world: a compute program read view slot 16,777,088 (0xffff80) of a
 /// heap of 1,507,328, past its end. Unclamped, that index is undefined on
 /// any host.
+/// Queries `D3D12_OPTIONS.ResourceBindingTier` and `D3D12_OPTIONS19.MaxViewDescriptorHeapSize`
+/// (`02-larpcity #133`) so wide-heap probes skip calling `CreateDescriptorHeap` when D3D12
+/// caps already disallow it (eliminating Debug Layer ID 645 on 1M-capped adapters).
+fn view_heap_caps(device: &ID3D12Device) -> (Option<i32>, Option<u32>) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: options is the correctly sized writable options structure.
+    let reported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: limits is the correctly sized writable options19 structure.
+    let limits_reported = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut limits).cast(),
+            size_of_val(&limits) as u32,
+        )
+    };
+    (
+        reported.ok().map(|_| options.ResourceBindingTier.0),
+        limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+    )
+}
+
+/// Whether a shader-visible view heap of `wanted` descriptors fits within
+/// reported D3D12 caps before probing `CreateDescriptorHeap` (`#133`).
+fn wide_view_heap_fits_caps(
+    tier: Option<i32>,
+    max_view_descriptors: Option<u32>,
+    wanted: u32,
+) -> bool {
+    if let Some(max) = max_view_descriptors
+        && max > 0
+    {
+        return max >= wanted;
+    }
+    if let Some(t) = tier
+        && t < D3D12_RESOURCE_BINDING_TIER_3.0
+    {
+        return false;
+    }
+    true
+}
+
 pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1227,12 +1275,21 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
+            if let Err(error) = &made {
+                let (resource_binding_tier, max_view_descriptors) = view_heap_caps(&host.device);
+                tracing::info!(
+                    views = count,
+                    hresult = format_args!("{:#010x}", error.code().0 as u32),
+                    resource_binding_tier = ?resource_binding_tier,
+                    max_view_descriptors = ?max_view_descriptors,
+                    "host shader-visible descriptor heap allocation failed"
+                );
+            }
             made.is_ok()
         };
         // `LARP_VIEW_HEAP=<n|portable>`: override host shader-visible view heap limit.
-        // Default to `PORTABLE_VIEWS` (1,000,000) unless explicitly asked for more (`42-yotikz`
-        // `4ed99b6`): NVIDIA already uses 1,000,000, and RX 9060 XT drew black textures on the
-        // 2,097,152 heap. Zero shader-cache change on NVIDIA!
+        // Strictly keep BC's `PORTABLE_VIEWS` (1,000,000) default unless explicitly asked
+        // for more (`42-yotikz 4ed99b6`), and gate wide overrides by `view_heap_caps` (`#133`).
         let env_raw = std::env::var("LARP_VIEW_HEAP").ok();
         let asked = env_raw.as_deref().map(str::trim).and_then(|v| {
             if v.eq_ignore_ascii_case("portable") {
@@ -1247,8 +1304,21 @@ pub(crate) fn probe_view_limit() {
         let views = match asked {
             Some(n) => {
                 let most = n.clamp(PORTABLE_VIEWS, UNCAPPED_VIEWS);
-                if most > PORTABLE_VIEWS && missing_wide_variants == 0 && fits(most) {
-                    most
+                if most > PORTABLE_VIEWS && missing_wide_variants == 0 {
+                    let (tier, max_view_descriptors) = view_heap_caps(&host.device);
+                    if !wide_view_heap_fits_caps(tier, max_view_descriptors, most) {
+                        tracing::info!(
+                            views = most,
+                            resource_binding_tier = ?tier,
+                            max_view_descriptors = ?max_view_descriptors,
+                            "host view heaps: D3D12 caps disallow wide view heap; keeping 1M portable limit"
+                        );
+                        PORTABLE_VIEWS
+                    } else if fits(most) {
+                        most
+                    } else {
+                        PORTABLE_VIEWS
+                    }
                 } else {
                     PORTABLE_VIEWS
                 }
@@ -8459,5 +8529,34 @@ mod tests {
             view_owner(base as u64, 256, (base + 80) as u64, 48, false),
             TakenRange::Ordinary
         );
+    }
+
+    #[test]
+    fn view_heap_caps_gates_wide_overrides() {
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(PORTABLE_VIEWS),
+            UNCAPPED_VIEWS,
+        ));
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            Some(UNCAPPED_VIEWS),
+            UNCAPPED_VIEWS,
+        ));
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_1.0),
+            None,
+            UNCAPPED_VIEWS,
+        ));
+        assert!(!wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_2.0),
+            Some(0),
+            UNCAPPED_VIEWS,
+        ));
+        assert!(wide_view_heap_fits_caps(
+            Some(D3D12_RESOURCE_BINDING_TIER_3.0),
+            None,
+            UNCAPPED_VIEWS,
+        ));
     }
 }
