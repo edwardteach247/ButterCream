@@ -266,7 +266,10 @@ extern "system" fn flipping() -> u64 {
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
     if !heapfeed::on() {
-        return original();
+        larp_recomp::alloc::on_frameheap_flip_begin();
+        let result = original();
+        larp_recomp::alloc::on_frameheap_flip_end();
+        return result;
     }
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the table's globals of this image; the flip runs on the
@@ -278,7 +281,9 @@ extern "system" fn flipping() -> u64 {
             print_seen();
         }
     }
+    larp_recomp::alloc::on_frameheap_flip_begin();
     let result = original();
+    larp_recomp::alloc::on_frameheap_flip_end();
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: `original()` (`frameheap_flip`) just rotated `g_frameheap_base[h]`
         // to the newly-active frame's buffer while the render thread is still idle.
@@ -1256,6 +1261,10 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// after `original()` is guaranteed to observe `after != before` (or `active != 0`).
 /// Only when `saw_zero` or `after != before` or `(after as u32) != 0` do we
 /// execute `fence(SeqCst)` and synchronize with active setters.
+unsafe fn announce_material_written(ptr: usize, bytes: usize) {
+    heapfeed::written(ptr, bytes, Event::Material);
+}
+
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     let use_recomp = descriptor != 0 && larp_recomp::render::material_bind_enabled();
     if !heapfeed::on() || descriptor == 0 {
@@ -1274,6 +1283,30 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     let stripe_idx = setter_stripe(material);
     let stripe = &SETTERS.stripes[stripe_idx].0;
     let before = stripe.load(Ordering::Relaxed);
+    #[cfg(not(feature = "diagnostics"))]
+    if use_recomp {
+        // V3-2.8 fused single-pass bind + unstamped material announcement (eliminates double
+        // walk of `mat -> shader -> handles` and `descriptor` bytecode stream).
+        let saw_zero = unsafe {
+            larp_recomp::render::recomp_bind_shader_material_params_fused(
+                material as *const u8,
+                ctx as *mut u8,
+                descriptor as *const u8,
+                announce_material_written,
+            )
+        };
+        if !saw_zero {
+            let after = stripe.load(Ordering::Acquire);
+            if after == before && (after as u32) == 0 {
+                return 0;
+            }
+        }
+        fence(Ordering::SeqCst);
+        if (stripe.load(Ordering::Relaxed) as u32) != 0 {
+            setters_done(stripe_idx);
+        }
+        return 0;
+    }
     let mut saw_zero = true;
     if let Some((t, _)) = TABLE.get() {
         let m = &t.materials;
@@ -1832,5 +1865,6 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    larp_recomp::alloc::arm_lcm_tls_slabs();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

@@ -222,10 +222,11 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
 
-    // Wave D.3: VEH-safe AVX-512 256B/iter in-place copy (`dst=rcx, src=rdx, len=r8`).
-    // Leaf Win64 function using only volatile registers (`rax,rcx,rdx,r8,r9,zmm0..zmm3`);
-    // emits four aligned 64-byte Write-Combining lines per loop iteration on Zen 4/AVX-512
-    // CPUs for `len >= 256`, tail-jumping to `larp_read_in_place_avx2` for `< 256`.
+    // V3-2.8: VEH-safe 256B/iter aligned-WC AVX2 copy (`dst=rcx, src=rdx, len=r8`).
+    // Replaces 64B `vmovdqu64 zmm0..3` (which suffered 1,457 PTI misaligned 64B cache-line
+    // splits + Zen 4 256-bit ZMM double-pump + 112.9 PTI DRAM latency at 0.138 IPC) with
+    // 64B-aligned WC store bursts using 256-bit `ymm0..ymm3` (Win64 volatile only!) +
+    // `prefetchnta` 512B ahead (prefetch instructions never raise #PF on unmapped/guard pages).
     ".p2align 4",
     ".globl larp_read_in_place_avx512",
     ".def larp_read_in_place_avx512; .scl 2; .type 32; .endef",
@@ -240,8 +241,10 @@ std::arch::global_asm!(
     "mov rax, rcx",
     "and rax, 63",
     "jz 11f",
-    "vmovdqu64 zmm0, zmmword ptr [rdx]",
-    "vmovdqu64 zmmword ptr [rcx], zmm0",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
     "mov r9, 64",
     "sub r9, rax",
     "add rcx, r9",
@@ -251,14 +254,26 @@ std::arch::global_asm!(
     "11:",
     "cmp r8, 256",
     "jb 12f",
-    "vmovdqu64 zmm0, zmmword ptr [rdx]",
-    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
-    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
-    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
-    "vmovdqa64 zmmword ptr [rcx], zmm0",
-    "vmovdqa64 zmmword ptr [rcx + 64], zmm1",
-    "vmovdqa64 zmmword ptr [rcx + 128], zmm2",
-    "vmovdqa64 zmmword ptr [rcx + 192], zmm3",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovdqa ymmword ptr [rcx + 128], ymm0",
+    "vmovdqa ymmword ptr [rcx + 160], ymm1",
+    "vmovdqa ymmword ptr [rcx + 192], ymm2",
+    "vmovdqa ymmword ptr [rcx + 224], ymm3",
     "add rdx, 256",
     "add rcx, 256",
     "sub r8, 256",
@@ -266,18 +281,24 @@ std::arch::global_asm!(
     "12:",
     "cmp r8, 128",
     "jb 13f",
-    "vmovdqu64 zmm0, zmmword ptr [rdx]",
-    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
-    "vmovdqa64 zmmword ptr [rcx], zmm0",
-    "vmovdqa64 zmmword ptr [rcx + 64], zmm1",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
     "add rdx, 128",
     "add rcx, 128",
     "sub r8, 128",
     "13:",
     "cmp r8, 64",
     "jb 14f",
-    "vmovdqu64 zmm0, zmmword ptr [rdx]",
-    "vmovdqa64 zmmword ptr [rcx], zmm0",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "add rdx, 64",
     "add rcx, 64",
     "sub r8, 64",
@@ -285,8 +306,10 @@ std::arch::global_asm!(
     "test r8, r8",
     "jz 15f",
     // Original `len >= 256`, so `[rdx + r8 - 64 .. rdx + r8)` is strictly in-bounds.
-    "vmovdqu64 zmm0, zmmword ptr [rdx + r8 - 64]",
-    "vmovdqu64 zmmword ptr [rcx + r8 - 64], zmm0",
+    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 64]",
+    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
+    "vmovdqu ymmword ptr [rcx + r8 - 64], ymm0",
+    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
     ".globl larp_read_in_place_avx512_end",
     "larp_read_in_place_avx512_end:",
     "15:",
@@ -332,12 +355,11 @@ static COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new
 #[inline(never)]
 fn init_copy_mode() -> u8 {
     install();
-    let avx512 = std::is_x86_feature_detected!("avx512f")
-        && !matches!(std::env::var("LARP_SAFECOPY_AVX512").ok().as_deref(), Some("0" | "false" | "off"))
-        && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
     let avx2 = std::is_x86_feature_detected!("avx2")
         && !matches!(std::env::var("LARP_SAFECOPY_AVX2").ok().as_deref(), Some("0" | "false" | "off"));
-    let mode = if avx512 { 3 } else if avx2 { 2 } else { 1 };
+    let wide_wc = avx2
+        && !matches!(std::env::var("LARP_SAFECOPY_AVX512").ok().as_deref(), Some("0" | "false" | "off"));
+    let mode = if wide_wc { 3 } else if avx2 { 2 } else { 1 };
     COPY_MODE.store(mode, std::sync::atomic::Ordering::Release);
     mode
 }

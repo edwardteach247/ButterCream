@@ -259,22 +259,50 @@ unsafe fn resolve_material_resource(table: *const usize, idx: usize, base: usize
     }
 }
 
-/// Core implementation of `vic_BindShaderMaterialParams` (`+0x4da8bd0`).
+/// Callback invoked by [`recomp_bind_shader_material_params_fused`] when an
+/// unstamped (`stamp == 0`) material texture-index table or CBV block handle is
+/// encountered right before it is bound and stamped (`heapfeed::written`).
+pub type UnstampedMaterialFn = unsafe fn(ptr: usize, bytes: usize);
+
+/// Core implementation of `vic_BindShaderMaterialParams` (`+0x4da8bd0`), fused
+/// with `heap_events::material_binding` (`V3-2.8`):
+/// - Walks `mat` and `bc` ONCE (hoisting `m0`, `m00`, `buf_tbl`, `res_tbl`,
+///   `slot_map`, `size_map`, `reg_map`, `stamp_now` out of the hot loops).
+/// - Prefetches ahead by 2 entries on texture and CBV handle arrays (`_mm_prefetch`).
+/// - When `on_unstamped` is `Some`, announces any `stamp == 0` table/block handle
+///   BEFORE writing `stamp_now` and returns `saw_zero`.
 #[inline(always)]
 unsafe fn bind_shader_material_params_inner(
     mat: *const u8,
     ctx: *mut u8,
     mut bc: *const u8,
     base: usize,
-) {
-    // SAFETY: all offsets verified against `+0x4da8bd0` disassembly.
+    on_unstamped: Option<UnstampedMaterialFn>,
+) -> bool {
+    let mut saw_zero = false;
+    // SAFETY: all offsets verified against `+0x4da8bd0` disassembly and `heap_events.rs`.
     unsafe {
+        let mut m0 = *(mat as *const *const u8);
+        let mut m00 = *(m0 as *const *const u8);
+        let mut buf_tbl = *(mat.add(0x30) as *const *mut u8);
+        let stamp_now = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
         let b0 = *bc;
+
         if b0 != 0xff {
-            let m00 = **(mat as *const *const *const u8);
             let idx = (*m00) as usize;
-            let buf_tbl = *(mat.add(0x30) as *const *mut u8);
-            let buf_ptr = *(buf_tbl.add(idx << 4) as *const usize);
+            let entry = buf_tbl.add(idx << 4);
+            let buf_ptr = *(entry as *const usize);
+            if let Some(cb) = on_unstamped
+                && !buf_tbl.is_null()
+                && buf_ptr != 0
+                && *(entry.add(8) as *const u64) == 0
+            {
+                let slots = usize::from(*m0.add(0xcfd));
+                if slots != 0 {
+                    saw_zero = true;
+                    cb(buf_ptr, slots * 4);
+                }
+            }
             let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const usize);
             let rel = buf_ptr.wrapping_sub(heap_base) as u32;
             let slot = (b0 & 0x7f) as usize;
@@ -287,88 +315,122 @@ unsafe fn bind_shader_material_params_inner(
                 let dirty_byte = ctx.add(0x24);
                 *dirty_byte |= 0x40;
             }
-
-            let m00_2 = **(mat as *const *const *const u8);
-            let idx2 = (*m00_2) as usize;
-            let stamp = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
-            let buf_tbl2 = *(mat.add(0x30) as *const *mut u8);
-            (buf_tbl2.add((idx2 << 4) + 8) as *mut u64).write(stamp);
+            (entry.add(8) as *mut u64).write(stamp_now);
         } else if *bc.add(1) != 0 {
-            let m0 = *(mat as *const *const u8);
             let cb_words = *m0.add(0xcfd) as u32;
-            let mut m0_for_stamp = m0;
+            let idx = (*m00) as usize;
+            let entry = buf_tbl.add(idx << 4);
+            let buf_ptr = *(entry as *const usize);
+            if let Some(cb) = on_unstamped
+                && !buf_tbl.is_null()
+                && buf_ptr != 0
+                && cb_words != 0
+                && *(entry.add(8) as *const u64) == 0
+            {
+                saw_zero = true;
+                cb(buf_ptr, (cb_words as usize) * 4);
+            }
             if cb_words != 0 {
                 let reg_code = *((base + DEFAULT_CBV_REG_RVA) as *const u16);
                 if reg_code != 0 {
-                    let m00 = *(m0 as *const *const u8);
-                    let idx = (*m00) as usize;
-                    let buf_tbl = *(mat.add(0x30) as *const *const u8);
-                    let buf_ptr = *(buf_tbl.add(idx << 4) as *const usize);
                     write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_words << 2, base);
                     let slot = (reg_code as usize) >> 2;
                     clear_tracked_cbv_slot(ctx, slot, base);
                     (ctx.add(0x70c0 + slot * 2) as *mut u16).write(0);
-                    m0_for_stamp = *(mat as *const *const u8);
+                    m0 = *(mat as *const *const u8);
+                    m00 = *(m0 as *const *const u8);
+                    buf_tbl = *(mat.add(0x30) as *const *mut u8);
                 }
             }
-            let m00 = *(m0_for_stamp as *const *const u8);
-            let idx = (*m00) as usize;
-            let stamp = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
-            let buf_tbl = *(mat.add(0x30) as *const *mut u8);
-            (buf_tbl.add((idx << 4) + 8) as *mut u64).write(stamp);
+            let idx2 = (*m00) as usize;
+            (buf_tbl.add((idx2 << 4) + 8) as *mut u64).write(stamp_now);
         }
 
         let tex_count = *bc.add(2) as usize;
         bc = bc.add(3);
 
-        // Bind texture / SRV slots.
-        for _ in 0..tex_count {
-            let param_idx = *bc as usize;
+        // Bind texture / SRV slots with hoisted pointers + 2-ahead prefetch.
+        if tex_count != 0 {
             let res_tbl = *(mat.add(0x10) as *const *const usize);
-            let tex_val = resolve_material_resource(res_tbl, param_idx, base);
-            let m00 = **(mat as *const *const *const u8);
             let slot_map = *(m00.add(0x30) as *const *const u16);
-            let reg_code = *slot_map.add(param_idx);
-            if reg_code != 0 {
-                let slot = (reg_code as usize) >> 2;
-                let cur = ctx.add(0x40 + slot * 8) as *mut usize;
-                if *cur != tex_val {
-                    *cur = tex_val;
-                    let dirty = ctx.add(0x20) as *mut u64;
-                    dirty.write(dirty.read() | (1u64 << (reg_code & 3)));
-                    clear_tracked_srv_slot(ctx, slot, base);
-                    (ctx.add(0x6200 + slot * 2) as *mut u16).write(0);
+            for i in 0..tex_count {
+                #[cfg(target_arch = "x86_64")]
+                if i + 2 < tex_count {
+                    let next_idx = *bc.add(2) as usize;
+                    std::arch::x86_64::_mm_prefetch(
+                        res_tbl.add(next_idx).cast(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                    std::arch::x86_64::_mm_prefetch(
+                        slot_map.add(next_idx).cast(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
                 }
+                let param_idx = *bc as usize;
+                let tex_val = resolve_material_resource(res_tbl, param_idx, base);
+                let reg_code = *slot_map.add(param_idx);
+                if reg_code != 0 {
+                    let slot = (reg_code as usize) >> 2;
+                    let cur = ctx.add(0x40 + slot * 8) as *mut usize;
+                    if *cur != tex_val {
+                        *cur = tex_val;
+                        let dirty = ctx.add(0x20) as *mut u64;
+                        dirty.write(dirty.read() | (1u64 << (reg_code & 3)));
+                        clear_tracked_srv_slot(ctx, slot, base);
+                        (ctx.add(0x6200 + slot * 2) as *mut u16).write(0);
+                    }
+                }
+                bc = bc.add(1);
             }
-            bc = bc.add(1);
         }
 
-        // Bind dynamic CBV slots.
+        // Bind dynamic CBV slots with hoisted maps + 2-ahead prefetch + fused unstamped check.
         let cbv_count = *bc as usize;
         if cbv_count != 0 {
-            let mut buf_tbl = *(mat.add(0x30) as *const *mut u8);
+            let mut size_map = *(m00.add(0x18) as *const *const u16);
+            let mut reg_map = *(m00.add(0x28) as *const *const u16);
+            let blocks_n = (*m00) as usize;
             for i in 0..cbv_count {
+                #[cfg(target_arch = "x86_64")]
+                if i + 2 < cbv_count {
+                    let next_idx = *bc.add(i + 3) as usize;
+                    std::arch::x86_64::_mm_prefetch(
+                        buf_tbl.add(next_idx << 4).cast(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
                 let param_idx = *bc.add(i + 1) as usize;
-                let m00 = **(mat as *const *const *const u8);
-                let size_map = *(m00.add(0x18) as *const *const u16);
                 let cb_size = *size_map.add(param_idx) as u32;
+                let entry = buf_tbl.add(param_idx << 4);
+                let buf_ptr = *(entry as *const usize);
+                if let Some(cb) = on_unstamped
+                    && !buf_tbl.is_null()
+                    && param_idx < blocks_n
+                    && *(entry.add(8) as *const u64) == 0
+                {
+                    saw_zero = true;
+                    if buf_ptr != 0 && cb_size != 0 {
+                        cb(buf_ptr, cb_size as usize);
+                    }
+                }
                 if cb_size != 0 {
-                    let reg_map = *(m00.add(0x28) as *const *const u16);
                     let reg_code = *reg_map.add(param_idx);
                     if reg_code != 0 {
-                        let buf_ptr = *(buf_tbl.add(param_idx << 4) as *const usize);
                         write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_size, base);
                         let slot = (reg_code as usize) >> 2;
                         clear_tracked_cbv_slot(ctx, slot, base);
                         (ctx.add(0x70c0 + slot * 2) as *mut u16).write(0);
                         buf_tbl = *(mat.add(0x30) as *const *mut u8);
+                        m00 = **(mat as *const *const *const u8);
+                        size_map = *(m00.add(0x18) as *const *const u16);
+                        reg_map = *(m00.add(0x28) as *const *const u16);
                     }
                 }
-                let stamp = *((base + FRAME_STAMP_RVA) as *const u32) as u64;
-                (buf_tbl.add((param_idx << 4) + 8) as *mut u64).write(stamp);
+                (buf_tbl.add((param_idx << 4) + 8) as *mut u64).write(stamp_now);
             }
         }
     }
+    saw_zero
 }
 
 pub extern "win64" fn recomp_bind_shader_material_params(
@@ -378,7 +440,21 @@ pub extern "win64" fn recomp_bind_shader_material_params(
 ) {
     let base = IMAGE_BASE.load(Relaxed);
     // SAFETY: `IMAGE_BASE` is set once before detours are installed.
-    unsafe { bind_shader_material_params_inner(mat, ctx, bc, base) };
+    let _ = unsafe { bind_shader_material_params_inner(mat, ctx, bc, base, None) };
+}
+
+/// Single-pass fused entry point for `heap_events::material_binding` (`V3-2.8`),
+/// returning `saw_zero` so `heap_events` can skip `SeqCst` / `setters_done` when
+/// every handle was already stamped and no setter touched this material stripe.
+#[inline]
+pub unsafe fn recomp_bind_shader_material_params_fused(
+    mat: *const u8,
+    ctx: *mut u8,
+    bc: *const u8,
+    on_unstamped: UnstampedMaterialFn,
+) -> bool {
+    let base = IMAGE_BASE.load(Relaxed);
+    unsafe { bind_shader_material_params_inner(mat, ctx, bc, base, Some(on_unstamped)) }
 }
 
 // ---------------------------------------------------------------------------
