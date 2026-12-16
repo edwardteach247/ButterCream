@@ -418,7 +418,45 @@ pub(crate) fn dxr12_ser_supported() -> bool {
     DXR12_SER.get().copied().unwrap_or(false)
 }
 
+/// Per-entry content identity for `(hash, stage)` used by `pipeline::manifest`
+/// v2 (`W8C-5`, `02-larpcity #5983`): hashes ONLY the active selected variant
+/// (`dxil` bytes + `.views` + `.interface`) so editing one replacement shader
+/// invalidates only the pipelines that actually reference it.
+pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
+    if switched_off() || FOLDER.get().and_then(|f| f.as_ref().ok()).is_none() {
+        return *blake3::hash(b"entry-replace:none").as_bytes();
+    }
+    let Some(f) = ReplacementHash::parse(hash).and_then(|h| file(h, stage)) else {
+        return *blake3::hash(b"entry-replace:none").as_bytes();
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(b"entry-replace-v2");
+    h.update(&(f.bytes.len() as u64).to_le_bytes());
+    h.update(&f.bytes);
+    h.update(&[u8::from(f.heap), u8::from(f.keep_translation_views)]);
+    h.update(&(f.views.len() as u64).to_le_bytes());
+    for v in &f.views {
+        h.update(&[v.k, v.slot, u8::from(v.positions)]);
+        h.update(&v.dword.to_le_bytes());
+    }
+    if let Some(iface) = &f.interface {
+        h.update(&[1, u8::from(iface.group_base.is_some()), u8::from(iface.strides)]);
+        h.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+        h.update(&(iface.samplers.len() as u64).to_le_bytes());
+        for (words, comp) in &iface.samplers {
+            for w in words {
+                h.update(&w.to_le_bytes());
+            }
+            h.update(&[u8::from(*comp)]);
+        }
+    } else {
+        h.update(&[0]);
+    }
+    *h.finalize().as_bytes()
+}
+
 /// Content identity of the replacement shader folder for `pipeline::manifest`.
+#[allow(dead_code)]
 pub(crate) fn identity() -> [u8; 32] {
     if let Some(id) = READ_IDENTITY.get() {
         return *id;

@@ -1,10 +1,12 @@
-//! Warm pipeline manifest (`warm-manifest-v1.bin`): maps each title pipeline
-//! key to its on-disk blob name (`super::blobs::name`) so warm starts skip
-//! re-translating shaders and re-describing host pipelines for cached PSOs.
+//! Warm pipeline manifest (`warm-manifest-v2.bin`): maps each title pipeline
+//! key + per-pipeline `entry_scope` to its on-disk blob name (`super::blobs::name`)
+//! so warm starts skip re-translating shaders and re-describing host pipelines
+//! for cached PSOs.
 //!
-//! Ported from `larpcity/larp` (`manifest.rs`, `#5011`, `#5003`, `#5890`) and
-//! extended with `RwLock` read concurrency plus all ButterCreme-FullNative
-//! shader/root/replacement identity inputs.
+//! Ported from `larpcity/larp` (`manifest.rs`, `#5011`, `#5003`, `#5890`, `#5983`)
+//! and `12-funk-larp` (`d84cc6ed` source-closure fingerprint), with `RwLock` read
+//! concurrency and per-pipeline replacement/rule scoping so non-pipeline rebuilds
+//! and single-shader replacement edits keep all unaffected manifest entries warm.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -14,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-const FILE: &str = "warm-manifest-v1.bin";
-const MAGIC: &[u8; 8] = b"BCMAN001";
-const VERSION: &[u8] = b"warm-manifest-v1-bc";
+const FILE: &str = "warm-manifest-v2.bin";
+const MAGIC: &[u8; 8] = b"BCMAN002";
+const VERSION: &[u8] = b"warm-manifest-v2-bc";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
-const RECORD: usize = 32;
+/// 16B pipeline key + 16B per-pipeline entry_scope + 16B on-disk blob name.
+const RECORD: usize = 48;
 const STALE: &str = "another build's, replaced at the next save";
 
 /// Runtime-only environment variables that do not affect a pipeline blob's name.
@@ -302,6 +305,23 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WC_DECOMMIT_OWNED",
     "LARP_XMEM_COMMIT_WHOLE",
     "LARP_XMEM_VIEW_PAGES",
+    "LARP_THROTTLE_NV_COMPILER",
+    "LARP_THROTTLE_NV_COMPILER_IDLE",
+    "LARP_MIPS_AHEAD",
+    "LARP_MIPS_SUB_BUDGET",
+    "LARP_MIPS_FRAME_BUDGET",
+    "LARP_PIECE_MERGE",
+    "LARP_PIECES_DIRECT",
+    "LARP_DIRTY_SPANS",
+    "LARP_RT_BUILT_CACHE",
+    "LARP_BOLT",
+    "LARP_BOLT_IMAGE",
+    "LARP_MANUAL_MAP_TEST",
+    "LARP_LARGE_PAGES",
+    "LARP_WORK_QUEUE_THREADS",
+    "LARP_CORES_E_SHARE",
+    "LARP_DENORMALS",
+    "LARP_PASS_ECHO",
 ];
 
 const RUNTIME_ONLY_PREFIXES: [&str; 6] = [
@@ -375,7 +395,7 @@ pub(crate) fn warm_decision(mode: Mode, warming: bool, listed: bool, on_disk: bo
 pub(crate) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 
-type Entries = HashMap<[u8; 16], [u8; 16]>;
+type Entries = HashMap<[u8; 16], ([u8; 16], [u8; 16])>;
 
 struct Loaded {
     mode: Mode,
@@ -460,39 +480,45 @@ pub(crate) fn has_unsaved() -> bool {
     MANIFEST.get().is_some_and(|loaded| state_read(loaded).dirty)
 }
 
-pub(crate) fn expected(key: &str) -> Option<String> {
+pub(crate) fn expected(key: &str, scope: [u8; 16]) -> Option<String> {
     let loaded = MANIFEST.get()?;
     let key = hex16(key)?;
-    let name = *state_read(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    let &(stored_scope, name) = state_read(loaded).entries.get(&key)?;
+    (stored_scope == scope).then(|| to_hex(&name))
 }
 
-pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
+pub(crate) fn note(key: &str, scope: [u8; 16], name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
     if !run_own {
-        // Lock-free fast check under shared read lock when already recorded with same blob name.
+        // Lock-free fast check under shared read lock when already recorded with same scope & blob name.
         if let (Some(k), Some(n)) = (hex16(key), name.as_deref().and_then(hex16))
-            && state_read(loaded).entries.get(&k) == Some(&n)
+            && state_read(loaded).entries.get(&k) == Some(&(scope, n))
         {
             return;
         }
     }
     let mut state = state_write(loaded);
-    if described_into(&mut state.entries, key, name.as_deref(), run_own) {
+    if described_into(&mut state.entries, key, scope, name.as_deref(), run_own) {
         state.dirty = true;
     }
 }
 
-fn described_into(entries: &mut Entries, key: &str, name: Option<&str>, run_own: bool) -> bool {
+fn described_into(
+    entries: &mut Entries,
+    key: &str,
+    scope: [u8; 16],
+    name: Option<&str>,
+    run_own: bool,
+) -> bool {
     if run_own {
         return hex16(key).is_some_and(|key| entries.remove(&key).is_some());
     }
-    name.is_some_and(|name| note_into(entries, key, name))
+    name.is_some_and(|name| note_into(entries, key, scope, name))
 }
 
-fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
+fn note_into(entries: &mut Entries, key: &str, scope: [u8; 16], name: &str) -> bool {
     let (Some(key), Some(name)) = (hex16(key), hex16(name)) else { return false };
-    entries.insert(key, name) != Some(name)
+    entries.insert(key, (scope, name)) != Some((scope, name))
 }
 
 pub(crate) fn forget(key: &str) {
@@ -525,13 +551,13 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 pub(crate) fn flush() -> Option<io::Result<usize>> {
     let loaded = MANIFEST.get()?;
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
-    let entries: Vec<([u8; 16], [u8; 16])> = {
+    let entries: Vec<([u8; 16], [u8; 16], [u8; 16])> = {
         let mut state = state_write(loaded);
         if !state.dirty {
             return None;
         }
         state.dirty = false;
-        state.entries.iter().map(|(k, v)| (*k, *v)).collect()
+        state.entries.iter().map(|(k, (s, n))| (*k, *s, *n)).collect()
     };
     let count = entries.len();
     let bytes = encode(&loaded.identity, entries);
@@ -558,28 +584,29 @@ fn decode(bytes: &[u8], identity: &[u8; IDENTITY]) -> Option<Entries> {
     }
     let mut entries = Entries::new();
     for record in bytes[HEADER..].chunks_exact(RECORD) {
-        let (key, name) = record.split_at(16);
-        if let (Ok(key), Ok(name)) = (key.try_into(), name.try_into()) {
-            entries.insert(key, name);
-        }
+        let key: [u8; 16] = record[0..16].try_into().ok()?;
+        let scope: [u8; 16] = record[16..32].try_into().ok()?;
+        let name: [u8; 16] = record[32..48].try_into().ok()?;
+        entries.insert(key, (scope, name));
     }
     Some(entries)
 }
 
-fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> Vec<u8> {
+fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16], [u8; 16])>) -> Vec<u8> {
     entries.sort_unstable();
     let mut bytes = Vec::with_capacity(HEADER + entries.len() * RECORD);
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(identity);
-    for (key, name) in entries {
+    for (key, scope, name) in entries {
         bytes.extend_from_slice(&key);
+        bytes.extend_from_slice(&scope);
         bytes.extend_from_slice(&name);
     }
     bytes
 }
 
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!("warm-manifest-v2.{}.tmp", std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -620,10 +647,9 @@ fn to_hex(bytes: &[u8; 16]) -> String {
 #[derive(Clone)]
 struct Parts {
     dir: Vec<u8>,
-    exe: [u8; 32],
+    sources: [u8; 32],
     translation: [u8; 32],
     diagnostics: bool,
-    replacements: [u8; 32],
     driver: Option<u32>,
     blackwell: bool,
     sm_6_10: bool,
@@ -642,10 +668,9 @@ impl Parts {
         };
         part(VERSION);
         part(&self.dir);
-        part(&self.exe);
+        part(&self.sources);
         part(&self.translation);
         part(&[u8::from(self.diagnostics), u8::from(self.sm_6_10), u8::from(self.dxr12_ser)]);
-        part(&self.replacements);
         let mut driver = vec![u8::from(self.driver.is_some())];
         driver.extend_from_slice(&self.driver.unwrap_or(0).to_le_bytes());
         driver.push(u8::from(self.blackwell));
@@ -663,21 +688,26 @@ impl Parts {
     }
 }
 
+/// Deterministic build-time fingerprint of the pipeline/shader source closure,
+/// build config, and `rustc` version (`crates/larp-gpu/build.rs`), replacing
+/// whole-exe hashing so non-pipeline CPU/HLE rebuilds keep warm manifests valid.
+fn pipeline_sources_fingerprint() -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(env!("LARP_PIPELINE_SOURCES").as_bytes());
+    h.update(b"\0");
+    h.update(env!("LARP_BUILD_CONFIG").as_bytes());
+    h.update(b"\0");
+    h.update(env!("LARP_RUSTC_VERSION").as_bytes());
+    *h.finalize().as_bytes()
+}
+
 fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
-    let exe = match exe_hash() {
-        Ok(exe) => exe,
-        Err(e) => {
-            tracing::warn!(error = %e, "pipeline warm manifest: off, the executable cannot be read");
-            return None;
-        }
-    };
     let host = crate::host::host();
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
-        exe,
+        sources: pipeline_sources_fingerprint(),
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
-        replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         sm_6_10: crate::shader_replace::triangle_positions_supported(),
@@ -744,13 +774,6 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         }
     }
     *hash.finalize().as_bytes()
-}
-
-fn exe_hash() -> io::Result<[u8; 32]> {
-    let file = File::open(std::env::current_exe()?)?;
-    let mut hash = blake3::Hasher::new();
-    hash.update_reader(file)?;
-    Ok(*hash.finalize().as_bytes())
 }
 
 fn module(name: &str) -> Vec<u8> {
@@ -820,12 +843,22 @@ mod tests {
     fn roundtrip_encode_decode_and_warm_decision() {
         let id = [0x5Au8; 32];
         let k1 = hex16("0123456789abcdef0123456789abcdef").unwrap();
+        let s1 = [0xA5u8; 16];
         let n1 = hex16("fedcba9876543210fedcba9876543210").unwrap();
-        let mut bytes = encode(&id, vec![(k1, n1)]);
+        let mut bytes = encode(&id, vec![(k1, s1, n1)]);
         bytes.extend_from_slice(&[0xFF; 7]); // torn tail ignored
         let decoded = decode(&bytes, &id).unwrap();
-        assert_eq!(decoded.get(&k1), Some(&n1));
+        assert_eq!(decoded.get(&k1), Some(&(s1, n1)));
         assert!(decode(&bytes, &[0x11; 32]).is_none());
+
+        // Per-pipeline entry_scope mismatch must reject stale blob even when key matches.
+        let mut entries = Entries::new();
+        assert!(described_into(&mut entries, "0123456789abcdef0123456789abcdef", s1, Some("fedcba9876543210fedcba9876543210"), false));
+        assert_eq!(entries.get(&k1), Some(&(s1, n1)));
+        let s2 = [0x3Cu8; 16];
+        assert!(entries.get(&k1).is_some_and(|&(stored, _)| stored != s2));
+        assert!(described_into(&mut entries, "0123456789abcdef0123456789abcdef", s2, Some("fedcba9876543210fedcba9876543210"), false));
+        assert_eq!(entries.get(&k1), Some(&(s2, n1)));
 
         assert_eq!(warm_decision(Mode::On, true, true, true), Warm::Skip);
         assert_eq!(warm_decision(Mode::Verify, true, true, true), Warm::Verify);

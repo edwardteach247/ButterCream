@@ -167,6 +167,90 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// RAM-based worker ceiling for offline translation (`37-legend eeee5d3`):
+/// prevents OOM when translating all retail shaders concurrently on 16-24 GiB machines.
+fn memory_cap(ram_bytes: Option<u64>) -> usize {
+    let Some(bytes) = ram_bytes else {
+        return 8;
+    };
+    let gib = bytes >> 30;
+    match gib {
+        0..=16 => 4,
+        17..=24 => 6,
+        25..=32 => 12,
+        33..=64 => 16,
+        _ => 24,
+    }
+}
+
+/// Offline translate worker count: leaves 2 threads spare on >4T machines and
+/// respects [`memory_cap`] unless explicitly overridden by `--jobs` (`37-legend eeee5d3`).
+fn worker_count(logical: usize, ram_bytes: Option<u64>, jobs: Option<usize>) -> usize {
+    if let Some(j) = jobs {
+        return j.max(1);
+    }
+    let cpu_cap = if logical > 4 { logical - 2 } else { logical.max(1) };
+    cpu_cap.min(memory_cap(ram_bytes)).max(1)
+}
+
+#[cfg(windows)]
+fn total_ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: valid MEMORYSTATUSEX with dwLength initialized.
+    (unsafe { GlobalMemoryStatusEx(&mut st) } != 0).then_some(st.ullTotalPhys)
+}
+
+#[cfg(not(windows))]
+fn total_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Probes the local D3D12 hardware adapter (`07-oceandrive d6a8f568`) so offline
+/// `larp translate` emits the exact same vendor/wave/16-bit flags as live runtime.
+fn probe_adapter_for_offline(host: &Host) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS4,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS4,
+    };
+    if let Some((adapter, _name, _)) = host::hardware_adapter()
+        && let Ok(desc) = unsafe { adapter.GetDesc1() }
+    {
+        larp_shader::emit::set_host_vendor(desc.VendorId);
+        larp_shader::emit::set_host_nvidia(desc.VendorId == 0x10DE);
+        larp_shader::emit::set_host_amd(desc.VendorId == 0x1002);
+    }
+    let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: plain D3D12 options1 query.
+    let ok1 = unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut opts1).cast(),
+                size_of_val(&opts1) as u32,
+            )
+            .is_ok()
+    };
+    if ok1 && opts1.WaveOps.as_bool() && opts1.WaveLaneCountMax > 0 {
+        larp_shader::emit::set_host_max_wave(opts1.WaveLaneCountMax);
+    }
+    let mut opts4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: plain D3D12 options4 query.
+    let ok4 = unsafe {
+        host.device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut opts4).cast(),
+                size_of_val(&opts4) as u32,
+            )
+            .is_ok()
+    };
+    if ok4 {
+        larp_shader::emit::set_host_native_16bit(opts4.Native16BitShaderOpsSupported.as_bool());
+    }
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -179,8 +263,12 @@ pub fn run(
     // `--jobs N` batches deterministic by never consulting host GPU state mid-batch.
     shader_replace::without_host();
     shader_replace::open().map_err(anyhow::Error::msg)?;
-    // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
-    // at most 32 lanes (as the runtime does on such a card).
+    // Auto-probe the host adapter (`07-oceandrive d6a8f568`) before checking env overrides.
+    let probe_host = Host::new().ok();
+    if let Some(ref h) = probe_host {
+        probe_adapter_for_offline(h);
+    }
+    // `LARP_HOST_MAX_WAVE=32`: explicit env override wins over probed wave width.
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
     }
@@ -193,11 +281,12 @@ pub fn run(
                 .map_or("dxil.dll".into(), |p| p.display().to_string())
         );
     }
-    if pipelines {
+    if pipelines && probe_host.is_none() {
         Host::new().map_err(anyhow::Error::msg)?;
     }
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    drop(probe_host);
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = worker_count(logical, total_ram_bytes(), jobs);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -214,32 +303,36 @@ pub fn run(
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        if larp_tracy::ON {
-                            let n = named.fetch_add(1, Ordering::Relaxed);
-                            larp_tracy::thread_name(&format!("larp-translate-{n}"));
-                        }
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+            std::thread::scope(|s| -> Result<()> {
+                for i in 0..threads.min(jobs.len()) {
+                    std::thread::Builder::new()
+                        .name(format!("larp-translate-{i}"))
+                        .stack_size(8 << 20)
+                        .spawn_scoped(s, || {
+                            if larp_tracy::ON {
+                                let n = named.fetch_add(1, Ordering::Relaxed);
+                                larp_tracy::thread_name(&format!("larp-translate-{n}"));
+                            }
+                            let mut t = Tally {
+                                list,
+                                ..Tally::default()
+                            };
+                            let mut checks = Checks {
+                                validator: validate
+                                    .then(|| Validator::load(dll.as_deref()).ok())
+                                    .flatten(),
+                                host: pipelines
+                                    .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
+                                    .flatten(),
+                            };
+                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            }
+                            lock(&total).merge(t);
+                        })?;
                 }
-            });
+                Ok(())
+            })?;
         }
     }
     let t = total.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -821,4 +914,31 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{memory_cap, worker_count};
+
+    #[test]
+    fn memory_cap_scales_by_ram_tier() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_cap(None), 8);
+        assert_eq!(memory_cap(Some(16 * GIB)), 4);
+        assert_eq!(memory_cap(Some(24 * GIB)), 6);
+        assert_eq!(memory_cap(Some(32 * GIB)), 12);
+        assert_eq!(memory_cap(Some(64 * GIB)), 16);
+        assert_eq!(memory_cap(Some(128 * GIB)), 24);
+    }
+
+    #[test]
+    fn worker_count_respects_cpu_ram_and_explicit_jobs() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(worker_count(16, Some(32 * GIB), None), 12);
+        assert_eq!(worker_count(8, Some(32 * GIB), None), 6);
+        assert_eq!(worker_count(4, Some(32 * GIB), None), 4);
+        assert_eq!(worker_count(16, Some(16 * GIB), None), 4);
+        assert_eq!(worker_count(16, Some(16 * GIB), Some(9)), 9);
+        assert_eq!(worker_count(16, Some(16 * GIB), Some(0)), 1);
+    }
 }
