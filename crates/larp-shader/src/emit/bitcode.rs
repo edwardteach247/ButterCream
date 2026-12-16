@@ -8,7 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod bases;
 mod d2;
+mod group;
 mod latency;
 mod legacy;
 mod loops;
@@ -310,6 +312,10 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Opt-in LLVM 3.7 `arcp` (`1 << 4`) flag on non-strict floating-point `fdiv`
+    /// (`LARP_FMF_ARCP=1`, `04-jaxe 9d68a0d7`), allowing 1-inst `MUFU.RCP` while
+    /// keeping NaN/Inf/signed-zero semantics and `strict_fp_insts()` exact.
+    allow_arcp: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -509,6 +515,12 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Enables opt-in LLVM 3.7 `arcp` (`1 << 4`) on non-strict float `fdiv`
+    /// (`LARP_FMF_ARCP=1`, `04-jaxe 9d68a0d7`), strictly excluding [`Self::strict_fp_insts`].
+    pub fn set_allow_arcp(&mut self, on: bool) {
+        self.allow_arcp = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay
@@ -2166,7 +2178,7 @@ impl Module {
         }
         w.exit();
 
-        let strict_fp = if self.fast_fp {
+        let strict_fp = if self.fast_fp || self.allow_arcp {
             self.strict_fp_insts()
         } else {
             Vec::new()
@@ -2197,6 +2209,7 @@ impl Module {
                                     *a,
                                     V::Const(ci) if matches!(self.consts[ci as usize].1, Const::Half(0x0000 | 0x8000))
                                 ));
+                        const FMF_ARCP: u64 = 1 << 4;
                         if self.fast_fp
                             && !strict_fp[i as usize]
                             && !is_fneg
@@ -2204,6 +2217,12 @@ impl Module {
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {
                             w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1f]);
+                        } else if self.allow_arcp
+                            && !strict_fp[i as usize]
+                            && *op == Bin::SDiv
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half)
+                        {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, FMF_ARCP]);
                         } else {
                             w.record(2, &[rel(*a), rel(*b), *op as u64]);
                         }

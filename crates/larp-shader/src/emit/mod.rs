@@ -1568,13 +1568,17 @@ fn emit_forms(
         Err(_) => false,
     };
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
-    // on its own)
-    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
+    // on its own; `LARP_WAVE_WHOLE=listed` `Exchange` hashes likewise refuse local half-wave)
+    let wave_whole = by_hash::wave_whole_for(by_hash::hash(c));
+    let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE)
+        || wave_whole == Some(by_hash::WaveWhole::Exchange);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
-        // A program named in [`by_hash`]: as the console runs it, two console lanes to a
-        // host thread ([`lane_pairs`]).
-        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
+        // A program named in [`by_hash`] (or `LARP_WAVE_WHOLE=listed`): as the console runs it,
+        // two console lanes to a host thread ([`lane_pairs`]).
+        if by_hash::rule(c) == Some(by_hash::Rule::LanePairs)
+            || wave_whole == Some(by_hash::WaveWhole::LanePairs)
+        {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);

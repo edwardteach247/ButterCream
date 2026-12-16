@@ -981,7 +981,150 @@ fn rules_for_host(container: &[u8]) -> [u8; 32] {
         f.u64(12);
         any = true;
     }
+    // (tag 13) `LARP_RECOMPILE=best`: Mangrove 19-hash per-program exact pass table
+    let best = recompile_best_for(h);
+    if best != 0 {
+        f.u64(13);
+        f.u8(best);
+        any = true;
+    }
+    // (tag 14) `LARP_WAVE_WHOLE=listed`: Mangrove 12-hash whole-wave compute table
+    if super::host_uses_wave32()
+        && let Some(whole) = wave_whole_for(h)
+    {
+        f.u64(14);
+        f.u8(match whole {
+            WaveWhole::LanePairs => 1,
+            WaveWhole::Exchange => 2,
+        });
+        any = true;
+    }
+    // (tag 15) `LARP_VIEW_BASES`: record base + optional LDG.128 neighbor coalescing
+    let (vb_run, vb_join) = view_bases_for(h);
+    if vb_run {
+        f.u64(15);
+        f.bool(vb_join);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Bitmask flags for `LARP_RECOMPILE=best` (`Mangrove VIr 5765dd7`, 19-hash exact set).
+pub(crate) const BEST_LOAD_SPEC: u8 = 1;
+pub(crate) const BEST_LOOP_READ: u8 = 2;
+pub(crate) const BEST_MEETINGS: u8 = 4;
+
+const RECOMPILE_BEST: &[(u64, u8)] = &[
+    // Fog / volumetric gathers (0 ULP, both fills >= 1.01x, plant caught)
+    (0x87df_9971_1607_dd60, BEST_LOAD_SPEC),
+    (0x915e_d81e_a580_a276, BEST_LOAD_SPEC),
+    (0x8bbc_bda6_008e_aa37, BEST_LOAD_SPEC),
+    (0xc7fe_ccae_4e01_e454, BEST_LOAD_SPEC),
+    (0xbc6c_a78d_5425_c179, BEST_LOAD_SPEC),
+    (0x776d_835d_a5ff_a646, BEST_LOAD_SPEC),
+    (0x84ea_fa50_504b_c9ef, BEST_LOAD_SPEC),
+    (0x8a7b_6807_6089_f7a8, BEST_LOAD_SPEC),
+    (0x90f6_6a7c_e8cd_6085, BEST_LOAD_SPEC),
+    (0xdf3a_ef23_e6df_0b24, BEST_LOAD_SPEC),
+    // Title compute (`bitcode/group.rs`: LuminanceBilateralGrid 1.59x, DepthProcessingHBO 1.44x)
+    (0xfd46_5200_3220_8bed, BEST_LOOP_READ | BEST_MEETINGS),
+    (0x2f03_a2df_1050_3cef, BEST_LOOP_READ | BEST_MEETINGS),
+    (0x11ee_b27c_2d15_980d, BEST_LOOP_READ),
+    // ScreenProbes / TemporalResolve / Disocclusion / PreRenderSprite
+    (0x8cb2_7ccf_2d50_c606, BEST_LOAD_SPEC),
+    (0x6bb4_93a3_9685_ddcc, BEST_LOOP_READ | BEST_LOAD_SPEC),
+    (0xc89f_7bd3_8af4_f529, BEST_LOOP_READ),
+    (0x488b_12f5_81b3_7bfc, BEST_LOOP_READ | BEST_LOAD_SPEC),
+    (0xc9da_71da_40af_2e28, BEST_LOAD_SPEC),
+    (0xf1be_bc47_3f49_23fc, BEST_LOAD_SPEC),
+];
+
+fn recompile_best_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RECOMPILE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "best" | "on" | "true"))
+    })
+}
+
+pub(crate) fn recompile_best_for(h: u64) -> u8 {
+    if h == 0 || !recompile_best_enabled() {
+        return 0;
+    }
+    RECOMPILE_BEST
+        .iter()
+        .find_map(|&(k, mask)| (k == h).then_some(mask))
+        .unwrap_or(0)
+}
+
+pub(crate) fn recompile_best_current() -> u8 {
+    recompile_best_for(current_hash())
+}
+
+/// Mode for `LARP_WAVE_WHOLE=listed` (`Mangrove VIr 5765dd7`, 12-hash wave64-on-wave32 set).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WaveWhole {
+    LanePairs,
+    Exchange,
+}
+
+const WAVE_WHOLE_LISTED: &[(u64, WaveWhole)] = &[
+    // Shadow cascades (6)
+    (0xbe6c_e5d8_49d5_1127, WaveWhole::LanePairs),
+    (0x922e_1d0e_e1e1_9a85, WaveWhole::LanePairs),
+    (0x20b7_8ee1_2ecd_b57d, WaveWhole::LanePairs),
+    (0xf133_e35e_fed2_a48a, WaveWhole::LanePairs),
+    (0xce79_e9eb_a7ae_0348, WaveWhole::LanePairs),
+    (0xfa0b_d10a_35bf_ef3c, WaveWhole::LanePairs),
+    // Fire tile classifier (1)
+    (0x41aa_4d3d_5109_4531, WaveWhole::LanePairs),
+    // Projected decal tile classifier (1)
+    (0x0e90_505e_ff27_4aa4, WaveWhole::LanePairs),
+    // Shadow tile normal cone classifier (1)
+    (0x2620_6188_6907_2a85, WaveWhole::LanePairs),
+    // Exchange-only (group memory: short shadows, shadow ray balance, particles) (3)
+    (0xeb9a_057a_81d1_8c42, WaveWhole::Exchange),
+    (0x7b2c_3c1d_b229_8f44, WaveWhole::Exchange),
+    (0xcaf9_6a32_2914_5fa6, WaveWhole::Exchange),
+];
+
+fn wave_whole_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_WAVE_WHOLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "listed" | "on" | "true"))
+    })
+}
+
+pub(crate) fn wave_whole_for(h: u64) -> Option<WaveWhole> {
+    if h == 0 || !wave_whole_enabled() {
+        return None;
+    }
+    WAVE_WHOLE_LISTED
+        .iter()
+        .find_map(|&(k, mode)| (k == h).then_some(mode))
+}
+
+/// `LARP_VIEW_BASES`: `off` (default), `bases`, `1`/`joins` (bases + LDG.128 coalescing on NVIDIA).
+pub(crate) fn view_bases_for(_h: u64) -> (bool, bool) {
+    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Ok(raw) = std::env::var("LARP_VIEW_BASES") else {
+            return (false, false);
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" => (false, false),
+            "bases" => (true, false),
+            "1" | "on" | "true" | "joins" => (true, !super::lower::host_amd()),
+            _ => (false, false),
+        }
+    })
+}
+
+pub(crate) fn view_bases_current() -> (bool, bool) {
+    view_bases_for(current_hash())
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
