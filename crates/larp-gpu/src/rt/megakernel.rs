@@ -13,6 +13,7 @@
 //!
 //! Controlled by `LARP_RT_MEGAKERNEL` (default ON; `0`/`off`/`false`/`no` disables).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,24 +184,62 @@ pub(super) struct BatchRange<K> {
     pub(super) total_groups: u32,
 }
 
-/// Groups `specs` by `(src_base, dst_base)` into contiguous `DecodeItem` slices with
-/// prefix-sum threadgroup ranges capped at `MAX_DISPATCH_GROUPS` per dispatch.
-pub(super) fn plan_decode_batches(specs: &[DecodeSpec]) -> (Vec<DecodeItem>, Vec<BatchRange<(u64, u64)>>) {
+#[derive(Default)]
+struct MegaScratch {
+    order: Vec<usize>,
+    decode_items: Vec<DecodeItem>,
+    pos_items: Vec<PositionItem>,
+    tri_items: Vec<TriangleItem>,
+    batches2: Vec<BatchRange<(u64, u64)>>,
+    batches4: Vec<BatchRange<(u64, u64, u64, u64)>>,
+}
+
+thread_local! {
+    static MEGA_SCRATCH: RefCell<MegaScratch> = RefCell::new(MegaScratch::default());
+}
+
+#[inline]
+fn is_mega_batch<K>(batch: &BatchRange<K>, has_scratch: bool) -> bool {
+    batch.item_count >= 2 && has_scratch
+}
+
+fn plan_into<S, K: Copy + Ord, I>(
+    specs: &[S],
+    order: &mut Vec<usize>,
+    items: &mut Vec<I>,
+    batches: &mut Vec<BatchRange<K>>,
+    key_of: impl Fn(&S) -> K,
+    groups_of: impl Fn(&S) -> u32,
+    mut make_item: impl FnMut(&S, u32, u32) -> I,
+) {
+    items.clear();
+    batches.clear();
     if specs.is_empty() {
-        return (Vec::new(), Vec::new());
+        return;
     }
-    let mut order: Vec<usize> = (0..specs.len()).collect();
-    order.sort_unstable_by_key(|&i| (specs[i].src_base, specs[i].dst_base));
-    let mut items = Vec::with_capacity(specs.len());
-    let mut batches = Vec::new();
+    items.reserve(specs.len());
+    let sorted = specs.windows(2).all(|w| key_of(&w[0]) <= key_of(&w[1]));
+    let idx_at: &[usize] = if sorted {
+        &[]
+    } else {
+        order.clear();
+        order.extend(0..specs.len());
+        order.sort_unstable_by_key(|&i| key_of(&specs[i]));
+        order.as_slice()
+    };
     let mut i = 0usize;
-    while i < order.len() {
-        let key = (specs[order[i]].src_base, specs[order[i]].dst_base);
+    while i < specs.len() {
+        let first_idx = if sorted { i } else { idx_at[i] };
+        let key = key_of(&specs[first_idx]);
         let mut batch_start = items.len();
         let mut cur_groups = 0u32;
-        while i < order.len() && (specs[order[i]].src_base, specs[order[i]].dst_base) == key {
-            let s = specs[order[i]];
-            let groups = s.triangles.div_ceil(2).div_ceil(64).max(1);
+        while i < specs.len() {
+            let si = if sorted { i } else { idx_at[i] };
+            let s = &specs[si];
+            if key_of(s) != key {
+                break;
+            }
+            let groups = groups_of(s);
             if cur_groups > 0 && cur_groups.saturating_add(groups) > MAX_DISPATCH_GROUPS {
                 batches.push(BatchRange {
                     key,
@@ -214,16 +253,7 @@ pub(super) fn plan_decode_batches(specs: &[DecodeSpec]) -> (Vec<DecodeItem>, Vec
             let group_start = cur_groups;
             let group_end = cur_groups.saturating_add(groups);
             cur_groups = group_end;
-            items.push(DecodeItem {
-                triangles: s.triangles,
-                mode: s.mode,
-                src_bias: s.src_bias,
-                limit: s.limit,
-                dst_offset: s.dst_offset,
-                group_start,
-                group_end,
-                _pad: 0,
-            });
+            items.push(make_item(s, group_start, group_end));
             i += 1;
         }
         if items.len() > batch_start {
@@ -235,61 +265,96 @@ pub(super) fn plan_decode_batches(specs: &[DecodeSpec]) -> (Vec<DecodeItem>, Vec
             });
         }
     }
+}
+
+pub(super) fn plan_decode_into(
+    specs: &[DecodeSpec],
+    order: &mut Vec<usize>,
+    items: &mut Vec<DecodeItem>,
+    batches: &mut Vec<BatchRange<(u64, u64)>>,
+) {
+    plan_into(
+        specs,
+        order,
+        items,
+        batches,
+        |s| (s.src_base, s.dst_base),
+        |s| s.triangles.div_ceil(2).div_ceil(64).max(1),
+        |s, group_start, group_end| DecodeItem {
+            triangles: s.triangles,
+            mode: s.mode,
+            src_bias: s.src_bias,
+            limit: s.limit,
+            dst_offset: s.dst_offset,
+            group_start,
+            group_end,
+            _pad: 0,
+        },
+    );
+}
+
+pub(super) fn plan_position_into(
+    specs: &[PositionSpec],
+    order: &mut Vec<usize>,
+    items: &mut Vec<PositionItem>,
+    batches: &mut Vec<BatchRange<(u64, u64)>>,
+) {
+    plan_into(
+        specs,
+        order,
+        items,
+        batches,
+        |s| (s.src_base, s.dst_base),
+        |s| s.vertices.div_ceil(64).max(1),
+        |s, group_start, group_end| PositionItem {
+            vertices: s.vertices,
+            stride: s.stride,
+            src_bias: s.src_bias,
+            sanitize: s.sanitize,
+            dst_offset: s.dst_offset,
+            group_start,
+            group_end,
+            _pad: 0,
+        },
+    );
+}
+
+pub(super) fn plan_triangle_into(
+    specs: &[TriangleSpec],
+    order: &mut Vec<usize>,
+    items: &mut Vec<TriangleItem>,
+    batches: &mut Vec<BatchRange<(u64, u64, u64, u64)>>,
+) {
+    plan_into(
+        specs,
+        order,
+        items,
+        batches,
+        |s| (s.vb_base, s.ib_base, s.tf_base, s.uav_base),
+        |s| s.item.triangles.div_ceil(64).clamp(1, MAX_TRI_GROUPS_PER_ITEM),
+        |s, group_start, group_end| {
+            let mut item = s.item;
+            item.group_start = group_start;
+            item.group_end = group_end;
+            item.threads = (group_end - group_start) * 64;
+            item
+        },
+    );
+}
+
+/// Groups `specs` by `(src_base, dst_base)` into contiguous `DecodeItem` slices with
+/// prefix-sum threadgroup ranges capped at `MAX_DISPATCH_GROUPS` per dispatch.
+pub(super) fn plan_decode_batches(specs: &[DecodeSpec]) -> (Vec<DecodeItem>, Vec<BatchRange<(u64, u64)>>) {
+    let (mut order, mut items, mut batches) = (Vec::new(), Vec::new(), Vec::new());
+    plan_decode_into(specs, &mut order, &mut items, &mut batches);
     (items, batches)
 }
 
 /// Groups `specs` by `(src_base, dst_base)` into contiguous `PositionItem` slices with
 /// prefix-sum threadgroup ranges capped at `MAX_DISPATCH_GROUPS` per dispatch.
 pub(super) fn plan_position_batches(specs: &[PositionSpec]) -> (Vec<PositionItem>, Vec<BatchRange<(u64, u64)>>) {
-    if specs.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let mut order: Vec<usize> = (0..specs.len()).collect();
-    order.sort_unstable_by_key(|&i| (specs[i].src_base, specs[i].dst_base));
-    let mut items = Vec::with_capacity(specs.len());
-    let mut batches = Vec::new();
-    let mut i = 0usize;
-    while i < order.len() {
-        let key = (specs[order[i]].src_base, specs[order[i]].dst_base);
-        let mut batch_start = items.len();
-        let mut cur_groups = 0u32;
-        while i < order.len() && (specs[order[i]].src_base, specs[order[i]].dst_base) == key {
-            let s = specs[order[i]];
-            let groups = s.vertices.div_ceil(64).max(1);
-            if cur_groups > 0 && cur_groups.saturating_add(groups) > MAX_DISPATCH_GROUPS {
-                batches.push(BatchRange {
-                    key,
-                    item_start: batch_start,
-                    item_count: (items.len() - batch_start) as u32,
-                    total_groups: cur_groups,
-                });
-                batch_start = items.len();
-                cur_groups = 0;
-            }
-            let group_start = cur_groups;
-            let group_end = cur_groups.saturating_add(groups);
-            cur_groups = group_end;
-            items.push(PositionItem {
-                vertices: s.vertices,
-                stride: s.stride,
-                src_bias: s.src_bias,
-                sanitize: s.sanitize,
-                dst_offset: s.dst_offset,
-                group_start,
-                group_end,
-                _pad: 0,
-            });
-            i += 1;
-        }
-        if items.len() > batch_start {
-            batches.push(BatchRange {
-                key,
-                item_start: batch_start,
-                item_count: (items.len() - batch_start) as u32,
-                total_groups: cur_groups,
-            });
-        }
-    }
+    let (mut order, mut items, mut batches) = (Vec::new(), Vec::new(), Vec::new());
+    plan_position_into(specs, &mut order, &mut items, &mut batches);
     (items, batches)
 }
 
@@ -298,59 +363,8 @@ pub(super) fn plan_position_batches(specs: &[PositionSpec]) -> (Vec<PositionItem
 pub(super) fn plan_triangle_batches(
     specs: &[TriangleSpec],
 ) -> (Vec<TriangleItem>, Vec<BatchRange<(u64, u64, u64, u64)>>) {
-    if specs.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let mut order: Vec<usize> = (0..specs.len()).collect();
-    order.sort_unstable_by_key(|&i| (specs[i].vb_base, specs[i].ib_base, specs[i].tf_base, specs[i].uav_base));
-    let mut items = Vec::with_capacity(specs.len());
-    let mut batches = Vec::new();
-    let mut i = 0usize;
-    while i < order.len() {
-        let key = (
-            specs[order[i]].vb_base,
-            specs[order[i]].ib_base,
-            specs[order[i]].tf_base,
-            specs[order[i]].uav_base,
-        );
-        let mut batch_start = items.len();
-        let mut cur_groups = 0u32;
-        while i < order.len()
-            && (
-                specs[order[i]].vb_base,
-                specs[order[i]].ib_base,
-                specs[order[i]].tf_base,
-                specs[order[i]].uav_base,
-            ) == key
-        {
-            let mut item = specs[order[i]].item;
-            let groups = item.triangles.div_ceil(64).clamp(1, MAX_TRI_GROUPS_PER_ITEM);
-            if cur_groups > 0 && cur_groups.saturating_add(groups) > MAX_DISPATCH_GROUPS {
-                batches.push(BatchRange {
-                    key,
-                    item_start: batch_start,
-                    item_count: (items.len() - batch_start) as u32,
-                    total_groups: cur_groups,
-                });
-                batch_start = items.len();
-                cur_groups = 0;
-            }
-            item.group_start = cur_groups;
-            item.group_end = cur_groups.saturating_add(groups);
-            item.threads = groups * 64;
-            cur_groups = item.group_end;
-            items.push(item);
-            i += 1;
-        }
-        if items.len() > batch_start {
-            batches.push(BatchRange {
-                key,
-                item_start: batch_start,
-                item_count: (items.len() - batch_start) as u32,
-                total_groups: cur_groups,
-            });
-        }
-    }
+    let (mut order, mut items, mut batches) = (Vec::new(), Vec::new(), Vec::new());
+    plan_triangle_into(specs, &mut order, &mut items, &mut batches);
     (items, batches)
 }
 
@@ -407,49 +421,63 @@ impl Megakernels {
             }
             return;
         }
-        let (items, batches) = plan_decode_batches(specs);
-        let any_multi = batches.iter().any(|b| b.item_count >= 2);
-        let scratch = if any_multi {
-            let bytes = (items.len() * std::mem::size_of::<DecodeItem>()) as u64;
-            l.scratch(bytes).map(|(gpu, data)| {
-                // SAFETY: `data` points to `bytes` of mapped upload memory owned by `l`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
-                }
-                gpu
-            })
-        } else {
-            None
-        };
-        let mut bound_kind: u8 = 0; // 1 = single, 2 = mega
-        for b in batches {
-            if b.item_count >= 2
-                && let Some(items_gpu) = scratch
-            {
-                if bound_kind != 2 {
-                    self.decode.bind(l);
-                    bound_kind = 2;
-                }
-                l.mark_gpu_work();
-                let table_va = items_gpu + (b.item_start * std::mem::size_of::<DecodeItem>()) as u64;
-                // SAFETY: open list; `items_gpu`, `src_base`, and `dst_base` live through execution.
-                unsafe {
-                    let c = [b.item_count, 0u32, 0u32, 0u32];
-                    l.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, table_va);
-                    l.list.SetComputeRootShaderResourceView(2, b.key.0);
-                    l.list.SetComputeRootUnorderedAccessView(3, b.key.1);
-                    l.list.Dispatch(b.total_groups, 1, 1);
-                }
-                MEGA_BATCHES[KIND_DECODE].fetch_add(1, Ordering::Relaxed);
-                MEGA_ITEMS[KIND_DECODE].fetch_add(u64::from(b.item_count), Ordering::Relaxed);
+        MEGA_SCRATCH.with_borrow_mut(|sc| {
+            let MegaScratch { order, decode_items: items, batches2: batches, .. } = sc;
+            plan_decode_into(specs, order, items, batches);
+            let any_multi = batches.iter().any(|b| b.item_count >= 2);
+            let scratch = if any_multi {
+                let bytes = (items.len() * std::mem::size_of::<DecodeItem>()) as u64;
+                l.scratch(bytes).map(|(gpu, data)| {
+                    // SAFETY: `data` points to `bytes` of mapped upload memory owned by `l`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
+                    }
+                    gpu
+                })
             } else {
-                if bound_kind != 1 {
+                None
+            };
+            let has_scratch = scratch.is_some();
+            // Dispatch all multi-item batches first, then all singletons (disjoint destinations):
+            // at most 1 `mega.bind` and 1 `single.bind` per call (no PSO/root-sig ping-pong).
+            if let Some(items_gpu) = scratch {
+                self.decode.bind(l);
+                l.mark_gpu_work();
+                let mut mega_batches = 0u64;
+                let mut mega_items = 0u64;
+                for b in batches.iter() {
+                    if !is_mega_batch(b, true) {
+                        continue;
+                    }
+                    let table_va = items_gpu + (b.item_start * std::mem::size_of::<DecodeItem>()) as u64;
+                    // SAFETY: open list; `items_gpu`, `src_base`, and `dst_base` live through execution.
+                    unsafe {
+                        let c = [b.item_count, 0u32, 0u32, 0u32];
+                        l.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, table_va);
+                        l.list.SetComputeRootShaderResourceView(2, b.key.0);
+                        l.list.SetComputeRootUnorderedAccessView(3, b.key.1);
+                        l.list.Dispatch(b.total_groups, 1, 1);
+                    }
+                    mega_batches += 1;
+                    mega_items += u64::from(b.item_count);
+                }
+                if mega_batches > 0 {
+                    MEGA_BATCHES[KIND_DECODE].fetch_add(mega_batches, Ordering::Relaxed);
+                    MEGA_ITEMS[KIND_DECODE].fetch_add(mega_items, Ordering::Relaxed);
+                }
+            }
+            let mut single_bound = false;
+            for b in batches.iter() {
+                if is_mega_batch(b, has_scratch) {
+                    continue;
+                }
+                if !single_bound {
                     single.bind(l);
-                    bound_kind = 1;
+                    l.mark_gpu_work();
+                    single_bound = true;
                 }
                 for item in &items[b.item_start..b.item_start + b.item_count as usize] {
-                    l.mark_gpu_work();
                     // SAFETY: open list; caller keeps source and destination buffers alive.
                     unsafe {
                         let c = [item.triangles, item.mode, item.src_bias, item.limit];
@@ -460,7 +488,7 @@ impl Megakernels {
                     }
                 }
             }
-        }
+        });
     }
 
     /// Dispatches all `specs` using `POSITIONS_MEGA` for multi-item `(src_base, dst_base)` groups
@@ -483,49 +511,61 @@ impl Megakernels {
             }
             return;
         }
-        let (items, batches) = plan_position_batches(specs);
-        let any_multi = batches.iter().any(|b| b.item_count >= 2);
-        let scratch = if any_multi {
-            let bytes = (items.len() * std::mem::size_of::<PositionItem>()) as u64;
-            l.scratch(bytes).map(|(gpu, data)| {
-                // SAFETY: `data` points to `bytes` of mapped upload memory owned by `l`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
-                }
-                gpu
-            })
-        } else {
-            None
-        };
-        let mut bound_kind: u8 = 0;
-        for b in batches {
-            if b.item_count >= 2
-                && let Some(items_gpu) = scratch
-            {
-                if bound_kind != 2 {
-                    self.positions.bind(l);
-                    bound_kind = 2;
-                }
-                l.mark_gpu_work();
-                let table_va = items_gpu + (b.item_start * std::mem::size_of::<PositionItem>()) as u64;
-                // SAFETY: open list; `items_gpu`, `src_base`, and `dst_base` live through execution.
-                unsafe {
-                    let c = [b.item_count, 0u32, 0u32, 0u32];
-                    l.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, table_va);
-                    l.list.SetComputeRootShaderResourceView(2, b.key.0);
-                    l.list.SetComputeRootUnorderedAccessView(3, b.key.1);
-                    l.list.Dispatch(b.total_groups, 1, 1);
-                }
-                MEGA_BATCHES[KIND_POSITIONS].fetch_add(1, Ordering::Relaxed);
-                MEGA_ITEMS[KIND_POSITIONS].fetch_add(u64::from(b.item_count), Ordering::Relaxed);
+        MEGA_SCRATCH.with_borrow_mut(|sc| {
+            let MegaScratch { order, pos_items: items, batches2: batches, .. } = sc;
+            plan_position_into(specs, order, items, batches);
+            let any_multi = batches.iter().any(|b| b.item_count >= 2);
+            let scratch = if any_multi {
+                let bytes = (items.len() * std::mem::size_of::<PositionItem>()) as u64;
+                l.scratch(bytes).map(|(gpu, data)| {
+                    // SAFETY: `data` points to `bytes` of mapped upload memory owned by `l`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
+                    }
+                    gpu
+                })
             } else {
-                if bound_kind != 1 {
+                None
+            };
+            let has_scratch = scratch.is_some();
+            if let Some(items_gpu) = scratch {
+                self.positions.bind(l);
+                l.mark_gpu_work();
+                let mut mega_batches = 0u64;
+                let mut mega_items = 0u64;
+                for b in batches.iter() {
+                    if !is_mega_batch(b, true) {
+                        continue;
+                    }
+                    let table_va = items_gpu + (b.item_start * std::mem::size_of::<PositionItem>()) as u64;
+                    // SAFETY: open list; `items_gpu`, `src_base`, and `dst_base` live through execution.
+                    unsafe {
+                        let c = [b.item_count, 0u32, 0u32, 0u32];
+                        l.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, table_va);
+                        l.list.SetComputeRootShaderResourceView(2, b.key.0);
+                        l.list.SetComputeRootUnorderedAccessView(3, b.key.1);
+                        l.list.Dispatch(b.total_groups, 1, 1);
+                    }
+                    mega_batches += 1;
+                    mega_items += u64::from(b.item_count);
+                }
+                if mega_batches > 0 {
+                    MEGA_BATCHES[KIND_POSITIONS].fetch_add(mega_batches, Ordering::Relaxed);
+                    MEGA_ITEMS[KIND_POSITIONS].fetch_add(mega_items, Ordering::Relaxed);
+                }
+            }
+            let mut single_bound = false;
+            for b in batches.iter() {
+                if is_mega_batch(b, has_scratch) {
+                    continue;
+                }
+                if !single_bound {
                     single.bind(l);
-                    bound_kind = 1;
+                    l.mark_gpu_work();
+                    single_bound = true;
                 }
                 for item in &items[b.item_start..b.item_start + b.item_count as usize] {
-                    l.mark_gpu_work();
                     // SAFETY: open list; caller keeps source and destination buffers alive.
                     unsafe {
                         let c = [item.vertices, item.stride, item.src_bias, item.sanitize];
@@ -536,7 +576,7 @@ impl Megakernels {
                     }
                 }
             }
-        }
+        });
     }
 
     /// Dispatches all `specs` using `TRIANGLES_MEGA` for multi-item `(vb, ib, tf, uav)` groups
@@ -545,72 +585,111 @@ impl Megakernels {
         if specs.is_empty() {
             return;
         }
-        let (items, batches) = plan_triangle_batches(specs);
-        let any_multi = batches.iter().any(|b| b.item_count >= 2);
-        let scratch = if any_multi {
-            let bytes = (items.len() * std::mem::size_of::<TriangleItem>()) as u64;
-            l.scratch(bytes).map(|(gpu, data)| {
-                // SAFETY: `data` points to `bytes` of mapped upload memory owned by `l`.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
-                }
-                gpu
-            })
-        } else {
-            None
-        };
-        let mut bound_kind: u8 = 0;
-        let mut last_vb = u64::MAX;
-        let mut last_ib = u64::MAX;
-        let mut last_tf = u64::MAX;
-        let mut last_uav = u64::MAX;
-        for b in batches {
-            if b.item_count >= 2
-                && let Some(items_gpu) = scratch
-            {
-                if bound_kind != 2 {
-                    self.triangles.bind(l);
-                    bound_kind = 2;
-                    last_vb = u64::MAX;
-                    last_ib = u64::MAX;
-                    last_tf = u64::MAX;
-                    last_uav = u64::MAX;
-                }
-                l.mark_gpu_work();
-                let table_va = items_gpu + (b.item_start * std::mem::size_of::<TriangleItem>()) as u64;
-                // SAFETY: open list; all input buffers and positions pool live through execution.
-                unsafe {
-                    let c = [b.item_count, 0u32, 0u32, 0u32];
-                    l.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, table_va);
-                    if b.key.0 != last_vb {
-                        l.list.SetComputeRootShaderResourceView(2, b.key.0);
-                        last_vb = b.key.0;
+        if specs.len() == 1 {
+            let s = specs[0];
+            let item = s.item;
+            let groups = item.triangles.div_ceil(64).clamp(1, MAX_TRI_GROUPS_PER_ITEM);
+            let constants = [
+                item.triangles,
+                item.first,
+                item.geometry,
+                item.geometries,
+                item.format,
+                item.stride,
+                item.vertices,
+                item.vbias,
+                item.index_size,
+                item.ibias,
+                item.transform,
+                item.tbias,
+                groups * 64,
+                0,
+                0,
+                0,
+            ];
+            let uav = s.uav_base + u64::from(item.uav_offset);
+            single.bind(l);
+            l.mark_gpu_work();
+            // SAFETY: open list; all input buffers and positions pool live through execution.
+            unsafe {
+                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                l.list.SetComputeRootShaderResourceView(1, s.vb_base);
+                l.list.SetComputeRootShaderResourceView(2, s.ib_base);
+                l.list.SetComputeRootShaderResourceView(3, s.tf_base);
+                l.list.SetComputeRootUnorderedAccessView(4, uav);
+                l.list.Dispatch(groups, 1, 1);
+            }
+            return;
+        }
+        MEGA_SCRATCH.with_borrow_mut(|sc| {
+            let MegaScratch { order, tri_items: items, batches4: batches, .. } = sc;
+            plan_triangle_into(specs, order, items, batches);
+            let any_multi = batches.iter().any(|b| b.item_count >= 2);
+            let scratch = if any_multi {
+                let bytes = (items.len() * std::mem::size_of::<TriangleItem>()) as u64;
+                l.scratch(bytes).map(|(gpu, data)| {
+                    // SAFETY: `data` points to `bytes` of mapped upload memory owned by `l`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(items.as_ptr().cast::<u8>(), data, bytes as usize);
                     }
-                    if b.key.1 != last_ib {
-                        l.list.SetComputeRootShaderResourceView(3, b.key.1);
-                        last_ib = b.key.1;
-                    }
-                    if b.key.2 != last_tf {
-                        l.list.SetComputeRootShaderResourceView(4, b.key.2);
-                        last_tf = b.key.2;
-                    }
-                    if b.key.3 != last_uav {
-                        l.list.SetComputeRootUnorderedAccessView(5, b.key.3);
-                        last_uav = b.key.3;
-                    }
-                    l.list.Dispatch(b.total_groups, 1, 1);
-                }
-                MEGA_BATCHES[KIND_TRIANGLES].fetch_add(1, Ordering::Relaxed);
-                MEGA_ITEMS[KIND_TRIANGLES].fetch_add(u64::from(b.item_count), Ordering::Relaxed);
+                    gpu
+                })
             } else {
-                if bound_kind != 1 {
+                None
+            };
+            let has_scratch = scratch.is_some();
+            if let Some(items_gpu) = scratch {
+                self.triangles.bind(l);
+                l.mark_gpu_work();
+                let (mut last_vb, mut last_ib, mut last_tf, mut last_uav) = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+                let mut mega_batches = 0u64;
+                let mut mega_items = 0u64;
+                for b in batches.iter() {
+                    if !is_mega_batch(b, true) {
+                        continue;
+                    }
+                    let table_va = items_gpu + (b.item_start * std::mem::size_of::<TriangleItem>()) as u64;
+                    // SAFETY: open list; all input buffers and positions pool live through execution.
+                    unsafe {
+                        let c = [b.item_count, 0u32, 0u32, 0u32];
+                        l.list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                        l.list.SetComputeRootShaderResourceView(1, table_va);
+                        if b.key.0 != last_vb {
+                            l.list.SetComputeRootShaderResourceView(2, b.key.0);
+                            last_vb = b.key.0;
+                        }
+                        if b.key.1 != last_ib {
+                            l.list.SetComputeRootShaderResourceView(3, b.key.1);
+                            last_ib = b.key.1;
+                        }
+                        if b.key.2 != last_tf {
+                            l.list.SetComputeRootShaderResourceView(4, b.key.2);
+                            last_tf = b.key.2;
+                        }
+                        if b.key.3 != last_uav {
+                            l.list.SetComputeRootUnorderedAccessView(5, b.key.3);
+                            last_uav = b.key.3;
+                        }
+                        l.list.Dispatch(b.total_groups, 1, 1);
+                    }
+                    mega_batches += 1;
+                    mega_items += u64::from(b.item_count);
+                }
+                if mega_batches > 0 {
+                    MEGA_BATCHES[KIND_TRIANGLES].fetch_add(mega_batches, Ordering::Relaxed);
+                    MEGA_ITEMS[KIND_TRIANGLES].fetch_add(mega_items, Ordering::Relaxed);
+                }
+            }
+            let mut single_bound = false;
+            let (mut last_vb, mut last_ib, mut last_tf, mut last_uav) = (u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+            for b in batches.iter() {
+                if is_mega_batch(b, has_scratch) {
+                    continue;
+                }
+                if !single_bound {
                     single.bind(l);
-                    bound_kind = 1;
-                    last_vb = u64::MAX;
-                    last_ib = u64::MAX;
-                    last_tf = u64::MAX;
-                    last_uav = u64::MAX;
+                    l.mark_gpu_work();
+                    single_bound = true;
                 }
                 for item in &items[b.item_start..b.item_start + b.item_count as usize] {
                     let groups = item.group_end - item.group_start;
@@ -656,7 +735,7 @@ impl Megakernels {
                     }
                 }
             }
-        }
+        });
     }
 }
 
@@ -1151,6 +1230,44 @@ mod tests {
         assert_eq!(t_batches[0].total_groups, 4);
         assert_eq!((t_items[0].group_start, t_items[0].group_end, t_items[0].threads), (0, 1, 64));
         assert_eq!((t_items[1].group_start, t_items[1].group_end, t_items[1].threads), (1, 4, 192));
+    }
+
+    #[test]
+    fn plan_into_skips_sort_when_sorted_matches_unsorted_and_separates_passes() {
+        // Interleaved multi-item (0x1000, 0x3000) and singleton (0x2000, 0x4000) keys.
+        let sorted = [
+            DecodeSpec { src_base: 0x1000, dst_base: 0x9000, triangles: 64, mode: 1, src_bias: 0, limit: 0, dst_offset: 0 },
+            DecodeSpec { src_base: 0x1000, dst_base: 0x9000, triangles: 128, mode: 1, src_bias: 16, limit: 0, dst_offset: 256 },
+            DecodeSpec { src_base: 0x2000, dst_base: 0x9000, triangles: 64, mode: 1, src_bias: 0, limit: 0, dst_offset: 512 },
+            DecodeSpec { src_base: 0x3000, dst_base: 0x9000, triangles: 64, mode: 1, src_bias: 0, limit: 0, dst_offset: 768 },
+            DecodeSpec { src_base: 0x3000, dst_base: 0x9000, triangles: 64, mode: 1, src_bias: 32, limit: 0, dst_offset: 1024 },
+            DecodeSpec { src_base: 0x4000, dst_base: 0x9000, triangles: 64, mode: 1, src_bias: 0, limit: 0, dst_offset: 1280 },
+        ];
+        let unsorted = [sorted[3], sorted[2], sorted[5], sorted[1], sorted[4], sorted[0]];
+        let (mut order, mut items_s, mut batches_s) = (Vec::new(), Vec::new(), Vec::new());
+        plan_decode_into(&sorted, &mut order, &mut items_s, &mut batches_s);
+        assert!(order.is_empty(), "sorted input must not allocate or populate order scratch");
+        let (mut items_u, mut batches_u) = (Vec::new(), Vec::new());
+        plan_decode_into(&unsorted, &mut order, &mut items_u, &mut batches_u);
+        assert_eq!(order.len(), unsorted.len());
+        assert_eq!(batches_s, batches_u);
+        assert_eq!(items_s.len(), items_u.len());
+
+        // Reusing scratch clears prior contents and retains capacity.
+        let cap_before = items_u.capacity();
+        plan_decode_into(&sorted[..2], &mut order, &mut items_u, &mut batches_u);
+        assert_eq!(batches_u.len(), 1);
+        assert_eq!(items_u.len(), 2);
+        assert_eq!(items_u.capacity(), cap_before);
+
+        // 2-pass dispatch emits all multi-item batches first, then all singletons (2 total kinds,
+        // or 1 kind when scratch is unavailable), covering every batch exactly once.
+        let mega: Vec<u64> = batches_s.iter().filter(|b| is_mega_batch(b, true)).map(|b| b.key.0).collect();
+        let single: Vec<u64> = batches_s.iter().filter(|b| !is_mega_batch(b, true)).map(|b| b.key.0).collect();
+        assert_eq!(mega, vec![0x1000, 0x3000]);
+        assert_eq!(single, vec![0x2000, 0x4000]);
+        assert_eq!(batches_s.iter().filter(|b| is_mega_batch(b, false)).count(), 0);
+        assert_eq!(batches_s.iter().filter(|b| !is_mega_batch(b, false)).count(), batches_s.len());
     }
 
     #[test]
