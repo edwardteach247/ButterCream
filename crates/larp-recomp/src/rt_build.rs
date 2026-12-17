@@ -86,7 +86,6 @@ const JUMP_TABLE_1021: [i32; 11] = [
 
 // Callee RVAs (retail 1.0.2.1).
 const FN_0003_7930: usize = 0x0003_7930;
-const FN_0007_51B0: usize = 0x0007_51B0;
 const FN_0007_5420: usize = 0x0007_5420;
 const FN_0261_DDC0: usize = 0x0261_DDC0;
 const FN_0326_0D50: usize = 0x0326_0D50;
@@ -96,11 +95,9 @@ const FN_04E3_E340: usize = 0x04E3_E340;
 const FN_04E6_CF90: usize = 0x04E6_CF90;
 const FN_04E8_F430: usize = 0x04E8_F430;
 const FN_04E9_29D0: usize = 0x04E9_29D0;
-const FN_04EE_2B60: usize = 0x04EE_2B60;
 const FN_04FA_7A70: usize = 0x04FA_7A70;
 const FN_04FA_7A90: usize = 0x04FA_7A90;
 const FN_052A_0A00: usize = 0x052A_0A00;
-const FN_055B_B360: usize = 0x055B_B360;
 const FN_055D_B994: usize = 0x055D_B994;
 
 // Data / constant RVAs (retail 1.0.2.1).
@@ -159,9 +156,6 @@ const RVA_856_268A: usize = 0x0856_268A;
 const RVA_856_268C: usize = 0x0856_268C;
 const RVA_8D7_A9D0: usize = 0x08D7_A9D0;
 const RVA_999_EF14: usize = 0x0999_EF14;
-
-const SWISS_GROUP_BYTES: usize = 0x790;
-const SWISS_ENTRY_BYTES: usize = 0x78;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -307,14 +301,6 @@ pub unsafe fn install(blake3_hex: &str, base: usize) -> bool {
 struct Align16([u32; 8]);
 
 #[repr(C)]
-struct SwissOut {
-    groups: *mut u8,
-    total_slots: u32,
-    slot: u32,
-    inserted: u8,
-    _pad: [u8; 7],
-}
-
 #[derive(Clone, Copy)]
 struct MemoEntry {
     groups: usize,
@@ -336,8 +322,25 @@ struct BuildBScratch {
     blas_c: Vec<u8>,
 }
 
+impl BuildBScratch {
+    const fn new() -> Self {
+        Self {
+            memo: Vec::new(),
+            l2_a: Vec::new(),
+            l2_b: Vec::new(),
+            l2_c: Vec::new(),
+            rehyd_a: Vec::new(),
+            rehyd_b: Vec::new(),
+            rehyd_c: Vec::new(),
+            blas_a: Vec::new(),
+            blas_b: Vec::new(),
+            blas_c: Vec::new(),
+        }
+    }
+}
+
 thread_local! {
-    static SCRATCH: RefCell<BuildBScratch> = RefCell::new(BuildBScratch::default());
+    static SCRATCH: RefCell<BuildBScratch> = const { RefCell::new(BuildBScratch::new()) };
 }
 
 #[derive(Clone, Copy)]
@@ -373,7 +376,7 @@ impl PsoTable {
 }
 
 /// Exact mapping of the Loop 1 jump table (`0x146756AF4`, `kind` `0..=10`).
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn select_loop1_pso_offset(
     kind: u32,
@@ -435,7 +438,7 @@ enum Loop3Emit {
 }
 
 /// Exact decision logic of Loop 3 (`0x1432619BC..0x143261A90`).
-#[inline]
+#[inline(always)]
 fn classify_loop3_item(r8d: u32, p18: usize, p20: usize, p28: usize, w40: u32) -> Loop3Emit {
     if (r8d & (1 << 9)) != 0 && p18 != 0 && p20 != 0 && (w40 & 0x4000) == 0 {
         return Loop3Emit::Rehydrate(p18, p20, p28);
@@ -459,7 +462,7 @@ fn classify_loop3_item(r8d: u32, p18: usize, p20: usize, p28: usize, w40: u32) -
 }
 
 /// Exact bit-packing of Loop 5 (`0x143261ED4..0x143261F30`).
-#[inline]
+#[inline(always)]
 fn pack_loop5_args(v3c: u32, w: u32, w28: u32, w38: u32, w40: u32) -> (u32, u32, u32, u32, u32) {
     let lo = v3c & 0xFFFF;
     let hi = v3c >> 16;
@@ -470,6 +473,7 @@ fn pack_loop5_args(v3c: u32, w: u32, w28: u32, w38: u32, w40: u32) -> (u32, u32,
     (edx, r8d, w40, a5, gx)
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn elide_pso(last: &mut usize, next: usize) -> bool {
     if next != 0 && *last == next {
@@ -498,19 +502,8 @@ unsafe fn swiss_table_ptr(base: usize, tidx: usize, flag: u8) -> *mut u8 {
 unsafe fn swiss_lookup(base: usize, tidx: usize, flag: u8, item: *const u8) -> (*mut u8, *mut u8) {
     unsafe {
         let table = swiss_table_ptr(base, tidx, flag);
-        let mut out = SwissOut { groups: std::ptr::null_mut(), total_slots: 0, slot: 0, inserted: 0, _pad: [0; 7] };
-        let f: unsafe extern "win64" fn(*mut u8, *mut SwissOut, *const u64) -> *mut u8 =
-            std::mem::transmute(base + if flag == 1 { FN_04EE_2B60 } else { FN_055B_B360 });
-        if flag == 1 {
-            let key = *(item as *const u64);
-            f(table, &mut out, &key);
-        } else {
-            f(table, &mut out, item as *const u64);
-        }
-        let lane = (out.slot & 0xF) as usize;
-        let grp = (out.slot >> 4) as usize;
-        let val = out.groups.add(grp * SWISS_GROUP_BYTES + lane * SWISS_ENTRY_BYTES + 0x18);
-        (out.groups, val)
+        let key = *(item as *const u64);
+        crate::lookup::rt_swisstable_find_or_insert_direct(base, table, flag == 1, key)
     }
 }
 
@@ -554,7 +547,6 @@ unsafe fn build_b_impl(
     unsafe {
         let call_marker_begin: unsafe extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_04FA_7A70);
         let call_marker_end: unsafe extern "win64" fn(*mut u8) = std::mem::transmute(base + FN_04FA_7A90);
-        let call_0007_51b0: unsafe extern "win64" fn() -> u32 = std::mem::transmute(base + FN_0007_51B0);
         let call_0007_5420: unsafe extern "win64" fn() -> usize = std::mem::transmute(base + FN_0007_5420);
         let call_04e3_e340: unsafe extern "win64" fn(u32) -> u8 = std::mem::transmute(base + FN_04E3_E340);
         let call_04e6_cf90: unsafe extern "win64" fn(*const u8) -> u32 = std::mem::transmute(base + FN_04E6_CF90);
@@ -605,7 +597,8 @@ unsafe fn build_b_impl(
         let rdi_dc78 = *((base + RVA_840_DC78) as *const usize);
         if rdi_dc78 != 0 {
             let stride: usize = if *((base + RVA_842_07D8) as *const u8) != 0 { 0x10000 } else { 0x6000 };
-            let fi = call_0007_51b0() as usize;
+            // Retail `0x1400751B0` is `movzx eax, byte ptr [base + 0x0840_D8E1]; inc eax; ret`.
+            let fi = usize::from(*((base + RVA_FLAG_D8E1) as *const u8)) + 1;
             let slot_f0 = u32::from(*((base + RVA_840_63C6) as *const u16));
             vtbl_fn::<VtF0>(ctx, 0xF0)(ctx, slot_f0, rdi_dc78, fi.wrapping_mul(stride), 0x40);
         }
@@ -650,7 +643,6 @@ unsafe fn build_b_impl(
             scratch.memo.clear();
             scratch.memo.reserve(count1);
             let mut pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
-            let mut last_pso = 0usize;
             let mut prefix_sum = 0u32;
 
             for i in 0..count1 {
@@ -670,7 +662,7 @@ unsafe fn build_b_impl(
                 let word0 = *(r12 as *const u32);
                 let count44 = *(r12.add(0x44) as *const u32);
                 let kind0 = word0 & 0xF;
-                let r14d = count44 / if kind0 == 0xA { 3 } else { 1 };
+                let r14d = if kind0 == 0xA { count44 / 3 } else { count44 };
 
                 let (flag_a, flag_b, ran_slow) = if kind0.wrapping_sub(1) < 2 {
                     let mut found = 0u8;
@@ -757,30 +749,33 @@ unsafe fn build_b_impl(
                 };
 
                 if ran_slow {
-                    last_pso = 0;
                     pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
                 }
 
-                let mode_eax = call_0007_51b0();
+                // Retail `0x1400751B0` returns `u32::from([base + 0x0840_D8E1]) + 1`, so
+                // `mode_eax >= 2` holds iff `d8e1 != 0`.
+                let d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
                 let kind = (*(r12 as *const u32)) & 0xF;
                 let p58_now = *(r12.add(0x58) as *const *const u8);
                 let has_p8 = *(p58_now.add(8) as *const usize) != 0;
                 let w38 = *(p58_now.add(0x38) as *const u32);
                 let d10 = *(p58_now.add(0x10) as *const i32);
-                let d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
                 let pso_off = select_loop1_pso_offset(kind, word0, flag_a, flag_b, d8e1, has_p8, w38, d10);
                 let pso = pso_tbl.lookup(pso_off, 5);
-                if !elide_pso(&mut last_pso, pso) {
+                // Both `0x1461ed2c0+0x60` and `0x1461ecfc0+0x60` target `0x145161cf0`, which
+                // immediately returns when `*(*(ctx + 8) + 0x10) == pso`. Checking the live
+                // slot avoids a stale local `last_pso` if `vtbl+0x160` rolls a command list.
+                let cur_pso = *(*(ctx.add(8) as *const *const usize)).add(2);
+                if cur_pso != pso {
                     vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
                 }
 
                 let groups_x = r14d.wrapping_add(0x1F) >> 5;
-                let dil = u32::from(mode_eax >= 2);
+                let dil = u32::from(d8e1);
                 let kind_now = (*(r12 as *const u32)) & 0xF;
                 let r9d = dil + 2 * u32::from(kind_now == 1);
-                let cur58 = *(r12.add(0x58) as *const *const u8);
                 let cur28 = *(r12.add(0x28) as *const *const u8);
-                let a5_u32 = *(cur58.add(0x30) as *const u32);
+                let a5_u32 = *(p58_now.add(0x30) as *const u32);
                 let r8d = *(cur28.add(0x18) as *const u32) & 0x7FFF_FFFF;
                 vtbl_fn::<Vt70>(ctx, 0x70)(ctx, prefix_sum, r8d, r9d, a5_u32);
                 vtbl_fn::<Vt160>(ctx, 0x160)(ctx, groups_x, 1, 1);
@@ -875,10 +870,12 @@ unsafe fn build_b_impl(
             scratch.rehyd_a.reserve(count3);
             scratch.rehyd_b.reserve(count3);
             scratch.rehyd_c.reserve(count3);
-            scratch.blas_a.resize(count3 + 2, 0);
-            scratch.blas_b.resize(count3 + 2, 0);
-            scratch.blas_c.resize(count3 + 2, 0);
-            let mut blas_cnt = 0u32;
+            scratch.blas_a.clear();
+            scratch.blas_b.clear();
+            scratch.blas_c.clear();
+            scratch.blas_a.reserve(count3 + 2);
+            scratch.blas_b.reserve(count3 + 2);
+            scratch.blas_c.reserve(count3 + 2);
 
             for i in 0..count3 {
                 let items3 = *((base + RVA_ITEMS_6350) as *const *const u8);
@@ -926,24 +923,26 @@ unsafe fn build_b_impl(
                         *(val.add(0x40) as *mut u32) = w40 | 0x4000;
                     }
                     Loop3Emit::Blas(a, b, c) => {
-                        let dst = blas_cnt as usize;
-                        scratch.blas_a[dst] = a;
-                        scratch.blas_b[dst] = b;
-                        scratch.blas_c[dst] = c;
-                        blas_cnt += 1;
+                        scratch.blas_a.push(a);
+                        scratch.blas_b.push(b);
+                        scratch.blas_c.push(c);
                         *(val.add(0x40) as *mut u32) = w40 | 0x4000;
                     }
                 }
             }
 
-            let call_boot_append: unsafe extern "win64" fn(*mut usize, *mut usize, *mut u8, *mut u32) =
-                std::mem::transmute(base + FN_0326_0D50);
-            call_boot_append(
-                scratch.blas_a.as_mut_ptr(),
-                scratch.blas_b.as_mut_ptr(),
-                scratch.blas_c.as_mut_ptr(),
-                &mut blas_cnt,
-            );
+            let mut blas_cnt = scratch.blas_a.len() as u32;
+            // Retail `0x143260D50` exits immediately when `[base + 0x0840_D8E4] != 0`.
+            if *((base + RVA_FLAG_D8E4) as *const u8) == 0 {
+                let call_boot_append: unsafe extern "win64" fn(*mut usize, *mut usize, *mut u8, *mut u32) =
+                    std::mem::transmute(base + FN_0326_0D50);
+                call_boot_append(
+                    scratch.blas_a.as_mut_ptr(),
+                    scratch.blas_b.as_mut_ptr(),
+                    scratch.blas_c.as_mut_ptr(),
+                    &mut blas_cnt,
+                );
+            }
             let t0 = call_0007_5420();
             emit_stage(STAGE_RT_2E0_BLAS);
             vtbl_fn::<Vt2E0>(ctx, 0x2E0)(
