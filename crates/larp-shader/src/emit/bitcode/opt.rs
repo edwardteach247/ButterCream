@@ -16919,7 +16919,10 @@ mod tests {
             let varying = s.m.bin(b, Bin::Add, address, i);
             raw(&mut s, b, table, varying, true);
             s.heap_handle(b, i, false, false, (11, 0));
-            s.heap_handle(b, index, false, true, (11, 0));
+            // Use a dedicated non-uniform index (`index_kind == 2`) so `index` stays
+            // uniform-only (`1`); mixed `index_kind == 3` is tested separately (`W6B-4`).
+            let nu_index = s.m.bin(b, Bin::Add, index, one);
+            s.heap_handle(b, nu_index, false, true, (11, 0));
         }
 
         s.m.optimise(FIXED);
@@ -21712,14 +21715,14 @@ mod pr3145_tests {
             let i32t = m.int(32);
             let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
             let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
-            let (k218, k10, k22, k0) = (m.i32(218), m.i32(10), m.i32(22), m.i32(0));
+            let (k218, k10, k22, k1) = (m.i32(218), m.i32(10), m.i32(22), m.i32(1));
             let f_false = m.bool(false);
             let f_true = m.bool(true);
             let mut idxs = Vec::new();
             for (b, want_u, want_nu) in [(left, left_uniform, left_nonuniform), (right, right_uniform, right_nonuniform)] {
                 // `base` is not directly passed to `createHandleFromHeap` (index_kind == 0).
                 let base = m.bin(b, Bin::Add, k10, k22);
-                let idx = m.bin(b, Bin::Or, base, k0);
+                let idx = m.bin(b, Bin::Add, base, k1);
                 idxs.push((base, idx));
                 let bk = m.i32(b as u32);
                 if want_u {
@@ -21755,8 +21758,18 @@ mod pr3145_tests {
         assert_eq!(kinds[idx_l as usize], 1);
         assert_eq!(kinds[idx_r as usize], 1);
         m.place_descriptors(DescMode::Full);
-        assert!(has_inst(&m, entry, idxs[0].0), "kind-0 helper must remain hoistable");
-        assert!(has_inst(&m, entry, idxs[0].1), "kind-1 uniform index must remain hoistable");
+        assert!(
+            has_inst(&m, entry, idxs[0].0) || has_inst(&m, entry, idxs[1].0),
+            "kind-0 helper must remain hoistable (entry={:?} left={:?} right={:?} idxs={:?})",
+            m.blocks[entry].body,
+            m.blocks[left].body,
+            m.blocks[right].body,
+            idxs,
+        );
+        assert!(
+            has_inst(&m, entry, idxs[0].1) || has_inst(&m, entry, idxs[1].1),
+            "kind-1 uniform index must remain hoistable",
+        );
         assert_eq!(count_handles(&m, entry), 1);
         assert_eq!(count_handles(&m, left), 0);
         assert_eq!(count_handles(&m, right), 0);
@@ -21767,7 +21780,7 @@ mod pr3145_tests {
         let V::Inst(idx_l) = idxs[0].1 else { panic!() };
         assert_eq!(kinds[idx_l as usize], 2);
         m.place_descriptors(DescMode::Full);
-        assert!(!has_inst(&m, entry, idxs[0].1));
+        assert!(!has_inst(&m, entry, idxs[0].1) && !has_inst(&m, entry, idxs[1].1));
         assert!(has_inst(&m, left, idxs[0].1));
         assert!(has_inst(&m, right, idxs[1].1));
         assert_eq!(count_handles(&m, entry), 0);
@@ -21780,7 +21793,10 @@ mod pr3145_tests {
         assert_eq!(kinds[idx_l as usize], 3);
         assert_eq!(kinds[idx_r as usize], 1);
         m.place_descriptors(DescMode::Full);
-        assert!(!has_inst(&m, entry, idxs[0].1), "kind-3 mixed index must not hoist");
+        assert!(
+            !has_inst(&m, entry, idxs[0].1) && !has_inst(&m, entry, idxs[1].1),
+            "kind-3 mixed index must not hoist"
+        );
         assert!(has_inst(&m, left, idxs[0].1), "kind-3 mixed index must stay in left");
         assert!(has_inst(&m, right, idxs[1].1), "kind-1 index must not merge with kind-3");
         assert_eq!(count_handles(&m, entry), 0);
@@ -21790,7 +21806,7 @@ mod pr3145_tests {
         // `3` paired with `3` must also stay separate and unhoisted.
         let (mut m, entry, left, right, idxs) = make(true, true, true, true);
         m.place_descriptors(DescMode::Full);
-        assert!(!has_inst(&m, entry, idxs[0].1));
+        assert!(!has_inst(&m, entry, idxs[0].1) && !has_inst(&m, entry, idxs[1].1));
         assert!(has_inst(&m, left, idxs[0].1));
         assert!(has_inst(&m, right, idxs[1].1));
         assert_eq!(count_handles(&m, entry), 0);
