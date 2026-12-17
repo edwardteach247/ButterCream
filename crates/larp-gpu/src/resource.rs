@@ -3366,13 +3366,24 @@ fn host_texture(
         }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
         let t0 = crate::hitch::enabled().then(std::time::Instant::now);
+        // W10C-1 (`LARP_ASYNC_RESIDENT`, default ON on native Windows): create
+        // committed read-only default-heap textures (`(flags & 0x7) == 0`) with
+        // `CREATE_NOT_RESIDENT` + `EnqueueMakeResident`, failing closed to
+        // synchronous resident creation if unsupported or refused.
+        let async_flag = if (d.flags & 0x7) == 0
+            && crate::residency::async_texture_eligible(heap.Type, commit_desc1.Flags.0 as u32)
+        {
+            crate::residency::async_texture_heap_flag(&host.device)
+        } else {
+            D3D12_HEAP_FLAG_NONE
+        };
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
-        let made = unsafe {
+        let mut made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                async_flag,
                 &commit_desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -3381,6 +3392,28 @@ fn host_texture(
                 &mut texture,
             )
         };
+        if async_flag != D3D12_HEAP_FLAG_NONE {
+            let queued = made.is_ok()
+                && texture
+                    .as_ref()
+                    .is_some_and(|t| crate::residency::enqueue_texture(&host.device, t));
+            if !queued {
+                texture = None;
+                // SAFETY: synchronous resident fallback when async residency is refused.
+                made = unsafe {
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &commit_desc1,
+                        D3D12_BARRIER_LAYOUT(state as i32),
+                        commit_clear.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                        None::<&ID3D12ProtectedResourceSession>,
+                        (!formats.is_empty()).then_some(formats.as_slice()),
+                        &mut texture,
+                    )
+                };
+            }
+        }
         if let Some(t0) = t0 {
             let us = t0.elapsed().as_micros() as u64;
             crate::hitch::record_extra(crate::hitch::Extra::CreateTex, us, d.width);

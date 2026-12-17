@@ -9,15 +9,17 @@
 //!
 //! On by default; `LARP_RESIDENCY_PRIORITY=0` (or off/false/no) disables it.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FENCE_FLAG_NONE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAGS, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_RESIDENCY_FLAG_NONE, D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH,
-    D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12Device, ID3D12Device1,
-    ID3D12Device3, ID3D12Fence, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_MINIMUM, ID3D12CommandQueue,
+    ID3D12Device, ID3D12Device1, ID3D12Device3, ID3D12Fence, ID3D12Heap, ID3D12Pageable,
+    ID3D12Resource,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -179,6 +181,281 @@ pub(crate) fn create_resident_heap(
     Ok(h)
 }
 
+// ----- Asynchronous residency for committed read-only textures (W10C-1) -----
+//
+// Ported from larp-amd 4.7.3 `paging.rs` (iPixzl/larp `a0267cf`,
+// `L5-thanos-doomsday` `8f378041`, `L6-extrasousacy` `da2b12ed`, GPL-3.0-or-later).
+// Committed read-only default-heap textures (`(flags & 0x7) == 0`) are created
+// with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` on native Windows and queued onto
+// `ID3D12Device3::EnqueueMakeResident` with one dedicated fence per in-flight
+// enqueue (the paging queue need not signal fences in order). `gate_queue`
+// inserts a GPU `ID3D12CommandQueue::Wait` once per queue before submission.
+// Default ON; `LARP_ASYNC_RESIDENT=0` (or off/false/no) disables.
+
+struct PagingFence {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+/// Retains the COM resource until its paging fence signals so concurrent
+/// title-side destruction cannot race with an in-flight `EnqueueMakeResident`.
+struct PendingTexture {
+    resource: ID3D12Resource,
+    fence: ID3D12Fence,
+    value: u64,
+    waited: Vec<usize>,
+}
+
+struct AsyncPaging {
+    free: Vec<PagingFence>,
+    pending: Vec<PendingTexture>,
+}
+
+// SAFETY: D3D12 resources and fences are free-threaded.
+unsafe impl Send for AsyncPaging {}
+
+struct AsyncDevice(Option<ID3D12Device3>);
+// SAFETY: `ID3D12Device3` is free-threaded.
+unsafe impl Send for AsyncDevice {}
+// SAFETY: `ID3D12Device3` is free-threaded.
+unsafe impl Sync for AsyncDevice {}
+
+static ASYNC_DEVICE: OnceLock<AsyncDevice> = OnceLock::new();
+static ASYNC_PAGING: Mutex<AsyncPaging> = Mutex::new(AsyncPaging { free: Vec::new(), pending: Vec::new() });
+/// Length of `AsyncPaging::pending`: 0 lets [`gate_queue`] return without locking.
+static ASYNC_PENDING: AtomicU64 = AtomicU64::new(0);
+/// `[enqueued, refused, cpu_waits, queue_waits]`.
+static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn async_paging() -> std::sync::MutexGuard<'static, AsyncPaging> {
+    ASYNC_PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[inline]
+fn next_paging_value(prev: u64) -> Option<u64> {
+    prev.checked_add(1).filter(|&v| v != u64::MAX)
+}
+
+#[inline]
+fn can_recycle_fence(completed: u64, target: u64) -> bool {
+    completed >= target && completed != u64::MAX
+}
+
+#[inline]
+fn should_enable_async_resident(
+    env_on: bool,
+    on_wine: bool,
+    null_exec: bool,
+    enqueue_supported: bool,
+) -> bool {
+    env_on && !on_wine && !null_exec && enqueue_supported
+}
+
+fn async_resident_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("LARP_ASYNC_RESIDENT").ok();
+        let on = flag_on(asked.as_deref());
+        tracing::info!(
+            on,
+            "residency: async EnqueueMakeResident for committed read-only textures (LARP_ASYNC_RESIDENT)"
+        );
+        on
+    })
+}
+
+/// Strictly allows default-heap committed textures with no RT (`0x1`),
+/// depth-stencil (`0x2`), or UAV (`0x4`) resource flags.
+#[inline]
+pub(crate) fn async_texture_eligible(heap_type: D3D12_HEAP_TYPE, flags: u32) -> bool {
+    heap_type == D3D12_HEAP_TYPE_DEFAULT && (flags & 0x7) == 0
+}
+
+/// Returns `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT` when async texture residency is
+/// active on native Windows with `ID3D12Device3` (caller MUST pass the created
+/// texture to [`enqueue_texture`] before publishing it), else `D3D12_HEAP_FLAG_NONE`.
+pub(crate) fn async_texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
+    let paging = ASYNC_DEVICE.get_or_init(|| {
+        if crate::host::on_wine() || !async_resident_enabled() {
+            return AsyncDevice(None);
+        }
+        AsyncDevice(
+            device
+                .cast::<ID3D12Device3>()
+                .map_err(|err| {
+                    tracing::info!(
+                        %err,
+                        "residency: ID3D12Device3 unavailable; using synchronous committed texture residency"
+                    );
+                })
+                .ok(),
+        )
+    });
+    if should_enable_async_resident(
+        paging.0.is_some(),
+        crate::host::on_wine(),
+        crate::draw::is_null_exec(),
+        ENQUEUE_SUPPORTED.load(Ordering::Relaxed),
+    ) {
+        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
+}
+
+/// Hands `resource` (created with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`) to the
+/// paging queue. Returns `false` if rejected so the caller drops it and falls
+/// back to a synchronous resident `CreateCommittedResource3`.
+pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    if !ENQUEUE_SUPPORTED.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
+        return false;
+    };
+    let Some(AsyncDevice(Some(paging_device))) = ASYNC_DEVICE.get() else {
+        return false;
+    };
+    let mut retired = Vec::new();
+    let free = {
+        let mut p = async_paging();
+        if p.free.is_empty() && !p.pending.is_empty() {
+            prune_async(&mut p, &mut retired);
+        }
+        p.free.pop()
+    };
+    drop(retired);
+    let mut f = match free {
+        Some(f) => f,
+        // SAFETY: plain fence creation on live device.
+        None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => PagingFence { fence, value: 0 },
+            Err(_) => {
+                ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        },
+    };
+    let Some(value) = next_paging_value(f.value) else {
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        return false;
+    };
+    // SAFETY: live device3, pageable, and dedicated fence not shared with any
+    // other in-flight enqueue; caller has not published `resource` yet.
+    let asked = unsafe {
+        paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &[Some(pageable)], &f.fence, value)
+    };
+    let mut p = async_paging();
+    if let Err(e) = asked {
+        p.free.push(f);
+        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+        if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE {
+            ENQUEUE_SUPPORTED.store(false, Ordering::Relaxed);
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                error = %e,
+                "residency: EnqueueMakeResident refused; falling back to synchronous texture residency (said once)"
+            );
+        }
+        return false;
+    }
+    f.value = value;
+    p.pending.push(PendingTexture {
+        resource: resource.clone(),
+        fence: f.fence,
+        value,
+        waited: Vec::new(),
+    });
+    ASYNC_PENDING.store(p.pending.len() as u64, Ordering::Release);
+    ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+fn prune_async(p: &mut AsyncPaging, retired: &mut Vec<ID3D12Resource>) {
+    let mut i = 0;
+    while i < p.pending.len() {
+        // SAFETY: plain query (`u64::MAX` once the device is removed).
+        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
+        if completed >= p.pending[i].value {
+            let done = p.pending.swap_remove(i);
+            retired.push(done.resource);
+            if can_recycle_fence(completed, done.value) {
+                p.free.push(PagingFence { fence: done.fence, value: done.value });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    ASYNC_PENDING.store(p.pending.len() as u64, Ordering::Release);
+}
+
+/// Inserts a GPU `queue.Wait` for every still-pending async texture residency
+/// that `queue` has not already waited on. Single `Acquire` load when idle.
+#[inline]
+pub(crate) fn gate_queue(queue: &ID3D12CommandQueue) {
+    if ASYNC_PENDING.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    gate_queue_slow(queue);
+}
+
+#[cold]
+fn gate_queue_slow(queue: &ID3D12CommandQueue) {
+    let mut retired = Vec::new();
+    let mut fallback = Vec::new();
+    let key = queue.as_raw() as usize;
+    {
+        let mut p = async_paging();
+        prune_async(&mut p, &mut retired);
+        for e in &mut p.pending {
+            if e.waited.contains(&key) {
+                continue;
+            }
+            // SAFETY: live command queue and paging fence on the same device.
+            match unsafe { queue.Wait(&e.fence, e.value) } {
+                Ok(()) => {
+                    e.waited.push(key);
+                    ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    fallback.push((e.fence.clone(), e.value));
+                    ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(
+                            error = %err,
+                            "residency: queue.Wait failed for async texture residency; falling back to CPU wait (said once)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for (fence, value) in fallback {
+        wait_for_fence(&fence, value);
+    }
+    drop(retired);
+}
+
+fn wait_for_fence(fence: &ID3D12Fence, value: u64) {
+    // SAFETY: null event waits synchronously until `value` or device removal.
+    unsafe {
+        if fence.SetEventOnCompletion(value, HANDLE::default()).is_err() {
+            while fence.GetCompletedValue() < value {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// `[enqueued, refused, cpu_waits, queue_waits]` since startup.
+#[allow(dead_code)]
+pub(crate) fn async_counts() -> [u64; 4] {
+    ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
 fn flag_on(value: Option<&str>) -> bool {
     value.map(str::trim).is_none_or(|v| {
         v != "0"
@@ -332,5 +609,37 @@ mod tests {
         assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
         assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    #[test]
+    fn async_resident_eligibility_and_gates() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+            D3D12_HEAP_TYPE_UPLOAD,
+        };
+        assert!(super::async_texture_eligible(D3D12_HEAP_TYPE_DEFAULT, 0));
+        assert!(super::async_texture_eligible(D3D12_HEAP_TYPE_DEFAULT, 0x8));
+        for rw in [0x1, 0x2, 0x4, 0x1 | 0x4, 0x2 | 0x4, 0x7] {
+            assert!(!super::async_texture_eligible(D3D12_HEAP_TYPE_DEFAULT, rw), "{rw:#x}");
+        }
+        for heap in [D3D12_HEAP_TYPE_UPLOAD, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_CUSTOM] {
+            assert!(!super::async_texture_eligible(heap, 0), "{heap:?}");
+        }
+        assert!(super::should_enable_async_resident(flag_on(None), false, false, true));
+        assert!(super::should_enable_async_resident(flag_on(Some("1")), false, false, true));
+        assert!(!super::should_enable_async_resident(flag_on(Some("0")), false, false, true));
+        assert!(!super::should_enable_async_resident(flag_on(Some("off")), false, false, true));
+        assert!(!super::should_enable_async_resident(true, true, false, true));
+        assert!(!super::should_enable_async_resident(true, false, true, true));
+        assert!(!super::should_enable_async_resident(true, false, false, false));
+
+        assert_eq!(super::next_paging_value(0), Some(1));
+        assert_eq!(super::next_paging_value(u64::MAX - 2), Some(u64::MAX - 1));
+        assert_eq!(super::next_paging_value(u64::MAX - 1), None);
+        assert_eq!(super::next_paging_value(u64::MAX), None);
+        assert!(super::can_recycle_fence(1, 1));
+        assert!(super::can_recycle_fence(2, 1));
+        assert!(!super::can_recycle_fence(0, 1));
+        assert!(!super::can_recycle_fence(u64::MAX, 1));
     }
 }
