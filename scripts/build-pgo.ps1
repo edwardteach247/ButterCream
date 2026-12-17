@@ -58,7 +58,7 @@ try {
         Remove-Item -Path $merged -ErrorAction SilentlyContinue
 
         Write-Host '[build-pgo] Stage 1: building PGO-instrumented release binary (lto=false, cgu=16)...'
-        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-generate=$PgoDir", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static', '--cfg', 'larp_pgo_gen') + $remapFlags) -join $sep)
         & cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' -p larp -F larp-hle/pgo-generate
         if ($LASTEXITCODE -ne 0) { throw "Stage 1 build failed (exit $LASTEXITCODE)." }
 
@@ -109,19 +109,19 @@ try {
     }
 
     Write-Host "[build-pgo] Stage 2: building final Fat-LTO + LLVM PGO release binary using $merged..."
-    $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
+    $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', "profile-use=$merged", '-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)
     & cargo build --release -p larp
     if ($LASTEXITCODE -ne 0) { throw "Stage 2 PGO release build failed (exit $LASTEXITCODE)." }
 
     if ($AlsoBuildDiag -or $AlsoBuildDiagAndTracy) {
-        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)
         Write-Host '[build-pgo] Building Fat-LTO diag binary...'
         & cargo build --profile diag -p larp --features diagnostics
         if ($LASTEXITCODE -ne 0) { throw "diag build failed (exit $LASTEXITCODE)." }
     }
 
     if ($AlsoBuildDiagAndTracy) {
-        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3') + $remapFlags) -join $sep)
+        $env:CARGO_ENCODED_RUSTFLAGS = ((@('-C', 'target-cpu=x86-64-v3', '-C', 'target-feature=+crt-static') + $remapFlags) -join $sep)
         Write-Host '[build-pgo] Building Fat-LTO tracy binary...'
         & cargo build --profile tracy -p larp --features tracy
         if ($LASTEXITCODE -ne 0) { throw "tracy build failed (exit $LASTEXITCODE)." }
