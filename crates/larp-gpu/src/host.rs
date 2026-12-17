@@ -2106,6 +2106,31 @@ pub(crate) fn stream_copy_queue_on() -> bool {
 /// was put on the queue).
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Diagnostics counters for `COPY_FRAME` split-batch tier distribution and
+/// `Ahead` fallback attribution (logged once per second in [`copy_line`]).
+#[cfg(feature = "diagnostics")]
+static COPY_TIER_STATS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+#[cfg(feature = "diagnostics")]
+const CT_DISJOINT: usize = 0;
+#[cfg(feature = "diagnostics")]
+const CT_READER: usize = 1;
+#[cfg(feature = "diagnostics")]
+const CT_AHEAD: usize = 2;
+#[cfg(feature = "diagnostics")]
+const CT_UNFENCED_FB: usize = 3;
+#[cfg(feature = "diagnostics")]
+const CT_AHEAD_HEAP_SPANS: usize = 4;
+#[cfg(feature = "diagnostics")]
+const CT_AHEAD_HEAP_FEED: usize = 5;
+#[cfg(feature = "diagnostics")]
+const CT_AHEAD_PIECES: usize = 6;
+#[cfg(feature = "diagnostics")]
+const CT_RT_UNFENCED: usize = 7;
+#[cfg(feature = "diagnostics")]
+const CT_RT_FENCED: usize = 8;
+#[cfg(feature = "diagnostics")]
+const CT_TRAILING_SKIPPED: usize = 9;
+
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
@@ -2611,7 +2636,13 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let up_waits = UPLOAD_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && up_waits == [0, 0] {
+    #[cfg(feature = "diagnostics")]
+    let tiers = COPY_TIER_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    #[cfg(feature = "diagnostics")]
+    let any_tiers = tiers.iter().any(|&v| v > 0);
+    #[cfg(not(feature = "diagnostics"))]
+    let any_tiers = false;
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && up_waits == [0, 0] && !any_tiers {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -2651,6 +2682,24 @@ pub(crate) fn copy_line(frames: f64) {
         n(up_waits[0]),
         n(up_waits[1]),
     );
+    #[cfg(feature = "diagnostics")]
+    if any_tiers {
+        tracing::debug!(
+            "copy tiers per frame: disjoint {:.1}, reader {:.1}, ahead {:.1}, unfenced_fallbacks {:.1} \
+             (in_heap_spans {:.1}, heap_feed {:.1}, pieces_over {:.1}, rt_unfenced {:.1}, rt_fenced {:.1}, \
+             trailing_waits_skipped {:.1})",
+            n(tiers[CT_DISJOINT]),
+            n(tiers[CT_READER]),
+            n(tiers[CT_AHEAD]),
+            n(tiers[CT_UNFENCED_FB]),
+            n(tiers[CT_AHEAD_HEAP_SPANS]),
+            n(tiers[CT_AHEAD_HEAP_FEED]),
+            n(tiers[CT_AHEAD_PIECES]),
+            n(tiers[CT_RT_UNFENCED]),
+            n(tiers[CT_RT_FENCED]),
+            n(tiers[CT_TRAILING_SKIPPED]),
+        );
+    }
 }
 
 /// Pooled GPU `DEFAULT`/`UAV` staging buffer for `GELLHORN_VIDEO_STAGE`
@@ -10261,6 +10310,83 @@ fn plan_copy_batches(
     out
 }
 
+/// Returns `true` when `send_groups_rt` launched async `rt::buildq` work that
+/// is NOT yet covered by the host queue's final fence signal (forcing tracked
+/// shadows of this submission to fail closed via `note_unfenced_submitted`).
+/// Wait-only boundaries, boundaries followed by a full `buildq` wait on `queue`,
+/// and `COMPUTE` submissions sharing the unified `rt::buildq` queue remain exact-fenced.
+#[inline]
+fn rt_boundaries_leave_unwaited_launch(
+    launched_any: bool,
+    has_unwaited_on_queue: bool,
+    queue: usize,
+    shared_host_compute: bool,
+) -> bool {
+    if !launched_any || (shared_host_compute && queue == crate::queues::COMPUTE) {
+        return false;
+    }
+    has_unwaited_on_queue
+}
+
+/// Returns the highest `COPY_FRAME` fence `>= floor` among `batches` (ordered
+/// ascending by fence value) whose payload is needed by the current submission.
+fn required_copy_fence_for_batches<T>(
+    floor: u64,
+    batches: &[(u64, T)],
+    mut needed: impl FnMut(&T) -> bool,
+) -> u64 {
+    for (fence_val, payload) in batches.iter().rev() {
+        if *fence_val <= floor {
+            break;
+        }
+        if needed(payload) {
+            return *fence_val;
+        }
+    }
+    floor
+}
+
+/// Tracks trailing waited `COPY_FRAME` batches emitted during a single
+/// `Host::submit` so `behind_copies_up_to` can wait only on the highest prefix
+/// actually referenced by this submission while leaving `Host::copy_waited`
+/// behind any skipped trailing batch for subsequent submissions.
+struct CopyFenceTracker {
+    floor: u64,
+    trailing: Vec<(u64, Vec<std::sync::Arc<crate::shadow::Shadow>>)>,
+}
+
+impl CopyFenceTracker {
+    fn new(floor: u64) -> Self {
+        Self { floor, trailing: Vec::new() }
+    }
+
+    fn sync_floor(&mut self, current_queued: u64) {
+        let last = self.trailing.last().map_or(self.floor, |(f, _)| *f);
+        if current_queued > last {
+            self.floor = current_queued;
+            self.trailing.clear();
+        }
+    }
+
+    fn reset(&mut self, current_queued: u64) {
+        self.floor = self.floor.max(current_queued);
+        self.trailing.clear();
+    }
+
+    fn note_required(&mut self, fence_val: u64) {
+        if fence_val > self.floor {
+            self.floor = fence_val;
+            self.trailing.clear();
+        }
+    }
+
+    fn note_skippable(&mut self, fence_val: u64, shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>) {
+        if fence_val > self.floor {
+            self.trailing.push((fence_val, shadows));
+        }
+    }
+}
+
 /// (not every frame), allowing:
 /// - `HostList::heap_pass_refresh` to skip pure-hold (`only_held && uploaded.is_none()`)
 ///   shadows completely and skip all `uploaded` objects in O(1) when `!bufobj::any_open_lock()`.
@@ -14628,7 +14754,12 @@ impl Host {
     /// typically finishes before `behind_copies()` checks the fence.
     /// Any readback objects are returned untouched to be submitted on the graphics queue
     /// in [`Self::small_and_heap_send`].
-    fn early_copy_kick(&self, number: u64, kick_pieces: bool) -> Vec<crate::shadow::OwnedSend> {
+    fn early_copy_kick(
+        &self,
+        number: u64,
+        kick_pieces: bool,
+        tracker: &mut CopyFenceTracker,
+    ) -> Vec<crate::shadow::OwnedSend> {
         let hitch = crate::hitch::enabled();
         let t0 = hitch.then(std::time::Instant::now);
         let (pieces_fresh, pieces_overwrite) = if kick_pieces {
@@ -14685,6 +14816,7 @@ impl Host {
                     pieces_overwrite,
                     wait_tiles_fence,
                     tiles_pending,
+                    tracker,
                 );
                 if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
                     sparse_us = ts1.duration_since(ts0).as_micros() as u64;
@@ -14948,6 +15080,7 @@ impl Host {
         number: u64,
         mut early_readbacks: Vec<crate::shadow::OwnedSend>,
         mut pre: Option<&mut PreBatch<'_>>,
+        tracker: &mut CopyFenceTracker,
     ) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let hitch_on = crate::hitch::enabled();
@@ -15057,6 +15190,7 @@ impl Host {
                     pieces_over,
                     wait_tiles_fence,
                     tiles_pending,
+                    tracker,
                 );
                 if let Some(t) = t_c {
                     _small_log.copy_us += t.elapsed().as_micros() as u64;
@@ -15641,6 +15775,7 @@ impl Host {
     /// splitting disjoint entries ahead of in-flight reader / frame-ahead waits
     /// (`V4-B4b`) so independent DMA starts immediately while frame-ahead is
     /// outstanding. Emits a single batch whenever no active wait splits the work.
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_frame_copy_batches(
         &self,
         up: Vec<crate::shadow::OwnedSend>,
@@ -15649,13 +15784,29 @@ impl Host {
         pieces_overwrite: Vec<CopyUp>,
         wait_tiles_fence: u64,
         tiles_pending: bool,
+        tracker: &mut CopyFenceTracker,
     ) {
+        tracker.sync_floor(self.copy_queued.load(Ordering::Acquire));
         if !crate::queue::ahead::on() || !crate::queue::ahead::is_outstanding() {
             let mut pieces_all = pieces_fresh;
             pieces_all.extend(pieces_overwrite);
             let non_pieces = !up.is_empty() || heap.is_some();
             let split_for_tiles = !pieces_all.is_empty() && non_pieces && tiles_pending;
-            self.emit_single_frame_copy_batch(up, heap, pieces_all, wait_tiles_fence, split_for_tiles, [0; 2], [0; 2], true);
+            #[cfg(feature = "diagnostics")]
+            if non_pieces || !pieces_all.is_empty() {
+                COPY_TIER_STATS[CT_DISJOINT].fetch_add(1, Ordering::Relaxed);
+            }
+            let fv = self.emit_single_frame_copy_batch(
+                up,
+                heap,
+                pieces_all,
+                wait_tiles_fence,
+                split_for_tiles,
+                [0; 2],
+                [0; 2],
+                true,
+            );
+            tracker.note_required(fv);
             return;
         }
         let done = finished();
@@ -15663,13 +15814,35 @@ impl Host {
         let heap_ahead = heap
             .as_ref()
             .is_some_and(|(_, _, _, copy_gen)| crate::heapfeed::copy_gen_needs_ahead_barrier(*copy_gen));
+        #[cfg(feature = "diagnostics")]
+        {
+            if heap_ahead {
+                COPY_TIER_STATS[CT_AHEAD_HEAP_FEED].fetch_add(1, Ordering::Relaxed);
+            }
+            if !pieces_overwrite.is_empty() {
+                COPY_TIER_STATS[CT_AHEAD_PIECES].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let (mut disjoint_up, mut reader_up, mut ahead_up) = (Vec::new(), Vec::new(), Vec::new());
         let (reader_need, ahead_min_reader) = if up.is_empty() {
             ([0u64; 2], [0u64; 2])
         } else {
             let mut classified: Vec<(usize, crate::shadow::InflightRead)> = Vec::with_capacity(up.len());
             for send in &up {
-                classified.push((send.copy.buffer.as_raw() as usize, send.copy.inflight_read(done, completed)));
+                let read = send.copy.inflight_read(done, completed);
+                #[cfg(feature = "diagnostics")]
+                if matches!(read, crate::shadow::InflightRead::Ahead) {
+                    match send.copy.ahead_reason(done) {
+                        crate::shadow::AheadReason::Unfenced => {
+                            COPY_TIER_STATS[CT_UNFENCED_FB].fetch_add(1, Ordering::Relaxed);
+                        }
+                        crate::shadow::AheadReason::InHeapSpans => {
+                            COPY_TIER_STATS[CT_AHEAD_HEAP_SPANS].fetch_add(1, Ordering::Relaxed);
+                        }
+                        crate::shadow::AheadReason::Untracked | crate::shadow::AheadReason::Other => {}
+                    }
+                }
+                classified.push((send.copy.buffer.as_raw() as usize, read));
             }
             let (tiers, r_need, a_reader) = assign_copy_tiers(&classified);
             for (send, tier) in up.into_iter().zip(tiers) {
@@ -15728,7 +15901,19 @@ impl Host {
         }
         if steps.is_empty() {
             if !deferred_fresh.is_empty() {
-                self.emit_single_frame_copy_batch(Vec::new(), None, deferred_fresh, wait_tiles_fence, false, [0; 2], [0; 2], true);
+                #[cfg(feature = "diagnostics")]
+                COPY_TIER_STATS[CT_DISJOINT].fetch_add(1, Ordering::Relaxed);
+                let fv = self.emit_single_frame_copy_batch(
+                    Vec::new(),
+                    None,
+                    deferred_fresh,
+                    wait_tiles_fence,
+                    false,
+                    [0; 2],
+                    [0; 2],
+                    true,
+                );
+                tracker.note_required(fv);
             }
             return;
         }
@@ -15769,7 +15954,40 @@ impl Host {
             if need_order {
                 order_pending = false;
             }
-            self.emit_single_frame_copy_batch(b_up, b_heap, b_pieces, b_tiles, b_split, b_ahead_w, b_reader_w, need_order);
+            #[cfg(feature = "diagnostics")]
+            {
+                let slot = if step.waits == [0, 0] {
+                    CT_DISJOINT
+                } else if step.ahead {
+                    CT_AHEAD
+                } else {
+                    CT_READER
+                };
+                COPY_TIER_STATS[slot].fetch_add(1, Ordering::Relaxed);
+            }
+            let skippable = (step.ahead || step.reader)
+                && step.waits != [0, 0]
+                && b_heap.is_none()
+                && b_pieces.is_empty()
+                && b_tiles == 0
+                && !b_up.is_empty()
+                && b_up.iter().all(|s| s.copy.tracks_inflight() && !s.copy.is_in_heap_spans());
+            let tracked_shadows = skippable.then(|| b_up.iter().map(|s| s.copy.clone()).collect());
+            let fv = self.emit_single_frame_copy_batch(
+                b_up,
+                b_heap,
+                b_pieces,
+                b_tiles,
+                b_split,
+                b_ahead_w,
+                b_reader_w,
+                need_order,
+            );
+            if let Some(shadows) = tracked_shadows {
+                tracker.note_skippable(fv, shadows);
+            } else {
+                tracker.note_required(fv);
+            }
         }
     }
 
@@ -15784,7 +16002,7 @@ impl Host {
         ahead_waits: [u64; 2],
         reader_waits: [u64; 2],
         allow_order: bool,
-    ) {
+    ) -> u64 {
         let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
         for send in &up {
             send.copy.note_copy_fence(copy_fence_val);
@@ -15813,6 +16031,7 @@ impl Host {
             staged_dir: None,
             pieces_after_tiles,
         });
+        copy_fence_val
     }
 
     /// Per-ring-buffer / per-buffer generation check for `ahead::copy_barrier`
@@ -16342,6 +16561,10 @@ impl Host {
     }
 
     fn behind_copies(&self, queue: usize) {
+        self.behind_copies_up_to(queue, u64::MAX);
+    }
+
+    fn behind_copies_up_to(&self, queue: usize, max_copy_val: u64) {
         if crate::queue::ahead::on() {
             let completed = ahead_completed();
             if let Some(target) = crate::queue::ahead::queue_barrier(queue, completed) {
@@ -16355,7 +16578,7 @@ impl Host {
         }
         let mut waited_any = false;
         if async_copy_submit_on() {
-            let value = self.copy_queued.load(Ordering::Acquire);
+            let value = self.copy_queued.load(Ordering::Acquire).min(max_copy_val);
             let s_val = if stream_copy_queue_on() {
                 self.stream_copy_queued.load(Ordering::Acquire)
             } else {
@@ -21997,6 +22220,8 @@ impl Host {
         // queue immediately so PCIe transfers overlap with submission preparation.
         // Skip for `present_copy` (`own`) and empty no-GPU-work submissions so
         // they never fire redundant `ExecuteCommandLists` into a congested WDDM queue.
+        let mut copy_tracker = CopyFenceTracker::new(self.copy_queued.load(Ordering::Acquire));
+        let mut dropped_submitted_after_kick = false;
         let early_readbacks = if crate::perf_flags::opt_copy_batch()
             && !own
             && runs.iter().any(|r| r.has_gpu_work())
@@ -22007,7 +22232,7 @@ impl Host {
                         || r.has_held_spans.load(Ordering::Relaxed)
                         || r.fed_held_ptr.load(Ordering::Relaxed) != 0
                 });
-            self.early_copy_kick(this_submission, kick_pieces)
+            self.early_copy_kick(this_submission, kick_pieces, &mut copy_tracker)
         } else {
             Vec::new()
         };
@@ -22165,6 +22390,7 @@ impl Host {
                         drop(submitted_guard.take());
                         relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
                         submitted_guard = Some(self.lock_submitted());
+                        dropped_submitted_after_kick = true;
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -22178,6 +22404,7 @@ impl Host {
                 if behind && stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
                     self.settle_guard(&mut submitted_guard, WHY_STALE);
+                    dropped_submitted_after_kick = true;
                     settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
@@ -22236,6 +22463,7 @@ impl Host {
                                     drop(submitted_guard.take());
                                     relay_wait(WHY_READ, |line| !met(line));
                                     submitted_guard = Some(self.lock_submitted());
+                                    dropped_submitted_after_kick = true;
                                 }
                                 let waited = waiting.elapsed();
                                 FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
@@ -22529,9 +22757,13 @@ impl Host {
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
             self.settle_guard(&mut submitted_guard, WHY_MOST);
+            dropped_submitted_after_kick = true;
             settled += settling.elapsed();
         }
         let mut submitted = submitted_guard.expect("submitted lock held");
+        if dropped_submitted_after_kick {
+            copy_tracker.reset(self.copy_queued.load(Ordering::Acquire));
+        }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         if !crate::perf_flags::opt_copy_batch() {
@@ -22553,6 +22785,7 @@ impl Host {
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
         let mut sent_objects: Option<FastSet<*const crate::bufobj::Object>> = None;
+        let mut open_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -22571,10 +22804,11 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(
-                    crate::shadow::object_written_at_submit(object, this_submission),
-                    crate::bufobj::Closed::Sent
-                ) {
+                let (closed, shadow) = crate::shadow::object_written_at_submit_deferred(object, this_submission);
+                if let Some(s) = shadow {
+                    open_shadows.push(s);
+                }
+                if matches!(closed, crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }
@@ -22591,7 +22825,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, early_readbacks, pre_lists.as_mut());
+            self.small_and_heap_send(this_submission, early_readbacks, pre_lists.as_mut(), &mut copy_tracker);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -22726,6 +22960,49 @@ impl Host {
                     || r.has_rt_boundary.load(Ordering::Relaxed)
             });
         if late {
+            let copy_wait_limit = if async_copy_submit_on()
+                && !own
+                && !has_rt_work
+                && !copy_tracker.trailing.is_empty()
+                && !runs.iter().any(|r| r.has_staged_dirs.load(Ordering::Relaxed))
+            {
+                let now_q = self.copy_queued.load(Ordering::Acquire);
+                copy_tracker.sync_floor(now_q);
+                if copy_tracker.trailing.is_empty() {
+                    u64::MAX
+                } else {
+                    let any_held_spans = runs.iter().any(|r| r.has_held_spans.load(Ordering::Relaxed));
+                    let req = required_copy_fence_for_batches(
+                        copy_tracker.floor,
+                        &copy_tracker.trailing,
+                        |shadows| {
+                            shadows.iter().any(|s| {
+                                if any_held_spans && s.is_in_heap_spans() {
+                                    return true;
+                                }
+                                let ptr = std::sync::Arc::as_ptr(s) as usize;
+                                if open_shadows.iter().any(|o| std::sync::Arc::as_ptr(o) as usize == ptr) {
+                                    return true;
+                                }
+                                runs.iter().any(|l| {
+                                    if !l.has_tracked_held.load(Ordering::Relaxed) {
+                                        return false;
+                                    }
+                                    let d = l.deferred_ro();
+                                    d.copies_held.contains_key(&ptr) || d.refresh_holds.contains_key(&ptr)
+                                })
+                            })
+                        },
+                    );
+                    #[cfg(feature = "diagnostics")]
+                    if req < now_q {
+                        COPY_TIER_STATS[CT_TRAILING_SKIPPED].fetch_add(1, Ordering::Relaxed);
+                    }
+                    req
+                }
+            } else {
+                u64::MAX
+            };
             crate::submitzones::to(crate::submitzones::Place::Execute);
             crate::watchdog::mark(crate::watchdog::SUBMIT, crate::watchdog::SUBMIT_EXEC);
             let signalled = crate::submitzones::host(|| {
@@ -22739,10 +23016,11 @@ impl Host {
                 // A group that would end with the submission's last list
                 // is the submission itself.
                 ends.retain(|&end| end < lists.len());
-                // Behind every copy the copy queue was sent so far, whichever
-                // thread queued it: the lists may read what any of them
-                // copies.
-                self.behind_copies(queue);
+                // Behind every copy the copy queue was sent so far (or the
+                // highest prefix referenced by this submission when trailing
+                // waited `Reader`/`Ahead` batches touch only unreferenced
+                // tracked shadows).
+                self.behind_copies_up_to(queue, copy_wait_limit);
                 self.behind_upload(queue);
                 let rt_tiles_wait = if has_rt_work {
                     self.behind_rt_tiles(queue)
@@ -22772,24 +23050,41 @@ impl Host {
                 t.resolve_marks(&marks, fence);
             }
             sendprep::sent(queue, fence, runs);
-            // Record exact reader fence (or fail-closed `unfenced_sub` when async
-            // RT-build boundaries launched on `COMPUTE`) for every tracked shadow
-            // held directly by this submission (`V4-B4b`).
-            let has_rt_boundaries = !rt_at.is_empty();
+            // Record exact reader fence (or fail-closed `unfenced_sub` only when
+            // async `rt::buildq` launches remain unwaited behind `fence`) for every
+            // tracked shadow held directly or uploaded under an open write lock (`V4-B4b`).
+            let rt_launched_any = rt_at.iter().any(|(_, b)| !b.launches.is_empty());
+            let rt_unwaited = rt_boundaries_leave_unwaited_launch(
+                rt_launched_any,
+                rt_launched_any && crate::rt::buildq::has_unwaited_on(queue),
+                queue,
+                crate::queues::compute_queue(),
+            );
+            #[cfg(feature = "diagnostics")]
+            if !rt_at.is_empty() {
+                COPY_TIER_STATS[if rt_unwaited { CT_RT_UNFENCED } else { CT_RT_FENCED }]
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            let record_shadow_read = |shadow: &crate::shadow::Shadow| {
+                if shadow.tracks_inflight() {
+                    if rt_unwaited {
+                        shadow.note_unfenced_submitted(this_submission);
+                    } else {
+                        shadow.note_read_fence(this_submission, queue, fence);
+                    }
+                }
+            };
             for l in runs {
                 if !l.has_tracked_held.load(Ordering::Relaxed) {
                     continue;
                 }
                 let deferred = l.deferred_ro();
                 for shadow in deferred.copies_held.values().chain(deferred.refresh_holds.values()) {
-                    if shadow.tracks_inflight() {
-                        if has_rt_boundaries {
-                            shadow.note_unfenced_submitted(this_submission);
-                        } else {
-                            shadow.note_read_fence(this_submission, queue, fence);
-                        }
-                    }
+                    record_shadow_read(shadow);
                 }
+            }
+            for shadow in &open_shadows {
+                record_shadow_read(shadow);
             }
             crate::copyback::signalled(this_submission, queue, fence);
             for directory in staged_directories {
@@ -35716,5 +36011,48 @@ mod pending_write_tests {
                 CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: [110, 0] },
             ]
         );
+    }
+
+    #[test]
+    fn copy_tier_rt_boundaries_require_unwaited_launch() {
+        use crate::queues::{COMPUTE, GRAPHICS};
+        // Wait-only RT boundaries never leave unwaited async launches.
+        assert!(!rt_boundaries_leave_unwaited_launch(false, true, GRAPHICS, false));
+        assert!(!rt_boundaries_leave_unwaited_launch(false, true, COMPUTE, true));
+        // Launched on dedicated buildq, already waited on GRAPHICS before final signal.
+        assert!(!rt_boundaries_leave_unwaited_launch(true, false, GRAPHICS, false));
+        // Launched on dedicated buildq, still unwaited on GRAPHICS -> fail closed.
+        assert!(rt_boundaries_leave_unwaited_launch(true, true, GRAPHICS, false));
+        assert!(rt_boundaries_leave_unwaited_launch(true, true, GRAPHICS, true));
+        // Unified COMPUTE queue: same D3D12 queue FIFO order covers the launch.
+        assert!(!rt_boundaries_leave_unwaited_launch(true, true, COMPUTE, true));
+        // Separate COMPUTE queue with unwaited launch -> fail closed.
+        assert!(rt_boundaries_leave_unwaited_launch(true, true, COMPUTE, false));
+    }
+
+    #[test]
+    fn copy_batch_required_fence_skips_unreferenced_trailing_tiers() {
+        let batches = [(11u64, "reader_only"), (12u64, "ahead_only")];
+        // Neither trailing batch is referenced -> wait only on floor (Disjoint = 10).
+        assert_eq!(required_copy_fence_for_batches(10, &batches, |_| false), 10);
+        // Only Reader (11) referenced -> skip Ahead (12).
+        assert_eq!(required_copy_fence_for_batches(10, &batches, |&s| s == "reader_only"), 11);
+        // Ahead (12) referenced -> wait on 12 (transitively covers 11 and 10).
+        assert_eq!(required_copy_fence_for_batches(10, &batches, |&s| s == "ahead_only"), 12);
+        // Floor already above batch 11 -> never drops below floor.
+        assert_eq!(required_copy_fence_for_batches(11, &batches, |_| false), 11);
+
+        // Tracker resets trailing batches when an untracked/required fence advances copy_queued.
+        let mut tracker = CopyFenceTracker::new(10);
+        tracker.note_skippable(11, Vec::new());
+        tracker.sync_floor(11);
+        assert_eq!(tracker.trailing.len(), 1);
+        tracker.sync_floor(12);
+        assert_eq!(tracker.floor, 12);
+        assert!(tracker.trailing.is_empty());
+        tracker.note_skippable(13, Vec::new());
+        tracker.note_required(14);
+        assert_eq!(tracker.floor, 14);
+        assert!(tracker.trailing.is_empty());
     }
 }
