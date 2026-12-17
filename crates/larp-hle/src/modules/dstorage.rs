@@ -1,3 +1,10 @@
+// DirectStorage Express scan & Win10 OVERLAPPED fallback adapted from
+// TheDoc/ThanosV6.0.0-Doomsday / LovelyCrybaby/thanos-larp (GPL-3.0-or-later);
+// worker scratch trim adapted from VIBox/VIBox (1cd6a071, GPL-3.0-or-later)
+// and Delusion Native Trial 9.74.
+// Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later.
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+
 //! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
@@ -37,6 +44,7 @@ mod destinations;
 mod ioring;
 mod prefetch;
 mod reuse;
+mod scratch;
 mod stats;
 mod store;
 
@@ -330,6 +338,101 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 ]);
 
 // Files.
+
+fn overlapped_io_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_DSTORAGE_OVERLAPPED").is_none_or(|v| {
+            let s = v.to_string_lossy();
+            !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(on, "dstorage: parallel OVERLAPPED fallback I/O (LARP_DSTORAGE_OVERLAPPED)");
+        on
+    })
+}
+
+struct ThreadEvent(windows_sys::Win32::Foundation::HANDLE);
+
+impl ThreadEvent {
+    fn new() -> Self {
+        // SAFETY: auto-reset, non-signaled anonymous event for overlapped I/O on this worker.
+        let h = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null())
+        };
+        Self(h)
+    }
+}
+
+impl Drop for ThreadEvent {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: event created and owned exclusively by this thread-local guard.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+}
+
+thread_local! {
+    static READ_EVENT: ThreadEvent = ThreadEvent::new();
+}
+
+/// Reads up to 64 MiB from a `FILE_FLAG_OVERLAPPED` handle at `offset` using a
+/// per-thread event so Win10 / non-IoRing workers bypass `FILE_OBJECT->Lock`
+/// without opening a separate synchronous kernel handle per worker.
+fn read_overlapped_chunk(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    out: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0};
+
+    let event = READ_EVENT
+        .try_with(|e| e.0)
+        .map_err(|_| std::io::Error::other("dstorage thread event unavailable"))?;
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let to_read = out.len().min(64 << 20) as u32;
+    let mut ov = OVERLAPPED {
+        Internal: 0,
+        InternalHigh: 0,
+        Anonymous: OVERLAPPED_0 {
+            Anonymous: OVERLAPPED_0_0 {
+                Offset: offset as u32,
+                OffsetHigh: (offset >> 32) as u32,
+            },
+        },
+        hEvent: event,
+    };
+    let mut read_bytes = 0u32;
+    // SAFETY: `handle` is live (`FILE_FLAG_OVERLAPPED`), `out` stays valid until
+    // `GetOverlappedResult(..., TRUE)` completes, and `ov` lives on this stack frame.
+    let ok = unsafe { ReadFile(handle, out.as_mut_ptr().cast(), to_read, &mut read_bytes, &mut ov) };
+    if ok != 0 {
+        return Ok(read_bytes as usize);
+    }
+    // SAFETY: reading thread-local Win32 error immediately after `ReadFile`.
+    let err = unsafe { GetLastError() };
+    if err == ERROR_IO_PENDING {
+        // SAFETY: `ov` points to our valid stack `OVERLAPPED` and `handle` stays open.
+        let done = unsafe { GetOverlappedResult(handle, &ov, &mut read_bytes, 1) };
+        if done != 0 {
+            return Ok(read_bytes as usize);
+        }
+        // SAFETY: reading thread-local Win32 error immediately after `GetOverlappedResult`.
+        let ov_err = unsafe { GetLastError() };
+        if ov_err == ERROR_HANDLE_EOF {
+            return Ok(0);
+        }
+        return Err(std::io::Error::from_raw_os_error(ov_err as i32));
+    }
+    if err == ERROR_HANDLE_EOF {
+        return Ok(0);
+    }
+    Err(std::io::Error::from_raw_os_error(err as i32))
+}
 
 struct File {
     path: String,
@@ -1121,26 +1224,84 @@ const WORK_BATCH_FAST: usize = 8;
 const WORK_BATCH_MAX_SRC_BYTES: u64 = 16 << 20;
 
 /// Per-worker reusable scratch vectors for multi-op concurrent `ioring::read_batch`.
-struct BatchScratch {
+/// Trims excess retained capacity after sustained low usage (`4x` over peak need
+/// for `3 x 2s` windows) and releases everything after `scratch::IDLE` (4 s) idle.
+pub(super) struct BatchScratch {
     bufs: Vec<Vec<u8>>,
+    in_use_bytes: usize,
+    tracker: scratch::WindowTracker,
 }
 
 impl BatchScratch {
-    const fn new() -> Self {
-        Self { bufs: Vec::new() }
+    pub(super) const fn new() -> Self {
+        Self { bufs: Vec::new(), in_use_bytes: 0, tracker: scratch::WindowTracker::new() }
     }
 
-    fn take(&mut self, len: usize) -> Vec<u8> {
+    pub(super) fn take(&mut self, len: usize) -> Vec<u8> {
+        self.in_use_bytes = self.in_use_bytes.saturating_add(len);
+        self.tracker.note(self.in_use_bytes);
         let mut v = self.bufs.pop().unwrap_or_default();
         v.resize(len, 0);
         v
     }
 
-    fn give(&mut self, mut v: Vec<u8>) {
+    pub(super) fn give(&mut self, mut v: Vec<u8>) {
+        self.in_use_bytes = self.in_use_bytes.saturating_sub(v.len());
         if self.bufs.len() < WORK_BATCH_BULK && v.capacity() <= (4 << 20) {
             v.clear();
             self.bufs.push(v);
         }
+    }
+
+    pub(super) fn holding(&self) -> bool {
+        !self.bufs.is_empty()
+    }
+
+    pub(super) fn total_capacity(&self) -> usize {
+        self.bufs.iter().map(Vec::capacity).sum()
+    }
+
+    pub(super) fn after_batch(&mut self) {
+        self.in_use_bytes = 0;
+        let freed = self.trim_at(std::time::Instant::now());
+        scratch::record_released(freed);
+    }
+
+    pub(super) fn trim_at(&mut self, now: std::time::Instant) -> usize {
+        self.in_use_bytes = 0;
+        let total = self.total_capacity();
+        if total == 0 {
+            return 0;
+        }
+        let Some(peak) = self.tracker.poll(now, total) else {
+            return 0;
+        };
+        let budget = if peak == 0 {
+            0
+        } else {
+            peak.saturating_mul(scratch::RATIO).max(scratch::FLOOR)
+        };
+        let mut kept = 0usize;
+        let mut freed = 0usize;
+        self.bufs.retain(|v| {
+            let cap = v.capacity();
+            if cap <= budget && kept.saturating_add(cap) <= budget {
+                kept += cap;
+                true
+            } else {
+                freed += cap;
+                false
+            }
+        });
+        freed
+    }
+
+    pub(super) fn release_idle(&mut self) -> usize {
+        self.in_use_bytes = 0;
+        let freed: usize = self.bufs.drain(..).map(|v| v.capacity()).sum();
+        self.tracker.reset();
+        scratch::record_released_idle(freed);
+        freed
     }
 }
 
@@ -1242,18 +1403,41 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
                 if drop_in_play && burst_boosted {
                     burst_boosted = false;
                 }
-                if !reuse::holding() {
+                let holds_reuse = reuse::holding();
+                let holds_scratch = scratch.holding() || scratch::holds_reader();
+                if !holds_reuse && !holds_scratch {
                     idle_since = None;
                     lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 } else {
                     let since = *idle_since.get_or_insert_with(std::time::Instant::now);
-                    let left = reuse::IDLE.saturating_sub(since.elapsed());
-                    if left.is_zero() {
+                    let elapsed = since.elapsed();
+                    let drop_scratch = holds_scratch && elapsed >= scratch::IDLE;
+                    let drop_reuse = holds_reuse && elapsed >= reuse::IDLE;
+                    if drop_scratch || drop_reuse {
                         drop(lanes);
-                        reuse::hand_back();
-                        idle_since = None;
+                        if drop_scratch {
+                            scratch.release_idle();
+                            scratch::release_reader_idle();
+                        }
+                        if drop_reuse {
+                            reuse::hand_back();
+                        }
+                        if !reuse::holding() && !scratch.holding() && !scratch::holds_reader() {
+                            idle_since = None;
+                        }
                         lanes = scheduler.lock();
                     } else {
+                        let left_scratch = if holds_scratch {
+                            scratch::IDLE.saturating_sub(elapsed)
+                        } else {
+                            std::time::Duration::MAX
+                        };
+                        let left_reuse = if holds_reuse {
+                            reuse::IDLE.saturating_sub(elapsed)
+                        } else {
+                            std::time::Duration::MAX
+                        };
+                        let left = left_scratch.min(left_reuse);
                         lanes = match scheduler.work.wait_timeout(lanes, left) {
                             Ok((lanes, _)) => lanes,
                             Err(e) => e.into_inner().0,
@@ -1624,6 +1808,8 @@ fn work(scheduler: &'static Scheduler, fast_only: bool, drop_in_play: bool) {
         if !to_detile.is_empty() {
             detile_staging = enqueue_detile_batch(scheduler, &mut to_detile);
         }
+        scratch.after_batch();
+        scratch::after_job();
     }
 }
 
@@ -1674,11 +1860,96 @@ fn drop_unrun_command(command: Command) {
     }
 }
 
+/// Express-lane ceilings for small UI/Scaleform (`<=256 KiB`) and radar/minimap
+/// (`<=64 KiB`) reads so they preempt bulk world-texture bursts inside the same
+/// lane without violating in-order status completion.
+const EXPRESS_MAX_BYTES: u32 = 256 << 10;
+const EXPRESS_SMALL_MIP_BYTES: u32 = 64 << 10;
+const EXPRESS_SCAN_WINDOW: usize = 16;
+/// Staging headroom reserved for Express reads while bulk world reads run.
+const EXPRESS_STAGING_RESERVE: u64 = 8 << 20;
+
+#[inline]
+fn is_express_read(request: &Request, has_mip_dest: bool) -> bool {
+    let size = request.destination_size.max(request.source_size);
+    if size <= EXPRESS_SMALL_MIP_BYTES {
+        return true;
+    }
+    size <= EXPRESS_MAX_BYTES && (!has_mip_dest || (request.options & BCPACK) == 0)
+}
+
+#[inline]
+fn memory_source_range(req: &Request) -> Option<(usize, usize)> {
+    if (req.options & MEMORY_SOURCE != 0) && !req.source.is_null() && req.source_size > 0 {
+        Some((req.source as usize, req.source_size as usize))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn requests_conflict(earlier: &QueuedRequest, later: &QueuedRequest) -> bool {
+    let e_dst = earlier.address_destination();
+    let l_dst = later.address_destination();
+    let e_src = memory_source_range(earlier);
+    let l_src = memory_source_range(later);
+    (match (e_dst, l_dst) {
+        (Some(a), Some(b)) => ranges_overlap(a, b),
+        _ => false,
+    }) || (match (e_dst, l_src) {
+        (Some(a), Some(b)) => ranges_overlap(a, b),
+        _ => false,
+    }) || (match (e_src, l_dst) {
+        (Some(a), Some(b)) => ranges_overlap(a, b),
+        _ => false,
+    })
+}
+
 impl Lanes {
-    /// Starts the next read of the class with the least virtual time, from
-    /// its oldest batch (`oldest`) or least-bytes lane (`fair`), preserving
-    /// ButterCreme's split-lane `fast_only` isolation and bounded `MAX_HOL_BYPASS`
-    /// when the winning read temporarily exceeds remaining staging space.
+    /// Finds the highest-priority non-overlapping Express-eligible read within
+    /// the first [`EXPRESS_SCAN_WINDOW`] queued reads of each lane so small UI
+    /// and minimap reads preempt bulk world bursts without breaking WAW/RAW/WAR
+    /// ordering against earlier queued or running reads.
+    fn pick_express(&self, fast_only: bool, saw_overlap: &mut bool) -> Option<(u64, usize)> {
+        let mut best: Option<(std::cmp::Reverse<usize>, u64, u64, u64, usize)> = None;
+        for (&id, lane) in &self.lanes {
+            let scan = lane.reads.len().min(EXPRESS_SCAN_WINDOW);
+            for pos in 0..scan {
+                let (seq, ref req, _, ref into) = lane.reads[pos];
+                if fast_only && is_bulk_request(req) {
+                    continue;
+                }
+                if !is_express_read(req, into.is_some()) {
+                    continue;
+                }
+                let staging = staging_bytes(req);
+                if self.staged > 0 && self.staged.saturating_add(staging) > self.staging {
+                    continue;
+                }
+                if conflicts_with_running(lane, req) {
+                    *saw_overlap = true;
+                    continue;
+                }
+                if (0..pos).any(|i| requests_conflict(&lane.reads[i].1, req)) {
+                    continue;
+                }
+                let rank = (std::cmp::Reverse(lane.class), self.clock[lane.class], seq);
+                let replace = best.is_none_or(|(bc, bclk, bseq, _, _)| rank < (bc, bclk, bseq));
+                if replace {
+                    best = Some((rank.0, rank.1, rank.2, id, pos));
+                }
+                break;
+            }
+        }
+        best.map(|(_, _, _, id, pos)| (id, pos))
+    }
+
+    /// Starts the next read: prefers non-overlapping Express UI/minimap reads
+    /// within the first [`EXPRESS_SCAN_WINDOW`] entries per lane (backed by
+    /// [`EXPRESS_STAGING_RESERVE`]), otherwise selects the class with the least
+    /// virtual time, from its oldest batch (`oldest`) or least-bytes lane (`fair`),
+    /// preserving ButterCreme's split-lane `fast_only` isolation and bounded
+    /// `MAX_HOL_BYPASS` when the winning read temporarily exceeds remaining staging space.
     fn start(&mut self, fast_only: bool) -> Option<Job> {
         if let Some(blocked) = self.blocked {
             let still_front = self
@@ -1691,85 +1962,109 @@ impl Lanes {
             }
         }
 
-        let clock = self.clock;
-        let staged = self.staged;
-        let staging = self.staging;
-        let oldest = self.oldest;
-        let key = |l: &Lane, seq: u64| {
-            let within = if oldest { seq } else { l.clock };
-            // On virtual-clock ties (boot/idle wake), higher priority class wins
-            // (Realtime=3 > High=2 > Normal=1 > Low=0).
-            (clock[l.class], std::cmp::Reverse(l.class), within, seq)
-        };
-        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
-        let eligible_class = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
         let mut saw_overlap = false;
-        let winner = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                if !eligible_class(req) {
-                    return None;
-                }
-                if conflicts_with_running(l, req) {
-                    saw_overlap = true;
-                    return None;
-                }
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k);
-        let Some((_, winner_id, winner_seq, winner_staging)) = winner else {
-            if saw_overlap {
-                self.starved = true;
-            }
-            return None;
-        };
-
-        let id = if fits(winner_staging) {
-            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
-                self.blocked = None;
-            }
-            winner_id
+        let (id, pos) = if let Some(express) = self.pick_express(fast_only, &mut saw_overlap) {
+            express
         } else {
-            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
-            if !fast_only && self.blocked.is_none_or(|b| b.seq != winner_seq) {
-                self.blocked = Some(BlockedWinner {
-                    lane: winner_id,
-                    seq: winner_seq,
-                    bypasses,
-                });
-            }
-            if !fast_only && bypasses >= MAX_HOL_BYPASS {
-                self.starved = true;
-                stats::refused();
-                return None;
-            }
-            let Some(bypass_id) = self
+            let clock = self.clock;
+            let staged = self.staged;
+            let staging = self.staging;
+            let bulk_limit = staging.saturating_sub(EXPRESS_STAGING_RESERVE).max(staging / 2);
+            let oldest = self.oldest;
+            let key = |l: &Lane, seq: u64| {
+                let within = if oldest { seq } else { l.clock };
+                // On virtual-clock ties (boot/idle wake), higher priority class wins
+                // (Realtime=3 > High=2 > Normal=1 > Low=0).
+                (clock[l.class], std::cmp::Reverse(l.class), within, seq)
+            };
+            let fits = |bytes: u64, req: &Request, has_mip: bool| {
+                let limit = if is_express_read(req, has_mip) || bytes == 0 {
+                    staging
+                } else {
+                    bulk_limit
+                };
+                staged == 0 || staged.saturating_add(bytes) <= limit
+            };
+            let eligible_class = |r: &QueuedRequest| !fast_only || !is_bulk_request(r);
+            let winner = self
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
-                    (eligible_class(req) && !conflicts_with_running(l, req) && fits(staging_bytes(req)))
-                        .then_some((key(l, *seq), id))
+                    let (seq, req, _, into) = l.reads.front()?;
+                    if !eligible_class(req) {
+                        return None;
+                    }
+                    if conflicts_with_running(l, req) {
+                        saw_overlap = true;
+                        return None;
+                    }
+                    Some((key(l, *seq), id, *seq, staging_bytes(req), is_express_read(req, into.is_some())))
                 })
-                .min_by_key(|&(k, _)| k)
-                .map(|(_, id)| id)
-            else {
-                self.starved = true;
-                stats::refused();
+                .min_by_key(|&(k, _, _, _, _)| k);
+            let Some((_, winner_id, winner_seq, winner_staging, winner_express)) = winner else {
+                if saw_overlap {
+                    self.starved = true;
+                }
                 return None;
             };
-            if !fast_only
-                && let Some(blocked) = &mut self.blocked
-            {
-                blocked.bypasses += 1;
-            }
-            bypass_id
+            let winner_limit = if winner_express || winner_staging == 0 { staging } else { bulk_limit };
+            let winner_fits = staged == 0 || staged.saturating_add(winner_staging) <= winner_limit;
+
+            let id = if winner_fits {
+                if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                    self.blocked = None;
+                }
+                winner_id
+            } else {
+                let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+                if !fast_only && self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                    self.blocked = Some(BlockedWinner {
+                        lane: winner_id,
+                        seq: winner_seq,
+                        bypasses,
+                    });
+                }
+                if !fast_only && bypasses >= MAX_HOL_BYPASS {
+                    self.starved = true;
+                    stats::refused();
+                    return None;
+                }
+                let Some(bypass_id) = self
+                    .lanes
+                    .iter()
+                    .filter_map(|(&id, l)| {
+                        let (seq, req, _, into) = l.reads.front()?;
+                        (eligible_class(req)
+                            && !conflicts_with_running(l, req)
+                            && fits(staging_bytes(req), req, into.is_some()))
+                            .then_some((key(l, *seq), id))
+                    })
+                    .min_by_key(|&(k, _)| k)
+                    .map(|(_, id)| id)
+                else {
+                    self.starved = true;
+                    stats::refused();
+                    return None;
+                };
+                if !fast_only
+                    && let Some(blocked) = &mut self.blocked
+                {
+                    blocked.bypasses += 1;
+                }
+                bypass_id
+            };
+            (id, 0)
         };
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into) = if pos == 0 {
+            lane.reads.pop_front()?
+        } else {
+            lane.reads.remove(pos)?
+        };
+        if pos == 0 && self.blocked.is_some_and(|b| b.seq == seq) {
+            self.blocked = None;
+        }
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -3223,7 +3518,10 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; the title keeps it open.
     let entry = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let use_ioring = ioring::enabled();
-    let owned = (!use_ioring || entry.overlapped.is_none()).then(|| entry.reader()).flatten();
+    let use_overlapped = !use_ioring && overlapped_io_enabled() && entry.overlapped.is_some();
+    let owned = (!use_overlapped && (!use_ioring || entry.overlapped.is_none()))
+        .then(|| entry.reader())
+        .flatten();
     let sync_file = owned.as_ref().unwrap_or(&entry.file);
     let ioring_file = entry.overlapped.as_ref().unwrap_or(sync_file);
     let mut done = 0;
@@ -3234,6 +3532,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
         let read_res = if use_ioring {
             ioring::read_with_fallback(ioring_file, sync_file, &mut out[done..], request.offset + done as u64)
+        } else if let Some(ov) = entry.overlapped.as_ref().filter(|_| use_overlapped) {
+            read_overlapped_chunk(ov.as_raw_handle(), &mut out[done..], request.offset + done as u64)
         } else {
             sync_file.seek_read(&mut out[done..], request.offset + done as u64)
         };
@@ -3548,5 +3848,158 @@ mod queue_tests {
     #[test]
     fn inflate_into_handles_raw_rfc1951_deflate_stream() {
         assert_inflate_hello(&ZLIB_HELLO[2..ZLIB_HELLO.len() - 4]);
+    }
+
+    fn test_lanes(staging: u64) -> Lanes {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 1,
+            next_seq: 0,
+            staged: 0,
+            staging,
+            starved: false,
+            blocked: None,
+            clock: [0; PRIORITY_CLASSES],
+            now: 0,
+            lane_now: [0; PRIORITY_CLASSES],
+            oldest: false,
+        };
+        lanes.lanes.insert(0, Lane::new(0, 32));
+        lanes
+    }
+
+    fn mem_req(dst: usize, dst_len: u32, src: usize, src_len: u32, options: u64, tag: u64) -> Request {
+        Request {
+            options,
+            destination: dst as *mut c_void,
+            _page_offset: 0,
+            destination_size: dst_len,
+            source: src as *const c_void,
+            offset: 0,
+            source_size: src_len,
+            intermediate_size: 0,
+            tag,
+            name: std::ptr::null(),
+        }
+    }
+
+    #[test]
+    fn express_scan_preempts_bulk_within_window_and_respects_overlap_and_status_order() {
+        let mut lanes = test_lanes(32 << 20);
+        let status_arr: Array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        )
+        .cast();
+        let bulk = mem_req(0x10_0000, 1 << 20, 0x80_0000, 1 << 20, MEMORY_SOURCE, 1);
+        let overlap_express = mem_req(0x10_0400, 16 << 10, 0x90_0000, 16 << 10, MEMORY_SOURCE, 2);
+        let disjoint_express = mem_req(0x40_0000, 16 << 10, 0x91_0000, 16 << 10, MEMORY_SOURCE, 3);
+        let lane = lanes.lanes.get_mut(&0).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(bulk), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(overlap_express), None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(disjoint_express), None));
+        add_ref_instance(status_arr);
+        lane.unsubmitted.push(Command::Status(Status {
+            array: status_arr,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        lanes.submit(0);
+
+        // Disjoint Express read skips both the 1 MiB bulk read and the overlapping Express read.
+        let j1 = lanes.start(false).expect("disjoint express");
+        assert_eq!(j1.request.tag, 3);
+        // Overlapping Express read cannot pass the queued bulk read; bulk starts next.
+        let j2 = lanes.start(false).expect("bulk");
+        assert_eq!(j2.request.tag, 1);
+        // While bulk is running, overlapping Express read stays blocked.
+        assert!(lanes.start(false).is_none());
+        // Finishing Express read early must NOT flip the status entry before bulk finishes.
+        lanes.finish(&j1, Ok(()));
+        // SAFETY: `status_arr` is alive until released below.
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, E_PENDING);
+        lanes.finish(&j2, Ok(()));
+        let j3 = lanes.start(false).expect("overlap express after bulk");
+        assert_eq!(j3.request.tag, 2);
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, E_PENDING);
+        lanes.finish(&j3, Ok(()));
+        assert_eq!(unsafe { (*status_arr).state.entries[0].load(Ordering::Acquire) }, S_OK);
+        release(status_arr);
+    }
+
+    #[test]
+    fn express_staging_reserve_holds_headroom_from_bulk_reads() {
+        let mut lanes = test_lanes(32 << 20);
+        // Bulk limit is 32 - 8 = 24 MiB; with 22 MiB already staged, a 4 MiB compressed bulk read
+        // waits while a 64 KiB compressed Express read fits inside the 8 MiB reserve.
+        lanes.staged = 22 << 20;
+        let bulk = mem_req(0x10_0000, 4 << 20, 0, 4 << 20, ZLIB, 10);
+        let express = mem_req(0x80_0000, 64 << 10, 0, 64 << 10, ZLIB, 11);
+        lanes.lanes.get_mut(&0).unwrap().reads.push_back((0, QueuedRequest::new(bulk), Stamp::now(), None));
+        assert!(lanes.start(false).is_none(), "bulk must respect 8 MiB Express reserve");
+        lanes.lanes.get_mut(&0).unwrap().reads.push_back((1, QueuedRequest::new(express), Stamp::now(), None));
+        let job = lanes.start(false).expect("express uses reserved 8 MiB headroom");
+        assert_eq!(job.request.tag, 11);
+
+        // An Express read beyond EXPRESS_SCAN_WINDOW (pos 16) does not preempt pos 0.
+        let mut win = test_lanes(64 << 20);
+        for i in 0..EXPRESS_SCAN_WINDOW {
+            let r = mem_req(0x100_0000 + i * 0x20_0000, 1 << 20, 0x800_0000, 1 << 20, MEMORY_SOURCE, i as u64);
+            win.lanes.get_mut(&0).unwrap().reads.push_back((i as u64, QueuedRequest::new(r), Stamp::now(), None));
+        }
+        let far = mem_req(0x500_0000, 16 << 10, 0x900_0000, 16 << 10, MEMORY_SOURCE, 99);
+        win.lanes.get_mut(&0).unwrap().reads.push_back((99, QueuedRequest::new(far), Stamp::now(), None));
+        assert_eq!(win.start(false).unwrap().request.tag, 0);
+    }
+
+    #[test]
+    fn overlapped_parallel_reads_match_file_bytes() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS, FILE_SHARE_READ, OPEN_EXISTING,
+        };
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let path = std::env::temp_dir().join(format!("larp-dstorage-ov-{}.bin", std::process::id()));
+        let payload: Vec<u8> = (0..131_072usize).map(|i| ((i * 73) ^ (i >> 3)) as u8).collect();
+        std::fs::write(&path, &payload).unwrap();
+        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: valid path to temp file opened read-only with OVERLAPPED.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!raw.is_null() && raw as isize != -1);
+        // SAFETY: owned handle just opened.
+        let file = Arc::new(unsafe { std::fs::File::from_raw_handle(raw) });
+        std::thread::scope(|s| {
+            for t in 0..4usize {
+                let f = file.clone();
+                let payload = &payload;
+                s.spawn(move || {
+                    let off = t * 17_321;
+                    let len = 19_000;
+                    let mut got = vec![0u8; len];
+                    let mut done = 0;
+                    while done < len {
+                        let n = read_overlapped_chunk(f.as_raw_handle(), &mut got[done..], (off + done) as u64)
+                            .expect("overlapped read");
+                        assert!(n > 0);
+                        done += n;
+                    }
+                    assert_eq!(&got[..], &payload[off..off + len]);
+                });
+            }
+        });
+        let mut eof = [0u8; 32];
+        assert_eq!(read_overlapped_chunk(file.as_raw_handle(), &mut eof, payload.len() as u64).unwrap(), 0);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

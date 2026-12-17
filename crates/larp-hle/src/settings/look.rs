@@ -74,10 +74,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "Performance",
         &[
-            ("Upscaling", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "ray_reconstruction", "wronggpu_sr", "taa"]),
+            ("Upscaling", &["upscaler", "fsr_version", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "fsr4_int8", "ray_reconstruction", "wronggpu_sr", "taa"]),
             ("Neural Rendering (DLSS 5)", &["+nr_enabled", "+nr_style", "+nr_intensity", "+nr_structure", "+nr_tone", "+nr_skin", "+nr_color", "+nr_scale"]),
             ("Frames & Latency", &["frame_rate", "frame_cap", "frame_pacing", "frame_generation", "frame_generator", "dlss_mfg_unlock", "mfg_unlocker", "+mfg_unlocker", "reflex", "antilag2", "sync_interval"]),
-            ("Detail & Density", &["texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "graphics"]),
+            ("Detail & Density", &["texture_detail", "draw_scale", "crowd_density", "traffic_density", "ray_tracing", "distant_rt_shadows", "reflection_resolution", "full_size_reflections", "graphics"]),
             ("Memory & Budgets", &["+stream_budget", "+card_budget", "*heap", "texture_cache", "nvapi_cvv"]),
         ],
     ),
@@ -176,6 +176,8 @@ fn graphics_section(key: &str) -> usize {
         || key.starts_with("tessellation")
         || key.starts_with("pom_")
         || key.starts_with("timecycle")
+        || key.starts_with("ai_")
+        || key.starts_with("physics_")
     {
         3
     } else {
@@ -2260,6 +2262,8 @@ mod tests {
         assert_eq!(graphics_section("water_quality"), 2);
         assert_eq!(graphics_section("tex_lod_scale_hd"), 4);
         assert_eq!(graphics_section("grass_quality"), 3);
+        assert_eq!(graphics_section("ai_behavior_quality"), 3);
+        assert_eq!(graphics_section("physics_quality"), 3);
         assert_eq!(graphics_section("lighting_quality"), 0);
         assert!(hidden_untested("desired_fps"));
         assert!(!hidden_untested("shadow_soft_shadows"));

@@ -10,19 +10,33 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use larp_hle::settings::full_size_reflections_state as fsr_refl;
 use larp_loader::callhook::{self, Regs};
 
 const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const DENOISE: usize = 0x06B4_DF28; // u8
 const COUNTS: [usize; 3] = [0x06B4_DF18, 0x06B4_DF1C, 0x06B4_E030]; // sample caps, spatial passes
 
-// Retail reflection functions and globals from larp-frontier's rtultra.rs.
+// Retail reflection functions and globals from larp-frontier's rtultra.rs
+// and `extraSousacy/extraSousacy` `fd292b30` (`joeytho`, opt-in full-size car paint at GI High).
 const RESET: usize = 0x01EE_A9E0;
-const RESET_ENTRY: &[u8] = &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const RESET_ENTRY: &[u8] = &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
 const DESTROY: usize = 0x0358_D170;
 const DESTROY_ENTRY: &[u8] = &[
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28,
 ];
+const PRESETS: usize = 0x06B4_D760;
+const PRESET_BYTES: usize = 0x100;
+const PRESET_HIGH: usize = 2;
+const PRESET_SHIFTS: usize = 0x20;
+const PRESET_COUNTS: usize = 0x2C;
+const PRESET_RANGES: usize = 0x60;
+const HIGH_STOCK_SHIFTS: [u32; 3] = [1, 1, 1];
+const HIGH_SHIFTS_CAR_PAINT: [u32; 3] = [0, 1, 1];
+const HIGH_STOCK_COUNTS: [u32; 2] = [2, 2];
+const HIGH_STOCK_RANGES: [f32; 8] = [1.0, 2.0, 1.0, 1.0, 0.5, 0.75, 0.5, 0.5];
+const SETUP_ARMED: usize = 0x0876_E10C;
+const SETUP_PRESET: usize = 0x58;
 const TIER: usize = 0x06B4_DEF4;
 const UPSCALE: usize = 0x06B4_DF58;
 const ULTRA: usize = 0x06B4_DA60;
@@ -74,6 +88,10 @@ impl Mode {
 
 struct Controls {
     mode: Mode,
+    /// Opt-in GI High layer-0 (car paint) full-size reflections (`full_size_reflections`).
+    car_paint_full: bool,
+    /// Whether `car_paint_full` setup hook currently cleared `UPSCALE` (`+0x6B4DF58`).
+    upscale_off: AtomicBool,
     // Only the tuning/reset path depends on RR ever having run. The title
     // can alias reflection tiles before Auto has a single frame of history.
     armed: AtomicBool,
@@ -111,24 +129,80 @@ fn env_disables_rt() -> bool {
     is_off("LARP_HW_RT") || is_off("LARP_RAY_TRACING") || is_on("LARP_NO_RT")
 }
 
-/// Installs retail reflection reset/teardown hooks for `LARP_RR_REFLECTION_BYPASS`.
+/// Installs retail reflection reset/teardown hooks for `LARP_RR_REFLECTION_BYPASS`
+/// and coordinates opt-in `full_size_reflections` (GI High layer-0 car paint,
+/// shifts `1,1,1 -> 0,1,1`) so both share a single `+0x1EEA9E0` / `+0x358D170` hook pair.
 ///
 /// # Safety
 /// The original image with this hash is mapped writable in `.data` for the
 /// lifetime of the settings hook. No title thread has started yet.
-pub unsafe fn install(hash: &str, base: usize, size: usize) {
-    let mode = Mode::parse(std::env::var("LARP_RR_REFLECTION_BYPASS").ok().as_deref());
-    if mode == Mode::Off || env_disables_rt() {
+pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: bool) {
+    let rt_disabled = env_disables_rt();
+    let mode = if settings_hooked && !rt_disabled {
+        Mode::parse(std::env::var("LARP_RR_REFLECTION_BYPASS").ok().as_deref())
+    } else {
+        Mode::Off
+    };
+    let mut want_car_paint = larp_hle::settings::full_size_reflections() && !rt_disabled;
+    if want_car_paint && larp_hle::settings::full_reflections() {
+        tracing::info!(
+            "full-size reflections: skipped (reflection_resolution=full already enables full-size reflections on all layers)"
+        );
+        larp_hle::settings::set_full_size_reflections_state(fsr_refl::SUPERSEDED);
+        want_car_paint = false;
+    }
+    if mode == Mode::Off && !want_car_paint {
         return;
     }
     if hash != RETAIL || size < REQUIRED_SIZE {
-        tracing::warn!("RR reflection bypass unavailable for this build");
+        if want_car_paint {
+            tracing::info!("full-size reflections: not for this game build (1.0.2.1 only), nothing changed");
+            larp_hle::settings::set_full_size_reflections_state(fsr_refl::OTHER_BUILD);
+        }
+        if mode != Mode::Off {
+            tracing::warn!("RR reflection bypass unavailable for this build");
+        }
         return;
     }
     // SAFETY: neighboring retail reflection constants within the checked image.
     let stock = |offset: usize| unsafe { ((base + offset) as *const f32).read() };
-    if stock(0x06B4_DF40) != 0.05 || stock(0x06B4_DF48) != 8.0 {
-        tracing::warn!("RR reflection controls differ from retail, leaving them unchanged");
+    let rr_constants_ok = stock(0x06B4_DF40) == 0.05 && stock(0x06B4_DF48) == 8.0;
+    let effective_mode = if mode != Mode::Off && rr_constants_ok {
+        mode
+    } else {
+        if mode != Mode::Off {
+            tracing::warn!("RR reflection controls differ from retail, leaving them unchanged");
+        }
+        Mode::Off
+    };
+    let high = base + PRESETS + PRESET_HIGH * PRESET_BYTES;
+    if want_car_paint {
+        // SAFETY: exact retail image (hash and size verified above); aligned `.data` reads.
+        let (shifts, counts, ranges, switch) = unsafe {
+            (
+                *((high + PRESET_SHIFTS) as *const [u32; 3]),
+                *((high + PRESET_COUNTS) as *const [u32; 2]),
+                *((high + PRESET_RANGES) as *const [f32; 8]),
+                *((base + UPSCALE) as *const u8),
+            )
+        };
+        if shifts != HIGH_STOCK_SHIFTS
+            || counts != HIGH_STOCK_COUNTS
+            || ranges != HIGH_STOCK_RANGES
+            || switch != 1
+        {
+            tracing::warn!(
+                ?shifts,
+                ?counts,
+                ?ranges,
+                switch,
+                "full-size reflections: left out (GI High preset or upscale switch differs from retail 1.0.2.1)"
+            );
+            larp_hle::settings::set_full_size_reflections_state(fsr_refl::DIFFERS);
+            want_car_paint = false;
+        }
+    }
+    if effective_mode == Mode::Off && !want_car_paint {
         return;
     }
     // SAFETY: all three offsets are in the checked retail image.
@@ -139,7 +213,13 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) {
         || !matches(DESTROY, DESTROY_ENTRY)
         || unsafe { ((base + UPSCALE) as *const u8).read() } != 1
     {
-        tracing::warn!("RR reflection hooks differ from retail, bypass disabled");
+        if want_car_paint {
+            tracing::warn!("full-size reflections: left out (reflection setup/teardown prologue differs from retail)");
+            larp_hle::settings::set_full_size_reflections_state(fsr_refl::DIFFERS);
+        }
+        if effective_mode != Mode::Off {
+            tracing::warn!("RR reflection hooks differ from retail, bypass disabled");
+        }
         return;
     }
     // Publish controls only after both hooks succeed. A partially installed
@@ -157,22 +237,38 @@ pub unsafe fn install(hash: &str, base: usize, size: usize) {
     let after_reset = match hooks() {
         Ok(stub) => stub,
         Err(error) => {
-            tracing::warn!(%error, "RR reflection hooks unavailable, bypass disabled");
+            if want_car_paint {
+                tracing::warn!(%error, "full-size reflections: left out (reflection hooks failed)");
+                larp_hle::settings::set_full_size_reflections_state(fsr_refl::DIFFERS);
+            }
+            if effective_mode != Mode::Off {
+                tracing::warn!(%error, "RR reflection hooks unavailable, bypass disabled");
+            }
             return;
         }
     };
+    if want_car_paint {
+        // SAFETY: `.data` is writable before title threads start; exact stock shifts verified above.
+        unsafe { *((high + PRESET_SHIFTS) as *mut [u32; 3]) = HIGH_SHIFTS_CAR_PAINT };
+        larp_hle::settings::set_full_size_reflections_state(fsr_refl::ACTIVE);
+        tracing::info!(
+            "full-size reflections: on (GI High car paint layer 0 full size [0, 1, 1], upscale flag cleared during setup; glass/water half size)"
+        );
+    }
     let controls = Controls {
-        mode,
-        armed: AtomicBool::new(mode == Mode::On),
+        mode: effective_mode,
+        car_paint_full: want_car_paint,
+        upscale_off: AtomicBool::new(false),
+        armed: AtomicBool::new(effective_mode == Mode::On),
         base,
         after_reset,
         state: Mutex::default(),
     };
-    if mode == Mode::On {
+    if effective_mode == Mode::On {
         controls.guard_ranges();
     }
     let _ = CONTROLS.set(controls);
-    tracing::info!(?mode, "RR reflection reset and teardown hooks installed");
+    tracing::info!(mode = ?effective_mode, car_paint_full = want_car_paint, "reflection reset and teardown hooks installed");
 }
 
 thread_local! {
@@ -183,11 +279,14 @@ unsafe extern "C" fn reset_started(regs: *mut Regs) {
     let Some(controls) = CONTROLS.get() else {
         return;
     };
+    // SAFETY: loader supplies the saved registers at function entry.
+    let regs = unsafe { &mut *regs };
+    if controls.car_paint_full {
+        controls.sync_car_paint_upscale(regs.rcx as usize);
+    }
     if !controls.armed.load(Ordering::Relaxed) {
         return;
     }
-    // SAFETY: loader supplies the saved registers at function entry.
-    let regs = unsafe { &mut *regs };
     RETURNS.with(|stack| stack.borrow_mut().push(regs.ret));
     regs.ret = controls.after_reset as u64;
     controls.begin_reset();
@@ -265,12 +364,40 @@ impl Controls {
         }
     }
 
+    fn sync_car_paint_upscale(&self, rcx: usize) {
+        // SAFETY: checked retail image at `self.base`; `rcx` is the setup's settings
+        // block, read at `+0x58` only when `SETUP_ARMED` is 1.
+        unsafe {
+            if ((self.base + SETUP_ARMED) as *const u8).read_volatile() != 1 || rcx == 0 {
+                return;
+            }
+            let preset = ((rcx + SETUP_PRESET) as *const i32).read_volatile().clamp(0, 3) as usize;
+            let shifts = ((self.base + PRESETS + preset * PRESET_BYTES + PRESET_SHIFTS) as *const [u32; 3]).read_volatile();
+            let switch = (self.base + UPSCALE) as *mut u8;
+            if shifts[0] == 0 {
+                switch.write_volatile(0);
+                if !self.upscale_off.swap(true, Ordering::Relaxed) {
+                    tracing::info!(preset, ?shifts, "reflections: layer 0 full size, upscale switch cleared");
+                }
+            } else if self.upscale_off.swap(false, Ordering::Relaxed) {
+                switch.write_volatile(1);
+                tracing::info!(preset, ?shifts, "reflections: layer 0 reduced again, upscale switch restored");
+            }
+        }
+    }
+
     fn sync_resolution(&self) {
         // SAFETY: checked retail tier and byte switch. Ignore uninitialized tiers.
         unsafe {
             let tier = ((self.base + TIER) as *const i32).read_volatile();
             let flag = (self.base + UPSCALE) as *mut u8;
-            let upscale = u8::from(tier != 3);
+            let upscale = if self.car_paint_full && (0..=3).contains(&tier) {
+                let shift0 = ((self.base + PRESETS + tier as usize * PRESET_BYTES + PRESET_SHIFTS) as *const u32)
+                    .read_volatile();
+                u8::from(shift0 != 0)
+            } else {
+                u8::from(tier != 3)
+            };
             if (0..=3).contains(&tier) && flag.read_volatile() != upscale {
                 flag.write_volatile(upscale);
             }
@@ -397,6 +524,8 @@ mod tests {
         let mut memory = [0u64; 16];
         let controls = Controls {
             mode: Mode::Auto,
+            car_paint_full: false,
+            upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             base: memory.as_mut_ptr() as usize - TILE_PAIRS[0].0,
             after_reset: 0,
@@ -414,6 +543,8 @@ mod tests {
         let base = memory.as_mut_ptr() as usize - ULTRA;
         let controls = Controls {
             mode: Mode::Auto,
+            car_paint_full: false,
+            upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(true),
             base,
             after_reset: 0,
@@ -513,5 +644,50 @@ mod tests {
                 ..STOCK
             }
         );
+    }
+
+    #[test]
+    fn car_paint_full_size_clears_upscale_at_high_and_coordinates_with_rr() {
+        let mut memory = vec![0u64; (REQUIRED_SIZE - PRESETS) / 8];
+        let base = memory.as_mut_ptr() as usize - PRESETS;
+        let controls = Controls {
+            mode: Mode::Auto,
+            car_paint_full: true,
+            upscale_off: AtomicBool::new(false),
+            armed: AtomicBool::new(true),
+            base,
+            after_reset: 0,
+            state: Mutex::default(),
+        };
+        let mut setup_cfg = [0i32; 32];
+        // SAFETY: aligned offsets inside `memory` and `setup_cfg`.
+        unsafe {
+            // Low/Med stock [1,1,1], High patched [0,1,1], Ultra stock [0,0,0].
+            for (preset, shifts) in [
+                (0, [1u32, 1, 1]),
+                (1, [1, 1, 1]),
+                (2, HIGH_SHIFTS_CAR_PAINT),
+                (3, [0, 0, 0]),
+            ] {
+                ((base + PRESETS + preset * PRESET_BYTES + PRESET_SHIFTS) as *mut [u32; 3]).write(shifts);
+            }
+            ((base + UPSCALE) as *mut u8).write(1);
+            ((base + SETUP_ARMED) as *mut u8).write(1);
+            // Setup at GI High (2) clears upscale flag.
+            setup_cfg[SETUP_PRESET / 4] = 2;
+            controls.sync_car_paint_upscale(setup_cfg.as_ptr() as usize);
+            assert_eq!(((base + UPSCALE) as *const u8).read(), 0);
+            // RR `sync_resolution` at tier 2 must keep upscale = 0 while `car_paint_full` is active.
+            ((base + TIER) as *mut i32).write(2);
+            controls.sync_resolution();
+            assert_eq!(((base + UPSCALE) as *const u8).read(), 0);
+            // Dropping to GI Medium (1) restores upscale = 1.
+            setup_cfg[SETUP_PRESET / 4] = 1;
+            controls.sync_car_paint_upscale(setup_cfg.as_ptr() as usize);
+            assert_eq!(((base + UPSCALE) as *const u8).read(), 1);
+            ((base + TIER) as *mut i32).write(1);
+            controls.sync_resolution();
+            assert_eq!(((base + UPSCALE) as *const u8).read(), 1);
+        }
     }
 }

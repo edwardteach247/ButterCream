@@ -28,7 +28,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -128,19 +128,183 @@ pub fn ready(library: ffx::Library) -> bool {
 /// The version the last context made runs, as the runtime names it.
 static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// Which FSR upscaler implementation and major version the menu asks for
+/// (adapted from `extraSousacy/extraSousacy` `ea73170d`, `jojo`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VersionChoice {
+    #[default]
+    Auto,
+    Fsr3,
+    Fsr4,
+    Cyboman(ffx::CybomanVariant),
+}
+
+impl VersionChoice {
+    pub const fn tag(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Fsr3 => 1,
+            Self::Fsr4 => 2,
+            Self::Cyboman(ffx::CybomanVariant::Exact) => 3,
+            Self::Cyboman(ffx::CybomanVariant::LiteExact) => 4,
+        }
+    }
+
+    const fn from_tag(tag: u8) -> Self {
+        match tag {
+            1 => Self::Fsr3,
+            2 => Self::Fsr4,
+            3 => Self::Cyboman(ffx::CybomanVariant::Exact),
+            4 => Self::Cyboman(ffx::CybomanVariant::LiteExact),
+            _ => Self::Auto,
+        }
+    }
+}
+
+static ASKED_VERSION: AtomicU8 = AtomicU8::new(0);
+
+/// Selects the FSR upscaler version (`Auto`, `Fsr3`, `Fsr4`, or a `Cyboman` variant).
+/// Taken at the title's next frame reset (or context creation).
+pub fn ask_version(choice: VersionChoice) {
+    ASKED_VERSION.store(choice.tag(), Relaxed);
+}
+
+/// Returns the currently selected FSR upscaler version.
+pub fn asked_version() -> VersionChoice {
+    VersionChoice::from_tag(ASKED_VERSION.load(Relaxed))
+}
+
+fn match_version<'a>(versions: &'a [(u64, String)], want: &str) -> Option<(u64, &'a str)> {
+    if want.eq_ignore_ascii_case("cyboman") {
+        return versions
+            .iter()
+            .find(|(_, name)| name.to_ascii_lowercase().contains("cyboman"))
+            .or_else(|| versions.iter().find(|(_, name)| name == "4" || name.starts_with("4.")))
+            .map(|(id, name)| (*id, name.as_str()));
+    }
+    let prefix = format!("{want}.");
+    versions
+        .iter()
+        .find(|(_, name)| name == want || name.starts_with(&prefix))
+        .map(|(id, name)| (*id, name.as_str()))
+}
+
+fn env_version() -> Option<String> {
+    std::env::var("LARP_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
+}
+
+fn parse_env_cyboman(value: &str) -> Option<ffx::CybomanVariant> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "cyboman" | "cyboman_exact" => Some(ffx::CybomanVariant::Exact),
+        "cyboman_lite_exact" => Some(ffx::CybomanVariant::LiteExact),
+        _ => None,
+    }
+}
+
+fn requested_cyboman(choice: VersionChoice, env: Option<&str>) -> Option<ffx::CybomanVariant> {
+    match choice {
+        VersionChoice::Cyboman(variant) => Some(variant),
+        VersionChoice::Auto => env.and_then(parse_env_cyboman),
+        VersionChoice::Fsr3 | VersionChoice::Fsr4 => None,
+    }
+}
+
+fn cyboman_target(variant: ffx::CybomanVariant) -> Option<(&'static ffx::Api, Option<(u64, String)>)> {
+    let cyboman = ffx::cyboman_api(variant).ok()?;
+    let offered = ffx::versions_with(cyboman, ffx::CREATE_UPSCALE);
+    let (id, name) = match_version(&offered, "cyboman")?;
+    Some((cyboman, Some((id, name.to_owned()))))
+}
+
+fn resolve_target(choice: VersionChoice) -> Option<(&'static ffx::Api, Option<(u64, String)>)> {
+    let stock = ffx::api(ffx::Library::Amd)?;
+    let raw_env = (choice == VersionChoice::Auto)
+        .then(|| std::env::var("LARP_FSR_VERSION").ok())
+        .flatten();
+    let env = raw_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"));
+    if let Some(variant) = requested_cyboman(choice, env) {
+        return Some(cyboman_target(variant).unwrap_or((stock, None)));
+    }
+    if choice == VersionChoice::Auto
+        && env.is_none()
+        && let Some(lite) = cyboman_target(ffx::CybomanVariant::LiteExact)
+    {
+        return Some(lite);
+    }
+    let want: Option<String> = match choice {
+        VersionChoice::Fsr3 => Some("3".to_owned()),
+        VersionChoice::Fsr4 => Some("4".to_owned()),
+        VersionChoice::Auto => match env {
+            Some(v) if v.eq_ignore_ascii_case("fsr3") => Some("3".to_owned()),
+            Some(v) if v.eq_ignore_ascii_case("fsr4") => Some("4".to_owned()),
+            Some(other) => Some(other.to_owned()),
+            None => {
+                // Preserve pre-RDNA-4 `"3.1"` guard unless `LARP_FSR_VERSION=auto|default`
+                // explicitly opted out (`38-neon-tequila` `63fa2eb`).
+                let (amd_gen, is_amd_uma) = crate::host::host().map_or((None, false), |h| {
+                    (h.amd_generation(), h.is_amd() && crate::host::is_uma_if_ready())
+                });
+                wanted_fsr_version(raw_env.as_deref(), amd_gen, is_amd_uma)
+            }
+        },
+        VersionChoice::Cyboman(_) => unreachable!(),
+    };
+    let selected = want.and_then(|w| {
+        let offered = ffx::versions_with(stock, ffx::CREATE_UPSCALE);
+        match_version(&offered, &w).map(|(id, name)| (id, name.to_owned()))
+    });
+    Some((stock, selected))
+}
+
+/// If a Cyboman FSR 4 variant is requested but unavailable on this run, returns the reason.
+pub fn cyboman_status() -> Option<String> {
+    let choice = asked_version();
+    let env = (choice == VersionChoice::Auto).then(env_version).flatten();
+    let variant = requested_cyboman(choice, env.as_deref())?;
+    match ffx::cyboman_api(variant) {
+        Err(why) => Some(format!("{} ({why})", variant.label())),
+        Ok(cyboman) => {
+            let offered = ffx::versions_with(cyboman, ffx::CREATE_UPSCALE);
+            match_version(&offered, "cyboman")
+                .is_none()
+                .then(|| format!("{} offers no FSR 4 version on this GPU", variant.label()))
+        }
+    }
+}
+
 /// The version that answers: the one the last context made runs, else the
-/// newest the runtime offers (cached per library so overlay/menu polling
+/// version the current selection will pick (cached so overlay/menu polling
 /// never calls `ffx::versions()` repeatedly on the display thread).
 pub fn version(library: ffx::Library) -> Option<String> {
     let running = RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
-    static OFFERED: [OnceLock<Option<String>>; 2] = [const { OnceLock::new() }; 2];
+    static OFFERED_DITTO: OnceLock<Option<String>> = OnceLock::new();
+    static OFFERED_AMD: [OnceLock<Option<String>>; 5] = [const { OnceLock::new() }; 5];
     running.or_else(|| {
         if !ready(library) {
             return None;
         }
-        OFFERED[library as usize]
-            .get_or_init(|| ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
-            .clone()
+        match library {
+            ffx::Library::Ditto => OFFERED_DITTO
+                .get_or_init(|| ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
+                .clone(),
+            ffx::Library::Amd => {
+                let choice = asked_version();
+                OFFERED_AMD[choice.tag() as usize]
+                    .get_or_init(|| {
+                        let (api, selected) = resolve_target(choice)?;
+                        selected
+                            .map(|(_, name)| name)
+                            .or_else(|| ffx::versions_with(api, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
+                    })
+                    .clone()
+            }
+        }
     })
 }
 
@@ -151,6 +315,8 @@ pub fn version(library: ffx::Library) -> Option<String> {
 struct Runtime {
     /// The runtime that made it.
     library: ffx::Library,
+    /// Exact dispatch table (stock AMD loader, DittoSR, or Cyboman DLL) that created `context`.
+    api: &'static ffx::Api,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
     max_render: [u32; 2],
@@ -164,10 +330,9 @@ unsafe impl Sync for Runtime {}
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        let Some(api) = ffx::api(self.library) else { return };
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a context the runtime made, used by nothing still to run.
-        let result = unsafe { (api.destroy)(context, std::ptr::null()) };
+        // SAFETY: a context `self.api` made, used by nothing still to run.
+        let result = unsafe { (self.api.destroy)(context, std::ptr::null()) };
         if result != ffx::OK {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
@@ -284,41 +449,31 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         );
         (Context { runtime: None }, if result == ffx::OK { ffx::ERROR } else { result })
     };
-    let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
+    let (api, selected) = match library {
+        ffx::Library::Amd => match resolve_target(asked_version()) {
+            Some(target) => target,
+            None => return refused("no FidelityFX runtime", ffx::ERROR),
+        },
+        ffx::Library::Ditto => match ffx::api(ffx::Library::Ditto) {
+            Some(api) => (api, None),
+            None => return refused("no FidelityFX runtime", ffx::ERROR),
+        },
+    };
     if ffx::device_removed() {
         return refused("the host device is removed", ffx::ERROR);
     }
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    // Pin FidelityFX to "3.1" on pre-RDNA-4 AMD GPUs (`Rdna1`..`Rdna35` + non-RDNA4 AMD UMAs)
-    // unless overridden by `LARP_FSR_VERSION` (`38-neon-tequila` `63fa2eb`).
-    let mut override_desc = if library == ffx::Library::Amd {
-        let (amd_gen, is_amd_uma) = crate::host::host().map_or((None, false), |h| {
-            (h.amd_generation(), h.is_amd() && crate::host::is_uma_if_ready())
-        });
-        wanted_fsr_version(
-            std::env::var("LARP_FSR_VERSION").ok().as_deref(),
-            amd_gen,
-            is_amd_uma,
-        )
-        .and_then(|want| {
-            ffx::versions(library, ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, vname)| vname == &want || vname.starts_with(&format!("{want}.")))
-                .map(|(id, vname)| {
-                    tracing::info!(
-                        requested = %want,
-                        selected = %vname,
-                        id = format_args!("{id:#x}"),
-                        "FSR: overriding upscaler version (LARP_FSR_VERSION / RDNA pre-4 FP8 guard)"
-                    );
-                    ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id }
-                })
-        })
-    } else {
-        None
-    };
+    let mut override_desc = selected.map(|(id, vname)| {
+        tracing::info!(
+            choice = ?asked_version(),
+            selected = %vname,
+            id = format_args!("{id:#x}"),
+            "FSR: selecting upscaler version"
+        );
+        ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: id }
+    });
     if version.is_some() {
         if let Some(ref mut ov) = override_desc {
             version_desc.header.next = &mut ov.header;
@@ -348,10 +503,11 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let result = unsafe { (api.create)(&mut context, &mut create.header, std::ptr::null()) };
     memory("right after the upscaler's FidelityFX context is made");
     if result != ffx::OK || context.is_null() {
+        *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = None;
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    let running = ffx::provider(library, &mut context);
+    let running = ffx::provider_with(api, &mut context);
     tracing::info!(
         flags = format_args!("{:#x}", title.flags),
         max_render = format_args!("{}x{}", title.max_render[0], title.max_render[1]),
@@ -365,6 +521,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         Context {
             runtime: Some(Arc::new(Runtime {
                 library,
+                api,
                 context: Mutex::new(context),
                 max_render: title.max_render,
                 reset_next: AtomicBool::new(false),
@@ -381,7 +538,6 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
 /// [`crate::dlss::query`] to answer.
 pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     let runtime = ctx.runtime.as_ref()?;
-    let api = ffx::api(runtime.library)?;
     // SAFETY: the title's description, its header first.
     let kind = unsafe { desc.cast::<Header>().read_unaligned() }.kind;
     let size = match kind {
@@ -395,8 +551,8 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     unsafe { std::ptr::copy_nonoverlapping(desc.cast_const(), copy.as_mut_ptr().cast::<u8>(), size) };
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    // SAFETY: `runtime.api`'s context and a description of the type it names.
+    Some(unsafe { (runtime.api.query)(&mut *context, copy.as_mut_ptr().cast()) })
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -534,10 +690,10 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library).filter(|_| !ffx::device_removed()) else {
+    if ffx::device_removed() {
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
-    };
+    }
     if crate::nr::on() {
         neural(&title, ctx_flags, title_list);
     }
@@ -769,7 +925,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     host[0].and_then(|color| {
                         crate::fsr_reactive::generate(
                             list,
-                            api,
+                            runtime.api,
                             &mut context,
                             ctx_flags,
                             color,
@@ -785,7 +941,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
                 // SAFETY: the runtime's context, an open host list and live
                 // host resources.
-                result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+                result = Some(unsafe { (runtime.api.dispatch)(&mut *context, &d.header) });
                 if let Some(mask) = auto_reactive {
                     crate::fsr_reactive::finish(list, mask);
                 }
@@ -861,7 +1017,7 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod fsr_bridge_and_version_tests {
-    use super::{resolve_bridge_ranges, wanted_fsr_version};
+    use super::{VersionChoice, match_version, requested_cyboman, resolve_bridge_ranges, wanted_fsr_version};
     use crate::amdgen::AmdGen;
     use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS, WHOLE};
     use crate::resource::recorded_layouts;
@@ -876,6 +1032,30 @@ mod fsr_bridge_and_version_tests {
         assert_eq!(wanted_fsr_version(None, None, false), None);
         assert_eq!(wanted_fsr_version(Some("3.1.6"), Some(AmdGen::Rdna4), false).as_deref(), Some("3.1.6"));
         assert_eq!(wanted_fsr_version(Some("auto"), Some(AmdGen::Rdna35), true), None);
+    }
+
+    #[test]
+    fn version_choice_tags_and_cyboman_matching() {
+        use crate::ffx::CybomanVariant;
+        for choice in [
+            VersionChoice::Auto,
+            VersionChoice::Fsr3,
+            VersionChoice::Fsr4,
+            VersionChoice::Cyboman(CybomanVariant::Exact),
+            VersionChoice::Cyboman(CybomanVariant::LiteExact),
+        ] {
+            assert_eq!(VersionChoice::from_tag(choice.tag()), choice);
+        }
+        let stock = vec![(0x401_0002, "4.1.2".to_owned()), (0x301_0006, "3.1.6".to_owned())];
+        assert_eq!(match_version(&stock, "3"), Some((0x301_0006, "3.1.6")));
+        assert_eq!(match_version(&stock, "4"), Some((0x401_0002, "4.1.2")));
+        assert_eq!(match_version(&stock, "3.1.6"), Some((0x301_0006, "3.1.6")));
+        assert_eq!(match_version(&stock, "5"), None);
+        let cyboman = vec![(0x401_0002, "4.1.2-exact-cyboman".to_owned()), (0x301_0005, "3.1.5".to_owned())];
+        assert_eq!(match_version(&cyboman, "cyboman"), Some((0x401_0002, "4.1.2-exact-cyboman")));
+        assert_eq!(requested_cyboman(VersionChoice::Auto, Some("cyboman")), Some(CybomanVariant::Exact));
+        assert_eq!(requested_cyboman(VersionChoice::Auto, Some("cyboman_lite_exact")), Some(CybomanVariant::LiteExact));
+        assert_eq!(requested_cyboman(VersionChoice::Fsr3, Some("cyboman")), None);
     }
 
     #[test]
