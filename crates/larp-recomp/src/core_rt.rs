@@ -23,8 +23,8 @@
 //!   directly, and adds `spin_loop()` on ABA CAS loops.
 
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
-    Ordering::{AcqRel, Relaxed},
+    AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use super::{FunctionTarget, RecompStatus};
@@ -520,16 +520,55 @@ unsafe fn pool_slot_if_used(storage: *mut u8, stride: u32, bitmap: *const u8, id
     }
 }
 
+#[inline(always)]
+unsafe fn load_weak_ref_head(obj: *const u8) -> u16 {
+    let ptr = unsafe { obj.add(0x8) };
+    if (ptr as usize).is_multiple_of(align_of::<AtomicU16>()) {
+        // SAFETY: aligned 2-byte read of `fwRefAwareBase::m_firstWeakRef` (`+0x8`).
+        unsafe { (*(ptr as *const AtomicU16)).load(Acquire) }
+    } else {
+        // SAFETY: caller guarantees `obj + 0x8` is readable.
+        unsafe { (ptr as *const u16).read_unaligned() }
+    }
+}
+
+#[inline(always)]
+unsafe fn store_weak_ref_head(obj: *mut u8, val: u16) {
+    let ptr = unsafe { obj.add(0x8) };
+    if (ptr as usize).is_multiple_of(align_of::<AtomicU16>()) {
+        // SAFETY: aligned 2-byte release store under `WEAK_REF_CS`, pairing with
+        // the unlocked `Acquire` empty-list fast-check.
+        unsafe { (*(ptr as *const AtomicU16)).store(val, Release) };
+    } else {
+        // SAFETY: caller holds `WEAK_REF_CS` and `obj + 0x8` is writable.
+        unsafe { (ptr as *mut u16).write_unaligned(val) };
+    }
+}
+
 /// Replacement for `RAGE_UnlinkPoolListNode` (`+0x50cb0e0`, 3,633 xrefs):
-/// eliminates 64-bit hardware `DIV`, calls Rust CS lock/unlock directly, and
-/// adds `spin_loop()` on the ABA freelist CAS.
+/// eliminates 64-bit hardware `DIV`, calls Rust CS lock/unlock directly, adds
+/// `spin_loop()` on the ABA freelist CAS, and skips `WEAK_REF_CS` when the
+/// object's weak-ref list head (`[obj + 0x8]`) is already `0xffff` (empty).
+///
+/// Soundness: `WEAK_REF_CS` (`+0xabbf350`) is NOT striped here because a full
+/// `.text` xref scan of retail `1.0.2.1` finds 1,292 RIP-relative references
+/// across 550 functions (1,287 unhooked `lea`s in 547 functions + 1 static-init
+/// `mov` in `+0x5c0af10`, plus 205 refs to `WEAK_REF_POOL_PTR` across 93
+/// functions); striping only these 2 hooked sites would break mutual exclusion.
+/// The unlocked `== 0xffff` pre-check matches retail `ClearAllRefs`
+/// (`+0x51f258e` and `+0x579902b`), both of which store `0xffff` only after
+/// zeroing every `*target = 0`.
 pub extern "win64" fn recomp_unlink_pool_list_node(obj: *mut u8, target: usize) {
+    // SAFETY: `obj + 0x8` is unconditionally read below (matching retail `+0x50cb102`).
+    if !obj.is_null() && unsafe { load_weak_ref_head(obj) } == 0xffff {
+        return;
+    }
     let base = IMAGE_BASE.load(Relaxed);
     let cs = (base + WEAK_REF_CS_RVA) as *mut u8;
     // SAFETY: verified instruction-by-instruction against `+0x50cb0e0`.
     unsafe {
         super::sync::recomp_critical_section_lock(cs);
-        let mut idx = (obj.add(0x8) as *const u16).read();
+        let mut idx = load_weak_ref_head(obj);
         if idx != 0xffff {
             let pool = ((base + WEAK_REF_POOL_PTR_RVA) as *const *mut u8).read();
             let storage = (pool as *const *mut u8).read();
@@ -545,7 +584,7 @@ pub extern "win64" fn recomp_unlink_pool_list_node(obj: *mut u8, target: usize) 
                     let prev = (node.add(0x8) as *const u16).read();
                     let next = (node.add(0xa) as *const u16).read();
                     if prev == 0xffff {
-                        (obj.add(0x8) as *mut u16).write(next);
+                        store_weak_ref_head(obj, next);
                     } else {
                         let prev_node = pool_slot_if_used(storage, stride, bitmap, prev);
                         (prev_node.add(0xa) as *mut u16).write(next);
@@ -642,7 +681,7 @@ pub extern "win64" fn recomp_add_weak_ref_node_to_object(obj: *mut u8, target: u
             pin(pool, node);
         }
 
-        let old_head = (obj.add(0x8) as *const u16).read();
+        let old_head = load_weak_ref_head(obj);
         // Inline `FUN_1450cb0c0(node, target, old_head)`.
         (node as *mut usize).write(target);
         (node.add(0x8) as *mut u16).write(0xffff);
@@ -652,7 +691,7 @@ pub extern "win64" fn recomp_add_weak_ref_node_to_object(obj: *mut u8, target: u
             let head_node = pool_slot_if_used(storage, stride, bitmap, old_head);
             (head_node.add(0x8) as *mut u16).write(slot as u16);
         }
-        (obj.add(0x8) as *mut u16).write(slot as u16);
+        store_weak_ref_head(obj, slot as u16);
 
         super::sync::recomp_critical_section_unlock(cs);
         slot
@@ -814,6 +853,21 @@ mod tests {
         assert_eq!(recomp_ai_search_task_tree_dfs(-5, root.as_mut_ptr()), gc0.as_mut_ptr());
         assert_eq!(recomp_ai_search_task_tree_dfs(30, root.as_mut_ptr()), c1.as_mut_ptr());
         assert_eq!(recomp_ai_search_task_tree_dfs(99, root.as_mut_ptr()), std::ptr::null_mut());
+    }
+
+    #[test]
+    fn unlink_pool_list_node_skips_weak_ref_cs_when_empty() {
+        #[repr(C, align(8))]
+        struct FakeObj([u8; 16]);
+        let mut obj = FakeObj([0u8; 16]);
+        unsafe { store_weak_ref_head(obj.0.as_mut_ptr(), 0xffff) };
+        assert_eq!(unsafe { load_weak_ref_head(obj.0.as_ptr()) }, 0xffff);
+        // `IMAGE_BASE` is 0 in unit tests; reaching `WEAK_REF_CS` would fault at `+0xabbf350`.
+        recomp_unlink_pool_list_node(obj.0.as_mut_ptr(), 0x1234);
+        assert_eq!(unsafe { load_weak_ref_head(obj.0.as_ptr()) }, 0xffff);
+
+        unsafe { store_weak_ref_head(obj.0.as_mut_ptr(), 42) };
+        assert_eq!(unsafe { load_weak_ref_head(obj.0.as_ptr()) }, 42);
     }
 
     #[test]
