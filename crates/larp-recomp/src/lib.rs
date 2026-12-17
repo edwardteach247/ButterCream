@@ -25,6 +25,9 @@ pub mod lookup;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
 pub mod ring;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod rt_build;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -180,7 +183,7 @@ impl Config {
     }
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
+pub(crate) fn parse_bool(s: &str) -> Option<bool> {
     match s.trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),
         "0" | "off" | "false" | "no" => Some(false),
