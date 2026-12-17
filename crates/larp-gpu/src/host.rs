@@ -252,6 +252,292 @@ impl Drop for Joining<'_> {
     }
 }
 
+/// Number of per-kind `GRAPHICS` send lanes tracked by [`ScopedSendTracker`]:
+/// `0..=5` match `crate::queues::SEND_*`, and `6` covers `placedrt` RT pre-clears.
+const SEND_KIND_COUNT: usize = 7;
+const SEND_PLACED_RT: usize = 6;
+const SEND_BIT_READBACK: u8 = 1 << crate::queues::SEND_READBACK;
+const SEND_BIT_EVENT_TEXTURES: u8 = 1 << crate::queues::SEND_EVENT_TEXTURES;
+const SEND_BIT_MIP_HANDLES: u8 = 1 << crate::queues::SEND_MIP_HANDLES;
+const SEND_BIT_OBJECT_TEXTURES: u8 = 1 << crate::queues::SEND_OBJECT_TEXTURES;
+const SEND_BIT_COPIES: u8 = 1 << crate::queues::SEND_COPIES;
+const SEND_BIT_TILES: u8 = 1 << crate::queues::SEND_TILES;
+const SEND_BIT_PLACED_RT: u8 = 1 << SEND_PLACED_RT;
+const SEND_MASK_ALL: u8 = (1 << SEND_KIND_COUNT) - 1;
+const SEND_MASK_BINDLESS_TEXTURES: u8 =
+    SEND_BIT_EVENT_TEXTURES | SEND_BIT_MIP_HANDLES | SEND_BIT_OBJECT_TEXTURES;
+const SEND_MASK_BUFFERS_AND_TILES: u8 = SEND_BIT_READBACK | SEND_BIT_COPIES | SEND_BIT_TILES;
+
+#[inline]
+const fn send_kind_bit(kind: usize) -> u8 {
+    if kind < SEND_KIND_COUNT { 1u8 << kind } else { SEND_MASK_ALL }
+}
+
+fn parse_scoped_sends(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_SCOPED_SENDS` (default ON; `=0` kill-switch restores legacy all-kinds/all-flights
+/// synchronization for the layer's `SEND_*` fences).
+#[inline]
+fn scoped_sends_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_scoped_sends(std::env::var("LARP_SCOPED_SENDS").ok().as_deref());
+        tracing::info!(
+            on,
+            "host sends: per-kind scoped send fences (LARP_SCOPED_SENDS=0 disables)"
+        );
+        on
+    })
+}
+
+/// Per-`SEND_*`-kind monotonic fence & generation tracker replacing the single
+/// global `sends_made` / `sends_at` / `graphics_send_all` barrier between
+/// `GRAPHICS` and `COMPUTE`.
+struct ScopedSendTracker {
+    /// Bitmask of `SEND_*` kinds executed immediately on `GRAPHICS` during the
+    /// current submission, drained by [`Host::sends_signal`].
+    pending_mask: std::sync::atomic::AtomicU8,
+    /// Per-kind `GRAPHICS` fence value signalled behind the latest send of that
+    /// kind (either from `sends_signal` or from `PreBatch` in `Host::submit`).
+    gfx_send_fence: [std::sync::atomic::AtomicU64; SEND_KIND_COUNT],
+    /// Per-kind monotonic generation bumped on every `publish_gfx_fence` update.
+    gfx_send_gen: [std::sync::atomic::AtomicU64; SEND_KIND_COUNT],
+    /// Per-kind `COMPUTE` fence value of the latest `COMPUTE` flight that may
+    /// read or transition resources written by a `GRAPHICS` send of that kind.
+    compute_reader_fence: [std::sync::atomic::AtomicU64; SEND_KIND_COUNT],
+    /// Highest `COMPUTE` fence whose flight ever bound/clobbered a view heap
+    /// (can access bindless textures via `ResourceDescriptorHeap` / tables).
+    compute_bindless_fence: std::sync::atomic::AtomicU64,
+    /// Highest `COMPUTE` fence whose `Touch` was `None` (unknown; counts as
+    /// `WHY_SEND` rather than `WHY_UNTOLD` when matched).
+    compute_unknown_fence: std::sync::atomic::AtomicU64,
+}
+
+impl ScopedSendTracker {
+    const fn new() -> Self {
+        Self {
+            pending_mask: std::sync::atomic::AtomicU8::new(0),
+            gfx_send_fence: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
+            gfx_send_gen: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
+            compute_reader_fence: [const { std::sync::atomic::AtomicU64::new(0) }; SEND_KIND_COUNT],
+            compute_bindless_fence: std::sync::atomic::AtomicU64::new(0),
+            compute_unknown_fence: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    const fn effective_mask(kind: usize, scoped: bool) -> u8 {
+        if scoped { send_kind_bit(kind) } else { SEND_MASK_ALL }
+    }
+
+    #[inline]
+    fn mark_pending(&self, kind: usize, scoped: bool) {
+        self.pending_mask.fetch_or(Self::effective_mask(kind, scoped), Ordering::Release);
+    }
+
+    #[inline]
+    fn take_pending_mask(&self) -> u8 {
+        self.pending_mask.swap(0, Ordering::AcqRel)
+    }
+
+    fn publish_gfx_fence(&self, mask: u8, fence: u64) {
+        if mask == 0 || fence == 0 {
+            return;
+        }
+        for k in 0..SEND_KIND_COUNT {
+            if (mask & (1u8 << k)) != 0 {
+                let prev = self.gfx_send_fence[k].fetch_max(fence, Ordering::Release);
+                if fence > prev {
+                    self.gfx_send_gen[k].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn required_gfx_fence(&self, reader_mask: u8, scoped: bool) -> u64 {
+        let mask = if scoped { reader_mask } else { SEND_MASK_ALL };
+        if mask == 0 {
+            return 0;
+        }
+        let mut need = 0u64;
+        for k in 0..SEND_KIND_COUNT {
+            if (mask & (1u8 << k)) != 0 {
+                need = need.max(self.gfx_send_fence[k].load(Ordering::Acquire));
+            }
+        }
+        need
+    }
+
+    fn publish_compute_reader(
+        &self,
+        reader_mask: u8,
+        fence: u64,
+        uses_view_heap: bool,
+        unknown_touch: bool,
+        scoped: bool,
+    ) {
+        if fence == 0 {
+            return;
+        }
+        let mask = if !scoped || unknown_touch { SEND_MASK_ALL } else { reader_mask };
+        for k in 0..SEND_KIND_COUNT {
+            if (mask & (1u8 << k)) != 0 {
+                self.compute_reader_fence[k].fetch_max(fence, Ordering::Release);
+            }
+        }
+        if !scoped || unknown_touch || uses_view_heap {
+            self.compute_bindless_fence.fetch_max(fence, Ordering::Release);
+        }
+        if unknown_touch {
+            self.compute_unknown_fence.fetch_max(fence, Ordering::Release);
+        }
+    }
+
+    fn required_compute_fence(&self, kind: usize, scoped: bool) -> (u64, bool) {
+        let fence = if scoped && kind < SEND_KIND_COUNT {
+            self.compute_reader_fence[kind].load(Ordering::Acquire)
+        } else {
+            let mut need = 0u64;
+            for slot in &self.compute_reader_fence {
+                need = need.max(slot.load(Ordering::Acquire));
+            }
+            need
+        };
+        let unknown = fence > 0 && self.compute_unknown_fence.load(Ordering::Acquire) >= fence;
+        (fence, unknown)
+    }
+
+    #[inline]
+    fn bindless_compute_fence(&self) -> u64 {
+        self.compute_bindless_fence.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn unknown_compute_fence(&self) -> u64 {
+        self.compute_unknown_fence.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn gfx_generation(&self, kind: usize) -> u64 {
+        self.gfx_send_gen[kind].load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    fn pending_mask(&self) -> u8 {
+        self.pending_mask.load(Ordering::Acquire)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ComputeSendInputs {
+    own: bool,
+    has_card: bool,
+    has_queue_job: bool,
+    has_readback_or_backs: bool,
+    has_rt: bool,
+    uses_view_heap: bool,
+    has_named_textures: bool,
+    has_pass_state: bool,
+    has_gpu_commands: bool,
+    has_buffer_work: bool,
+}
+
+fn compute_send_mask(inputs: ComputeSendInputs) -> u8 {
+    if inputs.own
+        || inputs.has_card
+        || inputs.has_queue_job
+        || inputs.has_readback_or_backs
+        || inputs.has_rt
+    {
+        return SEND_MASK_ALL;
+    }
+    let mut mask = 0u8;
+    if inputs.uses_view_heap || inputs.has_pass_state {
+        mask |= SEND_MASK_BINDLESS_TEXTURES | SEND_BIT_PLACED_RT;
+    }
+    if inputs.has_named_textures {
+        mask |= SEND_BIT_OBJECT_TEXTURES | SEND_BIT_PLACED_RT;
+    }
+    if inputs.has_gpu_commands || inputs.has_buffer_work {
+        mask |= SEND_MASK_BUFFERS_AND_TILES;
+    }
+    mask
+}
+
+fn compute_send_mask_for_runs(runs: &[&HostList], own: bool, has_card: bool) -> u8 {
+    if own || has_card {
+        return SEND_MASK_ALL;
+    }
+    let mut inputs = ComputeSendInputs::default();
+    for r in runs {
+        if r.has_queue_job.load(Ordering::Relaxed)
+            || r.has_raw_backs.load(Ordering::Relaxed)
+            || r.has_texture_backs.load(Ordering::Relaxed)
+            || r.has_readback_objs.load(Ordering::Relaxed)
+            || r.rt_read.load(Ordering::Relaxed)
+            || r.rt_write.load(Ordering::Relaxed)
+            || r.has_rt_boundary.load(Ordering::Relaxed)
+            || r.has_rt_built.load(Ordering::Relaxed)
+        {
+            return SEND_MASK_ALL;
+        }
+        inputs.uses_view_heap |= r.ever_used_view_heap();
+        inputs.has_pass_state |= r.pass_state.load(Ordering::Relaxed) != PASS_STATE_NONE;
+        inputs.has_named_textures |=
+            r.has_named.load(Ordering::Relaxed) || r.has_entries.load(Ordering::Relaxed);
+        inputs.has_gpu_commands |= r.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS;
+        inputs.has_buffer_work |= r.has_copies_held.load(Ordering::Relaxed)
+            || r.has_held_spans.load(Ordering::Relaxed)
+            || r.fed_held_ptr.load(Ordering::Relaxed) != 0
+            || r.has_buffer_reads.load(Ordering::Relaxed)
+            || r.has_staged_dirs.load(Ordering::Relaxed)
+            || r.has_card_fills.load(Ordering::Relaxed)
+            || r.has_mdei_pre.load(Ordering::Relaxed)
+            || r.has_card_reads.load(Ordering::Relaxed)
+            || r.has_card_declared.load(Ordering::Relaxed)
+            || r.has_card_closed.load(Ordering::Relaxed)
+            || r.has_copies.load(Ordering::Relaxed);
+    }
+    compute_send_mask(inputs)
+}
+
+/// Narrows a `SEND_OBJECT_TEXTURES` (`any_bindless`) `COMPUTE` wait across flights
+/// strictly above `floor = bindless.max(unknown).max(waited)` and up to `obj_fence`.
+/// Fails closed to `(obj_fence, false)` if `obj_fence` is not yet observed in `flights`.
+fn select_scoped_texture_wait<F>(
+    flights: &[F],
+    floor: u64,
+    obj_fence: u64,
+    mut inspect: impl FnMut(&F) -> (u64, u8, Option<bool>),
+) -> Option<(u64, bool)> {
+    let mut max_seen = 0u64;
+    for flight in flights.iter().rev() {
+        let (fence, mask, touches_opt) = inspect(flight);
+        if fence > max_seen {
+            max_seen = fence;
+        }
+        if fence <= floor {
+            break;
+        }
+        if fence > obj_fence || (mask & SEND_BIT_OBJECT_TEXTURES) == 0 {
+            continue;
+        }
+        if (mask & SEND_BIT_EVENT_TEXTURES) != 0 {
+            return Some((fence, false));
+        }
+        match touches_opt {
+            None | Some(true) => return Some((fence, true)),
+            Some(false) => {}
+        }
+    }
+    if max_seen < obj_fence {
+        return Some((obj_fence, false));
+    }
+    None
+}
+
 pub(crate) struct Host {
     pub(crate) dynamic_depth_bias: bool,
     pub(crate) device: ID3D12Device,
@@ -286,12 +572,9 @@ pub(crate) struct Host {
     /// Per host queue, the other queue's fence value the title's waits put
     /// its work behind, the highest so far ([`Host::title_ordered`]).
     ordered: [std::sync::atomic::AtomicU64; 2],
-    /// A send of the layer's went to the graphics queue in the submission
-    /// being prepared ([`Host::graphics_send`], [`Host::sends_signal`]).
-    sends_made: std::sync::atomic::AtomicBool,
-    /// The graphics queue's fence value signalled behind the layer's last
-    /// sends ([`Host::sends_signal`]).
-    sends_at: std::sync::atomic::AtomicU64,
+    /// Per-`SEND_*`-kind monotonic fence tracker replacing the single global
+    /// `sends_made` / `sends_at` barrier (`LARP_SCOPED_SENDS`, default ON).
+    scoped_sends: ScopedSendTracker,
     /// The copy queue: frame-critical copies (`Object`, `Taken`, `Heap`, `Directory`)
     /// from upload memory into buffers in the card's memory, run beside the host queues.
     copy_queue: ID3D12CommandQueue,
@@ -5131,8 +5414,7 @@ fn create() -> windows::core::Result<Host> {
             waited: Mutex::new([0; 2]),
             waited_atomic: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
-            sends_made: std::sync::atomic::AtomicBool::new(false),
-            sends_at: std::sync::atomic::AtomicU64::new(0),
+            scoped_sends: ScopedSendTracker::new(),
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
@@ -6179,6 +6461,10 @@ const COLD_CARD_DECLARED: u64 = 1 << 11;
 const COLD_CARD_CLOSED: u64 = 1 << 12;
 const COLD_CARD_FILLS: u64 = 1 << 13;
 const COLD_SCRATCH: u64 = 1 << 14;
+/// Sentinel stored in `HostList::bound_view_heap` when a foreign/internal pass
+/// clobbers the bound descriptor heap via `set_bound_view_heap(0)`. Keeps
+/// `ever_used_view_heap()` `true` without changing `HostList`'s struct layout.
+const BOUND_VIEW_HEAP_CLOBBERED: usize = usize::MAX;
 
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
@@ -6501,7 +6787,7 @@ struct PreBatch<'a> {
     held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     retained: Vec<ID3D12Resource>,
     lists: Vec<Option<ID3D12CommandList>>,
-    needs_sends_at: bool,
+    sends_mask: u8,
 }
 
 impl<'a> PreBatch<'a> {
@@ -6513,7 +6799,7 @@ impl<'a> PreBatch<'a> {
             held: Vec::new(),
             retained: Vec::new(),
             lists: Vec::new(),
-            needs_sends_at: false,
+            sends_mask: 0,
         }
     }
 
@@ -6532,13 +6818,13 @@ impl<'a> PreBatch<'a> {
         &self.open_cmd().list
     }
 
-    fn list(&mut self) -> &ID3D12GraphicsCommandList {
-        self.needs_sends_at = true;
+    fn list_for(&mut self, kind: usize) -> &ID3D12GraphicsCommandList {
+        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
         self.open_list()
     }
 
-    fn list7(&mut self) -> &ID3D12GraphicsCommandList7 {
-        self.needs_sends_at = true;
+    fn list7_for(&mut self, kind: usize) -> &ID3D12GraphicsCommandList7 {
+        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
         &self.open_cmd().list7
     }
 
@@ -6568,16 +6854,16 @@ impl<'a> PreBatch<'a> {
         }
     }
 
-    fn push_closed(&mut self, small: Small) {
-        self.needs_sends_at = true;
+    fn push_closed_for(&mut self, small: Small, kind: usize) {
+        self.sends_mask |= ScopedSendTracker::effective_mask(kind, scoped_sends_on());
         self.flush_open();
         self.lists.push(Some(small.1.list.clone().into()));
         keep_small(self.number, small, Vec::new());
     }
 
-    fn finish(mut self) -> (Vec<Option<ID3D12CommandList>>, bool) {
+    fn finish(mut self) -> (Vec<Option<ID3D12CommandList>>, u8) {
         self.flush_open();
-        (self.lists, self.needs_sends_at)
+        (self.lists, self.sends_mask)
     }
 }
 
@@ -7090,7 +7376,7 @@ fn record_plane_pass(
     }
     let needed = (slice_range.len() * mip_range.len()) as u32;
     let bound_heap = if twin_same_heap_enabled() {
-        let h = host_list.bound_view_heap.load(Ordering::Relaxed);
+        let h = host_list.current_bound_view_heap();
         if h != 0 {
             let title_heap = crate::descriptor::heap(h as crate::object::This);
             if let Some(hh) = title_heap.host()
@@ -7123,7 +7409,7 @@ fn record_plane_pass(
     unsafe {
         if !kept_heaps {
             list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-            host_list.bound_view_heap.store(0, Ordering::Relaxed);
+            host_list.set_bound_view_heap(0);
         }
         list.SetGraphicsRootSignature(root);
         list.SetPipelineState(pipeline);
@@ -9971,6 +10257,8 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    /// Per-`SEND_*`-kind mask of resources this flight may observe (`COMPUTE`).
+    send_reader_mask: u8,
 }
 
 /// What a flight's lists touch (`larpcity/larp` #1447, ExzoTikStyle):
@@ -10027,6 +10315,8 @@ struct Flight {
     /// True if landing this flight needs per-list `HostList` visits on `larp-relay`
     /// (readbacks, diagnostics, or non-zero `cardzones` keys).
     has_land_work: bool,
+    /// Per-`SEND_*`-kind mask of resources this flight may observe (`COMPUTE`).
+    send_reader_mask: u8,
     /// Wave D.2: immutable list count accounted into `Line::lists` when pushed so
     /// `relay_land` decrements `line.lists` in O(1) without rescanning `line.line`.
     lists_count: usize,
@@ -15461,7 +15751,7 @@ impl Host {
         };
         let t_own = hitch_on.then(std::time::Instant::now);
         let standalone = if let Some(batch) = pre.as_deref_mut() {
-            record_owned(batch.list());
+            record_owned(batch.list_for(crate::queues::SEND_READBACK));
             None
         } else {
             let Some((lease, cmd)) = self.small_list() else {
@@ -17145,9 +17435,9 @@ impl Host {
                 }
                 let any_ready = direct_textures.iter().any(|(h, _)| h.ready());
                 if any_ready {
-                    self.graphics_send_all(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
+                    self.graphics_send_scoped(crate::queues::SEND_EVENT_TEXTURES, pre.is_some());
                 } else if pre.is_none() {
-                    self.sends_made.store(true, Ordering::Relaxed);
+                    self.mark_send_pending(crate::queues::SEND_EVENT_TEXTURES);
                 }
                 let to_copy: Vec<D3D12_RESOURCE_BARRIER> = direct_textures
                     .iter()
@@ -17193,7 +17483,7 @@ impl Host {
                     }
                 };
                 if let Some(batch) = pre {
-                    record_tex(batch.list());
+                    record_tex(batch.list_for(crate::queues::SEND_EVENT_TEXTURES));
                 } else {
                     let Some((lease, cmd)) = self.small_list() else {
                         fail(format_args!("no host list for the texture events' uploads"));
@@ -17734,12 +18024,12 @@ impl Host {
                     }
                 }
                 if batch.needs_compute_wait {
-                    self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
+                    self.graphics_send_scoped(crate::queues::SEND_MIP_HANDLES, pre.is_some());
                 } else if pre.is_none() {
-                    self.sends_made.store(true, Ordering::Relaxed);
+                    self.mark_send_pending(crate::queues::SEND_MIP_HANDLES);
                 }
                 if let Some(pre_batch) = pre {
-                    pre_batch.push_closed(direct_cmd);
+                    pre_batch.push_closed_for(direct_cmd, crate::queues::SEND_MIP_HANDLES);
                 } else {
                     self.behind_upload(crate::queues::GRAPHICS);
                     let cmd_list: ID3D12CommandList = direct_cmd.1.list.clone().into();
@@ -18189,9 +18479,9 @@ impl Host {
             seen_buffers.clear();
         }
         if needs_compute_wait {
-            self.graphics_send_all(crate::queues::SEND_MIP_HANDLES, pre.is_some());
+            self.graphics_send_scoped(crate::queues::SEND_MIP_HANDLES, pre.is_some());
         } else if pre.is_none() {
-            self.sends_made.store(true, Ordering::Relaxed);
+            self.mark_send_pending(crate::queues::SEND_MIP_HANDLES);
         }
         let batched = pre.is_some();
         let mut standalone = if !batched {
@@ -18204,7 +18494,7 @@ impl Host {
             None
         };
         let list: &ID3D12GraphicsCommandList = if batched {
-            pre.as_deref_mut().unwrap().list()
+            pre.as_deref_mut().unwrap().list_for(crate::queues::SEND_MIP_HANDLES)
         } else {
             &standalone.as_ref().unwrap().1.list
         };
@@ -18686,7 +18976,7 @@ impl Host {
             }
         }
         if any_bindless {
-            self.graphics_send_all(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some());
+            self.graphics_send_scoped_textures(crate::queues::SEND_OBJECT_TEXTURES, pre.is_some(), &ptrs);
         } else {
             let any_run_names = pre.is_none()
                 && runs.iter().any(|r| {
@@ -18739,7 +19029,7 @@ impl Host {
         let t3 = hitch.then(std::time::Instant::now);
         if let Some(batch) = pre.as_deref_mut() {
             if any_bindless {
-                record_objs(batch.list());
+                record_objs(batch.list_for(crate::queues::SEND_OBJECT_TEXTURES));
             } else {
                 record_objs(batch.list_without_sends_at());
             }
@@ -19138,7 +19428,7 @@ impl Host {
         let defer_exec =
             flown && queue == crate::queues::GRAPHICS && cardbefore_prepend_on() && (!dirty.is_empty() || !copies.is_empty());
         if (!dirty.is_empty() || !copies.is_empty()) && !defer_exec {
-            self.sends_made.store(true, Ordering::Relaxed);
+            self.mark_send_pending(crate::queues::SEND_COPIES);
         }
         if let Some((latest, named)) = &air
             && (!dirty.is_empty() || !copies.is_empty())
@@ -20831,7 +21121,7 @@ impl Host {
     }
 
     /// [`Host::compute_lists`] fast path when no graphics flight is in the air above `floor`.
-    fn compute_lists_no_flights(&self, title: u64, setup: bool) {
+    fn compute_lists_no_flights(&self, title: u64, setup: bool, sends_fence: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
         let mut raise = |value: u64, why: usize| {
@@ -20842,7 +21132,7 @@ impl Host {
         if setup {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        raise(sends_fence, crate::queues::WHY_SEND);
         let (value, why) = need;
         self.order(COMPUTE, value, why);
     }
@@ -20893,13 +21183,14 @@ impl Host {
         })
     }
 
-    /// Fast unconditional counterpart of [`Host::graphics_send_mode`] when `touches`
-    /// is always false (bindless textures, mip handles, tile mappings): never
-    /// materializes `FlightTouch::Later` (`Touch::of`) under `LINE.lock()`.
-    fn graphics_send_all(&self, kind: usize, deferred_in_pre: bool) {
-        if !deferred_in_pre {
-            self.sends_made.store(true, Ordering::Relaxed);
-        }
+    #[inline]
+    fn mark_send_pending(&self, kind: usize) {
+        self.scoped_sends.mark_pending(kind, scoped_sends_on());
+    }
+
+    /// Legacy all-flights `GRAPHICS -> COMPUTE` barrier used only when the
+    /// `LARP_SCOPED_SENDS=0` kill-switch is active.
+    fn graphics_send_unscoped_legacy(&self, kind: usize) {
         let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut latest = 0u64;
             let mut named = false;
@@ -20920,6 +21211,93 @@ impl Host {
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
             if self.order(crate::queues::GRAPHICS, latest, why) && !named {
+                crate::queues::untold_send(kind);
+            }
+        }
+    }
+
+    /// Per-`SEND_*`-kind replacement for the global `GRAPHICS -> COMPUTE` wait:
+    /// orders `GRAPHICS` strictly behind the newest `COMPUTE` flight whose
+    /// `send_reader_mask` includes `kind` (e.g. skipping pure root-buffer or
+    /// barrier-only compute flights when uploading/transitioning `Hosted`
+    /// textures or unmapping tiles), and records only `kind`'s pending bit
+    /// when `!deferred_in_pre`. Falls back to [`Self::graphics_send_unscoped_legacy`]
+    /// when `LARP_SCOPED_SENDS=0`.
+    fn graphics_send_scoped(&self, kind: usize, deferred_in_pre: bool) {
+        let scoped = scoped_sends_on();
+        if !deferred_in_pre {
+            self.scoped_sends.mark_pending(kind, scoped);
+        }
+        if !scoped {
+            self.graphics_send_unscoped_legacy(kind);
+            return;
+        }
+        let (target, unknown) = self.scoped_sends.required_compute_fence(kind, true);
+        if target == 0 {
+            return;
+        }
+        let why = if unknown { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
+        if self.order(crate::queues::GRAPHICS, target, why) && !unknown {
+            crate::queues::untold_send(kind);
+        }
+    }
+
+    /// As [`Self::graphics_send_scoped`] for bindless `SEND_OBJECT_TEXTURES`
+    /// (`ptrs` of uploaded `HostTexture`s): additionally narrows past newer
+    /// `COMPUTE` flights that did NOT bind a view heap and only named disjoint
+    /// textures, failing closed if a matching flight is not yet in `QUEUE_RINGS`.
+    fn graphics_send_scoped_textures(&self, kind: usize, deferred_in_pre: bool, ptrs: &[usize]) {
+        let scoped = scoped_sends_on();
+        if !deferred_in_pre {
+            self.scoped_sends.mark_pending(kind, scoped);
+        }
+        if !scoped {
+            self.graphics_send_unscoped_legacy(kind);
+            return;
+        }
+        let (obj_fence, _) = self.scoped_sends.required_compute_fence(kind, true);
+        if obj_fence == 0 {
+            return;
+        }
+        let waited = self.waited_val(crate::queues::GRAPHICS);
+        if obj_fence <= waited || fence_reached(&self.fences[crate::queues::COMPUTE], obj_fence) {
+            return;
+        }
+        let bindless = self.scoped_sends.bindless_compute_fence();
+        let unknown = self.scoped_sends.unknown_compute_fence();
+        let base = bindless.max(unknown);
+        let floor = base.max(waited);
+        let (target, named) = if obj_fence <= floor {
+            (obj_fence, obj_fence <= unknown)
+        } else {
+            let scanned = self.flights_lazy(crate::queues::COMPUTE, floor, |flights, w| {
+                select_scoped_texture_wait(flights, floor.max(w), obj_fence, |flight| {
+                    let touches = if (flight.send_reader_mask & SEND_BIT_OBJECT_TEXTURES) != 0
+                        && (flight.send_reader_mask & SEND_BIT_EVENT_TEXTURES) == 0
+                        && flight.fence <= obj_fence
+                    {
+                        flight.touch_ref().map(|t| ptrs.iter().any(|p| t.textures.contains_key(p)))
+                    } else {
+                        Some(false)
+                    };
+                    (flight.fence, flight.send_reader_mask, touches)
+                })
+            });
+            match scanned {
+                Some(Some(hit)) => hit,
+                Some(None) => (base, base > 0 && base <= unknown),
+                None => {
+                    if fence_reached(&self.fences[crate::queues::COMPUTE], obj_fence) {
+                        (base, base > 0 && base <= unknown)
+                    } else {
+                        (obj_fence, obj_fence <= unknown)
+                    }
+                }
+            }
+        };
+        if target > 0 {
+            let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
+            if self.order(crate::queues::GRAPHICS, target, why) && !named {
                 crate::queues::untold_send(kind);
             }
         }
@@ -20980,7 +21358,7 @@ impl Host {
     /// before `pre_lists` even executes).
     fn graphics_send_mode(&self, kind: usize, deferred_in_pre: bool, touches: impl Fn(&Touch) -> bool) {
         if !deferred_in_pre {
-            self.sends_made.store(true, Ordering::Relaxed);
+            self.mark_send_pending(kind);
         }
         let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut latest = 0u64;
@@ -21014,7 +21392,7 @@ impl Host {
     /// video planes.
     fn graphics_send_targeted(&self, kind: usize, mark_sends_made: bool, touches: impl Fn(&Touch) -> bool) {
         if mark_sends_made {
-            self.sends_made.store(true, Ordering::Relaxed);
+            self.mark_send_pending(kind);
         }
         let decided = self.flights_lazy(crate::queues::COMPUTE, 0, |flights, waited| {
             let mut target = 0u64;
@@ -21061,12 +21439,13 @@ impl Host {
 
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
         let rt_tiles = self.rt_graphics_tiles_made.swap(false, Ordering::AcqRel);
-        if !self.sends_made.swap(false, Ordering::Relaxed) || !late {
+        let pending = self.scoped_sends.take_pending_mask();
+        if pending == 0 || !late {
             return;
         }
         match self.signal(submitted, crate::queues::GRAPHICS) {
             Ok(value) => {
-                self.sends_at.store(value, Ordering::Release);
+                self.scoped_sends.publish_gfx_fence(pending, value);
                 if rt_tiles {
                     self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                 }
@@ -21085,7 +21464,7 @@ impl Host {
     /// compute submission from here on goes behind it ([`Host::sends_signal`]).
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         if unmaps {
-            self.graphics_send_all(crate::queues::SEND_TILES, false);
+            self.graphics_send_scoped(crate::queues::SEND_TILES, false);
             // Order unmaps behind any in-flight `copy_queue` / `stream_copy_queue` uploads
             // (e.g. `early_copy_kick` `pieces` copies) so `UpdateTileMappings(NULL)` never
             // overlaps with active DMA into the same reserved buffer.
@@ -21094,7 +21473,7 @@ impl Host {
             if tiles_after_copies_enabled(self.is_amd()) {
                 self.behind_copies(crate::queues::GRAPHICS);
             }
-            self.sends_made.store(true, Ordering::Relaxed);
+            self.mark_send_pending(crate::queues::SEND_TILES);
         }
         // Order behind any queued RT new-tile maps on `copy_queue` so `UpdateTileMappings`
         // on GRAPHICS and `copy_queue` never overlap on the same reserved RT resource (`id=1047`).
@@ -21332,7 +21711,7 @@ impl Host {
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
     /// ([`Host::title_ordered`]).
-    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
+    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool, sends_fence: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut need = (title, crate::queues::WHY_TITLE);
         let mut raise = |value: u64, why: usize| {
@@ -21343,7 +21722,7 @@ impl Host {
         if setup {
             raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        raise(sends_fence, crate::queues::WHY_SEND);
         let mut found = [0; 2];
         if let Some((shared, untold)) = self.flights_lazy(GRAPHICS, floor, |flights, waited| across_lazy(COMPUTE, c, flights, waited, floor)) {
             let (value, why) = Self::list_wait(shared, untold);
@@ -21492,6 +21871,7 @@ impl Host {
             sent_at: sent.sent_at,
             effects,
             has_land_work,
+            send_reader_mask: sent.send_reader_mask,
             lists_count,
         }));
         PUSHED_MAX.fetch_max(flight_num, Ordering::Release);
@@ -21598,7 +21978,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("placedrt pre-clear list did not close ({e})"));
         }
-        self.sends_made.store(true, Ordering::Relaxed);
+        self.mark_send_pending(SEND_PLACED_RT);
         self.card_sent(crate::queues::GRAPHICS);
         keep_small_with_resources(number, (lease, cmd), Vec::new(), retained);
     }
@@ -21743,6 +22123,7 @@ impl Host {
             sent_at,
             effects: false,
             has_land_work: false,
+            send_reader_mask: SEND_MASK_ALL,
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
@@ -21830,6 +22211,7 @@ impl Host {
             sent_at: sent.sent_at,
             effects,
             has_land_work: false,
+            send_reader_mask: sent.send_reader_mask,
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(number, Ordering::Release);
@@ -21919,6 +22301,7 @@ impl Host {
             sent_at: crate::cardzones::sent_at(),
             effects: false,
             has_land_work: false,
+            send_reader_mask: SEND_MASK_ALL,
             lists_count: 1,
         }));
         PUSHED_MAX.fetch_max(this_submission, Ordering::Release);
@@ -22247,7 +22630,7 @@ impl Host {
         if crate::placedrt::has_pending() {
             if let Some(pre) = pre_lists.as_mut() {
                 let mut retained = Vec::new();
-                if crate::placedrt::drain_into(self, pre.list7(), &mut retained) > 0 {
+                if crate::placedrt::drain_into(self, pre.list7_for(SEND_PLACED_RT), &mut retained) > 0 {
                     pre.hold_resources(retained);
                 }
             } else {
@@ -22261,9 +22644,7 @@ impl Host {
         // `ExecuteCommandLists` + cross-queue wait).
         let need_object_send = !own
             && (queue == crate::queues::GRAPHICS
-                || runs.iter().any(|r| {
-                    r.has_named.load(Ordering::Relaxed) || r.bound_view_heap.load(Ordering::Relaxed) != 0
-                }));
+                || runs.iter().any(|r| r.has_named.load(Ordering::Relaxed) || r.ever_used_view_heap()));
         let object_writes = if need_object_send {
             self.object_send(this_submission, pre_lists.as_mut(), runs)
         } else {
@@ -22884,20 +23265,21 @@ impl Host {
         // BEFORE `Touch::of` so eager `FlightTouch::Ready` and lazy `FlightTouch::Later`
         // both use identical final group indices matching `marks`.
         let mut pre_count = 0usize;
-        let mut pre_needs_sends_at = false;
+        let mut pre_sends_mask: u8 = 0;
         let mut pre_marked = false;
+        let scoped_sends = scoped_sends_on();
         if late {
-            let (mut pre_vec, mut needs_sends) = match pre_lists.take() {
+            let (mut pre_vec, mut sends_mask) = match pre_lists.take() {
                 Some(batch) => batch.finish(),
-                None => (Vec::new(), false),
+                None => (Vec::new(), 0),
             };
             if !card_pre_exec.is_empty() {
                 pre_vec.extend(card_pre_exec);
-                needs_sends = true;
+                sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, scoped_sends);
             }
             if !pre_vec.is_empty() {
                 pre_count = pre_vec.len();
-                pre_needs_sends_at = needs_sends;
+                pre_sends_mask = sends_mask;
                 for e in &mut *ends {
                     *e += pre_count;
                 }
@@ -22913,12 +23295,12 @@ impl Host {
                     lists.splice(0..0, pre_vec);
                 }
                 // When title async compute is actively submitting and title draws
-                // follow `[pre_lists..., card_before...]` needing `sends_at`, place a
-                // fence mark right after them so subsequent compute submissions wait
-                // only for the upload/card-sync prefix instead of the full render pass.
+                // follow `[pre_lists..., card_before...]` with non-zero `pre_sends_mask`,
+                // place a fence mark right after them so subsequent compute submissions
+                // needing those kinds wait only for the upload/card-sync prefix.
                 let pre_compute_active = last_c != 0
                     && crate::frame::current().saturating_sub(last_c) <= 4;
-                if pre_needs_sends_at && pre_count < lists.len() && pre_compute_active {
+                if pre_sends_mask != 0 && pre_count < lists.len() && pre_compute_active {
                     ends.insert(0, pre_count);
                     for g in &mut groups_of {
                         *g += 1;
@@ -22927,6 +23309,20 @@ impl Host {
                 }
             }
         }
+        let compute_send_mask_val = if late && queue == crate::queues::COMPUTE {
+            if scoped_sends {
+                compute_send_mask_for_runs(runs, own, card.is_some())
+            } else {
+                SEND_MASK_ALL
+            }
+        } else {
+            SEND_MASK_ALL
+        };
+        let compute_sends_fence = if late && queue == crate::queues::COMPUTE {
+            self.scoped_sends.required_gfx_fence(compute_send_mask_val, scoped_sends)
+        } else {
+            0
+        };
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. When the opposite queue has no flights above
@@ -22936,7 +23332,7 @@ impl Host {
             None
         } else if !own && !self.flies_above(crate::queues::other(queue), floor) {
             if queue == crate::queues::COMPUTE {
-                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
+                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup, compute_sends_fence);
             }
             Some(FlightTouch::Later {
                 noted,
@@ -22948,7 +23344,7 @@ impl Host {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(&t, floor);
             } else {
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup, compute_sends_fence);
             }
             Some(FlightTouch::Ready(t))
         };
@@ -23046,6 +23442,16 @@ impl Host {
             if has_rt_work {
                 self.last_rt_touch_fence[queue].fetch_max(fence, Ordering::Release);
             }
+            if queue == crate::queues::COMPUTE {
+                let uses_view_heap = (compute_send_mask_val & SEND_BIT_EVENT_TEXTURES) != 0;
+                self.scoped_sends.publish_compute_reader(
+                    compute_send_mask_val,
+                    fence,
+                    uses_view_heap,
+                    touch.is_none(),
+                    scoped_sends,
+                );
+            }
             if let Some(FlightTouch::Ready(t)) = touch.as_mut() {
                 t.resolve_marks(&marks, fence);
             }
@@ -23090,9 +23496,9 @@ impl Host {
             for directory in staged_directories {
                 directory.read_by(queue, fence);
             }
-            if pre_count > 0 && pre_needs_sends_at {
+            if pre_count > 0 && pre_sends_mask != 0 {
                 let pre_fence = if pre_marked { marks.first().copied().unwrap_or(fence) } else { fence };
-                self.sends_at.store(pre_fence, Ordering::Release);
+                self.scoped_sends.publish_gfx_fence(pre_sends_mask, pre_fence);
             }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
@@ -23137,6 +23543,7 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                send_reader_mask: compute_send_mask_val,
             };
             working(was_working);
             return Some((submitted, sent));
@@ -25416,7 +25823,7 @@ impl HostList {
         if !twin_same_heap_enabled() {
             return None;
         }
-        let h = self.bound_view_heap.load(Ordering::Relaxed);
+        let h = self.current_bound_view_heap();
         if h == 0 {
             return None;
         }
@@ -25434,8 +25841,20 @@ impl HostList {
         Some((hh.cpu(first), hh.gpu_handle(first), hh.step()))
     }
 
+    #[inline(always)]
+    fn current_bound_view_heap(&self) -> usize {
+        let h = self.bound_view_heap.load(Ordering::Relaxed);
+        if h == BOUND_VIEW_HEAP_CLOBBERED { 0 } else { h }
+    }
+
+    #[inline(always)]
+    fn ever_used_view_heap(&self) -> bool {
+        self.bound_view_heap.load(Ordering::Relaxed) != 0
+    }
+
     pub(crate) fn set_bound_view_heap(&self, heap: usize) {
-        self.bound_view_heap.store(heap, Ordering::Relaxed);
+        let encoded = if heap == 0 { BOUND_VIEW_HEAP_CLOBBERED } else { heap };
+        self.bound_view_heap.store(encoded, Ordering::Relaxed);
     }
 
     /// Peeks the pending plane-pass state on this list without clearing it.
@@ -35354,6 +35773,7 @@ mod pending_write_tests {
             sent_at: crate::cardzones::Sending::default(),
             effects: false,
             has_land_work: false,
+            send_reader_mask: SEND_MASK_ALL,
         }
     }
 
@@ -36054,5 +36474,139 @@ mod pending_write_tests {
         tracker.note_required(14);
         assert_eq!(tracker.floor, 14);
         assert!(tracker.trailing.is_empty());
+    }
+
+    #[test]
+    fn scoped_send_tracker_monotonic_per_kind_and_deferred_in_pre() {
+        use crate::queues::{SEND_EVENT_TEXTURES, SEND_MIP_HANDLES, SEND_TILES};
+        let t = ScopedSendTracker::new();
+        assert_eq!(t.pending_mask(), 0);
+        assert_eq!(t.required_gfx_fence(SEND_MASK_ALL, true), 0);
+
+        // `deferred_in_pre == true` does NOT call `mark_pending`, so `sends_signal` sees 0.
+        assert_eq!(t.take_pending_mask(), 0);
+        // Deferred `PreBatch` publishes `SEND_MIP_HANDLES` at `pre_fence = 12`.
+        t.publish_gfx_fence(ScopedSendTracker::effective_mask(SEND_MIP_HANDLES, true), 12);
+        assert_eq!(t.gfx_generation(SEND_MIP_HANDLES), 1);
+        assert_eq!(t.gfx_generation(SEND_TILES), 0);
+        // Pure buffer/tile compute reader skips unrelated `SEND_MIP_HANDLES` fence.
+        assert_eq!(t.required_gfx_fence(SEND_MASK_BUFFERS_AND_TILES, true), 0);
+        // Bindless texture reader waits strictly on `12`.
+        assert_eq!(t.required_gfx_fence(SEND_MASK_BINDLESS_TEXTURES, true), 12);
+
+        // Out-of-order / smaller fence publication must remain monotonic and not bump gen.
+        t.publish_gfx_fence(SEND_BIT_MIP_HANDLES, 10);
+        assert_eq!(t.required_gfx_fence(SEND_BIT_MIP_HANDLES, true), 12);
+        assert_eq!(t.gfx_generation(SEND_MIP_HANDLES), 1);
+        t.publish_gfx_fence(SEND_BIT_MIP_HANDLES, 12);
+        assert_eq!(t.gfx_generation(SEND_MIP_HANDLES), 1);
+        t.publish_gfx_fence(SEND_BIT_MIP_HANDLES, 19);
+        assert_eq!(t.required_gfx_fence(SEND_BIT_MIP_HANDLES, true), 19);
+        assert_eq!(t.gfx_generation(SEND_MIP_HANDLES), 2);
+
+        // Immediate (`!deferred_in_pre`) `SEND_EVENT_TEXTURES` + `SEND_TILES` set only their bits.
+        t.mark_pending(SEND_EVENT_TEXTURES, true);
+        t.mark_pending(SEND_TILES, true);
+        let mask = t.take_pending_mask();
+        assert_eq!(mask, SEND_BIT_EVENT_TEXTURES | SEND_BIT_TILES);
+        assert_eq!(t.take_pending_mask(), 0);
+        t.publish_gfx_fence(mask, 25);
+        assert_eq!(t.required_gfx_fence(SEND_BIT_READBACK | SEND_BIT_COPIES, true), 0);
+        assert_eq!(t.required_gfx_fence(SEND_BIT_TILES, true), 25);
+        assert_eq!(t.required_gfx_fence(SEND_BIT_OBJECT_TEXTURES, true), 0);
+        assert_eq!(t.required_gfx_fence(SEND_BIT_EVENT_TEXTURES, true), 25);
+        assert_eq!(t.required_gfx_fence(SEND_MASK_ALL, true), 25);
+    }
+
+    #[test]
+    fn scoped_send_compute_reader_gating_no_missed_waits_and_kill_switch() {
+        use crate::queues::{
+            SEND_COPIES, SEND_EVENT_TEXTURES, SEND_MIP_HANDLES, SEND_OBJECT_TEXTURES, SEND_TILES,
+        };
+        assert!(parse_scoped_sends(None));
+        assert!(parse_scoped_sends(Some("1")));
+        assert!(parse_scoped_sends(Some("on")));
+        for off in ["0", "off", "FALSE", "no", " 0 "] {
+            assert!(!parse_scoped_sends(Some(off)), "{off}");
+        }
+
+        // Barrier-only / empty compute submission touches no send kind.
+        let empty = compute_send_mask(ComputeSendInputs::default());
+        assert_eq!(empty, 0);
+        // Pure root-buffer compute dispatch waits on buffers/tiles, not textures or placed RT.
+        let buf_only = compute_send_mask(ComputeSendInputs { has_gpu_commands: true, ..Default::default() });
+        assert_eq!(buf_only, SEND_MASK_BUFFERS_AND_TILES);
+        // Named-texture-only compute (no view heap) includes object textures + placed RT, not event/mip.
+        let named_only =
+            compute_send_mask(ComputeSendInputs { has_named_textures: true, ..Default::default() });
+        assert_eq!(named_only, SEND_BIT_OBJECT_TEXTURES | SEND_BIT_PLACED_RT);
+        // View-heap compute covers all bindless textures + placed RT.
+        let heap = compute_send_mask(ComputeSendInputs { uses_view_heap: true, ..Default::default() });
+        assert_eq!(heap, SEND_MASK_BINDLESS_TEXTURES | SEND_BIT_PLACED_RT);
+        // RT, queue jobs, card, own, and readbacks fail closed to SEND_MASK_ALL.
+        for inputs in [
+            ComputeSendInputs { has_rt: true, ..Default::default() },
+            ComputeSendInputs { has_queue_job: true, ..Default::default() },
+            ComputeSendInputs { has_card: true, ..Default::default() },
+            ComputeSendInputs { own: true, ..Default::default() },
+            ComputeSendInputs { has_readback_or_backs: true, ..Default::default() },
+        ] {
+            assert_eq!(compute_send_mask(inputs), SEND_MASK_ALL);
+        }
+
+        let t = ScopedSendTracker::new();
+        // Flight 10: view-heap compute reader.
+        t.publish_compute_reader(heap | buf_only, 10, true, false, true);
+        // Flight 11: pure buffer dispatch (no view heap, no named textures).
+        t.publish_compute_reader(buf_only, 11, false, false, true);
+        // Flight 12: named-texture-only compute (no view heap).
+        t.publish_compute_reader(named_only, 12, false, false, true);
+
+        // `SEND_EVENT_TEXTURES` / `SEND_MIP_HANDLES` stop at Flight 10 (not 12).
+        assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, true), (10, false));
+        assert_eq!(t.required_compute_fence(SEND_MIP_HANDLES, true), (10, false));
+        // `SEND_TILES` / `SEND_COPIES` stop at Flight 11 (not 12).
+        assert_eq!(t.required_compute_fence(SEND_TILES, true), (11, false));
+        assert_eq!(t.required_compute_fence(SEND_COPIES, true), (11, false));
+        // `SEND_OBJECT_TEXTURES` sees Flight 12 (`bindless` stays at 10).
+        assert_eq!(t.required_compute_fence(SEND_OBJECT_TEXTURES, true), (12, false));
+        assert_eq!(t.bindless_compute_fence(), 10);
+
+        // Narrowing `SEND_OBJECT_TEXTURES` past Flight 12 when Flight 12 does not name `tex_A`.
+        let flights_disjoint = [(10u64, heap, Some(false)), (11, buf_only, Some(false)), (12, named_only, Some(false))];
+        assert_eq!(select_scoped_texture_wait(&flights_disjoint, 10, 12, |&x| x), None);
+        // When Flight 12 names `tex_A`, must wait on 12 with `named = true`.
+        let flights_hit = [(10u64, heap, Some(false)), (12, named_only, Some(true))];
+        assert_eq!(select_scoped_texture_wait(&flights_hit, 10, 12, |&x| x), Some((12, true)));
+        // When Flight 12 has unknown touch (`None`), fail closed to `(12, true)`.
+        let flights_unknown = [(12u64, named_only, None)];
+        assert_eq!(select_scoped_texture_wait(&flights_unknown, 10, 12, |&x| x), Some((12, true)));
+        // When Flight 12 is not yet in the ring (`max_seen < obj_fence`), fail closed to `(12, false)`.
+        let flights_missing = [(10u64, heap, Some(false))];
+        assert_eq!(select_scoped_texture_wait(&flights_missing, 10, 12, |&x| x), Some((12, false)));
+
+        // Kill-switch (`scoped = false`) widens `mark_pending`, `required_gfx_fence`,
+        // `required_compute_fence`, and `publish_compute_reader` to all kinds.
+        t.mark_pending(SEND_MIP_HANDLES, false);
+        assert_eq!(t.take_pending_mask(), SEND_MASK_ALL);
+        t.publish_gfx_fence(SEND_BIT_MIP_HANDLES, 40);
+        assert_eq!(t.required_gfx_fence(0, false), 40);
+        assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, false), (12, false));
+        t.publish_compute_reader(0, 15, false, false, false);
+        assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, true), (15, false));
+        assert_eq!(t.bindless_compute_fence(), 15);
+    }
+
+    #[test]
+    fn send_all_unknown_touch_marks_why_send_and_no_global_bypass() {
+        use crate::queues::{SEND_EVENT_TEXTURES, SEND_TILES};
+        let t = ScopedSendTracker::new();
+        t.publish_compute_reader(0, 7, false, true, true);
+        assert_eq!(t.required_compute_fence(SEND_EVENT_TEXTURES, true), (7, true));
+        assert_eq!(t.required_compute_fence(SEND_TILES, true), (7, true));
+        assert_eq!(t.unknown_compute_fence(), 7);
+        // Out-of-range kind fails closed to SEND_MASK_ALL.
+        assert_eq!(ScopedSendTracker::effective_mask(99, true), SEND_MASK_ALL);
+        assert_eq!(t.required_compute_fence(99, true), (7, true));
     }
 }
