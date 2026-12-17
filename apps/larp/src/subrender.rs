@@ -1066,11 +1066,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<usize, String>
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return Ok(BUILT);
     };
-    // Up to 15 recording threads (`tag_index` 4-bit waiter tag 1..=15; retail table
-    // `s.added` provides 10 collision-free added slots `[21..=25, 40..=44]` -> up to
-    // 15 recording threads cleanly with zero multi-row table overlap and zero 4-bit
-    // tag overflow, `V3-2.7`).
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(15).min(MAX_TRACK_SLOTS - 1)) else {
+    // GitHub #3 safety cap: hard-cap recording workers at 10 (10 + 1 render = 11 <= 12)
+    // because retail `1.0.2.1` has a separate unpatched 16-bit context-slot mask at
+    // `0x1475E7EB8 = 0x0FFF` (12 slots `0..=11`, `title+0x247116e`). Raising past 11
+    // overflows `[grcContext + 0x12190]` to `0xFFFFFFFF` and faults at `title+0x4dbce6e`
+    // until all 473 references and `0x14a943ac0` backing capacity are audited.
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(10).min(MAX_TRACK_SLOTS - 1)) else {
         return Ok(BUILT);
     };
     let added = &s.added[..threads - BUILT];

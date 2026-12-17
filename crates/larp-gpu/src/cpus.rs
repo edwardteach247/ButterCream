@@ -156,16 +156,19 @@ impl Budget {
             Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
-            // Wave B.1 + C.2 + V3-2.7: 8C/16T (7700X) keeps optimal 8 recording workers;
-            // >= 24T scales to 12 and >= 32T (16C/32T X3D) scales to 14 recording workers
-            // (with workers 8..14 spilled onto CCD1 via `recordside.rs` and collision-free
-            // `[21..=25, 40..=44]` index bytes).
+            // Wave B.1 + C.2 + V3-2.7 + GitHub #3 fix: 8C/16T (7700X) keeps optimal 8
+            // recording workers. Cap `>= 24T` at 10 (not 12/14): retail `1.0.2.1`
+            // initializes a second 16-bit context-slot mask `0x1475E7EB8 = 0x0FFF`
+            // (12 slots `0..=11`, `title+0x247116e`). Exceeding 12 concurrent contexts
+            // (`12 workers + 1 render = 13`) causes `title+0x5eb21b0` to store
+            // `0xFFFFFFFF` into `[grcContext + 0x12190]` and crash at `title+0x4dbce6e`.
+            // 10 workers + 1 render thread = 11 <= 12 (1 spare slot) until all 473
+            // references to `[grcContext + 0x12190]` and `0x14a943ac0` are audited.
             Pool::Recording => match logical {
                 0..=11 => 5,
                 12..=15 => 6,
                 16..=23 => 8,
-                24..=31 => 12,
-                _ => 14,
+                _ => 10,
             },
         }
     }
@@ -290,14 +293,16 @@ mod tests {
             (Topology::of(6, 0, false), [4, 3, 3, 5]),
             (Topology::of(6, 0, true), [9, 3, 6, 6]),
             (Topology::of(8, 0, true), [12, 4, 8, 8]),
-            (Topology::of(12, 0, true), [18, 6, 8, 12]),
-            (Topology::of(16, 0, true), [24, 6, 8, 14]),
+            (Topology::of(12, 0, true), [18, 6, 8, 10]),
+            (Topology::of(16, 0, true), [24, 6, 8, 10]),
             (Topology::of(6, 8, true), [15, 3, 8, 8]),
             (Topology::of(3, 0, true), [4, 2, 3, 5]),
         ];
         for (pc, want) in cases {
             assert_eq!(sizes(pc), want, "{}", pc.describe());
         }
+        // GitHub #3: hybrid 8P+8E (24T) must stay <= 10 so 10 + 1 render <= 12-bit 0x1475E7EB8 mask.
+        assert_eq!(Budget::of(&Topology::of(8, 8, true)).threads(Pool::Recording), 10);
     }
 
     fn record(class: u8, smt: bool, mask: u64) -> Vec<u8> {
