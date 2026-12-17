@@ -197,20 +197,23 @@ pub fn independent_flip() -> Option<bool> {
     }
 }
 
+fn parse_preload(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn backend_explicit_other(raw: Option<&str>) -> bool {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| !v.is_empty() && v != "streamline" && v != "sl")
+}
+
 /// Whether Streamline may be preloaded at startup even when FG starts off (`LARP_SL_PRELOAD`, default `0`, `26-mandy 24c1d2d88`).
-#[allow(dead_code)]
 pub(crate) fn preload_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_SL_PRELOAD")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
+    *ON.get_or_init(|| parse_preload(std::env::var("LARP_SL_PRELOAD").ok().as_deref()))
 }
 
 /// Whether Streamline should be loaded at startup: always if explicitly named via
 /// `LARP_FG_BACKEND=streamline`, otherwise only if FG is requested at start or `LARP_SL_PRELOAD=1`.
-#[allow(dead_code)]
 pub(crate) fn should_load_at_start(explicit_backend: bool, asked_count: u32, preload: bool) -> bool {
     explicit_backend || asked_count != 0 || preload
 }
@@ -279,20 +282,39 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// Loads Streamline and asks for DLSS-G, Reflex and PCL; call once, before
-/// the host device is made, and only with [`backend_streamline`] (the
-/// caller checks; this checks again). Fails soft: logged, and the plain
-/// present stays.
+/// the host device is made. Fails soft: logged, and the plain present stays.
 pub(crate) fn init() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if !backend_streamline() || crate::dlssfg::skodar_asked() || crate::xefg::on() {
+        let explicit_backend = backend_streamline();
+        let asked_count = crate::dlssfg::asked_count();
+        let preload = preload_asked();
+        let other_backend = !explicit_backend
+            && backend_explicit_other(std::env::var("LARP_FG_BACKEND").ok().as_deref());
+        // Keep ButterCreme's default `ngx` backend intact when `LARP_FG_BACKEND` is
+        // unset or names another backend unless `LARP_SL_PRELOAD=1` explicitly opts in,
+        // and never preload Streamline at start when FG is off and `LARP_SL_PRELOAD=0`.
+        if other_backend
+            || crate::dlssfg::skodar_asked()
+            || crate::xefg::on()
+            || (!explicit_backend && !preload)
+            || !should_load_at_start(explicit_backend, asked_count, preload)
+        {
+            tracing::debug!(
+                explicit_backend,
+                asked_count,
+                preload,
+                other_backend,
+                "Streamline: skipping startup preload"
+            );
             return;
         }
         crate::mfg_unlocker::ensure_started();
         match load_and_init() {
             Ok(()) => {}
             Err(why) => {
-                tracing::warn!("Streamline frame generation (LARP_FG_BACKEND=streamline): {why}; larp's own present stays");
+                let trigger = if explicit_backend { "LARP_FG_BACKEND=streamline" } else { "LARP_SL_PRELOAD=1" };
+                tracing::warn!("Streamline frame generation ({trigger}): {why}; larp's own present stays");
                 let _ = WHY_NOT.set(why);
             }
         }
@@ -1765,7 +1787,7 @@ pub(crate) fn generating() -> u32 {
 
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
-    if !backend_streamline() {
+    if !backend_streamline() && !live() && WHY_NOT.get().is_none() {
         return None;
     }
     if let Some(why) = WHY_NOT.get() {
@@ -1873,10 +1895,27 @@ mod slfg_stability_tests {
         assert!(out_of_sight(&mut u, 1, false, t0 + Duration::from_secs(30)));
 
         // Preload defaults off unless explicit or asked (`26-mandy 24c1d2d88`).
+        assert!(!parse_preload(None));
+        assert!(!parse_preload(Some("")));
+        assert!(!parse_preload(Some("0")));
+        assert!(!parse_preload(Some("off")));
+        assert!(!parse_preload(Some("false")));
+        assert!(!parse_preload(Some("no")));
+        assert!(parse_preload(Some("1")));
+        assert!(parse_preload(Some("on")));
+        assert!(parse_preload(Some("true")));
+        assert!(parse_preload(Some(" YES ")));
+        assert!(!backend_explicit_other(None));
+        assert!(!backend_explicit_other(Some("")));
+        assert!(!backend_explicit_other(Some("streamline")));
+        assert!(!backend_explicit_other(Some("SL")));
+        assert!(backend_explicit_other(Some("ngx")));
         assert!(!should_load_at_start(false, 0, false));
         assert!(should_load_at_start(false, 1, false));
         assert!(should_load_at_start(false, 0, true));
         assert!(should_load_at_start(true, 0, false));
+        assert!(should_load_at_start(true, 0, true));
+        assert!(should_load_at_start(true, 2, false));
 
         // Streamline RSYNC iFlip parser (`45-larp-frontier ae94d13`).
         assert_eq!(parse_rsync_iflip("[RSYNC] fullscreen iFlip is 1"), Some(true));
