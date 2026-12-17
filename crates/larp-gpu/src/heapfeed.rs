@@ -1619,6 +1619,28 @@ pub(crate) fn fed_shadow() -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Returns `true` if title range `[at, at + len)` overlaps any GPU-owned
+/// frame-heap range (`cards_own`). Zero-RMW fast path via seqlock envelope.
+#[inline]
+pub(crate) fn overlaps_card_owned(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let from = at as usize;
+    let to = from.saturating_add(len as usize);
+    if outside_cards_own_envelope(from, to) {
+        return false;
+    }
+    if let Some((n, buf)) = try_read_cards_own_inline() {
+        return buf[..n].iter().any(|&(a, b)| a < to && b > from);
+    }
+    CARDS_OWN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(a, b)| a < to && b > from)
+}
+
 /// Writes sorted, non-overlapping title ranges in the fed heap that only the GPU
 /// writes (`cards_own`) into `out`, clearing prior entries and reusing its
 /// allocation. Snaps lock-free when `<= CARDS_OWN_INLINE_CAP` (`W9A-5`).

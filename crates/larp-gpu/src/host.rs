@@ -26267,6 +26267,15 @@ impl HostList {
         }
     }
 
+    /// Queues a pre-verified non-`cards_own` `heapfeed` CBV copy to execute in
+    /// parallel on the recording thread at `HostList::close` via `AtClose`
+    /// (bypassing serial `Step::Fill` and `fills_after` on `Host::submit`).
+    #[inline]
+    pub(crate) fn defer_heap_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        self.deferred().at_close.hold_heap(dst as usize, src as usize, len);
+        self.has_at_close.store(true, Ordering::Relaxed);
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).

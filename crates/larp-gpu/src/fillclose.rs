@@ -80,6 +80,15 @@ impl AtClose {
         true
     }
 
+    /// Holds a pre-verified CPU-fed `heapfeed` fill (outside `cards_own`) to run
+    /// on the recording thread at `HostList::close` (or at submit if unclosed),
+    /// keeping off-256B direct root CBVs off the serial `Host::submit` `Step::Fill`
+    /// and `fills_after` paths.
+    #[inline]
+    pub(crate) fn hold_heap(&mut self, dst: usize, src: usize, len: usize) {
+        self.fills.push((dst, src, len));
+    }
+
     /// The held fills, done now on this thread: at the list's close, or
     /// (`closed` false) by the submission for a list that came to it
     /// without one.
