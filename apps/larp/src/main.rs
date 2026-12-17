@@ -664,7 +664,11 @@ fn prepare_safe_mode(
             plan = plan.from_previous_crash();
         }
         safe_mode::apply(&plan);
-        Ok((plan.console, plan.stream_budget, plan.card_budget, marker))
+        // GitHub #4: "Safe Mode is asked for once" (safe_mode.rs:215). Never re-arm
+        // `CrashMarker` when already running from a previous crash, otherwise a crash
+        // inside Safe Mode traps the user in an infinite instant-CTD loop.
+        let next_marker = if previous_crash { None } else { marker };
+        Ok((plan.console, plan.stream_budget, plan.card_budget, next_marker))
     } else {
         Ok((console, stream_budget, card_budget, marker))
     }
