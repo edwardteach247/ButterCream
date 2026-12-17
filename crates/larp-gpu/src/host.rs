@@ -15236,14 +15236,24 @@ impl Host {
                     }
                 }
                 PreludeWork::MdeiGather(groups) => {
-                    for batches in &groups {
-                        crate::indirect::record_mdei_gather_batches(
+                    if crate::encode::coalesce_lists() {
+                        crate::indirect::record_mdei_gather_groups(
                             list,
                             list7,
                             cmd.list10.as_ref(),
                             false,
-                            batches,
+                            &groups,
                         );
+                    } else {
+                        for batches in &groups {
+                            crate::indirect::record_mdei_gather_batches(
+                                list,
+                                list7,
+                                cmd.list10.as_ref(),
+                                false,
+                                batches,
+                            );
+                        }
                     }
                 }
                 PreludeWork::Fills(fills) => {
@@ -23172,7 +23182,13 @@ impl Host {
                     }
                     mdei_hoisted_through = end_idx;
                     if !collected.is_empty() {
-                        prelude.push(PreludeWork::MdeiGather(collected));
+                        if crate::encode::coalesce_lists()
+                            && let Some(PreludeWork::MdeiGather(existing)) = prelude.last_mut()
+                        {
+                            existing.extend(collected);
+                        } else {
+                            prelude.push(PreludeWork::MdeiGather(collected));
+                        }
                     }
                 }
                 let job = list.take_queue_job();
