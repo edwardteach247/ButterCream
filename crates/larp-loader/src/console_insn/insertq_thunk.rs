@@ -515,8 +515,10 @@ mod host {
         use std::sync::atomic::Ordering::SeqCst;
         let word = start as *mut u8;
         let mut was = 0;
-        // SAFETY: code of the process (whole pages are protected).
-        if unsafe { VirtualProtect(word.cast(), width, PAGE_EXECUTE_READWRITE, &mut was) } == 0 {
+        // SAFETY: code of the process (whole pages or 2 MiB large-page spans are protected).
+        if !unsafe {
+            crate::windows::protect_for_patch(start as usize, width, PAGE_EXECUTE_READWRITE, &mut was)
+        } {
             return Err("its protection cannot be changed");
         }
         let swap = |now: u128, next: u128| -> u128 {
@@ -547,7 +549,7 @@ mod host {
         };
         // SAFETY: restoring the protection found; flushing what changed.
         unsafe {
-            VirtualProtect(word.cast(), width, was, &mut was);
+            crate::windows::restore_after_patch(start as usize, width, was);
             FlushInstructionCache(GetCurrentProcess(), word.cast(), width);
         }
         result
