@@ -18,9 +18,11 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
 };
 
-/// The bytes of a heap (discrete default: 16 MiB; AMD APU UMA: 4 MiB).
+/// The bytes of a heap (discrete `>= 9 GiB` default: 16 MiB; UMA or `< 9 GiB` discrete: 4 MiB).
 const HEAP: u64 = 16 << 20;
-const HEAP_UMA: u64 = 4 << 20;
+const HEAP_SMALL: u64 = 4 << 20;
+/// Discrete VRAM budget threshold below which owned-copy slabs shrink to 4 MiB (`W6A-16`).
+const SMALL_VRAM_UNDER: u64 = 9 << 30;
 /// Transient window heap size (`RAVANA_WINDOWS_APART`, `46-ravana`): 4 MiB keeps
 /// short-lived staging/transfer windows out of the long-lived 16 MiB buffer slabs.
 const WINDOW_HEAP: u64 = 4 << 20;
@@ -37,9 +39,22 @@ const ALIGN: u64 = 1 << 16;
 const SLACK: u64 = 64 << 20;
 const TIGHT_SLACK: u64 = 16 << 20;
 
+/// Selects the owned-copy slab size (`W6A-16`): `4 MiB` on UMA or discrete GPUs
+/// whose non-zero VRAM budget is `< 9 GiB`, keeping `16 MiB` on `>= 9 GiB` GPUs
+/// and when `budget == 0` (unknown / before first DXGI query / unit tests).
+#[inline]
+fn heap_bytes_for(is_uma: bool, budget: u64) -> u64 {
+    if is_uma || (budget > 0 && budget < SMALL_VRAM_UNDER) { HEAP_SMALL } else { HEAP }
+}
+
 #[inline]
 fn heap_bytes() -> u64 {
-    if crate::host::uma_opt() { HEAP_UMA } else { HEAP }
+    let budget = crate::cardmem::cached_figures()
+        .map(|f| f.budget)
+        .filter(|&b| b > 0)
+        .or_else(crate::cardmem::asked_budget)
+        .unwrap_or(0);
+    heap_bytes_for(crate::host::uma_opt(), budget)
 }
 
 #[inline]
@@ -528,5 +543,28 @@ mod tests {
         assert!(parse_bool_default_on(None));
         assert!(!parse_bool_default_on(Some("0")));
         assert!(parse_bool_default_on(Some("1")));
+    }
+
+    #[test]
+    fn small_vram_and_uma_use_4_mib_slabs() {
+        // UMA always uses 4 MiB regardless of budget (including 0 / large shared pools).
+        assert_eq!(heap_bytes_for(true, 0), HEAP_SMALL);
+        assert_eq!(heap_bytes_for(true, 8 << 30), HEAP_SMALL);
+        assert_eq!(heap_bytes_for(true, 32 << 30), HEAP_SMALL);
+        // Discrete with unknown/zero budget safely keeps the 16 MiB default.
+        assert_eq!(heap_bytes_for(false, 0), HEAP);
+        // Discrete < 9 GiB (e.g. RTX 5060 Laptop 8 GB with 6762 MiB DXGI budget) shrinks to 4 MiB.
+        assert_eq!(heap_bytes_for(false, 6_762 << 20), HEAP_SMALL);
+        assert_eq!(heap_bytes_for(false, 8 << 30), HEAP_SMALL);
+        assert_eq!(heap_bytes_for(false, SMALL_VRAM_UNDER - 1), HEAP_SMALL);
+        // Discrete >= 9 GiB (e.g. RTX 3080 Ti 12 GB, RTX 5090 32 GB) keeps 16 MiB.
+        assert_eq!(heap_bytes_for(false, SMALL_VRAM_UNDER), HEAP);
+        assert_eq!(heap_bytes_for(false, 11 << 30), HEAP);
+        assert_eq!(heap_bytes_for(false, 12 << 30), HEAP);
+        assert_eq!(heap_bytes_for(false, 32 << 30), HEAP);
+        // A 4 MiB slab still holds 4x max-size (1 MiB) copies.
+        assert_eq!(fit_in(0, LARGEST, HEAP_SMALL), Some((0, LARGEST)));
+        assert_eq!(fit_in(3 * LARGEST, LARGEST, HEAP_SMALL), Some((3 * LARGEST, HEAP_SMALL)));
+        assert_eq!(fit_in(HEAP_SMALL, ALIGN, HEAP_SMALL), None);
     }
 }

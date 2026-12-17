@@ -644,13 +644,18 @@ fn twin_texture(
             }
         }
     }
+    // Committed heap flag used for depth-twin UAV textures (`W6A-15`): both
+    // `colour` and `plane` are pure `ALLOW_UNORDERED_ACCESS` (never RT/DS, so
+    // `CREATE_NOT_ZEROED` cannot trigger D3D12 debug layer `id=1422`), matching
+    // `poolheap`'s sibling depth-twin heaps and avoiding synchronous zero-clears.
+    const TWIN_COMMIT_HEAP_FLAGS: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
     if texture.is_none() {
         // SAFETY: the description has the host layout, as in `host_texture`;
         // the out pointer is ours.
         let made = unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                TWIN_COMMIT_HEAP_FLAGS,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
                 None,
@@ -706,18 +711,18 @@ fn twin_texture(
     // The twin of the depth plane of a format with a stencil plane: R16
     // typeless (53) for the console's 16-bit depth-stencil formats (118 to
     // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
+    // Note: full lazy `Twin::plane` allocation (deferring until first depth-plane
+    // UAV) requires switching direct `&twin.plane` / `twin.plane.is_some()` reads
+    // in `descriptor/host.rs:7366`, `host.rs` (`7179,24214,24300,24375,24445,24458`),
+    // and `list.rs:2981` to a getter (and `twin.through.is_some()` for stencil detection).
     let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
-            53
-        } else {
-            39
-        };
+        d.format = depth_plane_twin_format(desc.format);
         let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
+        // SAFETY: as for the first twin (`d.flags == UNORDERED`, no RT/DS).
         let made = unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                TWIN_COMMIT_HEAP_FLAGS,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
                 None,
@@ -748,6 +753,11 @@ fn twin_texture(
         barriers_seen: std::sync::atomic::AtomicU64::new(0),
         aliased,
     }))
+}
+
+#[inline]
+fn depth_plane_twin_format(console_format: u32) -> u32 {
+    if (118..=120).contains(&console_format) { 53 } else { 39 }
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -5042,5 +5052,15 @@ mod clearable_desc_tests {
         assert_eq!(resource_release(replacement), 0);
         assert!(alias_of(view).is_none());
         resource_release(view);
+    }
+
+    #[test]
+    fn depth_plane_twin_format_selects_r16_only_for_console_16bit_ds() {
+        for fmt in 118..=120 {
+            assert_eq!(depth_plane_twin_format(fmt), 53, "fmt={fmt}");
+        }
+        for fmt in [0, 19, 20, 39, 40, 44, 45, 53, 55, 117, 121] {
+            assert_eq!(depth_plane_twin_format(fmt), 39, "fmt={fmt}");
+        }
     }
 }
