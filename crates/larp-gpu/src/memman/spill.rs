@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -70,6 +70,15 @@ pub(crate) struct Slot {
     key: [u8; 32],
     bytes: Mutex<Option<Arc<[u8]>>>,
     last: AtomicU32,
+    resident: AtomicBool,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if self.bytes.get_mut().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            RESIDENT_BYTES.fetch_sub(self.len as u64, Relaxed);
+        }
+    }
 }
 
 impl Spillable {
@@ -77,11 +86,14 @@ impl Spillable {
         if !super::tracks() || bytes.is_empty() {
             return Spillable::Fixed(bytes);
         }
+        let len = bytes.len();
+        RESIDENT_BYTES.fetch_add(len as u64, Relaxed);
         Spillable::Slot(Box::new(Slot {
-            len: bytes.len(),
+            len,
             key,
             bytes: Mutex::new(Some(Arc::from(bytes))),
             last: AtomicU32::new(super::now_s()),
+            resident: AtomicBool::new(true),
         }))
     }
 
@@ -209,6 +221,8 @@ impl Spillable {
         match restore(kind, &s.key, s.len) {
             Some(a) => {
                 *g = Some(a.clone());
+                s.resident.store(true, Relaxed);
+                RESIDENT_BYTES.fetch_add(s.len as u64, Relaxed);
                 Code::Shared(a)
             }
             None => Code::Shared(Arc::from(Vec::new())),
@@ -225,16 +239,19 @@ pub(crate) enum Skip {
 }
 
 impl Slot {
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
     pub(crate) fn last_s(&self) -> u32 {
         self.last.load(Relaxed)
     }
 
+    #[inline]
     pub(crate) fn resident(&self) -> bool {
-        match self.bytes.try_lock() {
-            Ok(g) => g.is_some(),
-            Err(TryLockError::Poisoned(e)) => e.into_inner().is_some(),
-            Err(TryLockError::WouldBlock) => true,
-        }
+        self.resident.load(Relaxed)
     }
 
     /// Writes `self` into the content-addressed pack file and drops the
@@ -269,6 +286,8 @@ impl Slot {
             Some(_) => {}
         }
         let Some(a) = g.take() else { return Err(Skip::Out) };
+        self.resident.store(false, Relaxed);
+        RESIDENT_BYTES.fetch_sub(self.len as u64, Relaxed);
         drop(g);
         drop(a);
         SPILLED[kind as usize].fetch_add(self.len as u64, Relaxed);
@@ -276,8 +295,16 @@ impl Slot {
     }
 }
 
+static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
 static SPILLED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static RESTORED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Approximate total bytes currently held in resident [`Spillable::Slot`]s.
+/// Lets `memman` skip snapshotting all cached shaders when nothing is spillable.
+#[inline]
+pub(crate) fn resident_bytes() -> u64 {
+    RESIDENT_BYTES.load(Relaxed)
+}
 
 fn dir() -> Option<&'static PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -344,29 +371,39 @@ fn read_at(file: &std::fs::File, at: u64, len: usize) -> Option<Vec<u8>> {
 
 fn write(kind: Kind, key: &[u8; 32], bytes: &[u8], verify: bool) -> bool {
     use std::os::windows::fs::FileExt;
-    let at = match find(kind, key).map(|(_, at)| at) {
-        Some(at) => at,
-        None => {
-            let (file, at) = {
-                let mut g = pack_lock(kind);
-                if g.is_none() {
-                    let Some(d) = dir() else { return false };
-                    let opened = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(d.join(format!("{}.pack", kind.ext())));
-                    match opened {
-                        Ok(f) => *g = Some(Pack { file: Arc::new(f), end: 0, at: HashMap::new() }),
-                        Err(_) => return false,
-                    }
+    enum Target {
+        Existing(u64),
+        Append(Arc<std::fs::File>, u64),
+    }
+    let target = {
+        let mut g = pack_lock(kind);
+        if let Some(p) = g.as_ref()
+            && let Some(&at) = p.at.get(key)
+        {
+            Target::Existing(at)
+        } else {
+            if g.is_none() {
+                let Some(d) = dir() else { return false };
+                let opened = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(d.join(format!("{}.pack", kind.ext())));
+                match opened {
+                    Ok(f) => *g = Some(Pack { file: Arc::new(f), end: 0, at: HashMap::new() }),
+                    Err(_) => return false,
                 }
-                let p = g.as_mut().expect("pack opened");
-                let at = p.end;
-                p.end += bytes.len() as u64;
-                (p.file.clone(), at)
-            };
+            }
+            let p = g.as_mut().expect("pack opened");
+            let at = p.end;
+            p.end += bytes.len() as u64;
+            Target::Append(p.file.clone(), at)
+        }
+    };
+    let at = match target {
+        Target::Existing(at) => at,
+        Target::Append(file, at) => {
             let mut done = 0;
             while done < bytes.len() {
                 match file.seek_write(&bytes[done..], at + done as u64) {
@@ -448,5 +485,41 @@ mod tests {
         assert_eq!(s.resident_len(), 0, "transient reload must not re-pin RAM");
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn slot_tracks_resident_flag_and_global_bytes_across_release_restore_drop() {
+        let payload = vec![0xa5u8; 8192];
+        let key = *blake3::hash(&payload).as_bytes();
+        let before = resident_bytes();
+        let s = Spillable::Slot(Box::new(Slot {
+            len: payload.len(),
+            key,
+            bytes: Mutex::new(Some(Arc::from(payload.clone()))),
+            last: AtomicU32::new(1),
+            resident: AtomicBool::new(true),
+        }));
+        RESIDENT_BYTES.fetch_add(payload.len() as u64, Relaxed);
+        let slot = s.slot().expect("slot variant");
+        assert_eq!(slot.len(), payload.len());
+        assert!(slot.resident());
+        assert_eq!(resident_bytes(), before + payload.len() as u64);
+
+        assert_eq!(slot.release(Kind::Container, true).ok(), Some(payload.len() as u64));
+        assert!(!slot.resident());
+        assert_eq!(s.resident_len(), 0);
+        assert_eq!(resident_bytes(), before);
+
+        assert_eq!(&*s.get(Kind::Container), payload.as_slice());
+        assert!(slot.resident());
+        assert_eq!(resident_bytes(), before + payload.len() as u64);
+
+        drop(s);
+        assert_eq!(resident_bytes(), before);
+        *pack_lock(Kind::Container) = None;
+        if let Some(d) = dir() {
+            let _ = std::fs::remove_file(d.join("container.pack"));
+            let _ = std::fs::remove_dir(d);
+        }
     }
 }

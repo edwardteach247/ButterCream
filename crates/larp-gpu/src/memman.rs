@@ -28,7 +28,13 @@ const PRESSURE_PASS_MS: Duration = Duration::from_millis(20);
 const RED_PASS_MS: Duration = Duration::from_millis(50);
 const SHADER_CAP: u64 = 32 * MB;
 const SHADER_ITEMS: u64 = 1024;
-const SHADER_MS: Duration = Duration::from_millis(100);
+/// Tight per-pass cap on `spill_cold` matching `RED_PASS_MS` (and further clamped
+/// to remaining `pass_budget`, so `Pressure` stays <= 20 ms and `Red` <= 50 ms).
+const SHADER_MS: Duration = RED_PASS_MS;
+const SPILL_SLOW_MS: u128 = 100;
+const SPILL_UNPRODUCTIVE_COOLDOWN: Duration = Duration::from_secs(120);
+const SPILL_EMERGENCY_FREE: u64 = 512 * MB;
+const SPILL_EMERGENCY_COOLDOWN: Duration = Duration::from_secs(30);
 const COLD_S: u32 = 60;
 /// Only run last-resort `HeapOptimizeResources` / allocator trimming under true
 /// imminent-OOM physical RAM (`< 768 MiB` free) so `32+ GB` hosts never suffer
@@ -163,40 +169,86 @@ fn give_back_heaps() -> u64 {
     longest
 }
 
-fn spill_cold(kind: Kind, want: u64, verify: bool, budget: Duration) -> u64 {
-    let Some(shaders) = crate::pipeline::mem_shaders() else { return 0 };
-    let now = now_s();
-    let mut cands = Vec::new();
-    for s in shaders {
+fn spill_cooldown(elapsed_ms: u128, bytes: u64, free: u64) -> Option<Duration> {
+    if elapsed_ms < SPILL_SLOW_MS && bytes >= MIN_PRODUCTIVE_BYTES {
+        return None;
+    }
+    if free < SPILL_EMERGENCY_FREE {
+        Some(SPILL_EMERGENCY_COOLDOWN)
+    } else {
+        Some(SPILL_UNPRODUCTIVE_COOLDOWN)
+    }
+}
+
+fn spill_ready(cooldown: Option<(Instant, Duration)>, now: Instant, free: u64) -> bool {
+    let Some((since, wait)) = cooldown else {
+        return true;
+    };
+    let effective = if free < SPILL_EMERGENCY_FREE {
+        wait.min(SPILL_EMERGENCY_COOLDOWN)
+    } else {
+        wait
+    };
+    now.saturating_duration_since(since) >= effective
+}
+
+fn spill_cold(
+    shaders: &[std::sync::Arc<crate::pipeline::Shader>],
+    kind: Kind,
+    want: u64,
+    verify: bool,
+    now: u32,
+    deadline: Instant,
+) -> u64 {
+    use std::cmp::Reverse;
+    if want == 0 || Instant::now() >= deadline {
+        return 0;
+    }
+    let mut cands: Vec<(u32, usize, usize, u8)> = Vec::new();
+    for (si, s) in shaders.iter().enumerate() {
+        if si.is_multiple_of(256) && Instant::now() >= deadline {
+            break;
+        }
         for (i, part) in s.mem_parts().iter().enumerate() {
             if let Some((k, slot)) = part
                 && *k == kind
                 && slot.resident()
                 && now.saturating_sub(slot.last_s()) >= COLD_S
             {
-                cands.push((slot.last_s(), s.clone(), i));
+                cands.push((slot.last_s(), slot.len(), si, i as u8));
             }
         }
     }
-    cands.sort_by_key(|c| c.0);
+    if cands.is_empty() || Instant::now() >= deadline {
+        return 0;
+    }
+    // Order oldest-first (1 s granularity), breaking ties by largest payload so
+    // bulk warmup shaders reclaim megabytes instead of burning syscalls on tiny ones.
+    let cap_items = SHADER_ITEMS as usize;
+    if cands.len() > cap_items {
+        cands.select_nth_unstable_by_key(cap_items, |&(last, len, _, _)| (last, Reverse(len)));
+        cands.truncate(cap_items);
+    }
+    cands.sort_unstable_by_key(|&(last, len, _, _)| (last, Reverse(len)));
     let mut bytes = 0u64;
     let mut items = 0u64;
-    let t0 = Instant::now();
-    let limit = SHADER_MS.min(budget);
     let want = want.min(SHADER_CAP);
     background_io(true);
-    for (_, s, i) in cands {
-        if bytes >= want || items >= SHADER_ITEMS || t0.elapsed() >= limit {
+    for (_, _, si, i) in cands {
+        if bytes >= want || items >= SHADER_ITEMS || Instant::now() >= deadline {
             break;
         }
-        if let Some((_, slot)) = s.mem_parts()[i]
+        if let Some((_, slot)) = shaders[si].mem_parts()[i as usize]
             && let Ok(n) = slot.release(kind, verify)
         {
             bytes += n;
             items += 1;
-        }
-        if items > 0 && items % 32 == 0 {
-            std::thread::sleep(Duration::from_millis(1));
+            if items.is_multiple_of(32) {
+                if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(2) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
     }
     background_io(false);
@@ -218,6 +270,7 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
     let mut last_pass: Option<Instant> = None;
     let mut dc_retrim_after: Option<Instant> = None;
     let mut dc_slow_until: Option<Instant> = None;
+    let mut spill_cooldowns: [Option<(Instant, Duration)>; 2] = [None; 2];
     let mut low_gain_streak = 0u32;
     let mut give_back_off = false;
 
@@ -247,6 +300,9 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
             if band == Band::Red || band == Band::Normal {
                 low_gain_streak = 0;
             }
+            if band == Band::Normal {
+                spill_cooldowns = [None; 2];
+            }
         }
         if band == Band::Normal || mode == Mode::Report {
             continue;
@@ -259,6 +315,7 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         let pass_budget = if band == Band::Red { RED_PASS_MS } else { PRESSURE_PASS_MS };
         let t0 = Instant::now();
         let mut released = 0u64;
+        let (mut pc_heap_bytes, mut spill_bytes) = (0u64, 0u64);
         let (mut dc_ms, mut heap_ms, mut wc_ms, mut spill_ms) = (0u128, 0u128, 0u128, 0u128);
 
         // 1. Driver shader-cache working set (strictly time-budgeted in 1 MiB slices
@@ -308,6 +365,7 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         // 3. Extra empty PC placed-buffer heaps + kept freed write-combined pages
         if released < CAP && t0.elapsed() < pass_budget {
             let (bytes, _) = crate::heaps::ram_release_spare_pc();
+            pc_heap_bytes += bytes;
             released += bytes;
         }
         if released < CAP && t0.elapsed() < pass_budget {
@@ -330,19 +388,53 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
                 let _ = crate::allocators::ram_trim_free(4);
             }
         }
-        // 5. Cold shader containers
-        if released < CAP && t0.elapsed() < pass_budget {
-            let s = Instant::now();
-            let rem = pass_budget.saturating_sub(t0.elapsed());
-            released += spill_cold(Kind::Container, CAP - released, verify, rem);
-            spill_ms += s.elapsed().as_millis();
-        }
-        // 6. Red only: cold DXIL translations
-        if band == Band::Red && released < CAP && t0.elapsed() < pass_budget {
-            let s = Instant::now();
-            let rem = pass_budget.saturating_sub(t0.elapsed());
-            released += spill_cold(Kind::Dxil, CAP - released, verify, rem);
-            spill_ms += s.elapsed().as_millis();
+        // 5–6. Cold shader containers (and Red-only cold DXIL translations):
+        //      share one `mem_shaders()` snapshot inside the pass deadline,
+        //      skip immediately before `COLD_S` or when zero `Slot` bytes are
+        //      resident, and cool down unproductive/slow kinds like `dc_retrim_after`
+        //      so 64 MiB spare PC-heap releases cannot mask 0–2 MB spill thrash.
+        let spill_now = Instant::now();
+        let age_now = now_s();
+        let may_spill = age_now > COLD_S
+            && spill::resident_bytes() > 0
+            && released < CAP
+            && t0.elapsed() < pass_budget;
+        let want_container = may_spill && spill_ready(spill_cooldowns[Kind::Container as usize], spill_now, free);
+        let want_dxil = may_spill
+            && band == Band::Red
+            && spill_ready(spill_cooldowns[Kind::Dxil as usize], spill_now, free);
+        if want_container || want_dxil {
+            let spill_start = Instant::now();
+            let spill_deadline = spill_start + SHADER_MS.min(pass_budget.saturating_sub(t0.elapsed()));
+            if let Some(shaders) = crate::pipeline::mem_shaders() {
+                for (kind, enabled) in [(Kind::Container, want_container), (Kind::Dxil, want_dxil)] {
+                    if !enabled || released >= CAP {
+                        continue;
+                    }
+                    let kind_start = Instant::now();
+                    if kind_start >= spill_deadline {
+                        break;
+                    }
+                    let got = spill_cold(&shaders, kind, CAP - released, verify, age_now, spill_deadline);
+                    let kind_ms = kind_start.elapsed().as_millis();
+                    released += got;
+                    spill_bytes += got;
+                    if let Some(wait) = spill_cooldown(kind_ms, got, free) {
+                        spill_cooldowns[kind as usize] = Some((Instant::now(), wait));
+                    }
+                }
+            }
+            spill_ms = spill_start.elapsed().as_millis();
+            if spill_ms >= SPILL_SLOW_MS {
+                let now_done = Instant::now();
+                let wait = spill_cooldown(spill_ms, 0, free).unwrap_or(SPILL_UNPRODUCTIVE_COOLDOWN);
+                if want_container {
+                    spill_cooldowns[Kind::Container as usize] = Some((now_done, wait));
+                }
+                if want_dxil {
+                    spill_cooldowns[Kind::Dxil as usize] = Some((now_done, wait));
+                }
+            }
         }
         if released < MIN_PRODUCTIVE_BYTES {
             low_gain_streak = low_gain_streak.saturating_add(1);
@@ -352,6 +444,8 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
         if released > 0 {
             tracing::info!(
                 released_mb = released / MB,
+                pc_heap_mb = pc_heap_bytes / MB,
+                spill_mb = spill_bytes / MB,
                 ms = t0.elapsed().as_millis(),
                 dc_ms,
                 heap_ms,
@@ -379,5 +473,33 @@ mod tests {
         assert_eq!(backoff_gap(2), Duration::from_secs(60));
         assert_eq!(backoff_gap(3), Duration::from_secs(120));
         assert_eq!(backoff_gap(10), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn spill_cooldown_throttles_low_gain_and_slow_passes_while_keeping_oom_escape() {
+        let normal_red = 600 * MB;
+        let emergency = 400 * MB;
+        // Productive fast pass -> no cooldown.
+        assert_eq!(spill_cooldown(25, MIN_PRODUCTIVE_BYTES, normal_red), None);
+        // Unproductive pass above emergency floor -> 120 s cooldown.
+        assert_eq!(
+            spill_cooldown(40, MIN_PRODUCTIVE_BYTES - 1, normal_red),
+            Some(SPILL_UNPRODUCTIVE_COOLDOWN)
+        );
+        // Slow pass even if productive -> cooldown.
+        assert_eq!(
+            spill_cooldown(SPILL_SLOW_MS, 32 * MB, normal_red),
+            Some(SPILL_UNPRODUCTIVE_COOLDOWN)
+        );
+        // Below emergency floor -> shorter 30 s cooldown.
+        assert_eq!(spill_cooldown(200, 0, emergency), Some(SPILL_EMERGENCY_COOLDOWN));
+
+        // Dropping below emergency floor mid-cooldown shortens the active wait.
+        let t0 = Instant::now();
+        let cd = Some((t0, SPILL_UNPRODUCTIVE_COOLDOWN));
+        assert!(spill_ready(None, t0, normal_red));
+        assert!(!spill_ready(cd, t0 + Duration::from_secs(35), normal_red));
+        assert!(spill_ready(cd, t0 + Duration::from_secs(35), emergency));
+        assert!(spill_ready(cd, t0 + SPILL_UNPRODUCTIVE_COOLDOWN, normal_red));
     }
 }
