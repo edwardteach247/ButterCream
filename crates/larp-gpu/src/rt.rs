@@ -9160,6 +9160,32 @@ fn next_record_seq_locked() -> u64 {
     seq
 }
 
+thread_local! {
+    static ON_ASYNC_RECORD_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(super) fn on_async_record_thread() -> bool {
+    ON_ASYNC_RECORD_THREAD.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(super) fn is_async_record_done(target_seq: u64) -> bool {
+    target_seq == 0 || RT_RECORD_DONE.load(Ordering::Acquire) >= target_seq
+}
+
+#[inline]
+pub(super) fn is_async_record_done_seqcst(target_seq: u64) -> bool {
+    target_seq == 0 || RT_RECORD_DONE.load(Ordering::SeqCst) >= target_seq
+}
+
+#[inline]
+pub(super) fn note_wait_rec_fast() {
+    if p78_prof_enabled() {
+        P78_RT_PROF.wait_rec_fast.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn async_record_worker() -> &'static AsyncRecordWorker {
     RT_RECORD_WORKER.get_or_init(|| {
         let worker = AsyncRecordWorker {
@@ -9177,6 +9203,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
         let _ = std::thread::Builder::new()
             .name("larp-rt-record".into())
             .spawn(|| {
+                ON_ASYNC_RECORD_THREAD.with(|c| c.set(true));
                 crate::host::frame_thread();
                 // Match `subrender_lpt` (`p78: build_b`), `larp-encode`, and `larp-submit` so
                 // saturated frames cannot preempt `larp-rt-record` while sync TLAS waits on `done_cv`.
@@ -9328,7 +9355,9 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                     st.inflight_post_dests.remove(pd);
                                 }
                             }
-                            RT_RECORD_DONE.store(seq, Ordering::Release);
+                            // `SeqCst` pairs with `buildq::DEFERRED`'s `SeqCst` push count increment
+                            // so `drain_deferred_ready()` and `launch_or_defer()` cannot miss each other.
+                            RT_RECORD_DONE.store(seq, Ordering::SeqCst);
                             let wake = st.waiters > 0;
                             // Pop the next queued job under the same lock to halve mutex acquisitions.
                             next_job = st.queue.pop_front();
@@ -9337,6 +9366,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                         if wake {
                             w.done_cv.notify_all();
                         }
+                        buildq::drain_deferred_ready();
                         drop(drop_jobs);
                         drop(drop_pre_post);
                         drop(drop_keeps);
