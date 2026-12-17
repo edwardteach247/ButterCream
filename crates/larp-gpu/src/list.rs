@@ -111,6 +111,7 @@ struct Allocator {
 /// atomic borrow flag to catch any accidental aliasing.
 struct StateCell {
     inner: std::cell::UnsafeCell<Box<crate::draw::State>>,
+    dirty: std::cell::Cell<bool>,
     #[cfg(debug_assertions)]
     borrowed: std::sync::atomic::AtomicBool,
 }
@@ -119,6 +120,7 @@ impl Default for StateCell {
     fn default() -> Self {
         Self {
             inner: std::cell::UnsafeCell::new(Box::default()),
+            dirty: std::cell::Cell::new(false),
             #[cfg(debug_assertions)]
             borrowed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -152,14 +154,39 @@ impl Drop for StateGuard<'_> {
     }
 }
 
+struct StateRef<'a>(&'a StateCell);
+
+impl std::ops::Deref for StateRef<'_> {
+    type Target = crate::draw::State;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: exclusive per-list recording ownership guaranteed by D3D12 contract.
+        unsafe { &**self.0.inner.get() }
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for StateRef<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.0.borrowed.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 impl StateCell {
     #[inline(always)]
-    fn new(state: Box<crate::draw::State>) -> Self {
+    fn new(state: Box<crate::draw::State>, dirty: bool) -> Self {
         Self {
             inner: std::cell::UnsafeCell::new(state),
+            dirty: std::cell::Cell::new(dirty),
             #[cfg(debug_assertions)]
             borrowed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    #[inline(always)]
+    fn is_dirty(&self) -> bool {
+        self.dirty.get()
     }
 
     #[inline(always)]
@@ -169,7 +196,38 @@ impl StateCell {
             !self.borrowed.swap(true, std::sync::atomic::Ordering::Acquire),
             "List::state borrowed concurrently"
         );
+        self.dirty.set(true);
         StateGuard(self)
+    }
+
+    #[inline(always)]
+    fn borrow_ref(&self) -> StateRef<'_> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.borrowed.swap(true, std::sync::atomic::Ordering::Acquire),
+            "List::state borrowed concurrently"
+        );
+        StateRef(self)
+    }
+
+    #[inline(always)]
+    fn has_pending_mdei(&self) -> bool {
+        self.dirty.get() && self.borrow_ref().has_pending_mdei()
+    }
+
+    /// Resets the boxed state to `pipeline` while preserving exact `dirty`
+    /// semantics: because `draw::State::dirty` is only set inside `State::reset`
+    /// (not by setters called on a fresh `spare_state()`), a dirty `StateCell`
+    /// calls `clear()` unconditionally before applying any non-null `pipeline`.
+    #[inline]
+    fn reset_with(&self, pipeline: This) {
+        if self.dirty.get() {
+            self.borrow_mut().clear();
+            self.dirty.set(false);
+        }
+        if !pipeline.is_null() {
+            self.borrow_mut().reset(pipeline);
+        }
     }
 
     /// O(1) 8-byte pointer swap of the boxed `State` (zero multi-KiB `memcpy`).
@@ -180,6 +238,7 @@ impl StateCell {
             !self.borrowed.load(std::sync::atomic::Ordering::Acquire),
             "List::state replaced while borrowed"
         );
+        self.dirty.set(false);
         // SAFETY: caller holds exclusive `&mut List` on submit/reset.
         unsafe { std::mem::replace(&mut *self.inner.get(), next) }
     }
@@ -203,27 +262,26 @@ struct List {
     /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
     newer: [u32; 256],
-    /// Ours, after the console layout: memory handed out by
-    /// [`allocate_upload`], kept until the list is reset; the host list the
-    /// calls record into (decision 0007), and the draw state the title set.
-    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
-    has_uploads: std::sync::atomic::AtomicBool,
-    host: Option<Box<crate::host::HostList>>,
-    state: StateCell,
-    /// The parts of the recording before `host`, in order, each closed: the
-    /// list is cut at its waits for memory values ([`cut`]).
+    /// Ours, after the console layout (`0x960`). Placing the 32-byte
+    /// submit/flag block (`earlier` + `syncs`/`taken`/`worked`/`has_uploads`/
+    /// `has_pending_chunks`) at `0x960..0x980` aligns the hot 40-byte recording
+    /// block directly below onto `0x980` (a single 64-byte cache line
+    /// `0x980..0x9C0`) without changing `align_of::<List>()`.
     earlier: Vec<Part>,
-    /// The waits recorded before the first work of `host`: the queue stands
-    /// at them before it runs `host`.
-    gate: Vec<ValueWait>,
+    /// The title's waits for earlier work (pipeline sync 0x420) recorded
+    /// since its last reset ([`sync_wait`]).
+    syncs: std::sync::atomic::AtomicU32,
     /// A submission took the host side since the title last reset the
     /// list; then whether what it took did work besides the title's
     /// pipeline syncs (`crate::host::HostList::untouched`).
     taken: std::sync::atomic::AtomicBool,
     worked: std::sync::atomic::AtomicBool,
-    /// The title's waits for earlier work (pipeline sync 0x420) recorded
-    /// since its last reset ([`sync_wait`]).
-    syncs: std::sync::atomic::AtomicU32,
+    has_uploads: std::sync::atomic::AtomicBool,
+    /// True when at least one entry in `earlier` is `PartHost::Pending(_)`.
+    has_pending_chunks: bool,
+    /// True while this `DIRECT` list is recording into `encoder` chunks instead
+    /// of directly onto `host`.
+    split_active: bool,
     /// True after a deferred [`end_at_write`] cut left `host = None` with no
     /// open queries: if another GPU command records into this list before
     /// `Close()`, `materialize_host_mut` replays `state` onto the newly opened
@@ -232,13 +290,17 @@ struct List {
     /// Phase 19B (`LARP_PARALLEL_ENCODE=1`): draw/dispatch/indirect count on
     /// this recording before promoting to split-list parallel encoding.
     draw_ops: u32,
-    /// True while this `DIRECT` list is recording into `encoder` chunks instead
-    /// of directly onto `host`.
-    split_active: bool,
-    /// True when at least one entry in `earlier` is `PartHost::Pending(_)`.
-    has_pending_chunks: bool,
+    /// The draw state the title set.
+    state: StateCell,
+    /// The host list the calls record into (decision 0007).
+    host: Option<Box<crate::host::HostList>>,
     /// Lazily allocated producer state retained across `Reset()` for heavy lists.
     encoder: Option<Box<crate::encode::ListEncoder>>,
+    /// Memory handed out by [`allocate_upload`], kept until the list is reset.
+    uploads: std::sync::Mutex<Vec<Vec<u8>>>,
+    /// The waits recorded before the first work of `host`: the queue stands
+    /// at them before it runs `host`.
+    gate: Vec<ValueWait>,
 }
 
 impl Drop for List {
@@ -375,6 +437,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
 /// Fast path for fixed-function state setters that need `&HostList` and
 /// `&mut State` but never execute a draw/dispatch (no RT trace cut check).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn with_state_no_cut(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = ensure_host_for_state(this) else { return };
     #[cfg(feature = "diagnostics")]
@@ -567,7 +630,7 @@ fn enter_split_mode(list: &mut List, this: This) {
     done.close();
     let waits = std::mem::take(&mut list.gate);
     list.earlier.push(Part { waits, host: PartHost::Ready(done, None) });
-    let state = list.state.borrow_mut();
+    let state = list.state.borrow_ref();
     let enc = list.encoder.get_or_insert_with(crate::encode::ListEncoder::new);
     enc.start(this as usize, alloc_kind, &state, own_rt_launches);
     drop(state);
@@ -629,6 +692,24 @@ fn try_split_state(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) 
     true
 }
 
+/// Like [`try_split_state`], for pure draw-state ops whose `encode_op_weight`
+/// is always `0` (skips scanning appended ops in `account_pushed_ops`).
+#[inline(always)]
+fn try_split_state_zero_weight(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists, recorded by one thread at a time.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.split_active {
+        return false;
+    }
+    if let Some(enc) = list.encoder.as_deref_mut() {
+        f(enc);
+    }
+    true
+}
+
 /// Like [`try_split_state`], but prefers to seal the current chunk RIGHT BEFORE
 /// a pass/pipeline/barrier boundary once the weighted op budget is reached so
 /// MDEI batches stay intact inside one chunk.
@@ -682,10 +763,14 @@ fn try_split_draw(this: This, f: impl FnOnce(&mut crate::encode::ListEncoder)) -
 /// W4A (`crate::allocators::default_list_cut_for`): maximum draws/dispatches per
 /// host `DIRECT` command list before cutting onto a fresh list (`0` = disabled on
 /// NVIDIA/AMD/Intel Alchemist; `256` default on Intel Battlemage; `LARP_LIST_CUT=N`).
-#[inline]
-fn list_cut_limit() -> u32 {
+/// Cached in `AtomicU32` (`u32::MAX` = uninitialized).
+static LIST_CUT_LIMIT_CACHE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+#[cold]
+#[inline(never)]
+fn init_list_cut_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
+    let val = *LIMIT.get_or_init(|| {
         let cut = crate::allocators::default_list_cut_for(
             std::env::var("LARP_LIST_CUT").ok().as_deref(),
             crate::vendor::is_intel_native(),
@@ -697,8 +782,16 @@ fn list_cut_limit() -> u32 {
                 "command lists: periodic DIRECT list cut enabled (LARP_LIST_CUT / Battlemage default)"
             );
         }
-        cut.min(u32::MAX as usize) as u32
-    })
+        cut.min((u32::MAX - 1) as usize) as u32
+    });
+    LIST_CUT_LIMIT_CACHE.store(val, std::sync::atomic::Ordering::Release);
+    val
+}
+
+#[inline(always)]
+fn list_cut_limit() -> u32 {
+    let v = LIST_CUT_LIMIT_CACHE.load(std::sync::atomic::Ordering::Relaxed);
+    if v != u32::MAX { v } else { init_list_cut_limit() }
 }
 
 #[inline(always)]
@@ -741,11 +834,10 @@ fn ours(this: This) -> bool {
 /// `list.host` before any non-indirect GPU command, list split, or close.
 #[inline(always)]
 fn flush_pending_mdei(list: &List) {
-    if let Some(host) = list.host.as_ref() {
-        let mut state = list.state.borrow_mut();
-        if state.has_pending_mdei() {
-            state.flush_mdei(host);
-        }
+    if list.state.has_pending_mdei()
+        && let Some(host) = list.host.as_ref()
+    {
+        list.state.borrow_mut().flush_mdei(host);
     }
 }
 
@@ -795,7 +887,9 @@ pub(crate) fn tables_done(lists: &[This]) {
                     st.tables_done();
                 }
             }
-            list.state.borrow_mut().tables_done();
+            if list.state.is_dirty() {
+                list.state.borrow_mut().tables_done();
+            }
         }
     }
 }
@@ -830,14 +924,29 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// Lazily defer native `ID3D12GraphicsCommandList::Reset()` until the first real
 /// GPU command (`LARP_DEFER_LIST_OPEN`, default ON). Empty lists (state-only or
 /// zero-draw worker lists) skip both `Reset()` and `Close()` completely.
-#[inline]
-fn defer_list_open() -> bool {
+/// Cached in `AtomicU8` (`0=uninit, 1=off, 2=on`).
+static DEFER_LIST_OPEN_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_defer_list_open() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         !std::env::var("LARP_DEFER_LIST_OPEN")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    });
+    DEFER_LIST_OPEN_CACHE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+    on
+}
+
+#[inline(always)]
+fn defer_list_open() -> bool {
+    match DEFER_LIST_OPEN_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_defer_list_open(),
+    }
 }
 
 /// Lazily materializes an open `HostList` on `list` on first recording call.
@@ -2334,13 +2443,18 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
         let gate = std::mem::take(&mut list.gate);
-        let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
             Vec::new()
         };
-        let spare = spare_state();
-        let state = list.state.replace(spare);
+        let state = if list.state.is_dirty() {
+            Some(list.state.replace(spare_state()))
+        } else {
+            None
+        };
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut last_ready_no_state: Option<usize> = None;
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = Vec::with_capacity(earlier.len() + 1);
@@ -2398,32 +2512,29 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             carried_waits.extend(gate);
             carried_waits
         };
-        if let Some(host) = host {
-            pieces.push((
-                gate,
-                Detached::ready(host, uploads, Some(state)),
-            ));
-        } else if !gate.is_empty() {
-            // Preserve any carried wait if there was no trailing host list.
-            if let Some(placeholder) = spare_list(crate::queues::title_allocator_kind(list.kind)) {
-                pieces.push((gate, Detached::ready(placeholder, uploads, Some(state))));
-            } else {
-                let mut st = state;
+        let return_state = |st: Option<Box<crate::draw::State>>| {
+            if let Some(mut st) = st {
                 st.clear();
                 keep_spare_state(st);
             }
+        };
+        if let Some(host) = host {
+            pieces.push((gate, Detached::ready(host, uploads, state)));
+        } else if !gate.is_empty() {
+            // Preserve any carried wait if there was no trailing host list.
+            if let Some(placeholder) = spare_list(crate::queues::title_allocator_kind(list.kind)) {
+                pieces.push((gate, Detached::ready(placeholder, uploads, state)));
+            } else {
+                return_state(state);
+            }
         } else if let Some(idx) = last_ready_no_state {
             pieces[idx].1._uploads = uploads;
-            pieces[idx].1._state = Some(state);
+            pieces[idx].1._state = state;
         } else if let Some((_, last)) = pieces.last_mut() {
             last._uploads = uploads;
-            let mut st = state;
-            st.clear();
-            keep_spare_state(st);
+            return_state(state);
         } else {
-            let mut st = state;
-            st.clear();
-            keep_spare_state(st);
+            return_state(state);
         }
         // A leading wait does not divide the recording, and cuts at writes
         // without intervening waits travel in one submission. When an internal
@@ -2554,13 +2665,18 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         taking(list, first_host);
         let earlier = std::mem::take(&mut list.earlier);
         list.has_pending_chunks = false;
-        let uploads = if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let uploads = if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()))
         } else {
             Vec::new()
         };
-        let spare = spare_state();
-        let state = list.state.replace(spare);
+        let state = if list.state.is_dirty() {
+            Some(list.state.replace(spare_state()))
+        } else {
+            None
+        };
         let start = taken.len();
         let mut last_ready_no_state: Option<usize> = None;
         for part in earlier {
@@ -2596,20 +2712,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 },
             }
         }
+        let return_state = |st: Option<Box<crate::draw::State>>| {
+            if let Some(mut st) = st {
+                st.clear();
+                keep_spare_state(st);
+            }
+        };
         if let Some(host) = host {
-            taken.push(Detached::ready(host, uploads, Some(state)));
+            taken.push(Detached::ready(host, uploads, state));
         } else if let Some(idx) = last_ready_no_state {
             taken[idx]._uploads = uploads;
-            taken[idx]._state = Some(state);
+            taken[idx]._state = state;
         } else if let Some(last) = taken.last_mut() {
             last._uploads = uploads;
-            let mut st = state;
-            st.clear();
-            keep_spare_state(st);
+            return_state(state);
         } else {
-            let mut st = state;
-            st.clear();
-            keep_spare_state(st);
+            return_state(state);
         }
         let places = start..taken.len();
         order.extend(places.clone());
@@ -2705,8 +2823,11 @@ fn new_list(
         host: None,
         state: {
             let mut state = Box::new(crate::draw::State::default());
-            state.reset(pipeline);
-            StateCell::new(state)
+            let dirty = !pipeline.is_null();
+            if dirty {
+                state.reset(pipeline);
+            }
+            StateCell::new(state, dirty)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -2761,9 +2882,9 @@ extern "system" fn close(this: This) -> HRESULT {
             return S_OK;
         }
         flush_pending_mdei(list);
-    }
-    if let Some(host) = host_list(this) {
-        host.close_title();
+        if let Some(host) = list.host.as_deref() {
+            host.close_title();
+        }
     }
     S_OK
 }
@@ -2788,7 +2909,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // Ensure any unsubmitted pending encode workers finish before Reset so
         // no worker thread can read transient title memory after Reset returns.
         resolve_pending_parts(list);
-        if list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        if list.has_uploads.load(std::sync::atomic::Ordering::Relaxed)
+            && list.has_uploads.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
             list.uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         // The parts of a recording that was cut and never submitted go back to
@@ -2855,18 +2978,23 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
                     crate::host::reap_now(0, rejected);
                 }
             }
-            list.state.borrow_mut().reset(pipeline);
+            list.state.reset_with(pipeline);
             return S_OK;
         }
         if list.host.is_none() {
             list.host = spare_list(crate::queues::title_allocator_kind(list.kind));
         }
     }
-    with_state_no_cut(this, |host, state| {
+    if let Some(host) = ensure_host_for_state(this) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
-    });
+        // SAFETY: `ensure_host_for_state` verified `this` is non-null and live.
+        unsafe { &*this.cast::<List>() }.state.reset_with(pipeline);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded(started);
+    }
     S_OK
 }
 
@@ -4688,6 +4816,7 @@ extern "system" fn ignored_state(_: This) {}
 mod state {
     use super::{
         This, after_direct_draw, try_split_draw, try_split_state, try_split_state_boundary,
+        try_split_state_zero_weight,
         with_state, with_state_only,
     };
     use crate::draw::{IndexView, VertexView};
@@ -4777,7 +4906,7 @@ mod state {
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        if try_split_state(this, |enc| {
+        if try_split_state_zero_weight(this, |enc| {
             enc.push_table(true, slot, handle, crate::tablefill::noted(handle));
         }) {
             return;
@@ -4786,24 +4915,47 @@ mod state {
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        if try_split_state(this, |enc| {
+        if try_split_state_zero_weight(this, |enc| {
             enc.push_table(false, slot, handle, crate::tablefill::noted(handle));
         }) {
             return;
         }
         with_state_only(this, |s| s.set_table(false, slot, handle));
     }
-    #[inline]
+    #[inline(always)]
     fn tables_batch(this: This, compute: bool, entries: *const super::DirectTableEntry, count: usize) {
-        if entries.is_null() || count == 0 {
+        if this.is_null() || entries.is_null() || count == 0 {
             return;
         }
-        // SAFETY: `larp-recomp` passes a valid stack slice of `count` `DirectTableEntry` items.
+        #[cfg(target_arch = "x86_64")]
+        if count > 2 {
+            let base = entries.cast::<i8>();
+            // SAFETY: `DirectTableEntry` is 24 B, so `count > 2` (>= 72 B) covers +64
+            // and `count > 5` (>= 144 B) covers +128; `prefetcht0` never faults.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(base.add(64), std::arch::x86_64::_MM_HINT_T0);
+                if count > 5 {
+                    std::arch::x86_64::_mm_prefetch(base.add(128), std::arch::x86_64::_MM_HINT_T0);
+                }
+            }
+        }
+        // SAFETY: `this` is non-null (one of our lists) and `entries` holds `count` valid items.
+        let list = unsafe { &mut *this.cast_mut().cast::<super::List>() };
         let slice = unsafe { std::slice::from_raw_parts(entries, count) };
-        if try_split_state(this, |enc| enc.push_tables_batch(compute, slice)) {
+        if list.split_active {
+            if let Some(enc) = list.encoder.as_deref_mut() {
+                enc.push_tables_batch(compute, slice);
+            }
             return;
         }
-        with_state_only(this, |s| s.set_tables_batch(compute, slice));
+        if !crate::host::host_is_ready() {
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        list.state.borrow_mut().set_tables_batch(compute, slice);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded(started);
     }
     pub(super) extern "C" fn compute_tables_batch(
         this: This,
@@ -4822,7 +4974,7 @@ mod state {
         tables_batch(this, false, entries, count);
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        if try_split_state(this, |enc| enc.push_constants(true, slot, &[value], offset)) {
+        if try_split_state_zero_weight(this, |enc| enc.push_constants(true, slot, &[value], offset)) {
             return;
         }
         with_state_only(this, |s| s.set_constants(true, slot, &[value], offset));
@@ -4833,7 +4985,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        if try_split_state(this, |enc| enc.push_constants(false, slot, &[value], offset)) {
+        if try_split_state_zero_weight(this, |enc| enc.push_constants(false, slot, &[value], offset)) {
             return;
         }
         with_state_only(this, |s| s.set_constants(false, slot, &[value], offset));
@@ -4847,7 +4999,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
         let slice = items(values, count);
-        if try_split_state(this, |enc| enc.push_constants(true, slot, slice, offset)) {
+        if try_split_state_zero_weight(this, |enc| enc.push_constants(true, slot, slice, offset)) {
             return;
         }
         with_state_only(this, |s| s.set_constants(true, slot, slice, offset));
@@ -4861,7 +5013,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
         let slice = items(values, count);
-        if try_split_state(this, |enc| enc.push_constants(false, slot, slice, offset)) {
+        if try_split_state_zero_weight(this, |enc| enc.push_constants(false, slot, slice, offset)) {
             return;
         }
         with_state_only(this, |s| s.set_constants(false, slot, slice, offset));
@@ -4871,7 +5023,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        if try_split_state(this, |enc| enc.push_view(true, slot, address, 0)) {
+        if try_split_state_zero_weight(this, |enc| enc.push_view(true, slot, address, 0)) {
             return;
         }
         with_state_only(this, |s| s.set_view(true, slot, address, 0));
@@ -4880,7 +5032,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        if try_split_state(this, |enc| enc.push_view(false, slot, address, 0)) {
+        if try_split_state_zero_weight(this, |enc| enc.push_view(false, slot, address, 0)) {
             return;
         }
         with_state_only(this, |s| s.set_view(false, slot, address, 0));
@@ -6524,5 +6676,64 @@ mod spec_guard_tests {
         assert!(legacy_buffer_needs_uav(0, 0x10_0000, 0x80)); // RESERVED_INTERNAL_100000 -> SRV
         assert!(legacy_buffer_needs_uav(0, 0x40_0000, 0x80)); // RTAS -> SRV
         assert!(legacy_buffer_needs_uav(2, 0x80, 0x80)); // kind=2 UAV barrier
+    }
+
+    #[test]
+    fn state_cell_dirty_tracking_and_list_hot_layout() {
+        use super::{List, StateCell};
+        use std::mem::{offset_of, size_of};
+
+        // Console offsets remain intact, and hot recording fields share one 64B cache line at 0x980..0x9C0.
+        assert_eq!(offset_of!(List, put), 0x18);
+        assert_eq!(offset_of!(List, pipeline_shadow) + 32, 0x560);
+        let after_newer = offset_of!(List, newer) + size_of::<[u32; 256]>();
+        assert_eq!(after_newer, 0x960);
+        let hot_start = offset_of!(List, split_active);
+        let hot_end = offset_of!(List, encoder) + size_of::<Option<Box<crate::encode::ListEncoder>>>();
+        assert_eq!(hot_start, 0x980);
+        assert!(hot_start >= after_newer);
+        assert_eq!(hot_start / 64, (hot_end - 1) / 64, "hot fields must stay in one 64B line");
+        assert!(offset_of!(List, needs_replay) >= hot_start && offset_of!(List, needs_replay) < hot_end);
+        assert!(offset_of!(List, draw_ops) >= hot_start && offset_of!(List, draw_ops) < hot_end);
+        assert!(offset_of!(List, state) >= hot_start && offset_of!(List, state) < hot_end);
+        assert!(offset_of!(List, host) >= hot_start && offset_of!(List, host) < hot_end);
+        assert!(size_of::<StateCell>() <= 16);
+
+        // Fresh StateCell starts clean; read-only queries and null reset do not dirty it.
+        let cell = StateCell::default();
+        assert!(!cell.is_dirty());
+        assert!(!cell.has_pending_mdei());
+        assert!(!cell.is_dirty());
+        cell.reset_with(std::ptr::null());
+        assert!(!cell.is_dirty());
+        let _r = cell.borrow_ref();
+        assert!(!cell.is_dirty());
+        drop(_r);
+
+        // Mutating via `borrow_mut` on a fresh `State` (whose `State::dirty` is still false)
+        // must still be cleared by `reset_with(null)`. Use `set_viewports` above `KEEP_BYTES`
+        // so `clear()` -> `viewports.reuse()` drops the oversized buffer and restores `retained_bytes`.
+        use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+        let base_bytes = cell.borrow_ref().retained_bytes();
+        let big_vp_count = crate::host::KEEP_BYTES / size_of::<D3D12_VIEWPORT>() + 16;
+        let big_vps = vec![D3D12_VIEWPORT::default(); big_vp_count];
+        cell.borrow_mut().set_viewports(&big_vps);
+        assert!(cell.is_dirty());
+        assert!(cell.borrow_ref().retained_bytes() > base_bytes + crate::host::KEEP_BYTES);
+        cell.reset_with(std::ptr::null());
+        assert!(!cell.is_dirty());
+        assert_eq!(cell.borrow_ref().retained_bytes(), base_bytes);
+
+        // `reset_with(non_null)` clears prior dirty state and marks dirty; `replace` clears dirty.
+        cell.borrow_mut().set_viewports(&big_vps);
+        let dummy_pipe: usize = 0;
+        cell.reset_with(std::ptr::from_ref(&dummy_pipe).cast());
+        assert!(cell.is_dirty());
+        assert_eq!(cell.borrow_ref().retained_bytes(), base_bytes);
+        cell.borrow_mut().set_viewports(&big_vps);
+        let old = cell.replace(Box::default());
+        assert!(!cell.is_dirty());
+        assert!(old.retained_bytes() > base_bytes + crate::host::KEEP_BYTES);
+        assert_eq!(cell.borrow_ref().retained_bytes(), base_bytes);
     }
 }
