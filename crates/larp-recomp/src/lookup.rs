@@ -725,10 +725,18 @@ pub extern "win64" fn recomp_find_key_in_chained_tables(
 /// uses concurrent shared `SRWLOCK` when `sync::apply` has upgraded `MURMUR3_PTR_CS`
 /// (eliminating reader-vs-reader CS lock contention across all recording/job workers,
 /// `V3-2.6`) and probes the power-of-two Murmur3 table cleanly via `(idx + 1) & mask`.
+///
+/// Note: a plain seqlock cannot replace `MURMUR3_SRW` solely inside `lookup.rs`
+/// because writer hooks live in `sync.rs` (`MURMUR3_SRW` is private there) and
+/// the retail rehash (`+0x20996b0`, called from `+0x1c18572`) immediately
+/// tail-jumps to `ENGINE_FREE` (`+0x4d9c130`) on the old `entries` buffer without
+/// QSBR/deferred reclamation.
 pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
     if key == 0 {
         return 0;
     }
+    // Compute the Murmur3 finalizer before entering the critical section.
+    let hash = murmur3_fmix32(key);
     let base = IMAGE_BASE.load(Relaxed);
     #[cfg(windows)]
     let use_srw = super::sync::murmur3_srw_active();
@@ -750,7 +758,7 @@ pub extern "win64" fn recomp_murmur3_locked_lookup_ptr(key: u32) -> usize {
         if cap != 0 {
             let mask = cap.wrapping_sub(1);
             let entries = ((base + MURMUR3_PTR_ENTRIES_RVA) as *const *const u8).read();
-            let mut idx = (murmur3_fmix32(key) & mask) as usize;
+            let mut idx = (hash & mask) as usize;
             loop {
                 let entry = entries.add(idx << 4);
                 let k = (entry as *const u32).read();
