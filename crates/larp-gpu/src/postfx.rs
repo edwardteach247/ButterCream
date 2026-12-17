@@ -238,27 +238,44 @@ void vs(uint id : SV_VertexID, out float4 position : SV_Position) {
     position = float4(at * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
+// Radiance sanitizer & highlight-rolloff concept from ThanosV6.0.0-Doomsday / thanos-larp
+// (TheDoc & LovelyCrybaby, GPL-3.0-or-later, `8f378041`), using a bitwise IEEE-754 exponent
+// mask so FXC/DXC fast-math and SM5 Wine cannot fold away or reject NaN/Inf filtering.
+float clean_channel(float x) {
+    return ((asuint(x) & 0x7f800000u) != 0x7f800000u) ? max(x, 0.0) : 0.0;
+}
+
+float3 clean_rgb(float3 c) {
+    // Reject NaN/Inf/negative radiance fireflies so sharpening/vibrance never blooms neon RGB edges.
+    return float3(clean_channel(c.r), clean_channel(c.g), clean_channel(c.b));
+}
+
 float luma_at(int2 p) {
-    return dot(picture.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb, LUMA);
+    return dot(clean_rgb(picture.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb), LUMA);
 }
 
 float4 ps(float4 position : SV_Position) : SV_Target {
     int2 p = int2(position.xy);
     float4 colour = picture.Load(int3(p, 0));
-    float3 rgb = colour.rgb;
+    float3 rgb = clean_rgb(colour.rgb);
+    float peak = max(rgb.r, max(rgb.g, rgb.b));
+    // Smooth highlight protection prevents R10G10B10A2/HDR specular water & sky clipping into purple/neon trails.
+    float hl_guard = saturate(1.0 - max(peak - 0.85, 0.0) * 3.0);
     if (sharp_strength > 0.0) {
         float corners = luma_at(p + int2(-1, -1)) + luma_at(p + int2(1, -1)) + luma_at(p + int2(-1, 1)) + luma_at(p + int2(1, 1));
         float edges = luma_at(p + int2(0, -1)) + luma_at(p + int2(-1, 0)) + luma_at(p + int2(1, 0)) + luma_at(p + int2(0, 1));
         float luma = dot(rgb, LUMA);
         float blur = (corners + 2.0 * edges + 4.0 * luma) / 16.0;
-        rgb += clamp((luma - blur) * sharp_strength, -sharp_clamp, sharp_clamp);
+        float delta = clamp((luma - blur) * sharp_strength, -sharp_clamp, sharp_clamp) * hl_guard;
+        rgb = max(rgb + delta, 0.0);
     }
     if (vibrance != 0.0) {
         float luma = dot(rgb, LUMA);
         float saturation = max(rgb.r, max(rgb.g, rgb.b)) - min(rgb.r, min(rgb.g, rgb.b));
-        rgb = luma + (rgb - luma) * (1.0 + vibrance * balance * (1.0 - saturate(saturation)));
+        float eff_vib = vibrance * hl_guard;
+        rgb = luma + (rgb - luma) * (1.0 + eff_vib * balance * (1.0 - saturate(saturation)));
     }
-    return float4(max(rgb, 0.0), colour.a);
+    return float4(clean_rgb(rgb), colour.a);
 }
 "#;
 
@@ -720,6 +737,25 @@ mod tests {
         }
         assert!(spread(vibrance(dull, -0.5, [1.0; 3])) < spread(dull), "below 0 takes colour away");
         assert!(close(vibrance(vivid, 0.0, [1.0; 3]), vivid));
+    }
+
+    #[test]
+    fn shader_uses_bitwise_sanitizer_and_highlight_guard() {
+        assert!(!SOURCE.contains("isfinite"), "postfx shader must not rely on HLSL isfinite()");
+        assert!(SOURCE.contains("(asuint(x) & 0x7f800000u) != 0x7f800000u"));
+        assert!(SOURCE.contains("hl_guard = saturate(1.0 - max(peak - 0.85, 0.0) * 3.0)"));
+        let clean = |x: f32| if (x.to_bits() & 0x7f80_0000) != 0x7f80_0000 { x.max(0.0) } else { 0.0 };
+        assert_eq!(clean(f32::NAN), 0.0);
+        assert_eq!(clean(f32::INFINITY), 0.0);
+        assert_eq!(clean(f32::NEG_INFINITY), 0.0);
+        assert_eq!(clean(-0.25), 0.0);
+        assert_eq!(clean(0.75), 0.75);
+        assert_eq!(clean(4.0), 4.0);
+        let guard = |peak: f32| (1.0 - (peak - 0.85).max(0.0) * 3.0).clamp(0.0, 1.0);
+        assert_eq!(guard(0.5), 1.0);
+        assert_eq!(guard(0.85), 1.0);
+        assert!((guard(1.0) - 0.55).abs() < 1e-5);
+        assert_eq!(guard(1.2), 0.0);
     }
 
     #[test]
