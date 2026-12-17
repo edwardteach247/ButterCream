@@ -272,6 +272,10 @@ pub(crate) struct Host {
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
+    /// Like [`Host::signalled`], excluding `Host::execute_present_copy` signals
+    /// on `GRAPHICS` (`V4-B4b`) so `ahead::copy_barrier` does not stall the
+    /// copy queue behind Frame N-1's present back-buffer copy.
+    signalled_for_copy: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
@@ -1645,7 +1649,7 @@ fn copy_submit_worker(is_stream_worker: bool) {
                             && let Err(e) = unsafe { queue_wait(&host.copy_queue, fence, value) }
                         {
                             fail(format_args!(
-                                "DelusionUMFIX: copy queue could not wait for address-table readers ({e})"
+                                "copy queue could not wait for buffer/directory readers ({e})"
                             ));
                         }
                     }
@@ -5074,6 +5078,7 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            signalled_for_copy: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             waited_atomic: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -6273,6 +6278,10 @@ pub(crate) struct HostList {
     /// `HostList::hold_copy` for the fed heap.
     fed_held_ptr: std::sync::atomic::AtomicUsize,
     has_direct_held: std::sync::atomic::AtomicBool,
+    /// True when `copies_held` or `refresh_holds` holds any shadow with
+    /// `Shadow::tracks_inflight()` (all `direct` shadows plus non-direct
+    /// `uploaded`/`taken` shadows for `V4-B4b` copy-ahead reader tracking).
+    has_tracked_held: std::sync::atomic::AtomicBool,
     has_held_spans: std::sync::atomic::AtomicBool,
     /// Monotonic `HeapPass` stamp required before this list may execute on the GPU
     /// (`0` if this list did not bind heap buffer tables or sync mode ran inline).
@@ -10077,6 +10086,181 @@ struct TexUse {
 
 /// Pre-partitioned snapshot of picked heap buffer views from
 /// `draw::State::heap_buffers`. Rebuilt only when `Picks::spans` mutates
+/// Marks every non-direct `only_held` tracked shadow inside a `HeapPassSpans`
+/// snapshot with `mark_in_heap_spans()` strictly once per snapshot (`V4-B4b`),
+/// using ABA-safe `Weak` references (an `ArcInner` address cannot be reused
+/// while any `Weak` points to it).
+fn mark_heap_spans_once(spans: &std::sync::Arc<HeapPassSpans>) {
+    use std::cell::RefCell;
+    use std::sync::Weak;
+    let ptr = std::sync::Arc::as_ptr(spans);
+    thread_local! {
+        static SEEN: RefCell<[Option<Weak<HeapPassSpans>>; 4]> = const { RefCell::new([None, None, None, None]) };
+    }
+    let hit = SEEN.with(|cell| {
+        cell.borrow()
+            .iter()
+            .any(|w| w.as_ref().is_some_and(|w| w.as_ptr() == ptr))
+    });
+    if hit {
+        return;
+    }
+    mark_heap_spans_slow(spans, ptr);
+    SEEN.with(|cell| {
+        let mut arr = cell.borrow_mut();
+        arr.rotate_right(1);
+        arr[0] = Some(std::sync::Arc::downgrade(spans));
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn mark_heap_spans_slow(spans: &std::sync::Arc<HeapPassSpans>, ptr: *const HeapPassSpans) {
+    use std::sync::Weak;
+    static GLOBAL: Mutex<Vec<Weak<HeapPassSpans>>> = Mutex::new(Vec::new());
+    let mut guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|w| w.strong_count() > 0);
+    if guard.iter().any(|w| w.as_ptr() == ptr) {
+        return;
+    }
+    for shadow in &spans.all {
+        if shadow.only_held()
+            && !shadow.has_direct()
+            && shadow.tracks_inflight()
+            && !shadow.is_in_heap_spans()
+        {
+            shadow.mark_in_heap_spans();
+        }
+    }
+    guard.push(std::sync::Arc::downgrade(spans));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum CopyTier {
+    Disjoint,
+    Reader,
+    Ahead,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct CopyBatchStep {
+    disjoint: bool,
+    reader: bool,
+    ahead: bool,
+    waits: [u64; 2],
+}
+
+/// Assigns each entry to `Disjoint`, `Reader`, or `Ahead`, promoting every
+/// entry that shares the same `buf_raw` to that buffer's highest tier so
+/// same-buffer writes can never reorder across split batches.
+fn assign_copy_tiers(items: &[(usize, crate::shadow::InflightRead)]) -> (Vec<CopyTier>, [u64; 2], [u64; 2]) {
+    use crate::shadow::InflightRead;
+    let mut tiers = vec![CopyTier::Disjoint; items.len()];
+    let mut buf_tier: Vec<(usize, CopyTier)> = Vec::new();
+    let mut buf_map: Option<FastMap<usize, CopyTier>> = None;
+    for &(buf, read) in items {
+        let tier = match read {
+            InflightRead::None => continue,
+            InflightRead::Fences(_) => CopyTier::Reader,
+            InflightRead::Ahead => CopyTier::Ahead,
+        };
+        if let Some(map) = buf_map.as_mut() {
+            let entry = map.entry(buf).or_insert(tier);
+            if tier > *entry {
+                *entry = tier;
+            }
+        } else if let Some((_, cur)) = buf_tier.iter_mut().find(|(b, _)| *b == buf) {
+            if tier > *cur {
+                *cur = tier;
+            }
+        } else if buf_tier.len() < 16 {
+            buf_tier.push((buf, tier));
+        } else {
+            let mut map = FastMap::default();
+            map.reserve(32);
+            for (b, t) in buf_tier.drain(..) {
+                map.insert(b, t);
+            }
+            map.insert(buf, tier);
+            buf_map = Some(map);
+        }
+    }
+    if buf_tier.is_empty() && buf_map.is_none() {
+        return (tiers, [0; 2], [0; 2]);
+    }
+    let mut reader_need = [0u64; 2];
+    let mut ahead_reader = [0u64; 2];
+    for (idx, &(buf, read)) in items.iter().enumerate() {
+        let merged = if let Some(map) = buf_map.as_ref() {
+            map.get(&buf).copied().unwrap_or(CopyTier::Disjoint)
+        } else {
+            buf_tier.iter().find_map(|&(b, t)| (b == buf).then_some(t)).unwrap_or(CopyTier::Disjoint)
+        };
+        tiers[idx] = merged;
+        if let InflightRead::Fences(f) = read {
+            if merged == CopyTier::Ahead {
+                ahead_reader[0] = ahead_reader[0].max(f[0]);
+                ahead_reader[1] = ahead_reader[1].max(f[1]);
+            } else if merged == CopyTier::Reader {
+                reader_need[0] = reader_need[0].max(f[0]);
+                reader_need[1] = reader_need[1].max(f[1]);
+            }
+        }
+    }
+    (tiers, reader_need, ahead_reader)
+}
+
+/// Plans 0..=3 FIFO copy batches on `COPY_FRAME` so unblocked buffers start DMA
+/// immediately, exact-fence readers wait only on their last reader fence when
+/// strictly earlier than `ahead_waits`, and `ahead` buffers wait on the full
+/// frame-ahead copy barrier.
+fn plan_copy_batches(
+    has_disjoint: bool,
+    has_reader: bool,
+    has_ahead: bool,
+    reader_waits: [u64; 2],
+    ahead_waits: [u64; 2],
+) -> Vec<CopyBatchStep> {
+    let mut out = Vec::with_capacity(3);
+    let r = if has_reader { reader_waits } else { [0; 2] };
+    let a = if has_ahead { ahead_waits } else { [0; 2] };
+    let first = CopyBatchStep {
+        disjoint: has_disjoint,
+        reader: has_reader && r == [0, 0],
+        ahead: has_ahead && a == [0, 0],
+        waits: [0; 2],
+    };
+    if first.disjoint || first.reader || first.ahead {
+        out.push(first);
+    }
+    let rem_r = has_reader && r != [0, 0];
+    let rem_a = has_ahead && a != [0, 0];
+    match (rem_r, rem_a) {
+        (false, false) => {}
+        (true, false) => out.push(CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: r }),
+        (false, true) => out.push(CopyBatchStep { disjoint: false, reader: false, ahead: true, waits: a }),
+        (true, true) => {
+            if r[0] <= a[0] && r[1] <= a[1] && r != a {
+                out.push(CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: r });
+                let diff = [if a[0] > r[0] { a[0] } else { 0 }, if a[1] > r[1] { a[1] } else { 0 }];
+                out.push(CopyBatchStep { disjoint: false, reader: false, ahead: true, waits: diff });
+            } else if a[0] <= r[0] && a[1] <= r[1] && a != r {
+                out.push(CopyBatchStep { disjoint: false, reader: false, ahead: true, waits: a });
+                let diff = [if r[0] > a[0] { r[0] } else { 0 }, if r[1] > a[1] { r[1] } else { 0 }];
+                out.push(CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: diff });
+            } else {
+                out.push(CopyBatchStep {
+                    disjoint: false,
+                    reader: true,
+                    ahead: true,
+                    waits: [r[0].max(a[0]), r[1].max(a[1])],
+                });
+            }
+        }
+    }
+    out
+}
+
 /// (not every frame), allowing:
 /// - `HostList::heap_pass_refresh` to skip pure-hold (`only_held && uploaded.is_none()`)
 ///   shadows completely and skip all `uploaded` objects in O(1) when `!bufobj::any_open_lock()`.
@@ -12540,7 +12724,11 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if crate::queue::ahead::on()
         && let Some(host) = host()
     {
-        crate::queue::ahead::pushed(fence, value, host.signalled.each_ref().map(|s| s.load(Ordering::Acquire)));
+        // Load `signalled_for_copy` before `signalled` so `copy_targets <= targets`
+        // holds even against a concurrent submission on another queue.
+        let copy_targets = host.signalled_for_copy.each_ref().map(|s| s.load(Ordering::Acquire));
+        let targets = host.signalled.each_ref().map(|s| s.load(Ordering::Acquire));
+        crate::queue::ahead::pushed(fence, value, targets, copy_targets);
     }
     wake_relay_always();
     true
@@ -13990,6 +14178,7 @@ impl Host {
                 has_copies_held: std::sync::atomic::AtomicBool::new(false),
                 fed_held_ptr: std::sync::atomic::AtomicUsize::new(0),
                 has_direct_held: std::sync::atomic::AtomicBool::new(false),
+                has_tracked_held: std::sync::atomic::AtomicBool::new(false),
                 has_held_spans: std::sync::atomic::AtomicBool::new(false),
                 heap_pass_stamp: std::sync::atomic::AtomicU64::new(0),
                 pass_state: std::sync::atomic::AtomicU8::new(PASS_STATE_NONE),
@@ -14478,9 +14667,7 @@ impl Host {
                 // execute strictly in FIFO order on `COPY_FRAME` (`copy_queue` / `larp-copy-frame`),
                 // keeping `COPY_STREAM` (`stream_copy_queue` / `larp-copy-stream`) 100% pure
                 // async `TextureCopyList` + `RtTiles`!
-                let split_for_tiles = n_pieces > 0
-                    && non_pieces > 0
-                    && (crate::sparse::has_pending() || self.tiles_would_wait());
+                let tiles_pending = crate::sparse::has_pending() || self.tiles_would_wait();
                 let ts0 = hitch.then(std::time::Instant::now);
                 if n_pieces > 0 {
                     crate::sparse::send(self);
@@ -14491,38 +14678,14 @@ impl Host {
                 } else {
                     0
                 };
-                let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), !pieces_overwrite.is_empty());
-                let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
-                let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                for send in &up {
-                    send.copy.note_copy_fence(copy_fence_val);
-                }
-                if let Some((_, _, _, copy_gen)) = &heap {
-                    crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
-                }
-                let mut pieces_all = pieces_fresh;
-                pieces_all.extend(pieces_overwrite);
-                if !pieces_all.is_empty() {
-                    crate::pieces::sent(&pieces_all);
-                }
-                let order_waits = if !up.is_empty() || !pieces_all.is_empty() {
-                    self.signal_pieces_order()
-                } else {
-                    None
-                };
-                enqueue_copy_job(CopyJob::Batch {
-                    use_stream: false,
-                    signal_val: copy_fence_val,
-                    wait_tiles_fence,
-                    ahead_waits,
-                    reader_waits: [0; 2],
-                    order_waits,
+                self.enqueue_frame_copy_batches(
                     up,
                     heap,
-                    pieces: pieces_all,
-                    staged_dir: None,
-                    pieces_after_tiles: split_for_tiles,
-                });
+                    pieces_fresh,
+                    pieces_overwrite,
+                    wait_tiles_fence,
+                    tiles_pending,
+                );
                 if let (Some(ts0), Some(ts1)) = (ts0, ts1) {
                     sparse_us = ts1.duration_since(ts0).as_micros() as u64;
                     copy_exec_us = ts1.elapsed().as_micros() as u64;
@@ -14872,7 +15035,7 @@ impl Host {
         let total = n_pieces + non_pieces;
         if total > 0 {
             if async_copy_submit_on() {
-                let split_for_tiles = !pieces.is_empty() && non_pieces > 0 && self.tiles_would_wait();
+                let tiles_pending = self.tiles_would_wait();
                 if !pieces.is_empty() {
                     crate::sparse::send(self);
                 }
@@ -14882,38 +15045,19 @@ impl Host {
                     0
                 };
                 let t_c = hitch_on.then(std::time::Instant::now);
-                let needs_ahead = self.copy_batch_needs_ahead_barrier(&up, heap.as_ref(), pieces_overwrite);
-                let ahead_waits = self.compute_copy_ahead_barrier(false, needs_ahead);
-                let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
-                if heap.is_some() || up.iter().any(|s| s.copy.has_direct()) {
-                    for send in &up {
-                        send.copy.note_copy_fence(copy_fence_val);
-                    }
-                    if let Some((_, _, _, copy_gen)) = &heap {
-                        crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
-                    }
-                }
-                if !pieces.is_empty() {
-                    crate::pieces::sent(&pieces);
-                }
-                let order_waits = if !up.is_empty() || !pieces.is_empty() {
-                    self.signal_pieces_order()
+                let (pieces_fresh, pieces_over) = if pieces_overwrite {
+                    (Vec::new(), pieces)
                 } else {
-                    None
+                    (pieces, Vec::new())
                 };
-                enqueue_copy_job(CopyJob::Batch {
-                    use_stream: false,
-                    signal_val: copy_fence_val,
-                    wait_tiles_fence,
-                    ahead_waits,
-                    reader_waits: [0; 2],
-                    order_waits,
+                self.enqueue_frame_copy_batches(
                     up,
                     heap,
-                    pieces,
-                    staged_dir: None,
-                    pieces_after_tiles: split_for_tiles,
-                });
+                    pieces_fresh,
+                    pieces_over,
+                    wait_tiles_fence,
+                    tiles_pending,
+                );
                 if let Some(t) = t_c {
                     _small_log.copy_us += t.elapsed().as_micros() as u64;
                 }
@@ -15493,10 +15637,188 @@ impl Host {
         self.queues[crate::queues::COMPUTE].clone()
     }
 
+    /// Enqueues frame-critical buffer/heap/piece uploads onto `COPY_FRAME`,
+    /// splitting disjoint entries ahead of in-flight reader / frame-ahead waits
+    /// (`V4-B4b`) so independent DMA starts immediately while frame-ahead is
+    /// outstanding. Emits a single batch whenever no active wait splits the work.
+    fn enqueue_frame_copy_batches(
+        &self,
+        up: Vec<crate::shadow::OwnedSend>,
+        heap: Option<HeapCopyPayload>,
+        pieces_fresh: Vec<CopyUp>,
+        pieces_overwrite: Vec<CopyUp>,
+        wait_tiles_fence: u64,
+        tiles_pending: bool,
+    ) {
+        if !crate::queue::ahead::on() || !crate::queue::ahead::is_outstanding() {
+            let mut pieces_all = pieces_fresh;
+            pieces_all.extend(pieces_overwrite);
+            let non_pieces = !up.is_empty() || heap.is_some();
+            let split_for_tiles = !pieces_all.is_empty() && non_pieces && tiles_pending;
+            self.emit_single_frame_copy_batch(up, heap, pieces_all, wait_tiles_fence, split_for_tiles, [0; 2], [0; 2], true);
+            return;
+        }
+        let done = finished();
+        let completed = ahead_completed();
+        let heap_ahead = heap
+            .as_ref()
+            .is_some_and(|(_, _, _, copy_gen)| crate::heapfeed::copy_gen_needs_ahead_barrier(*copy_gen));
+        let (mut disjoint_up, mut reader_up, mut ahead_up) = (Vec::new(), Vec::new(), Vec::new());
+        let (reader_need, ahead_min_reader) = if up.is_empty() {
+            ([0u64; 2], [0u64; 2])
+        } else {
+            let mut classified: Vec<(usize, crate::shadow::InflightRead)> = Vec::with_capacity(up.len());
+            for send in &up {
+                classified.push((send.copy.buffer.as_raw() as usize, send.copy.inflight_read(done, completed)));
+            }
+            let (tiers, r_need, a_reader) = assign_copy_tiers(&classified);
+            for (send, tier) in up.into_iter().zip(tiers) {
+                match tier {
+                    CopyTier::Disjoint => disjoint_up.push(send),
+                    CopyTier::Reader => reader_up.push(send),
+                    CopyTier::Ahead => ahead_up.push(send),
+                }
+            }
+            (r_need, a_reader)
+        };
+        let (mut disjoint_heap, mut ahead_heap) = if heap_ahead { (None, heap) } else { (heap, None) };
+        let tiles_block = wait_tiles_fence != 0
+            && tiles_pending
+            && wait_tiles_fence > self.tiles_waited.load(Ordering::Relaxed)
+            && fence_completed_value(&self.tiles_fence) < wait_tiles_fence;
+        // When `pieces_fresh` is blocked on a freshly signalled `tiles_fence`
+        // (after Frame N-1 on `GRAPHICS`), attach it to the final batch after
+        // non-piece work so it cannot head-of-line block `disjoint`/`reader`/`ahead` DMA.
+        let (mut disjoint_pieces, mut deferred_fresh) = if tiles_block {
+            (Vec::new(), pieces_fresh)
+        } else {
+            (pieces_fresh, Vec::new())
+        };
+        let mut ahead_pieces = pieces_overwrite;
+
+        let has_disjoint = !disjoint_up.is_empty() || disjoint_heap.is_some() || !disjoint_pieces.is_empty();
+        let has_reader = !reader_up.is_empty();
+        let has_ahead = !ahead_up.is_empty() || ahead_heap.is_some() || !ahead_pieces.is_empty();
+        let (seen, peeked_ahead, prev_waited) = if has_ahead {
+            crate::queue::ahead::peek_copy_barrier(0, completed)
+        } else {
+            (None, None, crate::queue::ahead::copy_waited_targets(0))
+        };
+        let reader_waits = if has_reader {
+            crate::queue::ahead::filter_copy_waits(reader_need, completed, prev_waited)
+        } else {
+            [0; 2]
+        };
+        let ahead_raw = match peeked_ahead {
+            Some(t) => [t[0].max(ahead_min_reader[0]), t[1].max(ahead_min_reader[1])],
+            None => ahead_min_reader,
+        };
+        let ahead_waits = if has_ahead {
+            crate::queue::ahead::filter_copy_waits(ahead_raw, completed, prev_waited)
+        } else {
+            [0; 2]
+        };
+        let steps = plan_copy_batches(has_disjoint, has_reader, has_ahead, reader_waits, ahead_waits);
+        let max_waited = [
+            if has_reader { reader_waits[0] } else { 0 }.max(if has_ahead { ahead_waits[0] } else { 0 }),
+            if has_reader { reader_waits[1] } else { 0 }.max(if has_ahead { ahead_waits[1] } else { 0 }),
+        ];
+        if has_ahead || max_waited != [0, 0] {
+            crate::queue::ahead::commit_copy_barrier(0, completed, seen, max_waited, has_ahead);
+        }
+        if steps.is_empty() {
+            if !deferred_fresh.is_empty() {
+                self.emit_single_frame_copy_batch(Vec::new(), None, deferred_fresh, wait_tiles_fence, false, [0; 2], [0; 2], true);
+            }
+            return;
+        }
+        let last_idx = steps.len() - 1;
+        let mut order_pending = true;
+        for (idx, step) in steps.into_iter().enumerate() {
+            let mut b_up = Vec::new();
+            let mut b_heap = None;
+            let mut b_pieces = Vec::new();
+            if step.disjoint {
+                b_up.append(&mut disjoint_up);
+                if disjoint_heap.is_some() {
+                    b_heap = disjoint_heap.take();
+                }
+                b_pieces.append(&mut disjoint_pieces);
+            }
+            if step.reader {
+                b_up.append(&mut reader_up);
+            }
+            if step.ahead {
+                b_up.append(&mut ahead_up);
+                if ahead_heap.is_some() {
+                    b_heap = ahead_heap.take();
+                }
+                b_pieces.append(&mut ahead_pieces);
+            }
+            if idx == last_idx && !deferred_fresh.is_empty() {
+                b_pieces.append(&mut deferred_fresh);
+            }
+            let b_tiles = if b_pieces.is_empty() { 0 } else { wait_tiles_fence };
+            let b_split = !b_pieces.is_empty() && (!b_up.is_empty() || b_heap.is_some()) && tiles_pending;
+            let (b_ahead_w, b_reader_w) = if step.ahead {
+                (step.waits, [0; 2])
+            } else {
+                ([0; 2], step.waits)
+            };
+            let need_order = order_pending && (!b_up.is_empty() || !b_pieces.is_empty());
+            if need_order {
+                order_pending = false;
+            }
+            self.emit_single_frame_copy_batch(b_up, b_heap, b_pieces, b_tiles, b_split, b_ahead_w, b_reader_w, need_order);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_single_frame_copy_batch(
+        &self,
+        up: Vec<crate::shadow::OwnedSend>,
+        heap: Option<HeapCopyPayload>,
+        pieces: Vec<CopyUp>,
+        wait_tiles_fence: u64,
+        pieces_after_tiles: bool,
+        ahead_waits: [u64; 2],
+        reader_waits: [u64; 2],
+        allow_order: bool,
+    ) {
+        let copy_fence_val = self.copy_queued.fetch_add(1, Ordering::AcqRel) + 1;
+        for send in &up {
+            send.copy.note_copy_fence(copy_fence_val);
+        }
+        if let Some((_, _, _, copy_gen)) = &heap {
+            crate::heapfeed::copy_signaled(*copy_gen, copy_fence_val);
+        }
+        if !pieces.is_empty() {
+            crate::pieces::sent(&pieces);
+        }
+        let order_waits = if allow_order && (!up.is_empty() || !pieces.is_empty()) {
+            self.signal_pieces_order()
+        } else {
+            None
+        };
+        enqueue_copy_job(CopyJob::Batch {
+            use_stream: false,
+            signal_val: copy_fence_val,
+            wait_tiles_fence,
+            ahead_waits,
+            reader_waits,
+            order_waits,
+            up,
+            heap,
+            pieces,
+            staged_dir: None,
+            pieces_after_tiles,
+        });
+    }
+
     /// Per-ring-buffer / per-buffer generation check for `ahead::copy_barrier`
     /// (Wave D.1): returns `false` when every target in this copy batch is
     /// proven disjoint from unlanded Frame N-1/N-2 GPU reads (e.g. strictly
-    /// 3-buffered Frame Heap 1–3 copies and settled direct buffer objects).
+    /// 3-buffered Frame Heap 1–3 copies and settled direct/tracked buffer objects).
     #[inline]
     fn copy_batch_needs_ahead_barrier(
         &self,
@@ -15517,7 +15839,11 @@ impl Host {
         }
         if !up.is_empty() {
             let done = finished();
-            if up.iter().any(|s| s.copy.may_be_read_by_inflight(done)) {
+            let completed = ahead_completed();
+            if up
+                .iter()
+                .any(|s| !matches!(s.copy.inflight_read(done, completed), crate::shadow::InflightRead::None))
+            {
                 return true;
             }
         }
@@ -19943,12 +20269,24 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+        self.signal_with(submitted, queue, true)
+    }
+
+    fn signal_with(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        record_for_copy: bool,
+    ) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
         self.queue_op(queue);
         let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
         // SAFETY: our queue and its fence.
         unsafe { queue_signal(&self.queues[queue], &self.fences[queue], value) }?;
+        if record_for_copy {
+            self.signalled_for_copy[queue].store(value, Ordering::Release);
+        }
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -20087,6 +20425,18 @@ impl Host {
         ends: &[usize],
         jobs: Vec<(usize, QueueJob)>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
+        self.send_groups_with(submitted, queue, lists, ends, jobs, true)
+    }
+
+    fn send_groups_with(
+        &self,
+        submitted: &mut [u64; 2],
+        queue: usize,
+        lists: &[Option<ID3D12CommandList>],
+        ends: &[usize],
+        jobs: Vec<(usize, QueueJob)>,
+        record_for_copy: bool,
+    ) -> windows::core::Result<(Vec<u64>, u64)> {
         if !lists.is_empty() {
             self.prepare_execute_flush();
         }
@@ -20098,7 +20448,7 @@ impl Host {
             presentq::title_send(self, queue);
             crate::cardzones::sending(self, queue);
             self.execute_split(submitted, queue, &lists[start..end])?;
-            marks.push(self.signal(submitted, queue)?);
+            marks.push(self.signal_with(submitted, queue, record_for_copy)?);
             crate::queues::marked(queue);
             while let Some((_, job)) = jobs.next_if(|&(at, _)| at <= end) {
                 job(&self.queues[queue]);
@@ -20121,7 +20471,7 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
-        let last = self.signal(submitted, queue)?;
+        let last = self.signal_with(submitted, queue, record_for_copy)?;
         for (_, job) in jobs {
             job(&self.queues[queue]);
         }
@@ -21121,6 +21471,7 @@ impl Host {
         crate::sendjoin::called(1);
         let turn = self.graphics_turn.reserve();
         self.track_graphics(number, mark, Vec::new());
+        self.signalled_for_copy[graphics].store(mark, Ordering::Release);
         self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
 
@@ -21317,10 +21668,15 @@ impl Host {
             self.order(crate::queues::GRAPHICS, compute_wait, crate::queues::WHY_SHARED);
         }
         let lists = [Some(list.list.clone().into())];
-        let (_, fence) = match self.send_groups(&mut submitted, crate::queues::GRAPHICS, &lists, &[], Vec::new()) {
-            Ok(sent) => sent,
-            Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
-        };
+        // Exclude `execute_present_copy` from `signalled_for_copy` (`V4-B4b`):
+        // it only reads textures/swapchain/internal buffers (never title
+        // `obj`/`taken`/`heap`/`pieces` shadow buffers), while `signalled` and
+        // the `GRAPHICS` fence stay exact for swapchain and `queue_barrier` waits.
+        let (_, fence) =
+            match self.send_groups_with(&mut submitted, crate::queues::GRAPHICS, &lists, &[], Vec::new(), false) {
+                Ok(sent) => sent,
+                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+            };
         reflex.submitted();
         self.card_sent(crate::queues::GRAPHICS);
         QUEUE_RINGS[crate::queues::GRAPHICS].push(Box::new(Flight {
@@ -22416,6 +22772,25 @@ impl Host {
                 t.resolve_marks(&marks, fence);
             }
             sendprep::sent(queue, fence, runs);
+            // Record exact reader fence (or fail-closed `unfenced_sub` when async
+            // RT-build boundaries launched on `COMPUTE`) for every tracked shadow
+            // held directly by this submission (`V4-B4b`).
+            let has_rt_boundaries = !rt_at.is_empty();
+            for l in runs {
+                if !l.has_tracked_held.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let deferred = l.deferred_ro();
+                for shadow in deferred.copies_held.values().chain(deferred.refresh_holds.values()) {
+                    if shadow.tracks_inflight() {
+                        if has_rt_boundaries {
+                            shadow.note_unfenced_submitted(this_submission);
+                        } else {
+                            shadow.note_read_fence(this_submission, queue, fence);
+                        }
+                    }
+                }
+            }
             crate::copyback::signalled(this_submission, queue, fence);
             for directory in staged_directories {
                 directory.read_by(queue, fence);
@@ -23231,6 +23606,7 @@ impl HostList {
                 }
             }
             let has_direct_held = std::mem::replace(self.has_direct_held.get_mut(), false);
+            *self.has_tracked_held.get_mut() = false;
             let has_fills_writes = std::mem::replace(self.has_fills_writes.get_mut(), false);
             if std::mem::replace(self.has_deferred_any.get_mut(), false) {
                 self.deferred.get_mut().clear(reap, has_direct_held, has_fills_writes);
@@ -23409,6 +23785,7 @@ impl HostList {
         *self.has_copies_held.get_mut() = false;
         *self.fed_held_ptr.get_mut() = 0;
         *self.has_direct_held.get_mut() = false;
+        *self.has_tracked_held.get_mut() = false;
         *self.has_held_spans.get_mut() = false;
         *self.heap_pass_stamp.get_mut() = 0;
         let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -23753,6 +24130,7 @@ impl HostList {
         self.has_copies_held.store(false, Ordering::Relaxed);
         self.fed_held_ptr.store(0, Ordering::Relaxed);
         self.has_direct_held.store(false, Ordering::Relaxed);
+        self.has_tracked_held.store(false, Ordering::Relaxed);
         self.has_held_spans.store(false, Ordering::Relaxed);
         self.heap_pass_stamp.store(0, Ordering::Relaxed);
     }
@@ -25951,6 +26329,9 @@ impl HostList {
     ) {
         use crate::askwhy::{Ask, Who};
         if !spans.all.is_empty() || !spans.refresh.is_empty() {
+            if !spans.all.is_empty() {
+                mark_heap_spans_once(spans);
+            }
             let mut deferred = self.deferred();
             if !spans.all.is_empty()
                 && !deferred.held_spans.iter().any(|s| std::sync::Arc::ptr_eq(s, spans))
@@ -26790,6 +27171,9 @@ impl HostList {
                 if shadow.has_direct() {
                     self.has_direct_held.store(true, Ordering::Relaxed);
                 }
+                if shadow.tracks_inflight() {
+                    self.has_tracked_held.store(true, Ordering::Relaxed);
+                }
                 shadow.clone()
             });
             if let Some(t) = tagged {
@@ -26822,6 +27206,9 @@ impl HostList {
                     if shadow.has_direct() {
                         self.has_direct_held.store(true, Ordering::Relaxed);
                     }
+                    if shadow.tracks_inflight() {
+                        self.has_tracked_held.store(true, Ordering::Relaxed);
+                    }
                     shadow.clone()
                 });
                 first
@@ -26831,6 +27218,9 @@ impl HostList {
                     self.has_copies_held.store(true, Ordering::Relaxed);
                     if shadow.has_direct() {
                         self.has_direct_held.store(true, Ordering::Relaxed);
+                    }
+                    if shadow.tracks_inflight() {
+                        self.has_tracked_held.store(true, Ordering::Relaxed);
                     }
                     shadow.clone()
                 });
@@ -27088,7 +27478,7 @@ impl HostList {
     fn needs_submit_steps(&self) -> bool {
         cfg!(feature = "diagnostics")
             || self.has_copies.load(Ordering::Relaxed)
-            || self.has_direct_held.load(Ordering::Relaxed)
+            || self.has_tracked_held.load(Ordering::Relaxed)
             || (!crate::shadow::direct_heap_trust() && self.has_held_spans.load(Ordering::Relaxed))
             || self.has_heap_pass_unsubmitted.load(Ordering::Relaxed)
             || self.has_rt_built.load(Ordering::Relaxed)
@@ -27130,9 +27520,9 @@ impl HostList {
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty();
-            if self.has_direct_held.load(Ordering::Relaxed) {
+            if self.has_tracked_held.load(Ordering::Relaxed) {
                 for shadow in deferred.copies_held.values().chain(deferred.refresh_holds.values()) {
-                    if shadow.has_direct() {
+                    if shadow.tracks_inflight() {
                         shadow.note_submitted(this_submission);
                     }
                 }
@@ -35247,5 +35637,75 @@ mod pending_write_tests {
         ] {
             assert!(!is_deferred_cbv_fill(other, 64));
         }
+    }
+
+    #[test]
+    fn copy_ahead_split_preserves_same_buffer_order_and_separates_tiers() {
+        use crate::shadow::InflightRead;
+        // Same buffer (0xA) has Disjoint followed by Reader([110, 0]): both promote to Reader.
+        // Buffer 0xB is Disjoint -> stays Disjoint.
+        // Buffer 0xC has Reader([115, 0]) then Ahead -> both promote to Ahead, and ahead_reader keeps 115.
+        let items = [
+            (0xA, InflightRead::None),
+            (0xB, InflightRead::None),
+            (0xA, InflightRead::Fences([110, 0])),
+            (0xC, InflightRead::Fences([115, 5])),
+            (0xC, InflightRead::Ahead),
+        ];
+        let (tiers, reader_need, ahead_reader) = assign_copy_tiers(&items);
+        assert_eq!(
+            tiers,
+            vec![CopyTier::Reader, CopyTier::Disjoint, CopyTier::Reader, CopyTier::Ahead, CopyTier::Ahead]
+        );
+        assert_eq!(reader_need, [110, 0]);
+        assert_eq!(ahead_reader, [115, 5]);
+
+        // Reader([110, 0]) strictly earlier than Ahead([149, 20]) -> 3 batches with diff waits.
+        let steps = plan_copy_batches(true, true, true, [110, 0], [149, 20]);
+        assert_eq!(
+            steps,
+            vec![
+                CopyBatchStep { disjoint: true, reader: false, ahead: false, waits: [0, 0] },
+                CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: [110, 0] },
+                CopyBatchStep { disjoint: false, reader: false, ahead: true, waits: [149, 20] },
+            ]
+        );
+
+        // Reader([110, 20]) strictly earlier than Ahead([149, 20]) -> second batch drops redundant compute wait 20.
+        let steps2 = plan_copy_batches(false, true, true, [110, 20], [149, 20]);
+        assert_eq!(
+            steps2,
+            vec![
+                CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: [110, 20] },
+                CopyBatchStep { disjoint: false, reader: false, ahead: true, waits: [149, 0] },
+            ]
+        );
+
+        // Incomparable waits across queues -> merged into one batch with element-wise max.
+        let steps3 = plan_copy_batches(true, true, true, [151, 5], [149, 20]);
+        assert_eq!(
+            steps3,
+            vec![
+                CopyBatchStep { disjoint: true, reader: false, ahead: false, waits: [0, 0] },
+                CopyBatchStep { disjoint: false, reader: true, ahead: true, waits: [151, 20] },
+            ]
+        );
+
+        // No active waits -> single unwaited batch.
+        let steps4 = plan_copy_batches(true, true, true, [0, 0], [0, 0]);
+        assert_eq!(
+            steps4,
+            vec![CopyBatchStep { disjoint: true, reader: true, ahead: true, waits: [0, 0] }]
+        );
+
+        // Only reader wait active (no ahead needed) -> disjoint + reader with exact fence.
+        let steps5 = plan_copy_batches(true, true, false, [110, 0], [0, 0]);
+        assert_eq!(
+            steps5,
+            vec![
+                CopyBatchStep { disjoint: true, reader: false, ahead: false, waits: [0, 0] },
+                CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: [110, 0] },
+            ]
+        );
     }
 }
