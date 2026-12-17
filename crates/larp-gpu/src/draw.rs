@@ -4194,11 +4194,22 @@ fn aligned_direct_plan(
     end: u32,
     cbv: bool,
 ) -> larp_shader::emit::DirectPlan {
+    // `DirectSource::Heap` (`heapfeed`) is strictly CPU-fed before list close (never
+    // GPU-written), just like `DirectSource::Cpu` (see `table_constants`). Staging
+    // off-256-byte `Heap` CBVs on the CPU via `list.scratch` + `defer_fill` avoids
+    // mid-pass `card_constants_padded` `CopyBufferRegion` + Enhanced Barrier `go_idle`
+    // stalls (ngfx: `472 -> 6,702`, `WFI 70.03%`, `-50%` FPS on `LARP_DIRECT_CBV=1`).
+    let on_card = !matches!(
+        source,
+        larp_shader::emit::DirectSource::Cpu | larp_shader::emit::DirectSource::Heap
+    );
     if cbv && gpu % 256 != 0 && plan == larp_shader::emit::DirectPlan::InPlace {
         larp_shader::emit::DirectPlan::Padded {
             copy: u64::from(end),
-            on_card: source != larp_shader::emit::DirectSource::Cpu,
+            on_card,
         }
+    } else if !on_card && let larp_shader::emit::DirectPlan::Padded { copy, .. } = plan {
+        larp_shader::emit::DirectPlan::Padded { copy, on_card: false }
     } else {
         plan
     }
