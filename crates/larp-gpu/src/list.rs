@@ -1872,15 +1872,25 @@ pub(crate) fn recycle_batch(batch: Vec<(Vec<Detached>, Vec<usize>)>) {
             if let Some((_, next)) = iter.peek() {
                 unsafe {
                     use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    const HOST_PREFETCH: usize = if std::mem::size_of::<crate::host::HostList>() < 1024 {
+                        std::mem::size_of::<crate::host::HostList>()
+                    } else {
+                        1024
+                    };
+                    const STATE_PREFETCH: usize = if std::mem::size_of::<crate::draw::State>() < 1024 {
+                        std::mem::size_of::<crate::draw::State>()
+                    } else {
+                        1024
+                    };
                     if let DetachedHost::Ready(ref nh) = next.inner {
                         let p = (&**nh as *const crate::host::HostList).cast::<i8>();
-                        for off in (0..1024).step_by(64) {
+                        for off in (0..HOST_PREFETCH).step_by(64) {
                             _mm_prefetch::<_MM_HINT_T0>(p.add(off));
                         }
                     }
                     if let Some(ref ns) = next._state {
                         let p = (&**ns as *const crate::draw::State).cast::<i8>();
-                        for off in (0..1024).step_by(64) {
+                        for off in (0..STATE_PREFETCH).step_by(64) {
                             _mm_prefetch::<_MM_HINT_T0>(p.add(off));
                         }
                     }
@@ -3229,32 +3239,62 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
     // name directly: when scoped buffer barriers are enabled and every named
     // buffer resolves to a single shadow copy, emit resource-scoped UAV
     // barriers instead of a full-pipeline NULL UAV barrier.
+    thread_local! {
+        static BARRIER_SCRATCH: std::cell::RefCell<(Vec<usize>, Vec<std::sync::Arc<crate::shadow::Shadow>>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
     let mut saw_buffer = false;
     let mut need_null_uav = false;
-    let mut scoped_bufs: Vec<usize> = Vec::new();
-    let mut copy_scratch = Vec::new();
     let scoped_on = crate::barriers::scoped_buffer_barriers();
     let scoped_multi = scoped_on && crate::barriers::scoped_multi_barriers();
     let sync_decode = crate::barriers::sync_decode_enabled();
-    for b in barriers {
-        if b.kind != 1
-            && !b.first.is_null()
-            && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
-        {
-            if sync_decode
-                && !legacy_buffer_needs_uav(b.kind, (b.second >> 32) as u32, b.last as u32)
+    BARRIER_SCRATCH.with_borrow_mut(|(scoped_bufs, copy_scratch)| {
+        scoped_bufs.clear();
+        copy_scratch.clear();
+        let mut dir_pin: Option<crate::shadow::DirPin> = None;
+        for (idx, b) in barriers.iter().enumerate() {
+            if b.kind != 1
+                && !b.first.is_null()
+                && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
             {
-                continue;
-            }
-            saw_buffer = true;
-            if scoped_on && !need_null_uav && len > 0 {
-                if scoped_multi {
-                    match crate::shadow::existing_copies_with(addr as u64, len, &mut copy_scratch, |shadow| {
+                if sync_decode
+                    && !legacy_buffer_needs_uav(b.kind, (b.second >> 32) as u32, b.last as u32)
+                {
+                    continue;
+                }
+                saw_buffer = true;
+                if scoped_on && !need_null_uav && len > 0 {
+                    if dir_pin.is_none() && barriers.len() - idx > 1 {
+                        dir_pin = crate::shadow::dir_pin();
+                    }
+                    if scoped_multi {
+                        match crate::shadow::existing_copies_with(addr as u64, len, copy_scratch, |shadow| {
+                            use windows::core::Interface;
+                            let raw = shadow.buffer.as_raw() as usize;
+                            if !scoped_bufs.contains(&raw) {
+                                scoped_bufs.push(raw);
+                                list.hold_copy(shadow);
+                                host.push(Barrier {
+                                    kind: 2,
+                                    flags: 0,
+                                    first: raw as This,
+                                    second: 0,
+                                    last: 0,
+                                });
+                            }
+                        }) {
+                            crate::shadow::ExistingCopies::Scoped(_)
+                            | crate::shadow::ExistingCopies::NoneBacked => {}
+                            crate::shadow::ExistingCopies::Fallback => {
+                                need_null_uav = true;
+                            }
+                        }
+                    } else if let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len) {
                         use windows::core::Interface;
                         let raw = shadow.buffer.as_raw() as usize;
                         if !scoped_bufs.contains(&raw) {
                             scoped_bufs.push(raw);
-                            list.hold_copy(shadow);
+                            list.hold_copy(&shadow);
                             host.push(Barrier {
                                 kind: 2,
                                 flags: 0,
@@ -3263,46 +3303,35 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
                                 last: 0,
                             });
                         }
-                    }) {
-                        crate::shadow::ExistingCopies::Scoped(_)
-                        | crate::shadow::ExistingCopies::NoneBacked => {}
-                        crate::shadow::ExistingCopies::Fallback => {
-                            need_null_uav = true;
-                        }
-                    }
-                } else if let Some(shadow) = crate::shadow::existing_single_copy(addr as u64, len) {
-                    use windows::core::Interface;
-                    let raw = shadow.buffer.as_raw() as usize;
-                    if !scoped_bufs.contains(&raw) {
-                        scoped_bufs.push(raw);
-                        list.hold_copy(&shadow);
-                        host.push(Barrier {
-                            kind: 2,
-                            flags: 0,
-                            first: raw as This,
-                            second: 0,
-                            last: 0,
-                        });
+                    } else {
+                        need_null_uav = true;
                     }
                 } else {
                     need_null_uav = true;
                 }
-            } else {
-                need_null_uav = true;
             }
         }
-    }
-    if saw_buffer {
-        if need_null_uav {
-            // Drop any partial scoped UAV barriers and fall back to NULL UAV.
-            if !scoped_bufs.is_empty() {
-                host.retain(|b| !(b.kind == 2 && scoped_bufs.contains(&(b.first as usize))));
+        drop(dir_pin);
+        if saw_buffer {
+            if need_null_uav {
+                // Drop any partial scoped UAV barriers and fall back to NULL UAV.
+                if !scoped_bufs.is_empty() {
+                    host.retain(|b| !(b.kind == 2 && scoped_bufs.contains(&(b.first as usize))));
+                }
+                host.push(UAV_BARRIER);
             }
-            host.push(UAV_BARRIER);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-    }
+        scoped_bufs.clear();
+        copy_scratch.clear();
+        if scoped_bufs.capacity() > 1024 {
+            scoped_bufs.shrink_to(256);
+        }
+        if copy_scratch.capacity() > 1024 {
+            copy_scratch.shrink_to(256);
+        }
+    });
     if !host.is_empty() {
         #[cfg(feature = "diagnostics")]
         crate::barriers::other_barrier(list);
