@@ -45,7 +45,7 @@ const MAX_RECYCLED_CHUNKS: usize = 32;
 const MAX_WORKER_COALESCED_CHUNKS: usize = 8;
 /// Maximum queued entries inspected from the head when hunting for the next
 /// contiguous chunk, preserving FIFO fairness for earlier title lists under backlog.
-const COALESCE_SCAN_WINDOW: usize = 8;
+const COALESCE_SCAN_WINDOW: usize = 16;
 /// Upper bounds of a "tiny tail" chunk: cheaper to append onto its predecessor's
 /// already-open `HostList` than to wake a second worker, replay `LogicalState`,
 /// `Close()`, and incur a GPU command-list boundary.
@@ -493,9 +493,14 @@ struct ChunkSlot {
 
 impl ChunkSlot {
     fn take_or_new() -> Arc<Self> {
-        if let Some(slot) = SLOT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            slot.ready.store(false, Ordering::Relaxed);
-            *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = SlotOut::Pending;
+        if let Some(mut slot) = SLOT_RECYCLE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            if let Some(inner) = Arc::get_mut(&mut slot) {
+                *inner.ready.get_mut() = false;
+                *inner.result.get_mut().unwrap_or_else(|e| e.into_inner()) = SlotOut::Pending;
+            } else {
+                slot.ready.store(false, Ordering::Relaxed);
+                *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = SlotOut::Pending;
+            }
             return slot;
         }
         Arc::new(Self {
@@ -1418,7 +1423,9 @@ impl ListEncoder {
         self.alloc_kind = alloc_kind;
         self.own_rt_launches = own_rt_launches;
         self.logical.capture_from_in_place(state);
-        self.cur.clear_for_reuse();
+        if self.cur.seq != 0 || self.cur.title_list != 0 || !self.cur.ops.is_empty() {
+            self.cur.clear_for_reuse();
+        }
         self.cur.title_list = title_list;
         self.cur.alloc_kind = alloc_kind;
         // Leave a guaranteed `seq` gap after any prior split-mode run on this list.
@@ -1432,8 +1439,17 @@ impl ListEncoder {
     }
 
     pub(crate) fn reset(&mut self) {
+        if self.title_list == 0
+            && self.cur.seq == 0
+            && self.cur.ops.is_empty()
+            && self.own_rt_launches.is_empty()
+        {
+            return;
+        }
         self.logical.clear();
-        self.cur.clear_for_reuse();
+        if self.cur.seq != 0 || self.cur.title_list != 0 || !self.cur.ops.is_empty() {
+            self.cur.clear_for_reuse();
+        }
         self.own_rt_launches.clear();
         self.draws_in_chunk = 0;
         self.weight_in_chunk = 0;
@@ -2128,5 +2144,73 @@ mod tests {
         assert!(!chunks_can_coalesce(&j_max.chunk, &j_one.chunk));
         return_recycled_chunk(j_max.chunk);
         return_recycled_chunk(j_one.chunk);
+    }
+
+    #[test]
+    fn coalesce_scan_window_encoder_reset_idempotency_and_slot_recycle() {
+        assert_eq!(COALESCE_SCAN_WINDOW, 16);
+        let dir = crate::allocators::DIRECT;
+        let pool = EncodePool {
+            queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 2 }),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            cv: Condvar::new(),
+        };
+        let tail = ChunkRunTail { title_list: 0x7000, alloc_kind: dir, seq: 1, own_rt_launches: Vec::new() };
+        // 10 unrelated jobs ahead -> index 10 (< 16) is claimed.
+        {
+            let mut qs = pool.queue.lock().unwrap();
+            for i in 0..10u32 {
+                qs.jobs.push_back(make_test_job(0x8000 + i as usize, dir, 1, 100, 100));
+            }
+            qs.jobs.push_back(make_test_job(0x7000, dir, 2, 100, 100));
+            pool.queued.store(qs.jobs.len(), Ordering::Release);
+        }
+        let j2 = pool
+            .try_pop_next_coalesced(&tail, 100, 1000, true)
+            .expect("should claim seq=2 past 10 interleaved jobs within window 16");
+        assert_eq!(j2.chunk.seq, 2);
+        return_recycled_chunk(j2.chunk);
+
+        // 16 unrelated jobs ahead -> index 16 (outside window 16) is NOT claimed.
+        let mut tail2 = tail;
+        tail2.seq = 2;
+        {
+            let mut qs = pool.queue.lock().unwrap();
+            qs.jobs.clear();
+            for i in 0..COALESCE_SCAN_WINDOW {
+                qs.jobs.push_back(make_test_job(0x9000 + i, dir, 1, 100, 100));
+            }
+            qs.jobs.push_back(make_test_job(0x7000, dir, 3, 100, 100));
+            pool.queued.store(qs.jobs.len(), Ordering::Release);
+        }
+        assert!(pool.try_pop_next_coalesced(&tail2, 100, 1000, true).is_none());
+
+        // `ListEncoder::reset()` is a no-op when clean (does not bump `next_seq`),
+        // and clears properly once started/dirty.
+        let mut enc = ListEncoder::new();
+        let initial_seq = enc.next_seq;
+        enc.reset();
+        assert_eq!(enc.next_seq, initial_seq);
+        let st = crate::draw::State::default();
+        enc.start(0x7000, dir, &st, Vec::new());
+        assert_eq!(enc.title_list, 0x7000);
+        assert_ne!(enc.cur.seq, 0);
+        let after_start_seq = enc.next_seq;
+        enc.reset();
+        assert_eq!(enc.title_list, 0);
+        assert_eq!(enc.cur.seq, 0);
+        assert_ne!(enc.next_seq, after_start_seq);
+        let after_reset_seq = enc.next_seq;
+        enc.reset();
+        assert_eq!(enc.next_seq, after_reset_seq);
+
+        // Recycled `ChunkSlot` resets to `!ready` and `SlotOut::Pending` via `Arc::get_mut`.
+        let slot = ChunkSlot::take_or_new();
+        slot.publish_merged();
+        assert!(slot.ready.load(Ordering::Acquire));
+        return_recycled_slot(slot);
+        let reused = ChunkSlot::take_or_new();
+        assert!(!reused.ready.load(Ordering::Acquire));
+        assert!(matches!(*reused.result.lock().unwrap(), SlotOut::Pending));
     }
 }
