@@ -21,7 +21,7 @@
 
 use std::sync::atomic::{
     AtomicBool, AtomicU32, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Relaxed, Release},
+    Ordering::{AcqRel, Relaxed, Release},
 };
 
 use super::{FunctionTarget, RecompStatus};
@@ -145,7 +145,8 @@ static ROOTSIZE_LEARNED: AtomicUsize = AtomicUsize::new(0);
 /// synchronization wrapper invokes native Rust instead of x86-64 guest code.
 #[inline(always)]
 pub fn material_bind_enabled() -> bool {
-    MATERIAL_BIND_READY.load(Acquire)
+    // Written once during init before any title thread starts.
+    MATERIAL_BIND_READY.load(Relaxed)
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +163,7 @@ struct CbvDesc {
 
 #[cold]
 #[inline(never)]
-unsafe fn create_cbv_slow_cold(dev: *mut u8, gpu_addr: u64, size_plus_15: u32, desc_dst: *mut u8) {
+unsafe extern "C" fn create_cbv_slow_cold(dev: *mut u8, gpu_addr: u64, size_plus_15: u32, desc_dst: *mut u8) {
     unsafe {
         let desc = CbvDesc { gpu_addr, size_bytes: size_plus_15 & !15 };
         let vtable = *(dev as *const *const usize);
@@ -180,11 +181,11 @@ unsafe fn write_dynamic_cbv_gfx(
     reg_code: u16,
     buf_ptr: usize,
     cb_size: u32,
-    base: usize,
+    heap_base: u64,
+    dev: *mut u8,
 ) -> bool {
     // SAFETY: offsets verified directly against `+0x4da8e30`, `+0x4da8e40`, `+0x4da8e70`.
     unsafe {
-        let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
         let rel_off = (buf_ptr as u32).wrapping_sub(heap_base as u32);
         let slot = (reg_code as usize) >> 2;
         // `ctx + 0x12780 - 0xb340 = ctx + 0x7440`
@@ -200,7 +201,6 @@ unsafe fn write_dynamic_cbv_gfx(
         let desc_dst = *(slot_base.add(0x38) as *const *mut u8);
         let gpu_addr = heap_base.wrapping_add(rel_off as u64);
         let size_plus_15 = cb_size.wrapping_add(15);
-        let dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
 
         let aliased = if *dev.add(0x18) == 0 {
             (desc_dst as *mut u64).write(gpu_addr.wrapping_add(0x0010_0000_0000_0000));
@@ -222,7 +222,7 @@ unsafe fn write_dynamic_cbv_gfx(
 
 #[cold]
 #[inline(never)]
-unsafe fn clear_tracked_slot_cold(ctx: *mut u8, slot: usize, base: usize, rva: usize) {
+unsafe extern "C" fn clear_tracked_slot_cold(ctx: *mut u8, slot: usize, base: usize, rva: usize) {
     unsafe {
         let clear_fn: ClearTrackedFn = std::mem::transmute(base + rva);
         clear_fn(ctx, slot, 0, 1);
@@ -256,12 +256,11 @@ unsafe fn clear_tracked_srv_slot(ctx: *mut u8, slot: usize, base: usize) {
     }
 }
 
-/// Inlined `+0x4ee12a0`: resolves a shader texture/resource slot entry.
+/// Inlined `+0x4ee12a0`: resolves an already-loaded shader texture/resource slot entry.
 #[inline(always)]
-unsafe fn resolve_material_resource(table: *const usize, idx: usize, base: usize) -> usize {
+unsafe fn resolve_material_resource_raw(raw: usize, global_tbl: *const u8) -> usize {
     // SAFETY: verified against `+0x4ee12a0`.
     unsafe {
-        let raw = *table.add(idx);
         if (raw as isize) >= 0 {
             return raw;
         }
@@ -270,7 +269,6 @@ unsafe fn resolve_material_resource(table: *const usize, idx: usize, base: usize
             return raw;
         }
         let handle = *((masked as *const u8).add(6) as *const u16) as usize;
-        let global_tbl = *((base + TEX_HANDLE_TABLE_RVA) as *const *const u8);
         let entry = global_tbl.add(handle << 4);
         let flags = (entry.add(0x0c) as *const u32).read();
         let b14 = entry.add(0x0e).read();
@@ -365,7 +363,9 @@ unsafe fn bind_shader_material_params_inner(
             if cb_words != 0 {
                 let reg_code = *((base + DEFAULT_CBV_REG_RVA) as *const u16);
                 if reg_code != 0 {
-                    aliased |= write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_words << 2, base);
+                    let heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
+                    let dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
+                    aliased |= write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_words << 2, heap_base, dev);
                     let slot = (reg_code as usize) >> 2;
                     aliased |= clear_tracked_cbv_slot(ctx, slot, base);
                     (ctx.add(0x70c0 + slot * 2) as *mut u16).write(0);
@@ -388,30 +388,47 @@ unsafe fn bind_shader_material_params_inner(
         let tex_count = *bc.add(2) as usize;
         bc = bc.add(3);
 
-        // Bind texture / SRV slots with hoisted pointers + 2-stage prefetch.
+        // Bind texture / SRV slots with hoisted pointers + register-carried 2-stage prefetch
+        // (avoids reloading `*bc` and `*res_tbl.add(param_idx)` after the 1-ahead peek).
         if tex_count != 0 {
             let res_tbl = *(mat.add(0x10) as *const *const usize);
             let slot_map = *(m00.add(0x30) as *const *const u16);
+            let global_tbl = *((base + TEX_HANDLE_TABLE_RVA) as *const *const u8);
+            let mut param_idx = *bc as usize;
+            let mut cur_raw = *res_tbl.add(param_idx);
+            #[cfg(target_arch = "x86_64")]
+            if tex_count >= 2 {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let next1 = *bc.add(1) as usize;
+                _mm_prefetch(res_tbl.add(next1).cast(), _MM_HINT_T0);
+                _mm_prefetch(slot_map.add(next1).cast(), _MM_HINT_T0);
+            }
             for i in 0..tex_count {
-                #[cfg(target_arch = "x86_64")]
-                if i + 1 < tex_count {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let (next_idx, next_raw) = if i + 1 < tex_count {
+                    #[cfg(target_arch = "x86_64")]
                     if i + 2 < tex_count {
-                        let next_idx = *bc.add(2) as usize;
-                        _mm_prefetch(res_tbl.add(next_idx).cast(), _MM_HINT_T0);
-                        _mm_prefetch(slot_map.add(next_idx).cast(), _MM_HINT_T0);
+                        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                        let next2 = *bc.add(2) as usize;
+                        _mm_prefetch(res_tbl.add(next2).cast(), _MM_HINT_T0);
+                        _mm_prefetch(slot_map.add(next2).cast(), _MM_HINT_T0);
                     }
                     let next1 = *bc.add(1) as usize;
                     let raw1 = *res_tbl.add(next1);
+                    #[cfg(target_arch = "x86_64")]
                     if (raw1 as isize) < 0 {
                         let masked1 = raw1 & 0x7fff_ffff_ffff_ffff;
                         if masked1 != 0 {
-                            _mm_prefetch((masked1 as *const u8).add(6).cast(), _MM_HINT_T0);
+                            std::arch::x86_64::_mm_prefetch(
+                                (masked1 as *const u8).add(6).cast(),
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
                         }
                     }
-                }
-                let param_idx = *bc as usize;
-                let tex_val = resolve_material_resource(res_tbl, param_idx, base);
+                    (next1, raw1)
+                } else {
+                    (0, 0)
+                };
+                let tex_val = resolve_material_resource_raw(cur_raw, global_tbl);
                 let reg_code = *slot_map.add(param_idx);
                 if reg_code != 0 {
                     let slot = (reg_code as usize) >> 2;
@@ -425,23 +442,35 @@ unsafe fn bind_shader_material_params_inner(
                     }
                 }
                 bc = bc.add(1);
+                param_idx = next_idx;
+                cur_raw = next_raw;
             }
         }
 
-        // Bind dynamic CBV slots with hoisted maps + 2-ahead prefetch + fused unstamped check.
+        // Bind dynamic CBV slots with hoisted maps/globals + 2-ahead prefetch + fused unstamped check.
         let cbv_count = *bc as usize;
         if cbv_count != 0 {
             let mut size_map = *(m00.add(0x18) as *const *const u16);
             let mut reg_map = *(m00.add(0x28) as *const *const u16);
+            let mut heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
+            let mut dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
             let blocks_n = (*m00) as usize;
+            #[cfg(target_arch = "x86_64")]
+            if cbv_count >= 2 {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                let n1 = *bc.add(2) as usize;
+                _mm_prefetch(buf_tbl.add(n1 << 4).cast(), _MM_HINT_T0);
+                _mm_prefetch(size_map.add(n1).cast(), _MM_HINT_T0);
+                _mm_prefetch(reg_map.add(n1).cast(), _MM_HINT_T0);
+            }
             for i in 0..cbv_count {
                 #[cfg(target_arch = "x86_64")]
                 if i + 2 < cbv_count {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
                     let next_idx = *bc.add(i + 3) as usize;
-                    std::arch::x86_64::_mm_prefetch(
-                        buf_tbl.add(next_idx << 4).cast(),
-                        std::arch::x86_64::_MM_HINT_T0,
-                    );
+                    _mm_prefetch(buf_tbl.add(next_idx << 4).cast(), _MM_HINT_T0);
+                    _mm_prefetch(size_map.add(next_idx).cast(), _MM_HINT_T0);
+                    _mm_prefetch(reg_map.add(next_idx).cast(), _MM_HINT_T0);
                 }
                 let param_idx = *bc.add(i + 1) as usize;
                 let cb_size = *size_map.add(param_idx) as u32;
@@ -463,7 +492,7 @@ unsafe fn bind_shader_material_params_inner(
                 if cb_size != 0 {
                     let reg_code = *reg_map.add(param_idx);
                     if reg_code != 0 {
-                        aliased |= write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_size, base);
+                        aliased |= write_dynamic_cbv_gfx(ctx, reg_code, buf_ptr, cb_size, heap_base, dev);
                         let slot = (reg_code as usize) >> 2;
                         aliased |= clear_tracked_cbv_slot(ctx, slot, base);
                         (ctx.add(0x70c0 + slot * 2) as *mut u16).write(0);
@@ -474,6 +503,8 @@ unsafe fn bind_shader_material_params_inner(
                     m00 = **(mat as *const *const *const u8);
                     size_map = *(m00.add(0x18) as *const *const u16);
                     reg_map = *(m00.add(0x28) as *const *const u16);
+                    heap_base = *((base + HEAP_BASE_PTR_RVA) as *const u64);
+                    dev = *((base + DEVICE_PTR_RVA) as *const *mut u8);
                     let sp = buf_tbl.add((param_idx << 4) + 8) as *mut u64;
                     if sp.read() != stamp_now {
                         sp.write(stamp_now);
@@ -944,7 +975,7 @@ type GfxDirtySlotHelperFn = unsafe extern "win64" fn(*mut u8, usize, *const u8, 
 
 #[cold]
 #[inline(never)]
-unsafe fn resolve_dirty_gfx_srv_cold(
+unsafe extern "C" fn resolve_dirty_gfx_srv_cold(
     base: usize,
     ctx: *mut u8,
     slot: usize,
@@ -961,7 +992,7 @@ unsafe fn resolve_dirty_gfx_srv_cold(
 
 #[cold]
 #[inline(never)]
-unsafe fn resolve_dirty_gfx_cbv_cold(
+unsafe extern "C" fn resolve_dirty_gfx_cbv_cold(
     base: usize,
     ctx: *mut u8,
     slot: usize,
@@ -989,16 +1020,335 @@ unsafe fn copy_desc32(src: *const u8, dst: *mut u8) {
     }
 }
 
+#[inline(always)]
+unsafe fn resolve_gfx_flagged_slow<const DESC_OFF: usize>(
+    base: usize,
+    ctx: *mut u8,
+    e: u32,
+    flags: *mut u16,
+    views: *mut *const u8,
+    resolve_dirty: unsafe extern "C" fn(usize, *mut u8, usize, *mut *const u8, u16) -> *const u8,
+    null_desc: impl Fn(u32) -> *const u8,
+    did_dirty: &mut bool,
+) -> *const u8 {
+    unsafe {
+        let slot = (e & 0x7FF) as usize;
+        let flag_ptr = flags.add(slot);
+        let view_ptr = views.add(slot);
+        let flag_val = *flag_ptr;
+        let view = if flag_val != 0 {
+            *flag_ptr = 0;
+            *did_dirty = true;
+            resolve_dirty(base, ctx, slot, view_ptr, flag_val)
+        } else {
+            *view_ptr
+        };
+        if !view.is_null() {
+            *(view.add(DESC_OFF) as *const *const u8)
+        } else {
+            null_desc(e)
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_t0_ptr(p: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(p.cast(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
+}
+
+/// 3-stage register-carried prefetch pipeline (`flags/views -> view+DESC_OFF -> desc`)
+/// reading each entry, flag, view, and descriptor pointer once in steady state instead
+/// of re-loading 2–4x per iteration across `i+3/i+2/i+1/i` bounds checks.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_gfx_flagged_range<const DESC_OFF: usize>(
+    base: usize,
+    ctx: *mut u8,
+    entries: *const u32,
+    n: usize,
+    flags: *mut u16,
+    views: *mut *const u8,
+    dst: *mut u8,
+    resolve_dirty: unsafe extern "C" fn(usize, *mut u8, usize, *mut *const u8, u16) -> *const u8,
+    null_desc: impl Fn(u32) -> *const u8 + Copy,
+) {
+    use std::ptr::null;
+    unsafe {
+        if n < 4 {
+            for i in 0..n {
+                let s = (*entries.add(i) & 0x7FF) as usize;
+                prefetch_t0_ptr(flags.add(s).cast());
+                prefetch_t0_ptr(views.add(s).cast());
+            }
+            let mut dirty = false;
+            for i in 0..n {
+                let e = *entries.add(i);
+                let desc = resolve_gfx_flagged_slow::<DESC_OFF>(
+                    base, ctx, e, flags, views, resolve_dirty, null_desc, &mut dirty,
+                );
+                copy_desc32(desc, dst.add(((e >> 11) & 0x7FE0) as usize));
+            }
+            return;
+        }
+
+        let mut e0 = *entries;
+        let s0 = (e0 & 0x7FF) as usize;
+        let mut e1 = *entries.add(1);
+        let s1 = (e1 & 0x7FF) as usize;
+        let mut e2 = *entries.add(2);
+        let s2 = (e2 & 0x7FF) as usize;
+        prefetch_t0_ptr(flags.add(s1).cast());
+        prefetch_t0_ptr(views.add(s1).cast());
+        prefetch_t0_ptr(flags.add(s2).cast());
+        prefetch_t0_ptr(views.add(s2).cast());
+
+        let mut d0 = if *flags.add(s0) == 0 {
+            let v = *views.add(s0);
+            if !v.is_null() {
+                let d = *(v.add(DESC_OFF) as *const *const u8);
+                prefetch_t0_ptr(d);
+                d
+            } else {
+                null()
+            }
+        } else {
+            null()
+        };
+        let mut v1 = if *flags.add(s1) == 0 {
+            let v = *views.add(s1);
+            if !v.is_null() {
+                prefetch_t0_ptr(v.add(DESC_OFF));
+            }
+            v
+        } else {
+            null()
+        };
+
+        let steady = n - 3;
+        for i in 0..steady {
+            let e3 = *entries.add(i + 3);
+            let s3 = (e3 & 0x7FF) as usize;
+            prefetch_t0_ptr(flags.add(s3).cast());
+            prefetch_t0_ptr(views.add(s3).cast());
+
+            let sc2 = (e2 & 0x7FF) as usize;
+            let mut v2 = if *flags.add(sc2) == 0 {
+                let v = *views.add(sc2);
+                if !v.is_null() {
+                    prefetch_t0_ptr(v.add(DESC_OFF));
+                }
+                v
+            } else {
+                null()
+            };
+            let mut d1 = if !v1.is_null() {
+                let d = *(v1.add(DESC_OFF) as *const *const u8);
+                prefetch_t0_ptr(d);
+                d
+            } else {
+                null()
+            };
+            let desc = if !d0.is_null() {
+                d0
+            } else {
+                let mut dirty = false;
+                let res = resolve_gfx_flagged_slow::<DESC_OFF>(
+                    base, ctx, e0, flags, views, resolve_dirty, null_desc, &mut dirty,
+                );
+                if dirty {
+                    d1 = null();
+                    v2 = null();
+                }
+                res
+            };
+            copy_desc32(desc, dst.add(((e0 >> 11) & 0x7FE0) as usize));
+            e0 = e1;
+            d0 = d1;
+            e1 = e2;
+            v1 = v2;
+            e2 = e3;
+        }
+
+        // Drain final 3 pipelined entries.
+        let sc2 = (e2 & 0x7FF) as usize;
+        let mut v2 = if *flags.add(sc2) == 0 {
+            let v = *views.add(sc2);
+            if !v.is_null() {
+                prefetch_t0_ptr(v.add(DESC_OFF));
+            }
+            v
+        } else {
+            null()
+        };
+        let mut d1 = if !v1.is_null() {
+            let d = *(v1.add(DESC_OFF) as *const *const u8);
+            prefetch_t0_ptr(d);
+            d
+        } else {
+            null()
+        };
+        let desc0 = if !d0.is_null() {
+            d0
+        } else {
+            let mut dirty = false;
+            let res = resolve_gfx_flagged_slow::<DESC_OFF>(
+                base, ctx, e0, flags, views, resolve_dirty, null_desc, &mut dirty,
+            );
+            if dirty {
+                d1 = null();
+                v2 = null();
+            }
+            res
+        };
+        copy_desc32(desc0, dst.add(((e0 >> 11) & 0x7FE0) as usize));
+
+        let mut d2 = if !v2.is_null() {
+            let d = *(v2.add(DESC_OFF) as *const *const u8);
+            prefetch_t0_ptr(d);
+            d
+        } else {
+            null()
+        };
+        let desc1 = if !d1.is_null() {
+            d1
+        } else {
+            let mut dirty = false;
+            let res = resolve_gfx_flagged_slow::<DESC_OFF>(
+                base, ctx, e1, flags, views, resolve_dirty, null_desc, &mut dirty,
+            );
+            if dirty {
+                d2 = null();
+            }
+            res
+        };
+        copy_desc32(desc1, dst.add(((e1 >> 11) & 0x7FE0) as usize));
+
+        let mut dirty = false;
+        let desc2 = if !d2.is_null() {
+            d2
+        } else {
+            resolve_gfx_flagged_slow::<DESC_OFF>(
+                base, ctx, e2, flags, views, resolve_dirty, null_desc, &mut dirty,
+            )
+        };
+        copy_desc32(desc2, dst.add(((e2 >> 11) & 0x7FE0) as usize));
+    }
+}
+
+#[inline(always)]
+unsafe fn fill_gfx_uav_range(
+    entries: *const u32,
+    n: usize,
+    views: *const *const u8,
+    null_uavs: *const *const u8,
+    dst: *mut u8,
+) {
+    use std::ptr::null;
+    unsafe {
+        if n < 4 {
+            for i in 0..n {
+                prefetch_t0_ptr(views.add((*entries.add(i) & 0x7FF) as usize).cast());
+            }
+            for i in 0..n {
+                let e = *entries.add(i);
+                let view = *views.add((e & 0x7FF) as usize);
+                let desc = if !view.is_null() {
+                    *(view.add(0x18) as *const *const u8)
+                } else {
+                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
+                    *null_uavs.add(kind)
+                };
+                copy_desc32(desc, dst.add(((e >> 11) & 0x7FE0) as usize));
+            }
+            return;
+        }
+        let mut e0 = *entries;
+        let mut e1 = *entries.add(1);
+        let mut e2 = *entries.add(2);
+        prefetch_t0_ptr(views.add((e1 & 0x7FF) as usize).cast());
+        prefetch_t0_ptr(views.add((e2 & 0x7FF) as usize).cast());
+        let v0 = *views.add((e0 & 0x7FF) as usize);
+        let mut d0 = if !v0.is_null() {
+            let d = *(v0.add(0x18) as *const *const u8);
+            prefetch_t0_ptr(d);
+            d
+        } else {
+            null()
+        };
+        let mut v1 = *views.add((e1 & 0x7FF) as usize);
+        if !v1.is_null() {
+            prefetch_t0_ptr(v1.add(0x18));
+        }
+        let emit = |e: u32, d: *const u8| {
+            let desc = if !d.is_null() {
+                d
+            } else {
+                let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
+                *null_uavs.add(kind)
+            };
+            copy_desc32(desc, dst.add(((e >> 11) & 0x7FE0) as usize));
+        };
+        for i in 0..(n - 3) {
+            let e3 = *entries.add(i + 3);
+            prefetch_t0_ptr(views.add((e3 & 0x7FF) as usize).cast());
+            let v2 = *views.add((e2 & 0x7FF) as usize);
+            if !v2.is_null() {
+                prefetch_t0_ptr(v2.add(0x18));
+            }
+            let d1 = if !v1.is_null() {
+                let d = *(v1.add(0x18) as *const *const u8);
+                prefetch_t0_ptr(d);
+                d
+            } else {
+                null()
+            };
+            emit(e0, d0);
+            e0 = e1;
+            d0 = d1;
+            e1 = e2;
+            v1 = v2;
+            e2 = e3;
+        }
+        let v2 = *views.add((e2 & 0x7FF) as usize);
+        if !v2.is_null() {
+            prefetch_t0_ptr(v2.add(0x18));
+        }
+        let d1 = if !v1.is_null() {
+            let d = *(v1.add(0x18) as *const *const u8);
+            prefetch_t0_ptr(d);
+            d
+        } else {
+            null()
+        };
+        emit(e0, d0);
+        let d2 = if !v2.is_null() {
+            let d = *(v2.add(0x18) as *const *const u8);
+            prefetch_t0_ptr(d);
+            d
+        } else {
+            null()
+        };
+        emit(e1, d1);
+        emit(e2, d2);
+    }
+}
+
 /// Native Rust replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
 /// **Rank #5 exclusive guest hotspot** in Admin ETW C-MID!).
 ///
 /// Kept `#[inline(never)]` so `for i in 0..4` unrolling in
 /// `recomp_bind_gfx_descriptor_tables_alt` does not duplicate 4 copies across
 /// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined so the
-/// 3 descriptor-copy loops remain leaf-free with zero register spills.
-/// Uses 3-stage `prefetcht0` across `views/flags -> view -> desc_ptr` (guarded by
-/// `flag == 0 && !view.is_null()`) and explicit 256-bit copies to hide the 83.7 PTI
-/// L1D miss rate across the 36 KiB `ctx` view/flag tables and random heap descriptors.
+/// 3 descriptor-copy loops remain leaf-free with minimal register spills.
+/// Uses a register-carried 3-stage `prefetcht0` pipeline (`views/flags -> view
+/// -> desc_ptr`) so each entry is loaded once in steady state with zero inner
+/// bounds checks, and explicit 256-bit copies to hide L1D misses across the
+/// 36 KiB `ctx` view/flag tables and heap descriptors.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
@@ -1016,19 +1366,20 @@ unsafe fn fill_gfx_table_native(
         let uav_entries = srv_entries.add(n_srv);
         let cbv_entries = uav_entries.add(n_uav);
 
-        // Prime the first UAV/CBV table entries while the preceding loop runs.
-        #[cfg(target_arch = "x86_64")]
+        // Prime entry 0 of each active section (SRV first so it overlaps UAV/CBV prefetches).
         if n_srv != 0 {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            if n_cbv != 0 {
-                let s0 = (*cbv_entries & 0x7FF) as usize;
-                _mm_prefetch((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast(), _MM_HINT_T0);
-                _mm_prefetch((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
-            }
-            if n_uav != 0 {
-                let s0 = (*uav_entries & 0x7FF) as usize;
-                _mm_prefetch((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
-            }
+            let s0 = (*srv_entries & 0x7FF) as usize;
+            prefetch_t0_ptr((ring_ctx.sub(0xC580) as *const u16).add(s0).cast());
+            prefetch_t0_ptr((ring_ctx.sub(0x12740) as *const *const u8).add(s0).cast());
+        }
+        if n_uav != 0 {
+            let s0 = (*uav_entries & 0x7FF) as usize;
+            prefetch_t0_ptr((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast());
+        }
+        if n_cbv != 0 {
+            let s0 = (*cbv_entries & 0x7FF) as usize;
+            prefetch_t0_ptr((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast());
+            prefetch_t0_ptr((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast());
         }
 
         // 1. SRV entries (`[layout + 0x0B]`).
@@ -1036,93 +1387,27 @@ unsafe fn fill_gfx_table_native(
             let srv_flags = ring_ctx.sub(0xC580) as *mut u16;
             let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
             let null_srvs = (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8;
-            for i in 0..n_srv {
-                #[cfg(target_arch = "x86_64")]
-                if i + 1 < n_srv {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    if i + 2 < n_srv {
-                        if i + 3 < n_srv {
-                            let s3 = (*srv_entries.add(i + 3) & 0x7FF) as usize;
-                            _mm_prefetch(srv_flags.add(s3).cast(), _MM_HINT_T0);
-                            _mm_prefetch(srv_views.add(s3).cast(), _MM_HINT_T0);
-                        }
-                        let s2 = (*srv_entries.add(i + 2) & 0x7FF) as usize;
-                        if *srv_flags.add(s2) == 0 {
-                            let v2 = *srv_views.add(s2);
-                            if !v2.is_null() {
-                                _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
-                            }
-                        }
-                    }
-                    let s1 = (*srv_entries.add(i + 1) & 0x7FF) as usize;
-                    if *srv_flags.add(s1) == 0 {
-                        let v1 = *srv_views.add(s1);
-                        if !v1.is_null() {
-                            let d1 = *(v1.add(0x18) as *const *const u8);
-                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
-                        }
-                    }
-                }
-                let e = *srv_entries.add(i);
-                let slot = (e & 0x7FF) as usize;
-                let flag_ptr = srv_flags.add(slot);
-                let view_ptr = srv_views.add(slot);
-                let flag_val = *flag_ptr;
-                let view = if flag_val != 0 {
-                    *flag_ptr = 0;
-                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
-                } else {
-                    *view_ptr
-                };
-                let desc_ptr = if !view.is_null() {
-                    *(view.add(0x18) as *const *const u8)
-                } else {
+            fill_gfx_flagged_range::<0x18>(
+                base,
+                ctx,
+                srv_entries,
+                n_srv,
+                srv_flags,
+                srv_views,
+                dst,
+                resolve_dirty_gfx_srv_cold,
+                |e| {
                     let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
                     *null_srvs.add(kind)
-                };
-                let dst_off = ((e >> 11) & 0x7FE0) as usize;
-                copy_desc32(desc_ptr, dst.add(dst_off));
-            }
+                },
+            );
         }
 
         // 2. UAV entries (`[layout + 0x0D]`).
         if n_uav != 0 {
             let uav_views = ring_ctx.sub(0xEDC0) as *const *const u8;
             let null_uavs = (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8;
-            for i in 0..n_uav {
-                #[cfg(target_arch = "x86_64")]
-                if i + 1 < n_uav {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    if i + 2 < n_uav {
-                        if i + 3 < n_uav {
-                            let s3 = (*uav_entries.add(i + 3) & 0x7FF) as usize;
-                            _mm_prefetch(uav_views.add(s3).cast(), _MM_HINT_T0);
-                        }
-                        let s2 = (*uav_entries.add(i + 2) & 0x7FF) as usize;
-                        let v2 = *uav_views.add(s2);
-                        if !v2.is_null() {
-                            _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
-                        }
-                    }
-                    let s1 = (*uav_entries.add(i + 1) & 0x7FF) as usize;
-                    let v1 = *uav_views.add(s1);
-                    if !v1.is_null() {
-                        let d1 = *(v1.add(0x18) as *const *const u8);
-                        _mm_prefetch(d1.cast(), _MM_HINT_T0);
-                    }
-                }
-                let e = *uav_entries.add(i);
-                let slot = (e & 0x7FF) as usize;
-                let view = *uav_views.add(slot);
-                let desc_ptr = if !view.is_null() {
-                    *(view.add(0x18) as *const *const u8)
-                } else {
-                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
-                    *null_uavs.add(kind)
-                };
-                let dst_off = ((e >> 11) & 0x7FE0) as usize;
-                copy_desc32(desc_ptr, dst.add(dst_off));
-            }
+            fill_gfx_uav_range(uav_entries, n_uav, uav_views, null_uavs, dst);
         }
 
         // 3. CBV entries (`[layout + 0x0F]`).
@@ -1130,52 +1415,17 @@ unsafe fn fill_gfx_table_native(
             let cbv_flags = ring_ctx.sub(0xB6C0) as *mut u16;
             let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
             let null_cbv_desc = *((base + GFX_NULL_CBV_DESC_RVA) as *const *const u8);
-            for k in 0..n_cbv {
-                #[cfg(target_arch = "x86_64")]
-                if k + 1 < n_cbv {
-                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                    if k + 2 < n_cbv {
-                        if k + 3 < n_cbv {
-                            let s3 = (*cbv_entries.add(k + 3) & 0x7FF) as usize;
-                            _mm_prefetch(cbv_flags.add(s3).cast(), _MM_HINT_T0);
-                            _mm_prefetch(cbv_views.add(s3).cast(), _MM_HINT_T0);
-                        }
-                        let s2 = (*cbv_entries.add(k + 2) & 0x7FF) as usize;
-                        if *cbv_flags.add(s2) == 0 {
-                            let v2 = *cbv_views.add(s2);
-                            if !v2.is_null() {
-                                _mm_prefetch(v2.add(0x38).cast(), _MM_HINT_T0);
-                            }
-                        }
-                    }
-                    let s1 = (*cbv_entries.add(k + 1) & 0x7FF) as usize;
-                    if *cbv_flags.add(s1) == 0 {
-                        let v1 = *cbv_views.add(s1);
-                        if !v1.is_null() {
-                            let d1 = *(v1.add(0x38) as *const *const u8);
-                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
-                        }
-                    }
-                }
-                let e = *cbv_entries.add(k);
-                let slot = (e & 0x7FF) as usize;
-                let flag_ptr = cbv_flags.add(slot);
-                let view_ptr = cbv_views.add(slot);
-                let flag_val = *flag_ptr;
-                let view = if flag_val != 0 {
-                    *flag_ptr = 0;
-                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
-                } else {
-                    *view_ptr
-                };
-                let desc_ptr = if !view.is_null() {
-                    *(view.add(0x38) as *const *const u8)
-                } else {
-                    null_cbv_desc
-                };
-                let dst_off = ((e >> 11) & 0x7FE0) as usize;
-                copy_desc32(desc_ptr, dst.add(dst_off));
-            }
+            fill_gfx_flagged_range::<0x38>(
+                base,
+                ctx,
+                cbv_entries,
+                n_cbv,
+                cbv_flags,
+                cbv_views,
+                dst,
+                resolve_dirty_gfx_cbv_cold,
+                |_| null_cbv_desc,
+            );
         }
     }
 }
@@ -1838,14 +2088,24 @@ type MeshBindGeomFn = unsafe extern "win64" fn(*mut u8, usize);
 type MapVertexSlotFn = unsafe extern "win64" fn(u32) -> i32;
 type GetDummyVbFn = unsafe extern "win64" fn() -> usize;
 
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn clear_vertex_stream_state_cold(ctx: *mut u8) {
+    unsafe {
+        std::ptr::write_bytes(ctx.add(0x12420), 0, 256);
+        std::ptr::write_bytes(ctx.add(0x12538), 0, 256);
+        *ctx.add(0x12523) |= 0x20;
+    }
+}
+
 #[inline(always)]
 unsafe fn clear_vertex_stream_state(ctx: *mut u8) {
     // SAFETY: exact match to `+0x0033e2b..+0x0033ecc` and `+0x003426b..+0x003430c`.
+    // Outlining the 512B zeroing keeps YMM stores and `vzeroupper` out of the
+    // standard IA vertex-stream binding fast path.
     unsafe {
         if *(ctx.add(0x12530) as *const u32) != 0 {
-            std::ptr::write_bytes(ctx.add(0x12420), 0, 256);
-            std::ptr::write_bytes(ctx.add(0x12538), 0, 256);
-            *ctx.add(0x12523) |= 0x20;
+            clear_vertex_stream_state_cold(ctx);
         }
         (ctx.add(0x12530) as *mut u32).write(0);
     }
@@ -1853,7 +2113,7 @@ unsafe fn clear_vertex_stream_state(ctx: *mut u8) {
 
 #[cold]
 #[inline(never)]
-unsafe fn release_prev_cbv0_cold(ctx: *mut u8, prev: usize, base: usize) {
+unsafe extern "C" fn release_prev_cbv0_cold(ctx: *mut u8, prev: usize, base: usize) {
     unsafe {
         let ring_base = *((base + RING_BASE_PTR_RVA) as *const u64);
         let page_size = *((base + RING_PAGE_SIZE_RVA) as *const u32);
@@ -1870,7 +2130,7 @@ unsafe fn release_prev_cbv0_cold(ctx: *mut u8, prev: usize, base: usize) {
 
 #[cold]
 #[inline(never)]
-unsafe fn bind_root_cbv0_remap_cold(ctx: *mut u8, mut vptr: u64, size: u32, base: usize) {
+unsafe extern "C" fn bind_root_cbv0_remap_cold(ctx: *mut u8, mut vptr: u64, size: u32, base: usize) {
     unsafe {
         let rbase = *((base + ROOT_CBV0_REMAP_BASE_RVA) as *const u64);
         let (diff, borrow) = vptr.overflowing_sub(rbase);
@@ -1884,6 +2144,12 @@ unsafe fn bind_root_cbv0_remap_cold(ctx: *mut u8, mut vptr: u64, size: u32, base
         (ctx.add(0xda60) as *mut u64).write(u64::from(size));
         *ctx.add(0x24) |= 0x10;
     }
+}
+
+#[inline(never)]
+unsafe extern "C" fn call_rootsize_learned(learned_ptr: usize, vptr: u64, size64: u64) {
+    let learned: RootSizeLearnedFn = unsafe { std::mem::transmute(learned_ptr) };
+    learned(false, vptr, size64);
 }
 
 #[inline(always)]
@@ -1909,8 +2175,7 @@ unsafe fn bind_root_cbv0_inline(
             (ctx.add(0xda40) as *mut u64).write(vptr);
             (ctx.add(0xda60) as *mut u64).write(size64);
             *ctx.add(0x24) |= 0x10;
-            let learned: RootSizeLearnedFn = std::mem::transmute(learned_ptr);
-            learned(false, vptr, size64);
+            call_rootsize_learned(learned_ptr, vptr, size64);
         } else {
             bind_root_cbv0_remap_cold(ctx, vptr, size, base);
         }
@@ -1919,15 +2184,16 @@ unsafe fn bind_root_cbv0_inline(
 
 #[cold]
 #[inline(never)]
-unsafe fn map_vertex_slot_slow_cold(stream_id: u32, base: usize) -> i32 {
+unsafe extern "C" fn map_vertex_slot_slow_cold(stream_id: u32) -> i32 {
     unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
         let f: MapVertexSlotFn = std::mem::transmute(base + MAP_VERTEX_SLOT_RVA);
         f(stream_id)
     }
 }
 
 #[inline(always)]
-unsafe fn map_vertex_slot_inline(stream_id: u32, slot_table: *const i32, base: usize) -> i32 {
+unsafe fn map_vertex_slot_inline(stream_id: u32, slot_table: *const i32) -> i32 {
     // SAFETY: verified against `FUN_14078b960` (`+0x078b960`).
     const TRAP_MASK: u64 = 0x000f_fff0_08cc_c0ee;
     let idx = (stream_id & 0xff) as usize;
@@ -1935,15 +2201,16 @@ unsafe fn map_vertex_slot_inline(stream_id: u32, slot_table: *const i32, base: u
         if (TRAP_MASK & (1u64 << (idx & 63))) == 0 {
             *slot_table.add(idx)
         } else {
-            map_vertex_slot_slow_cold(stream_id, base)
+            map_vertex_slot_slow_cold(stream_id)
         }
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn get_dummy_vb_init_cold(base: usize) -> usize {
+unsafe extern "C" fn get_dummy_vb_init_cold() -> usize {
     unsafe {
+        let base = IMAGE_BASE.load(Relaxed);
         let init: GetDummyVbFn = std::mem::transmute(base + DUMMY_VB_INIT_RVA);
         init()
     }
@@ -1957,29 +2224,41 @@ unsafe fn get_dummy_vb_inline(base: usize) -> usize {
         if cached != 0 {
             cached
         } else {
-            get_dummy_vb_init_cold(base)
+            get_dummy_vb_init_cold()
         }
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn tls_lazy_init_cold(base: usize) {
+unsafe extern "C" fn tls_lazy_init_cold(base: usize) {
     unsafe {
         let init: LazyTlsInitFn = std::mem::transmute(base + TLS_LAZY_INIT_RVA);
         init();
     }
 }
 
+/// Retail `0x144f22150` sets `cl = 1` and tail-jumps to `0x140093250`, which
+/// checks `[tls + 0x08] != 0` (already guaranteed) and immediately returns
+/// whenever `(tls[0x8a0] & 0x09) != 0x09`.
 #[cold]
 #[inline(never)]
-unsafe fn fill_missing_mapped_slots_wide_cold(
+unsafe extern "C" fn pre_draw_notify_cold(base: usize) {
+    unsafe {
+        let pre_notify: LazyTlsInitFn = std::mem::transmute(base + PRE_DRAW_NOTIFY_RVA);
+        pre_notify();
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn fill_missing_mapped_slots_wide_cold(
     vb_slots: *mut usize,
     meta_slots: *mut u64,
     limit: usize,
     bound_mask: u64,
-    base: usize,
 ) -> bool {
+    let base = IMAGE_BASE.load(Relaxed);
     let mut dirty = false;
     let mut dummy_vb = 0usize;
     unsafe {
@@ -2065,26 +2344,28 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             return 2;
         }
 
-        // Prefetch `vbuf0` and `decl` ahead of `pre_notify()` so their cache misses overlap it.
-        #[cfg(target_arch = "x86_64")]
+        // Prefetch `vbuf0` and `decl` (and reuse those loads on the common fast path
+        // where `(tls[0x8a0] & 0x09) != 0x09` skips `PRE_DRAW_NOTIFY_RVA`).
+        let mut p8 = p8;
+        let mut vbuf0 = std::ptr::null::<u8>();
+        let mut decl_cached = std::ptr::null::<u8>();
         if !p8.is_null() {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let vbuf_pf = *(geom.add(0x08) as *const *const u8);
-            let decl_pf = *(geom.add(0x20) as *const *const u8);
-            if !vbuf_pf.is_null() {
-                _mm_prefetch(vbuf_pf.cast(), _MM_HINT_T0);
-                _mm_prefetch(vbuf_pf.add(0x40).cast(), _MM_HINT_T0);
-            }
-            if !decl_pf.is_null() {
-                _mm_prefetch(decl_pf.cast(), _MM_HINT_T0);
-                _mm_prefetch(decl_pf.add(0x118).cast(), _MM_HINT_T0);
-            }
+            vbuf0 = *(geom.add(0x08) as *const *const u8);
+            decl_cached = *(geom.add(0x20) as *const *const u8);
+            prefetch_t0_ptr(vbuf0);
+            prefetch_t0_ptr(vbuf0.wrapping_add(0x40));
+            prefetch_t0_ptr(decl_cached);
+            prefetch_t0_ptr(decl_cached.wrapping_add(0x118));
         }
 
         // Standard / vertex-pulling geometry path (`140033f6d..14003444c`).
-        let pre_notify: LazyTlsInitFn = std::mem::transmute(base + PRE_DRAW_NOTIFY_RVA);
-        pre_notify();
-        ctx = ctx_slot.read();
+        if (tls.add(0x8a0).read() & 0x09) == 0x09 {
+            pre_draw_notify_cold(base);
+            ctx = ctx_slot.read();
+            p8 = *(pipe.add(0x08) as *const *const u8);
+            vbuf0 = *(geom.add(0x08) as *const *const u8);
+            decl_cached = *(geom.add(0x20) as *const *const u8);
+        }
 
         let g10 = *(geom.add(0x10) as *const usize);
         if *(ctx.add(0x12638) as *const usize) != g10 {
@@ -2092,12 +2373,13 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
             *ctx.add(0x12523) |= 0x01;
         }
 
-        let p8 = *(pipe.add(0x08) as *const *const u8);
         if p8.is_null() {
             return 0;
         }
-        let vbuf0 = *(geom.add(0x08) as *const *const u8);
         let v40 = *(vbuf0.add(0x40) as *const *const u8);
+        prefetch_t0_ptr(v40);
+        prefetch_t0_ptr(v40.wrapping_add(0xc0));
+        prefetch_t0_ptr(v40.wrapping_add(0x100));
 
         if (*p8.add(0x56) & 0x10) != 0 {
             // Vertex-pulling path (`1400341fc..140034368`).
@@ -2125,8 +2407,9 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
 
         // Standard IA vertex stream binding (`140033fd3..140034447`).
         let mut pipe_mask = *(p8.add(0x48) as *const u64);
-        let decl = *(geom.add(0x20) as *const *const u8);
+        let decl = decl_cached;
         let elem_arr = *(decl.add(0x118) as *const *const u32);
+        prefetch_t0_ptr(elem_arr.cast());
         let mut decl_mask = *(decl.add(0x08) as *const u64);
         let decl_mapped = (*decl.add(0x55) as i8) < 0;
 
@@ -2148,16 +2431,8 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
         let vb_slots = ctx.add(0x12420) as *mut usize;
         let meta_slots = ctx.add(0x12538) as *mut u64;
         let slot_table = (base + MAP_VERTEX_SLOT_TABLE_RVA) as *const i32;
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch(elem_arr.cast(), _MM_HINT_T0);
-            _mm_prefetch(v40.cast(), _MM_HINT_T0);
-            _mm_prefetch(v40.add(0xc0).cast(), _MM_HINT_T0);
-            _mm_prefetch(v40.add(0x100).cast(), _MM_HINT_T0);
-            _mm_prefetch(vb_slots.cast(), _MM_HINT_T0);
-            _mm_prefetch(meta_slots.cast(), _MM_HINT_T0);
-        }
+        prefetch_t0_ptr(vb_slots.cast());
+        prefetch_t0_ptr(meta_slots.cast());
         let override_mask = *mask_ptr;
         let vb_ptr = vbuf0 as usize;
         let mut max_slot: i32 = -1;
@@ -2169,7 +2444,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
         loop {
             let stream_id = (*elem_arr.add(elem_idx)) >> 26;
             let slot = if decl_mapped {
-                map_vertex_slot_inline(stream_id, slot_table, base)
+                map_vertex_slot_inline(stream_id, slot_table)
             } else {
                 elem_idx as i32
             };
@@ -2244,7 +2519,7 @@ unsafe fn bind_draw_vertex_streams_inner(geom: *const u8, mask_ptr: *const u32, 
                     }
                 } else {
                     dirty_vb |= fill_missing_mapped_slots_wide_cold(
-                        vb_slots, meta_slots, limit, bound_mask, base,
+                        vb_slots, meta_slots, limit, bound_mask,
                     );
                 }
                 limit as u32
@@ -2823,6 +3098,67 @@ mod tests {
         ];
         for (i, exp) in expected.iter().enumerate() {
             assert_eq!(&dst[i * 32..(i + 1) * 32], exp.as_slice(), "slot {i} mismatch");
+        }
+    }
+
+    #[test]
+    fn fill_gfx_flagged_range_handles_short_counts_and_dirty_invalidation() {
+        static UPDATED_DESC: [u8; 32] = [0x77; 32];
+        static UPDATED_VIEW: [usize; 4] = [0, 0, 0, 0];
+        let mut updated_view = UPDATED_VIEW;
+        updated_view[0x18 / 8] = UPDATED_DESC.as_ptr() as usize;
+
+        unsafe extern "C" fn resolve_dirty(
+            _base: usize,
+            ctx: *mut u8,
+            slot: usize,
+            view_ptr: *mut *const u8,
+            _flag: u16,
+        ) -> *const u8 {
+            let new_view = ctx as *const u8;
+            unsafe {
+                *view_ptr = new_view;
+                // Also mutate the next slot to confirm pipelined `d1`/`v2` reload after dirty.
+                if slot == 0 {
+                    *view_ptr.add(1) = new_view;
+                }
+            }
+            new_view
+        }
+
+        let old_desc = [0x11u8; 32];
+        let null_desc = [0xeeu8; 32];
+        let mut old_view = [0usize; 4];
+        old_view[0x18 / 8] = old_desc.as_ptr() as usize;
+        let enc = |slot: u32, dst_slot: u32| slot | ((dst_slot * 32) << 11);
+
+        for n in [1usize, 2, 3, 4, 6] {
+            let mut flags = [0u16; 8];
+            let mut views = [old_view.as_ptr().cast::<u8>(); 8];
+            flags[0] = 1;
+            let entries: Vec<u32> = (0..n as u32).map(|i| enc(i, i)).collect();
+            let mut dst = vec![0u8; n * 32];
+            unsafe {
+                fill_gfx_flagged_range::<0x18>(
+                    0,
+                    updated_view.as_mut_ptr().cast(),
+                    entries.as_ptr(),
+                    n,
+                    flags.as_mut_ptr(),
+                    views.as_mut_ptr(),
+                    dst.as_mut_ptr(),
+                    resolve_dirty,
+                    |_| null_desc.as_ptr(),
+                );
+            }
+            assert_eq!(flags[0], 0);
+            assert_eq!(&dst[0..32], &UPDATED_DESC, "n={n} slot 0");
+            if n >= 2 {
+                assert_eq!(&dst[32..64], &UPDATED_DESC, "n={n} slot 1 must observe dirty update");
+            }
+            for i in 2..n {
+                assert_eq!(&dst[i * 32..(i + 1) * 32], &old_desc, "n={n} slot {i}");
+            }
         }
     }
 }
