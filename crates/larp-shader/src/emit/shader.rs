@@ -2494,7 +2494,7 @@ mod tests {
     fn pre_remat_passes_mask_excludes_hoisting_cse_and_late_hooks() {
         use crate::emit::bitcode::opt;
         use crate::emit::validator::Validator;
-        let pre = pre_remat_passes(opt::ALL);
+        let pre = pre_remat_passes(opt::ALL | opt::GUARDED_FACTS);
         for req in [
             opt::FOLD,
             opt::FACTS,
