@@ -26443,10 +26443,10 @@ impl HostList {
                 if !fills.is_empty() {
                     crate::cardzones::layer(list, false, "layer: preludes");
                     FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        ..Default::default()
-                    }]);
+                    crate::barriers::card_copy_buffers_before_on_cmd(
+                        list,
+                        fills.iter().map(|(_, _, shadow, _, _)| &shadow.buffer),
+                    );
                     let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                     for (chunk, at, shadow, from, len) in &fills {
                         list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -28414,11 +28414,20 @@ impl HostList {
 
     #[inline(always)]
     fn note_shadow_held(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> std::sync::Arc<crate::shadow::Shadow> {
-        shadow.note_held();
+        self.note_shadow_held_with(shadow, shadow.has_direct())
+    }
+
+    #[inline(always)]
+    fn note_shadow_held_with(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        is_direct: bool,
+    ) -> std::sync::Arc<crate::shadow::Shadow> {
         if !self.has_copies_held.load(Ordering::Relaxed) {
             self.has_copies_held.store(true, Ordering::Relaxed);
         }
-        if shadow.has_direct() {
+        if is_direct {
+            shadow.note_held();
             if !self.has_direct_held.load(Ordering::Relaxed) {
                 self.has_direct_held.store(true, Ordering::Relaxed);
             }
@@ -28503,29 +28512,42 @@ impl HostList {
         slot: usize,
         cache_tag: Option<(&RecordCache, usize)>,
     ) -> bool {
-        if shadow.has_direct() {
+        let is_direct = shadow.has_direct();
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `Shadow` is `#[repr(C, align(64))]`, so `ArcInner<Shadow>`'s
+        // strong/weak refcounts live on the preceding 64-byte line (`copy - 64`).
+        // `_mm_prefetch` is non-faulting and overlaps the refcount fill with
+        // `FastMutex::lock` and `GenIndexMap` probing on first-time holds.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                copy.wrapping_sub(std::mem::align_of::<crate::shadow::Shadow>()) as *const i8,
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+        if is_direct {
             shadow.prefetch_held();
         }
-        let (first, put_cache) = {
-            let mut deferred = self.deferred();
-            // Only recording holds may populate `held_lately`. A replay hold
-            // in `refresh_holds` is dropped when a closed list is re-executed.
-            // While holding `deferred`, `has_rebound` matches `deferred.rebound_from.is_some()`.
-            if self.has_rebound.load(Ordering::Relaxed) {
-                match self.hold_copy_miss_replay(&mut deferred, shadow, copy) {
-                    Some(first) => (first, false),
-                    None => return false,
-                }
-            } else {
-                let (_, first) = deferred
-                    .copies_held
-                    .get_or_insert_with(copy, || self.note_shadow_held(shadow));
-                (first, true)
+        let mut deferred = self.deferred();
+        // Only recording holds may populate `held_lately`. A replay hold
+        // in `refresh_holds` is dropped when a closed list is re-executed.
+        // While holding `deferred`, `has_rebound` matches `deferred.rebound_from.is_some()`.
+        if self.has_rebound.load(Ordering::Relaxed) {
+            let Some(first) = self.hold_copy_miss_replay(&mut deferred, shadow, copy) else {
+                return false;
+            };
+            drop(deferred);
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::descriptor::host::drawstat;
+                drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
             }
-        };
-        if put_cache
-            && let Some((cache, t)) = cache_tag
-        {
+            return first;
+        }
+        let (_, first) = deferred
+            .copies_held
+            .get_or_insert_with(copy, || self.note_shadow_held_with(shadow, is_direct));
+        drop(deferred);
+        if let Some((cache, t)) = cache_tag {
             lately_put(&cache.held_lately, slot, t);
         }
         #[cfg(feature = "diagnostics")]
