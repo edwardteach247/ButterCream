@@ -1502,8 +1502,10 @@ impl Shader {
                 let pre = pre_remat_passes(passes);
                 if pre != 0 {
                     self.m.optimise_cleanup(super::bitcode::opt::DEAD);
+                    self.m.scrub_detached_calls();
                     let _ = self.m.optimise_with(pre, &ctx);
                     self.m.optimise_cleanup(super::bitcode::opt::DEAD);
+                    self.m.scrub_detached_calls();
                     self.m.verify_after("pre_remat_simplify");
                 }
             }
@@ -2547,13 +2549,29 @@ mod tests {
         s.m.terminate(b, Term::Ret);
         let ctx = opt::OptContext { is_compute: true, threads: s.threads, host_wave: 32, ..Default::default() };
         s.m.optimise_cleanup(opt::DEAD);
+        s.m.scrub_detached_calls();
         let _ = s.m.optimise_with(pre, &ctx);
         s.m.optimise_cleanup(opt::DEAD);
+        s.m.scrub_detached_calls();
         s.m.verify_after("pre_remat_simplify");
         let mut container = s.finish();
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut container).expect("pre-remat simplified shader failed dxil.dll validation");
         }
+
+        // Regression test: an unused handle call dropped by `optimise_cleanup(DEAD)` compacts
+        // `Module::funcs`; `scrub_detached_calls()` must prevent stale-index panics in the
+        // subsequent `optimise_with()` (`wave_uniform_set` / `fold_uniform_wave_reads`).
+        let mut dead = Shader::new(false);
+        dead.threads = Some([1, 1, 1]);
+        let _unused_handle = dead.root_uav_handle(0);
+        dead.m.terminate(dead.entry, Term::Ret);
+        dead.m.optimise_cleanup(opt::DEAD);
+        dead.m.scrub_detached_calls();
+        let _ = dead.m.optimise_with(pre, &opt::OptContext { is_compute: true, ..Default::default() });
+        dead.m.optimise_cleanup(opt::DEAD);
+        dead.m.scrub_detached_calls();
+        let _ = dead.finish();
     }
 
     #[test]
