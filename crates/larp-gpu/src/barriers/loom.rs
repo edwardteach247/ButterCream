@@ -165,8 +165,17 @@ pub(crate) struct ListState {
     /// subsequent Loom chain narrowings preserve `SYNC_RAYTRACING` alongside
     /// `SYNC_COMPUTE_SHADING` until drained or reset.
     has_raytracing: AtomicBool,
+    /// Stamped in [`opened`] from `list.alloc_kind() == allocators::COMPUTE` (defaults to
+    /// `false` so [`Self::discard_trailing_rt_barrier`] fails closed on non-compute or
+    /// freshly constructed lists).
+    is_compute: AtomicBool,
     /// `LARP_RT_PARALLEL_BUILDS`: held post-build RT barrier on this list.
     pub(super) rt: super::rtpar::RtState,
+}
+
+#[inline]
+fn can_discard_trailing_rt(is_compute: bool, has_pending: bool, has_deferred_gfx: bool, has_rt_held: bool) -> bool {
+    is_compute && !has_pending && !has_deferred_gfx && has_rt_held
 }
 
 impl ListState {
@@ -178,6 +187,31 @@ impl ListState {
     #[inline(always)]
     pub(super) fn has_pending_or_owed_or_rt(&self) -> bool {
         self.has_pending.load(Acquire) || self.has_deferred_gfx.load(Acquire) || self.rt.has_held()
+    }
+
+    /// Discards a held trailing `rtpar` post-build global barrier without emitting it when
+    /// `self` belongs to a `buildq::COMPUTE` command list and no pending or deferred-gfx
+    /// barriers remain. Returns `true` iff a held barrier was discarded.
+    ///
+    /// # Caller contract
+    /// Call ONLY on a dedicated `buildq::COMPUTE` list right before `list.close()` followed
+    /// immediately by a standalone `ExecuteCommandLists` + `ID3D12CommandQueue::Signal`
+    /// (where the queue fence supplies the execution/visibility boundary). Never call on a
+    /// `sendjoin`-batched title list or a `DIRECT` list.
+    #[allow(dead_code)]
+    pub(crate) fn discard_trailing_rt_barrier(&mut self) -> bool {
+        if !can_discard_trailing_rt(
+            *self.is_compute.get_mut(),
+            *self.has_pending.get_mut(),
+            *self.has_deferred_gfx.get_mut(),
+            self.rt.has_held(),
+        ) {
+            return false;
+        }
+        // Reset `RtState` without touching `rtpar.rs` (owned outside this worker):
+        // clears `held` and `ranges` without emitting a barrier or bumping `C_SETTLED`.
+        self.rt = super::rtpar::RtState::default();
+        true
     }
 
     #[inline]
@@ -789,6 +823,7 @@ pub(crate) fn opened(list: &HostList) {
     s.chain_access.store(0, Relaxed);
     s.chain_any.store(false, Relaxed);
     s.has_raytracing.store(false, Relaxed);
+    s.is_compute.store(list.alloc_kind() == crate::allocators::COMPUTE, Relaxed);
     let mut p = s.pending.lock();
     let had = s.has_pending.load(Relaxed)
         || s.has_deferred_gfx.load(Relaxed)
@@ -2267,6 +2302,25 @@ mod tests {
                 "Pending unexpectedly grew: {} B",
                 std::mem::size_of::<Pending>()
             );
+
+            // `discard_trailing_rt_barrier` fails closed unless compute + idle + RT held.
+            let mut state = ListState::default();
+            assert!(!state.discard_trailing_rt_barrier());
+            state.is_compute.store(true, Relaxed);
+            assert!(!state.discard_trailing_rt_barrier());
+            for is_compute in [false, true] {
+                for has_pending in [false, true] {
+                    for has_deferred_gfx in [false, true] {
+                        for has_rt_held in [false, true] {
+                            let expected = is_compute && !has_pending && !has_deferred_gfx && has_rt_held;
+                            assert_eq!(
+                                can_discard_trailing_rt(is_compute, has_pending, has_deferred_gfx, has_rt_held),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

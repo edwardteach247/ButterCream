@@ -2763,9 +2763,10 @@ impl Global {
     /// covers execute-indirect and AccessAfter names indirect arguments or
     /// any access (the test vkd3d-proton makes,
     /// `d3d12_barrier_invalidates_indirect_arguments`).
+    #[inline(always)]
     pub(crate) fn orders_indirect(&self) -> bool {
-        self.sync[1] & (SYNC_ALL | SYNC_EXECUTE_INDIRECT) != 0
-            && (self.access[1] == ACCESS_COMMON || self.access[1] & ACCESS_INDIRECT_ARGUMENT != 0)
+        ((self.sync[1] & (SYNC_ALL | SYNC_EXECUTE_INDIRECT)) != 0)
+            & ((self.access[1] == ACCESS_COMMON) | ((self.access[1] & ACCESS_INDIRECT_ARGUMENT) != 0))
     }
 
     /// Whether D3D12 takes its access pair in a global barrier. A global
@@ -2967,16 +2968,21 @@ pub(crate) struct Read {
     /// Folded during [`Read::texture`]: whether any emitted texture barrier
     /// discards contents (`DISCARD` flag or `LAYOUT_UNDEFINED`).
     invalidates_twin: bool,
-    /// Folded during [`Read::texture_with`]: whether any emitted texture barrier
+    /// Folded during [`Read::texture_with`]: whether any texture barrier at index `>= 64`
     /// belongs to a depth-twin texture or triggers aliased-discard zeroing.
-    any_tex_twin: bool,
-    any_tex_aliased_zero: bool,
+    tex_twin_hi: bool,
+    tex_aliased_zero_hi: bool,
     /// True iff any cold side-effect vector (`buffer_copies`, `twins`, `forget`,
     /// `aliased_*`, `twin_*`) was pushed during this call (collapses 7 empty checks into 1).
     has_cold: bool,
     recent_len: u8,
     recent_cursor: u8,
     recent_has_twin: bool,
+    /// Per-texture bitmasks (indices `0..64`) folded during [`Read::texture_with`] so a
+    /// single depth-twin or aliased-zero texture does not suppress narrowing on unrelated
+    /// textures in the same batch.
+    tex_twin_mask: u64,
+    tex_aliased_zero_mask: u64,
     // ---- Hot scratch vectors ----
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
@@ -3162,6 +3168,248 @@ fn read_buffer_multi_nolist(
     }
 }
 
+#[inline(always)]
+fn read_buffer_group_fast(
+    list: &HostList,
+    records: &[BufferRecord],
+    read: &mut Read,
+    dir_pin: &mut Option<crate::shadow::DirPin>,
+) {
+    const _: () = assert!(
+        (SYNC_SPLIT & SYNC_IMAGE) == 0
+            && (BUFFER_ACCESS_MASK & !ACCESS_IMAGE) == ACCESS_STREAM_OUTPUT
+            && (ACCESS_STREAM_OUTPUT & BUFFER_WRITE_ACCESS) != 0
+    );
+    read.buffers.reserve(records.len());
+    read.buf_title_keys.reserve(records.len());
+    let mut last_res_key: usize = 0;
+    let mut last_sync_key: u64 = 0;
+    let mut last_access_key: u64 = 0;
+    let mut last_res: usize = 0;
+    let mut last_bytes: Option<(*mut u8, u64)> = None;
+    let mut last_held_raw: usize = 0;
+    // 1-entry single-copy result cache on consecutive records sharing `r.resource` with
+    // distinct `(sync, access)`: `0` = uncached/multi, `usize::MAX` = `NoneBacked`, else
+    // raw `ID3D12Resource` pointer already held on `list`.
+    let mut last_scoped_raw: usize = 0;
+    for (idx, r) in records.iter().enumerate() {
+        if let Some(next) = records.get(idx + 2) {
+            prefetch_t0(next.resource);
+        }
+        let sync_key = u64::from(r.sync[0]) | (u64::from(r.sync[1]) << 32);
+        let access_key = u64::from(r.access[0]) | (u64::from(r.access[1]) << 32);
+        let diff = ((r.resource ^ last_res_key) as u64) | (sync_key ^ last_sync_key) | (access_key ^ last_access_key);
+        if (r.resource != 0) & (diff == 0) {
+            continue;
+        }
+        last_res_key = r.resource;
+        last_sync_key = sync_key;
+        last_access_key = access_key;
+        let g = Global { sync: r.sync, access: r.access };
+        let non_empty_sync = (r.sync[0] != SYNC_NONE) & (r.sync[1] != SYNC_NONE);
+        let is_rar = is_buffer_readonly_access(r.access[0]) & is_buffer_readonly_access(r.access[1]);
+        if (r.resource != 0) & non_empty_sync & buffer_barrier_eligible(r.sync, r.access) {
+            if is_rar {
+                #[cfg(feature = "diagnostics")]
+                stats::add(stats::BUFFER_RAR_ELIDED, 1);
+                continue;
+            }
+            if r.resource == last_res {
+                if last_scoped_raw != 0 {
+                    if last_scoped_raw != usize::MAX {
+                        read.orders_indirect |= g.orders_indirect();
+                        read.buffers.push(Buffer {
+                            sync: r.sync,
+                            access: r.access,
+                            resource: last_scoped_raw as *mut core::ffi::c_void,
+                            offset: 0,
+                            size: u64::MAX,
+                        });
+                        read.buf_title_keys.push(r.resource);
+                    }
+                    continue;
+                }
+            } else {
+                last_res = r.resource;
+                last_scoped_raw = 0;
+                last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
+            }
+            if let Some((ptr, len)) = last_bytes {
+                if dir_pin.is_none() && records.len() - idx > 1 {
+                    *dir_pin = crate::shadow::dir_pin();
+                }
+                let mut single_raw = 0usize;
+                let mut count_seen = 0u32;
+                match crate::shadow::existing_copies_with(ptr as u64, len, &mut read.copy_scratch, |shadow| {
+                    let raw = shadow.buffer.as_raw();
+                    let raw_addr = raw as usize;
+                    if raw_addr != last_held_raw {
+                        list.hold_copy(shadow);
+                        last_held_raw = raw_addr;
+                    }
+                    single_raw = raw_addr;
+                    count_seen += 1;
+                    read.buffers.push(Buffer {
+                        sync: r.sync,
+                        access: r.access,
+                        resource: raw,
+                        offset: 0,
+                        size: u64::MAX,
+                    });
+                    read.buf_title_keys.push(r.resource);
+                }) {
+                    crate::shadow::ExistingCopies::Scoped(_) => {
+                        last_scoped_raw = if count_seen == 1 { single_raw } else { 0 };
+                        read.orders_indirect |= g.orders_indirect();
+                        continue;
+                    }
+                    crate::shadow::ExistingCopies::NoneBacked => {
+                        last_scoped_raw = usize::MAX;
+                        continue;
+                    }
+                    crate::shadow::ExistingCopies::Fallback => {}
+                }
+            }
+            // `read.take` handles `ACCESS_STREAM_OUTPUT` (outside `ACCESS_IMAGE`) identically to `read_buffer_group_slow`.
+            read.take(g);
+            continue;
+        }
+        let valid_rar = g.known()
+            & non_empty_sync
+            & (r.sync[0] != SYNC_SPLIT)
+            & (r.sync[1] != SYNC_SPLIT)
+            & is_rar;
+        if valid_rar {
+            #[cfg(feature = "diagnostics")]
+            stats::add(stats::BUFFER_RAR_ELIDED, 1);
+            continue;
+        }
+        read.take(g);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_buffer_group_slow(
+    list: Option<&HostList>,
+    records: &[BufferRecord],
+    read: &mut Read,
+    dir_pin: &mut Option<crate::shadow::DirPin>,
+    scoped_buf: bool,
+    scoped_multi: bool,
+    war_no_access: bool,
+) {
+    if scoped_buf {
+        read.buffers.reserve(records.len());
+        read.buf_title_keys.reserve(records.len());
+    }
+    let mut last_key: (usize, [u32; 2], [u32; 2]) = (0, [0; 2], [0; 2]);
+    let mut last_res: usize = 0;
+    let mut last_bytes: Option<(*mut u8, u64)> = None;
+    let mut last_held_raw: usize = 0;
+    let mut last_scoped_raw: usize = 0;
+    for (idx, r) in records.iter().enumerate() {
+        if let Some(next) = records.get(idx + 2) {
+            prefetch_t0(next.resource);
+        }
+        let g = Global { sync: r.sync, access: r.access };
+        if r.resource != 0 && (r.resource, r.sync, r.access) == last_key {
+            continue;
+        }
+        last_key = (r.resource, r.sync, r.access);
+        let (global_g, buf_access) = match classify_buffer_barrier(g, war_no_access) {
+            BufferBarrierKind::ElideRar => {
+                #[cfg(feature = "diagnostics")]
+                stats::add(stats::BUFFER_RAR_ELIDED, 1);
+                continue;
+            }
+            BufferBarrierKind::NarrowWar => {
+                #[cfg(feature = "diagnostics")]
+                stats::add(stats::BUFFER_WAR_NARROWED, 1);
+                (
+                    Global { sync: r.sync, access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS] },
+                    [ACCESS_NO_ACCESS, r.access[1]],
+                )
+            }
+            BufferBarrierKind::Keep => (g, r.access),
+        };
+        let bytes = if scoped_buf
+            && ((r.resource != 0)
+                & (r.sync[0] != SYNC_NONE)
+                & (r.sync[1] != SYNC_NONE)
+                & buffer_barrier_eligible(r.sync, r.access))
+        {
+            if r.resource != last_res {
+                last_res = r.resource;
+                last_scoped_raw = 0;
+                last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
+            } else if list.is_some() && last_scoped_raw != 0 {
+                if last_scoped_raw != usize::MAX {
+                    read.orders_indirect |= g.orders_indirect();
+                    read.buffers.push(Buffer {
+                        sync: r.sync,
+                        access: buf_access,
+                        resource: last_scoped_raw as *mut core::ffi::c_void,
+                        offset: 0,
+                        size: u64::MAX,
+                    });
+                    read.buf_title_keys.push(r.resource);
+                }
+                continue;
+            }
+            last_bytes
+        } else {
+            None
+        };
+        if let Some((ptr, len)) = bytes {
+            if dir_pin.is_none() && records.len() - idx > 1 {
+                *dir_pin = crate::shadow::dir_pin();
+            }
+            if scoped_multi {
+                if let Some(list) = list {
+                    let mut single_raw = 0usize;
+                    let mut count_seen = 0u32;
+                    match crate::shadow::existing_copies_with(ptr as u64, len, &mut read.copy_scratch, |shadow| {
+                        let raw = shadow.buffer.as_raw();
+                        let raw_addr = raw as usize;
+                        if raw_addr != last_held_raw {
+                            list.hold_copy(shadow);
+                            last_held_raw = raw_addr;
+                        }
+                        single_raw = raw_addr;
+                        count_seen += 1;
+                        read.buffers.push(Buffer {
+                            sync: r.sync,
+                            access: buf_access,
+                            resource: raw,
+                            offset: 0,
+                            size: u64::MAX,
+                        });
+                        read.buf_title_keys.push(r.resource);
+                    }) {
+                        crate::shadow::ExistingCopies::Scoped(_) => {
+                            last_scoped_raw = if count_seen == 1 { single_raw } else { 0 };
+                            read.orders_indirect |= g.orders_indirect();
+                            continue;
+                        }
+                        crate::shadow::ExistingCopies::NoneBacked => {
+                            last_scoped_raw = usize::MAX;
+                            continue;
+                        }
+                        crate::shadow::ExistingCopies::Fallback => {}
+                    }
+                } else if read_buffer_multi_nolist(read, r, g, buf_access, ptr as u64, len, &mut last_held_raw) {
+                    continue;
+                }
+            } else if read_buffer_single_copy(list, read, r, g, buf_access, ptr as u64, len) {
+                continue;
+            }
+        }
+        read.take(global_g);
+    }
+}
+
 #[inline(never)]
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u16) {
     // Lazily acquire the `ShadowDir` EBR pin only when `GROUP_BUFFER` has >= 2 remaining
@@ -3190,8 +3438,10 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
     read.refused = 0;
     read.invalidates_twin = false;
-    read.any_tex_twin = false;
-    read.any_tex_aliased_zero = false;
+    read.tex_twin_hi = false;
+    read.tex_aliased_zero_hi = false;
+    read.tex_twin_mask = 0;
+    read.tex_aliased_zero_mask = 0;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -3226,137 +3476,19 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                         std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize)
                     };
                     #[cfg(feature = "diagnostics")]
-                    stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
-                    if scoped_buf {
-                        read.buffers.reserve(records.len());
-                        read.buf_title_keys.reserve(records.len());
-                    }
-                    let mut last_key: (usize, [u32; 2], [u32; 2]) = (0, [0; 2], [0; 2]);
-                    let mut last_res: usize = 0;
-                    let mut last_bytes: Option<(*mut u8, u64)> = None;
-                    let mut last_held_raw: usize = 0;
-                    // 1-entry single-copy result cache for `list.is_some()` on consecutive records
-                    // sharing `r.resource` with distinct `(sync, access)`: `0` = uncached/multi,
-                    // `usize::MAX` = `NoneBacked`, else raw `ID3D12Resource` pointer already held.
-                    let mut last_scoped_raw: usize = 0;
-                    for (idx, r) in records.iter().enumerate() {
-                        if let Some(next) = records.get(idx + 2) {
-                            prefetch_t0(next.resource);
-                        }
-                        let g = Global { sync: r.sync, access: r.access };
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(g).or_insert(0) += 1;
+                    {
+                        stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                        for r in records {
+                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
                             *objects.entry(r.resource).or_insert(0) += 1;
                         }
-                        if r.resource != 0 && (r.resource, r.sync, r.access) == last_key {
-                            continue;
-                        }
-                        last_key = (r.resource, r.sync, r.access);
-                        let (global_g, buf_access) = match classify_buffer_barrier(g, war_no_access) {
-                            BufferBarrierKind::ElideRar => {
-                                #[cfg(feature = "diagnostics")]
-                                stats::add(stats::BUFFER_RAR_ELIDED, 1);
-                                continue;
-                            }
-                            BufferBarrierKind::NarrowWar => {
-                                #[cfg(feature = "diagnostics")]
-                                stats::add(stats::BUFFER_WAR_NARROWED, 1);
-                                (
-                                    Global { sync: r.sync, access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS] },
-                                    [ACCESS_NO_ACCESS, r.access[1]],
-                                )
-                            }
-                            BufferBarrierKind::Keep => (g, r.access),
-                        };
-                        let bytes = if scoped_buf
-                            && ((r.resource != 0)
-                                & (r.sync[0] != SYNC_NONE)
-                                & (r.sync[1] != SYNC_NONE)
-                                & buffer_barrier_eligible(r.sync, r.access))
-                        {
-                            if r.resource != last_res {
-                                last_res = r.resource;
-                                last_scoped_raw = 0;
-                                last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
-                            } else if list.is_some() && last_scoped_raw != 0 {
-                                if last_scoped_raw != usize::MAX {
-                                    read.orders_indirect |= g.orders_indirect();
-                                    read.buffers.push(Buffer {
-                                        sync: r.sync,
-                                        access: buf_access,
-                                        resource: last_scoped_raw as *mut core::ffi::c_void,
-                                        offset: 0,
-                                        size: u64::MAX,
-                                    });
-                                    read.buf_title_keys.push(r.resource);
-                                }
-                                continue;
-                            }
-                            last_bytes
-                        } else {
-                            None
-                        };
-                        if let Some((ptr, len)) = bytes {
-                            if dir_pin.is_none() && records.len() - idx > 1 {
-                                dir_pin = crate::shadow::dir_pin();
-                            }
-                            if scoped_multi {
-                                if let Some(list) = list {
-                                    let mut single_raw = 0usize;
-                                    let mut count_seen = 0u32;
-                                    match crate::shadow::existing_copies_with(
-                                        ptr as u64,
-                                        len,
-                                        &mut read.copy_scratch,
-                                        |shadow| {
-                                            let raw = shadow.buffer.as_raw();
-                                            let raw_addr = raw as usize;
-                                            if raw_addr != last_held_raw {
-                                                list.hold_copy(shadow);
-                                                last_held_raw = raw_addr;
-                                            }
-                                            single_raw = raw_addr;
-                                            count_seen += 1;
-                                            read.buffers.push(Buffer {
-                                                sync: r.sync,
-                                                access: buf_access,
-                                                resource: raw,
-                                                offset: 0,
-                                                size: u64::MAX,
-                                            });
-                                            read.buf_title_keys.push(r.resource);
-                                        },
-                                    ) {
-                                        crate::shadow::ExistingCopies::Scoped(_) => {
-                                            if count_seen == 1 {
-                                                last_scoped_raw = single_raw;
-                                            }
-                                            read.orders_indirect |= g.orders_indirect();
-                                            continue;
-                                        }
-                                        crate::shadow::ExistingCopies::NoneBacked => {
-                                            last_scoped_raw = usize::MAX;
-                                            continue;
-                                        }
-                                        crate::shadow::ExistingCopies::Fallback => {}
-                                    }
-                                } else if read_buffer_multi_nolist(
-                                    read,
-                                    r,
-                                    g,
-                                    buf_access,
-                                    ptr as u64,
-                                    len,
-                                    &mut last_held_raw,
-                                ) {
-                                    continue;
-                                }
-                            } else if read_buffer_single_copy(list, read, r, g, buf_access, ptr as u64, len) {
-                                continue;
-                            }
-                        }
-                        read.take(global_g);
+                    }
+                    if scoped_multi && !war_no_access
+                        && let Some(list) = list
+                    {
+                        read_buffer_group_fast(list, records, read, &mut dir_pin);
+                    } else {
+                        read_buffer_group_slow(list, records, read, &mut dir_pin, scoped_buf, scoped_multi, war_no_access);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -3957,8 +4089,16 @@ impl Read {
         let discards = tex.discards_contents();
         let aliased_zero = is_aliased_clear | is_aliased_copy;
         self.invalidates_twin |= discards;
-        self.any_tex_twin |= has_twin;
-        self.any_tex_aliased_zero |= aliased_zero;
+        let special_bit = if tex_idx < 64 { 1u64 << tex_idx } else { 0 };
+        let is_hi = tex_idx >= 64;
+        if has_twin {
+            self.tex_twin_mask |= special_bit;
+            self.tex_twin_hi |= is_hi;
+        }
+        if aliased_zero {
+            self.tex_aliased_zero_mask |= special_bit;
+            self.tex_aliased_zero_hi |= is_hi;
+        }
         self.textures.push(tex);
         self.tex_no_elide.push(has_twin | aliased_zero | discards);
         self.says.push((at, aliased_zero | written_layout(r.layout[1])));
@@ -5784,14 +5924,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // BEFORE `tracker.process_textures` and `deep::refine_textures` while `read.tex_no_elide`
         // indices strictly match `read.textures`.
         if !read.textures.is_empty() && graph::on() {
-            let allow_discard_after = !(read.any_tex_twin | read.any_tex_aliased_zero);
-            let allow_before_rt_dsv = !read.any_tex_aliased_zero && (!read.has_cold || read.twins.is_empty());
-            graph::narrow_textures_with(
+            let has_twins = read.has_cold && !read.twins.is_empty();
+            let discard_blocked = read.tex_twin_mask | read.tex_aliased_zero_mask;
+            let discard_blocked_hi = read.tex_twin_hi | read.tex_aliased_zero_hi;
+            let rt_dsv_blocked = if has_twins { discard_blocked } else { read.tex_aliased_zero_mask };
+            let rt_dsv_blocked_hi = if has_twins { discard_blocked_hi } else { read.tex_aliased_zero_hi };
+            graph::narrow_textures_masked(
                 &mut read.textures,
                 &read.tex_no_elide,
                 true,
-                allow_discard_after,
-                allow_before_rt_dsv,
+                discard_blocked,
+                discard_blocked_hi,
+                rt_dsv_blocked,
+                rt_dsv_blocked_hi,
                 is_compute,
             );
         }
