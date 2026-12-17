@@ -263,16 +263,27 @@ pub(super) fn title_class(start: usize, parameter: usize) -> Class {
     }
 }
 
-pub(super) fn frame_thread_class() -> Class {
-    let current = std::thread::current();
-    match current.name() {
+fn classify_frame_thread_name(name: Option<&str>) -> Class {
+    match name {
         Some("larp-relay") => Class::Relay,
+        // `host.rs` names the dedicated async copy-queue workers `larp-copy-frame` (frame-critical)
+        // and `larp-copy-stream` (streaming); accept `larp-copy-submit` as an alias as well.
+        Some("larp-copy-submit" | "larp-copy-frame" | "larp-rt-record") => Class::Submit,
         Some("larp-land") => Class::Lander,
-        Some("larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer") => Class::Helper,
+        Some(
+            "larp-late-wait" | "larp-value-wait" | "larp-textures" | "larp-frame-pacer"
+            | "larp-copy-stream",
+        ) => Class::Helper,
+        Some(name) if name.starts_with("larp-p78-") => Class::Recorder,
         Some(name) if name.starts_with("larp-wide-") => Class::Helper,
         Some(name) if name.starts_with("larp-pipelines-urgent-") => Class::Helper,
         _ => Class::Other,
     }
+}
+
+pub(super) fn frame_thread_class() -> Class {
+    let current = std::thread::current();
+    classify_frame_thread_name(current.name())
 }
 
 static CLASSES: Mutex<Option<HashMap<u32, Class>>> = Mutex::new(None);
@@ -339,5 +350,20 @@ mod tests {
         // Single-CCD 7700X (1 L3 domain) must NOT trigger dual-CCD splitting.
         let single = [(32 << 20, 0xFFFFu64)];
         assert_eq!(super::super::detect_dual_ccd_masks(&single, 0xFFFF, 0xFFFF), None);
+    }
+
+    #[test]
+    fn frame_thread_names_classify_p78_rt_record_and_copy_submit() {
+        assert_eq!(classify_frame_thread_name(Some("larp-p78-1")), Class::Recorder);
+        assert_eq!(classify_frame_thread_name(Some("larp-p78-3")), Class::Recorder);
+        assert_eq!(classify_frame_thread_name(Some("larp-rt-record")), Class::Submit);
+        assert_eq!(classify_frame_thread_name(Some("larp-copy-submit")), Class::Submit);
+        assert_eq!(classify_frame_thread_name(Some("larp-copy-frame")), Class::Submit);
+        assert_eq!(classify_frame_thread_name(Some("larp-copy-stream")), Class::Helper);
+        assert_eq!(classify_frame_thread_name(Some("larp-relay")), Class::Relay);
+        assert_eq!(classify_frame_thread_name(Some("larp-land")), Class::Lander);
+        assert_eq!(classify_frame_thread_name(Some("larp-wide-0")), Class::Helper);
+        assert_eq!(classify_frame_thread_name(Some("unrelated")), Class::Other);
+        assert_eq!(classify_frame_thread_name(None), Class::Other);
     }
 }
