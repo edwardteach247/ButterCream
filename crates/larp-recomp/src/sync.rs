@@ -137,6 +137,13 @@ static STREAMING_MGR_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// Cached `larp_loader::title_tls_index().unwrap_or(0)` populated once in `init_base`,
 /// eliminating `Option<u32>` sentinel checks on every critical-section lock/unlock.
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// Cached `larp_loader::direct_tls_block_offset().unwrap_or(0)` (`TEB->TlsSlots`
+/// byte offset in `0x1480..0x1680`, always non-zero when `LARP_TLS_DIRECT` is
+/// active). Keeping a crate-local atomic avoids indirect cross-crate GOT loads
+/// and keeps the unwinding fallback out-of-line behind an `extern "C"` boundary
+/// so `extern "win64"` entry points emit no SEH frames.
+#[cfg(target_arch = "x86_64")]
+static DIRECT_TLS_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// Relocated `wait_semaphores` table address & full non-consecutive index-byte->thread_idx
 /// LUT populated from `subrender::wait_semaphores_info()` (supports up to 15 recording workers
 /// across disjoint index blocks like `[21..=25, 40..=44]` with zero multi-row table collisions).
@@ -162,7 +169,10 @@ static WAIT_SEM_INDEX_LUT: [std::sync::atomic::AtomicU8; 128] = {
 /// and drain active reader slots (plus the overflow counter beyond 128 live
 /// threads) with exponential `spin_loop` backoff (`1..=64`) + `WaitOnAddress`.
 const MURMUR3_PTR_CS_RVA: usize = 0x098C_1878;
-static MURMUR3_CS_ADDR: AtomicUsize = AtomicUsize::new(0);
+/// Non-zero misaligned sentinel so lock/unlock check `lock as usize == MURMUR3_CS_ADDR`
+/// in a single branch without a separate `!lock.is_null()` test.
+const MURMUR3_CS_UNINIT: usize = usize::MAX;
+static MURMUR3_CS_ADDR: AtomicUsize = AtomicUsize::new(MURMUR3_CS_UNINIT);
 
 #[cfg(windows)]
 const MURMUR3_READER_SLOTS: usize = 128;
@@ -530,7 +540,7 @@ fn murmur3_release_exclusive_cold() {
 #[cfg(windows)]
 #[inline(always)]
 pub(crate) fn murmur3_srw_active() -> bool {
-    MURMUR3_CS_ADDR.load(Relaxed) != 0
+    MURMUR3_CS_ADDR.load(Relaxed) != MURMUR3_CS_UNINIT
 }
 
 #[cfg(windows)]
@@ -579,7 +589,7 @@ pub(crate) fn murmur3_read_unlock() {
 #[cfg(windows)]
 #[cold]
 #[inline(never)]
-fn murmur3_write_lock_cold() {
+extern "C" fn murmur3_write_lock_cold() {
     let cur = TLS_MURMUR3_DEPTH.with(std::cell::Cell::get);
     if cur < 0 {
         TLS_MURMUR3_DEPTH.with(|c| c.set(cur - 1));
@@ -611,7 +621,7 @@ fn murmur3_write_lock_cold() {
 #[cfg(windows)]
 #[cold]
 #[inline(never)]
-fn murmur3_write_unlock_cold() {
+extern "C" fn murmur3_write_unlock_cold() {
     let cur = TLS_MURMUR3_DEPTH.with(std::cell::Cell::get);
     if cur < -1 {
         TLS_MURMUR3_DEPTH.with(|c| c.set(cur + 1));
@@ -629,7 +639,17 @@ type CritSectionWaitFn = unsafe extern "win64" fn(*mut u8, u32, u64) -> u8;
 
 #[cold]
 #[inline(never)]
-unsafe fn current_title_tls_block_fallback() -> *mut u8 {
+unsafe extern "C" fn current_title_tls_block_fallback() -> *mut u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(off) = larp_loader::direct_tls_block_offset() {
+            DIRECT_TLS_OFFSET.store(off, Relaxed);
+        }
+        let block = unsafe { larp_loader::current_title_tls_block() };
+        if block != 0 {
+            return block as *mut u8;
+        }
+    }
     let tls_array: *const *mut u8;
     // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
     unsafe {
@@ -642,17 +662,39 @@ unsafe fn current_title_tls_block_fallback() -> *mut u8 {
     }
 }
 
+/// Non-calling fast probe of the direct TEB `TlsSlots` entry. Returns `null`
+/// if `LARP_TLS_DIRECT` is inactive or this thread's slot is not yet populated,
+/// letting `extern "win64"` leaf entry points tail-call a cold handler.
 #[inline(always)]
-pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
-    // Fast path: single `gs:[offset]` read via `larp_loader::current_title_tls_block()`
-    // (eliminates the dependent `gs:[0x58]` -> `[tls_array + index * 8]` chase on
-    // every critical section / RWLock acquisition!).
+pub(crate) unsafe fn current_title_tls_block_fast() -> *mut u8 {
     #[cfg(target_arch = "x86_64")]
     {
-        let block = unsafe { larp_loader::current_title_tls_block() };
-        if block != 0 {
+        let off = DIRECT_TLS_OFFSET.load(Relaxed);
+        if off != 0 {
+            let block: usize;
+            // SAFETY: `off` came from `larp_loader::direct_tls_block_offset()`
+            // (`TEB->TlsSlots[0..64]`, exclusively owned by `larp-loader`).
+            unsafe {
+                core::arch::asm!(
+                    "mov {out}, gs:[{off}]",
+                    off = in(reg) off,
+                    out = out(reg) block,
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
             return block as *mut u8;
         }
+    }
+    core::ptr::null_mut()
+}
+
+#[inline(always)]
+pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
+    // Fast path: single local-atomic + `gs:[offset]` read without cross-crate
+    // GOT indirection or potentially-unwinding fallback code inline.
+    let block = unsafe { current_title_tls_block_fast() };
+    if !block.is_null() {
+        return block;
     }
     unsafe { current_title_tls_block_fallback() }
 }
@@ -859,7 +901,7 @@ unsafe fn critical_section_lock_inner(
 /// `recomp_critical_section_lock` can tail-call it with zero stack frame).
 #[cold]
 #[inline(never)]
-unsafe fn recomp_critical_section_contended_cold(lock: *mut u8, state: u64, tid: u32) {
+unsafe extern "C" fn recomp_critical_section_contended_cold(lock: *mut u8, state: u64, tid: u32) {
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
     let desired = (u64::from(tid) << 32) | 1;
     let slow_wait: CritSectionWaitFn =
@@ -871,7 +913,7 @@ unsafe fn recomp_critical_section_contended_cold(lock: *mut u8, state: u64, tid:
 /// remains a zero-stack-frame tail-calling leaf on the 98.4% uncontended/reentrant paths.
 #[cold]
 #[inline(never)]
-unsafe fn recomp_critical_section_init_and_lock_cold(lock: *mut u8, tid_slot: *mut u32) {
+unsafe extern "C" fn recomp_critical_section_init_and_lock_cold(lock: *mut u8, tid_slot: *mut u32) {
     let init_tid: InitTlsTidFn = unsafe { std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed)) };
     let tid = unsafe { init_tid_cold(tid_slot, init_tid) };
     let desired = (u64::from(tid) << 32) | 1;
@@ -886,15 +928,49 @@ unsafe fn recomp_critical_section_init_and_lock_cold(lock: *mut u8, tid_slot: *m
     }
 }
 
+/// 1-argument cold TLS-fallback + lock completion so `recomp_critical_section_lock`
+/// makes zero non-tail calls on its hot path and stays a zero-stack-frame leaf.
+#[cold]
+#[inline(never)]
+unsafe extern "C" fn recomp_critical_section_tls_fallback_cold(lock: *mut u8) {
+    unsafe {
+        let tls = current_title_tls_block_fallback();
+        let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
+        let tid = tid_slot.read();
+        if tid == u32::MAX {
+            recomp_critical_section_init_and_lock_cold(lock, tid_slot);
+            return;
+        }
+        let desired = (u64::from(tid) << 32) | 1;
+        let state_atomic = &*(lock as *const AtomicU64);
+        match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+            Ok(_) => {
+                (lock.add(0x10) as *mut u32).write(1);
+            }
+            Err(actual) if (actual >> 32) as u32 == tid => {
+                let depth = lock.add(0x10) as *mut u32;
+                depth.write(depth.read().wrapping_add(1));
+            }
+            Err(actual) => {
+                recomp_critical_section_contended_cold(lock, actual, tid);
+            }
+        }
+    }
+}
+
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
     #[cfg(windows)]
-    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) && !lock.is_null() {
+    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) {
         murmur3_write_lock_cold();
         return;
     }
     // SAFETY: globals initialized once at install before any title thread runs.
     unsafe {
-        let tls = current_title_tls_block();
+        let tls = current_title_tls_block_fast();
+        if tls.is_null() {
+            recomp_critical_section_tls_fallback_cold(lock);
+            return;
+        }
         let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
         let tid = tid_slot.read();
         if tid == u32::MAX {
@@ -1017,7 +1093,7 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
 
 #[cold]
 #[inline(never)]
-unsafe fn mark_streaming_sentinel_cold(mgr: *const u8) {
+unsafe extern "C" fn mark_streaming_sentinel_cold(mgr: *const u8) {
     unsafe {
         let base = (mgr.add(0x7678) as *const *const u8).read();
         let slot = &*(base.add(0x10_4948) as *const AtomicU32);
@@ -1053,6 +1129,11 @@ unsafe fn mark_streaming_bit_raw_inner(mgr: *const u8, id: u32) {
     }
 }
 
+/// Reads the live `[mgr + rem * 160 + 0x58]` bitset pointer on every call.
+/// Retail 1.0.2.1 `strStreamingInfoManager` (`+0x764b240`) has NO generation
+/// counter: `+0x2596a10` explicitly frees and reallocates all 503 pointers in
+/// place (and `+0x2595da0` frees `mgr` on shutdown), so an unhooked 503-pointer
+/// mirror is not provably sound across re-init/teardown.
 pub extern "win64" fn recomp_mark_streaming_bit(base_id: u32, packed: u32) {
     // SAFETY: `STREAMING_MGR_SLOT` points to `[image_base + 0x764b240]`.
     unsafe {
@@ -1138,7 +1219,7 @@ type CritSectionWakeFn = unsafe extern "win64" fn(*mut u8);
 
 #[cold]
 #[inline(never)]
-unsafe fn critical_section_wake_cold(lock: *mut u8) {
+unsafe extern "C" fn critical_section_wake_cold(lock: *mut u8) {
     let base = IMAGE_BASE.load(Relaxed);
     let wake: CritSectionWakeFn = unsafe { std::mem::transmute(base + CRIT_SECTION_WAKE_RVA) };
     unsafe { wake(lock) };
@@ -1190,7 +1271,7 @@ unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
 
 pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
     #[cfg(windows)]
-    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) && !lock.is_null() {
+    if lock as usize == MURMUR3_CS_ADDR.load(Relaxed) {
         murmur3_write_unlock_cold();
         return;
     }
@@ -1619,6 +1700,8 @@ pub(crate) fn init_base(base: usize) {
     CRIT_SECTION_WAIT_ADDR.store(base + CRIT_SECTION_WAIT_RVA, Relaxed);
     STREAMING_MGR_SLOT.store(base + STREAMING_MGR_PTR_RVA, Relaxed);
     TITLE_TLS_INDEX.store(larp_loader::title_tls_index().unwrap_or(0) as usize, Relaxed);
+    #[cfg(target_arch = "x86_64")]
+    DIRECT_TLS_OFFSET.store(larp_loader::direct_tls_block_offset().unwrap_or(0), Relaxed);
     let _ = cs_spin_cap();
 }
 
