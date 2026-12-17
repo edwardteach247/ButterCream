@@ -953,10 +953,11 @@ fn defer_list_open() -> bool {
 #[cold]
 fn materialize_host_mut(list: &mut List) {
     if let Some(fresh) = fresh_list(crate::queues::title_allocator_kind(list.kind)) {
-        crate::cardzones::own(&fresh, crate::cardzones::START);
         if list.needs_replay {
             list.needs_replay = false;
             list.state.borrow_mut().replay(&fresh);
+        } else {
+            crate::cardzones::own(&fresh, crate::cardzones::START);
         }
         list.host = Some(fresh);
     }
@@ -5146,17 +5147,7 @@ mod state {
                 }
             }
         } else {
-            let given = items(handles, count);
-            match fixed.get_mut(..given.len()) {
-                Some(fixed) => {
-                    fixed.copy_from_slice(given);
-                    fixed
-                }
-                None => {
-                    more = given.to_vec();
-                    &more
-                }
-            }
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);

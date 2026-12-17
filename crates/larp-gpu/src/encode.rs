@@ -20,6 +20,46 @@
 //! back to `List::earlier`. All pending chunks are joined in submission order
 //! on `ExecuteCommandLists` (`resolve_pending_parts`), `Reset`, or `Drop`.
 
+/// Appends `src` to `dst` using inline `ptr::write` stores when `src.len() <= 4`
+/// and spare capacity is available, avoiding a `MoveSmall4` / `memcpy` call on
+/// short variable-length command-encode slices.
+#[inline(always)]
+fn extend_small_copy<T: Copy>(dst: &mut Vec<T>, src: &[T]) {
+    let n = src.len();
+    let len = dst.len();
+    if n <= 4 && dst.capacity() - len >= n {
+        // SAFETY: `dst` has at least `n` spare slots starting at `len`, `T: Copy`,
+        // and `src` cannot alias `dst`'s spare capacity while `dst` is mutably borrowed.
+        unsafe {
+            let out = dst.as_mut_ptr().add(len);
+            let inp = src.as_ptr();
+            match n {
+                0 => return,
+                1 => out.write(inp.read()),
+                2 => {
+                    out.write(inp.read());
+                    out.add(1).write(inp.add(1).read());
+                }
+                3 => {
+                    out.write(inp.read());
+                    out.add(1).write(inp.add(1).read());
+                    out.add(2).write(inp.add(2).read());
+                }
+                4 => {
+                    out.write(inp.read());
+                    out.add(1).write(inp.add(1).read());
+                    out.add(2).write(inp.add(2).read());
+                    out.add(3).write(inp.add(3).read());
+                }
+                _ => std::hint::unreachable_unchecked(),
+            }
+            dst.set_len(len + n);
+        }
+        return;
+    }
+    dst.extend_from_slice(src);
+}
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1068,7 +1108,6 @@ impl OpenChunkEncoder {
         let Some(host) = crate::list::fresh_list(alloc_kind) else {
             return Err(EncodedChunk { hosts: Vec::new(), state });
         };
-        crate::cardzones::own(&host, crate::cardzones::START);
         first.initial_state.apply_to(&mut state);
         state.replay(&host);
         Ok(Self {
@@ -1582,11 +1621,11 @@ impl ListEncoder {
         });
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn push_tables_batch(&mut self, compute: bool, entries: &[DirectTableEntry]) {
         self.logical.set_tables_batch(compute, entries);
         let off = self.cur.table_entries.len() as u32;
-        self.cur.table_entries.extend_from_slice(entries);
+        extend_small_copy(&mut self.cur.table_entries, entries);
         self.cur.ops.push(EncodeOp::SetTablesBatch {
             compute,
             off,
@@ -1600,11 +1639,11 @@ impl ListEncoder {
         self.cur.ops.push(EncodeOp::SetView { compute, slot, address, size });
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn push_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
         self.logical.set_constants(compute, slot, values, offset);
         let off = self.cur.u32s.len() as u32;
-        self.cur.u32s.extend_from_slice(values);
+        extend_small_copy(&mut self.cur.u32s, values);
         self.cur.ops.push(EncodeOp::SetConstants {
             compute,
             slot,
@@ -1614,11 +1653,11 @@ impl ListEncoder {
         });
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn push_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
         self.logical.set_vertex_buffers(start, views);
         let off = self.cur.vertex_views.len() as u32;
-        self.cur.vertex_views.extend_from_slice(views);
+        extend_small_copy(&mut self.cur.vertex_views, views);
         self.cur.ops.push(EncodeOp::SetVertexBuffers {
             start,
             off,
@@ -1648,9 +1687,9 @@ impl ListEncoder {
     ) {
         self.logical.set_targets_resolved(handles, depth, views, depth_view);
         let handles_off = self.cur.u64s.len() as u32;
-        self.cur.u64s.extend_from_slice(handles);
+        extend_small_copy(&mut self.cur.u64s, handles);
         let views_off = self.cur.rtv_records.len() as u32;
-        self.cur.rtv_records.extend_from_slice(views);
+        extend_small_copy(&mut self.cur.rtv_records, views);
         let depth_view_idx = match depth_view {
             Some(dv) => {
                 let idx = self.cur.rtv_records.len() as u32;
@@ -1679,7 +1718,7 @@ impl ListEncoder {
     pub(crate) fn push_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) {
         self.logical.set_viewports(viewports);
         let off = self.cur.viewports.len() as u32;
-        self.cur.viewports.extend_from_slice(viewports);
+        extend_small_copy(&mut self.cur.viewports, viewports);
         self.cur.ops.push(EncodeOp::SetViewports { off, len: viewports.len() as u32 });
     }
 
@@ -1687,7 +1726,7 @@ impl ListEncoder {
     pub(crate) fn push_scissors(&mut self, rects: &[RECT]) {
         self.logical.set_scissors(rects);
         let off = self.cur.rects.len() as u32;
-        self.cur.rects.extend_from_slice(rects);
+        extend_small_copy(&mut self.cur.rects, rects);
         self.cur.ops.push(EncodeOp::SetScissors { off, len: rects.len() as u32 });
     }
 
@@ -2212,5 +2251,20 @@ mod tests {
         let reused = ChunkSlot::take_or_new();
         assert!(!reused.ready.load(Ordering::Acquire));
         assert!(matches!(*reused.result.lock().unwrap(), SlotOut::Pending));
+    }
+
+    #[test]
+    fn extend_small_copy_matches_all_lengths() {
+        let src: Vec<u64> = (0..8).map(|i| 0x100 + i).collect();
+        for with_spare in [false, true] {
+            for len in 0..=8 {
+                let mut got = if with_spare { Vec::with_capacity(16) } else { Vec::new() };
+                let mut expected = vec![42u64, 99u64];
+                got.extend_from_slice(&expected);
+                extend_small_copy(&mut got, &src[..len]);
+                expected.extend_from_slice(&src[..len]);
+                assert_eq!(got, expected, "with_spare={with_spare} len={len}");
+            }
+        }
     }
 }
