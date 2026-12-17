@@ -1380,52 +1380,6 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
-/// `LARP_QUAD_PREWARM=1|mesh` (default OFF, `20-tequila 856a875`): queues
-/// quad-mask screen-door fade variants in the background before the first fade
-/// draw needs them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuadPrewarmMode {
-    Off,
-    Masked,
-    Mesh,
-}
-
-fn parse_quad_prewarm(raw: Option<&str>) -> QuadPrewarmMode {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarmMode::Masked,
-        Some("mesh") => QuadPrewarmMode::Mesh,
-        _ => QuadPrewarmMode::Off,
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn quad_prewarm_mode() -> QuadPrewarmMode {
-    static MODE: OnceLock<QuadPrewarmMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
-        if mode != QuadPrewarmMode::Off {
-            tracing::info!(?mode, "pipelines: background quad-mask variant prewarm active (LARP_QUAD_PREWARM)");
-        }
-        mode
-    })
-}
-
-/// Queues quad-mask variant `q` in the background without waiting (`LARP_QUAD_PREWARM`).
-/// Returns `true` if `q` was newly queued.
-#[allow(dead_code)]
-pub(crate) fn prewarm_quad(q: &Arc<Pending>) -> bool {
-    if q.base.is_none()
-        || q.made.get().is_some()
-        || q.warmed.load(Ordering::Relaxed)
-        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-    {
-        return false;
-    }
-    q.keep_resident.store(true, Ordering::Relaxed);
-    queue(q, false);
-    true
-}
-
 /// Opt-in `CLANCY_MESH_WARM=1` (STRICTLY default OFF!): records a newly built
 /// in-play mesh PSO once into a never-executed worker command list before
 /// publishing (`47-clancy-larp f3a455a`).
@@ -6359,12 +6313,7 @@ mod tests {
         assert!(!mesh_warm_wanted(true, true, false, false));
         assert!(!on_worker());
 
-        // LARP_QUAD_PREWARM defaults OFF; accepts 1/masked and mesh.
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarmMode::Off);
-        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarmMode::Off);
-        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarmMode::Masked);
-        assert_eq!(parse_quad_prewarm(Some("masked")), QuadPrewarmMode::Masked);
-        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarmMode::Mesh);
+        // `LARP_QUAD_PREWARM` parsing lives in `pipeline.rs` (`quad_prewarm_parses_modes`).
 
         // Bounded in-world waits: startup & cull unbounded, graphics 4s, compute/lasting 10s.
         assert_eq!(worker_wait_limit_for(true, false, false), None);
