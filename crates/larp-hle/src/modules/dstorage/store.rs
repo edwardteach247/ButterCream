@@ -1,3 +1,9 @@
+// Writer key dedup, RAM-pressure queue cap, recycle cap, and idle trim adapted
+// from VIBox/VIBox (8297ca0b, 1cd6a071, d87d04f5, GPL-3.0-or-later) and
+// Delusion Native Trial 9.73 / 9.74.
+// Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later.
+// Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+
 //! The decoded-result store: the bytes a BCPack request with a file source
 //! decoded to, kept across runs so that the same request again is a read
 //! of the store and a copy, with no inflate and no BCPack decode.
@@ -38,7 +44,7 @@
 //! 20 GB free (the page file's room).
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -88,8 +94,21 @@ const INDEX_RECORD: usize = KEY + 8 + 4 + 4 + 4 + 4;
 const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 /// Magic, path length, key.
 const RECORD_HEAD: usize = 4 + 4 + KEY;
-/// Decoded bytes waiting for the writer.
-const QUEUE_BYTES: u64 = 128 << 20;
+/// Decoded bytes waiting for the writer, with ample RAM.
+const QUEUE_BYTES: u64 = 256 << 20;
+/// Lower queue limit while the host is short of physical RAM: a skipped write
+/// only costs another decode on a later visit.
+const QUEUE_BYTES_LOW_RAM: u64 = 32 << 20;
+/// Maximum entries queued or being written simultaneously (bounds tiny-record metadata).
+const QUEUE_ENTRIES: usize = 16_384;
+/// RAM-pressure polling cadence and hold duration against flapping (ms).
+const PRESSURE_LOOK_MS: u64 = 500;
+const PRESSURE_HOLD_MS: u64 = 3_000;
+/// Idle timeout after which the writer releases its scratch and recycled buffers.
+const WRITER_IDLE: Duration = Duration::from_secs(5);
+/// Bounded cross-thread recycle pool for `Kept` writer-queue buffers.
+const KEPT_POOL_MAX: usize = 16;
+const KEPT_POOL_BYTES: usize = 32 << 20;
 /// Maximum buffer capacity retained in per-thread read/write scratch buffers.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 /// Payloads up to this size are merged with the record header into one write.
@@ -119,6 +138,113 @@ static STATE: AtomicU8 = AtomicU8::new(OFF);
 /// Cleared when a write fails: nothing more is stored.
 static WRITING: AtomicBool = AtomicBool::new(true);
 static PENDING: AtomicU64 = AtomicU64::new(0);
+/// Keys of results currently queued or being written, so duplicate decodes
+/// across workers never queue a second copy; released when [`Kept`] drops.
+static CLAIMS: OnceLock<Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>>> = OnceLock::new();
+static KEPT_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static ALREADY_KEPT: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_SKIPS: AtomicU64 = AtomicU64::new(0);
+
+fn claims() -> &'static Mutex<HashSet<Key, BuildHasherDefault<KeyHasher>>> {
+    CLAIMS.get_or_init(Default::default)
+}
+
+fn take_kept_buf(bytes: &[u8]) -> Vec<u8> {
+    let mut buf = {
+        let mut pool = KEPT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= bytes.len())
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i)
+            .map(|i| pool.swap_remove(i))
+            .unwrap_or_default()
+    };
+    buf.clear();
+    buf.extend_from_slice(bytes);
+    buf
+}
+
+fn return_kept_buf_into(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > KEPT_POOL_BYTES {
+        return;
+    }
+    buf.clear();
+    let held: usize = pool.iter().map(Vec::capacity).sum();
+    if pool.len() < KEPT_POOL_MAX && held.saturating_add(buf.capacity()) <= KEPT_POOL_BYTES {
+        pool.push(buf);
+    }
+}
+
+fn return_kept_buf(buf: Vec<u8>) {
+    let mut pool = KEPT_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    return_kept_buf_into(&mut pool, buf);
+}
+
+#[derive(Default)]
+struct Pressure {
+    /// Last check timestamp (`ms + 1`; `0` means never checked).
+    checked: u64,
+    low: bool,
+    /// Last low-RAM timestamp (`ms + 1`).
+    low_at: u64,
+}
+
+impl Pressure {
+    fn low(&mut self, now_ms: u64, ram_ok: impl FnOnce() -> bool) -> bool {
+        if self.checked != 0 && now_ms.saturating_sub(self.checked - 1) < PRESSURE_LOOK_MS {
+            return self.low;
+        }
+        self.checked = now_ms + 1;
+        if !ram_ok() {
+            self.low_at = now_ms + 1;
+            self.low = true;
+        } else if self.low && now_ms.saturating_sub(self.low_at - 1) >= PRESSURE_HOLD_MS {
+            self.low = false;
+        }
+        self.low
+    }
+}
+
+fn host_ram_ok() -> bool {
+    static FLOOR_MB: OnceLock<u64> = OnceLock::new();
+    let floor_mb = *FLOOR_MB.get_or_init(|| {
+        std::env::var("LARP_HOST_RAM_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(768)
+            .min(1 << 26)
+    });
+    if floor_mb == 0 {
+        return true;
+    }
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `dwLength` initialized before calling `GlobalMemoryStatusEx`.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is valid and properly sized.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return true;
+    }
+    (m.ullAvailPhys >> 20) >= floor_mb
+}
+
+fn queue_limit() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    static PRESSURE: Mutex<Pressure> = Mutex::new(Pressure { checked: 0, low: false, low_at: 0 });
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let low = PRESSURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .low(now, host_ram_ok);
+    if low { QUEUE_BYTES_LOW_RAM } else { QUEUE_BYTES }
+}
+
+fn try_charge(pending: &AtomicU64, n: u64, limit: u64) -> bool {
+    pending
+        .fetch_update(Relaxed, Relaxed, |used| used.checked_add(n).filter(|&sum| sum <= limit))
+        .is_ok()
+}
 
 // Counts since the last report (the last two are the store's size).
 static HITS: AtomicU64 = AtomicU64::new(0);
@@ -757,22 +883,47 @@ fn rewrite_index(store: &Store, files: &mut Files) -> std::io::Result<()> {
     renamed
 }
 
-/// The writer: stores each queued entry, reusing a scratch buffer across writes.
+fn next_entry_with(
+    store: &Store,
+    writing: &AtomicBool,
+    after: Duration,
+    idle: &mut dyn FnMut(),
+) -> Option<Entry> {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idled = false;
+    loop {
+        if !writing.load(Acquire) {
+            queue.clear();
+            return None;
+        }
+        if let Some(entry) = queue.pop_front() {
+            return Some(entry);
+        }
+        if idled {
+            queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        let (guard, waited) = store.wake.wait_timeout(queue, after).unwrap_or_else(|e| e.into_inner());
+        queue = guard;
+        if waited.timed_out() && queue.is_empty() {
+            drop(queue);
+            idle();
+            idled = true;
+            queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// The writer: stores each queued entry, reusing a scratch buffer across writes
+/// and dropping idle scratch/recycled buffers after [`WRITER_IDLE`].
 fn write(store: &Store, mut files: Files) {
     let mut write_buf = Vec::new();
     loop {
-        let entry = {
-            let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if !WRITING.load(Acquire) {
-                    queue.clear();
-                    return;
-                }
-                match queue.pop_front() {
-                    Some(entry) => break entry,
-                    None => queue = store.wake.wait(queue).unwrap_or_else(|e| e.into_inner()),
-                }
-            }
+        let Some(entry) = next_entry_with(store, &WRITING, WRITER_IDLE, &mut || {
+            write_buf = Vec::new();
+            KEPT_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }) else {
+            return;
         };
         if let Err(error) = write_one_with(store, &mut files, &entry, &mut write_buf, crc_check_on()) {
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
@@ -1065,6 +1216,7 @@ impl Reader {
     }
 
     fn take_scratch(&mut self, len: usize) -> Vec<u8> {
+        super::scratch::note_reader(len);
         let mut buf = std::mem::take(&mut self.scratch);
         buf.resize(len, 0);
         buf
@@ -1075,6 +1227,16 @@ impl Reader {
             self.scratch = buf;
         }
     }
+}
+
+pub(super) fn reader_scratch_capacity() -> usize {
+    READER.try_with(|c| c.try_borrow().map_or(0, |r| r.scratch.capacity())).unwrap_or(0)
+}
+
+pub(super) fn release_reader_scratch() -> usize {
+    READER
+        .try_with(|c| c.try_borrow_mut().map_or(0, |mut r| std::mem::take(&mut r.scratch).capacity()))
+        .unwrap_or(0)
 }
 
 thread_local! {
@@ -1115,13 +1277,17 @@ enum Unread {
     Bad,
 }
 
-/// Decoded bytes held for the writer; their room in its queue is given
-/// back when they are dropped.
-pub(crate) struct Kept(Vec<u8>);
+/// Decoded bytes held for the writer; their room in its queue and in-flight
+/// claim are released when they are dropped.
+pub(crate) struct Kept(Vec<u8>, Option<Key>);
 
 impl Drop for Kept {
     fn drop(&mut self) {
         PENDING.fetch_sub(self.0.len() as u64, Relaxed);
+        if let Some(key) = self.1.take() {
+            claims().lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        }
+        return_kept_buf(std::mem::take(&mut self.0));
     }
 }
 
@@ -1264,18 +1430,38 @@ impl Wanted<'_> {
         })
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
+    /// A copy of `bytes` for the writer, if not already stored/claimed and the
+    /// queue has room under the current RAM-pressure limit.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
         if !WRITING.load(Acquire) || STATE.load(Acquire) == FAILED {
             return None;
         }
-        let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
-            PENDING.fetch_sub(n, Relaxed);
-            DROPPED.fetch_add(1, Relaxed);
+        if STORE.get().is_some_and(|s| s.index.contains_key(&self.key)) {
+            ALREADY_KEPT.fetch_add(1, Relaxed);
             return None;
         }
-        Some(Kept(bytes.to_vec()))
+        {
+            let mut active = claims().lock().unwrap_or_else(|e| e.into_inner());
+            if active.len() >= QUEUE_ENTRIES {
+                DROPPED.fetch_add(1, Relaxed);
+                return None;
+            }
+            if !active.insert(self.key) {
+                ALREADY_KEPT.fetch_add(1, Relaxed);
+                return None;
+            }
+        }
+        let n = bytes.len() as u64;
+        let limit = queue_limit();
+        if !try_charge(&PENDING, n, limit) {
+            claims().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            DROPPED.fetch_add(1, Relaxed);
+            if limit < QUEUE_BYTES {
+                PRESSURE_SKIPS.fetch_add(1, Relaxed);
+            }
+            return None;
+        }
+        Some(Kept(take_kept_buf(bytes), Some(self.key)))
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
@@ -1360,6 +1546,16 @@ pub(crate) fn report() {
         take(&CHECKED),
         take(&DIFFERENT),
     );
+    let (low_use, idle) = super::scratch::released();
+    tracing::debug!(
+        "dstorage store writer: already claimed/stored {}, refused under RAM pressure {}, queued {:.1} MB; \
+         worker scratch released: low-use {:.1} MB, idle {:.1} MB",
+        take(&ALREADY_KEPT),
+        take(&PRESSURE_SKIPS),
+        PENDING.load(Relaxed) as f64 / 1e6,
+        mb(low_use),
+        mb(idle),
+    );
 }
 
 #[cfg(test)]
@@ -1413,7 +1609,7 @@ mod tests {
         let entry = Entry {
             key: Key::of(file, &request(offset, data.len() as u32)),
             path: file.path.clone(),
-            bytes: Kept(data.to_vec()),
+            bytes: Kept(data.to_vec(), None),
         };
         let mut write_buf = Vec::new();
         write_one(store, files, &entry, &mut write_buf).unwrap();
@@ -1568,6 +1764,87 @@ mod tests {
         }
         assert!(ahead.read(&file, &mut [0; 50], 89_999).is_err());
         assert!(ahead.bytes.len() <= 65_536);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_claims_deduplicate_until_dropped_or_queue_cleared() {
+        let dir = dir("claims");
+        let store = store_in(&dir, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let f = file();
+        let key = Key::of(&f, &request(0x1234, 4096));
+        let wanted = Wanted { key, file: &f };
+        let payload = vec![7u8; 4096];
+
+        let first = wanted.keep(&payload).expect("first keep succeeds");
+        assert!(claims().lock().unwrap().contains(&key));
+        assert!(wanted.keep(&payload).is_none(), "duplicate while held");
+        store.queue.lock().unwrap().push_back(Entry { key, path: f.path.clone(), bytes: first });
+        assert!(wanted.keep(&payload).is_none(), "duplicate while queued");
+        let taken = next_entry_with(&store, &writing, Duration::from_secs(1), &mut || {}).unwrap();
+        assert!(wanted.keep(&payload).is_none(), "duplicate while being written");
+        drop(taken);
+        assert!(!claims().lock().unwrap().contains(&key));
+        let again = wanted.keep(&payload).expect("kept again after drop");
+        drop(again);
+        assert!(!claims().lock().unwrap().contains(&key));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pressure_hysteresis_and_charge_and_recycle_pool_cap() {
+        let mut p = Pressure::default();
+        assert!(!p.low(10, || true));
+        assert!(!p.low(10 + PRESSURE_LOOK_MS - 1, || panic!("polled too early")));
+        assert!(p.low(10 + PRESSURE_LOOK_MS, || false));
+        let t = 10 + PRESSURE_LOOK_MS;
+        assert!(p.low(t + PRESSURE_LOOK_MS, || true));
+        assert!(p.low(t + PRESSURE_HOLD_MS - 1, || true));
+        assert!(!p.low(t + PRESSURE_HOLD_MS + PRESSURE_LOOK_MS, || true));
+
+        let pending = AtomicU64::new(0);
+        assert!(try_charge(&pending, 20 << 20, QUEUE_BYTES_LOW_RAM));
+        assert!(!try_charge(&pending, 13 << 20, QUEUE_BYTES_LOW_RAM));
+        assert_eq!(pending.load(Relaxed), 20 << 20);
+        assert!(try_charge(&pending, 12 << 20, QUEUE_BYTES_LOW_RAM));
+        assert!(try_charge(&pending, 13 << 20, QUEUE_BYTES));
+
+        let mut pool = Vec::new();
+        for _ in 0..20 {
+            return_kept_buf_into(&mut pool, Vec::with_capacity(4 << 20));
+        }
+        let total: usize = pool.iter().map(Vec::capacity).sum();
+        assert!(pool.len() <= KEPT_POOL_MAX);
+        assert!(total <= KEPT_POOL_BYTES);
+        assert_eq!(pool.len(), 8);
+    }
+
+    #[test]
+    fn writer_idles_once_and_accepts_later_entry() {
+        let dir = dir("writer-idle");
+        let store = store_in(&dir, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let f = file();
+        let idled = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            let taker = s.spawn(|| {
+                next_entry_with(&store, &writing, Duration::from_millis(20), &mut || {
+                    idled.fetch_add(1, Relaxed);
+                })
+                .map(|e| e.bytes.0.len())
+            });
+            std::thread::sleep(Duration::from_millis(120));
+            assert_eq!(idled.load(Relaxed), 1);
+            PENDING.fetch_add(128, Relaxed);
+            store.queue.lock().unwrap().push_back(Entry {
+                key: Key::of(&f, &request(0x9999, 128)),
+                path: f.path.clone(),
+                bytes: Kept(vec![9; 128], None),
+            });
+            store.wake.notify_one();
+            assert_eq!(taker.join().unwrap(), Some(128));
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
