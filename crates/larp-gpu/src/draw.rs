@@ -220,20 +220,24 @@ impl Default for StageBindCache {
 /// transient tables while inline storage bloated `State` by ~10 KiB and hurt
 /// `land: lists reset`). Opt-in via `LARP_STAGE_CACHE_WAYS=1..=4`.
 #[cfg(not(feature = "diagnostics"))]
-#[inline]
+#[inline(always)]
 fn stage_cache_ways() -> usize {
     static WAYS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
-    match WAYS.load(Ordering::Relaxed) {
-        u8::MAX => {
-            let w = std::env::var("LARP_STAGE_CACHE_WAYS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .map_or(STAGE_BIND_DEFAULT_WAYS, |n| n.min(STAGE_BIND_WAYS)) as u8;
-            WAYS.store(w, Ordering::Relaxed);
-            usize::from(w)
-        }
-        w => usize::from(w),
+    let w = WAYS.load(Ordering::Relaxed);
+    if w != u8::MAX {
+        return usize::from(w);
     }
+    #[cold]
+    #[inline(never)]
+    fn init() -> usize {
+        let w = std::env::var("LARP_STAGE_CACHE_WAYS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(STAGE_BIND_DEFAULT_WAYS, |n| n.min(STAGE_BIND_WAYS)) as u8;
+        WAYS.store(w, Ordering::Relaxed);
+        usize::from(w)
+    }
+    init()
 }
 
 const MADE_INLINE_SLOTS: usize = 16;
@@ -303,6 +307,138 @@ fn shared_table_reads_enabled() -> bool {
         on
     }
     init()
+}
+
+/// Outlined `AtomicU8` mirror of `crate::w4::stats_on()` so `std::env::var_os`
+/// never inlines into `State::bind_inner`.
+#[inline(always)]
+fn w4_stats_on_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = crate::w4::stats_on();
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+#[inline(always)]
+fn mesh_rest_on_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = crate::mesh_rest::mode() != crate::mesh_rest::Mode::Off;
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+#[inline(always)]
+fn mesh_rest_direct_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = crate::mesh_rest::rest_direct();
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+#[inline(always)]
+fn cull_wait_chain_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = crate::cullfirst::cull_wait_chain();
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+#[inline(always)]
+fn fsr_reactive_enabled_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = crate::fsr_reactive::enabled();
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+#[inline(always)]
+fn dlss_wanted_fast() -> bool {
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let s = STATE.load(Ordering::Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = crate::dlss::wanted();
+        STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+        on
+    }
+    init()
+}
+
+/// Only AMD FidelityFX FSR (`ffx::Library::Amd`) consumes `fsr_reactive` snapshots
+/// (`fsr.rs`); when `OWN` is active without NGX, `dlss::create_context` can fall
+/// back to AMD FSR if the title invokes FidelityFX itself.
+#[inline(always)]
+const fn fsr_reactive_upscaler_needs_capture(upscaler: u32, has_ngx: bool, fsr_ready: bool) -> bool {
+    fsr_ready && (upscaler == crate::dlss::FSR || (upscaler == crate::dlss::OWN && !has_ngx))
+}
+
+/// True only when `LARP_FSR_REACTIVE` is enabled AND AMD FSR can actually run
+/// for the current upscaler choice (live-updates on F10 upscaler toggles).
+/// Avoids blocking graphics MDEI or calling `before_target_draw` under DLSS,
+/// DLSS-RR, XeSS, DittoSR, or `LARP_INFINITE_GPU_SIM`.
+#[inline(always)]
+fn fsr_reactive_active() -> bool {
+    if !fsr_reactive_enabled_fast() || !dlss_wanted_fast() {
+        return false;
+    }
+    let u = crate::dlss::upscaler();
+    if u != crate::dlss::FSR && u != crate::dlss::OWN {
+        return false;
+    }
+    fsr_reactive_upscaler_needs_capture(
+        u,
+        crate::dlss::ngx().is_some(),
+        crate::fsr::ready(crate::ffx::Library::Amd),
+    )
 }
 
 /// Default ON (`LARP_DRAW_DIRTY_SKIP=0` disables): zero-dirty fast path in
@@ -2435,9 +2571,14 @@ fn packed_t252_fast() -> bool {
     if s != 0 {
         return s == 2;
     }
-    let on = larp_shader::emit::packed_t252_enabled();
-    STATE.store(if on { 2 } else { 1 }, Relaxed);
-    on
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = larp_shader::emit::packed_t252_enabled();
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
 }
 
 #[inline(always)]
@@ -3132,13 +3273,23 @@ fn entry_is_list_owned(entry: u32) -> bool {
 
 #[inline(always)]
 fn unbuilt_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = !matches!(
             std::env::var("LARP_UNBUILT").ok().as_deref().map(str::trim),
             Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO")
-        )
-    })
+        );
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
 }
 
 #[inline(always)]
@@ -9979,6 +10130,7 @@ impl State {
 
     /// A user-data dword the host computes for a translated shader
     /// (`larp_shader::emit::USER_MEMORY_BASE`, `USER_VIEW_ADDRESS`).
+    #[inline(never)]
     fn host_word(
         &self,
         compute: bool,
@@ -9988,7 +10140,6 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use larp_shader::emit::{
-            REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES,
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_REFLECTIONS, USER_VIEW_ADDRESS,
             USER_VIEW_BIAS, USER_ZERO,
         };
@@ -10006,25 +10157,7 @@ impl State {
         }
         // W2 (`LARP_REFLECTION_QUALITY`): Ray Reconstruction reflection sampling/resolve data.
         if kind == USER_REFLECTIONS {
-            return match dword {
-                REFLECTION_FRAME => crate::frame::current() as u32,
-                REFLECTION_RATES => reflection_rates_word(),
-                REFLECTION_OPAQUE_SIZE => {
-                    if reflection_rates_word() == 0 {
-                        0
-                    } else {
-                        self.reflection_table_texture_size(compute, &[120, 136])
-                    }
-                }
-                REFLECTION_LAYER_SIZE => {
-                    if reflection_rates_word() == 0 {
-                        0
-                    } else {
-                        self.reflection_table_texture_size(compute, &[80, 88])
-                    }
-                }
-                _ => 0,
-            };
+            return self.host_word_reflections_cold(compute, dword);
         }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
@@ -10158,7 +10291,7 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         if self.pipeline != 0 && crate::pipeline::wants_quad_prewarm(self.quad_mask.is_some(), p.mesh) {
-            crate::pipeline::prewarm_quad(self.pipeline as This);
+            prewarm_quad_cold(self.pipeline as This);
         }
         let p = if self.quad_mask.is_some() { self.quad_pipeline(p) } else { p };
         match list.take_pass_state() {
@@ -10584,36 +10717,16 @@ impl State {
             if plan.memory || plan.structures {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
-            if stage.walks_listed {
-                crate::rt::walks_bound(&stage.shader.hash);
-            }
-            // Structures it picks from the view heap: kept for the list, or the dispatch is
-            // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            if (stage.walks_listed || stage.heap_structures || (plan.memory && !plan.structures))
+                && !check_stage_rt_guards_cold(list, stage, plan)
+            {
                 return false;
-            }
-            // A program that reads title memory by address and traces no host structure walks
-            // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
-                crate::rt::walks_unbuilt(&stage.shader.hash);
-                if crate::rt::drop_unbuilt_walks() {
-                    return false;
-                }
             }
             // W4 (`crate::w4::stand_idle_elide`): skip all per-stage binding work when the
             // stage has no user data, root views, or descriptor tables.
-            let user_data_dwords = stage.user_data.map_or(0, |(_, d)| d as usize);
-            let root_views = stage.root_cbvs.len()
-                + stage.root_srvs.len()
-                + stage.root_uavs.len()
-                + usize::from(stage.tables_param.is_some())
-                + usize::from(stage.strides_param.is_some())
-                + usize::from(stage.shifts_param.is_some())
-                + usize::from(plan.memory)
-                + usize::from(stage.layer_constants.is_some())
-                + usize::from(stage.layer_constants_cbv.is_some());
-            let tables = usize::from(plan.lists) + plan.table_used.len();
-            if crate::w4::stand_idle_elide(user_data_dwords, root_views, tables, 0) {
+            if ((!plan.lists && stage.user_data.is_none_or(|(_, d)| d == 0)) || w4_stats_on_fast())
+                && stage_is_idle_elided_cold(stage, plan)
+            {
                 continue;
             }
             let stage_stores = t.stores;
@@ -10641,8 +10754,6 @@ impl State {
                         let stage_idx = _stage_idx;
                         #[cfg(not(feature = "diagnostics"))]
                         let cache_ways = if stage_idx < 4 { stage_cache_ways() } else { 0 };
-                        #[cfg(not(feature = "diagnostics"))]
-                        let mut cache_hit = None;
                         #[cfg(feature = "diagnostics")]
                         let cache_hit: Option<(Arg, u64)> = None;
                         #[cfg(not(feature = "diagnostics"))]
@@ -10652,78 +10763,24 @@ impl State {
                             0
                         };
                         #[cfg(not(feature = "diagnostics"))]
-                        if cache_ways > 0
-                            && let Some(cache) = self.stage_bind_cache.as_deref_mut()
-                        {
-                            let live_serial = self.live.serial();
-                            let tgen = self.table_gen[bind_idx];
-                            let cgen = self.constants_gen[bind_idx];
-                            let mut hit_way: Option<usize> = None;
-                            for way in 0..cache_ways {
-                                let c = &cache[bind_idx][stage_idx][way];
-                                if c.list_id == list_id
-                                    && c.part == self.part
-                                    && c.live == live_serial
-                                    && c.heap_key == bl.heap_key
-                                    && c.pso_raw == pso_raw
-                                    && c.stage_idx == stage_idx as u8
-                                    && c.table_gen == tgen
-                                    && c.shift_epoch == shift_epoch
-                                    && (!c.has_indexed || c.constants_gen == cgen)
-                                {
-                                    let now = match stage_counts {
-                                        Some(now) => now,
-                                        None => {
-                                            let moved = crate::descriptor::stage::moved_domains();
-                                            self.seen.refreshes_now(list);
-                                            self.seen.textures_now(list);
-                                            self.seen.objects_now();
-                                            let now = Counts {
-                                                moved,
-                                                buffers: self.seen.buffers_emptied,
-                                                textures: self.seen.textures_emptied,
-                                                objects: self.seen.objects_emptied,
-                                            };
-                                            stage_counts = Some(now);
-                                            now
-                                        }
-                                    };
-                                    let c = &cache[bind_idx][stage_idx][way];
-                                    if c.counts == now {
-                                        let mut p_ok = true;
-                                        for &(pi, pw) in &c.persistent[..usize::from(c.persistent_len)] {
-                                            if crate::tablefill::writes(pi) != pw {
-                                                p_ok = false;
-                                                break;
-                                            }
-                                        }
-                                        if p_ok {
-                                            made_mask = c.made_mask;
-                                            let made_len = usize::from(c.made_len);
-                                            if !self.scratch.made.is_empty() {
-                                                self.scratch.made.clear();
-                                            }
-                                            for &(slot, off) in &c.made[..made_len] {
-                                                if (slot as usize) < MADE_INLINE_SLOTS {
-                                                    made_offsets[slot as usize] = off;
-                                                } else {
-                                                    self.scratch.made.push((slot, off));
-                                                }
-                                            }
-                                            let arg = if stage.fixed_list.is_some() { Arg::Srv } else { Arg::Table };
-                                            cache_hit = Some((arg, c.list_view_ptr));
-                                            hit_way = Some(way);
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if let Some(w) = hit_way
-                                && w > 0
-                            {
-                                cache[bind_idx][stage_idx].swap(0, w);
-                            }
-                        }
+                        let cache_hit = if cache_ways > 0 {
+                            self.lookup_stage_bind_cache_cold(
+                                list,
+                                list_id,
+                                bl.heap_key,
+                                pso_raw,
+                                bind_idx,
+                                stage_idx,
+                                cache_ways,
+                                shift_epoch,
+                                stage.fixed_list.is_some(),
+                                &mut stage_counts,
+                                &mut made_mask,
+                                &mut made_offsets,
+                            )
+                        } else {
+                            None
+                        };
                         if let Some(view) = cache_hit {
                             let _zh = larp_tracy::zone_fine!("bind: tables_cache_hit");
                             Some(view)
@@ -10832,28 +10889,13 @@ impl State {
             }
             // The layer's constants (`crate::tonemap`, `b13 space50`), where the stage's replacement binds them.
             if let Some(param) = stage.layer_constants {
-                let values = crate::tonemap::constants();
-                crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
+                self.bind_layer_constants_cold(list, compute, param);
             }
             // Root CBV (`b13 space50`, 128 B / 32 dwords) for `larp_shader::emit::hdr_join` (`W9D-15`).
-            if let Some(param) = stage.layer_constants_cbv {
-                let mut cb = [0u32; 32];
-                cb[..16].copy_from_slice(&crate::tonemap::constants());
-                if crate::hdr::vignette_off() {
-                    cb[25] = 1.0f32.to_bits();
-                }
-                let Some((_, _, gpu, to)) = list.scratch_view_aligned(256, 256) else {
-                    return false;
-                };
-                // SAFETY: 256-byte aligned scratch allocation of 256 bytes; `cb` is 128 bytes.
-                unsafe {
-                    std::ptr::write_bytes(to, 0, 256);
-                    std::ptr::copy_nonoverlapping(cb.as_ptr().cast::<u8>(), to, std::mem::size_of_val(&cb));
-                    self.sent.set(list, compute, param, Arg::Cbv, gpu);
-                }
-                crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(param) = stage.layer_constants_cbv
+                && !self.bind_layer_constants_cbv_cold(list, compute, param)
+            {
+                return false;
             }
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
@@ -10966,7 +11008,7 @@ impl State {
         })
     }
 
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn bind_heaps_root_pso_cold(
         &mut self,
@@ -10998,10 +11040,12 @@ impl State {
         if self.host_pipeline != pso_raw {
             // W4A (`crate::mesh_rest`): rest Intel Arc before leaving a mesh PSO for
             // non-mesh graphics/compute work, and note when entering a mesh PSO.
-            if !compute && p.mesh {
-                list.note_mesh_pipeline();
-            } else {
-                list.leave_mesh_pipeline_before_pso();
+            if mesh_rest_on_fast() {
+                if !compute && p.mesh {
+                    list.note_mesh_pipeline();
+                } else {
+                    list.leave_mesh_pipeline_before_pso();
+                }
             }
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(active_pso) };
@@ -11030,7 +11074,7 @@ impl State {
     fn resolve_bound_lists_cold(&mut self, list: &HostList) -> Option<BoundLists<'static>> {
         match self.heaps[0] {
             0 => {
-                once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
+                warn_missing_view_heap_cold();
                 None
             }
             h => {
@@ -11112,6 +11156,7 @@ impl State {
                             self.user_value(compute, u.slot, RootType::Table, u.dword)
                         }
                     }
+                    RootType::Other(larp_shader::emit::USER_ZERO | larp_shader::emit::USER_GROUP_BASE) => 0,
                     RootType::Other(larp_shader::emit::USER_VIEW_BIAS) => {
                         view_bias(roots, &self.upload_blocks, u.slot, &mut self.memo)
                     }
@@ -11143,7 +11188,7 @@ impl State {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn bind_stage_root_cbvs(
         &mut self,
         list: &HostList,
@@ -11192,7 +11237,7 @@ impl State {
         true
     }
 
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn bind_stage_root_srvs(
         &mut self,
@@ -11262,7 +11307,7 @@ impl State {
         true
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn bind_stage_root_uavs(
         &mut self,
         list: &HostList,
@@ -11298,6 +11343,150 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
         }
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn host_word_reflections_cold(&self, compute: bool, dword: u32) -> u32 {
+        use larp_shader::emit::{
+            REFLECTION_FRAME, REFLECTION_LAYER_SIZE, REFLECTION_OPAQUE_SIZE, REFLECTION_RATES,
+        };
+        match dword {
+            REFLECTION_FRAME => crate::frame::current() as u32,
+            REFLECTION_RATES => reflection_rates_word(),
+            REFLECTION_OPAQUE_SIZE => {
+                if reflection_rates_word() == 0 {
+                    0
+                } else {
+                    self.reflection_table_texture_size(compute, &[120, 136])
+                }
+            }
+            REFLECTION_LAYER_SIZE => {
+                if reflection_rates_word() == 0 {
+                    0
+                } else {
+                    self.reflection_table_texture_size(compute, &[80, 88])
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_stage_bind_cache_cold(
+        &mut self,
+        list: &HostList,
+        list_id: u64,
+        heap_key: usize,
+        pso_raw: usize,
+        bind_idx: usize,
+        stage_idx: usize,
+        cache_ways: usize,
+        shift_epoch: u64,
+        fixed_list: bool,
+        stage_counts: &mut Option<Counts>,
+        made_mask: &mut u64,
+        made_offsets: &mut [u32; MADE_INLINE_SLOTS],
+    ) -> Option<(Arg, u64)> {
+        let cache = self.stage_bind_cache.as_deref_mut()?;
+        let live_serial = self.live.serial();
+        let tgen = self.table_gen[bind_idx];
+        let cgen = self.constants_gen[bind_idx];
+        for way in 0..cache_ways {
+            let c = &cache[bind_idx][stage_idx][way];
+            if c.list_id == list_id
+                && c.part == self.part
+                && c.live == live_serial
+                && c.heap_key == heap_key
+                && c.pso_raw == pso_raw
+                && c.stage_idx == stage_idx as u8
+                && c.table_gen == tgen
+                && c.shift_epoch == shift_epoch
+                && (!c.has_indexed || c.constants_gen == cgen)
+            {
+                let now = match *stage_counts {
+                    Some(now) => now,
+                    None => {
+                        let moved = crate::descriptor::stage::moved_domains();
+                        self.seen.refreshes_now(list);
+                        self.seen.textures_now(list);
+                        self.seen.objects_now();
+                        let now = Counts {
+                            moved,
+                            buffers: self.seen.buffers_emptied,
+                            textures: self.seen.textures_emptied,
+                            objects: self.seen.objects_emptied,
+                        };
+                        *stage_counts = Some(now);
+                        now
+                    }
+                };
+                if c.counts == now {
+                    let mut p_ok = true;
+                    for &(pi, pw) in &c.persistent[..usize::from(c.persistent_len)] {
+                        if crate::tablefill::writes(pi) != pw {
+                            p_ok = false;
+                            break;
+                        }
+                    }
+                    if p_ok {
+                        *made_mask = c.made_mask;
+                        let made_len = usize::from(c.made_len);
+                        if !self.scratch.made.is_empty() {
+                            self.scratch.made.clear();
+                        }
+                        for &(slot, off) in &c.made[..made_len] {
+                            if (slot as usize) < MADE_INLINE_SLOTS {
+                                made_offsets[slot as usize] = off;
+                            } else {
+                                self.scratch.made.push((slot, off));
+                            }
+                        }
+                        let arg = if fixed_list { Arg::Srv } else { Arg::Table };
+                        let ptr = c.list_view_ptr;
+                        if way > 0 {
+                            cache[bind_idx][stage_idx].swap(0, way);
+                        }
+                        return Some((arg, ptr));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bind_layer_constants_cold(&mut self, list: &HostList, compute: bool, param: u32) {
+        let values = crate::tonemap::constants();
+        crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: an open list; `values` covers the parameter.
+        unsafe { self.sent.constants(list, compute, param, &values) };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bind_layer_constants_cbv_cold(&mut self, list: &HostList, compute: bool, param: u32) -> bool {
+        let mut cb = [0u32; 32];
+        cb[..16].copy_from_slice(&crate::tonemap::constants());
+        if crate::hdr::vignette_off() {
+            cb[25] = 1.0f32.to_bits();
+        }
+        let Some((_, _, gpu, to)) = list.scratch_view_aligned(256, 256) else {
+            return false;
+        };
+        // SAFETY: 256-byte aligned scratch allocation of 256 bytes; `cb` fills the first
+        // 128 bytes and the trailing 128-byte pad is zeroed in ascending order.
+        unsafe {
+            std::ptr::copy_nonoverlapping(cb.as_ptr().cast::<u8>(), to, std::mem::size_of_val(&cb));
+            std::ptr::write_bytes(to.add(128), 0, 128);
+            self.sent.set(list, compute, param, Arg::Cbv, gpu);
+        }
+        crate::tonemap::DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
     }
 
@@ -11901,27 +12090,10 @@ impl State {
         }
         // Replay any mixed GPU/CPU gathered heap shadows onto lists that skip
         // the once-per-frame sweep (`W9C-6`; 0 ns atomic fast-skip when none exist).
-        let replay_gathers = |host_ptr: usize| {
-            if !HAS_HEAP_GATHERS.load(Ordering::Relaxed) {
-                return;
-            }
-            let gathers = {
-                let kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-                kept.as_ref()
-                    .and_then(|m| m.get(&host_ptr))
-                    .map(|p| p.gathers.clone())
-            };
-            if let Some(gathers) = gathers {
-                for shadow in gathers.iter() {
-                    let (at, len) = shadow.span();
-                    shadow.refresh(list, at, len, Ask::sized(Who::HeapViews, len));
-                }
-            }
-        };
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
-            replay_gathers(std::ptr::from_ref(host) as usize);
+            if HAS_HEAP_GATHERS.load(Ordering::Relaxed) { replay_heap_gathers_cold(list, std::ptr::from_ref(host) as usize); }
             return Some(gpu);
         }
         let frame = crate::frame::current();
@@ -11950,7 +12122,7 @@ impl State {
                 }
                 worker.work_cond.notify_one();
             } else {
-                replay_gathers(std::ptr::from_ref(host) as usize);
+                if HAS_HEAP_GATHERS.load(Ordering::Relaxed) { replay_heap_gathers_cold(list, std::ptr::from_ref(host) as usize); }
                 if view_pass_catchup_enabled()
                     && ASYNC_HEAP_LAST_HEAP.load(Ordering::Acquire) != heap_this as usize
                     && host.has_buffer_changes()
@@ -11969,11 +12141,11 @@ impl State {
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let last = FRAME.load(Ordering::Acquire);
         if DEFER_HEAP_PASS.with(|d| d.get()) && last != 0 && frame <= last.saturating_add(1) {
-            replay_gathers(std::ptr::from_ref(host) as usize);
+            if HAS_HEAP_GATHERS.load(Ordering::Relaxed) { replay_heap_gathers_cold(list, std::ptr::from_ref(host) as usize); }
             return Some(gpu);
         }
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            replay_gathers(std::ptr::from_ref(host) as usize);
+            if HAS_HEAP_GATHERS.load(Ordering::Relaxed) { replay_heap_gathers_cold(list, std::ptr::from_ref(host) as usize); }
             if view_pass_catchup_enabled() && host.has_buffer_changes() {
                 Self::heap_catch_up(heap, host, list, false);
             }
@@ -12268,7 +12440,7 @@ impl State {
         crate::barriers::loom_dispatch(list);
         self.observe_rr_dispatch(p);
         if let Some(trace) = crate::rrspec::trace_of(p) {
-            crate::rrspec::traced(trace, &self.table_views(p, true));
+            self.rrspec_traced_cold(trace, p);
         }
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
@@ -12277,10 +12449,11 @@ impl State {
                 crate::barriers::exposure_wait(list, &stage.shader.hash);
             }
         }
-        let cull_chain = is_cull_chain_pipeline(p);
+        let cull_chain = (crate::host::workgraphs::ready() || cull_wait_chain_fast())
+            && is_cull_chain_pipeline(p);
         if cull_chain {
             self.cull_chain_dispatched = true;
-            if crate::cullfirst::cull_wait_chain() {
+            if cull_wait_chain_fast() {
                 crate::barriers::cull_chain_wait(list, false);
             }
         }
@@ -12304,24 +12477,11 @@ impl State {
             (x, y, z)
         };
         let native = crate::native::any_on() && self.native_dispatch(list, p, dx, dy, dz);
-        let mut ser_dispatched = false;
-        if !native && let Some(ser) = p.ser.as_ref() {
-            match ser.dispatch_rays(&list.list, dx, dy, dz) {
-                Ok(()) => {
-                    // `SetPipelineState1` replaces the active graphics/compute PSO on `list`.
-                    self.host_pipeline = 0;
-                    self.bump_draw_state();
-                    ser_dispatched = true;
-                }
-                Err(e) => {
-                    once!(
-                        p.name_id,
-                        error = %e,
-                        "DXR 1.2 SER DispatchRays failed; falling back to compute Dispatch"
-                    );
-                }
-            }
-        }
+        let ser_dispatched = if !native && let Some(ser) = p.ser.as_ref() {
+            self.dispatch_ser_cold(list, p, ser, dx, dy, dz)
+        } else {
+            false
+        };
         if !native && !ser_dispatched {
             let max_x = if dy == 1 && dz == 1 {
                 crate::hostcaps::max_1d_dispatch_size().max(crate::indirect::PART)
@@ -16781,7 +16941,7 @@ impl State {
         self.list_entry_cold(ctx, &mut cold, cold_view)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn list_entry_finish_take(
         &mut self,
@@ -17178,46 +17338,44 @@ impl State {
     /// W4A (`crate::fsr_reactive`): snapshots the scene target before the first
     /// alpha-blended transparency draw (intentionally NOT gated on `self.depth == 0`,
     /// because transparent draws bind depth for read-only depth testing).
+    #[inline(always)]
     fn before_fsr_reactive_target(&self, list: &HostList, p: &HostPipeline) {
-        if p.compute || p.mesh || !crate::fsr_reactive::enabled() {
-            return;
+        if !p.compute && !p.mesh && fsr_reactive_active() {
+            self.before_fsr_reactive_target_cold(list, p);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn before_fsr_reactive_target_cold(&self, list: &HostList, p: &HostPipeline) {
         let &[target] = self.targets.as_slice() else {
             return;
         };
         crate::fsr_reactive::before_target_draw(list, target as This, p, p.alpha_blend);
     }
 
-    #[inline]
+    #[inline(always)]
     fn emit_viewports(&self, list: &HostList, vps: &[D3D12_VIEWPORT]) {
         if !self.ui_halved {
             crate::draw::viewports(list, vps);
             return;
         }
-        let mut halved = [D3D12_VIEWPORT::default(); 16];
-        let n = vps.len().min(halved.len());
-        for (dst, src) in halved[..n].iter_mut().zip(&vps[..n]) {
-            *dst = crate::ui_half::viewport(src);
-        }
-        crate::draw::viewports(list, &halved[..n]);
+        emit_viewports_halved_cold(list, vps);
     }
 
-    #[inline]
+    #[inline(always)]
     fn emit_scissors(&self, list: &HostList, rects: &[RECT]) {
         if !self.ui_halved {
             crate::draw::scissors(list, rects);
             return;
         }
-        let mut halved = [RECT::default(); 16];
-        let n = rects.len().min(halved.len());
-        for (dst, src) in halved[..n].iter_mut().zip(&rects[..n]) {
-            *dst = crate::ui_half::scissor(src);
-        }
-        crate::draw::scissors(list, &halved[..n]);
+        emit_scissors_halved_cold(list, rects);
     }
 
     /// Reads the dimensions (`width | (height << 16)`) of the first live texture
     /// found at any of `entries` (dword offsets) inside root table slot 1 (`USER_REFLECTIONS`).
+    #[cold]
+    #[inline(never)]
     fn reflection_table_texture_size(&self, compute: bool, entries: &[u32]) -> u32 {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(1) else {
             return 0;
@@ -17243,6 +17401,8 @@ impl State {
     /// `V3-6.3` Work Graphs compute -> mesh culling bridge: when a culling compute
     /// pass produced 1D indirect mesh launch args on this list and Work Graphs are
     /// ready, compact/clamp them via `CullMeshBridgeNode` into a scratch slot.
+    #[cold]
+    #[inline(never)]
     fn try_workgraph_cull_mesh_bridge(
         &mut self,
         list: &HostList,
@@ -17296,7 +17456,7 @@ impl State {
         if crate::indirect::mdei_enabled()
             && !diag_capture
             && !crate::hudless::wanted()
-            && !crate::fsr_reactive::enabled()
+            && !fsr_reactive_active()
             && !crate::postfx::on()
             && !list.queries().open()
             && self.quad_mask.is_none()
@@ -17494,20 +17654,8 @@ impl State {
         })().unwrap_or(false);
         // W3 (#6870): Exit the post-minimap radar group (`hud_radar_group == 2`)
         // before drawing the top-left health heart sprite so it keeps normal HUD layout.
-        if self.hud_radar_group == 2 && !minimap {
-            let exit = (|| {
-                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
-                let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
-                let mut head = [0u8; 32];
-                if !crate::host::read_into(address as *const u8, &mut head) {
-                    return None;
-                }
-                Some(should_exit_hud_radar_group(2, &head))
-            })()
-            .unwrap_or(false);
-            if exit {
-                self.hud_radar_group = 0;
-            }
+        if self.hud_radar_group == 2 && !minimap && self.should_exit_hud_radar_group_cold() {
+            self.hud_radar_group = 0;
         }
         let radar_group = self.hud_radar_group != 0;
         if minimap {
@@ -17671,7 +17819,7 @@ impl State {
         if crate::indirect::mdei_enabled()
             && !diag_capture
             && !crate::hudless::wanted()
-            && !crate::fsr_reactive::enabled()
+            && !fsr_reactive_active()
             && !crate::postfx::on()
             && !list.queries().open()
             && self.quad_mask.is_none()
@@ -18128,22 +18276,16 @@ impl State {
         // replacement (`RectMode::ExpandTriangles`, where
         // `indirect::expand_rect_draw` scales `3 -> 6` vertices per rect) or
         // by the pipeline's geometry stage (`RectMode::GeometryShader`).
-        let rect_mode = p.rects;
-        let expand_rects = self.topology == RECTANGLES
-            && rect_mode == crate::pipeline::host::RectMode::ExpandTriangles
-            && matches!(kind, DRAW | INDEXED);
-        let made_rects = rect_mode == crate::pipeline::host::RectMode::None
-            && kind == DRAW
-            && self.topology == RECTANGLES
-            && !p.inputs.iter().any(|e| !e.per_instance);
-        if made_rects {
-            once!("rectangles: indirect ones without vertex inputs drawn as their first triangle");
-        }
+        let (expand_rects, made_rects) = if self.topology == RECTANGLES {
+            classify_indirect_rects_cold(p, kind)
+        } else {
+            (false, false)
+        };
         let matches_kind = match kind {
             DRAW | INDEXED => {
                 (self.topology != RECTANGLES
                     || made_rects
-                    || rect_mode != crate::pipeline::host::RectMode::None)
+                    || p.rects != crate::pipeline::host::RectMode::None)
                     && !p.compute
                     && !p.mesh
             }
@@ -18158,9 +18300,7 @@ impl State {
             ));
             return IndirectOutcome::Dropped;
         }
-        if !crate::rt::active() && kind == DISPATCH && self.sky_miss_left_out(p) {
-            once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
-            self.clear_miss_image(list, p);
+        if kind == DISPATCH && !crate::rt::active() && self.maybe_skip_sky_miss_cold(list, p) {
             return IndirectOutcome::Dropped;
         }
         // Full-res stochastic reflection spatial filters (`+64`) & water temporal
@@ -18171,11 +18311,7 @@ impl State {
             && count.is_none()
             && p.sr_shift != crate::pipeline::host::SrShift::None
         {
-            match p.sr_shift {
-                crate::pipeline::host::SrShift::Filter => (self.sr_filter_shift(p), 0),
-                crate::pipeline::host::SrShift::WaterResolve => (0, self.sr_water_resolve_back(p)),
-                crate::pipeline::host::SrShift::None => (0, 0),
-            }
+            self.resolve_sr_shift_cold(p)
         } else {
             (0, 0)
         };
@@ -18277,20 +18413,17 @@ impl State {
         // which may have more groups than the host runs in one dimension:
         // in parts if its program's record can pass that
         // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
+        let (exempt, parts) = if kind == DISPATCH
+            && max == 1
+            && count.is_none()
+            && let Some(b) = group_base(p)
+        {
+            resolve_indirect_parts_cold(p, b)
         } else {
-            None
+            (None, None)
         };
-        let (exempt, split_n) = match based {
-            Some(_) => p.indirect_bound.resolve_with_parts(),
-            None => (None, 1),
-        };
-        // Lazily resolve the split signature only when actually splitting (avoids
-        // eager TLS lookup on every non-split indirect call).
-        let parts = based.filter(|_| exempt.is_none()).and_then(|b| {
-            host_signature_raw(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (b, sig, split_n))
-        });
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = exempt;
         // Keep owned scratch resource alive only on the rare clamped/split/expanded path;
         // unclamped calls borrow `args.buffer` (already kept by `list.hold_copy`).
         let (owned_bounded, bounded_raw, at, exec_kind, exec_stride, ran_compute) = {
@@ -18311,6 +18444,7 @@ impl State {
                 };
                 (Some(buf), raw, at, kind, stride)
             } else if kind == MESH
+                && self.cull_chain_dispatched
                 && max == 1
                 && count.is_none()
                 && let Some((buf, raw, at)) = self.try_workgraph_cull_mesh_bridge(list, args_buf_raw, offset, stride)
@@ -18382,7 +18516,7 @@ impl State {
                 || (crate::indirect::mdei_compute_enabled()
                     && !crate::native::is_candidate_enabled(p)
                     && !p.post_temporal_barrier))
-            && (is_compute || !crate::fsr_reactive::enabled())
+            && (is_compute || !fsr_reactive_active())
             && max == 1
             && count.is_none()
             && parts.is_none()
@@ -18458,7 +18592,7 @@ impl State {
         if kind == DISPATCH {
             self.observe_rr_dispatch(p);
             if let Some(trace) = crate::rrspec::trace_of(p) {
-                crate::rrspec::traced(trace, &self.table_views(p, true));
+                self.rrspec_traced_cold(trace, p);
             }
         }
 
@@ -18554,14 +18688,16 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by `_keep_owned` / `rect_indirect_cache` / `list.hold_copy`,
         // and the signature stays alive in thread-local `MINE`.
-        let cull_chain = kind == DISPATCH && is_cull_chain_pipeline(p);
+        let cull_chain = kind == DISPATCH
+            && (crate::host::workgraphs::ready() || cull_wait_chain_fast())
+            && is_cull_chain_pipeline(p);
         if kind == DISPATCH {
             crate::barriers::loom_dispatch(list);
             list.note_compute_work();
             list.note_prior_indirect_hazard();
             if cull_chain {
                 self.cull_chain_dispatched = true;
-                if crate::cullfirst::cull_wait_chain() {
+                if cull_wait_chain_fast() {
                     crate::barriers::cull_chain_wait(list, false);
                 }
             }
@@ -18578,6 +18714,191 @@ impl State {
         } else {
             crate::native::Indirect::No
         };
+        if matches!(nat, crate::native::Indirect::No)
+            && parts.is_none()
+            && infinite_gpu_sim() != InfiniteGpuSim::Tiny
+        {
+            if kind != DISPATCH {
+                crate::query::before_draw(list);
+            }
+            // SAFETY: open list with held/immortal `bounded_raw`, `signature_raw`, `counter_raw`.
+            let ok = unsafe {
+                match (
+                    ID3D12Resource::from_raw_borrowed(&bounded_raw),
+                    ID3D12CommandSignature::from_raw_borrowed(&signature_raw),
+                ) {
+                    (Some(bounded), Some(signature)) => {
+                        let counter_res = counter_raw
+                            .as_ref()
+                            .and_then(|(raw, _)| ID3D12Resource::from_raw_borrowed(raw));
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            bounded,
+                            at,
+                            counter_res,
+                            counter_raw.map_or(0, |(_, off)| off),
+                        );
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !ok {
+                return IndirectOutcome::Dropped;
+            }
+        } else if !self.execute_indirect_slow_cold(
+            list,
+            kind,
+            max,
+            bounded_raw,
+            at,
+            signature_raw,
+            counter_raw,
+            parts,
+            nat,
+        ) {
+            return IndirectOutcome::Dropped;
+        }
+        if kind == DISPATCH && p.post_temporal_barrier {
+            crate::barriers::compute_uav_sync(list);
+        }
+        if cull_chain && cull_wait_chain_fast() {
+            crate::barriers::cull_chain_wait(list, true);
+        }
+        if kind == MESH {
+            self.cull_chain_dispatched = false;
+            if mesh_rest_direct_fast() {
+                self.leave_mesh_direct_cold(list);
+            }
+        }
+        if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
+            list.bump_indirect_epoch();
+            self.clear_rect_indirect_cache();
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::after(list, recorded);
+        #[cfg(feature = "diagnostics")]
+        self.cells_after(list, cells);
+        #[cfg(feature = "diagnostics")]
+        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if kind == DISPATCH {
+            self.note_dispatched();
+            if !crate::rt::active() {
+                self.maybe_run_ambient_cold(list, p);
+            }
+        } else {
+            self.note_drawn();
+        }
+        IndirectOutcome::Ran
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rrspec_traced_cold(&self, trace: usize, p: &HostPipeline) {
+        crate::rrspec::traced(trace, &self.table_views(p, true));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn dispatch_ser_cold(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        ser: &crate::shader_replace::SerStateObject,
+        dx: u32,
+        dy: u32,
+        dz: u32,
+    ) -> bool {
+        match ser.dispatch_rays(&list.list, dx, dy, dz) {
+            Ok(()) => {
+                // `SetPipelineState1` replaces the active graphics/compute PSO on `list`.
+                self.host_pipeline = 0;
+                self.bump_draw_state();
+                true
+            }
+            Err(e) => {
+                once!(
+                    p.name_id,
+                    error = %e,
+                    "DXR 1.2 SER DispatchRays failed; falling back to compute Dispatch"
+                );
+                false
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn should_exit_hud_radar_group_cold(&self) -> bool {
+        (|| {
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
+            let mut head = [0u8; 32];
+            if !crate::host::read_into(address as *const u8, &mut head) {
+                return None;
+            }
+            Some(should_exit_hud_radar_group(2, &head))
+        })()
+        .unwrap_or(false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn maybe_skip_sky_miss_cold(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        if !self.sky_miss_left_out(p) {
+            return false;
+        }
+        once!("reflections' miss program left out for opaque and transparent surfaces (LARP_RAYMISS_SKIP=0 disables)");
+        self.clear_miss_image(list, p);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_sr_shift_cold(&self, p: &HostPipeline) -> (u64, u64) {
+        match p.sr_shift {
+            crate::pipeline::host::SrShift::Filter => (self.sr_filter_shift(p), 0),
+            crate::pipeline::host::SrShift::WaterResolve => (0, self.sr_water_resolve_back(p)),
+            crate::pipeline::host::SrShift::None => (0, 0),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_mesh_direct_cold(&mut self, list: &HostList) {
+        list.leave_mesh_pipeline();
+        self.host_pipeline = 0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn maybe_run_ambient_cold(&mut self, list: &HostList, p: &HostPipeline) {
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && ambient_indirect_eligible(true, role, crate::ambient::on(), crate::ambient::alpha_on())
+            && self.ambient(list, p, role)
+        {
+            self.host_compute_lost();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_slow_cold(
+        &mut self,
+        list: &HostList,
+        kind: u32,
+        max: u32,
+        bounded_raw: *mut std::ffi::c_void,
+        at: u64,
+        signature_raw: *mut std::ffi::c_void,
+        counter_raw: Option<(*mut std::ffi::c_void, u64)>,
+        parts: Option<((u32, u32), *mut std::ffi::c_void, u32)>,
+        nat: crate::native::Indirect,
+    ) -> bool {
+        const DISPATCH: u32 = 2;
+        const MESH: u32 = 10;
         let mut exec = || -> bool {
             if kind != DISPATCH {
                 crate::query::before_draw(list);
@@ -18627,23 +18948,20 @@ impl State {
             }
         };
         match nat {
-            crate::native::Indirect::No => {
-                if !exec() {
-                    return IndirectOutcome::Dropped;
-                }
-            }
+            crate::native::Indirect::No => exec(),
             crate::native::Indirect::Run { i, pso } => {
                 unsafe { list.list.SetPipelineState(&pso) };
                 if !exec() {
-                    return IndirectOutcome::Dropped;
+                    return false;
                 }
                 self.host_pipeline = pso.as_raw() as usize;
                 list.keep(&pso);
                 crate::native::ran_native(i);
+                true
             }
             crate::native::Indirect::Check { i, pso, param, dword, word, number, scratch } => {
                 if !exec() {
-                    return IndirectOutcome::Dropped;
+                    return false;
                 }
                 let barrier = [D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -18655,51 +18973,16 @@ impl State {
                     list.list.SetPipelineState(&pso);
                 }
                 if !exec() {
-                    return IndirectOutcome::Dropped;
+                    return false;
                 }
                 self.host_pipeline = pso.as_raw() as usize;
                 self.sent.forget(true, param);
                 list.keep(&pso);
                 list.keep(&scratch);
                 crate::native::checked(i, number, 0);
+                true
             }
         }
-        if kind == DISPATCH && p.post_temporal_barrier {
-            crate::barriers::compute_uav_sync(list);
-        }
-        if cull_chain && crate::cullfirst::cull_wait_chain() {
-            crate::barriers::cull_chain_wait(list, true);
-        }
-        if kind == MESH {
-            self.cull_chain_dispatched = false;
-            if crate::mesh_rest::rest_direct() {
-                list.leave_mesh_pipeline();
-                self.host_pipeline = 0;
-            }
-        }
-        if self.has_rect_indirect_cache && (matches!(kind, DISPATCH | MESH) || p.any_stores) {
-            list.bump_indirect_epoch();
-            self.clear_rect_indirect_cache();
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::passrec::after(list, recorded);
-        #[cfg(feature = "diagnostics")]
-        self.cells_after(list, cells);
-        #[cfg(feature = "diagnostics")]
-        self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
-        if kind == DISPATCH {
-            self.note_dispatched();
-            if !crate::rt::active()
-                && let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
-                && ambient_indirect_eligible(true, role, crate::ambient::on(), crate::ambient::alpha_on())
-                && self.ambient(list, p, role)
-            {
-                self.host_compute_lost();
-            }
-        } else {
-            self.note_drawn();
-        }
-        IndirectOutcome::Ran
     }
 
     #[inline(never)]
@@ -20536,6 +20819,190 @@ fn stage_ctx_for(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn prewarm_quad_cold(pipeline: This) {
+    crate::pipeline::prewarm_quad(pipeline);
+}
+
+#[cold]
+#[inline(never)]
+fn check_stage_rt_guards_cold(
+    list: &HostList,
+    stage: &crate::pipeline::host::Stage,
+    plan: &crate::pipeline::host::Plan,
+) -> bool {
+    if stage.walks_listed {
+        crate::rt::walks_bound(&stage.shader.hash);
+    }
+    if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+        return false;
+    }
+    if plan.memory && !plan.structures {
+        crate::rt::walks_unbuilt(&stage.shader.hash);
+        if crate::rt::drop_unbuilt_walks() {
+            return false;
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn stage_is_idle_elided_cold(
+    stage: &crate::pipeline::host::Stage,
+    plan: &crate::pipeline::host::Plan,
+) -> bool {
+    let user_data_dwords = stage.user_data.map_or(0, |(_, d)| d as usize);
+    let root_views = stage.root_cbvs.len()
+        + stage.root_srvs.len()
+        + stage.root_uavs.len()
+        + usize::from(stage.tables_param.is_some())
+        + usize::from(stage.strides_param.is_some())
+        + usize::from(stage.shifts_param.is_some())
+        + usize::from(plan.memory)
+        + usize::from(stage.layer_constants.is_some())
+        + usize::from(stage.layer_constants_cbv.is_some());
+    let tables = usize::from(plan.lists) + plan.table_used.len();
+    crate::w4::stand_idle_elide(user_data_dwords, root_views, tables, 0)
+}
+
+#[cold]
+#[inline(never)]
+fn warn_missing_view_heap_cold() {
+    once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
+}
+
+#[cold]
+#[inline(never)]
+fn replay_heap_gathers_cold(list: &HostList, host_ptr: usize) {
+    let gathers = {
+        let kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        kept.as_ref().and_then(|m| m.get(&host_ptr)).map(|p| p.gathers.clone())
+    };
+    if let Some(gathers) = gathers {
+        for shadow in gathers.iter() {
+            let (at, len) = shadow.span();
+            shadow.refresh(list, at, len, Ask::sized(Who::HeapViews, len));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn emit_viewports_halved_cold(list: &HostList, vps: &[D3D12_VIEWPORT]) {
+    let mut halved = [D3D12_VIEWPORT::default(); 16];
+    let n = vps.len().min(halved.len());
+    for (dst, src) in halved[..n].iter_mut().zip(&vps[..n]) {
+        *dst = crate::ui_half::viewport(src);
+    }
+    crate::draw::viewports(list, &halved[..n]);
+}
+
+#[cold]
+#[inline(never)]
+fn emit_scissors_halved_cold(list: &HostList, rects: &[RECT]) {
+    let mut halved = [RECT::default(); 16];
+    let n = rects.len().min(halved.len());
+    for (dst, src) in halved[..n].iter_mut().zip(&rects[..n]) {
+        *dst = crate::ui_half::scissor(src);
+    }
+    crate::draw::scissors(list, &halved[..n]);
+}
+
+#[cold]
+#[inline(never)]
+fn classify_indirect_rects_cold(p: &HostPipeline, kind: u32) -> (bool, bool) {
+    const DRAW: u32 = 0;
+    const INDEXED: u32 = 1;
+    let rect_mode = p.rects;
+    let expand_rects =
+        rect_mode == crate::pipeline::host::RectMode::ExpandTriangles && matches!(kind, DRAW | INDEXED);
+    let made_rects = rect_mode == crate::pipeline::host::RectMode::None
+        && kind == DRAW
+        && !p.inputs.iter().any(|e| !e.per_instance);
+    if made_rects {
+        once!("rectangles: indirect ones without vertex inputs drawn as their first triangle");
+    }
+    (expand_rects, made_rects)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_indirect_parts_cold(
+    p: &HostPipeline,
+    based: (u32, u32),
+) -> (Option<crate::indirect::Bound>, Option<((u32, u32), *mut std::ffi::c_void, u32)>) {
+    const DISPATCH: u32 = 2;
+    let (exempt, split_n) = p.indirect_bound.resolve_with_parts();
+    let parts = if exempt.is_none() {
+        host_signature_raw(DISPATCH, crate::indirect::PART_BYTES as u32).map(|sig| (based, sig, split_n))
+    } else {
+        None
+    };
+    (exempt, parts)
+}
+
+#[cold]
+#[inline(never)]
+fn readable_buffer_refresh_cold(
+    list: &HostList,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+    who: Who,
+    declared: bool,
+) -> Option<Steady> {
+    shadow.refresh(list, address, len, Ask::sized(who, len));
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::descriptor::host::drawstat;
+        drawstat::add(drawstat::BUFFER_REFRESH, 1);
+        drawstat::add(drawstat::REFRESHES, 1);
+    }
+    if !declared && !shadow.gathered() { Some(Steady::Read) } else { None }
+}
+
+#[inline(never)]
+fn readable_buffer_uav_write(
+    list: &HostList,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u64,
+    stores: bool,
+) {
+    if stores {
+        shadow.gpu_writes_held(list, address, len);
+        if shadow.writes_stay() || shadow.owned() {
+            list.note_gpu_write(shadow, address, len);
+        }
+    } else {
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+            crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn readable_texture_alias_cold(list: &HostList, this: This) -> bool {
+    crate::resource::alias_of(this).is_some_and(|source| crate::texture::alias(list, this, source))
+}
+
+#[cold]
+#[inline(never)]
+fn readable_texture_twin_wrote_cold(
+    list: &HostList,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    twin: &std::sync::Arc<crate::resource::Twin>,
+    desc: Option<&[u32; 10]>,
+) {
+    list.holds_twin(twin);
+    list.twin_wrote(copy, crate::resource::twin_view_planes(twin, desc));
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn readable_buffer(
@@ -20562,7 +21029,10 @@ fn readable_buffer(
         let _first = shadow.owned_use(list, address, len, Ask::sized(who, len));
         #[cfg(not(feature = "diagnostics"))]
         if shadow.fed() {
-            *fed_held_list = list.id();
+            let lid = list.id();
+            if *fed_held_list != lid {
+                *fed_held_list = lid;
+            }
         }
         let s = match (shadow.uploaded(), declared) {
             (_, true) => None,
@@ -20577,29 +21047,12 @@ fn readable_buffer(
         }
         s
     } else {
-        shadow.refresh(list, address, len, Ask::sized(who, len));
-        #[cfg(feature = "diagnostics")]
-        {
-            drawstat::add(drawstat::BUFFER_REFRESH, 1);
-            drawstat::add(drawstat::REFRESHES, 1);
-        }
-        if !declared && !shadow.gathered() { Some(Steady::Read) } else { None }
+        readable_buffer_refresh_cold(list, shadow, address, len, who, declared)
     };
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::UNORDERED_DECLARED, u64::from(declared));
     if kind == ResourceType::Uav {
-        if stores {
-            shadow.gpu_writes_held(list, address, len);
-            if shadow.writes_stay() || shadow.owned() {
-                list.note_gpu_write(shadow, address, len);
-            }
-        } else {
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
-                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
-            }
-        }
+        readable_buffer_uav_write(list, shadow, address, len, stores);
     }
     steady
 }
@@ -20632,9 +21085,7 @@ fn readable_texture_side(
             drawstat::add(drawstat::TEXTURE_RESOLVED, u64::from(copy.is_some()));
             // Acquire the live render-target alias owner dynamically under the
             // address index so the command list pins its host resources (`W9C-6`).
-            let aliased = alias
-                && crate::resource::alias_of(this)
-                    .is_some_and(|source| crate::texture::alias(list, this, source));
+            let aliased = alias && readable_texture_alias_cold(list, this);
             #[cfg(feature = "diagnostics")]
             if !aliased
                 && let Some(copy) = copy
@@ -20695,10 +21146,7 @@ fn readable_texture_side(
             if let Some(copy) = copy {
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match twin {
-                    Some(twin) => {
-                        list.holds_twin(twin);
-                        list.twin_wrote(copy, crate::resource::twin_view_planes(twin, desc.as_ref()));
-                    }
+                    Some(twin) => readable_texture_twin_wrote_cold(list, copy, twin, desc.as_ref()),
                     None => {
                         *cast_dirty = true;
                         cast_use.wrote(*resource);
@@ -20758,9 +21206,9 @@ fn readable_unstaged(
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
             let this = *resource as This;
-            let cast = placed_is_some && !crate::resource::made_for_views(this);
-            let copy = crate::resource::host_side_ref(this).map(|(copy, _)| copy);
             let alias = crate::resource::made_for_views(this);
+            let cast = placed_is_some && !alias;
+            let copy = crate::resource::host_side_ref(this).map(|(copy, _)| copy);
             return readable_texture_side(
                 list,
                 kind,
@@ -21003,24 +21451,44 @@ pub enum InfiniteGpuSim {
     NullExec,
 }
 
-#[inline]
+#[inline(always)]
 pub fn infinite_gpu_sim() -> InfiniteGpuSim {
-    static MODE: std::sync::OnceLock<InfiniteGpuSim> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let raw = std::env::var("LARP_INFINITE_GPU_SIM").unwrap_or_default();
-        let mode = match raw.trim().to_ascii_lowercase().as_str() {
-            "tiny" | "1" | "on" | "true" => InfiniteGpuSim::Tiny,
-            "null_exec" | "nullexec" | "null" => InfiniteGpuSim::NullExec,
-            _ => InfiniteGpuSim::Off,
-        };
-        if mode != InfiniteGpuSim::Off {
-            tracing::warn!(
-                ?mode,
-                "INFINITE-GPU SIMULATOR ACTIVE (LARP_INFINITE_GPU_SIM) — TEST-ONLY CPU CEILING MODE; visuals intentionally clipped"
-            );
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match MODE.load(Ordering::Relaxed) {
+        1 => InfiniteGpuSim::Off,
+        2 => InfiniteGpuSim::Tiny,
+        3 => InfiniteGpuSim::NullExec,
+        _ => {
+            #[cold]
+            #[inline(never)]
+            fn init() -> InfiniteGpuSim {
+                static ONCE: std::sync::OnceLock<InfiniteGpuSim> = std::sync::OnceLock::new();
+                let mode = *ONCE.get_or_init(|| {
+                    let raw = std::env::var("LARP_INFINITE_GPU_SIM").unwrap_or_default();
+                    let mode = match raw.trim().to_ascii_lowercase().as_str() {
+                        "tiny" | "1" | "on" | "true" => InfiniteGpuSim::Tiny,
+                        "null_exec" | "nullexec" | "null" => InfiniteGpuSim::NullExec,
+                        _ => InfiniteGpuSim::Off,
+                    };
+                    if mode != InfiniteGpuSim::Off {
+                        tracing::warn!(
+                            ?mode,
+                            "INFINITE-GPU SIMULATOR ACTIVE (LARP_INFINITE_GPU_SIM) — TEST-ONLY CPU CEILING MODE; visuals intentionally clipped"
+                        );
+                    }
+                    mode
+                });
+                let code = match mode {
+                    InfiniteGpuSim::Off => 1,
+                    InfiniteGpuSim::Tiny => 2,
+                    InfiniteGpuSim::NullExec => 3,
+                };
+                MODE.store(code, Ordering::Relaxed);
+                mode
+            }
+            init()
         }
-        mode
-    })
+    }
 }
 
 /// Fast-path check for `NullExec v2` (`LARP_INFINITE_GPU_SIM=null_exec`).
@@ -23116,5 +23584,21 @@ mod r2_integration_tests {
             assert!(z64[1..=n].iter().all(|&v| v == 0), "zero_u64_inline n={n}");
             assert_eq!(z64[n + 1], SENTINEL64);
         }
+    }
+
+    #[test]
+    fn fsr_reactive_capture_only_active_when_amd_fsr_can_run() {
+        use crate::dlss::{DITTO, DLSS, DLSS_RR, FSR, OWN, XESS};
+        assert!(!fsr_reactive_upscaler_needs_capture(DLSS, true, true));
+        assert!(!fsr_reactive_upscaler_needs_capture(DLSS_RR, true, true));
+        assert!(!fsr_reactive_upscaler_needs_capture(XESS, false, true));
+        assert!(!fsr_reactive_upscaler_needs_capture(DITTO, false, true));
+        assert!(!fsr_reactive_upscaler_needs_capture(FSR, true, false));
+        assert!(fsr_reactive_upscaler_needs_capture(FSR, true, true));
+        assert!(fsr_reactive_upscaler_needs_capture(FSR, false, true));
+        // `OWN` only falls back to AMD FSR inside `dlss::create_context` when NGX is absent.
+        assert!(!fsr_reactive_upscaler_needs_capture(OWN, true, true));
+        assert!(fsr_reactive_upscaler_needs_capture(OWN, false, true));
+        assert!(!fsr_reactive_upscaler_needs_capture(OWN, false, false));
     }
 }
