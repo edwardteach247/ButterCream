@@ -194,6 +194,18 @@ struct ShaderHeapSnap {
     overflow: Vec<(u64, u64, usize)>,
 }
 
+/// Cache-line-isolated snapshot pointer and conservative address envelope
+/// `[min, min + len)` across all live shader-visible descriptor heaps, rejecting
+/// the 99.14% non-shader CPU-heap writes in ONE unsigned range compare
+/// (`handle.wrapping_sub(min) < len`) without dereferencing `read` or
+/// false-sharing against adjacent writable statics.
+#[repr(C, align(64))]
+struct ShaderHeapBounds {
+    len: std::sync::atomic::AtomicU64,
+    min: std::sync::atomic::AtomicU64,
+    read: std::sync::atomic::AtomicPtr<ShaderHeapSnap>,
+}
+
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
 /// recording thread asks at every descriptor the title writes, and a lock's
 /// count, even one only read, is a line of memory they pass between them. A
@@ -202,15 +214,11 @@ struct ShaderHeapSnap {
 /// snapshot may find a heap dropped since, where the lock had the drop wait for
 /// it: only for a descriptor the title writes into a heap it is releasing,
 /// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<ShaderHeapSnap> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-/// Conservative address envelope `[SHADER_HEAPS_MIN, SHADER_HEAPS_MIN + SHADER_HEAPS_LEN)`
-/// across all live shader-visible descriptor heaps, rejecting the 99.14% non-shader CPU-heap
-/// writes in ONE unsigned range compare (`handle.wrapping_sub(min) < len`) without
-/// dereferencing `SHADER_HEAPS_READ`.
-static SHADER_HEAPS_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-static SHADER_HEAPS_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHADER_HEAPS_BOUNDS: ShaderHeapBounds = ShaderHeapBounds {
+    len: std::sync::atomic::AtomicU64::new(0),
+    min: std::sync::atomic::AtomicU64::new(u64::MAX),
+    read: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+};
 
 /// Changes [`SHADER_HEAPS`] by `f` and publishes it.
 fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize, usize)>)) {
@@ -235,18 +243,18 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize, usize)>)) {
         overflow,
     }));
     let new_len = hi.saturating_sub(lo);
-    let old_len = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Relaxed);
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+    let old_len = SHADER_HEAPS_BOUNDS.len.load(std::sync::atomic::Ordering::Relaxed);
+    SHADER_HEAPS_BOUNDS.read.store(read, std::sync::atomic::Ordering::Release);
     if new_len == 0 {
-        SHADER_HEAPS_LEN.store(0, std::sync::atomic::Ordering::Release);
-        SHADER_HEAPS_MIN.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.len.store(0, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.min.store(u64::MAX, std::sync::atomic::Ordering::Release);
     } else if old_len == 0 {
-        SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Release);
-        SHADER_HEAPS_LEN.store(new_len, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.min.store(lo, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.len.store(new_len, std::sync::atomic::Ordering::Release);
     } else {
-        SHADER_HEAPS_LEN.store(u64::MAX, std::sync::atomic::Ordering::Release);
-        SHADER_HEAPS_MIN.store(lo, std::sync::atomic::Ordering::Release);
-        SHADER_HEAPS_LEN.store(new_len, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.len.store(u64::MAX, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.min.store(lo, std::sync::atomic::Ordering::Release);
+        SHADER_HEAPS_BOUNDS.len.store(new_len, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -256,16 +264,16 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
     let Some(end) = start.checked_add(len) else {
         return true;
     };
-    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Acquire);
+    let span = SHADER_HEAPS_BOUNDS.len.load(std::sync::atomic::Ordering::Acquire);
     if span == 0 {
         return false;
     }
-    let min = SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed);
+    let min = SHADER_HEAPS_BOUNDS.min.load(std::sync::atomic::Ordering::Relaxed);
     if start >= min.saturating_add(span) || end <= min {
         return false;
     }
     // SAFETY: null, or a snapshot published for the run.
-    let Some(snap) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+    let Some(snap) = (unsafe { SHADER_HEAPS_BOUNDS.read.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
         return false;
     };
     let n = snap.count.min(SHADER_HEAPS_INLINE);
@@ -286,16 +294,16 @@ fn shader_range_overlaps(start: u64, len: u64) -> bool {
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 #[inline(always)]
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    let span = SHADER_HEAPS_LEN.load(std::sync::atomic::Ordering::Acquire);
+    let span = SHADER_HEAPS_BOUNDS.len.load(std::sync::atomic::Ordering::Acquire);
     if span == 0 {
         return None;
     }
-    let min = SHADER_HEAPS_MIN.load(std::sync::atomic::Ordering::Relaxed);
+    let min = SHADER_HEAPS_BOUNDS.min.load(std::sync::atomic::Ordering::Relaxed);
     if handle.wrapping_sub(min) >= span {
         return None;
     }
     // SAFETY: null, or a snapshot published for the run.
-    let snap = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
+    let snap = unsafe { SHADER_HEAPS_BOUNDS.read.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let n = snap.count.min(SHADER_HEAPS_INLINE);
     for &(start, hspan, at) in &snap.entries[..n] {
         if handle.wrapping_sub(start) < hspan {
@@ -1953,6 +1961,24 @@ impl AlignedShapeWords {
     }
 
     #[inline(always)]
+    fn from_u64s(lanes: [u64; 12]) -> Self {
+        #[cfg(target_endian = "little")]
+        // SAFETY: on little-endian targets `[u64; 12]` has identical layout to `[u32; 24]`.
+        {
+            Self(unsafe { std::mem::transmute::<[u64; 12], [u32; 24]>(lanes) })
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut w = [0u32; 24];
+            for (i, &lane) in lanes.iter().enumerate() {
+                w[2 * i] = lane as u32;
+                w[2 * i + 1] = (lane >> 32) as u32;
+            }
+            Self(w)
+        }
+    }
+
+    #[inline(always)]
     fn to_shape(&self, unordered: bool) -> Shape {
         let mut resource = [0u32; 14];
         let mut rest = [0u32; 10];
@@ -1989,32 +2015,15 @@ pub(super) fn placed_srv_view_from_words(words24: &[u32; 24], address: u64) -> V
     View::Placed(false, resource, desc)
 }
 
-/// Exact same hash as [`shape_hash`], operating on a 32-byte-aligned
-/// [`AlignedShapeWords`] with zero unaligned loads.
+/// Exact same hash as [`shape_hash`], operating directly on 12 `u64` lanes in
+/// registers (zero stack round-trip or mixed-width store-to-load forwarding stall).
 #[inline(always)]
-fn shape_hash_words(unordered: bool, words: &AlignedShapeWords) -> u64 {
+fn shape_hash_u64s(unordered: bool, lanes: &[u64; 12]) -> u64 {
     const K0: u64 = 0x9E37_79B9_7F4A_7C15;
     const K1: u64 = 0xBF58_476D_1CE4_E5B9;
     const K2: u64 = 0x94D0_49BB_1331_11EB;
     const K3: u64 = 0xD6E8_FEB8_6659_FD93;
-    let p = words.0.as_ptr().cast::<u64>();
-    // SAFETY: `AlignedShapeWords` is 32-byte aligned and 96 bytes = 12 aligned `u64`s.
-    let (r0, r1, r2, r3, r4, r5, r6, d0, d1, d2, d3, d4) = unsafe {
-        (
-            *p,
-            *p.add(1),
-            *p.add(2),
-            *p.add(3),
-            *p.add(4),
-            *p.add(5),
-            *p.add(6),
-            *p.add(7),
-            *p.add(8),
-            *p.add(9),
-            *p.add(10),
-            *p.add(11),
-        )
-    };
+    let [r0, r1, r2, r3, r4, r5, r6, d0, d1, d2, d3, d4] = *lanes;
     let mut h0 = (u64::from(unordered) ^ r0).wrapping_mul(K0);
     let mut h1 = (K1 ^ r1).wrapping_mul(K1);
     let mut h2 = (K2 ^ r2).wrapping_mul(K2);
@@ -2031,6 +2040,31 @@ fn shape_hash_words(unordered: bool, words: &AlignedShapeWords) -> u64 {
     let b = (h2 ^ h3.rotate_left(29)).wrapping_mul(K1);
     let h = (a ^ b.rotate_left(17)).wrapping_mul(K2);
     h ^ (h >> 29)
+}
+
+/// Exact same hash as [`shape_hash`], operating on a 32-byte-aligned
+/// [`AlignedShapeWords`] with zero unaligned loads.
+#[inline(always)]
+fn shape_hash_words(unordered: bool, words: &AlignedShapeWords) -> u64 {
+    let p = words.0.as_ptr().cast::<u64>();
+    // SAFETY: `AlignedShapeWords` is 32-byte aligned and 96 bytes = 12 aligned `u64`s.
+    let lanes = unsafe {
+        [
+            *p,
+            *p.add(1),
+            *p.add(2),
+            *p.add(3),
+            *p.add(4),
+            *p.add(5),
+            *p.add(6),
+            *p.add(7),
+            *p.add(8),
+            *p.add(9),
+            *p.add(10),
+            *p.add(11),
+        ]
+    };
+    shape_hash_u64s(unordered, &lanes)
 }
 
 /// 3-vector aligned AVX2 equality between two 32-byte-aligned 96-byte shape word
@@ -2198,6 +2232,37 @@ thread_local! {
     static SHAPE_NUMBERS: std::cell::RefCell<Vec<(u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Refused shapes (only populated if `SHAPES` ever fills up; 0 bytes in normal runs).
     static REFUSED_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline(always)]
+fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &[u64; 12]) -> Option<u32> {
+    HOT_SHAPES.with(|cell| {
+        // SAFETY: leaf TLS access, no re-entrancy; `slot.words` is 32-byte aligned (12 `u64`s).
+        let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
+        if slot.stored != 0 && slot.hash == h && slot.unordered == unordered {
+            let sp = slot.words.0.as_ptr().cast::<u64>();
+            // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
+            let diff = unsafe {
+                let a = (*sp ^ lanes[0])
+                    | (*sp.add(1) ^ lanes[1])
+                    | (*sp.add(2) ^ lanes[2])
+                    | (*sp.add(3) ^ lanes[3]);
+                let b = (*sp.add(4) ^ lanes[4])
+                    | (*sp.add(5) ^ lanes[5])
+                    | (*sp.add(6) ^ lanes[6])
+                    | (*sp.add(7) ^ lanes[7]);
+                let c = (*sp.add(8) ^ lanes[8])
+                    | (*sp.add(9) ^ lanes[9])
+                    | (*sp.add(10) ^ lanes[10])
+                    | (*sp.add(11) ^ lanes[11]);
+                a | b | c
+            };
+            if diff == 0 {
+                return Some(slot.stored - 1);
+            }
+        }
+        None
+    })
 }
 
 #[inline(always)]
@@ -3888,7 +3953,9 @@ pub(crate) extern "system" fn create_uav(
 
 #[cold]
 #[inline(never)]
-fn create_placed_srv_texture(resource: [u32; 14], raw_desc: [u32; 16], handle: u64) {
+fn create_placed_srv_texture(resource: *const [u32; 14], desc: *const [u32; 16], handle: u64) {
+    // SAFETY: caller verified `resource` and `desc` are non-null title descriptions.
+    let (resource, raw_desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
     let resource = crate::resource::placed_desc_key(&resource);
     let desc = normalize_placed_desc(false, &raw_desc);
     // A mip handle where the address was: the view of the handle's
@@ -3951,42 +4018,83 @@ fn create_placed_srv_buffer_non_dim1(
 }
 
 /// Loads normalized placed buffer SRV words (`resource[0] == 1, desc[1] == 1`)
-/// directly into a 32-byte-aligned [`AlignedShapeWords`] + `address` using
-/// scalar loads (eliminating 32B `vmovdqu` cache-line splits on 8B-aligned
-/// guest stack structs and avoiding two redundant 64B stack copies).
+/// directly into 12 `u64` register lanes + `address` using 8-byte/4-byte loads,
+/// avoiding 32B `vmovdqu` cache-line splits on 8B-aligned guest stack structs
+/// and mixed-width store-to-load forwarding stalls through `AlignedShapeWords`.
 #[inline(always)]
-unsafe fn load_placed_buffer_srv_words(rp: *const u32, dp: *const u32) -> (AlignedShapeWords, u64) {
+unsafe fn load_placed_buffer_srv_lanes(rp: *const u32, dp: *const u32) -> ([u64; 12], u64) {
     // SAFETY: caller verified `rp` points to 14 `u32`s (`rp[0] == 1`) and
     // `dp` points to 16 `u32`s (`dp[1] == 1`). Words `dp[12..16]` are unused.
     unsafe {
-        let words = AlignedShapeWords([
-            1,
-            0,
-            rp.add(2).read_unaligned(),
-            rp.add(3).read_unaligned(),
-            rp.add(4).read_unaligned(),
-            rp.add(5).read_unaligned(),
-            rp.add(6).read_unaligned(),
-            rp.add(7).read_unaligned(),
-            rp.add(8).read_unaligned(),
-            rp.add(9).read_unaligned(),
-            rp.add(10).read_unaligned(),
-            rp.add(11).read_unaligned(),
-            rp.add(12).read_unaligned(),
-            0,
-            dp.read_unaligned(),
-            1,
-            dp.add(2).read_unaligned(),
-            0,
-            dp.add(4).read_unaligned(),
-            dp.add(5).read_unaligned(),
-            dp.add(6).read_unaligned(),
-            dp.add(7).read_unaligned(),
-            dp.add(8).read_unaligned(),
-            0,
-        ]);
-        let address = u64::from(dp.add(10).read_unaligned()) | (u64::from(dp.add(11).read_unaligned()) << 32);
-        (words, address)
+        #[cfg(target_endian = "little")]
+        {
+            let lanes = [
+                1u64,
+                rp.add(2).cast::<u64>().read_unaligned(),
+                rp.add(4).cast::<u64>().read_unaligned(),
+                rp.add(6).cast::<u64>().read_unaligned(),
+                rp.add(8).cast::<u64>().read_unaligned(),
+                rp.add(10).cast::<u64>().read_unaligned(),
+                u64::from(rp.add(12).read_unaligned()),
+                u64::from(dp.read_unaligned()) | (1u64 << 32),
+                u64::from(dp.add(2).read_unaligned()),
+                dp.add(4).cast::<u64>().read_unaligned(),
+                dp.add(6).cast::<u64>().read_unaligned(),
+                u64::from(dp.add(8).read_unaligned()),
+            ];
+            let address = dp.add(10).cast::<u64>().read_unaligned();
+            (lanes, address)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+            let lanes = [
+                1u64,
+                pack(rp.add(2).read_unaligned(), rp.add(3).read_unaligned()),
+                pack(rp.add(4).read_unaligned(), rp.add(5).read_unaligned()),
+                pack(rp.add(6).read_unaligned(), rp.add(7).read_unaligned()),
+                pack(rp.add(8).read_unaligned(), rp.add(9).read_unaligned()),
+                pack(rp.add(10).read_unaligned(), rp.add(11).read_unaligned()),
+                u64::from(rp.add(12).read_unaligned()),
+                pack(dp.read_unaligned(), 1),
+                u64::from(dp.add(2).read_unaligned()),
+                pack(dp.add(4).read_unaligned(), dp.add(5).read_unaligned()),
+                pack(dp.add(6).read_unaligned(), dp.add(7).read_unaligned()),
+                u64::from(dp.add(8).read_unaligned()),
+            ];
+            let address = pack(dp.add(10).read_unaligned(), dp.add(11).read_unaligned());
+            (lanes, address)
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_placed_srv_shader_slot(
+    heap: &Heap,
+    index: u32,
+    handle: u64,
+    i: u32,
+    generation: u32,
+    words24: &AlignedShapeWords,
+    address: u64,
+    carried: [u32; 5],
+    precomputed_stride: Option<u32>,
+) {
+    write_words(handle, i, generation, Some(carried));
+    if let Some(Some(host)) = heap.host.get() {
+        host.mirror_written_buffer_srv_fast(
+            index,
+            handle,
+            i,
+            generation,
+            &words24.0,
+            address,
+            precomputed_stride,
+            stage::is_carried_bytes(&carried),
+        );
+    } else {
+        mirror_slot(heap, index, handle, host::By::Write);
     }
 }
 
@@ -4017,33 +4125,31 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         // SAFETY: `r0 == 1` and `dp[1] == 1`.
-        let (words24, address) = unsafe { load_placed_buffer_srv_words(rp, dp) };
-        let [i, generation] = words_for_placed_buffer_srv_aligned(&words24, address);
+        let (lanes, address) = unsafe { load_placed_buffer_srv_lanes(rp, dp) };
+        let h = shape_hash_u64s(false, &lanes);
+        let [i, generation] = if address >> PLACED_ADDRESS_BITS == 0
+            && let Some(n) = hot_shape_lookup_u64s(h, false, &lanes)
+        {
+            #[cfg(feature = "diagnostics")]
+            {
+                SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            placed_words(n, address)
+        } else {
+            let words24 = AlignedShapeWords::from_u64s(lanes);
+            words_for_placed_buffer_srv_miss(&words24, h, address)
+        };
+        let words24 = AlignedShapeWords::from_u64s(lanes);
         let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&words24.0, address, i, generation);
         if let Some((heap, index)) = shader_slot(handle) {
-            write_words(handle, i, generation, Some(carried));
-            if let Some(Some(host)) = heap.host.get() {
-                host.mirror_written_buffer_srv_fast(
-                    index,
-                    handle,
-                    i,
-                    generation,
-                    &words24.0,
-                    address,
-                    precomputed_stride,
-                    stage::is_carried_bytes(&carried),
-                );
-            } else {
-                mirror_slot(heap, index, handle, host::By::Write);
-            }
+            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &words24, address, carried, precomputed_stride);
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
         }
         return;
     }
-    // SAFETY: non-null pointers to title descriptions.
-    let (res, raw_desc) = unsafe { (resource.read_unaligned(), desc.read_unaligned()) };
-    create_placed_srv_texture(res, raw_desc, handle);
+    create_placed_srv_texture(resource, desc, handle);
 }
 
 /// The record of `view`, a view of a mip handle (`crate::mips`), written at
@@ -4264,6 +4370,9 @@ fn copy_run<'a>(
                     host.mirror_by_discard_known(base, dst, head, host::By::Write);
                 } else {
                     for i in 0..count {
+                        if i + 4 < count {
+                            host.prefetch_mirror_slot(base + i + 4);
+                        }
                         let handle = dst + u64::from(i) * step;
                         // Read matching 64-bit lanes (same store width as `[u64; 4]` above)
                         // so Zen 4 forwards cleanly without narrow-load stall.
@@ -4659,6 +4768,31 @@ mod null_view_tests {
             assert_eq!(hot_shape_lookup(h, &shape), Some(42));
             assert_eq!(hot_shape_lookup_aligned(h, !unordered, &words), None);
         }
+        // Verify scalarized `load_placed_buffer_srv_lanes` + `shape_hash_u64s` + `hot_shape_lookup_u64s`.
+        let mut buf_res = res;
+        buf_res[0] = 1;
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&rest);
+        desc[1] = 1;
+        desc[10] = 0xDEAD_BEEF;
+        desc[11] = 0x0000_0001;
+        // SAFETY: `buf_res` has 14 `u32`s (`buf_res[0] == 1`) and `desc` has 16 (`desc[1] == 1`).
+        let (lanes, addr) = unsafe { load_placed_buffer_srv_lanes(buf_res.as_ptr(), desc.as_ptr()) };
+        assert_eq!(addr, 0x0000_0001_DEAD_BEEF);
+        let expected = AlignedShapeWords::from_u64s(lanes);
+        let mut norm_res = buf_res;
+        norm_res[1] = 0;
+        norm_res[13] = 0;
+        let mut norm_rest = rest;
+        norm_rest[1] = 1;
+        norm_rest[3] = 0;
+        norm_rest[9] = 0;
+        assert_eq!(expected.0, AlignedShapeWords::from_parts(&norm_res, &norm_rest).0);
+        let bh = shape_hash(&(false, norm_res, norm_rest));
+        assert_eq!(shape_hash_u64s(false, &lanes), bh);
+        hot_shape_put(bh, &(false, norm_res, norm_rest), 77);
+        assert_eq!(hot_shape_lookup_u64s(bh, false, &lanes), Some(77));
+        assert_eq!(hot_shape_lookup_u64s(bh, true, &lanes), None);
     }
 
     #[test]
