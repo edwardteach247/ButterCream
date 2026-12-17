@@ -7483,8 +7483,18 @@ impl Counted {
     }
 
     /// The list is reset: it is in use.
+    #[inline]
     fn used(&self) {
-        if self.fresh.swap(false, Ordering::Relaxed) {
+        if self.fresh.load(Ordering::Relaxed) && self.fresh.swap(false, Ordering::Relaxed) {
+            LISTS[3].fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Lock-free variant for a uniquely owned `HostList` (`release_owned_with_id`),
+    /// avoiding a `LOCK XCHG` on the tail cache line on every recycled list.
+    #[inline]
+    fn used_owned(&mut self) {
+        if std::mem::replace(self.fresh.get_mut(), false) {
             LISTS[3].fetch_sub(1, Ordering::Relaxed);
         }
     }
@@ -8474,7 +8484,7 @@ struct Deferred {
     /// GPU-owned copies acquired while replaying submission-time buffer rebinds
     /// (`W9A-6` / `02-larpcity #6873`), kept distinct from recording holds so
     /// re-executed closed lists drop previous replay holds cleanly.
-    refresh_holds: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    refresh_holds: GenIndexMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     /// Indexed descriptor heaps and the swap generation this recording observed.
     buffer_reads: Vec<crate::descriptor::host::BufferRead>,
     /// Index in `copies` where submission-time rebind refreshes begin.
@@ -8610,6 +8620,7 @@ pub(crate) struct DeferredReap {
     chunks: Vec<(Chunk, u64)>,
     dynamic: Vec<(usize, u32, u32)>,
     live_serials: Vec<u64>,
+    buffer_reads: Vec<crate::descriptor::host::BufferRead>,
 }
 
 impl DeferredReap {
@@ -8670,6 +8681,9 @@ impl DeferredReap {
         if !self.chunks.is_empty() {
             give_chunks(std::mem::take(&mut self.chunks));
         }
+        if !self.buffer_reads.is_empty() {
+            crate::descriptor::host::BufferRead::drop_batch(&mut self.buffer_reads);
+        }
         if !self.leases.is_empty() {
             crate::allocators::drop_leases_batch(std::mem::take(&mut self.leases));
         }
@@ -8684,13 +8698,18 @@ impl DeferredReap {
     }
 }
 
+/// Number of live `HostList`s whose `Deferred::rebound_from` is `Some(_)`,
+/// updated strictly on `None <-> Some` transitions so `Host::submit` can skip
+/// scanning `runs` for `refresh_rebound` whenever no rebinds/swaps are active.
+static REBOUND_LISTS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Deferred {
     /// What dropping it and taking a new one did, keeping the containers'
     /// capacity ([`Reuse`]): the counts of [`Drop`] first, then each field
     /// in the order of its declaration, the order they were dropped in.
     /// Appends release-only COM resources and last-ref `Arc`s into `reap` so
     /// the caller can offload them outside `self.deferred()` via `reap_now`.
-    fn clear(&mut self, reap: &mut DeferredReap) {
+    fn clear(&mut self, reap: &mut DeferredReap, has_direct_held: bool, has_fills_writes: bool) {
         let Deferred {
             copies,
             uploads,
@@ -8750,7 +8769,9 @@ impl Deferred {
         kept_ids.reuse();
         if !copies_held.is_empty() {
             for (_, shadow) in copies_held.drain() {
-                shadow.note_unheld();
+                if has_direct_held {
+                    shadow.note_unheld();
+                }
                 if std::sync::Arc::strong_count(&shadow) == 1 {
                     reap.shadows.push(shadow);
                 }
@@ -8759,16 +8780,25 @@ impl Deferred {
         }
         if !refresh_holds.is_empty() {
             for (_, shadow) in refresh_holds.drain() {
-                shadow.note_unheld();
+                if has_direct_held {
+                    shadow.note_unheld();
+                }
                 if std::sync::Arc::strong_count(&shadow) == 1 {
                     reap.shadows.push(shadow);
                 }
             }
             refresh_holds.reuse();
         }
-        buffer_reads.reuse();
-        *rebound_from = None;
-        fills_own.clear();
+        if !buffer_reads.is_empty() {
+            reap.buffer_reads.extend(buffer_reads.drain(..));
+            buffer_reads.reuse();
+        }
+        if rebound_from.take().is_some() {
+            REBOUND_LISTS_ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+        if has_fills_writes {
+            fills_own.clear();
+        }
         if *heap_pass_unsubmitted {
             *heap_pass_unsubmitted = false;
             crate::shadow::note_heap_pass_submitted();
@@ -9133,6 +9163,7 @@ impl<K: std::hash::Hash + Eq + Copy + Default, V: Copy + Default> GenMap<K, V> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remove(&mut self, key: &K) -> bool {
         if self.len == 0 {
             return false;
@@ -9365,8 +9396,11 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        for shadow in self.copies_held.values() {
+        for shadow in self.copies_held.values().chain(self.refresh_holds.values()) {
             shadow.note_unheld();
+        }
+        if self.rebound_from.take().is_some() {
+            REBOUND_LISTS_ACTIVE.fetch_sub(1, Ordering::Release);
         }
         if self.heap_pass_unsubmitted {
             self.heap_pass_unsubmitted = false;
@@ -21326,8 +21360,13 @@ impl Host {
                 || self.settle_guard(&mut submitted_guard, WHY_REBIND),
                 || crate::descriptor::rebind_pending(&mut fresh),
             );
-            for list in runs {
-                list.refresh_rebound(&mut fresh);
+            if !fresh.is_empty()
+                || crate::descriptor::host::has_active_rebinds()
+                || REBOUND_LISTS_ACTIVE.load(Ordering::Acquire) != 0
+            {
+                for list in runs {
+                    list.refresh_rebound(&mut fresh);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::host::drawstat::flush();
@@ -22994,7 +23033,7 @@ impl HostList {
     }
 
     pub(crate) fn release_owned_with_id(&mut self, new_id: u64, reap: &mut DeferredReap) {
-        self._alive.used();
+        self._alive.used_owned();
         *self.id.get_mut() = new_id;
         {
             // O(1) generation bump invalidates all 3 `*_lately` caches without
@@ -23016,8 +23055,10 @@ impl HostList {
                     *read.get_mut() = 0;
                 }
             }
+            let has_direct_held = std::mem::replace(self.has_direct_held.get_mut(), false);
+            let has_fills_writes = std::mem::replace(self.has_fills_writes.get_mut(), false);
             if std::mem::replace(self.has_deferred_any.get_mut(), false) {
-                self.deferred.get_mut().clear(reap);
+                self.deferred.get_mut().clear(reap, has_direct_held, has_fills_writes);
             }
             *self.has_heap_pass_unsubmitted.get_mut() = false;
             *self.has_rt_built.get_mut() = false;
@@ -23354,8 +23395,10 @@ impl HostList {
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
             if self.has_deferred_any.swap(false, Ordering::Relaxed) {
+                let has_direct_held = self.has_direct_held.load(Ordering::Relaxed);
+                let has_fills_writes = self.has_fills_writes.load(Ordering::Relaxed);
                 let mut deferred = self.deferred_ro();
-                deferred.clear(reap);
+                deferred.clear(reap, has_direct_held, has_fills_writes);
             }
             self.has_heap_pass_unsubmitted.store(false, Ordering::Relaxed);
             self.has_rt_built.store(false, Ordering::Relaxed);
@@ -26592,18 +26635,15 @@ impl HostList {
                 return false;
             }
             let first = if replay {
-                match deferred.refresh_holds.entry(copy) {
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        shadow.note_held();
-                        self.has_copies_held.store(true, Ordering::Relaxed);
-                        if shadow.has_direct() {
-                            self.has_direct_held.store(true, Ordering::Relaxed);
-                        }
-                        v.insert(shadow.clone());
-                        true
+                let (_, first) = deferred.refresh_holds.get_or_insert_with(copy, || {
+                    shadow.note_held();
+                    self.has_copies_held.store(true, Ordering::Relaxed);
+                    if shadow.has_direct() {
+                        self.has_direct_held.store(true, Ordering::Relaxed);
                     }
-                    std::collections::hash_map::Entry::Occupied(_) => false,
-                }
+                    shadow.clone()
+                });
+                first
             } else {
                 let (_, first) = deferred.copies_held.get_or_insert_with(copy, || {
                     shadow.note_held();
@@ -26658,16 +26698,17 @@ impl HostList {
     /// Enqueue submission-time rebind refreshes before cross-queue planning
     /// and write-watch asking (`W9A-6` / `02-larpcity #6873`).
     fn refresh_rebound(&self, fresh: &mut crate::descriptor::host::Refreshes) {
-        if fresh.is_empty()
-            && !self.has_buffer_reads.load(Ordering::Relaxed)
-            && !self.has_rebound.load(Ordering::Relaxed)
-        {
+        let had_rebound = self.has_rebound.load(Ordering::Relaxed);
+        let check_reads = self.has_buffer_reads.load(Ordering::Relaxed)
+            && crate::descriptor::host::has_active_rebinds();
+        if fresh.is_empty() && !had_rebound && !check_reads {
             return;
         }
         {
             let mut deferred = self.deferred();
             let Deferred { copies, refreshed, buffer_reads, rebound_from, refresh_holds, .. } = &mut *deferred;
             if let Some(from) = rebound_from.take() {
+                REBOUND_LISTS_ACTIVE.fetch_sub(1, Ordering::Release);
                 for (_, shadow) in refresh_holds.drain() {
                     shadow.note_unheld();
                 }
@@ -26677,11 +26718,14 @@ impl HostList {
                     }
                 }
             }
-            for read in buffer_reads {
-                read.refreshes(fresh);
+            if check_reads {
+                for read in buffer_reads {
+                    read.refreshes(fresh);
+                }
             }
             if !fresh.is_empty() {
                 *rebound_from = Some(copies.len());
+                REBOUND_LISTS_ACTIVE.fetch_add(1, Ordering::Relaxed);
                 self.has_rebound.store(true, Ordering::Relaxed);
             } else {
                 self.has_rebound.store(false, Ordering::Relaxed);

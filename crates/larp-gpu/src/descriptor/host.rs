@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -47,10 +47,31 @@ const fn made_stripe(index: u32) -> usize {
 #[repr(align(64))]
 struct CacheAlignedU64(AtomicU64);
 
+const READER_SHARDS: usize = 16;
+const SLOW_READ_SHARD: u8 = u8::MAX;
 const FAST_CLOSED: u64 = 1 << 63;
 const FAST_GEN_SHIFT: u32 = 32;
 const FAST_GEN_MASK: u64 = (1 << 31) - 1;
 const FAST_COUNT_MASK: u64 = (1 << 32) - 1;
+
+static NEXT_READER_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn reader_shard() -> usize {
+    thread_local! {
+        static SHARD: usize = NEXT_READER_SHARD.fetch_add(1, Relaxed) & (READER_SHARDS - 1);
+    }
+    SHARD.with(|&s| s)
+}
+
+/// Read-mostly flags isolated on their own cache line so `BufferUsers::publish`
+/// and `BufferRead::refreshes` never false-share with `fast_shards` or `state`.
+#[repr(align(64))]
+struct BufferUsersFlags {
+    has_pending: AtomicBool,
+    live_swaps: AtomicBool,
+    swap_gen: AtomicU64,
+}
 
 #[repr(align(64))]
 struct KeptStripe(Mutex<()>);
@@ -120,6 +141,17 @@ fn record_refused_cold(
 // A hint only. The pending map is published and drained under its mutex.
 // Clear before draining so a concurrent enqueue always gets another turn.
 static HAS_PENDING_REBINDS: AtomicBool = AtomicBool::new(false);
+// Count of `BufferUsers` instances currently holding at least one live swap,
+// maintained strictly under each instance's `state` mutex (and on `Drop`).
+static LIVE_SWAP_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+/// Fast-path check for `Host::submit`: `false` when no pending descriptor
+/// rebind and no heap swap is active anywhere, so submissions with empty
+/// `fresh` and zero previously rebound lists skip `refresh_rebound` entirely.
+#[inline(always)]
+pub(crate) fn has_active_rebinds() -> bool {
+    HAS_PENDING_REBINDS.load(Relaxed) || LIVE_SWAP_HEAPS.load(Acquire) != 0
+}
 
 /// Settle before taking any heap or stripe lock (`W9A-6` / `02-larpcity #6873`).
 /// Empty submissions leave the request for the next batch, which can refresh new copies.
@@ -155,16 +187,20 @@ pub(crate) type Refreshes<T = Shadow> = Vec<(Arc<T>, u64, u64)>;
 struct Access<T> {
     lists: usize,
     replacing: bool,
+    had_swaps: bool,
     readers: BTreeMap<u64, usize>,
     swaps: BTreeMap<u32, Swap<T>>,
 }
 
 struct BufferUsers<T = Shadow> {
-    /// Lock-free reader tracking when no replacement or swap is active:
-    /// bit 63 = `FAST_CLOSED`, bits 62..32 = fast generation, bits 31..0 = active
-    /// fast reader count. Only a holder of `state` sets/clears `FAST_CLOSED` or
-    /// changes the generation (only when `FAST_CLOSED` and count == 0).
-    fast_readers: CacheAlignedU64,
+    /// Cache-line-sharded lock-free reader tracking when no replacement or swap
+    /// is active (spreads recording threads across distinct 64-byte lines).
+    /// Per shard: bit 63 = `FAST_CLOSED`, bits 62..32 = fast generation,
+    /// bits 31..0 = active fast reader count. Only a holder of `state`
+    /// sets/clears `FAST_CLOSED` or changes the generation (only when
+    /// `FAST_CLOSED` and count == 0); readers never mutate a closed shard.
+    fast_shards: [CacheAlignedU64; READER_SHARDS],
+    flags: BufferUsersFlags,
     /// Keeps the host heap's shared `KeptSlots` alive alongside every `BufferRead`
     /// so `HostHeap::hold_buffers` avoids a per-list `Box<Arc<KeptSlots>>` heap
     /// allocation and `Deferred::held` entry.
@@ -172,11 +208,16 @@ struct BufferUsers<T = Shadow> {
     state: Mutex<Access<T>>,
     ready: Condvar,
     pending_rebinds: Mutex<BTreeMap<u32, Pending>>,
-    has_pending: AtomicBool,
-    swap_gen: AtomicU64,
-    live_swaps: AtomicBool,
     #[cfg(test)]
     write_state_locks: AtomicU64,
+}
+
+impl<T> Drop for BufferUsers<T> {
+    fn drop(&mut self) {
+        if self.state.get_mut().unwrap_or_else(|e| e.into_inner()).had_swaps {
+            LIVE_SWAP_HEAPS.fetch_sub(1, Release);
+        }
+    }
 }
 
 impl<T> Default for BufferUsers<T> {
@@ -189,7 +230,7 @@ impl<T> Default for BufferUsers<T> {
 pub(crate) struct BufferRead<T = Shadow> {
     users: Arc<BufferUsers<T>>,
     generation: u64,
-    fast: bool,
+    shard: u8,
 }
 
 struct Replacement<'a, T>(&'a BufferUsers<T>);
@@ -202,38 +243,91 @@ enum Selection<'a, T> {
 impl<T> BufferUsers<T> {
     fn new(kept: Option<Arc<KeptSlots>>) -> Self {
         Self {
-            fast_readers: CacheAlignedU64(AtomicU64::new(0)),
+            fast_shards: [const { CacheAlignedU64(AtomicU64::new(0)) }; READER_SHARDS],
+            flags: BufferUsersFlags {
+                has_pending: AtomicBool::new(false),
+                live_swaps: AtomicBool::new(false),
+                swap_gen: AtomicU64::new(0),
+            },
             _kept: kept,
             state: Mutex::new(Access {
                 lists: 0,
                 replacing: false,
+                had_swaps: false,
                 readers: BTreeMap::new(),
                 swaps: BTreeMap::new(),
             }),
             ready: Condvar::new(),
             pending_rebinds: Mutex::default(),
-            has_pending: AtomicBool::new(false),
-            swap_gen: AtomicU64::new(0),
-            live_swaps: AtomicBool::new(false),
             #[cfg(test)]
             write_state_locks: AtomicU64::new(0),
         }
     }
 
+    #[inline]
+    fn fast_reader_count(&self) -> usize {
+        let mut sum = 0usize;
+        for shard in &self.fast_shards {
+            sum += (shard.0.load(Acquire) & FAST_COUNT_MASK) as usize;
+        }
+        sum
+    }
+
+    fn peek_fast_shards(&self) -> (usize, bool) {
+        let mut sum = 0usize;
+        let mut any_open = false;
+        for shard in &self.fast_shards {
+            let w = shard.0.load(Acquire);
+            sum += (w & FAST_COUNT_MASK) as usize;
+            any_open |= (w & FAST_CLOSED) == 0;
+        }
+        (sum, any_open)
+    }
+
+    fn close_fast_shards(&self) -> (usize, u32) {
+        let mut sum = 0usize;
+        let mut closed_mask = 0u32;
+        for (i, shard) in self.fast_shards.iter().enumerate() {
+            let prev = shard.0.fetch_or(FAST_CLOSED, AcqRel);
+            sum += (prev & FAST_COUNT_MASK) as usize;
+            if (prev & FAST_CLOSED) == 0 {
+                closed_mask |= 1u32 << i;
+            }
+        }
+        (sum, closed_mask)
+    }
+
     #[cfg(test)]
     fn active_lists(&self) -> usize {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.lists + (self.fast_readers.0.load(Acquire) & FAST_COUNT_MASK) as usize
+        state.lists + self.fast_reader_count()
+    }
+
+    #[cfg(test)]
+    fn fast_all_open(&self) -> bool {
+        self.fast_shards.iter().all(|s| (s.0.load(Acquire) & FAST_CLOSED) == 0)
+    }
+
+    #[cfg(test)]
+    fn fast_all_closed(&self) -> bool {
+        self.fast_shards.iter().all(|s| (s.0.load(Acquire) & FAST_CLOSED) != 0)
+    }
+
+    #[cfg(test)]
+    fn fast_gen(&self) -> u64 {
+        (self.fast_shards[0].0.load(Acquire) >> FAST_GEN_SHIFT) & FAST_GEN_MASK
     }
 
     #[inline]
     fn read(self: &Arc<Self>) -> BufferRead<T> {
-        let mut w = self.fast_readers.0.load(Acquire);
+        let shard_idx = reader_shard();
+        let shard = &self.fast_shards[shard_idx].0;
+        let mut w = shard.load(Acquire);
         while (w & FAST_CLOSED) == 0 && (w & FAST_COUNT_MASK) < FAST_COUNT_MASK {
-            match self.fast_readers.0.compare_exchange_weak(w, w + 1, AcqRel, Acquire) {
+            match shard.compare_exchange_weak(w, w + 1, AcqRel, Acquire) {
                 Ok(_) => {
                     let generation = (w >> FAST_GEN_SHIFT) & FAST_GEN_MASK;
-                    return BufferRead { users: self.clone(), generation, fast: true };
+                    return BufferRead { users: self.clone(), generation, shard: shard_idx as u8 };
                 }
                 Err(actual) => w = actual,
             }
@@ -246,10 +340,10 @@ impl<T> BufferUsers<T> {
     fn read_slow(self: &Arc<Self>) -> BufferRead<T> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.ready.wait_while(state, |s| s.replacing).unwrap_or_else(|e| e.into_inner());
-        let generation = self.swap_gen.load(Relaxed);
+        let generation = self.flags.swap_gen.load(Relaxed);
         *state.readers.entry(generation).or_default() += 1;
         state.lists += 1;
-        BufferRead { users: self.clone(), generation, fast: false }
+        BufferRead { users: self.clone(), generation, shard: SLOW_READ_SHARD }
     }
 
     #[inline]
@@ -269,19 +363,26 @@ impl<T> BufferUsers<T> {
     #[cold]
     #[inline(never)]
     fn try_replace(&self, own_reads: usize) -> Option<Replacement<'_, T>> {
+        // Lock-free reject while another list is already reading the heap.
+        if self.fast_reader_count() > own_reads {
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.replacing {
             return None;
         }
-        let peek = self.fast_readers.0.load(Acquire);
-        if state.lists + (peek & FAST_COUNT_MASK) as usize != own_reads {
+        let (peek_count, any_open) = self.peek_fast_shards();
+        if state.lists + peek_count != own_reads {
             return None;
         }
-        let was_closed = (peek & FAST_CLOSED) != 0;
-        let prev = if was_closed { peek } else { self.fast_readers.0.fetch_or(FAST_CLOSED, AcqRel) };
-        if state.lists + (prev & FAST_COUNT_MASK) as usize != own_reads {
-            if !was_closed {
-                self.maybe_reopen_fast(&state, self.fast_readers.0.load(Acquire));
+        let (total_count, closed_mask) = if any_open {
+            self.close_fast_shards()
+        } else {
+            (peek_count, 0)
+        };
+        if state.lists + total_count != own_reads {
+            if closed_mask != 0 {
+                self.maybe_reopen_fast(&state);
             }
             return None;
         }
@@ -296,7 +397,7 @@ impl<T> BufferUsers<T> {
         if queued.insert(index, pending).is_some() {
             return;
         }
-        self.has_pending.store(true, Release);
+        self.flags.has_pending.store(true, Release);
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::REBIND_QUEUED, 1);
         flag.store(true, Release);
@@ -304,7 +405,7 @@ impl<T> BufferUsers<T> {
 
     #[inline]
     fn has_pending_rebinds(&self) -> bool {
-        self.has_pending.load(Acquire)
+        self.flags.has_pending.load(Acquire)
     }
 
     fn pick(
@@ -326,12 +427,12 @@ impl<T> BufferUsers<T> {
     }
 
     fn pending(&self) -> BTreeMap<u32, Pending> {
-        if !self.has_pending.load(Acquire) {
+        if !self.flags.has_pending.load(Acquire) {
             return BTreeMap::new();
         }
         let pending = {
             let mut queued = self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner());
-            self.has_pending.store(false, Release);
+            self.flags.has_pending.store(false, Release);
             std::mem::take(&mut *queued)
         };
         #[cfg(feature = "diagnostics")]
@@ -341,41 +442,58 @@ impl<T> BufferUsers<T> {
 
     #[inline]
     fn has_swaps(&self) -> bool {
-        self.live_swaps.load(Acquire)
+        self.flags.live_swaps.load(Acquire)
     }
 
-    fn note_swaps(&self, state: &Access<T>) {
-        self.live_swaps.store(!state.swaps.is_empty(), Release);
+    fn note_swaps(&self, state: &mut Access<T>) {
+        let now = !state.swaps.is_empty();
+        self.flags.live_swaps.store(now, Release);
+        if now != state.had_swaps {
+            state.had_swaps = now;
+            if now {
+                LIVE_SWAP_HEAPS.fetch_add(1, Release);
+            } else {
+                LIVE_SWAP_HEAPS.fetch_sub(1, Release);
+            }
+        }
     }
 
-    fn prune_swaps(&self, state: &mut Access<T>, fast_word: u64) {
+    fn prune_swaps(&self, state: &mut Access<T>) {
         if state.swaps.is_empty() {
             return;
         }
-        let fast_oldest = if (fast_word & FAST_COUNT_MASK) != 0 {
-            (fast_word >> FAST_GEN_SHIFT) & FAST_GEN_MASK
-        } else {
-            u64::MAX
-        };
+        let mut fast_oldest = u64::MAX;
+        for shard in &self.fast_shards {
+            let w = shard.0.load(Acquire);
+            if (w & FAST_COUNT_MASK) != 0 {
+                fast_oldest = fast_oldest.min((w >> FAST_GEN_SHIFT) & FAST_GEN_MASK);
+            }
+        }
         let oldest = state.readers.keys().next().copied().unwrap_or(u64::MAX).min(fast_oldest);
         state.swaps.retain(|_, swap| swap.generation > oldest);
         self.note_swaps(state);
     }
 
-    fn maybe_reopen_fast(&self, state: &Access<T>, fast_word: u64) {
-        if (fast_word & FAST_CLOSED) == 0 || state.replacing || !state.swaps.is_empty() {
+    fn maybe_reopen_fast(&self, state: &Access<T>) {
+        if state.replacing || !state.swaps.is_empty() {
             return;
         }
-        let cur_gen = self.swap_gen.load(Relaxed);
+        let cur_gen = self.flags.swap_gen.load(Relaxed);
         if cur_gen > FAST_GEN_MASK {
             return;
         }
-        if (fast_word & FAST_COUNT_MASK) == 0 {
-            // `FAST_CLOSED` is set and we hold `state`, so no fast reader can
-            // enter and none is active to leave.
-            self.fast_readers.0.store(cur_gen << FAST_GEN_SHIFT, Release);
-        } else if ((fast_word >> FAST_GEN_SHIFT) & FAST_GEN_MASK) == cur_gen {
-            self.fast_readers.0.fetch_and(!FAST_CLOSED, Release);
+        for shard in &self.fast_shards {
+            let w = shard.0.load(Acquire);
+            if (w & FAST_CLOSED) == 0 {
+                continue;
+            }
+            if (w & FAST_COUNT_MASK) == 0 {
+                // `FAST_CLOSED` is set and we hold `state`; readers never mutate a
+                // closed shard, and count == 0 means no fast reader can leave it.
+                shard.0.store(cur_gen << FAST_GEN_SHIFT, Release);
+            } else if ((w >> FAST_GEN_SHIFT) & FAST_GEN_MASK) == cur_gen {
+                shard.0.fetch_and(!FAST_CLOSED, Release);
+            }
         }
     }
 
@@ -383,9 +501,8 @@ impl<T> BufferUsers<T> {
     #[inline(never)]
     fn on_fast_drained(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let w = self.fast_readers.0.load(Acquire);
-        self.prune_swaps(&mut state, w);
-        self.maybe_reopen_fast(&state, w);
+        self.prune_swaps(&mut state);
+        self.maybe_reopen_fast(&state);
     }
 
     #[cold]
@@ -397,9 +514,8 @@ impl<T> BufferUsers<T> {
             *count -= 1;
             if *count == 0 {
                 state.readers.remove(&generation);
-                let w = self.fast_readers.0.load(Acquire);
-                self.prune_swaps(&mut state, w);
-                self.maybe_reopen_fast(&state, w);
+                self.prune_swaps(&mut state);
+                self.maybe_reopen_fast(&state);
             }
         }
     }
@@ -416,13 +532,24 @@ impl<T> BufferUsers<T> {
         if !installed.refused.is_empty() {
             installed.refused.remove(&index);
         }
-        let old = match shown {
-            Some(shadow) => installed.shown.insert(index, shadow),
-            None if installed.shown.is_empty() => None,
-            None => installed.shown.remove(&index),
+        let had_old = match shown {
+            Some(shadow) => match installed.shown.entry(index) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if !Arc::ptr_eq(e.get(), &shadow) {
+                        let _ = e.insert(shadow);
+                    }
+                    true
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(shadow);
+                    false
+                }
+            },
+            None if installed.shown.is_empty() => false,
+            None => installed.shown.remove(&index).is_some(),
         };
         let Some(batch) = batch else {
-            if old.is_some() && self.has_swaps() {
+            if had_old && self.has_swaps() {
                 self.publish_clear_swap_cold(index);
             }
             return;
@@ -437,8 +564,8 @@ impl<T> BufferUsers<T> {
         #[cfg(test)]
         self.write_state_locks.fetch_add(1, Relaxed);
         state.swaps.remove(&index);
-        self.note_swaps(&state);
-        self.maybe_reopen_fast(&state, self.fast_readers.0.load(Acquire));
+        self.note_swaps(&mut state);
+        self.maybe_reopen_fast(&state);
     }
 
     #[cold]
@@ -451,9 +578,8 @@ impl<T> BufferUsers<T> {
         read: Option<(u64, u64)>,
     ) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = self.fast_readers.0.fetch_or(FAST_CLOSED, AcqRel);
-        let fast_count = (prev & FAST_COUNT_MASK) as usize;
-        let generation = self.swap_gen.fetch_add(1, Release) + 1;
+        let (fast_count, _) = self.close_fast_shards();
+        let generation = self.flags.swap_gen.fetch_add(1, Release) + 1;
         state.swaps.remove(&index);
         if let (Some(shadow), Some(read)) = (installed.shown.get(&index), read) {
             batch.push((shadow.clone(), read.0, read.1));
@@ -461,19 +587,74 @@ impl<T> BufferUsers<T> {
                 state.swaps.insert(index, Swap { generation, shadow: shadow.clone(), read });
             }
         }
-        self.note_swaps(&state);
-        self.maybe_reopen_fast(&state, self.fast_readers.0.load(Acquire));
+        self.note_swaps(&mut state);
+        self.maybe_reopen_fast(&state);
     }
 }
 
 impl<T> BufferRead<T> {
+    #[cfg(test)]
+    fn is_fast(&self) -> bool {
+        self.shard != SLOW_READ_SHARD
+    }
+
     /// Append the slots swapped after this recording sampled the heap.
     #[inline]
     pub(crate) fn refreshes(&self, out: &mut Refreshes<T>) {
-        if self.generation == self.users.swap_gen.load(Acquire) || !self.users.has_swaps() {
+        if self.generation == self.users.flags.swap_gen.load(Acquire) || !self.users.has_swaps() {
             return;
         }
         self.refreshes_slow(out);
+    }
+
+    /// Coalesces fast-path `BufferRead` drops from a recycled flight batch so
+    /// each `fast_shards[s]` takes at most one `fetch_sub` per batch instead of
+    /// one per `HostList`.
+    pub(crate) fn drop_batch(reads: &mut Vec<Self>) {
+        if reads.is_empty() {
+            return;
+        }
+        let mut primary: Option<Arc<BufferUsers<T>>> = None;
+        let mut primary_ptr: *const BufferUsers<T> = std::ptr::null();
+        let mut counts = [0u32; READER_SHARDS];
+        for read in reads.drain(..) {
+            if read.shard == SLOW_READ_SHARD {
+                drop(read);
+                continue;
+            }
+            let ptr = Arc::as_ptr(&read.users);
+            if primary_ptr.is_null() {
+                primary_ptr = ptr;
+            }
+            if ptr == primary_ptr {
+                let shard = read.shard as usize;
+                counts[shard] += 1;
+                let md = std::mem::ManuallyDrop::new(read);
+                // SAFETY: `md` will not run `Drop`, and `users` is its only field
+                // needing drop; we transfer ownership out once.
+                let users = unsafe { std::ptr::read(&md.users) };
+                if primary.is_none() {
+                    primary = Some(users);
+                }
+            } else {
+                drop(read);
+            }
+        }
+        if let Some(users) = primary {
+            let mut drained = false;
+            for (s, &count) in counts.iter().enumerate() {
+                if count == 0 {
+                    continue;
+                }
+                let prev = users.fast_shards[s].0.fetch_sub(u64::from(count), AcqRel);
+                if (prev & FAST_CLOSED) != 0 && (prev & FAST_COUNT_MASK) == u64::from(count) {
+                    drained = true;
+                }
+            }
+            if drained {
+                users.on_fast_drained();
+            }
+        }
     }
 
     #[cold]
@@ -492,7 +673,7 @@ impl<T> Drop for Replacement<'_, T> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         state.replacing = false;
-        self.0.maybe_reopen_fast(&state, self.0.fast_readers.0.load(Acquire));
+        self.0.maybe_reopen_fast(&state);
         self.0.ready.notify_all();
     }
 }
@@ -500,8 +681,8 @@ impl<T> Drop for Replacement<'_, T> {
 impl<T> Drop for BufferRead<T> {
     #[inline]
     fn drop(&mut self) {
-        if self.fast {
-            let prev = self.users.fast_readers.0.fetch_sub(1, AcqRel);
+        if self.shard != SLOW_READ_SHARD {
+            let prev = self.users.fast_shards[self.shard as usize].0.fetch_sub(1, AcqRel);
             if (prev & FAST_CLOSED) != 0 && (prev & FAST_COUNT_MASK) == 1 {
                 self.users.on_fast_drained();
             }
@@ -1077,6 +1258,11 @@ pub(crate) struct HostHeap {
     /// a non-zero live key (`!= 0 && != REMADE_AWAY && != BATCH_PENDING`), letting
     /// fast checks skip cold 8-byte `made[index]` L3 loads.
     made_ready: Box<[std::sync::atomic::AtomicU64]>,
+    /// Conservative 1-bit-per-slot bitmap (`128 KiB` for 1M slots) tracking
+    /// slots that may currently have an entry in `Installed::{shown,refused}`
+    /// under their `made_locks` stripe, letting `make_from_with` skip
+    /// `BufferUsers::publish` hash-map probes on texture and untouched null slots.
+    has_installed: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by `made_locks[index & 63]`)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -1804,6 +1990,9 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             made_ready: (0..(count as usize).div_ceil(64))
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            has_installed: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..phys_cap as usize)
@@ -3225,6 +3414,31 @@ impl HostHeap {
     }
 
     /// Lock-free read of `index`'s bit in `is_buffer` (updated under `made_locks`).
+    #[inline(always)]
+    fn has_installed_bit(&self, index: u32) -> bool {
+        let bit = 1u64 << (index & 63);
+        self.has_installed
+            .get((index as usize) >> 6)
+            .is_some_and(|w| w.load(Relaxed) & bit != 0)
+    }
+
+    #[inline(always)]
+    fn set_installed_bit(&self, index: u32, on: bool) {
+        let Some(w) = self.has_installed.get((index as usize) >> 6) else {
+            return;
+        };
+        let bit = 1u64 << (index & 63);
+        // Same-slot access is serialized by `made_locks[made_stripe(index)]`;
+        // atomic bitwise ops prevent tearing with sibling bits on other stripes.
+        if on {
+            if (w.load(Relaxed) & bit) == 0 {
+                w.fetch_or(bit, Relaxed);
+            }
+        } else if (w.load(Relaxed) & bit) != 0 {
+            w.fetch_and(!bit, Relaxed);
+        }
+    }
+
     fn is_buffer_bit(&self, index: u32) -> bool {
         let bit = 1u64 << (index & 63);
         self.is_buffer
@@ -4818,7 +5032,10 @@ impl HostHeap {
                     );
                     self.make_null(index);
                 }
-                self.buffer_users.publish(&mut installed, index, None, fresh, None);
+                if fresh.is_some() || self.has_installed_bit(index) {
+                    self.buffer_users.publish(&mut installed, index, None, fresh, None);
+                    self.set_installed_bit(index, false);
+                }
                 self.note_buffer(index, None, mark_changed);
                 if was_reg_tex {
                     if let Some(w) = self.is_registry_tex.get(reg_word) {
@@ -5136,11 +5353,15 @@ impl HostHeap {
             if let Some(out) = pick {
                 out.shadow = shown.clone();
             }
-            let read = drain_watch.and_then(|watch| {
-                let shadow = shown.as_ref()?;
-                watch.checked_read(|address| crate::shadow::logical_offset(shadow.span(), address))
-            });
-            self.buffer_users.publish(&mut installed, index, shown, fresh, read);
+            let want_installed = shown.is_some() || refused.is_some();
+            let was_installed = self.has_installed_bit(index);
+            if shown.is_some() || fresh.is_some() || was_installed {
+                let read = drain_watch.and_then(|watch| {
+                    let shadow = shown.as_ref()?;
+                    watch.checked_read(|address| crate::shadow::logical_offset(shadow.span(), address))
+                });
+                self.buffer_users.publish(&mut installed, index, shown, fresh, read);
+            }
             if let Some(copy) = refused {
                 record_refused_cold(
                     &mut installed,
@@ -5150,6 +5371,9 @@ impl HostHeap {
                     #[cfg(feature = "diagnostics")]
                     pending_rebind,
                 );
+            }
+            if want_installed != was_installed {
+                self.set_installed_bit(index, want_installed);
             }
         }
         need_view.then_some(view)
@@ -8868,17 +9092,17 @@ mod tests {
         let a = Arc::new(10u32);
         let b = Arc::new(20u32);
 
-        // Uncontended reads/drops stay entirely on the lock-free fast path.
+        // Uncontended reads/drops stay entirely on the lock-free sharded fast path.
         let r1 = users.read();
         let r2 = users.read();
-        assert!(r1.fast && r2.fast);
+        assert!(r1.is_fast() && r2.is_fast());
         assert_eq!(r1.generation, 0);
         assert_eq!(users.state.lock().unwrap().lists, 0);
         assert_eq!(users.active_lists(), 2);
 
         // Replacing fails while two readers exist without closing the fast path.
         assert!(users.try_replace(1).is_none());
-        assert_eq!(users.fast_readers.0.load(Acquire) & FAST_CLOSED, 0);
+        assert!(users.fast_all_open());
 
         // Unchanged select forwards `wanted` without cloning `installed`.
         match users.select(Some(&a), Some(a.clone())) {
@@ -8889,12 +9113,12 @@ mod tests {
         // Publishing a swap closes the fast path, keeping `r1`/`r2` on gen 0.
         let mut batch = Vec::new();
         users.publish(&mut installed, 3, Some(b.clone()), Some(&mut batch), Some((0x2000, 16)));
-        assert_ne!(users.fast_readers.0.load(Acquire) & FAST_CLOSED, 0);
+        assert!(users.fast_all_closed());
         assert!(users.has_swaps());
 
         // New readers while closed take the slow path at gen 1.
         let r3 = users.read();
-        assert!(!r3.fast);
+        assert!(!r3.is_fast());
         assert_eq!(r3.generation, 1);
 
         // Dropping gen-0 fast readers prunes the swap and reopens fast reads at gen 1.
@@ -8902,16 +9126,40 @@ mod tests {
         assert!(users.has_swaps());
         drop(r2);
         assert!(!users.has_swaps());
-        let w = users.fast_readers.0.load(Acquire);
-        assert_eq!(w & FAST_CLOSED, 0);
-        assert_eq!((w >> FAST_GEN_SHIFT) & FAST_GEN_MASK, 1);
+        assert!(users.fast_all_open());
+        assert_eq!(users.fast_gen(), 1);
 
         let r4 = users.read();
-        assert!(r4.fast);
+        assert!(r4.is_fast());
         assert_eq!(r4.generation, 1);
         drop(r3);
         drop(r4);
         assert_eq!(users.active_lists(), 0);
+    }
+
+    #[test]
+    fn buffer_users_drop_batch_coalesces_cross_thread_shards_and_drains() {
+        let users = Arc::new(BufferUsers::<u32>::default());
+        let mut installed = Installed::default();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let u = Arc::clone(&users);
+                std::thread::spawn(move || (0..8).map(|_| u.read()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut reads: Vec<BufferRead<u32>> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        assert_eq!(users.active_lists(), 32);
+        let mut batch = Vec::new();
+        users.publish(&mut installed, 1, Some(Arc::new(7u32)), Some(&mut batch), Some((0x1000, 16)));
+        assert!(users.has_swaps());
+        let slow = users.read();
+        assert!(!slow.is_fast());
+        reads.push(slow);
+        BufferRead::drop_batch(&mut reads);
+        assert!(reads.is_empty());
+        assert_eq!(users.active_lists(), 0);
+        assert!(!users.has_swaps());
+        assert!(users.fast_all_open());
     }
 
     #[test]
