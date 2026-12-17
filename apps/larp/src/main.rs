@@ -59,7 +59,6 @@ mod poolfix;
 mod poolfull;
 mod precompile;
 mod rr_reflections;
-mod prompt_switch;
 mod rage_opt;
 mod ramhooks;
 mod run;

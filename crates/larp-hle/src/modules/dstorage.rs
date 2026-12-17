@@ -950,6 +950,22 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Caps the default DirectStorage worker count to 4 on discrete `2048..=8704 MiB`
+/// (`<= 8.5 GiB`) GPUs (`!is_uma`) to curb concurrent staging/VRAM spikes without
+/// throttling UMA APUs or `> 8.5 GiB` cards (`26-mandy`, V4-B1).
+///
+/// Post-merge note: `larp_gpu` does not yet export `is_uma` (`host::is_uma_if_ready`
+/// is `pub(crate)`, and `cardmem::uma_mode()` is gated on `!has_explicit_budget()`
+/// and `LARP_UMA_MODE`). Once `C9-2` exports `is_uma` / `storage_threads_for_vram`,
+/// wire `default_workers` in `scheduler()` directly through this cap (or `C9-2`).
+pub fn cap_workers_for_discrete_vram(n: usize, vram_mib: u64, is_uma: bool) -> usize {
+    if !is_uma && (2048..=8704).contains(&vram_mib) {
+        n.min(4)
+    } else {
+        n
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -4001,5 +4017,20 @@ mod queue_tests {
         assert_eq!(read_overlapped_chunk(file.as_raw_handle(), &mut eof, payload.len() as u64).unwrap(), 0);
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cap_workers_for_discrete_vram_caps_only_discrete_2048_to_8704_mib() {
+        for vram_mib in [0, 512, 1024, 2047, 8705, 10_240, 12_288, 24_576] {
+            assert_eq!(cap_workers_for_discrete_vram(8, vram_mib, false), 8, "discrete {vram_mib}");
+        }
+        for vram_mib in [2048, 4096, 6144, 8192, 8704] {
+            assert_eq!(cap_workers_for_discrete_vram(8, vram_mib, false), 4, "discrete {vram_mib}");
+            assert_eq!(cap_workers_for_discrete_vram(6, vram_mib, false), 4, "discrete {vram_mib}");
+            assert_eq!(cap_workers_for_discrete_vram(4, vram_mib, false), 4, "discrete {vram_mib}");
+            assert_eq!(cap_workers_for_discrete_vram(3, vram_mib, false), 3, "discrete {vram_mib}");
+            assert_eq!(cap_workers_for_discrete_vram(2, vram_mib, false), 2, "discrete {vram_mib}");
+            assert_eq!(cap_workers_for_discrete_vram(8, vram_mib, true), 8, "uma {vram_mib}");
+        }
     }
 }
