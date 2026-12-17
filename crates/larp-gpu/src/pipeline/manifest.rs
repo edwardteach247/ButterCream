@@ -410,8 +410,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CAPTURE_FULLRES",
     "LARP_PRESENT_VSYNC",
     "LARP_VSYNC",
-    "LARP_COPY_SAME",
-    "LARP_CUTSCENE_GATE",
     "LARP_JOBPOOL_SCALE",
     "LARP_VEH_FREELIST_GUARD",
     "LARP_VEH_REALLOC_FREE",
@@ -421,11 +419,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MAIN_PRIO",
     "LARP_DS_PARITY",
     "LARP_XMA_RING_BOUNDS",
-    "LARP_PSO_IDLE_HYDRATE",
-    "LARP_NATIVE_VRS",
-    "LARP_CSM_CACHE_FAR",
-    "LARP_CSM_CASCADES",
-    "LARP_GI_FAST",
     "LARP_STORE_FLAGS_CACHE",
     "LARP_BUG_BUNDLE",
     "LARP_W4_STAND_IDLE",
@@ -494,7 +487,6 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_DATA_",
     "LARP_HDR_",
     "LARP_FSR_REACTIVE_",
-    "LARP_FRAME_WARP",
     "LARP_RT_OMM_",
 ];
 
@@ -653,6 +645,26 @@ pub(crate) fn expected(key: &str, scope: [u8; 16]) -> Option<String> {
     let key = hex16(key)?;
     let &(stored_scope, name) = state_read(loaded).entries.get(&key)?;
     (stored_scope == scope).then(|| to_hex(&name))
+}
+
+/// Returns sorted, deduplicated 16-byte on-disk blob keys recorded in the loaded
+/// warm manifest for `pipeline_keys` (used by `blobs::warm_driver_blobs` in `Early` mode).
+pub(super) fn blob_keys_for(pipeline_keys: &std::collections::HashSet<String>) -> Vec<[u8; 16]> {
+    let Some(loaded) = MANIFEST.get() else {
+        return Vec::new();
+    };
+    let state = state_read(loaded);
+    let mut out = Vec::with_capacity(pipeline_keys.len().min(state.entries.len()));
+    for key in pipeline_keys {
+        if let Some(raw) = hex16(key)
+            && let Some(&(_, blob_name)) = state.entries.get(&raw)
+        {
+            out.push(blob_name);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 pub(crate) fn note(key: &str, scope: [u8; 16], name: Option<String>, run_own: bool) {
@@ -1131,8 +1143,6 @@ mod tests {
             "LARP_CAPTURE_FULLRES",
             "LARP_PRESENT_VSYNC",
             "LARP_VSYNC",
-            "LARP_FRAME_WARP",
-            "LARP_FRAME_WARP_STRENGTH",
             "LARP_COMMIT_PRESSURE",
             "LARP_RT_SER",
             "LARP_WORK_GRAPHS",

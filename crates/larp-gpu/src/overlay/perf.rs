@@ -966,9 +966,6 @@ mod sampler {
             ) {
                 rows.push(shown);
             }
-            if let Some((fw_text, fw_active)) = super::super::framewarp::f9_row() {
-                rows.push(line("Frame Warp", fw_text, if fw_active { Tone::Value } else { Tone::Dim }));
-            }
             if let Some(cpu) = super::super::threads::figures(full_visible) {
                 rows.push(line("CPU proc", format!("{:.0}%", cpu.process), Tone::Value));
                 for t in cpu.top.iter().take(2) {

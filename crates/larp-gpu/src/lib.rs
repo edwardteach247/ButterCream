@@ -218,7 +218,6 @@ pub use host::{
     note_title_window, on_bulk_thread, on_every_report, on_failure, on_frame_thread, on_report,
     presentation_hwnd, set_borderless, window_destroyed,
 };
-pub use overlay::framewarp;
 pub use stall::our_wait_open;
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
@@ -317,8 +316,14 @@ pub mod w4;
 /// so synchronous fallback heap sweeps defer to a non-critical worker (`15-larpception`).
 pub use draw::set_defer_heap_pass;
 
+pub use cpus::storage_threads_for_vram;
 /// Records asymmetric dual-CCD L3 physical-core masks for NVIDIA preload workers (`02-larpcity #6307`).
 pub use affinity::set_preload_cores;
+/// Resumable, bounded-duration `LARP_WARM_DRIVER_BLOBS` helpers (`pipeline::blobs`).
+pub use pipeline::blobs::{
+    WARM_DRIVER_BLOBS_BUDGET, WarmDriverBlobsReport, WarmDriverBlobsStatus,
+    spawn_warm_driver_blobs, warm_driver_blobs,
+};
 
 /// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
 /// Lightweight DXGI adapter probe returning the maximum dedicated hardware VRAM
