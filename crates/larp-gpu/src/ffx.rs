@@ -299,11 +299,54 @@ impl Library {
     }
 }
 
+/// The Cyboman FSR 4 upscaler variants (`fsr4-shader-performance-overrides`,
+/// adapted from `extraSousacy/extraSousacy` `ea73170d`, `jojo`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CybomanVariant {
+    Exact,
+    LiteExact,
+}
+
+impl CybomanVariant {
+    pub const ALL: [Self; 2] = [Self::Exact, Self::LiteExact];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Exact => 0,
+            Self::LiteExact => 1,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "Cyboman Exact",
+            Self::LiteExact => "Cyboman Lite Exact",
+        }
+    }
+
+    pub const fn filename(self) -> &'static str {
+        match self {
+            Self::Exact => "amd_fidelityfx_upscaler_cyboman_exact.dll",
+            Self::LiteExact => "amd_fidelityfx_upscaler_cyboman_lite_exact.dll",
+        }
+    }
+}
+
 static API: [OnceLock<Api>; 2] = [const { OnceLock::new() }; 2];
+static CYBOMAN_APIS: [OnceLock<Result<Api, String>>; 2] = [const { OnceLock::new() }; 2];
 
 /// The runtime, once [`prepare`] loaded it.
 pub fn api(library: Library) -> Option<&'static Api> {
     API[library.index()].get()
+}
+
+/// The optional Cyboman FSR 4 upscaler runtime for `variant`, once [`prepare`] probed it.
+pub fn cyboman_api(variant: CybomanVariant) -> Result<&'static Api, &'static str> {
+    CYBOMAN_APIS[variant.index()]
+        .get()
+        .ok_or("Cyboman FSR 4 not readied")?
+        .as_ref()
+        .map_err(String::as_str)
 }
 
 /// A [`BackendDx12`] for the host device; `None` before the device is made.
@@ -321,7 +364,7 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     // SAFETY: a loaded module and a terminated name.
     match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
         Some(f) => Ok(f as usize),
-        None => Err(format!("the FidelityFX loader has no {}", name.to_string_lossy())),
+        None => Err(format!("the FidelityFX library has no {}", name.to_string_lossy())),
     }
 }
 
@@ -333,10 +376,10 @@ pub fn device_removed() -> bool {
     })
 }
 
-/// The versions the runtime offers on the host device for an effect,
+/// The versions `api` offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
-pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+pub fn versions_with(api: &Api, create_desc_type: u64) -> Vec<(u64, String)> {
+    let Some(host) = crate::host::host() else { return Vec::new() };
     // Discovery enters the provider twice; device loss can occur before or between queries.
     if device_removed() {
         return Vec::new();
@@ -377,9 +420,15 @@ pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
-/// The version a made context runs, as the runtime names it.
-pub fn provider(library: Library, context: &mut Context) -> Option<String> {
-    let api = api(library)?;
+/// The versions the runtime offers on the host device for an effect,
+/// newest first as the runtime lists them: (id, name).
+pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
+    let Some(api) = api(library) else { return Vec::new() };
+    versions_with(api, create_desc_type)
+}
+
+/// The version a made context runs, as `api` names it.
+pub fn provider_with(api: &Api, context: &mut Context) -> Option<String> {
     let mut q = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
     // SAFETY: a context the runtime made; it writes the name's pointer.
     if unsafe { (api.query)(context, &mut q.header) } != OK || q.name.is_null() {
@@ -387,6 +436,11 @@ pub fn provider(library: Library, context: &mut Context) -> Option<String> {
     }
     // SAFETY: a terminated string the runtime keeps.
     Some(unsafe { std::ffi::CStr::from_ptr(q.name.cast()) }.to_string_lossy().into_owned())
+}
+
+/// The version a made context runs, as the runtime names it.
+pub fn provider(library: Library, context: &mut Context) -> Option<String> {
+    provider_with(api(library)?, context)
 }
 
 /// Loads a runtime once the host device is made: AMD's from
@@ -561,30 +615,83 @@ fn library_path(library: Library) -> Result<String, String> {
     }
 }
 
-fn load(library: Library) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    crate::host::host().ok_or("no host D3D12 device")?;
-    let path = library_path(library)?;
-    if !std::path::Path::new(&path).is_file() {
-        return Err(format!("no {path}"));
+fn paths_match(requested: &std::path::Path, actual: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(requested), std::fs::canonicalize(actual)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => requested.eq_ignore_ascii_case_or_exact(actual),
     }
-    let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
+}
+
+trait PathEqExt {
+    fn eq_ignore_ascii_case_or_exact(&self, other: &std::path::Path) -> bool;
+}
+
+impl PathEqExt for std::path::Path {
+    fn eq_ignore_ascii_case_or_exact(&self, other: &std::path::Path) -> bool {
+        match (self.to_str(), other.to_str()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => self == other,
+        }
+    }
+}
+
+/// Loads a FidelityFX loader or upscaler DLL and resolves its five `ffx*` exports.
+/// When `verify_distinct` is set, verifies via `GetModuleFileNameW` that Windows
+/// did not hand back an already-loaded stock DLL from a different directory.
+fn load_api(path: &std::path::Path, verify_distinct: bool) -> Result<Api, String> {
+    use std::path::PathBuf;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    };
+
+    let w = wide(&path.to_string_lossy());
+    // SAFETY: a terminated path. The altered search finds companion DLLs in the same folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
+        return Err(format!("{} could not be loaded", path.display()));
     }
-    let module = module as usize;
-    let (create, destroy, configure, query, dispatch) = (
-        export(module, c"ffxCreateContext")?,
-        export(module, c"ffxDestroyContext")?,
-        export(module, c"ffxConfigure")?,
-        export(module, c"ffxQuery")?,
-        export(module, c"ffxDispatch")?,
-    );
-    // SAFETY: the loader's exports, of these signatures (`ffx_api.h`).
-    let api = unsafe {
+    if verify_distinct {
+        let mut actual_buf = vec![0u16; 1024];
+        // SAFETY: `module` is a live HMODULE and `actual_buf` holds its UTF-16 length.
+        let len = unsafe { GetModuleFileNameW(module, actual_buf.as_mut_ptr(), actual_buf.len() as u32) } as usize;
+        if len == 0 || len >= actual_buf.len() {
+            // SAFETY: undo the refcount added by `LoadLibraryExW`.
+            unsafe { FreeLibrary(module) };
+            return Err(format!("could not verify loaded module path for {}", path.display()));
+        }
+        let actual = PathBuf::from(String::from_utf16_lossy(&actual_buf[..len]));
+        if !paths_match(path, &actual) {
+            // SAFETY: undo the refcount added by `LoadLibraryExW`.
+            unsafe { FreeLibrary(module) };
+            return Err(format!(
+                "{} collided with already-loaded {}; rename Cyboman's DLL to {}",
+                path.display(),
+                actual.display(),
+                CybomanVariant::Exact.filename(),
+            ));
+        }
+    }
+    let handle = module as usize;
+    let exports = (|| {
+        Ok((
+            export(handle, c"ffxCreateContext")?,
+            export(handle, c"ffxDestroyContext")?,
+            export(handle, c"ffxConfigure")?,
+            export(handle, c"ffxQuery")?,
+            export(handle, c"ffxDispatch")?,
+        ))
+    })();
+    let (create, destroy, configure, query, dispatch) = match exports {
+        Ok(exports) => exports,
+        Err(err) => {
+            // SAFETY: module was loaded above and lacked required exports.
+            unsafe { FreeLibrary(module) };
+            return Err(err);
+        }
+    };
+    // SAFETY: the library's exports, of these signatures (`ffx_api.h`).
+    Ok(unsafe {
         Api {
             create: std::mem::transmute::<usize, Create>(create),
             destroy: std::mem::transmute::<usize, Destroy>(destroy),
@@ -592,23 +699,136 @@ fn load(library: Library) -> Result<String, String> {
             query: std::mem::transmute::<usize, Query>(query),
             dispatch: std::mem::transmute::<usize, Dispatch>(dispatch),
         }
+    })
+}
+
+fn cyboman_path_override() -> Option<String> {
+    std::env::var("LARP_FSR_CYBOMAN_PATH")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn cyboman_candidate_with(
+    fsr_folder: &std::path::Path,
+    override_path: Option<&str>,
+    variant: CybomanVariant,
+) -> Result<std::path::PathBuf, String> {
+    let base_dir = match override_path {
+        Some(configured) => {
+            let path = std::path::PathBuf::from(configured);
+            if path.is_dir() {
+                path
+            } else if variant == CybomanVariant::Exact {
+                return Ok(path);
+            } else {
+                path.parent().unwrap_or(fsr_folder).to_path_buf()
+            }
+        }
+        None => fsr_folder.to_path_buf(),
     };
+    let named = base_dir.join(variant.filename());
+    if named.is_file() {
+        return Ok(named);
+    }
+    if variant == CybomanVariant::Exact {
+        for legacy in [
+            base_dir.join("amd_fidelityfx_upscaler_cyboman.dll"),
+            base_dir.join("cyboman").join("amd_fidelityfx_upscaler_dx12.dll"),
+        ] {
+            if legacy.is_file() {
+                return Ok(legacy);
+            }
+        }
+    }
+    Err(format!("place {} in {}", variant.filename(), base_dir.display()))
+}
+
+fn load_cyboman(fsr_folder: &std::path::Path, variant: CybomanVariant) -> Result<Api, String> {
+    let override_path = cyboman_path_override();
+    let path = cyboman_candidate_with(fsr_folder, override_path.as_deref(), variant)?;
+    if !path.is_file() {
+        return Err(format!("no {} DLL at {}", variant.label(), path.display()));
+    }
+    load_api(&path, true)
+}
+
+fn load(library: Library) -> Result<String, String> {
+    crate::host::host().ok_or("no host D3D12 device")?;
+    let path = library_path(library)?;
+    let path_ref = std::path::Path::new(&path);
+    if !path_ref.is_file() {
+        return Err(format!("no {path}"));
+    }
+    let api = load_api(path_ref, false)?;
     let _ = API[library.index()].set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
+    let names = |api, kind| {
+        let v: Vec<String> = versions_with(api, kind).into_iter().map(|(_, name)| name).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
     };
-    let upscaler = names(CREATE_UPSCALE);
+    let loaded = API[library.index()].get().expect("API just initialized");
+    let upscaler = names(loaded, CREATE_UPSCALE);
     match library {
         Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            let denoiser = names(CREATE_DENOISER);
+            let framegeneration = names(loaded, CREATE_FRAMEGENERATION);
+            let denoiser = names(loaded, CREATE_DENOISER);
+            let folder = folder_for(Library::Amd)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| path_ref.parent().unwrap_or_else(|| std::path::Path::new(".")).to_path_buf());
+            let mut cyboman_notes = Vec::new();
+            for variant in CybomanVariant::ALL {
+                match CYBOMAN_APIS[variant.index()].get_or_init(|| load_cyboman(&folder, variant)) {
+                    Ok(cyboman) => {
+                        cyboman_notes.push(format!("{}: {}", variant.label(), names(cyboman, CREATE_UPSCALE)));
+                    }
+                    Err(why) => {
+                        if variant == CybomanVariant::Exact && cyboman_path_override().is_some() {
+                            tracing::warn!(%why, "Cyboman FSR 4 DLL could not be loaded");
+                        }
+                    }
+                }
+            }
+            let cyboman_note = if cyboman_notes.is_empty() {
+                String::new()
+            } else {
+                format!("; Cyboman [{}]", cyboman_notes.join("; "))
+            };
             Ok(format!(
-                "FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}; denoiser versions {denoiser}"
+                "FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}; denoiser versions {denoiser}{cyboman_note}"
             ))
         }
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod cyboman_tests {
+    use super::*;
+
+    #[test]
+    fn cyboman_variants_and_candidate_resolution() {
+        assert_eq!(CybomanVariant::Exact.index(), 0);
+        assert_eq!(CybomanVariant::LiteExact.index(), 1);
+        let dir = std::env::temp_dir().join(format!("larp-ffx-cyboman-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(cyboman_candidate_with(&dir, None, CybomanVariant::Exact).is_err());
+        let lite = dir.join(CybomanVariant::LiteExact.filename());
+        std::fs::write(&lite, b"stub").unwrap();
+        assert_eq!(cyboman_candidate_with(&dir, None, CybomanVariant::LiteExact).unwrap(), lite);
+        let explicit = dir.join("custom_exact.dll");
+        assert_eq!(
+            cyboman_candidate_with(&dir, Some(&explicit.to_string_lossy()), CybomanVariant::Exact).unwrap(),
+            explicit
+        );
+        assert_eq!(
+            cyboman_candidate_with(&dir, Some(&explicit.to_string_lossy()), CybomanVariant::LiteExact).unwrap(),
+            lite
+        );
+        assert!(!paths_match(&dir.join("a\\x.dll"), &dir.join("b\\x.dll")));
+        assert!(paths_match(&dir.join("a\\X.DLL"), &dir.join("a\\x.dll")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
