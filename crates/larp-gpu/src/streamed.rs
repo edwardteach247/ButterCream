@@ -182,6 +182,129 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 #[cfg(feature = "diagnostics")]
 static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Diagnostics (`V4-B4`): cumulative rejection-reason counters for [`give_up`] /
+/// `pager::enqueue_soft_decommit` so `streamed::report` shows why soft-decommit
+/// stays below expected bytes. Compiled out completely in release builds.
+#[cfg(any(feature = "diagnostics", test))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+#[derive(Default)]
+struct GiveUpStats {
+    placed_with_chunks: AtomicU64,
+    placed_chunk_bytes: AtomicU64,
+    placed_no_pages: AtomicU64,
+    soft_ranges: AtomicU64,
+    soft_candidate_bytes: AtomicU64,
+    soft_queued_ranges: AtomicU64,
+    soft_queued_bytes: AtomicU64,
+    rej_too_small_ranges: AtomicU64,
+    rej_too_small_bytes: AtomicU64,
+    rej_unaligned_ranges: AtomicU64,
+    rej_unaligned_bytes: AtomicU64,
+    rej_no_arena_ranges: AtomicU64,
+    rej_no_arena_bytes: AtomicU64,
+    rej_outside_arena_ranges: AtomicU64,
+    rej_outside_arena_bytes: AtomicU64,
+    rej_already_or_uninit_ranges: AtomicU64,
+    rej_already_or_uninit_bytes: AtomicU64,
+    fallback_disabled_ranges: AtomicU64,
+    fallback_disabled_bytes: AtomicU64,
+    fallback_discard_skipped_calls: AtomicU64,
+    fallback_discard_skipped_bytes: AtomicU64,
+    fallback_discard_refused_bytes: AtomicU64,
+}
+
+#[cfg(any(feature = "diagnostics", test))]
+impl GiveUpStats {
+    const fn new() -> Self {
+        Self {
+            placed_with_chunks: AtomicU64::new(0),
+            placed_chunk_bytes: AtomicU64::new(0),
+            placed_no_pages: AtomicU64::new(0),
+            soft_ranges: AtomicU64::new(0),
+            soft_candidate_bytes: AtomicU64::new(0),
+            soft_queued_ranges: AtomicU64::new(0),
+            soft_queued_bytes: AtomicU64::new(0),
+            rej_too_small_ranges: AtomicU64::new(0),
+            rej_too_small_bytes: AtomicU64::new(0),
+            rej_unaligned_ranges: AtomicU64::new(0),
+            rej_unaligned_bytes: AtomicU64::new(0),
+            rej_no_arena_ranges: AtomicU64::new(0),
+            rej_no_arena_bytes: AtomicU64::new(0),
+            rej_outside_arena_ranges: AtomicU64::new(0),
+            rej_outside_arena_bytes: AtomicU64::new(0),
+            rej_already_or_uninit_ranges: AtomicU64::new(0),
+            rej_already_or_uninit_bytes: AtomicU64::new(0),
+            fallback_disabled_ranges: AtomicU64::new(0),
+            fallback_disabled_bytes: AtomicU64::new(0),
+            fallback_discard_skipped_calls: AtomicU64::new(0),
+            fallback_discard_skipped_bytes: AtomicU64::new(0),
+            fallback_discard_refused_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn record_soft_result(&self, at: usize, len: usize, queued: u64, arena: (usize, usize)) {
+        const PAGE: usize = 4096;
+        let len_u64 = len as u64;
+        self.soft_ranges.fetch_add(1, Relaxed);
+        self.soft_candidate_bytes.fetch_add(len_u64, Relaxed);
+        if queued > 0 {
+            self.soft_queued_ranges.fetch_add(1, Relaxed);
+            self.soft_queued_bytes.fetch_add(queued, Relaxed);
+        }
+        if queued >= len_u64 {
+            return;
+        }
+        if len < PAGE {
+            self.rej_too_small_ranges.fetch_add(1, Relaxed);
+            self.rej_too_small_bytes.fetch_add(len_u64, Relaxed);
+            return;
+        }
+        let Some(raw_end) = at.checked_add(len) else {
+            self.rej_unaligned_ranges.fetch_add(1, Relaxed);
+            self.rej_unaligned_bytes.fetch_add(len_u64, Relaxed);
+            return;
+        };
+        let Some(start) = at.checked_next_multiple_of(PAGE) else {
+            self.rej_unaligned_ranges.fetch_add(1, Relaxed);
+            self.rej_unaligned_bytes.fetch_add(len_u64, Relaxed);
+            return;
+        };
+        let end = raw_end & !(PAGE - 1);
+        if start >= end {
+            self.rej_unaligned_ranges.fetch_add(1, Relaxed);
+            self.rej_unaligned_bytes.fetch_add(len_u64, Relaxed);
+            return;
+        }
+        let aligned_len = (end - start) as u64;
+        let edge_slack = len_u64 - aligned_len;
+        if edge_slack > 0 {
+            self.rej_unaligned_bytes.fetch_add(edge_slack, Relaxed);
+        }
+        if queued >= aligned_len {
+            return;
+        }
+        let (arena_base, arena_len) = arena;
+        if arena_len == 0 {
+            self.rej_no_arena_ranges.fetch_add(1, Relaxed);
+            self.rej_no_arena_bytes.fetch_add(aligned_len - queued, Relaxed);
+            return;
+        }
+        let arena_end = arena_base.saturating_add(arena_len);
+        if start < arena_base || end > arena_end {
+            self.rej_outside_arena_ranges.fetch_add(1, Relaxed);
+            self.rej_outside_arena_bytes.fetch_add(aligned_len - queued, Relaxed);
+            return;
+        }
+        // Inside the arena and 4 KiB-aligned, yet `enqueue_soft_decommit` queued fewer
+        // bytes: either the 4 KiB sub-page bits were already set or `SOFT_META` is unset.
+        self.rej_already_or_uninit_ranges.fetch_add(1, Relaxed);
+        self.rej_already_or_uninit_bytes.fetch_add(aligned_len - queued, Relaxed);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static GIVE_UP: GiveUpStats = GiveUpStats::new();
+
 /// The title placed a resource whose physical chunks are `chunks`
 /// (address in window A as its map names it, bytes): each is final from
 /// now on, with a new generation, in place of any final range it overlaps.
@@ -210,6 +333,15 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
+    #[cfg(feature = "diagnostics")]
+    if !chunks.is_empty() {
+        let total_bytes: u64 = chunks.iter().map(|&(_, size)| size as u64).sum();
+        GIVE_UP.placed_with_chunks.fetch_add(1, Relaxed);
+        GIVE_UP.placed_chunk_bytes.fetch_add(total_bytes, Relaxed);
+        if given.is_empty() {
+            GIVE_UP.placed_no_pages.fetch_add(1, Relaxed);
+        }
+    }
     crate::mips::placed_arena_textures(&chunks);
     for &(title, size) in &chunks {
         let start = windows.bound(title);
@@ -282,14 +414,33 @@ fn give_up(pages: &[(usize, usize)]) {
                 b = pages[i].1;
                 i += 1;
             }
-            decommitted += crate::pager::enqueue_soft_decommit(a, b - a);
+            let len = b - a;
+            let queued = crate::pager::enqueue_soft_decommit(a, len);
+            #[cfg(feature = "diagnostics")]
+            {
+                let arena = if queued < len as u64 { crate::pager::arena_range() } else { (0, 0) };
+                GIVE_UP.record_soft_result(a, len, queued, arena);
+            }
+            decommitted += queued;
         }
         if decommitted > 0 {
             crate::mips::given_up(decommitted, 0, 0);
         }
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let fallback_bytes: u64 = {
+        let total: u64 = pages.iter().map(|&(a, b)| (b - a) as u64).sum();
+        GIVE_UP.fallback_disabled_ranges.fetch_add(pages.len() as u64, Relaxed);
+        GIVE_UP.fallback_disabled_bytes.fetch_add(total, Relaxed);
+        total
+    };
     if !discard_tex_pages_now() {
+        #[cfg(feature = "diagnostics")]
+        {
+            GIVE_UP.fallback_discard_skipped_calls.fetch_add(1, Relaxed);
+            GIVE_UP.fallback_discard_skipped_bytes.fetch_add(fallback_bytes, Relaxed);
+        }
         return;
     }
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
@@ -320,6 +471,10 @@ fn give_up(pages: &[(usize, usize)]) {
         } else {
             refused += len as u64;
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if refused > 0 {
+        GIVE_UP.fallback_discard_refused_bytes.fetch_add(refused, Relaxed);
     }
     crate::mips::given_up(discarded, reset, refused);
 }
@@ -426,6 +581,39 @@ pub(crate) fn report(frames: f64) {
         mb(READ_INSIDE + Reader::Once as usize),
         mb(READ_INSIDE + Reader::Check as usize),
     );
+    let g = &GIVE_UP;
+    let g_mib = |a: &AtomicU64| a.load(Relaxed) as f64 / (1 << 20) as f64;
+    let g_n = |a: &AtomicU64| a.load(Relaxed);
+    tracing::debug!(
+        "  streamed give_up since start (V4-B4): placements w/ chunks {} ({:.1} MiB), no whole tex pages {}; \
+         soft-decommit candidates {} ranges ({:.1} MiB), queued {} ranges ({:.1} MiB); \
+         rejected: too_small {} ({:.2} MiB), unaligned {} ({:.2} MiB), no_arena {} ({:.2} MiB), \
+         outside_arena {} ({:.2} MiB), already_soft_or_uninit {} ({:.2} MiB); \
+         fallback (LARP_DECOMMIT_UPLOADED=0): {} ranges ({:.1} MiB), discard_skipped {} calls ({:.1} MiB), \
+         discard_refused {:.2} MiB",
+        g_n(&g.placed_with_chunks),
+        g_mib(&g.placed_chunk_bytes),
+        g_n(&g.placed_no_pages),
+        g_n(&g.soft_ranges),
+        g_mib(&g.soft_candidate_bytes),
+        g_n(&g.soft_queued_ranges),
+        g_mib(&g.soft_queued_bytes),
+        g_n(&g.rej_too_small_ranges),
+        g_mib(&g.rej_too_small_bytes),
+        g_n(&g.rej_unaligned_ranges),
+        g_mib(&g.rej_unaligned_bytes),
+        g_n(&g.rej_no_arena_ranges),
+        g_mib(&g.rej_no_arena_bytes),
+        g_n(&g.rej_outside_arena_ranges),
+        g_mib(&g.rej_outside_arena_bytes),
+        g_n(&g.rej_already_or_uninit_ranges),
+        g_mib(&g.rej_already_or_uninit_bytes),
+        g_n(&g.fallback_disabled_ranges),
+        g_mib(&g.fallback_disabled_bytes),
+        g_n(&g.fallback_discard_skipped_calls),
+        g_mib(&g.fallback_discard_skipped_bytes),
+        g_mib(&g.fallback_discard_refused_bytes),
+    );
     if crate::finals::check::on(Class::Streamed) {
         tracing::debug!(
             "  streamed chunks checked (LARP_STREAMED_FINAL_CHECK) per frame: {:.0} ranges checksummed again \
@@ -515,5 +703,39 @@ mod tests {
         for r in readers {
             r.join().unwrap();
         }
+    }
+
+    #[test]
+    fn give_up_stats_classifies_soft_decommit_rejections() {
+        let s = GiveUpStats::new();
+        let arena = (0x1_0000_0000usize, 0x100_0000usize);
+        // Full accept.
+        s.record_soft_result(arena.0, 8192, 8192, arena);
+        // Too small (< 4096).
+        s.record_soft_result(arena.0, 2048, 0, arena);
+        // Unaligned crossing a boundary with no whole interior 4 KiB page.
+        s.record_soft_result(arena.0 + 100, 4096, 0, arena);
+        // Unaligned with 1 whole interior 4 KiB page queued + 1024 B slack.
+        s.record_soft_result(arena.0 + 3584, 5120, 4096, arena);
+        // No arena published yet.
+        s.record_soft_result(arena.0, 4096, 0, (0, 0));
+        // Outside arena.
+        s.record_soft_result(arena.0 + arena.1, 4096, 0, arena);
+        // Inside arena and aligned, partial queue (1 page already soft-decommitted).
+        s.record_soft_result(arena.0 + 0x10000, 8192, 4096, arena);
+
+        assert_eq!(s.soft_ranges.load(Relaxed), 7);
+        assert_eq!(s.soft_queued_ranges.load(Relaxed), 3);
+        assert_eq!(s.soft_queued_bytes.load(Relaxed), 8192 + 4096 + 4096);
+        assert_eq!(s.rej_too_small_ranges.load(Relaxed), 1);
+        assert_eq!(s.rej_too_small_bytes.load(Relaxed), 2048);
+        assert_eq!(s.rej_unaligned_ranges.load(Relaxed), 1);
+        assert_eq!(s.rej_unaligned_bytes.load(Relaxed), 4096 + 1024);
+        assert_eq!(s.rej_no_arena_ranges.load(Relaxed), 1);
+        assert_eq!(s.rej_no_arena_bytes.load(Relaxed), 4096);
+        assert_eq!(s.rej_outside_arena_ranges.load(Relaxed), 1);
+        assert_eq!(s.rej_outside_arena_bytes.load(Relaxed), 4096);
+        assert_eq!(s.rej_already_or_uninit_ranges.load(Relaxed), 1);
+        assert_eq!(s.rej_already_or_uninit_bytes.load(Relaxed), 4096);
     }
 }
