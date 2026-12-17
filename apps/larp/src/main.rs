@@ -189,8 +189,11 @@ enum Command {
         /// Optional cap on the number of recipes selected from the catalog.
         #[arg(long)]
         limit: Option<usize>,
-        /// Keep NVIDIA's shader disk cache enabled inside worker processes.
+        /// Disable NVIDIA's shader disk cache inside worker processes (kept enabled by default).
         #[arg(long)]
+        no_keep_disk_cache: bool,
+        /// Deprecated compatibility flag; NVIDIA's shader disk cache is now kept enabled by default.
+        #[arg(long, hide = true)]
         keep_disk_cache: bool,
         /// Per-recipe worker hang timeout in seconds (default: 180).
         #[arg(long, value_name = "SECS")]
@@ -414,6 +417,7 @@ fn main() -> Result<()> {
             procs,
             threads,
             limit,
+            no_keep_disk_cache,
             keep_disk_cache,
             timeout,
             worker_manifest,
@@ -421,6 +425,8 @@ fn main() -> Result<()> {
             worker_threads,
             worker_pipelines,
         } => {
+            let _ = keep_disk_cache;
+            let keep_disk_cache = !no_keep_disk_cache;
             if let Some(manifest) = worker_manifest {
                 let pipelines = worker_pipelines.ok_or_else(|| {
                     anyhow::anyhow!("precompile worker: --worker-pipelines is required")
@@ -702,4 +708,36 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     let game = larp_core::Config::load()?.game_dir;
     anyhow::ensure!(game.is_some(), "no paths given and LARP_GAME_DIR is not set");
     Ok(game.into_iter().collect())
+}
+
+#[cfg(test)]
+mod precompile_cli_tests {
+    use super::{Cli, Command, Parser};
+
+    #[test]
+    fn precompile_keep_disk_cache_defaults_on_and_accepts_compat_and_opt_out() {
+        let parse = |args: &[&str]| -> bool {
+            let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("failed {args:?}: {e}"));
+            match cli.command {
+                Command::Precompile { no_keep_disk_cache, keep_disk_cache, .. } => {
+                    let _ = keep_disk_cache;
+                    !no_keep_disk_cache
+                }
+                _ => panic!("expected Precompile"),
+            }
+        };
+        assert!(parse(&["larp", "precompile"]));
+        assert!(parse(&["larp", "precompile", "--keep-disk-cache"]));
+        assert!(!parse(&["larp", "precompile", "--no-keep-disk-cache"]));
+        assert!(parse(&["larp", "precompile", "--worker-manifest", "m", "--worker-pipelines", "p"]));
+        assert!(!parse(&[
+            "larp",
+            "precompile",
+            "--worker-manifest",
+            "m",
+            "--worker-pipelines",
+            "p",
+            "--no-keep-disk-cache",
+        ]));
+    }
 }
