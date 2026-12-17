@@ -3832,6 +3832,38 @@ struct Shown {
     gpu: u64,
     span: Option<Arc<Span>>,
     holds: Option<Arc<Holds>>,
+    /// Monotonic sequence stamped in [`shown_built`] (`0` for the empty fallback) so out-of-order
+    /// `Remake` drops (e.g. `host::bury`'s `swap_remove` or reaper-vs-inline scheduling) cannot
+    /// clobber a newer `Shown` entry in `Slots::built`.
+    build_seq: u64,
+}
+
+static SHOWN_BUILD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn should_apply_shown_remake(existing_seq: Option<u64>, incoming_seq: u64) -> bool {
+    existing_seq.is_none_or(|cur| incoming_seq > cur)
+}
+
+/// Holds `value` on a `buildq` compute `HostList` until `buildq::retire()` drops it after
+/// `q.fence.GetCompletedValue() >= sig`, forwarding to `retire` only if `launched` was armed by
+/// `Pending::defer_after_launch` (strictly after `queue_execute` + `queue_signal`). If the
+/// `Pending` is abandoned without launching, invokes `disarm` instead.
+struct LaunchGate<T, R: FnOnce(T), D: FnOnce(T)> {
+    launched: Arc<AtomicBool>,
+    inner: Option<(T, R, D)>,
+}
+
+impl<T, R: FnOnce(T), D: FnOnce(T)> Drop for LaunchGate<T, R, D> {
+    fn drop(&mut self) {
+        if let Some((val, retire, disarm)) = self.inner.take() {
+            if self.launched.load(Ordering::Acquire) {
+                retire(val);
+            } else {
+                disarm(val);
+            }
+        }
+    }
 }
 
 /// The slots, by the title slot's handle: the title address of the top level its view names,
@@ -3876,6 +3908,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
             gpu: r.empty_gpu,
             span: None,
             holds: None,
+            build_seq: 0,
         })
     });
     let Some(shown) = shown else {
@@ -3911,11 +3944,19 @@ pub(super) fn is_top_shown_built(dest: u64) -> bool {
         .is_some_and(|s| s.built.contains_key(&dest))
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`:
-/// deferred through `l`'s submission so `Shown` updates (`holds`/`span` replacements included)
-/// never retire BLAS/TLAS backing spans early at record time before GPU submission (`14-minixs`).
+/// The top level at `dest` was built on `build_list` into `gpu` (its name), its bytes' span
+/// `span`:
+/// - For `buildq::COMPUTE` builds (`compute_pending = Some(p)`), held behind [`LaunchGate`] on
+///   `build_list` and armed in `p.defer_after_launch` so [`Remake`] only enters
+///   `crate::host::retire` *after* `buildq::retire()` observes `q.fence >= sig` (and then waits
+///   for in-flight title submissions before touching live heap SRVs), and is silently disarmed if
+///   `p` is abandoned without launching.
+/// - For inline title-list builds (`compute_pending = None`), deferred through `defer_list`'s
+///   submission as before (`14-minixs`).
+#[allow(clippy::too_many_arguments)]
 fn shown_built(
-    l: Option<&HostList>,
+    build_list: &HostList,
+    defer_list: Option<&HostList>,
     compute_pending: Option<&Arc<buildq::Pending>>,
     dest: u64,
     resource: &ID3D12Resource,
@@ -3923,13 +3964,26 @@ fn shown_built(
     span: &Option<Arc<Span>>,
     holds: &Option<Arc<Holds>>,
 ) {
-    let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
-    if let Some(p) = compute_pending.filter(|_| l.is_none()) {
-        p.defer_on_launch(move || {
-            H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(Remake { dest, shown: Some(shown) });
-        });
-    } else if let Some(l) = l {
+    let build_seq = SHOWN_BUILD_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone(), build_seq };
+    if let Some(p) = compute_pending {
+        let launched = Arc::new(AtomicBool::new(false));
+        let arm = Arc::clone(&launched);
+        p.defer_after_launch(move || arm.store(true, Ordering::Release));
+        build_list.hold(Box::new(LaunchGate {
+            launched,
+            inner: Some((
+                Remake { dest, shown: Some(shown) },
+                |remake: Remake| {
+                    H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
+                    crate::host::retire(remake);
+                },
+                |mut remake: Remake| {
+                    remake.shown = None;
+                },
+            )),
+        }));
+    } else if let Some(l) = defer_list {
         l.defer_host(move || {
             H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
             crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
@@ -3956,37 +4010,47 @@ impl Drop for Remake {
             crate::host::retire(shown);
             return;
         }
+        let mut stale_shown: Option<Shown> = None;
         let handles: Vec<u64> = {
             let mut s = heap_slots();
             let s = s.get_or_insert_with(Slots::default);
-            let gpu = shown.gpu;
-            let holds_new = shown.holds.clone();
-            let span_new = shown.span.clone();
-            if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
-            }
-            // Refresh same-GPU `by_handle` entries in place (updating holds/span safely
-            // after submission completion) and collect any entries needing a descriptor remake.
-            let mut to_remake = Vec::new();
-            for (&h, (title, now)) in &mut s.by_handle {
-                if *title != self.dest {
-                    continue;
+            if !should_apply_shown_remake(s.built.get(&self.dest).map(|cur| cur.build_seq), shown.build_seq) {
+                stale_shown = Some(shown);
+                Vec::new()
+            } else {
+                let gpu = shown.gpu;
+                let holds_new = shown.holds.clone();
+                let span_new = shown.span.clone();
+                if let Some(old) = s.built.insert(self.dest, shown) {
+                    crate::host::retire(old);
                 }
-                if let Some(n) = now.as_mut()
-                    && n.gpu == gpu
-                {
-                    if let Some(old) = std::mem::replace(&mut n.holds, holds_new.clone()) {
-                        crate::host::retire(old);
+                // Refresh same-GPU `by_handle` entries in place (updating holds/span safely
+                // after submission completion) and collect any entries needing a descriptor remake.
+                let mut to_remake = Vec::new();
+                for (&h, (title, now)) in &mut s.by_handle {
+                    if *title != self.dest {
+                        continue;
                     }
-                    if let Some(old) = std::mem::replace(&mut n.span, span_new.clone()) {
-                        crate::host::retire(old);
+                    if let Some(n) = now.as_mut()
+                        && n.gpu == gpu
+                    {
+                        if let Some(old) = std::mem::replace(&mut n.holds, holds_new.clone()) {
+                            crate::host::retire(old);
+                        }
+                        if let Some(old) = std::mem::replace(&mut n.span, span_new.clone()) {
+                            crate::host::retire(old);
+                        }
+                    } else {
+                        to_remake.push(h);
                     }
-                } else {
-                    to_remake.push(h);
                 }
+                to_remake
             }
-            to_remake
         };
+        if let Some(shown) = stale_shown {
+            crate::host::retire(shown);
+            return;
+        }
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
         let (now, stale): (Vec<u64>, Vec<u64>) =
@@ -5427,7 +5491,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 return;
             }
         } else {
-            wait_async_record_all();
+            wait_async_record_all_from(WAIT_COPY);
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
                 buildq::with_list(&p, |c| {
@@ -5447,7 +5511,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
     }
     let Some((placement, span)) = block_span.take() else { return };
-    wait_async_record_all();
+    wait_async_record_all_from(WAIT_COPY);
     buildq::reader(list);
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         if record_copy(ready, l, Some(l), dest, source, compact, size, placement, span, None) {
@@ -5916,7 +5980,7 @@ fn job_from_header(
                     if let Some((at, bytes)) = transform {
                         job.transforms.push((job.geometries.len(), at, bytes));
                     }
-                    if omm_bake {
+                    if omm_bake && omm_geom.0 != 0 && omm_eligible_geometry(g.Flags) {
                         job.omm_geoms.push((job.geometries.len(), omm_geom.0, omm_geom.1, omm_geom.2));
                     }
                     job.buf_bases.push(buf_base);
@@ -7072,14 +7136,24 @@ fn maybe_log_p78_rt_prof() {
 /// offloads `record_jobs` & `record_copy` for movable `buildq::COMPUTE` batches onto a
 /// dedicated FIFO `larp-rt-record` worker thread so `phase 78` (`build_b`) returns
 /// immediately after `copy.refresh` + `note_rt_write`.
-/// `LARP_RT_ASYNC_TLAS` (default OFF; `1`/`on`/`true` opts in):
+/// `LARP_RT_ASYNC_TLAS` (default OFF; `1`/`on`/`true`/`yes` opts in):
 /// Top-level acceleration structure builds (`has_top == true`, only 1–3 calls/frame,
-/// ~40 us total CPU) stay synchronous on `buildq` (`wait_async_record_all()` then
-/// `record_jobs(..., defer_list: Some(t))`) so `shown_built` attaches `Remake` to
-/// `t.defer_host` (graphics fence) rather than `p.defer_on_launch` (where `host::retire`
-/// can drop `Remake` early and overwrite live heap SRVs while `buildq` is still running
-/// on the compute queue -> `0x887A0006` in Keys `steady_hold`), and `TOP_CACHE` is
-/// immediately coherent without cross-thread condvar ping-pong on `rt::structure()`.
+/// ~40 us total CPU) can be offloaded onto `larp-rt-record` now that all four identified
+/// async-TLAS hazards are closed:
+/// 1. `shown_built` holds `Remake` behind `LaunchGate` on the `buildq` compute `HostList`, armed
+///    in `Pending::defer_after_launch` (after `queue_execute` + `queue_signal`), so `Remake` only
+///    enters `host::retire` once `buildq::retire()` sees `q.fence >= sig` (closing the prior
+///    `p.defer_on_launch` premature-drop `0x887A0006` hazard) and is disarmed if abandoned.
+/// 2. `Shown::build_seq` rejects stale `Remake` drops if `host::bury()` `swap_remove` reorders
+///    two completions in the same submission bucket.
+/// 3. `wait_if_any_inflight_dest*` gates on `RT_RECORD_TOP_SEQ` (plus exact per-dest `max_seq`
+///    instead of over-draining `RT_RECORD_ENQUEUED`) so title-thread `MAP`/`LIVE` mutations
+///    (`freed`, `released`, `reuse`, `clear_destination`) never overtake an unrecorded TLAS.
+/// 4. `record_inner` pre-populates `job.array = instance_array(job)` on the title thread before
+///    enqueuing, so `larp-rt-record` never calls `range_at` (title BVH arena lock) under `p.list`.
+/// Kept default OFF pending live-GPU verification of the `c0e359c` Keys `steady_hold`
+/// `0x887A0006` reproducer and confirmation that `done_cv` waits do not shift onto
+/// `rt::structure()` / `freed()` / `released()`.
 /// All bottom-level BLAS builds, decode passes, position copies, eager `pre_post` `SLOTS`,
 /// and `rt::copied` compaction/clone calls (~99.5% of phase 78 RT CPU) run asynchronously
 /// on `larp-rt-record`.
@@ -7091,6 +7165,16 @@ fn rt_async_tlas_enabled() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
     })
+}
+
+#[inline]
+fn omm_eligible_geometry(flags: D3D12_RAYTRACING_GEOMETRY_FLAGS) -> bool {
+    (flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) == 0
+}
+
+#[inline]
+fn writes_position_arrays() -> bool {
+    crate::shader_replace::positions_read() && !crate::posfetch::skip_copies() && !slim::skip_positions()
 }
 
 #[inline]
@@ -7161,10 +7245,73 @@ struct AsyncRecordJob {
 // plain D3D12 POD descriptions and free-threaded `ID3D12Resource` / `Arc` handles.
 unsafe impl Send for AsyncRecordJob {}
 
+/// Tracks `(refcount, max_seq)` for keys currently queued on the single FIFO `larp-rt-record`
+/// worker so waiters sleep only up to the latest colliding sequence number.
+#[derive(Default)]
+struct InflightSeqs {
+    entries: crate::host::FastMap<u64, (u32, u64)>,
+}
+
+impl InflightSeqs {
+    #[inline]
+    fn insert(&mut self, key: u64, seq: u64) {
+        self.entries
+            .entry(key)
+            .and_modify(|(cnt, max_seq)| {
+                *cnt += 1;
+                *max_seq = (*max_seq).max(seq);
+            })
+            .or_insert((1, seq));
+    }
+
+    #[inline]
+    fn remove(&mut self, key: u64) {
+        if let Some((cnt, _)) = self.entries.get_mut(&key) {
+            if *cnt <= 1 {
+                self.entries.remove(&key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn seq_of(&self, key: u64) -> Option<u64> {
+        self.entries.get(&key).map(|&(_, seq)| seq)
+    }
+
+    fn max_seq_in_range(&self, from: u64, to: u64) -> u64 {
+        let mut best = 0u64;
+        for (&k, &(_, seq)) in &self.entries {
+            if k >= from && k < to {
+                best = best.max(seq);
+            }
+        }
+        best
+    }
+}
+
+/// Computes the exact `larp-rt-record` sequence a title-thread `MAP`/`LIVE` mutator must wait
+/// for: at least any unrecorded TLAS (`top > done`) so the TLAS snapshots `LIVE` in title-API
+/// order, and at least the latest colliding destination `colliding_seq` (`0` = no wait).
+#[inline]
+fn inflight_wait_target(done: u64, top: u64, colliding_seq: u64) -> u64 {
+    let mut target = if top > done { top } else { 0 };
+    if colliding_seq > done {
+        target = target.max(colliding_seq);
+    }
+    target
+}
+
 struct AsyncRecordState {
     queue: VecDeque<AsyncRecordJob>,
-    inflight_dests: crate::host::FastMap<u64, u32>,
-    inflight_post_dests: crate::host::FastMap<u64, u32>,
+    inflight_dests: InflightSeqs,
+    inflight_post_dests: InflightSeqs,
     waiters: usize,
 }
 
@@ -7185,8 +7332,8 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
         let worker = AsyncRecordWorker {
             state: Mutex::new(AsyncRecordState {
                 queue: VecDeque::with_capacity(64),
-                inflight_dests: crate::host::FastMap::default(),
-                inflight_post_dests: crate::host::FastMap::default(),
+                inflight_dests: InflightSeqs::default(),
+                inflight_post_dests: InflightSeqs::default(),
                 waiters: 0,
             }),
             work_cv: Condvar::new(),
@@ -7195,6 +7342,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
         let _ = std::thread::Builder::new()
             .name("larp-rt-record".into())
             .spawn(|| {
+                crate::host::frame_thread();
                 // Match `subrender_lpt` (`p78: build_b`), `larp-encode`, and `larp-submit` so
                 // saturated frames cannot preempt `larp-rt-record` while sync TLAS waits on `done_cv`.
                 // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for this thread.
@@ -7275,24 +7423,12 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                         let wake = {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                             for &d in &dests {
-                                if let Some(cnt) = st.inflight_dests.get_mut(&d) {
-                                    if *cnt <= 1 {
-                                        st.inflight_dests.remove(&d);
-                                    } else {
-                                        *cnt -= 1;
-                                    }
-                                }
+                                st.inflight_dests.remove(d);
                             }
                             if !post_dests.is_empty() {
                                 RT_RECORD_POST_INFLIGHT.fetch_sub(post_dests.len() as u64, Ordering::AcqRel);
                                 for &pd in &post_dests {
-                                    if let Some(cnt) = st.inflight_post_dests.get_mut(&pd) {
-                                        if *cnt <= 1 {
-                                            st.inflight_post_dests.remove(&pd);
-                                        } else {
-                                            *cnt -= 1;
-                                        }
-                                    }
+                                    st.inflight_post_dests.remove(pd);
                                 }
                             }
                             RT_RECORD_DONE.store(seq, Ordering::Release);
@@ -7374,12 +7510,12 @@ fn enqueue_async_record(
         RT_RECORD_TOP_SEQ.fetch_max(seq, Ordering::AcqRel);
     }
     for &d in &dests {
-        *st.inflight_dests.entry(d).or_insert(0) += 1;
+        st.inflight_dests.insert(d, seq);
     }
     if !post_dests.is_empty() {
         RT_RECORD_POST_INFLIGHT.fetch_add(post_dests.len() as u64, Ordering::AcqRel);
         for &pd in &post_dests {
-            *st.inflight_post_dests.entry(pd).or_insert(0) += 1;
+            st.inflight_post_dests.insert(pd, seq);
         }
     }
     let was_empty = st.queue.is_empty();
@@ -7416,7 +7552,7 @@ fn enqueue_async_copy(
     let seq = RT_RECORD_ENQUEUED.fetch_add(1, Ordering::AcqRel) + 1;
     pending.note_async_record(seq);
     for &d in &dests {
-        *st.inflight_dests.entry(d).or_insert(0) += 1;
+        st.inflight_dests.insert(d, seq);
     }
     let was_empty = st.queue.is_empty();
     st.queue.push_back(AsyncRecordJob {
@@ -7488,56 +7624,80 @@ fn wait_async_record_top(kind: usize) {
     wait_async_record_slow(target, kind);
 }
 
-/// Waits only if an 8-byte `CopyBufferRegion` source matches an in-flight RT post-build slot.
+/// Waits only if an 8-byte `CopyBufferRegion` source matches an in-flight RT post-build slot,
+/// draining only up to that slot's latest sequence number.
 #[inline]
 fn wait_if_inflight_post_dest(from: u64) {
     if RT_RECORD_POST_INFLIGHT.load(Ordering::Acquire) == 0 {
         return;
     }
     let Some(w) = RT_RECORD_WORKER.get() else { return };
-    let collides = {
+    let target = {
         let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.inflight_post_dests.contains_key(&from)
+        st.inflight_post_dests.seq_of(from).unwrap_or(0)
     };
-    if collides {
-        wait_async_record_all_from(WAIT_SIZE_COPIED);
+    if target > 0 && RT_RECORD_DONE.load(Ordering::Acquire) < target {
+        wait_async_record_slow(target, WAIT_SIZE_COPIED);
     }
 }
 
-/// Waits only if any destination currently queued on `larp-rt-record` lies in `[from, to)`.
+/// Waits if any unrecorded TLAS or any queued destination in `[from, to)` is in flight on
+/// `larp-rt-record`, draining only up to the exact required sequence number.
 fn wait_if_any_inflight_dest_range(from: u64, to: u64, kind: usize) {
     let enq = RT_RECORD_ENQUEUED.load(Ordering::Acquire);
-    if enq == 0 || RT_RECORD_DONE.load(Ordering::Acquire) >= enq {
+    let done = RT_RECORD_DONE.load(Ordering::Acquire);
+    if enq == 0 || done >= enq {
         return;
     }
     let Some(w) = RT_RECORD_WORKER.get() else { return };
-    let collides = {
+    let top = RT_RECORD_TOP_SEQ.load(Ordering::Acquire);
+    let colliding = if top < enq {
         let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-        !st.inflight_dests.is_empty() && st.inflight_dests.keys().any(|&d| d >= from && d < to)
+        if st.inflight_dests.is_empty() {
+            0
+        } else {
+            st.inflight_dests.max_seq_in_range(from, to)
+        }
+    } else {
+        0
     };
-    if collides {
-        wait_async_record_all_from(kind);
+    let target = inflight_wait_target(done, top, colliding);
+    if target > 0 && RT_RECORD_DONE.load(Ordering::Acquire) < target {
+        wait_async_record_slow(target, kind);
     }
 }
 
-/// Waits only if any destination in `dests` is currently queued on `larp-rt-record`
-/// (ensures `built()` `standing_infos` sees fresh `MAP` entries on same-dest refit).
+/// Waits if any unrecorded TLAS or any destination in `dests` is currently queued on
+/// `larp-rt-record`, draining only up to the exact required sequence number (ensuring
+/// `standing_infos` sees fresh `MAP` entries on same-dest refit and title-thread `MAP`/`LIVE`
+/// mutations never overtake an unrecorded TLAS).
 fn wait_if_any_inflight_dest(dests: impl IntoIterator<Item = u64>, kind: usize) {
     let enq = RT_RECORD_ENQUEUED.load(Ordering::Acquire);
-    if enq == 0 || RT_RECORD_DONE.load(Ordering::Acquire) >= enq {
+    let done = RT_RECORD_DONE.load(Ordering::Acquire);
+    if enq == 0 || done >= enq {
         return;
     }
     let Some(w) = RT_RECORD_WORKER.get() else { return };
-    let collides = {
+    let top = RT_RECORD_TOP_SEQ.load(Ordering::Acquire);
+    let colliding = if top < enq {
         let st = w.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.inflight_dests.is_empty() {
-            false
+            0
         } else {
-            dests.into_iter().any(|d| st.inflight_dests.contains_key(&d))
+            let mut best = 0u64;
+            for d in dests {
+                if let Some(seq) = st.inflight_dests.seq_of(d) {
+                    best = best.max(seq);
+                }
+            }
+            best
         }
+    } else {
+        0
     };
-    if collides {
-        wait_async_record_all_from(kind);
+    let target = inflight_wait_target(done, top, colliding);
+    if target > 0 && RT_RECORD_DONE.load(Ordering::Acquire) < target {
+        wait_async_record_slow(target, kind);
     }
 }
 
@@ -7567,6 +7727,18 @@ fn record_inner(
     if movable {
         if !slim::slim().compact && rt_async_record_enabled() && (!has_top || rt_async_tlas_enabled()) {
             let t0 = p78_prof_enabled().then(std::time::Instant::now);
+            if has_top
+                && writes_position_arrays()
+                && let Some(pending_jobs) = jobs.as_mut()
+            {
+                // Resolve TLAS instance-array ranges on the title thread so `larp-rt-record`
+                // never calls `range_at` (title BVH arena lock) while holding `p.list`.
+                for job in pending_jobs.iter_mut() {
+                    if !job.refused && job.top && job.array.is_none() {
+                        job.array = instance_array(job);
+                    }
+                }
+            }
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
                 let Some(jobs) = jobs.take() else { return false };
@@ -8211,9 +8383,7 @@ fn record_jobs(
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array (skipped when SM 6.10 Position Fetch or slim mode doesn't read copies: V2-Bug #006).
     let skip_pos_slim = slim::skip_positions();
-    let write_array = crate::shader_replace::positions_read()
-        && !crate::posfetch::skip_copies()
-        && !skip_pos_slim;
+    let write_array = writes_position_arrays();
     let refit_lease_on = refit_lease();
     // `W8C-1` (DXR 1.2 Hardware Opacity Micromaps): first-BLAS linkage fix
     // (`omm::linkable()` is a single relaxed atomic load when disabled).
@@ -8227,7 +8397,9 @@ fn record_jobs(
         }
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
-        if job.top && write_array {
+        // On `larp-rt-record` (`defer_list.is_none()`), `record_inner` already resolved
+        // `job.array` on the title thread so we never call `range_at` under `p.list`.
+        if job.top && write_array && job.array.is_none() && defer_list.is_some() {
             job.array = instance_array(job);
         }
         let Some((source, bias)) = job.instances else { continue };
@@ -8574,11 +8746,21 @@ fn record_jobs(
                 u64,
                 Vec<u64>,
             )> = None;
-            if !job.top && omm_enabled && !job.omm_geoms.is_empty() {
+            if !job.top
+                && omm_enabled
+                && job
+                    .omm_geoms
+                    .iter()
+                    .any(|&(g, vb, ..)| vb != 0 && omm_eligible_geometry(job.geometries[g].Flags))
+            {
                 batch_map = None;
                 let mut bake_inputs: Vec<omm::BakeGeometryInput> = Vec::new();
                 for &(g, title_vb, quantised, title_stride) in &job.omm_geoms {
                     if title_vb == 0 {
+                        continue;
+                    }
+                    let d = &job.geometries[g];
+                    if !omm_eligible_geometry(d.Flags) {
                         continue;
                     }
                     let hdr = if quantised { HEADER } else { 0 };
@@ -8586,7 +8768,6 @@ fn record_jobs(
                         continue;
                     };
                     omm::register_alpha_source(job.dest, g as u32, src);
-                    let d = &job.geometries[g];
                     // SAFETY: `d` is `TRIANGLES`.
                     let t = unsafe { d.Anonymous.Triangles };
                     let tri_count = triangles_of(d);
@@ -8609,6 +8790,9 @@ fn record_jobs(
                 }
                 omm_links = (0..job.geometries.len() as u32)
                     .map(|g| {
+                        if !omm_eligible_geometry(job.geometries[g as usize].Flags) {
+                            return None;
+                        }
                         job_prepared_omm
                             .as_ref()
                             .and_then(|p| p.link_for(g).map(|(link, _)| link))
@@ -9461,7 +9645,7 @@ fn record_jobs(
         }
     }
     for (dest, resource, gpu, span, holds) in &sc.tops {
-        shown_built(defer_list, compute_pending, *dest, resource, *gpu, span, holds);
+        shown_built(l, defer_list, compute_pending, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), jobs, &sc.descs, parallel.is_some());
     if let Some((scratch_res, recycle)) = scratch {
@@ -13215,5 +13399,88 @@ mod live_parts_tests {
         assert!(!needs_rehydrate_staging(false, true, &job));
         assert!(!needs_rehydrate_staging(true, false, &job));
         assert_eq!(slim::REHYDRATE_COMPACT_MIN_BYTES, 16 << 10);
+    }
+
+    #[test]
+    fn async_tlas_launch_gate_and_shown_seq_ordering() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use super::{InflightSeqs, LaunchGate, inflight_wait_target, should_apply_shown_remake};
+
+        // 1. Abandoned compute list disarms without invoking `retire`.
+        let retired = Arc::new(AtomicUsize::new(0));
+        let disarmed = Arc::new(AtomicUsize::new(0));
+        {
+            let launched = Arc::new(AtomicBool::new(false));
+            let r = Arc::clone(&retired);
+            let d = Arc::clone(&disarmed);
+            let _gate = LaunchGate {
+                launched,
+                inner: Some((1u32, move |_| { r.fetch_add(1, Ordering::Relaxed); }, move |_| { d.fetch_add(1, Ordering::Relaxed); })),
+            };
+        }
+        assert_eq!((retired.load(Ordering::Relaxed), disarmed.load(Ordering::Relaxed)), (0, 1));
+
+        // 2. Launched compute list retires only when dropped (after `buildq::retire()`).
+        let launched = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&retired);
+        let d = Arc::clone(&disarmed);
+        let gate = LaunchGate {
+            launched: Arc::clone(&launched),
+            inner: Some((2u32, move |_| { r.fetch_add(1, Ordering::Relaxed); }, move |_| { d.fetch_add(1, Ordering::Relaxed); })),
+        };
+        launched.store(true, Ordering::Release);
+        assert_eq!(retired.load(Ordering::Relaxed), 0);
+        drop(gate);
+        assert_eq!((retired.load(Ordering::Relaxed), disarmed.load(Ordering::Relaxed)), (1, 1));
+
+        // 3. Monotonic `Shown::build_seq` rejects stale out-of-order `Remake` drops.
+        assert!(should_apply_shown_remake(None, 1));
+        assert!(should_apply_shown_remake(Some(0), 1));
+        assert!(should_apply_shown_remake(Some(4), 5));
+        assert!(!should_apply_shown_remake(Some(5), 5));
+        assert!(!should_apply_shown_remake(Some(5), 4));
+
+        // 4. `InflightSeqs` tracks exact max seq per key/range without over-draining later jobs,
+        //    and `inflight_wait_target` still waits for any unrecorded TLAS ahead of `done`.
+        let mut inflight = InflightSeqs::default();
+        inflight.insert(0x1000, 3);
+        inflight.insert(0x1000, 7);
+        inflight.insert(0x2000, 9);
+        assert_eq!(inflight.seq_of(0x1000), Some(7));
+        assert_eq!(inflight.max_seq_in_range(0x1000, 0x1500), 7);
+        assert_eq!(inflight.max_seq_in_range(0x1000, 0x2001), 9);
+        assert_eq!(inflight.max_seq_in_range(0x3000, 0x4000), 0);
+        assert_eq!(inflight_wait_target(2, 0, 7), 7);
+        assert_eq!(inflight_wait_target(2, 5, 0), 5);
+        assert_eq!(inflight_wait_target(2, 5, 7), 7);
+        assert_eq!(inflight_wait_target(2, 8, 7), 8);
+        assert_eq!(inflight_wait_target(8, 8, 7), 0);
+        inflight.remove(0x1000);
+        assert_eq!(inflight.seq_of(0x1000), Some(7));
+        inflight.remove(0x1000);
+        assert_eq!(inflight.seq_of(0x1000), None);
+        assert!(!inflight.is_empty());
+        inflight.remove(0x2000);
+        assert!(inflight.is_empty());
+    }
+
+    #[test]
+    fn omm_skips_opaque_geometries() {
+        use super::omm_eligible_geometry;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION,
+            D3D12_RAYTRACING_GEOMETRY_FLAG_NONE, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            D3D12_RAYTRACING_GEOMETRY_FLAGS,
+        };
+        assert!(omm_eligible_geometry(D3D12_RAYTRACING_GEOMETRY_FLAG_NONE));
+        assert!(omm_eligible_geometry(D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION));
+        assert!(!omm_eligible_geometry(D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE));
+        assert!(!omm_eligible_geometry(D3D12_RAYTRACING_GEOMETRY_FLAGS(
+            D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0
+                | D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0,
+        )));
     }
 }
