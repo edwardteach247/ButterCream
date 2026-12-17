@@ -40,6 +40,18 @@ const DEFAULT_THRESHOLD: u32 = 256;
 const DEFAULT_CHUNK_DRAWS: u32 = 512;
 const DEFAULT_CHUNK_WEIGHT: u32 = 1152;
 const MAX_RECYCLED_CHUNKS: usize = 32;
+/// Maximum contiguous same-list chunks a single worker may coalesce onto one
+/// open `HostList` before closing (caps tail latency while collapsing bursts).
+const MAX_WORKER_COALESCED_CHUNKS: usize = 8;
+/// Maximum queued entries inspected from the head when hunting for the next
+/// contiguous chunk, preserving FIFO fairness for earlier title lists under backlog.
+const COALESCE_SCAN_WINDOW: usize = 8;
+/// Upper bounds of a "tiny tail" chunk: cheaper to append onto its predecessor's
+/// already-open `HostList` than to wake a second worker, replay `LogicalState`,
+/// `Close()`, and incur a GPU command-list boundary.
+const TINY_TAIL_MAX_DRAWS: u32 = 64;
+const TINY_TAIL_MAX_WEIGHT: u32 = 128;
+const TINY_TAIL_MAX_OPS: usize = 256;
 
 struct Config {
     enabled: bool,
@@ -112,6 +124,34 @@ static ENABLED_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8:
 static THRESHOLD_CACHE: AtomicU32 = AtomicU32::new(0);
 static CHUNK_DRAWS_CACHE: AtomicU32 = AtomicU32::new(0);
 static CHUNK_WEIGHT_CACHE: AtomicU32 = AtomicU32::new(0);
+static COALESCE_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Runtime-only (`RUNTIME_ONLY` in `pipeline/manifest.rs`, zero shader-cache impact):
+/// enables parallel-encode chunk coalescing (worker tail-chaining before
+/// `close_title()`, initial-pop tiny-tail fusion, backlog-aware `2x` seal budget,
+/// `resolve_pending_parts` run-steal), leading-prelude merge into an open
+/// `Host::submit` `PreBatch`, and hoisted `MdeiGather` group flattening
+/// (`LARP_COALESCE_LISTS=1|0`, default ON).
+#[inline(always)]
+pub(crate) fn coalesce_lists() -> bool {
+    match COALESCE_CACHE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_coalesce_cache(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn init_coalesce_cache() -> bool {
+    let on = parse_bool_default_on("LARP_COALESCE_LISTS");
+    COALESCE_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    tracing::info!(
+        on,
+        "command lists: encode chunk & leading-prelude coalescing (LARP_COALESCE_LISTS)"
+    );
+    on
+}
 
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
@@ -350,6 +390,10 @@ pub(crate) struct EncodeChunk {
     /// `prev.end_at_write.is_none()`, and identical `own_rt_launches` can be
     /// coalesced into a single `HostList` without re-replaying `initial_state`.
     pub(crate) seq: u32,
+    /// Draw/dispatch/indirect count and weighted op cost populated at `seal_now()`
+    /// for O(1) tiny-tail and coalescing budget checks.
+    pub(crate) draws: u32,
+    pub(crate) weight: u32,
     pub(crate) own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
     pub(crate) initial_state: LogicalState,
     pub(crate) ops: Vec<EncodeOp>,
@@ -373,6 +417,8 @@ impl EncodeChunk {
         self.title_list = 0;
         self.alloc_kind = crate::allocators::DIRECT;
         self.seq = 0;
+        self.draws = 0;
+        self.weight = 0;
         self.own_rt_launches.clear();
         self.initial_state.clear();
         self.ops.clear();
@@ -540,7 +586,7 @@ impl ChunkHandle {
         let Some(p) = POOL.get() else {
             return 0;
         };
-        Self::try_steal_run_from(handles, p, run_chunks_coalesced)
+        Self::try_steal_run_from(handles, p, coalesce_lists(), run_chunks_coalesced)
     }
 
     #[cfg(test)]
@@ -553,13 +599,14 @@ impl ChunkHandle {
             return false;
         }
         let job = {
-            let mut q = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
-            let found = q
+            let mut qs = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
+            let found = qs
+                .jobs
                 .iter()
                 .position(|j| Arc::ptr_eq(&j.slot, &self.slot))
-                .and_then(|pos| q.remove(pos));
+                .and_then(|pos| qs.jobs.remove(pos));
             if found.is_some() {
-                p.queued.store(q.len(), Ordering::Release);
+                p.queued.store(qs.jobs.len(), Ordering::Release);
             }
             found
         };
@@ -577,6 +624,7 @@ impl ChunkHandle {
     fn try_steal_run_from(
         handles: &[&ChunkHandle],
         p: &EncodePool,
+        allow_coalesce: bool,
         runner: fn(&[&EncodeChunk]) -> EncodedChunk,
     ) -> usize {
         let Some(first) = handles.first() else {
@@ -587,40 +635,30 @@ impl ChunkHandle {
         }
         let mut stolen: Vec<Job> = Vec::with_capacity(handles.len().min(4));
         {
-            let mut q = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
-            let Some(pos) = q.iter().position(|j| Arc::ptr_eq(&j.slot, &first.slot)) else {
+            let mut qs = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
+            let Some(pos) = qs.jobs.iter().position(|j| Arc::ptr_eq(&j.slot, &first.slot)) else {
                 return 0;
             };
-            stolen.push(q.remove(pos).unwrap());
-            for h in &handles[1..] {
-                if h.slot.ready.load(Ordering::Acquire) {
-                    break;
+            stolen.push(qs.jobs.remove(pos).unwrap());
+            if allow_coalesce {
+                for h in &handles[1..] {
+                    if h.slot.ready.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let prev = &stolen.last().unwrap().chunk;
+                    if prev.end_at_write.is_some() {
+                        break;
+                    }
+                    let Some(next_pos) = qs.jobs.iter().position(|j| Arc::ptr_eq(&j.slot, &h.slot)) else {
+                        break;
+                    };
+                    if !chunks_can_coalesce(prev, &qs.jobs[next_pos].chunk) {
+                        break;
+                    }
+                    stolen.push(qs.jobs.remove(next_pos).unwrap());
                 }
-                let prev = &stolen.last().unwrap().chunk;
-                if prev.end_at_write.is_some() {
-                    break;
-                }
-                let Some(next_pos) = q.iter().position(|j| Arc::ptr_eq(&j.slot, &h.slot)) else {
-                    break;
-                };
-                let can_merge = {
-                    let next = &q[next_pos].chunk;
-                    next.title_list == prev.title_list
-                        && next.alloc_kind == prev.alloc_kind
-                        && prev.seq.wrapping_add(1) == next.seq
-                        && next.own_rt_launches.len() == prev.own_rt_launches.len()
-                        && next
-                            .own_rt_launches
-                            .iter()
-                            .zip(prev.own_rt_launches.iter())
-                            .all(|(a, b)| Arc::ptr_eq(a, b))
-                };
-                if !can_merge {
-                    break;
-                }
-                stolen.push(q.remove(next_pos).unwrap());
             }
-            p.queued.store(q.len(), Ordering::Release);
+            p.queued.store(qs.jobs.len(), Ordering::Release);
         }
         let n = stolen.len();
         let _zone = larp_tracy::zone_fine!("encode: steal self");
@@ -676,19 +714,163 @@ struct Job {
     slot: Arc<ChunkSlot>,
 }
 
+#[inline]
+fn is_tiny_tail_chunk(chunk: &EncodeChunk) -> bool {
+    chunk.draws <= TINY_TAIL_MAX_DRAWS
+        && chunk.weight <= TINY_TAIL_MAX_WEIGHT
+        && chunk.ops.len() <= TINY_TAIL_MAX_OPS
+}
+
+#[inline]
+fn rt_launches_eq(
+    a: &[Arc<crate::rt::buildq::Pending>],
+    b: &[Arc<crate::rt::buildq::Pending>],
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+/// True iff `next` immediately continues `prev` on the same title list and
+/// command-list type with no intervening hard cut (`end_at_write`, `ValueWait`
+/// `seq` gap, `u32::MAX` wrap, or differing `own_rt_launches`).
+#[inline]
+fn chunks_can_coalesce(prev: &EncodeChunk, next: &EncodeChunk) -> bool {
+    prev.end_at_write.is_none()
+        && next.title_list == prev.title_list
+        && next.alloc_kind == prev.alloc_kind
+        && prev.seq.wrapping_add(1) == next.seq
+        && rt_launches_eq(&prev.own_rt_launches, &next.own_rt_launches)
+}
+
+/// Lightweight continuation key for the last chunk replayed onto an open
+/// `HostList`, allowing workers to recycle finished `EncodeChunk` buffers
+/// immediately while checking whether `seq + 1` can tail-chain before close.
+struct ChunkRunTail {
+    title_list: usize,
+    alloc_kind: usize,
+    seq: u32,
+    own_rt_launches: Vec<Arc<crate::rt::buildq::Pending>>,
+}
+
+impl ChunkRunTail {
+    fn from_chunk(chunk: &EncodeChunk) -> Self {
+        Self {
+            title_list: chunk.title_list,
+            alloc_kind: chunk.alloc_kind,
+            seq: chunk.seq,
+            own_rt_launches: chunk.own_rt_launches.clone(),
+        }
+    }
+
+    #[inline]
+    fn can_follow(&self, next: &EncodeChunk) -> bool {
+        next.title_list == self.title_list
+            && next.alloc_kind == self.alloc_kind
+            && self.seq.wrapping_add(1) == next.seq
+            && rt_launches_eq(&self.own_rt_launches, &next.own_rt_launches)
+    }
+}
+
+struct EncodeQueue {
+    jobs: VecDeque<Job>,
+    /// Workers currently parked in `EncodePool::cv.wait`, guarded by `queue` so
+    /// `dispatch_chunk` skips redundant `notify_one` calls when all workers are busy.
+    idle_workers: usize,
+}
+
 struct EncodePool {
-    queue: Mutex<VecDeque<Job>>,
+    queue: Mutex<EncodeQueue>,
     queued: std::sync::atomic::AtomicUsize,
     cv: Condvar,
 }
 
+impl EncodePool {
+    /// Pops the oldest job plus any immediately contiguous tiny tail chunks within
+    /// [`COALESCE_SCAN_WINDOW`]. Full-size successors stay queued while `first`
+    /// encodes so idle/finishing sibling workers can encode them in parallel (and
+    /// are still tail-chained by [`Self::try_pop_next_coalesced`] if unclaimed).
+    fn pop_initial_run_locked(qs: &mut EncodeQueue, allow_coalesce: bool) -> Option<(Job, Vec<Job>)> {
+        let first = qs.jobs.pop_front()?;
+        let mut extras = Vec::new();
+        if allow_coalesce {
+            while 1 + extras.len() < MAX_WORKER_COALESCED_CHUNKS {
+                let prev = extras.last().map_or(&first.chunk, |j: &Job| &j.chunk);
+                if prev.end_at_write.is_some() {
+                    break;
+                }
+                let Some(pos) = qs
+                    .jobs
+                    .iter()
+                    .take(COALESCE_SCAN_WINDOW)
+                    .position(|j| chunks_can_coalesce(prev, &j.chunk) && is_tiny_tail_chunk(&j.chunk))
+                else {
+                    break;
+                };
+                if let Some(next) = qs.jobs.remove(pos) {
+                    extras.push(next);
+                }
+            }
+        }
+        Some((first, extras))
+    }
+
+    /// Called after a worker finishes encoding a chunk and right BEFORE calling
+    /// `HostList::close_title()`. Because the calling worker is immediately ready
+    /// for another job, claiming the contiguous `seq + 1` successor within
+    /// [`COALESCE_SCAN_WINDOW`] keeps full parallelism while avoiding a second
+    /// `HostList`, `State::replay`, `Close()`, and GPU list boundary.
+    fn try_pop_next_coalesced(
+        &self,
+        tail: &ChunkRunTail,
+        total_weight: u32,
+        max_weight: u32,
+        allow_coalesce: bool,
+    ) -> Option<Job> {
+        if !allow_coalesce || self.queued.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut qs = larp_tracy::lock_mutex(&self.queue, larp_tracy::location!("lock wait: encode::queue"));
+        let pos = qs.jobs.iter().take(COALESCE_SCAN_WINDOW).position(|j| {
+            tail.can_follow(&j.chunk) && (total_weight < max_weight || is_tiny_tail_chunk(&j.chunk))
+        })?;
+        let job = qs.jobs.remove(pos)?;
+        self.queued.store(qs.jobs.len(), Ordering::Release);
+        Some(job)
+    }
+}
+
 static POOL: OnceLock<Arc<EncodePool>> = OnceLock::new();
+
+#[inline(always)]
+fn pool_queued() -> usize {
+    POOL.get().map_or(0, |p| p.queued.load(Ordering::Relaxed))
+}
+
+/// Adaptive `(soft_weight, hard_draws, hard_weight)` seal budgets: stays `1x`
+/// whenever the worker queue is empty (feeding idle workers immediately and
+/// keeping tail chunks balanced), and scales to `2x` while `queued > 0` under
+/// `LARP_COALESCE_LISTS=1` so saturated workers receive larger contiguous lists.
+#[inline(always)]
+const fn adaptive_seal_budgets(
+    base_draws: u32,
+    base_weight: u32,
+    queued: usize,
+    coalesce: bool,
+) -> (u32, u32, u32) {
+    let scale = if coalesce && queued > 0 { 2 } else { 1 };
+    let soft_weight = base_weight.saturating_mul(scale);
+    let hard_draws = base_draws.saturating_mul(scale);
+    let hard_weight = (base_weight.saturating_mul(3) / 2).saturating_mul(scale);
+    (soft_weight, hard_draws, hard_weight)
+}
 
 fn pool() -> &'static Arc<EncodePool> {
     POOL.get_or_init(|| {
         let workers = config().workers.max(1);
         let shared = Arc::new(EncodePool {
-            queue: Mutex::new(VecDeque::with_capacity(32)),
+            queue: Mutex::new(EncodeQueue {
+                jobs: VecDeque::with_capacity(32),
+                idle_workers: 0,
+            }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
         });
@@ -713,19 +895,85 @@ fn pool() -> &'static Arc<EncodePool> {
 
 fn worker_loop(pool: &EncodePool) {
     loop {
-        let job = {
-            let mut q = larp_tracy::lock_mutex(&pool.queue, larp_tracy::location!("lock wait: encode::queue"));
+        let (first, extras) = {
+            let mut qs = larp_tracy::lock_mutex(&pool.queue, larp_tracy::location!("lock wait: encode::queue"));
             loop {
-                if let Some(job) = q.pop_front() {
-                    pool.queued.store(q.len(), Ordering::Release);
-                    break job;
+                if let Some(run) = EncodePool::pop_initial_run_locked(&mut qs, coalesce_lists()) {
+                    pool.queued.store(qs.jobs.len(), Ordering::Release);
+                    break run;
                 }
-                q = pool.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                qs.idle_workers += 1;
+                qs = pool.cv.wait(qs).unwrap_or_else(|e| e.into_inner());
+                qs.idle_workers -= 1;
             }
         };
-        let encoded = run_chunk(&job.chunk);
-        job.slot.publish(encoded);
-        return_recycled_chunk(job.chunk);
+        run_worker_job(pool, first, extras);
+    }
+}
+
+fn run_worker_job(pool: &EncodePool, first: Job, extras: Vec<Job>) {
+    let _zone = larp_tracy::zone!("encode: chunk");
+    let _dir_pin = crate::shadow::dir_pin();
+    let allow_coalesce = coalesce_lists();
+    let max_weight = chunk_weight().saturating_mul(4);
+    let first_slot = first.slot;
+    let mut encoder = match OpenChunkEncoder::open(&first.chunk) {
+        Ok(enc) => enc,
+        Err(empty) => {
+            return_recycled_chunk(first.chunk);
+            first_slot.publish(empty);
+            for extra in extras {
+                extra.slot.publish_merged();
+                return_recycled_chunk(extra.chunk);
+            }
+            return;
+        }
+    };
+    let mut run_len = 1usize;
+    let mut total_weight = first.chunk.weight;
+    let mut last_end_at_write = first.chunk.end_at_write;
+    let mut tail = (allow_coalesce && last_end_at_write.is_none()).then(|| ChunkRunTail::from_chunk(&first.chunk));
+    encoder.replay(&first.chunk);
+    return_recycled_chunk(first.chunk);
+
+    let mut merged_slots: Vec<Arc<ChunkSlot>> = Vec::new();
+    for extra in extras {
+        run_len += 1;
+        total_weight = total_weight.saturating_add(extra.chunk.weight);
+        last_end_at_write = extra.chunk.end_at_write;
+        if let Some(t) = tail.as_mut() {
+            t.seq = extra.chunk.seq;
+        }
+        encoder.replay(&extra.chunk);
+        merged_slots.push(extra.slot);
+        return_recycled_chunk(extra.chunk);
+    }
+
+    while allow_coalesce
+        && last_end_at_write.is_none()
+        && run_len < MAX_WORKER_COALESCED_CHUNKS
+        && let Some(ref mut t) = tail
+    {
+        let Some(next) = pool.try_pop_next_coalesced(t, total_weight, max_weight, true) else {
+            break;
+        };
+        run_len += 1;
+        total_weight = total_weight.saturating_add(next.chunk.weight);
+        last_end_at_write = next.chunk.end_at_write;
+        t.seq = next.chunk.seq;
+        encoder.replay(&next.chunk);
+        merged_slots.push(next.slot);
+        return_recycled_chunk(next.chunk);
+    }
+
+    let merged_count = merged_slots.len() as u64;
+    let encoded = encoder.finish(last_end_at_write);
+    first_slot.publish(encoded);
+    for slot in merged_slots {
+        slot.publish_merged();
+    }
+    if merged_count > 0 {
+        CHUNKS_COALESCED.fetch_add(merged_count, Ordering::Relaxed);
     }
 }
 
@@ -733,12 +981,15 @@ fn dispatch_chunk(chunk: Box<EncodeChunk>) -> ChunkHandle {
     let slot = ChunkSlot::take_or_new();
     let handle = ChunkHandle { slot: Arc::clone(&slot) };
     let p = pool();
-    {
-        let mut q = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
-        q.push_back(Job { chunk, slot });
-        p.queued.store(q.len(), Ordering::Release);
+    let notify = {
+        let mut qs = larp_tracy::lock_mutex(&p.queue, larp_tracy::location!("lock wait: encode::queue"));
+        qs.jobs.push_back(Job { chunk, slot });
+        p.queued.store(qs.jobs.len(), Ordering::Release);
+        qs.idle_workers > 0
+    };
+    if notify {
+        p.cv.notify_one();
     }
-    p.cv.notify_one();
     let n = CHUNKS_DISPATCHED.fetch_add(1, Ordering::Relaxed) + 1;
     let f = crate::frame::current();
     let prev = LAST_REPORT_FRAME.load(Ordering::Relaxed);
@@ -793,33 +1044,41 @@ fn check_rt_trace_cut_slow(
     host.rt_wait_before(own_rt_launches.to_vec());
 }
 
-fn run_chunk(chunk: &EncodeChunk) -> EncodedChunk {
-    run_chunks_coalesced(&[chunk])
+/// Open `HostList` + `State` session shared by [`run_chunks_coalesced`] and
+/// [`run_worker_job`] so contiguous chunks carry `stage_state`, `loom`,
+/// `BOUND_VIEW_HEAP_CLOBBERED`, MDEI gather jobs, and `State` across chunks
+/// with a single `State::replay(&host)` at chunk 0.
+struct OpenChunkEncoder {
+    host: Box<HostList>,
+    done_hosts: Vec<Box<HostList>>,
+    state: Box<State>,
+    alloc_kind: usize,
+    is_compute: bool,
 }
 
-/// Encodes 1 or more contiguous same-list `EncodeChunk`s onto a SINGLE open
-/// `HostList` + `State` (`V3-3.3` coalesced encoding), applying `initial_state`
-/// and `state.replay(&host)` strictly ONCE at chunk 0.
-fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
-    let _zone = larp_tracy::zone!("encode: chunk");
-    // `V3-4.5`: Hold one re-entrant `ShadowDir` EBR pin across the entire non-blocking
-    // chunk replay, eliminating ~95% of per-draw `XCHG` instructions on encode workers!
-    let _dir_pin = crate::shadow::dir_pin();
-    let mut state = crate::list::spare_state();
-    let Some(&first) = chunks.first() else {
-        return EncodedChunk { hosts: Vec::new(), state };
-    };
-    let alloc_kind = first.alloc_kind;
-    let is_compute = alloc_kind == crate::allocators::COMPUTE;
-    let Some(mut host) = crate::list::fresh_list(alloc_kind) else {
-        return EncodedChunk { hosts: Vec::new(), state };
-    };
-    let mut done_hosts: Vec<Box<HostList>> = Vec::new();
-    crate::cardzones::own(&host, crate::cardzones::START);
-    first.initial_state.apply_to(&mut state);
-    state.replay(&host);
+impl OpenChunkEncoder {
+    fn open(first: &EncodeChunk) -> Result<Self, EncodedChunk> {
+        let mut state = crate::list::spare_state();
+        let alloc_kind = first.alloc_kind;
+        let Some(host) = crate::list::fresh_list(alloc_kind) else {
+            return Err(EncodedChunk { hosts: Vec::new(), state });
+        };
+        crate::cardzones::own(&host, crate::cardzones::START);
+        first.initial_state.apply_to(&mut state);
+        state.replay(&host);
+        Ok(Self {
+            host,
+            done_hosts: Vec::new(),
+            state,
+            alloc_kind,
+            is_compute: alloc_kind == crate::allocators::COMPUTE,
+        })
+    }
 
-    for &chunk in chunks {
+    fn replay(&mut self, chunk: &EncodeChunk) {
+        let Self { host, done_hosts, state, alloc_kind, is_compute } = self;
+        let alloc_kind = *alloc_kind;
+        let is_compute = *is_compute;
         for &op in &chunk.ops {
         match op {
             EncodeOp::SetPipeline(p) => {
@@ -908,31 +1167,31 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                     crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                     continue;
                 }
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
-                state.draw(&host, vertices, instances, first, first_instance);
+                check_rt_trace_cut(host, done_hosts, state, alloc_kind, &chunk.own_rt_launches);
+                state.draw(host, vertices, instances, first, first_instance);
             }
             EncodeOp::DrawIndexed { indices, instances, first, base, first_instance } => {
                 if is_compute {
                     crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                     continue;
                 }
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
-                state.draw_indexed(&host, indices, instances, first, base, first_instance);
+                check_rt_trace_cut(host, done_hosts, state, alloc_kind, &chunk.own_rt_launches);
+                state.draw_indexed(host, indices, instances, first, base, first_instance);
             }
             EncodeOp::Dispatch { x, y, z, threads } => {
                 if crate::gametaa::wanted() {
                     crate::gametaa::dispatching(chunk.title_list as This);
                 }
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
-                state.dispatch(&host, x, y, z, threads);
+                check_rt_trace_cut(host, done_hosts, state, alloc_kind, &chunk.own_rt_launches);
+                state.dispatch(host, x, y, z, threads);
             }
             EncodeOp::DispatchMesh { x } => {
                 if is_compute {
                     crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                     continue;
                 }
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
-                state.dispatch_mesh(&host, x);
+                check_rt_trace_cut(host, done_hosts, state, alloc_kind, &chunk.own_rt_launches);
+                state.dispatch_mesh(host, x);
             }
             EncodeOp::ExecuteIndirect { kind, stride, max, records_idx, counter, has_counter, sig_raw } => {
                 const DISPATCH: u32 = 2;
@@ -940,16 +1199,16 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                     crate::queues::guard(crate::queues::DRAW_ON_COMPUTE);
                     continue;
                 }
-                check_rt_trace_cut(&mut host, &mut done_hosts, &mut state, alloc_kind, &chunk.own_rt_launches);
+                check_rt_trace_cut(host, done_hosts, state, alloc_kind, &chunk.own_rt_launches);
                 let records = chunk.indirect_records[records_idx as usize];
                 let outcome = state.execute_indirect(
-                    &host,
+                    host,
                     (kind, stride, max),
                     records,
                     has_counter.then_some(counter),
                 );
                 if kind != DISPATCH && outcome != crate::draw::IndirectOutcome::MaskedOut {
-                    state.queried(&host, outcome == crate::draw::IndirectOutcome::Ran);
+                    state.queried(host, outcome == crate::draw::IndirectOutcome::Ran);
                 }
                 if outcome == crate::draw::IndirectOutcome::Dropped {
                     crate::list::note_indirect_dropped(
@@ -964,28 +1223,28 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
             }
             EncodeOp::BarrierGroups { group_off, group_len } => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
                 host.note_barrier_after_write();
                 let groups = &chunk.barrier_groups[group_off as usize..(group_off + group_len) as usize];
-                let _orders = crate::barriers::title_groups_from_snapshot(&host, groups, &chunk.barrier_words);
+                let _orders = crate::barriers::title_groups_from_snapshot(host, groups, &chunk.barrier_words);
                 #[cfg(feature = "diagnostics")]
                 if _orders {
-                    crate::barriers::title_ordered_indirect(&host);
+                    crate::barriers::title_ordered_indirect(host);
                 }
             }
             EncodeOp::LegacyBarrier { off, len } => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
                 let slice = &chunk.legacy_barriers[off as usize..(off + len) as usize];
-                crate::list::barrier_on(&host, slice);
+                crate::list::barrier_on(host, slice);
             }
             EncodeOp::SyncWait { flags, control } => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
-                crate::list::sync_wait_on(&host, flags, control);
+                crate::list::sync_wait_on(host, flags, control);
             }
             EncodeOp::ClearRtv { view_idx, color, rects_off, rects_len } => {
                 if is_compute {
@@ -993,12 +1252,12 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                     continue;
                 }
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
                 let record = chunk.rtv_records[view_idx as usize];
                 let rects = (rects_len > 0)
                     .then(|| &chunk.rects[rects_off as usize..(rects_off + rects_len) as usize]);
-                crate::list::clear_rtv_on(&host, record, &color, rects);
+                crate::list::clear_rtv_on(host, record, &color, rects);
             }
             EncodeOp::ClearDsv { view_idx, flags, depth, stencil, rects_off, rects_len } => {
                 if is_compute {
@@ -1006,32 +1265,32 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                     continue;
                 }
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
                 let record = chunk.rtv_records[view_idx as usize];
                 let rects = (rects_len > 0)
                     .then(|| &chunk.rects[rects_off as usize..(rects_off + rects_len) as usize]);
-                crate::list::clear_dsv_on(&host, record, flags, depth, stencil, rects);
+                crate::list::clear_dsv_on(host, record, flags, depth, stencil, rects);
             }
             EncodeOp::CopyBufferRegion { dst, dst_offset, src, src_offset, len } => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
-                crate::list::copy_buffer_region_on(&host, dst as This, dst_offset, src as This, src_offset, len);
+                crate::list::copy_buffer_region_on(host, dst as This, dst_offset, src as This, src_offset, len);
             }
             EncodeOp::CopyResource { dst, src } => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
-                crate::list::copy_resource_on(&host, dst as This, src as This);
+                crate::list::copy_resource_on(host, dst as This, src as This);
             }
             EncodeOp::CopyTextureRegion(idx) => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
                 let args = chunk.copy_tex[idx as usize];
                 crate::list::copy_texture_region_on(
-                    &host,
+                    host,
                     args.dst,
                     args.x,
                     args.y,
@@ -1046,30 +1305,53 @@ fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
                     continue;
                 }
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
-                crate::list::resolve_on(&host, dst as This, dst_sub, src as This, src_sub, format);
+                crate::list::resolve_on(host, dst as This, dst_sub, src as This, src_sub, format);
             }
             EncodeOp::DeferWrite { address, what, bytes } => {
                 if state.has_pending_mdei() {
-                    state.flush_mdei(&host);
+                    state.flush_mdei(host);
                 }
-                crate::list::defer_write_on(&host, address, what, usize::from(bytes));
+                crate::list::defer_write_on(host, address, what, usize::from(bytes));
             }
         }
         }
     }
 
-    if state.has_pending_mdei() {
-        state.flush_mdei(&host);
+    fn finish(mut self, end_at_write: Option<(u64, crate::queue::Written, u8)>) -> EncodedChunk {
+        if self.state.has_pending_mdei() {
+            self.state.flush_mdei(&self.host);
+        }
+        if let Some((address, what, bytes)) = end_at_write {
+            crate::list::defer_write_on(&self.host, address, what, usize::from(bytes));
+            self.host.end_at_write();
+        }
+        self.host.close_title();
+        self.done_hosts.push(self.host);
+        EncodedChunk { hosts: self.done_hosts, state: self.state }
     }
-    if let Some((address, what, bytes)) = chunks.last().and_then(|c| c.end_at_write) {
-        crate::list::defer_write_on(&host, address, what, usize::from(bytes));
-        host.end_at_write();
+}
+
+/// Encodes 1 or more contiguous same-list `EncodeChunk`s onto a SINGLE open
+/// `HostList` + `State` (`V3-3.3` coalesced encoding), applying `initial_state`
+/// and `state.replay(&host)` strictly ONCE at chunk 0.
+fn run_chunks_coalesced(chunks: &[&EncodeChunk]) -> EncodedChunk {
+    let _zone = larp_tracy::zone!("encode: chunk");
+    // `V3-4.5`: Hold one re-entrant `ShadowDir` EBR pin across the entire non-blocking
+    // chunk replay, eliminating ~95% of per-draw `XCHG` instructions on encode workers!
+    let _dir_pin = crate::shadow::dir_pin();
+    let Some(&first) = chunks.first() else {
+        return EncodedChunk { hosts: Vec::new(), state: crate::list::spare_state() };
+    };
+    let mut encoder = match OpenChunkEncoder::open(first) {
+        Ok(enc) => enc,
+        Err(empty) => return empty,
+    };
+    for &chunk in chunks {
+        encoder.replay(chunk);
     }
-    host.close_title();
-    done_hosts.push(host);
-    EncodedChunk { hosts: done_hosts, state }
+    encoder.finish(chunks.last().and_then(|c| c.end_at_write))
 }
 
 /// Per-`List` producer state held inside `Option<Box<ListEncoder>>` and retained
@@ -1139,6 +1421,8 @@ impl ListEncoder {
         self.cur.clear_for_reuse();
         self.cur.title_list = title_list;
         self.cur.alloc_kind = alloc_kind;
+        // Leave a guaranteed `seq` gap after any prior split-mode run on this list.
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.cur.seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.cur.own_rt_launches.clone_from(&self.own_rt_launches);
@@ -1166,25 +1450,40 @@ impl ListEncoder {
         }
     }
 
-    /// Soft boundary seal: when the current chunk has reached `chunk_weight()`
-    /// (~250 us of work) and already contains at least one draw/dispatch, seal
-    /// RIGHT BEFORE a `SetPipeline`/`SetTargets`/barrier boundary so consecutive
-    /// MDEI batches stay unbroken inside one chunk.
+    /// Breaks chunk-coalescing continuity before `self.cur` (e.g. at a
+    /// `ValueWait` cut in `list::cut`) so `self.cur` can never merge with an
+    /// earlier chunk across a hard synchronization boundary.
+    #[inline]
+    pub(crate) fn break_coalesce_chain(&mut self) {
+        self.cur.seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+    }
+
+    /// Soft boundary seal: when the current chunk has reached the adaptive
+    /// `chunk_weight()` (`1x` idle queue, `2x` while `EncodePool` is backlogged)
+    /// and already contains at least 32 draws/dispatches, seal RIGHT BEFORE a
+    /// `SetPipeline`/`SetTargets`/barrier boundary so consecutive MDEI batches
+    /// stay unbroken inside one chunk.
     #[inline]
     pub(crate) fn maybe_seal_before_boundary(&mut self) -> Option<ChunkHandle> {
-        if self.draws_in_chunk >= 32 && self.weight_in_chunk >= chunk_weight() {
-            return self.seal_now();
+        if self.draws_in_chunk >= 32 {
+            let (soft_weight, _, _) =
+                adaptive_seal_budgets(chunk_draws(), chunk_weight(), pool_queued(), coalesce_lists());
+            if self.weight_in_chunk >= soft_weight {
+                return self.seal_now();
+            }
         }
         None
     }
 
     /// Hard seal after a draw/dispatch: caps runaway same-PSO draw runs at
-    /// `1.5 * chunk_weight()` or `chunk_draws()` so no single chunk builds a
-    /// long unstealable tail.
+    /// adaptive `1.5 * chunk_weight()` or `chunk_draws()` (`1x` idle, `2x`
+    /// backlogged) so no single chunk builds a long unstealable tail.
     #[inline]
     pub(crate) fn maybe_seal(&mut self) -> Option<ChunkHandle> {
-        let hard_weight = chunk_weight().saturating_mul(3) / 2;
-        if self.draws_in_chunk < chunk_draws() && self.weight_in_chunk < hard_weight {
+        let (_, hard_draws, hard_weight) =
+            adaptive_seal_budgets(chunk_draws(), chunk_weight(), pool_queued(), coalesce_lists());
+        if self.draws_in_chunk < hard_draws && self.weight_in_chunk < hard_weight {
             return None;
         }
         self.seal_now()
@@ -1208,12 +1507,16 @@ impl ListEncoder {
         bytes: usize,
     ) -> Option<ChunkHandle> {
         self.cur.end_at_write = Some((address, what, bytes as u8));
-        self.seal_now()
+        let handle = self.seal_now();
+        self.break_coalesce_chain();
+        handle
     }
 
     #[cold]
     #[inline(never)]
     fn seal_now(&mut self) -> Option<ChunkHandle> {
+        self.cur.draws = self.draws_in_chunk;
+        self.cur.weight = self.weight_in_chunk;
         let mut next = take_recycled_chunk();
         next.title_list = self.title_list;
         next.alloc_kind = self.alloc_kind;
@@ -1597,7 +1900,7 @@ mod tests {
             EncodedChunk { hosts: Vec::new(), state: Box::new(State::default()) }
         }
         let local_pool = EncodePool {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 0 }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
         };
@@ -1610,10 +1913,10 @@ mod tests {
         let h0 = ChunkHandle { slot: Arc::clone(&s0) };
         let h1 = ChunkHandle { slot: Arc::clone(&s1) };
         {
-            let mut q = local_pool.queue.lock().unwrap();
-            q.push_back(Job { chunk: c0, slot: s0 });
-            q.push_back(Job { chunk: c1, slot: s1 });
-            local_pool.queued.store(q.len(), Ordering::Release);
+            let mut qs = local_pool.queue.lock().unwrap();
+            qs.jobs.push_back(Job { chunk: c0, slot: s0 });
+            qs.jobs.push_back(Job { chunk: c1, slot: s1 });
+            local_pool.queued.store(qs.jobs.len(), Ordering::Release);
         }
         // Steal the second queued chunk first (matching batch steal of tail chunks).
         assert!(h1.try_steal_from(&local_pool, dummy_runner));
@@ -1643,7 +1946,7 @@ mod tests {
         CALLS.store(0, Ordering::Relaxed);
         TOTAL_CHUNKS.store(0, Ordering::Relaxed);
         let local_pool = EncodePool {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 0 }),
             queued: std::sync::atomic::AtomicUsize::new(0),
             cv: Condvar::new(),
         };
@@ -1664,14 +1967,14 @@ mod tests {
         let h1 = ChunkHandle { slot: Arc::clone(&s1) };
         let h2 = ChunkHandle { slot: Arc::clone(&s2) };
         {
-            let mut q = local_pool.queue.lock().unwrap();
-            q.push_back(Job { chunk: c0, slot: s0 });
-            q.push_back(Job { chunk: c1, slot: s1 });
-            q.push_back(Job { chunk: c2, slot: s2 });
-            local_pool.queued.store(q.len(), Ordering::Release);
+            let mut qs = local_pool.queue.lock().unwrap();
+            qs.jobs.push_back(Job { chunk: c0, slot: s0 });
+            qs.jobs.push_back(Job { chunk: c1, slot: s1 });
+            qs.jobs.push_back(Job { chunk: c2, slot: s2 });
+            local_pool.queued.store(qs.jobs.len(), Ordering::Release);
         }
         // c0 + c1 coalesce into 1 runner call; c1.end_at_write stops c2 from merging.
-        let n = ChunkHandle::try_steal_run_from(&[&h0, &h1, &h2], &local_pool, count_runner);
+        let n = ChunkHandle::try_steal_run_from(&[&h0, &h1, &h2], &local_pool, true, count_runner);
         assert_eq!(n, 2);
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
         assert_eq!(TOTAL_CHUNKS.load(Ordering::Relaxed), 2);
@@ -1679,8 +1982,151 @@ mod tests {
         assert!(h0.wait().is_some());
         assert!(h1.wait().is_none()); // absorbed into h0
         // Remaining c2 steals cleanly on its own.
-        let n2 = ChunkHandle::try_steal_run_from(&[&h2], &local_pool, count_runner);
+        let n2 = ChunkHandle::try_steal_run_from(&[&h2], &local_pool, true, count_runner);
         assert_eq!(n2, 1);
         assert!(h2.wait().is_some());
+
+        // With `allow_coalesce = false`, only the first chunk is stolen.
+        let mut d0 = take_recycled_chunk();
+        d0.title_list = 0x3001;
+        d0.seq = 1;
+        let mut d1 = take_recycled_chunk();
+        d1.title_list = 0x3001;
+        d1.seq = 2;
+        let sd0 = ChunkSlot::take_or_new();
+        let sd1 = ChunkSlot::take_or_new();
+        let hd0 = ChunkHandle { slot: Arc::clone(&sd0) };
+        let hd1 = ChunkHandle { slot: Arc::clone(&sd1) };
+        {
+            let mut qs = local_pool.queue.lock().unwrap();
+            qs.jobs.push_back(Job { chunk: d0, slot: sd0 });
+            qs.jobs.push_back(Job { chunk: d1, slot: sd1 });
+            local_pool.queued.store(qs.jobs.len(), Ordering::Release);
+        }
+        assert_eq!(ChunkHandle::try_steal_run_from(&[&hd0, &hd1], &local_pool, false, count_runner), 1);
+        assert_eq!(local_pool.queued.load(Ordering::Acquire), 1);
+        assert_eq!(ChunkHandle::try_steal_run_from(&[&hd1], &local_pool, false, count_runner), 1);
+        assert!(hd0.wait().is_some());
+        assert!(hd1.wait().is_some());
+    }
+
+    fn make_test_job(title_list: usize, alloc_kind: usize, seq: u32, draws: u32, weight: u32) -> Job {
+        let mut chunk = take_recycled_chunk();
+        chunk.title_list = title_list;
+        chunk.alloc_kind = alloc_kind;
+        chunk.seq = seq;
+        chunk.draws = draws;
+        chunk.weight = weight;
+        Job { chunk, slot: ChunkSlot::take_or_new() }
+    }
+
+    #[test]
+    fn worker_pop_and_tail_chain_coalesce_safely_and_preserve_hard_cuts() {
+        let pool = EncodePool {
+            queue: Mutex::new(EncodeQueue { jobs: VecDeque::new(), idle_workers: 2 }),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            cv: Condvar::new(),
+        };
+        let dir = crate::allocators::DIRECT;
+        let cmp = crate::allocators::COMPUTE;
+
+        // Initial pop must NOT steal a full-size successor (leaves it for sibling workers),
+        // even when a tiny tail follows that successor.
+        {
+            let mut qs = pool.queue.lock().unwrap();
+            qs.jobs.push_back(make_test_job(0x4000, dir, 1, 300, 400));
+            qs.jobs.push_back(make_test_job(0x4000, dir, 2, 300, 400));
+            qs.jobs.push_back(make_test_job(0x4000, dir, 3, 12, 16));
+            let (first, extras) = EncodePool::pop_initial_run_locked(&mut qs, true).unwrap();
+            assert_eq!(first.chunk.seq, 1);
+            assert!(extras.is_empty());
+            // Next pop takes seq=2 and eagerly absorbs tiny tail seq=3.
+            let (second, extras2) = EncodePool::pop_initial_run_locked(&mut qs, true).unwrap();
+            assert_eq!(second.chunk.seq, 2);
+            assert_eq!(extras2.len(), 1);
+            assert_eq!(extras2[0].chunk.seq, 3);
+            assert!(qs.jobs.is_empty());
+            return_recycled_chunk(first.chunk);
+            return_recycled_chunk(second.chunk);
+            for e in extras2 {
+                return_recycled_chunk(e.chunk);
+            }
+        }
+
+        // Initial pop respects `allow_coalesce = false`, `end_at_write`, and `seq` gaps.
+        {
+            let mut qs = pool.queue.lock().unwrap();
+            let mut cut_job = make_test_job(0x4001, dir, 10, 100, 150);
+            cut_job.chunk.end_at_write = Some((0x80, crate::queue::Written::Value(1), 4));
+            qs.jobs.push_back(cut_job);
+            qs.jobs.push_back(make_test_job(0x4001, dir, 11, 8, 10));
+            qs.jobs.push_back(make_test_job(0x4001, dir, 13, 8, 10)); // gap at 12 (ValueWait)
+            qs.jobs.push_back(make_test_job(0x4001, cmp, 14, 8, 10)); // DIRECT -> COMPUTE switch
+            let (j10, e10) = EncodePool::pop_initial_run_locked(&mut qs, true).unwrap();
+            assert_eq!(j10.chunk.seq, 10);
+            assert!(e10.is_empty());
+            let (j11, e11) = EncodePool::pop_initial_run_locked(&mut qs, true).unwrap();
+            assert_eq!(j11.chunk.seq, 11);
+            assert!(e11.is_empty());
+            let (j13, e13) = EncodePool::pop_initial_run_locked(&mut qs, true).unwrap();
+            assert_eq!(j13.chunk.seq, 13);
+            assert!(e13.is_empty());
+            let (j14, _) = EncodePool::pop_initial_run_locked(&mut qs, false).unwrap();
+            assert_eq!(j14.chunk.seq, 14);
+            for j in [j10, j11, j13, j14] {
+                return_recycled_chunk(j.chunk);
+            }
+        }
+
+        // Tail-chaining claims full-size seq+1 once caller finished seq, skips missing seq+1,
+        // obeys `max_weight` (except tiny tails), and obeys `allow_coalesce = false`.
+        let tail = ChunkRunTail { title_list: 0x5000, alloc_kind: dir, seq: 20, own_rt_launches: Vec::new() };
+        {
+            let mut qs = pool.queue.lock().unwrap();
+            qs.jobs.push_back(make_test_job(0x9999, dir, 1, 200, 200)); // unrelated list ahead
+            qs.jobs.push_back(make_test_job(0x5000, dir, 22, 200, 200)); // gap: 21 missing
+            qs.jobs.push_back(make_test_job(0x5000, dir, 21, 300, 500));
+            qs.jobs.push_back(make_test_job(0x5000, dir, 23, 8, 12)); // tiny tail
+            pool.queued.store(qs.jobs.len(), Ordering::Release);
+        }
+        assert!(pool.try_pop_next_coalesced(&tail, 100, 1000, false).is_none());
+        assert!(pool.try_pop_next_coalesced(&tail, 1000, 1000, true).is_none()); // full-size at cap
+        let j21 = pool.try_pop_next_coalesced(&tail, 500, 1000, true).expect("claims seq=21");
+        assert_eq!(j21.chunk.seq, 21);
+        return_recycled_chunk(j21.chunk);
+        let mut tail2 = tail;
+        tail2.seq = 21;
+        let j22 = pool.try_pop_next_coalesced(&tail2, 999, 1000, true).expect("claims seq=22");
+        assert_eq!(j22.chunk.seq, 22);
+        return_recycled_chunk(j22.chunk);
+        tail2.seq = 22;
+        // Tiny tail seq=23 is still absorbed even when `total_weight >= max_weight`.
+        let j23 = pool.try_pop_next_coalesced(&tail2, 2000, 1000, true).expect("absorbs tiny tail seq=23");
+        assert_eq!(j23.chunk.seq, 23);
+        return_recycled_chunk(j23.chunk);
+        // Unrelated list remains untouched.
+        assert_eq!(pool.queued.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn adaptive_seal_and_break_coalesce_chain_preserve_boundaries() {
+        assert_eq!(adaptive_seal_budgets(512, 1152, 0, true), (1152, 512, 1728));
+        assert_eq!(adaptive_seal_budgets(512, 1152, 1, true), (2304, 1024, 3456));
+        assert_eq!(adaptive_seal_budgets(512, 1152, 8, false), (1152, 512, 1728));
+
+        let mut enc = ListEncoder::new();
+        enc.cur.seq = 5;
+        enc.next_seq = 6;
+        // Simulate a hard cut right after chunk 4 was sealed (`cur.seq` was 5 = 4 + 1).
+        enc.break_coalesce_chain();
+        assert_eq!(enc.cur.seq, 6);
+        assert_ne!(4u32.wrapping_add(1), enc.cur.seq);
+
+        // `u32::MAX` -> `1` wrap also acts as a safe non-coalescing boundary.
+        let j_max = make_test_job(0x6000, crate::allocators::DIRECT, u32::MAX, 10, 10);
+        let j_one = make_test_job(0x6000, crate::allocators::DIRECT, 1, 10, 10);
+        assert!(!chunks_can_coalesce(&j_max.chunk, &j_one.chunk));
+        return_recycled_chunk(j_max.chunk);
+        return_recycled_chunk(j_one.chunk);
     }
 }
