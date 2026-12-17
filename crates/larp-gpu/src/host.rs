@@ -6163,6 +6163,10 @@ pub(crate) struct HostList {
     has_at_close: std::sync::atomic::AtomicBool,
     has_gpu_write: std::sync::atomic::AtomicBool,
     has_fills_writes: std::sync::atomic::AtomicBool,
+    /// True when `deferred.copies` holds at least one non-empty `Step::Fill`
+    /// with `StepFrom::FillTable | StepFrom::FillRoot`, letting `Host::submit`
+    /// skip `fills_after::plan_for_submission` on fill-free submissions.
+    has_cbv_fills: std::sync::atomic::AtomicBool,
     has_buffer_reads: std::sync::atomic::AtomicBool,
     has_rebound: std::sync::atomic::AtomicBool,
     has_staged_dirs: std::sync::atomic::AtomicBool,
@@ -8296,6 +8300,11 @@ pub(crate) enum StepFrom {
     FillFootprint,
     /// A mixed CPU/GPU gathered buffer view's CPU-backed pieces (`shadow.rs`).
     FillGather,
+}
+
+#[inline]
+fn is_deferred_cbv_fill(from: StepFrom, len: usize) -> bool {
+    len > 0 && matches!(from, StepFrom::FillTable | StepFrom::FillRoot)
 }
 
 impl StepFrom {
@@ -13791,6 +13800,7 @@ impl Host {
                 has_at_close: std::sync::atomic::AtomicBool::new(false),
                 has_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_fills_writes: std::sync::atomic::AtomicBool::new(false),
+                has_cbv_fills: std::sync::atomic::AtomicBool::new(false),
                 has_buffer_reads: std::sync::atomic::AtomicBool::new(false),
                 has_rebound: std::sync::atomic::AtomicBool::new(false),
                 has_staged_dirs: std::sync::atomic::AtomicBool::new(false),
@@ -21424,7 +21434,9 @@ impl Host {
         // run-by-run GPU prelude copies for CBV fills behind earlier-list writes,
         // fed-heap `cards_own`, or taken buffers BEFORE `watch::ask_once` so
         // source refreshes participate in this submission's single write-watch ask.
-        fills_after::plan_for_submission(runs);
+        if runs.iter().any(|r| r.has_cbv_fills.load(Ordering::Relaxed)) {
+            fills_after::plan_for_submission(runs);
+        }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -23078,6 +23090,7 @@ impl HostList {
         *self.has_at_close.get_mut() = false;
         *self.has_gpu_write.get_mut() = false;
         *self.has_fills_writes.get_mut() = false;
+        *self.has_cbv_fills.get_mut() = false;
         *self.has_buffer_reads.get_mut() = false;
         *self.has_rebound.get_mut() = false;
         *self.has_staged_dirs.get_mut() = false;
@@ -23412,6 +23425,7 @@ impl HostList {
         self.has_at_close.store(false, Ordering::Relaxed);
         self.has_gpu_write.store(false, Ordering::Relaxed);
         self.has_fills_writes.store(false, Ordering::Relaxed);
+        self.has_cbv_fills.store(false, Ordering::Relaxed);
         self.has_buffer_reads.store(false, Ordering::Relaxed);
         self.has_rebound.store(false, Ordering::Relaxed);
         self.has_mdei_pre.store(false, Ordering::Relaxed);
@@ -25559,6 +25573,9 @@ impl HostList {
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
         self.has_copies.store(true, Ordering::Relaxed);
+        if is_deferred_cbv_fill(from, len) {
+            self.has_cbv_fills.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -28588,6 +28605,10 @@ struct Presenter {
     allow_tearing: bool,
     /// Whether this swap chain was actually created with `ALLOW_TEARING` (`W9A-11`).
     tearing: bool,
+    /// Whether this swap chain was actually created with
+    /// `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` (must be echoed to `ResizeBuffers`
+    /// even if `GetFrameLatencyWaitableObject` returned an invalid handle).
+    waitable: bool,
     /// Optional `IDXGISwapChain2::GetFrameLatencyWaitableObject()` handle when
     /// created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
     waitable_handle: Option<windows::Win32::Foundation::HANDLE>,
@@ -28932,6 +28953,10 @@ fn ensure_present_flip_worker(lane: &'static PresentFlipLane) {
                         }
                     }
                     presented(result);
+                    if !crate::draw::is_null_exec() {
+                        crate::overlay::perf::sample_dxgi_flip(&job.swap_chain);
+                        crate::overlay::perf::record_present_queue_ms(call_elapsed.as_secs_f32() * 1000.0);
+                    }
                     crate::pacing::sample(&job.swap_chain);
                     crate::watchdog::mark(crate::watchdog::PRESENT, crate::watchdog::IDLE);
                     crate::watchdog::presented(job.frame);
@@ -29916,7 +29941,7 @@ impl Host {
                                 width,
                                 height,
                                 format,
-                                swap_chain_flags(p.tearing, p.waitable_handle.is_some()),
+                                swap_chain_flags(p.tearing, p.waitable),
                             )
                         }
                     })?;
@@ -30819,7 +30844,9 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
-                waitable = waitable_handle.is_some(),
+                allow_tearing,
+                oversized = policy.oversized,
+                waitable = is_waitable,
                 fallback,
                 "swap chain: presenting to a window"
             );
@@ -30835,6 +30862,7 @@ impl Host {
                 fallback,
                 allow_tearing,
                 tearing: policy.tearing,
+                waitable: is_waitable,
                 waitable_handle,
             })
         }
@@ -33068,7 +33096,9 @@ impl Drop for PerMonitorDpiAwareness {
 /// it as a true borderless fullscreen surface without altering native Windows
 /// DWM Direct/Composed Flip style bits.
 fn borderless_style(style: isize, wine: bool) -> isize {
-    let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+    // `WS_MAXIMIZE` is outside `WS_OVERLAPPEDWINDOW`; clearing it avoids maximized
+    // border-inset offsets that break exact monitor coverage for Independent Flip.
+    let frame = (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE).0 as isize;
     let stripped = style & !frame;
     if wine {
         stripped | (WS_POPUP.0 as isize)
@@ -33119,6 +33149,9 @@ fn switch_borderless(hwnd: HWND) {
             tracing::warn!("Alt+Enter: the window's place is not known; the window stays as it is");
             return;
         }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
@@ -33140,25 +33173,53 @@ fn switch_borderless(hwnd: HWND) {
         } else {
             0
         };
+        let target_w = m.right - m.left;
+        let target_h = (m.bottom - m.top).saturating_sub(short_px);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
             m.left,
             m.top,
-            m.right - m.left,
-            (m.bottom - m.top).saturating_sub(short_px),
+            target_w,
+            target_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
-        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+        let _ = BringWindowToTop(hwnd);
+        let fg_ok = SetForegroundWindow(hwnd).as_bool();
+        let foreground = GetForegroundWindow() == hwnd;
+        let (client_w, client_h) = window_client_dims(hwnd).unwrap_or((0, 0));
+        let applied_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let applied_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement });
         tracing::info!(
             left = m.left,
             top = m.top,
-            width = m.right - m.left,
-            height = (m.bottom - m.top).saturating_sub(short_px),
+            width = target_w,
+            height = target_h,
+            client_w,
+            client_h,
+            foreground,
+            fg_ok,
+            style = format_args!("{applied_style:#x}"),
+            ex_style = format_args!("{applied_ex_style:#x}"),
             "display mode: borderless fullscreen active over monitor"
         );
+        if !foreground {
+            tracing::warn!(
+                hwnd = format_args!("{:p}", hwnd.0),
+                "display mode: borderless window did not acquire foreground focus (another process holds the Windows foreground lock); DWM may remain in Composed: Flip (AllowsTearing=0) until focused and unoccluded"
+            );
+        }
+        if client_w != target_w || client_h != target_h {
+            tracing::warn!(
+                target_w,
+                target_h,
+                client_w,
+                client_h,
+                "display mode: borderless client area does not match monitor bounds; DWM Independent Flip requires exact monitor coverage"
+            );
+        }
     }
 }
 
@@ -34523,5 +34584,51 @@ mod pending_write_tests {
         let dlss_tag = encode_current_fg_state(false, false, true, true);
         assert!(larp_core::flight::format_fg_state(dlss_tag).starts_with("ngx:on:"));
         assert_eq!(FLIGHT_UNTAGGED_STREAK.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn swap_chain_flags_and_tearing_present_args_match_dxgi_contract() {
+        let tear = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0;
+        let wait = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0;
+        assert_eq!(swap_chain_flags(false, false).0, 0);
+        assert_eq!(swap_chain_flags(true, false).0, tear);
+        assert_eq!(swap_chain_flags(false, true).0, wait);
+        assert_eq!(swap_chain_flags(true, true).0, tear | wait);
+        assert_eq!(tear | wait, 2112);
+
+        // `ResizeAction::Resize` must preserve tearing when policy still fits the monitor.
+        let fit = SwapChainPolicy::new((2560, 1440), Some((2560, 1440)), true);
+        assert!(fit.tearing && !fit.oversized);
+        assert_eq!(present_options(PresentSync::Off, None, fit.tearing, false), (0, DXGI_PRESENT(512)));
+        assert_eq!(present_options(PresentSync::Native, None, fit.tearing, false), (1, DXGI_PRESENT(0)));
+        assert_eq!(present_options(PresentSync::NativeAndDlss, None, fit.tearing, false), (1, DXGI_PRESENT(0)));
+
+        // Maximized style bit is stripped on both native Windows and Wine borderless transitions.
+        let maximized = (WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_VISIBLE).0 as isize;
+        let native = borderless_style(maximized, false);
+        assert_eq!(native & (WS_MAXIMIZE.0 as isize), 0);
+        assert_eq!(native & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_eq!(native & (WS_POPUP.0 as isize), 0);
+        assert_ne!(native & (WS_VISIBLE.0 as isize), 0);
+        let wine = borderless_style(maximized, true);
+        assert_eq!(wine & (WS_MAXIMIZE.0 as isize), 0);
+        assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+    }
+
+    #[test]
+    fn deferred_cbv_fill_filter_matches_only_non_empty_table_and_root_fills() {
+        assert!(is_deferred_cbv_fill(StepFrom::FillTable, 64));
+        assert!(is_deferred_cbv_fill(StepFrom::FillRoot, 16));
+        assert!(!is_deferred_cbv_fill(StepFrom::FillTable, 0));
+        assert!(!is_deferred_cbv_fill(StepFrom::FillRoot, 0));
+        for other in [
+            StepFrom::CopyRegion,
+            StepFrom::CopyResource,
+            StepFrom::FillUpload,
+            StepFrom::FillFootprint,
+            StepFrom::FillGather,
+        ] {
+            assert!(!is_deferred_cbv_fill(other, 64));
+        }
     }
 }
