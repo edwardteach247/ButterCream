@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[path = "measured.rs"]
+mod measured;
 mod warm;
 
 static DEFER_GRAPHICS_WARMUP: AtomicBool = AtomicBool::new(false);
@@ -743,6 +745,18 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         self.key.as_str()
+    }
+
+    /// Raw 16-byte form of [`Self::key`] (no hex decoding).
+    #[inline]
+    fn key_raw(&self) -> [u8; 16] {
+        self.key.raw()
+    }
+
+    /// Still waiting in the bulk queue ([`QUEUED`]): not promoted, claimed, or made.
+    #[inline]
+    fn is_queued(&self) -> bool {
+        self.queue_state.load(Ordering::Relaxed) == QUEUED
     }
 
     /// Per-pipeline scope for `warm-manifest-v2.bin`: hashes each stage's shader
@@ -1814,6 +1828,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         made_here_flag
     };
     let waited = started.elapsed();
+    if !holding_input() && !AT_PHASES.load(Ordering::Relaxed) {
+        measured::waited(p.key_raw(), waited);
+    }
     if p.computes() && waited >= Duration::from_millis(5) && p.made.get().is_some_and(Option::is_some) {
         super::opening::note_slow(p.key());
     }
@@ -1847,6 +1864,16 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Saves the first-draw stall history if this session added to it
+/// (`blobs::save_created`, beside `warm-manifest-v2.bin`).
+pub(super) fn save_stall_history() {
+    match measured::flush() {
+        Some(Ok(rows)) => tracing::debug!(rows, "pipelines: first-draw stall history saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipelines: first-draw stall history not saved"),
+        None => {}
     }
 }
 
@@ -2985,6 +3012,7 @@ fn listed() {
         }
         preload_cache_begin();
         super::manifest::load();
+        measured::load();
         let catalog = super::created::container_catalog();
         let mut stored = super::created::ListedShaders::new(catalog.bytes());
         let with_variant = super::created::quads();
@@ -3966,6 +3994,17 @@ fn progress() {
                             created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                             "pipelines: every queued one is made, the title gets its input"
                         );
+                        if measured::enabled() {
+                            let [ranked, served, reserved, recorded] = measured::counters();
+                            tracing::info!(
+                                ranked,
+                                served,
+                                reserved,
+                                recorded,
+                                known = measured::costs().map_or(0, |c| c.len()),
+                                "pipelines (pso_stall_priority): ranked by earlier first-draw stalls"
+                            );
+                        }
                         if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                             preload_done(made);
                         }
@@ -4450,6 +4489,9 @@ struct Queue {
     queued: VecDeque<Arc<Pending>>,
     base: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Graphics pipelines with a `>= 8 ms` first-draw stall in an earlier session,
+    /// dequeued ahead of `queued` at a `3:1` ratio (`LARP_PSO_STALL_PRIORITY`).
+    measured: measured::Lane,
 }
 
 /// During startup warmup hold, pick compute pipelines first and then the largest
@@ -4479,6 +4521,7 @@ impl Queue {
             queued: VecDeque::new(),
             base: VecDeque::new(),
             requested: VecDeque::new(),
+            measured: measured::Lane::new(),
         }
     }
 
@@ -4497,7 +4540,10 @@ impl Queue {
         match priority {
             REQUESTED => self.requested.push_back(p.clone()),
             BASE => self.base.push_back(p.clone()),
-            _ => self.queued.push_back(p.clone()),
+            _ if !(self.measured.attached() && self.measured.push(p)) => {
+                self.queued.push_back(p.clone());
+            }
+            _ => {}
         }
         Some(prev == NOT_QUEUED)
     }
@@ -4541,6 +4587,23 @@ impl Queue {
                 .unwrap_or(0)
         };
         self.queued.remove(at)
+    }
+
+    /// Next bulk queued pipeline: highest-ranked stalled graphics pipeline from
+    /// [`measured::Lane`], yielding every fourth pop (`3:1`) to `pop_queued`
+    /// while the ordinary lane is non-empty so it never starves.
+    fn pop_ranked(&mut self) -> Option<Arc<Pending>> {
+        self.measured.attach(&mut self.queued);
+        if self.measured.is_empty() {
+            return self.pop_queued();
+        }
+        if self.measured.ordinary_turn()
+            && let Some(p) = self.pop_queued()
+        {
+            self.measured.ordinary_made();
+            return Some(p);
+        }
+        self.measured.pop(&self.compiling).or_else(|| self.pop_queued())
     }
 
     fn note_started(&mut self, worker: usize, p: &Pending) {
@@ -4589,7 +4652,7 @@ impl Queue {
             p.queue_state.store(MAKING, Ordering::Relaxed);
             return Some((p, false));
         }
-        let p = self.pop_queued()?;
+        let p = self.pop_ranked()?;
         self.note_started(worker, &p);
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some((p, false))
@@ -6309,5 +6372,104 @@ mod tests {
         assert_eq!(worker_wait_limit_for(false, false, true), Some(Duration::from_secs(10)));
         assert_eq!(worker_wait_limit_for(false, true, false), None);
         assert_eq!(worker_wait_limit_for(false, true, true), None);
+    }
+
+    fn test_shader(stage: &'static str, tag: &str) -> Arc<Shader> {
+        let bytes = format!("pso-stall-test:{stage}:{tag}");
+        let full = blake3::hash(bytes.as_bytes());
+        super::super::shader_hashed_backed(stage, bytes.as_bytes(), full, None)
+    }
+
+    fn ranked_queue(names: &[&str], stalls: &[(&str, u16)]) -> (Queue, Vec<Arc<Pending>>) {
+        let ps: Vec<_> = names
+            .iter()
+            .map(|n| {
+                let m = format!("m-{n}");
+                let p = format!("p-{n}");
+                Arc::new(Pending::new(vec![test_shader("mesh", &m), test_shader("pixel", &p)], None))
+            })
+            .collect();
+        let costs: measured::Costs = stalls
+            .iter()
+            .filter_map(|(n, wait)| {
+                let at = names.iter().position(|x| x == n)?;
+                Some((ps[at].key_raw(), measured::cost_of(*wait)))
+            })
+            .collect();
+        let mut queue = Queue::new();
+        for p in &ps {
+            assert_eq!(queue.push(p, QUEUED), Some(true));
+        }
+        queue.measured.attach_costs(Box::leak(Box::new(costs)), &mut queue.queued);
+        (queue, ps)
+    }
+
+    #[test]
+    fn pso_stall_priority_dequeues_three_to_one_and_preserves_demand_order() {
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let (mut queue, ps) =
+            ranked_queue(&names, &[("c", 300), ("g", 900), ("e", 50), ("h", 300), ("i", 20)]);
+        assert_eq!(queue.measured.len(), 5);
+        assert_eq!(queue.queued.len(), 5);
+        let label = |p: &Arc<Pending>| names[ps.iter().position(|x| Arc::ptr_eq(x, p)).unwrap()];
+        let order: Vec<_> = std::iter::from_fn(|| queue.pop(0, true)).map(|(p, _)| label(&p)).collect();
+        // 3 ranked (g=900, c=300, h=300 FIFO tie), 1 ordinary (a), remaining 2 ranked (e, i), then ordinary (b, d, f, j).
+        assert_eq!(order, ["g", "c", "h", "a", "e", "i", "b", "d", "f", "j"]);
+        assert!(ps.iter().all(|p| p.queue_state.load(Ordering::Relaxed) == MAKING));
+
+        // Demand REQUESTED always beats ranked, BASE beats ranked, and promoted/claimed entries are made once.
+        let (mut queue, ps) = ranked_queue(&["a", "b", "c", "d"], &[("b", 400), ("c", 200)]);
+        assert_eq!(queue.push(&ps[2], REQUESTED), Some(false));
+        assert_eq!(queue.push(&ps[3], BASE), Some(false));
+        assert_eq!(queue.push(&ps[1], QUEUED), None);
+        let order: Vec<_> = std::iter::from_fn(|| queue.pop(0, true))
+            .map(|(p, req)| (ps.iter().position(|x| Arc::ptr_eq(x, &p)).unwrap(), req))
+            .collect();
+        assert_eq!(order, [(2, true), (3, false), (1, false), (0, false)]);
+
+        // A ranked entry claimed by a title thread meanwhile is skipped cleanly.
+        let (mut queue, ps) = ranked_queue(&["a", "b"], &[("a", 400), ("b", 200)]);
+        ps[0].queue_state.store(MAKING, Ordering::Relaxed);
+        let (popped, req) = queue.pop(0, true).unwrap();
+        assert!(!req && Arc::ptr_eq(&popped, &ps[1]));
+        assert!(queue.pop(0, true).is_none());
+    }
+
+    #[test]
+    fn pso_stall_priority_leaves_compute_in_ordinary_lane_and_dedups_compiling_shaders() {
+        // Compute pipelines stay in the ordinary queued lane even when listed in stall costs.
+        let comp = Arc::new(Pending::new(vec![test_shader("compute", "c-stall")], None));
+        let gfx = Arc::new(Pending::new(vec![test_shader("mesh", "mg"), test_shader("pixel", "pg")], None));
+        let costs: measured::Costs = [
+            (comp.key_raw(), measured::cost_of(900)),
+            (gfx.key_raw(), measured::cost_of(100)),
+        ]
+        .into_iter()
+        .collect();
+        let mut queue = Queue::new();
+        queue.push(&comp, QUEUED);
+        queue.push(&gfx, QUEUED);
+        queue.measured.attach_costs(Box::leak(Box::new(costs)), &mut queue.queued);
+        assert_eq!(queue.measured.len(), 1);
+        assert_eq!(queue.queued.len(), 1);
+
+        // Ranked lane skips a pipeline whose shader another worker is currently compiling.
+        let shared = test_shader("mesh", "shared-m");
+        let a = Arc::new(Pending::new(vec![shared.clone(), test_shader("pixel", "pa")], None));
+        let b = Arc::new(Pending::new(vec![shared, test_shader("pixel", "pb")], None));
+        let other = Arc::new(Pending::new(vec![test_shader("mesh", "other-m"), test_shader("pixel", "pc")], None));
+        let costs: measured::Costs = [(&a, 900), (&b, 800), (&other, 100)]
+            .into_iter()
+            .map(|(p, w)| (p.key_raw(), measured::cost_of(w)))
+            .collect();
+        let mut queue = Queue::new();
+        queue.measured.attach_costs(Box::leak(Box::new(costs)), &mut queue.queued);
+        for p in [&a, &b, &other] {
+            queue.push(p, QUEUED);
+        }
+        assert!(Arc::ptr_eq(&queue.pop(0, true).unwrap().0, &a));
+        assert!(Arc::ptr_eq(&queue.pop(1, true).unwrap().0, &other));
+        queue.done(0);
+        assert!(Arc::ptr_eq(&queue.pop(0, true).unwrap().0, &b));
     }
 }
