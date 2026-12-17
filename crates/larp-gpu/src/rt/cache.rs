@@ -209,19 +209,6 @@ pub(super) fn built_cache_enabled() -> bool {
     })
 }
 
-pub(super) fn key(d: u64) -> Option<Keyed> {
-    match key_of(d) {
-        Ok(k) => {
-            add(K_KEYED, 1);
-            Some(k)
-        }
-        Err(w) => {
-            add(K_UNKEYED + w, 1);
-            None
-        }
-    }
-}
-
 pub(super) fn key_from_header(hdr_words: [u32; 6]) -> Option<Keyed> {
     let h = super::header_words(hdr_words).ok()?;
     match key_of_header(h) {
@@ -234,11 +221,6 @@ pub(super) fn key_from_header(hdr_words: [u32; 6]) -> Option<Keyed> {
             None
         }
     }
-}
-
-fn key_of(d: u64) -> Result<Keyed, usize> {
-    let h = super::header(d + 8).map_err(|_| W_UNREADABLE)?;
-    key_of_header(h)
 }
 
 fn key_of_header(h: super::Header) -> Result<Keyed, usize> {
