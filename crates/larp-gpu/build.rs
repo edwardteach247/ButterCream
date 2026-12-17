@@ -1,6 +1,7 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
 //! `src/texheap.rs`, the plain-C SEH compiler guard (`d3d12ma/seh_guard.c`) for `pipeline/blobs.rs`,
-//! and Mangrove's native compute programs (`shaders/native/*.hlsl`) into `OUT_DIR/native_programs.rs`.
+//! and Mangrove's native compute programs (`shaders/native/*.hlsl`) into `OUT_DIR/native_programs.rs`,
+//! plus batched RT megakernels (`src/rt/megakernel/*.hlsl`) into `OUT_DIR/rt_megakernels.rs`.
 //! Only a Windows target has D3D12.
 
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ mod src_hash;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(larp_pgo_gen)");
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
     println!("cargo:rerun-if-changed=src/shader_cache.rs");
     println!("cargo:rerun-if-changed=../larp-shader/src_hash.rs");
@@ -26,6 +28,7 @@ fn main() {
     emit_pipeline_fingerprint(&here, &root);
     natives(&root);
     fgcar_passes(&here);
+    rt_megakernels(&here);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -49,6 +52,30 @@ fn main() {
 
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
+}
+
+fn write_if_changed(path: &Path, content: &str, label: &str) {
+    if std::fs::read_to_string(path).ok().as_deref() != Some(content) {
+        std::fs::write(path, content).expect(label);
+    }
+}
+
+fn verify_signed_dxbc(bytes: &[u8], label: &str, compiler: &Path) -> Result<(), String> {
+    if bytes.get(..4) != Some(b"DXBC") {
+        return Err(format!("{label}: not a DXBC container"));
+    }
+    if bytes.len() < 28 || bytes[4..20].iter().all(|&b| b == 0) {
+        return Err(format!(
+            "{label}: unsigned (zero checksum): no dxil.dll beside {}",
+            compiler.display()
+        ));
+    }
+    Ok(())
+}
+
+fn hlsl_uses_native_16bit(source: &str) -> bool {
+    (source.contains("uint16_t") || source.contains("int16_t") || source.contains("float16_t"))
+        && !source.contains("min16")
 }
 
 /// DC-NATIVE-1..3: compiles `shaders/native/<hash>.compute.hlsl` variants for both
@@ -338,6 +365,112 @@ fn fgcar_passes(here: &Path) {
         jobs.into_iter().filter_map(|j| j.join().unwrap().err()).collect()
     });
     assert!(failed.is_empty(), "fgcar frame-interpolation passes:\n{}", failed.join("\n"));
+}
+
+/// `V4-D2`: compiles the batched RT input-prep megakernels (`src/rt/megakernel/*.hlsl`)
+/// to SM 6.6 DXIL (`cs_6_6`) with mtime caching into `OUT_DIR/rt_megakernel/` and emits
+/// `OUT_DIR/rt_megakernels.rs` (zero runtime `dxc.exe` / FXC `cs_5_1` dependency).
+fn rt_megakernels(here: &Path) {
+    const KERNELS: [(&str, &str, &str, &str); 3] = [
+        ("DECODE_MEGA_DXIL", "src/rt/megakernel/decode.hlsl", "main", "decode.dxil"),
+        ("POSITIONS_MEGA_DXIL", "src/rt/megakernel/positions.hlsl", "main", "positions.dxil"),
+        ("TRIANGLES_MEGA_DXIL", "src/rt/megakernel/triangles.hlsl", "main", "triangles.dxil"),
+    ];
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let table = out.join("rt_megakernels.rs");
+    for &(_, rel_hlsl, _, _) in &KERNELS {
+        println!("cargo:rerun-if-changed={}", here.join(rel_hlsl).display());
+    }
+    println!("cargo:rerun-if-env-changed=DXC");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        let mut text = String::new();
+        for &(const_name, _, _, _) in &KERNELS {
+            text.push_str(&format!("const {const_name}: &[u8] = &[];\n"));
+        }
+        write_if_changed(&table, &text, "rt_megakernels table");
+        return;
+    }
+    let dir = out.join("rt_megakernel");
+    std::fs::create_dir_all(&dir).expect("OUT_DIR/rt_megakernel");
+    let build_mtime = mtime(&here.join("build.rs"));
+    let to_build: Vec<_> = KERNELS
+        .iter()
+        .filter(|&&(_, rel_hlsl, _, out_name)| {
+            let src = here.join(rel_hlsl);
+            let to = dir.join(out_name);
+            let need_mtime = [mtime(&src), build_mtime].into_iter().flatten().max();
+            let fresh = mtime(&to).is_some_and(|out_t| {
+                std::fs::metadata(&to).is_ok_and(|m| m.len() >= 28)
+                    && need_mtime.is_none_or(|src_t| out_t >= src_t)
+            });
+            !fresh
+        })
+        .copied()
+        .collect();
+    if !to_build.is_empty() {
+        let compiler = native_dxc();
+        let failed: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = to_build
+                .into_iter()
+                .map(|(_, rel_hlsl, entry, out_name)| {
+                    let (to, compiler) = (dir.join(out_name), &compiler);
+                    scope.spawn(move || {
+                        let src = here.join(rel_hlsl);
+                        let source = std::fs::read_to_string(&src)
+                            .map_err(|e| format!("{rel_hlsl}: {e}"))?;
+                        let part = to.with_extension("dxil.part");
+                        let mut command = std::process::Command::new(compiler);
+                        command.current_dir(here).args([
+                            "-nologo",
+                            "-T",
+                            "cs_6_6",
+                            "-E",
+                            entry,
+                            "-HV",
+                            "2021",
+                            "-O3",
+                            "-Qstrip_reflect",
+                            "-Qstrip_debug",
+                        ]);
+                        if hlsl_uses_native_16bit(&source) {
+                            command.arg("-enable-16bit-types");
+                        }
+                        let run = command
+                            .arg(rel_hlsl)
+                            .arg("-Fo")
+                            .arg(&part)
+                            .output()
+                            .map_err(|e| {
+                                format!("{rel_hlsl}: dxc ({}) did not start: {e}; name it in DXC", compiler.display())
+                            })?;
+                        if !run.status.success() {
+                            let _ = std::fs::remove_file(&part);
+                            let stderr = String::from_utf8_lossy(&run.stderr);
+                            let stdout = String::from_utf8_lossy(&run.stdout);
+                            let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+                            return Err(format!("{rel_hlsl} ({entry}):\n{detail}"));
+                        }
+                        let bytes = std::fs::read(&part).map_err(|e| format!("{out_name}: {e}"))?;
+                        if let Err(err) = verify_signed_dxbc(&bytes, out_name, compiler) {
+                            let _ = std::fs::remove_file(&part);
+                            return Err(err);
+                        }
+                        std::fs::rename(&part, &to).map_err(|e| format!("{out_name}: {e}"))?;
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().unwrap().err()).collect()
+        });
+        assert!(failed.is_empty(), "rt megakernels:\n{}", failed.join("\n"));
+    }
+    let mut text = String::new();
+    for &(const_name, _, _, out_name) in &KERNELS {
+        text.push_str(&format!(
+            "const {const_name}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/rt_megakernel/{out_name}\"));\n"
+        ));
+    }
+    write_if_changed(&table, &text, "rt_megakernels table");
 }
 
 /// dxc: `DXC`, else the newest of the Windows Kits, else `dxc` on PATH.
