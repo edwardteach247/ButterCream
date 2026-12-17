@@ -1679,61 +1679,10 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         every_host: true,
         words: &[0xBF85_0062], // s_cbranch_scc1 0x131d4 (s_endpgm)
     },
-    // Noon phone screen brightness (`909d7b7af414d9e0`, `PS_DeferredTextured`,
-    // `28-vodka-gtx10`, GPL-3.0-or-later): replaces `1/L` with `max(1/L, L^1.5/512)`
-    // so the phone screen remains readable at noon (L=256) without changing evening/night.
-    Code {
-        len: 7040,
-        fnv: 0x9d88_3fda_e7bb_eed0,
-        from: 0x1638,
-        to: 0x166c,
-        every_host: true,
-        words: &[
-            0xF424_019C, // 1638 s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
-            0xFA00_0000, // 163c
-            0x7E38_0284, // 1640 v_mov_b32 v28, 4
-            0xBF8C_C07F, // 1644 s_waitcnt lgkmcnt(0)
-            0x9009_8106, // 1648 s_lshr_b32 s9, s6, 1
-            0x8006_0906, // 164c s_add_u32 s6, s6, s9
-            0x8086_FF06, // 1650 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
-            0x2440_0000, // 1654
-            0x8506_0680, // 1658 s_cselect_b32 s6, 0, s6
-            0x8486_0706, // 165c s_max_u32 s6, s6, s7
-            0x0E20_2606, // 1660 v_mul_legacy_f32 v16, s6, v19
-            0x0E22_2806, // 1664 v_mul_legacy_f32 v17, s6, v20
-            0x0E24_2C06, // 1668 v_mul_legacy_f32 v18, s6, v22
-        ],
-    },
-    Code {
-        len: 7040,
-        fnv: 0x9d88_3fda_e7bb_eed0,
-        from: 0x172c,
-        to: 0x1734,
-        every_host: true,
-        words: &[
-            0xF424_019C, // 172c s_buffer_load_dwordx2 s[6:7], s[56:59], 0x0: L, 1/L
-            0xFA00_0000, // 1730
-        ],
-    },
-    Code {
-        len: 7040,
-        fnv: 0x9d88_3fda_e7bb_eed0,
-        from: 0x176c,
-        to: 0x1798,
-        every_host: true,
-        words: &[
-            0xBF8C_C07F, // 176c s_waitcnt lgkmcnt(0)
-            0x9009_8106, // 1770 s_lshr_b32 s9, s6, 1
-            0x8006_0906, // 1774 s_add_u32 s6, s6, s9
-            0x8086_FF06, // 1778 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
-            0x2440_0000, // 177c
-            0x8506_0680, // 1780 s_cselect_b32 s6, 0, s6
-            0x8486_0706, // 1784 s_max_u32 s6, s6, s7
-            0x0E26_2606, // 1788 v_mul_legacy_f32 v19, s6, v19
-            0x0E28_2806, // 178c v_mul_legacy_f32 v20, s6, v20
-            0x0E2C_2C06, // 1790 v_mul_legacy_f32 v22, s6, v22
-            0x0E40_3B1B, // 1794 v_mul_legacy_f32 v32, v27, v29
-        ],
-    },
+    // Note: the `28-vodka-gtx10` `5c29a39` `L^1.5/512` emissive override for
+    // `909d7b7af414d9e0` (`PS_DeferredTextured`, `fnv: 0x9d88_3fda_e7bb_eed0`) was
+    // removed because on RTGI-capable GPUs it multiplied phone-screen emissive up to
+    // ~2048x at high lux (`L=256`), blowing out player and NPC phones to solid white
+    // (GH #6). Only `909d7b7af414d9e0` is re-keyed via `by_hash::rules_for`.
 ]
 }
