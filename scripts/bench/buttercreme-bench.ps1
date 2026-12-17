@@ -55,8 +55,8 @@ if ($tourMode) {
 }
 
 if (-not (Test-Path -LiteralPath $exePath)) { throw "Missing $exePath. Build first." }
-# Auto-seed runtime SDK DLLs & shader-replace into fast-rel / diag-fast from target\release if missing
-if ($Profile -in @("fast-rel", "diag-fast")) {
+# Auto-seed runtime SDK DLLs & shader-replace into fast-rel / diag-fast / diag from target\release if missing
+if ($Profile -in @("fast-rel", "diag-fast", "diag")) {
     $seedSrc = Join-Path $repoRoot "target\release"
     if (Test-Path -LiteralPath $seedSrc -PathType Container) {
         foreach ($sub in @("D3D12", "fsr", "zrox")) {
@@ -243,6 +243,11 @@ $envMap = @{
     "LARP_FRAME_TIMES_FILE" = $frameCsv
     "LARP_HITCH_MS"         = "$HitchMs"
     "LARP_PERF_OVERLAY"     = "1"
+}
+# Unify default LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercreme-profile.ps1)
+# unless the caller already set LARP_CACHE_DIR (or overrides it via -ExtraEnv below).
+if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $envMap["LARP_CACHE_DIR"] = (Join-Path $env:LOCALAPPDATA "larp\cache")
 }
 if ($Mode -eq "maxfps") {
     $envMap["LARP_RESOLUTION"] = "1280x720"
