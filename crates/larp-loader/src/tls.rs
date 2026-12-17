@@ -499,7 +499,14 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         None
     };
     let thunks = if direct_disp.is_none() {
-        Some(thunks(near(base, info.size_of_image as usize)?, index)?)
+        const THUNK_BLOCK_LEN: usize = 16 * THUNK_SIZE;
+        let image_len = info.size_of_image as usize;
+        let (block, from_slab) =
+            match try_stub_slab_near(base, image_len, THUNK_BLOCK_LEN, 64, MAX_REL32_DIST) {
+                Some(addr) => (addr as *mut u8, true),
+                None => (near(base, image_len)?, false),
+            };
+        Some(thunks(block, index, from_slab)?)
     } else {
         None
     };
@@ -621,8 +628,12 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];
 /// lea r, [r + index * 8]; ret` (flags untouched, like the load it replaces).
-fn thunks(block: *mut u8, index: u32) -> Result<usize> {
+/// When `from_slab` is `true`, writes through [`write_slab_code`] and leaves
+/// final `PAGE_EXECUTE_READ` sealing to `LoadedImage::finalize_large_page_protections`.
+fn thunks(block: *mut u8, index: u32, from_slab: bool) -> Result<usize> {
+    const THUNK_BLOCK_LEN: usize = 16 * THUNK_SIZE;
     let disp = (index * 8).to_le_bytes();
+    let mut buf = [0xCCu8; THUNK_BLOCK_LEN];
     for reg in 0..16u8 {
         let (r, low) = (reg >> 3, reg & 7);
         let mut code = vec![0x65, 0x48 | r << 2, 0x8B, low << 3 | 4, 0x25, 0x58, 0, 0, 0];
@@ -632,14 +643,22 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
         }
         code.extend(disp);
         code.push(0xC3);
-        // SAFETY: `block` holds 16 thunks and is still writable.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                code.as_ptr(),
-                block.add(usize::from(reg) * THUNK_SIZE),
-                code.len(),
-            )
-        };
+        let off = usize::from(reg) * THUNK_SIZE;
+        buf[off..off + code.len()].copy_from_slice(&code);
+    }
+    if from_slab {
+        // SAFETY: `block` is an exclusively carved `THUNK_BLOCK_LEN`-byte slice of `stub_slab`.
+        if !unsafe { write_slab_code(block as usize, THUNK_BLOCK_LEN, &buf) } {
+            bail!(
+                "VirtualProtect(TLS thunk slab) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        return Ok(block as usize);
+    }
+    // SAFETY: `block` is our freshly allocated writable 4 KiB page.
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), block, THUNK_BLOCK_LEN);
     }
     let mut old = 0;
     // SAFETY: `block` is our allocation of one page.
@@ -649,7 +668,102 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
+    // SAFETY: flush icache for the freshly emitted TLS thunks.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), block as _, THUNK_BLOCK_LEN) };
     Ok(block as usize)
+}
+
+/// Maximum `±2 GiB` displacement guard (64 KiB below `i32::MAX`) for routing a
+/// 5-byte `rel32` `jmp`/`call` into the trailing co-located `stub_slab`.
+pub(crate) const MAX_REL32_DIST: usize = 0x7FFF_0000;
+
+/// Returns `true` iff `[stub, stub + stub_len)` is non-null, non-empty, does
+/// not overflow, and lies within `±max_dist` of every byte in `[site, site + site_len)`.
+pub(crate) fn in_rel32_range(
+    site: usize,
+    site_len: usize,
+    stub: usize,
+    stub_len: usize,
+    max_dist: usize,
+) -> bool {
+    if stub == 0 || stub_len == 0 {
+        return false;
+    }
+    let (Some(site_end), Some(stub_end)) = (site.checked_add(site_len), stub.checked_add(stub_len))
+    else {
+        return false;
+    };
+    stub.abs_diff(site) <= max_dist
+        && stub.abs_diff(site_end) <= max_dist
+        && stub_end.abs_diff(site) <= max_dist
+        && stub_end.abs_diff(site_end) <= max_dist
+}
+
+/// Allocates `len` bytes aligned to `align` via `alloc` (the `stub_slab` bump
+/// allocator) and returns `Some(addr)` only if it lies within `±max_dist` of
+/// `[site, site + site_len)`. Never calls `VirtualFree` on a slab slice.
+pub(crate) fn try_stub_slab_near_with(
+    site: usize,
+    site_len: usize,
+    len: usize,
+    align: usize,
+    max_dist: usize,
+    alloc: impl FnOnce(usize, usize) -> Option<usize>,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let addr = alloc(len, align)?;
+    in_rel32_range(site, site_len, addr, len, max_dist).then_some(addr)
+}
+
+/// Attempts to carve `len` bytes aligned to `align` from `crate::windows::alloc_from_stub_slab`
+/// within `±max_dist` of `[site, site + site_len)`.
+pub(crate) fn try_stub_slab_near(
+    site: usize,
+    site_len: usize,
+    len: usize,
+    align: usize,
+    max_dist: usize,
+) -> Option<usize> {
+    try_stub_slab_near_with(
+        site,
+        site_len,
+        len,
+        align,
+        max_dist,
+        crate::windows::alloc_from_stub_slab,
+    )
+}
+
+/// Writes `code` into an exclusively carved `[addr, addr + slot_len)` slice of
+/// `stub_slab`, padding any trailing bytes with `0xCC` (`int3`), preserving the
+/// slab's protection via `protect_for_patch` / `restore_after_patch` (a zero-syscall
+/// no-op while pre-launch RWX, and `2 MiB`-aligned if finalized concurrently), and
+/// flushing the instruction cache.
+///
+/// # Safety
+/// `[addr, addr + slot_len)` must be an exclusively owned mapped slice returned
+/// by `alloc_from_stub_slab` (or a writable test buffer) with `code.len() <= slot_len`.
+pub(crate) unsafe fn write_slab_code(addr: usize, slot_len: usize, code: &[u8]) -> bool {
+    if addr == 0 || slot_len == 0 || code.len() > slot_len {
+        return false;
+    }
+    let mut old = 0u32;
+    // SAFETY: caller owns `[addr, addr + slot_len)`.
+    if !unsafe { crate::windows::protect_for_patch(addr, slot_len, PAGE_EXECUTE_READWRITE, &mut old) } {
+        return false;
+    }
+    // SAFETY: writable now (pre-launch RWX or elevated via `protect_for_patch`).
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), addr as *mut u8, code.len());
+        if slot_len > code.len() {
+            std::ptr::write_bytes((addr + code.len()) as *mut u8, 0xCC, slot_len - code.len());
+        }
+        crate::windows::restore_after_patch(addr, slot_len, old);
+        FlushInstructionCache(GetCurrentProcess(), addr as _, slot_len);
+    }
+    true
 }
 
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
@@ -745,5 +859,38 @@ mod tests {
             TlsFree(slot_block);
             TlsFree(slot_ptr);
         }
+    }
+
+    #[test]
+    fn stub_slab_range_check_and_fallback() {
+        let site = 0x1_4000_0000usize;
+        // Exact boundary passes; 1 byte past fails.
+        assert!(in_rel32_range(site, 0, site + MAX_REL32_DIST - 16, 16, MAX_REL32_DIST));
+        assert!(!in_rel32_range(site, 0, site + MAX_REL32_DIST - 15, 16, MAX_REL32_DIST));
+        assert!(in_rel32_range(site, 5, site - MAX_REL32_DIST + 5, 16, MAX_REL32_DIST));
+        assert!(!in_rel32_range(site, 5, site - MAX_REL32_DIST + 4, 16, MAX_REL32_DIST));
+        // Null, empty, and overflow inputs are rejected.
+        assert!(!in_rel32_range(site, 5, 0, 16, MAX_REL32_DIST));
+        assert!(!in_rel32_range(site, 5, site + 0x1000, 0, MAX_REL32_DIST));
+        assert!(!in_rel32_range(usize::MAX - 4, 16, usize::MAX - 4, 4, MAX_REL32_DIST));
+        assert!(!in_rel32_range(site, 5, usize::MAX - 4, 16, MAX_REL32_DIST));
+
+        // `try_stub_slab_near_with` accepts in-range, rejects out-of-range, and propagates `None`.
+        assert_eq!(
+            try_stub_slab_near_with(site, 0x1000, 64, 16, MAX_REL32_DIST, |_, _| Some(site + 0x800_0000)),
+            Some(site + 0x800_0000)
+        );
+        assert_eq!(
+            try_stub_slab_near_with(site, 0x1000, 64, 16, MAX_REL32_DIST, |_, _| Some(site + 0x8000_0000)),
+            None
+        );
+        assert_eq!(
+            try_stub_slab_near_with(site, 0x1000, 64, 16, MAX_REL32_DIST, |_, _| None),
+            None
+        );
+        assert_eq!(
+            try_stub_slab_near_with(site, 0x1000, 0, 16, MAX_REL32_DIST, |_, _| Some(site + 0x1000)),
+            None
+        );
     }
 }
