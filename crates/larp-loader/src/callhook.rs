@@ -159,7 +159,7 @@ fn after_code_int(after: usize) -> Vec<u8> {
 /// iTLB entry) per hook.
 const ARENA_SIZE: usize = 64 * 1024;
 const ARENA_ALIGN: usize = 16;
-const MAX_REL32_DIST: usize = 0x7000_0000;
+const MAX_REL32_DIST: usize = crate::tls::MAX_REL32_DIST;
 
 struct ThunkArena {
     base: usize,
@@ -169,11 +169,35 @@ struct ThunkArena {
 
 static THUNK_ARENAS: std::sync::Mutex<Vec<ThunkArena>> = std::sync::Mutex::new(Vec::new());
 
-/// Places `code` (16-byte aligned) inside a shared 64 KiB executable arena
-/// within `rel32` reach of `near_to`.
+/// Places `code` (16-byte aligned) inside the co-located `stub_slab` when
+/// available (and within `±0x7FFF_0000` of `near_to` when `require_near` is set),
+/// falling back to a shared 64 KiB executable arena near `near_to`.
 fn place(near_to: usize, code: &[u8]) -> Result<usize> {
+    place_with_slab(near_to, true, code, crate::windows::alloc_from_stub_slab)
+}
+
+fn place_with_slab(
+    near_to: usize,
+    require_near: bool,
+    code: &[u8],
+    slab_alloc: impl FnOnce(usize, usize) -> Option<usize>,
+) -> Result<usize> {
     if code.len() > ARENA_SIZE {
         bail!("hook thunk too large");
+    }
+    let slot_len = code.len().max(1).next_multiple_of(ARENA_ALIGN);
+    let slab_addr = if require_near {
+        crate::tls::try_stub_slab_near_with(near_to, 5, slot_len, ARENA_ALIGN, MAX_REL32_DIST, slab_alloc)
+    } else {
+        slab_alloc(slot_len, ARENA_ALIGN)
+    };
+    if let Some(addr) = slab_addr {
+        // SAFETY: exclusively carved slice inside `stub_slab` (never freed via `VirtualFree`;
+        // `write_slab_code` preserves pre-launch RWX for `finalize_large_page_protections`).
+        if !unsafe { crate::tls::write_slab_code(addr, slot_len, code) } {
+            bail!("VirtualProtect(hook thunk slab) failed: {}", std::io::Error::last_os_error());
+        }
+        return Ok(addr);
     }
     let mut arenas = THUNK_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let chosen = arenas.iter_mut().find(|a| {
@@ -412,7 +436,12 @@ pub fn after_stub(after: After) -> Result<usize> {
         0 => after as usize,
         n => n,
     };
-    let stub = place(near_to, &after_code(after as usize))?;
+    let stub = place_with_slab(
+        near_to,
+        false,
+        &after_code(after as usize),
+        crate::windows::alloc_from_stub_slab,
+    )?;
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
@@ -431,7 +460,12 @@ pub fn after_stub_int(after: After) -> Result<usize> {
         0 => after as usize,
         n => n,
     };
-    let stub = place(near_to, &after_code_int(after as usize))?;
+    let stub = place_with_slab(
+        near_to,
+        false,
+        &after_code_int(after as usize),
+        crate::windows::alloc_from_stub_slab,
+    )?;
     NEAR.store(stub, Ordering::Relaxed);
     made.push((after as usize, stub));
     Ok(stub)
@@ -580,5 +614,41 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back[0].0, 123);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    #[test]
+    fn place_uses_in_range_stub_slab_and_falls_back_when_far_or_none() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualAlloc,
+            VirtualFree, VirtualQuery,
+        };
+        let near_to = record as *const () as usize;
+        let code = [0x90u8, 0x90, 0xC3];
+
+        // 1. Out-of-range slab allocation is rejected and falls back cleanly within rel32 reach.
+        let far = near_to.wrapping_add(0x8000_0000);
+        let fallback_far = place_with_slab(near_to, true, &code, |_, _| Some(far)).unwrap();
+        assert_ne!(fallback_far, far);
+        assert!(fallback_far.abs_diff(near_to) <= MAX_REL32_DIST);
+
+        // 2. Exhausted slab (`None`) falls back cleanly within rel32 reach.
+        let fallback_none = place_with_slab(near_to, true, &code, |_, _| None).unwrap();
+        assert!(fallback_none.abs_diff(near_to) <= MAX_REL32_DIST);
+
+        // 3. In-range RWX slab slice is used directly, padded with 0xCC, and keeps RWX pre-finalize.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let placed = place_with_slab(page, true, &code, |_, _| Some(page + 32)).unwrap();
+        assert_eq!(placed, page + 32);
+        let slice = unsafe { std::slice::from_raw_parts(placed as *const u8, ARENA_ALIGN) };
+        assert_eq!(&slice[..3], &code);
+        assert!(slice[3..].iter().all(|&b| b == 0xCC));
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        assert_ne!(unsafe { VirtualQuery(page as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) }, 0);
+        assert_eq!(mbi.Protect, PAGE_EXECUTE_READWRITE);
+        // SAFETY: freeing our test-only page (not a real `stub_slab`).
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
 }

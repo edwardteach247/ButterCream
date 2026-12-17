@@ -101,6 +101,34 @@ pub fn whole_instructions(bytes: &[u8]) -> bool {
     covered == bytes.len()
 }
 
+fn build_detour_code(
+    target: usize,
+    displaced: &[u8],
+    rip_relative: &[usize],
+    hook: usize,
+    relay: usize,
+) -> Result<(Vec<u8>, i32), DetourError> {
+    let copy = relay + JUMP_LEN;
+    let mut code = Vec::with_capacity(SLOT);
+    code.extend_from_slice(&JUMP);
+    code.extend_from_slice(&(hook as u64).to_le_bytes());
+    code.extend_from_slice(displaced);
+    for &at in rip_relative {
+        // The operand is where it was; the instruction is not.
+        let field = JUMP_LEN + at;
+        let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
+        let aimed = (target + at + 4).wrapping_add_signed(old as isize);
+        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64)
+            .map_err(|_| DetourError::Reach(aimed))?;
+        code[field..field + 4].copy_from_slice(&new.to_le_bytes());
+    }
+    code.extend_from_slice(&JUMP);
+    code.extend_from_slice(&((target + displaced.len()) as u64).to_le_bytes());
+    let jump = i32::try_from(relay as i64 - (target + 5) as i64)
+        .map_err(|_| DetourError::Reach(relay))?;
+    Ok((code, jump))
+}
+
 pub unsafe fn detour(
     target: usize,
     displaced: &[u8],
@@ -122,52 +150,49 @@ pub unsafe fn detour(
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
         return Err(DetourError::OtherCode(target));
     }
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-    let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
-    let index = match pages.iter().position(serves) {
-        Some(index) => index,
-        None => {
-            let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
-            pages.push((page as usize, 0));
-            pages.len() - 1
+    let (relay, jump) = if let Some(relay) = crate::tls::try_stub_slab_near(target, len, SLOT, 16, REACH) {
+        let (code, jump) = build_detour_code(target, displaced, rip_relative, hook, relay)?;
+        // SAFETY: exclusively carved slice inside `stub_slab` (never freed via `VirtualFree`;
+        // `write_slab_code` preserves pre-launch RWX for `finalize_large_page_protections`).
+        if !unsafe { crate::tls::write_slab_code(relay, SLOT, &code) } {
+            return Err(DetourError::Protect(relay));
         }
+        original.store(relay + JUMP_LEN, Ordering::Release);
+        (relay, jump)
+    } else {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
+        let index = match pages.iter().position(serves) {
+            Some(index) => index,
+            None => {
+                let page = crate::tls::near(target, 0).map_err(|_| DetourError::NoRoom(target))?;
+                pages.push((page as usize, 0));
+                pages.len() - 1
+            }
+        };
+        let (page, used) = pages[index];
+        let relay = page + used;
+        let (code, jump) = build_detour_code(target, displaced, rip_relative, hook, relay)?;
+        // SAFETY: our page, executable whenever a detour in it can run (other
+        // slots of it may be running now).
+        unsafe {
+            let mut old = 0u32;
+            if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Err(DetourError::Protect(page));
+            }
+            std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
+            VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
+        }
+        pages[index].1 = used + SLOT;
+        original.store(relay + JUMP_LEN, Ordering::Release);
+        (relay, jump)
     };
-    let (page, used) = pages[index];
-    let relay = page + used;
-    let copy = relay + JUMP_LEN;
 
-    let mut code = Vec::with_capacity(SLOT);
-    code.extend_from_slice(&JUMP);
-    code.extend_from_slice(&(hook as u64).to_le_bytes());
-    code.extend_from_slice(displaced);
-    for &at in rip_relative {
-        // The operand is where it was; the instruction is not.
-        let field = JUMP_LEN + at;
-        let old = i32::from_le_bytes(code[field..field + 4].try_into().expect("four bytes"));
-        let aimed = (target + at + 4).wrapping_add_signed(old as isize);
-        let new = i32::try_from(aimed as i64 - (copy + at + 4) as i64)
-            .map_err(|_| DetourError::Reach(aimed))?;
-        code[field..field + 4].copy_from_slice(&new.to_le_bytes());
-    }
-    code.extend_from_slice(&JUMP);
-    code.extend_from_slice(&((target + len) as u64).to_le_bytes());
-    let jump = i32::try_from(relay as i64 - (target + 5) as i64)
-        .map_err(|_| DetourError::Reach(relay))?;
-
-    // SAFETY: our page, executable whenever a detour in it can run (other
-    // slots of it may be running now); then the function's first bytes, by
-    // contract, made writable for the jump and given their protection back.
+    // SAFETY: the function's first bytes, by contract, made writable for the
+    // jump and given their protection back.
     unsafe {
         let mut old = 0u32;
-        if VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
-            return Err(DetourError::Protect(page));
-        }
-        std::ptr::copy_nonoverlapping(code.as_ptr(), relay as *mut u8, code.len());
-        VirtualProtect(page as *const _, PAGE, PAGE_EXECUTE_READ, &mut old);
-        FlushInstructionCache(GetCurrentProcess(), relay as *const _, code.len());
-        pages[index].1 = used + SLOT;
-        original.store(copy, Ordering::Release);
-
         if !crate::windows::protect_for_patch(target, len, PAGE_EXECUTE_READWRITE, &mut old) {
             return Err(DetourError::Protect(target));
         }
@@ -194,6 +219,20 @@ pub unsafe fn detour(
 fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
     let aim = |to: usize| i32::try_from(to as i64 - (target + 5) as i64).ok();
     if let Some(jump) = aim(hook) {
+        return Ok(jump);
+    }
+    const RELAY_SLOT: usize = JUMP_LEN.next_multiple_of(16);
+    if let Some(relay) =
+        crate::tls::try_stub_slab_near(target, 5, RELAY_SLOT, 16, crate::tls::MAX_REL32_DIST)
+    {
+        let jump = aim(relay).ok_or(DetourError::Reach(relay))?;
+        let mut code = [0u8; JUMP_LEN];
+        code[..JUMP.len()].copy_from_slice(&JUMP);
+        code[JUMP.len()..].copy_from_slice(&(hook as u64).to_le_bytes());
+        // SAFETY: exclusively carved slice inside `stub_slab` (never freed via `VirtualFree`).
+        if !unsafe { crate::tls::write_slab_code(relay, RELAY_SLOT, &code) } {
+            return Err(DetourError::Protect(relay));
+        }
         return Ok(jump);
     }
     let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
@@ -365,7 +404,20 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
     if stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
-    let at = {
+    // SAFETY: mapped code, by contract; check before allocating a slab/page slot.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let slot_len = stub.len().max(1).next_multiple_of(16);
+    let at = if let Some(addr) =
+        crate::tls::try_stub_slab_near(target, old.len(), slot_len, 16, crate::tls::MAX_REL32_DIST)
+    {
+        // SAFETY: exclusively carved slice inside `stub_slab` (never freed via `VirtualFree`).
+        if !unsafe { crate::tls::write_slab_code(addr, slot_len, stub) } {
+            return Err(DetourError::Protect(addr));
+        }
+        addr
+    } else {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
         let index = match pages.iter().position(serves) {
