@@ -93,6 +93,11 @@ pub(crate) mod d3d12 {
     /// `RAYQUERY_FLAG_ALLOW_OPACITY_MICROMAPS`. Without it, a query that
     /// meets an OMM is undefined.
     pub(crate) const PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69: i32 = 0x80;
+    /// `D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS` (Agility 1.620 / DXR 1.2):
+    /// required on `D3D12_RAYTRACING_PIPELINE_CONFIG1::Flags` for DXR state objects
+    /// that may traverse BLAS geometries linked with opacity micromaps. Never set on
+    /// devices below `RAYTRACING_TIER_1_2` (they fail `CreateStateObject`).
+    pub(crate) const RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS: i32 = 0x400;
 
     /// `D3D12_RAYTRACING_OPACITY_MICROMAP_DESC` (`UINT ByteOffset;
     /// UINT SubdivisionLevel : 16; D3D12_RAYTRACING_OPACITY_MICROMAP_FORMAT
@@ -163,28 +168,35 @@ fn env_os(larp_name: &str, clancy_name: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(larp_name).or_else(|| std::env::var_os(clancy_name))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OmmMode {
     Off,
     Bake,
     Experimental,
 }
 
+fn parse_omm_mode(raw: Option<&str>) -> OmmMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("experimental") => OmmMode::Experimental,
+        Some("0" | "off" | "false" | "no") => OmmMode::Off,
+        _ => OmmMode::Bake,
+    }
+}
+
+fn parse_omm_explicitly_asked(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true" | "yes" | "bake" | "experimental")
+    )
+}
+
 fn omm_mode() -> OmmMode {
     static MODE: OnceLock<OmmMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let val = env_var("LARP_RT_OMM", "CLANCY_RT_OMM");
-        match val.as_deref().map(str::trim) {
-            Some("experimental") => OmmMode::Experimental,
-            Some("0" | "off") => OmmMode::Off,
-            _ => OmmMode::Bake,
-        }
-    })
+    *MODE.get_or_init(|| parse_omm_mode(env_var("LARP_RT_OMM", "CLANCY_RT_OMM").as_deref()))
 }
 
 fn omm_explicitly_asked() -> bool {
-    env_var("LARP_RT_OMM", "CLANCY_RT_OMM")
-        .is_some_and(|v| matches!(v.trim(), "1" | "bake" | "experimental"))
+    parse_omm_explicitly_asked(env_var("LARP_RT_OMM", "CLANCY_RT_OMM").as_deref())
 }
 
 /// Bytes of one OMM's states.
@@ -205,8 +217,20 @@ fn device_takes(tier: Option<i32>, ids: Option<(u32, u32)>) -> bool {
     tier.is_some_and(|t| t >= d3d12::RAYTRACING_TIER_1_2) && ids.is_none_or(|(vendor, device)| on_by_default(vendor, device))
 }
 
+/// Pure policy check for [`note_device`]: combines `hostcaps::Caps::rt_tier`
+/// (`D3D12_RAYTRACING_TIER_1_2 == 12`), adapter PCI ids, `LARP_RT_OMM` mode,
+/// and whether the user explicitly opted in (allowing `tier >= 12` override on
+/// pre-Ada NVIDIA).
+fn device_ok_for(tier: Option<i32>, ids: Option<(u32, u32)>, mode: OmmMode, asked: bool) -> bool {
+    let tier_ok = tier.is_some_and(|t| t >= d3d12::RAYTRACING_TIER_1_2);
+    mode != OmmMode::Off && (device_takes(tier, ids) || (tier_ok && asked))
+}
+
 /// Whether the host device takes micromaps ([`note_device`]).
 static DEVICE_OK: AtomicBool = AtomicBool::new(false);
+/// Single-atomic-load mirror of `DEVICE_OK && !PIPELINES_REFUSED` for zero-cost
+/// draw-time capture gating (`is_capture_active`).
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether every ray-query pipeline is made with
 /// [`d3d12::PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69`] ([`set_pipelines_allow`]).
 static PIPELINES_ALLOW: AtomicBool = AtomicBool::new(false);
@@ -265,16 +289,18 @@ pub(crate) fn tier_1_2_supported(device: &ID3D12Device) -> bool {
     }
 }
 
-/// Told by the host when its device is made, with its ray tracing tier:
+/// Told by the host when its device is made, with its ray tracing tier
+/// (`crate::hostcaps::of(device).rt_tier`, where `12` is `D3D12_RAYTRACING_TIER_1_2`):
 /// whether micromaps can be used there, said once.
 pub(crate) fn note_device(device: &ID3D12Device, tier: Option<i32>) {
     static SAID: OnceLock<()> = OnceLock::new();
     let ids = adapter_ids(device);
-    let tier_ok = tier.is_some_and(|t| t >= d3d12::RAYTRACING_TIER_1_2);
+    let mode = omm_mode();
     let asked = omm_explicitly_asked();
-    let disabled = omm_mode() == OmmMode::Off;
-    let ok = !disabled && (device_takes(tier, ids) || (tier_ok && asked));
+    let disabled = mode == OmmMode::Off;
+    let ok = device_ok_for(tier, ids, mode, asked);
     DEVICE_OK.store(ok, Ordering::Relaxed);
+    CAPTURE_ACTIVE.store(ok && !PIPELINES_REFUSED.load(Ordering::Relaxed), Ordering::Relaxed);
     SAID.get_or_init(|| {
         let card = ids.map(|(v, d)| format!("{v:04x}:{d:04x}")).unwrap_or_default();
         if disabled {
@@ -326,10 +352,21 @@ pub(crate) fn pipeline_flag() -> i32 {
     }
 }
 
+/// Single-atomic-load fast-path gate for draw-time OMM capture (`draw.rs`) and
+/// DXR 1.2 `ALLOW_OPACITY_MICROMAPS` state-object gating (`shader_replace.rs`).
+/// `false` on devices below DXR 1.2, pre-Ada NVIDIA (unless `LARP_RT_OMM=1`),
+/// when `LARP_RT_OMM=0|off`, or after D3D12 refuses the `0x80` pre-SM 6.9 flag,
+/// so unsupported hardware pays one predicted-not-taken branch and zero calls,
+/// allocations, or locks per draw.
+#[inline(always)]
+pub(crate) fn is_capture_active() -> bool {
+    CAPTURE_ACTIVE.load(Ordering::Relaxed)
+}
+
 /// Whether draw-time alpha-source capture should run (`LARP_RT_OMM` active on a supported device).
-#[inline]
+#[inline(always)]
 pub(crate) fn active() -> bool {
-    bake_enabled()
+    is_capture_active()
 }
 
 /// Said by the pipeline side once every ray-query pipeline it makes carries
@@ -339,6 +376,7 @@ pub(crate) fn active() -> bool {
 pub(crate) fn set_pipelines_allow(on: bool) {
     if !on {
         PIPELINES_REFUSED.store(true, Ordering::Relaxed);
+        CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
     }
     let prev = PIPELINES_ALLOW.swap(on, Ordering::Relaxed);
     if on && !prev {
@@ -3027,6 +3065,71 @@ mod tests {
         assert!(!device_takes(Some(11), Some((0x10de, 0x2684))), "tier 1.1: off");
         assert!(!device_takes(None, Some((0x10de, 0x2684))), "tier not read: off");
         assert!(device_takes(Some(12), None), "ids not read: the tier decides");
+    }
+
+    #[test]
+    fn note_device_policy_and_is_capture_active_gate_tier_and_refusal() {
+        // Matches `hostcaps::Caps::rt_tier` encoding (`D3D12_RAYTRACING_TIER_1_1 = 11`, `1_2 = 12`).
+        assert_eq!(d3d12::RAYTRACING_TIER_1_2, D3D12_RAYTRACING_TIER_1_1.0 + 1);
+        assert_eq!(d3d12::RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS, 0x400);
+
+        let rtx30 = Some((0x10de, 0x2204));
+        let rtx50 = Some((0x10de, 0x2b85));
+        let amd = Some((0x1002, 0x744c));
+
+        assert!(!device_ok_for(None, rtx50, OmmMode::Bake, false));
+        assert!(!device_ok_for(Some(10), rtx50, OmmMode::Bake, true));
+        assert!(!device_ok_for(Some(11), rtx50, OmmMode::Bake, true));
+        assert!(!device_ok_for(Some(11), amd, OmmMode::Bake, true));
+        assert!(!device_ok_for(Some(12), rtx30, OmmMode::Bake, false));
+        assert!(device_ok_for(Some(12), rtx30, OmmMode::Bake, true));
+        assert!(device_ok_for(Some(12), rtx50, OmmMode::Bake, false));
+        assert!(device_ok_for(Some(12), amd, OmmMode::Bake, false));
+        assert!(!device_ok_for(Some(12), rtx50, OmmMode::Off, true));
+        assert!(!device_ok_for(Some(12), rtx50, OmmMode::Off, false));
+        assert_eq!(parse_omm_mode(Some("OFF")), OmmMode::Off);
+        assert_eq!(parse_omm_mode(Some(" false ")), OmmMode::Off);
+        assert_eq!(parse_omm_mode(Some("0")), OmmMode::Off);
+        assert_eq!(parse_omm_mode(Some("experimental")), OmmMode::Experimental);
+        assert_eq!(parse_omm_mode(None), OmmMode::Bake);
+        assert!(parse_omm_explicitly_asked(Some("1")));
+        assert!(parse_omm_explicitly_asked(Some("BAKE")));
+        assert!(!parse_omm_explicitly_asked(Some("0")));
+        assert!(!parse_omm_explicitly_asked(None));
+
+        // Verify live `is_capture_active()` atomic mirror and refusal latch, restoring state after.
+        let prev_dev = DEVICE_OK.load(Ordering::Relaxed);
+        let prev_cap = CAPTURE_ACTIVE.load(Ordering::Relaxed);
+        let prev_allow = PIPELINES_ALLOW.load(Ordering::Relaxed);
+        let prev_ref = PIPELINES_REFUSED.load(Ordering::Relaxed);
+        DEVICE_OK.store(false, Ordering::Relaxed);
+        CAPTURE_ACTIVE.store(false, Ordering::Relaxed);
+        PIPELINES_ALLOW.store(false, Ordering::Relaxed);
+        PIPELINES_REFUSED.store(false, Ordering::Relaxed);
+        assert!(!is_capture_active());
+        assert!(!active());
+
+        if let Some(host) = crate::host::host() {
+            note_device(&host.device, None);
+            assert!(!is_capture_active(), "None tier must keep capture off");
+            assert!(!device_ok());
+            note_device(&host.device, Some(D3D12_RAYTRACING_TIER_1_1.0));
+            assert!(!is_capture_active(), "DXR 1.1 must keep capture off");
+            assert!(!device_ok());
+            note_device(&host.device, Some(d3d12::RAYTRACING_TIER_1_2));
+            assert_eq!(is_capture_active(), device_ok());
+        } else {
+            CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+            assert!(is_capture_active());
+        }
+        CAPTURE_ACTIVE.store(true, Ordering::Relaxed);
+        set_pipelines_allow(false);
+        assert!(!is_capture_active(), "refusal must immediately disable is_capture_active()");
+
+        DEVICE_OK.store(prev_dev, Ordering::Relaxed);
+        CAPTURE_ACTIVE.store(prev_cap, Ordering::Relaxed);
+        PIPELINES_ALLOW.store(prev_allow, Ordering::Relaxed);
+        PIPELINES_REFUSED.store(prev_ref, Ordering::Relaxed);
     }
 
     #[test]
