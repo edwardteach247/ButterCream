@@ -1889,6 +1889,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     if CONTEXTS_CREATED.fetch_add(1, Relaxed) > 0 {
         crate::rrdecode::reset();
         crate::dlssfg::forget_inputs();
+        crate::host::drain_for_context_reset();
     }
     RR_LIVE_STATE.store(0, Relaxed);
     if crate::rrfixes::on(crate::rrfixes::Fix::Reset) {
@@ -1936,6 +1937,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     }
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
+    crate::host::drain_for_context_reset();
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
 }
