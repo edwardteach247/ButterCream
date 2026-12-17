@@ -3143,12 +3143,6 @@ impl StageTlsBox {
         }
         ptr
     }
-
-    #[inline(always)]
-    fn get_mut(&self) -> &mut StageTlsCache {
-        // SAFETY: `get_mut_ptr` returns this thread's initialized `StageTlsCache`.
-        unsafe { &mut *self.get_mut_ptr() }
-    }
 }
 
 // Intentionally no `Drop` impl: without a TLS destructor, Rust's `const`
@@ -5604,11 +5598,9 @@ pub(crate) mod ways {
     /// A thread's counts go to the totals after this many.
     pub(crate) const TOGETHER: u32 = 256;
 
-    #[inline]
-    pub(crate) fn add(way: Way) {
-        if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
-            return;
-        }
+    #[cold]
+    #[inline(never)]
+    fn add_slow(way: Way) {
         LOCAL.with(|l| {
             let c = &l.counts[way as usize];
             c.set(c.get() + 1);
@@ -5625,6 +5617,14 @@ pub(crate) mod ways {
                 }
             }
         });
+    }
+
+    #[inline(always)]
+    pub(crate) fn add(way: Way) {
+        if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+            return;
+        }
+        add_slow(way);
     }
 
     /// The counts since the last call with `seen`, per frame, as text.
