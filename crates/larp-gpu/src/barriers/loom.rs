@@ -170,6 +170,11 @@ pub(crate) struct ListState {
 }
 
 impl ListState {
+    #[inline(always)]
+    pub(super) fn has_raytracing(&self) -> bool {
+        self.has_raytracing.load(Acquire)
+    }
+
     #[inline]
     fn sync_res_chains_flag(&self, p: &Pending) {
         let non_empty = !p.res_chains.is_empty();
@@ -716,9 +721,14 @@ pub(crate) fn work(list: &HostList) {
     if s.chain.load(Relaxed) != 0 {
         s.chain.store(0, Relaxed);
     }
-    super::rtpar::settle(list);
-    if s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-        flush_slow(list, true);
+    let held_rt = if super::graph::on() {
+        super::rtpar::take_held(list, s.has_raytracing())
+    } else {
+        super::rtpar::settle(list);
+        None
+    };
+    if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
+        flush_slow_with(list, true, held_rt);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -738,8 +748,13 @@ pub(crate) fn layer(list: &HostList) {
         s.chain.store(0, Relaxed);
     }
     if s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-        super::rtpar::settle(list);
-        flush_slow(list, true);
+        let held_rt = if super::graph::on() {
+            super::rtpar::take_held(list, s.has_raytracing())
+        } else {
+            super::rtpar::settle(list);
+            None
+        };
+        flush_slow_with(list, true, held_rt);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -752,12 +767,17 @@ pub(crate) fn flush(list: &HostList) {
     if !on() {
         return;
     }
-    super::rtpar::settle(list);
     let s = &list.loom;
-    if !s.has_pending.load(Acquire) && !s.has_deferred_gfx.load(Acquire) {
+    let held_rt = if super::graph::on() {
+        super::rtpar::take_held(list, s.has_raytracing())
+    } else {
+        super::rtpar::settle(list);
+        None
+    };
+    if held_rt.is_none() && !s.has_pending.load(Acquire) && !s.has_deferred_gfx.load(Acquire) {
         return;
     }
-    flush_slow(list, false);
+    flush_slow_with(list, false, held_rt);
 }
 
 /// Compute dispatch about to be recorded: settles any held RT barrier and flushes
@@ -767,11 +787,17 @@ pub(crate) fn dispatch(list: &HostList) {
     if !on() {
         return;
     }
-    super::rtpar::settle(list);
-    if !list.loom.has_pending.load(Acquire) {
+    let s = &list.loom;
+    let held_rt = if super::graph::on() {
+        super::rtpar::take_held(list, s.has_raytracing())
+    } else {
+        super::rtpar::settle(list);
+        None
+    };
+    if held_rt.is_none() && !s.has_pending.load(Acquire) {
         return;
     }
-    flush_dispatch_slow(list);
+    let _ = flush_dispatch_slow_for(list, false, held_rt);
 }
 
 /// `V4-D4`: DXR 1.2 SER `DispatchRays` about to be recorded: settles any held RT
@@ -785,11 +811,16 @@ pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
     if !on() {
         return false;
     }
-    super::rtpar::settle(list);
-    if !list.loom.has_pending.load(Acquire) {
+    let held_rt = if super::graph::on() {
+        super::rtpar::take_held(list, true)
+    } else {
+        super::rtpar::settle(list);
+        None
+    };
+    if held_rt.is_none() && !list.loom.has_pending.load(Acquire) {
         return false;
     }
-    flush_dispatch_slow_for(list, true)
+    flush_dispatch_slow_for(list, true, held_rt)
 }
 
 /// `V4-D4`: Marks that `DispatchRays` executed on `list`: ends any pure-compute
@@ -812,7 +843,7 @@ pub(super) fn note_raytracing(list: &HostList) {
 }
 
 #[cold]
-fn flush_slow(list: &HostList, clear_res_chains: bool) {
+fn flush_slow_with(list: &HostList, clear_res_chains: bool, extra_global: Option<Global>) {
     let s = &list.loom;
     let mut p = s.pending.lock();
     if clear_res_chains {
@@ -821,9 +852,16 @@ fn flush_slow(list: &HostList, clear_res_chains: bool) {
     s.has_pending.store(false, Release);
     s.has_deferred_gfx.store(false, Release);
     if p.has_splits() {
-        if !(super::graph::on() && (!p.is_empty() || p.owed.is_some()) && p.try_absorb_splits_into_pending()) {
+        if !(super::graph::on()
+            && (!p.is_empty() || p.owed.is_some() || extra_global.is_some())
+            && p.try_absorb_splits_into_pending())
+        {
             p.record_splits(list);
         }
+    }
+    if let Some(g) = extra_global {
+        p.copy_after = false;
+        p.push(&[g], &[], &[]);
     }
     if let Some(owed) = p.owed.take() {
         let wait = owed.global();
@@ -837,15 +875,14 @@ fn flush_slow(list: &HostList, clear_res_chains: bool) {
 }
 
 #[cold]
-fn flush_dispatch_slow(list: &HostList) {
-    let _ = flush_dispatch_slow_for(list, false);
-}
-
-#[cold]
-fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool) -> bool {
+fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool, extra_global: Option<Global>) -> bool {
     let s = &list.loom;
     let mut p = s.pending.lock();
     s.has_pending.store(false, Release);
+    if let Some(g) = extra_global {
+        p.copy_after = false;
+        p.push(&[g], &[], &[]);
+    }
     let is_compute_list = list.alloc_kind() == crate::allocators::COMPUTE;
     let target_sync = if for_raytracing {
         SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
@@ -921,14 +958,29 @@ pub(crate) fn title(
     if !on() {
         return false;
     }
-    super::rtpar::settle(list);
-    count(C_TITLE_CALLS, 1);
-    if side_effects {
-        work(list);
-        return false;
-    }
     let s = &list.loom;
     let has_rt = s.has_raytracing.load(Acquire);
+    let held_rt = if super::graph::on() {
+        super::rtpar::take_held(list, has_rt)
+    } else {
+        super::rtpar::settle(list);
+        None
+    };
+    count(C_TITLE_CALLS, 1);
+    if side_effects {
+        if s.chain.load(Relaxed) != 0 {
+            s.chain.store(0, Relaxed);
+        }
+        if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
+            flush_slow_with(list, true, held_rt);
+        } else if s.has_res_chains.load(Acquire) {
+            s.clear_res_chains_slow();
+        }
+        return false;
+    }
+    if held_rt.is_some() && s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
     let target_before = if has_rt {
         SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
     } else {
@@ -987,6 +1039,9 @@ pub(crate) fn title(
         s.has_raytracing.store(false, Release);
     }
     if !(barrier_coalesce() || sync_after_compute() || sync_split()) {
+        if let Some(g) = held_rt {
+            super::record_plain(&list.list7, &[g], &[], &[]);
+        }
         return false;
     }
     let mut p = s.pending.lock();
@@ -1064,6 +1119,10 @@ pub(crate) fn title(
             count(C_CHAIN_ENTRIES, u64::from(rn));
         }
         s.sync_res_chains_flag(&p);
+    }
+    if let Some(g) = held_rt {
+        p.copy_after = false;
+        p.push(&[g], &[], &[]);
     }
     if super::graph::on() && !p.copy_after && !p.is_empty() {
         let pb = &mut *p;
