@@ -672,39 +672,49 @@ impl Shader {
         self.heap_handle(self.entry, idx, false, false, (11, 0))
     }
 
+    /// DXIL 1.10 (SM 6.10) opcode for `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
+    /// (`DirectXShaderCompiler` `DxilConstants.h` / `utils/hct/hctdb.py`: overload `f`,
+    /// `ro`, returns `$vec9` = `<9 x float>` `[p0.xyz, p1.xyz, p2.xyz]`).
+    #[allow(dead_code)]
+    pub(super) const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION: u32 = 320;
+
     /// Effective DXIL shader model minor version (`6`..=`10`, `V3-5.3`).
     /// Auto defaults stay clamped `<= 9` (matching bundled `dxil.dll 1.9`) unless
-    /// an SM 6.10 op (`min_sm_minor >= 10`) is emitted on an SM 6.10 host or
-    /// `LARP_TARGET_SM=6.10` is explicitly requested.
+    /// an SM 6.10 op (`min_sm_minor >= 10`) is emitted or `LARP_TARGET_SM=6.10` is
+    /// explicitly requested.
     pub fn effective_sm_minor(&self) -> u32 {
         let target = super::lower::target_shader_model() & 0xF;
-        let sm = target.max(self.min_sm_minor);
-        if self.min_sm_minor >= 10 && super::lower::host_supports_sm610() {
-            10
-        } else {
-            sm.clamp(6, 10)
-        }
+        target.max(self.min_sm_minor).clamp(6, 10)
     }
 
-    /// SM 6.10 `dx.op.rayQuery_CommittedTrianglePositions` (op `260`, `V3-5.3`):
-    /// fetches the 3 world/object-space vertex positions (`[f32; 9]` / 3x float3)
-    /// directly from BLAS geometry without a manual vertex buffer read.
+    fn sm610_posfetch_allowed_for(target_sm: u32, host_sm610: bool) -> bool {
+        host_sm610 || (target_sm & 0xF) >= 10
+    }
+
+    /// Fail-closed gate for SM 6.10 `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
+    /// (opcode [`Self::DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION`] = `320`,
+    /// `V3-5.3` / `V4-C5`).
+    ///
+    /// Returns `None` without bumping `min_sm_minor` or `flags` (preserving SM 6.6–6.9
+    /// output bit-for-bit) until `emit::bitcode::Module` gains `<9 x float>` vector
+    /// emission (`TypeDef::Vector` + `Op::ExtractElement` for `hctdb.py`'s `$vec9`) and
+    /// `dxil.dll 1.10` / `DXC_6_10` validation is available (current SDK ships `1.9`).
+    /// The prior stub emitted reserved opcode `260` with an invented
+    /// `%dx.types.TrianglePositions` struct; all live `posfetch` paths instead use
+    /// precompiled `cs_6_10` HLSL replacements (`6_10/*.dxil`).
     #[allow(dead_code)]
-    pub(super) fn ray_query_committed_triangle_positions(&mut self, block: usize, rq: V) -> V {
-        self.min_sm_minor = self.min_sm_minor.max(10);
-        self.flags |= flags::RAYTRACING_TIER_1_1;
-        let f32t = self.t.f32;
-        let ret = self
-            .m
-            .named_struct("dx.types.TrianglePositions", vec![f32t; 9]);
-        self.op(
-            block,
-            "rayQuery_CommittedTrianglePositions",
-            Attr::ReadOnly,
-            ret,
-            260,
-            &[rq],
-        )
+    pub(super) fn ray_query_committed_triangle_positions(
+        &mut self,
+        _block: usize,
+        _rq: V,
+    ) -> Option<[V; 9]> {
+        if !Self::sm610_posfetch_allowed_for(
+            super::lower::target_shader_model(),
+            super::lower::host_supports_sm610(),
+        ) {
+            return None;
+        }
+        None
     }
 
     /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
@@ -1477,6 +1487,28 @@ impl Shader {
                     self.m.verify_after("split_joins");
                 }
             }
+            // `V4-C5` (`LARP_DXC_POST_REMAT`): `IDxcOptimizer` runs after `Module::write()`
+            // (write-only bitcode) and after Rust `sink_and_rematerialize()`, so run a
+            // non-hoisting, non-CSE algebraic/CFG simplification stage before pressure
+            // estimation and remat. Omitting `DEAD` from `pre` skips the late
+            // `sink_to_lca`/`loop_prefetch`/`remat` hooks inside `optimise_with`; bracket
+            // with `optimise_cleanup(DEAD)` instead.
+            if !super::structured_exits_here()
+                && super::dxc_opt::post_remat_enabled()
+                && super::dxc_opt::active()
+                && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::REUSE)
+                    == (super::bitcode::opt::DEAD | super::bitcode::opt::REUSE)
+            {
+                let pre = pre_remat_passes(passes);
+                if pre != 0 {
+                    self.m.optimise_cleanup(super::bitcode::opt::DEAD);
+                    self.m.scrub_detached_calls();
+                    let _ = self.m.optimise_with(pre, &ctx);
+                    self.m.optimise_cleanup(super::bitcode::opt::DEAD);
+                    self.m.scrub_detached_calls();
+                    self.m.verify_after("pre_remat_simplify");
+                }
+            }
             opt_summary = self.m.optimise_with(passes, &ctx);
             self.m.verify_after("optimise");
             let cleanup = passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD);
@@ -2004,13 +2036,12 @@ impl Shader {
         dxil_header[16..20].copy_from_slice(&16u32.to_le_bytes());
         let mut reflected_sfi0 = None;
         if dxc_active {
-            let dxc_mode = if opt_summary.used_sink_remat && super::dxc_opt::post_remat_enabled() {
-                super::dxc_opt::DxcOptMode::PostRemat
-            } else if !opt_summary.has_rt_proceed && opt_summary.est_vgprs < 48 {
-                super::dxc_opt::DxcOptMode::LowPressure
-            } else {
-                super::dxc_opt::DxcOptMode::Standard
-            };
+            let dxc_mode = super::dxc_opt::select_mode(
+                opt_summary.used_sink_remat,
+                opt_summary.has_rt_proceed,
+                opt_summary.est_vgprs,
+                super::dxc_opt::post_remat_policy(),
+            );
             if let Some((opt_bc, sfi0)) =
                 super::dxc_opt::optimize_with_sfi0_mode(&bitcode, &dxil_header, dxc_mode)
                 && sfi0.is_some()
@@ -2163,6 +2194,24 @@ impl Shader {
         }
         Some(self.m.md_node(list))
     }
+}
+
+/// Non-hoisting, non-CSE algebraic and CFG simplification subset run ahead of
+/// `Module::optimise_with` when `LARP_DXC_POST_REMAT` is enabled (`V4-C5`).
+/// Excludes `DEAD` (so `optimise_with` skips late sinking/prefetch/remat hooks;
+/// callers bracket with `optimise_cleanup(DEAD)`) and excludes `REUSE`/`FIXED`/
+/// `LOADS`/`WIDE`/`DOM_LOADS`/`LICM`/`D2`/`JUMPS`/`TAILS`/`RAYQ`.
+fn pre_remat_passes(passes: u32) -> u32 {
+    use super::bitcode::opt;
+    passes
+        & (opt::FOLD
+            | opt::FACTS
+            | opt::INT_RANGE
+            | opt::IDIOMS
+            | opt::GUARDS
+            | opt::GUARDED_FACTS
+            | opt::FINITE_MUL
+            | opt::FPCLASS)
 }
 
 /// A per-vertex fetch can make a packed float constant during lowering
@@ -2441,6 +2490,115 @@ mod tests {
             !post_remat_passes.iter().any(|&p| p.contains("early-cse")),
             "DxcOptMode::PostRemat must omit -early-cse"
         );
+    }
+
+    #[test]
+    fn pre_remat_passes_mask_excludes_hoisting_cse_and_late_hooks() {
+        use crate::emit::bitcode::opt;
+        use crate::emit::validator::Validator;
+        let pre = pre_remat_passes(opt::ALL | opt::GUARDED_FACTS);
+        for req in [
+            opt::FOLD,
+            opt::FACTS,
+            opt::INT_RANGE,
+            opt::IDIOMS,
+            opt::GUARDS,
+            opt::GUARDED_FACTS,
+            opt::FINITE_MUL,
+            opt::FPCLASS,
+        ] {
+            assert_ne!(pre & req, 0, "pre_remat_passes must keep {req:#x}");
+        }
+        for forbid in [
+            opt::DEAD,
+            opt::REUSE,
+            opt::LOADS,
+            opt::FIXED,
+            opt::WIDE,
+            opt::DOM_LOADS,
+            opt::D2,
+            opt::JUMPS,
+            opt::TAILS,
+            opt::LICM,
+            opt::RAYQ,
+        ] {
+            assert_eq!(pre & forbid, 0, "pre_remat_passes must exclude {forbid:#x}");
+        }
+
+        // Exercise the bracketed pre-remat stage before `finish()` and validate output.
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let (zero, undef, four, mask) = (
+            s.m.i32(0),
+            s.m.undef(s.t.i32),
+            s.m.i32(4),
+            s.m.i8(1),
+        );
+        let i32t = s.t.i32;
+        let res_i32 = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        let ld = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_i32, 139, &[h_srv, zero, undef, mask, four]);
+        let x = s.m.extract(b, ld, 0);
+        let x_plus_0 = s.m.bin(b, Bin::Add, x, zero);
+        let one = s.m.i32(1);
+        let y = s.m.bin(b, Bin::Add, x_plus_0, one);
+        let voidt = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, zero, undef, y, undef, undef, undef, mask, four]);
+        s.m.terminate(b, Term::Ret);
+        let ctx = opt::OptContext { is_compute: true, threads: s.threads, host_wave: 32, ..Default::default() };
+        s.m.optimise_cleanup(opt::DEAD);
+        s.m.scrub_detached_calls();
+        let _ = s.m.optimise_with(pre, &ctx);
+        s.m.optimise_cleanup(opt::DEAD);
+        s.m.scrub_detached_calls();
+        s.m.verify_after("pre_remat_simplify");
+        let mut container = s.finish();
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut container).expect("pre-remat simplified shader failed dxil.dll validation");
+        }
+
+        // Regression test: an unused handle call dropped by `optimise_cleanup(DEAD)` compacts
+        // `Module::funcs`; `scrub_detached_calls()` must prevent stale-index panics in the
+        // subsequent `optimise_with()` (`wave_uniform_set` / `fold_uniform_wave_reads`).
+        let mut dead = Shader::new(false);
+        dead.threads = Some([1, 1, 1]);
+        let _unused_handle = dead.root_uav_handle(0);
+        dead.m.terminate(dead.entry, Term::Ret);
+        dead.m.optimise_cleanup(opt::DEAD);
+        dead.m.scrub_detached_calls();
+        let _ = dead.m.optimise_with(pre, &opt::OptContext { is_compute: true, ..Default::default() });
+        dead.m.optimise_cleanup(opt::DEAD);
+        dead.m.scrub_detached_calls();
+        let _ = dead.finish();
+    }
+
+    #[test]
+    fn sm610_posfetch_gate_is_fail_closed_and_preserves_sm66_output() {
+        assert_eq!(Shader::DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION, 320);
+        assert!(!Shader::sm610_posfetch_allowed_for(0x66, false));
+        assert!(!Shader::sm610_posfetch_allowed_for(0x69, false));
+        assert!(Shader::sm610_posfetch_allowed_for(0x6a, false));
+        assert!(Shader::sm610_posfetch_allowed_for(0x66, true));
+        assert!(Shader::sm610_posfetch_allowed_for(0x6a, true));
+
+        let build = |probe: bool| {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let rq = s.m.i32(0);
+            if probe {
+                let before_insts = s.m.inst_count();
+                assert!(s.ray_query_committed_triangle_positions(b, rq).is_none());
+                assert_eq!(s.m.inst_count(), before_insts);
+                assert_eq!(s.min_sm_minor, 6);
+                assert_eq!(s.flags, 0);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+        assert_eq!(build(false), build(true), "fail-closed posfetch probe must not alter SM 6.6 DXIL");
     }
 
     #[test]
