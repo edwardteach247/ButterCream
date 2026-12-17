@@ -25,20 +25,162 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
+use std::sync::OnceLock;
+
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::commit_pressure::CommitPressure;
 use crate::host::host;
 
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-/// Maximum number of idle spare arenas retained per [`Staging`] between sweeps.
-/// 3 x 16 MiB = 48 MiB warm per staging (while `heaps.rs` keeps 1 spare 128 MiB
-/// upload heap), allowing post-teleport burst upload heaps to drain promptly
-/// instead of pinning 128 MiB+ per staging for 60s.
+/// Baseline maximum number of idle spare arenas retained per [`Staging`] between
+/// sweeps (`3 × 16 MiB = 48 MiB`). Under ample RAM/VRAM headroom, the recent
+/// two-window high watermark ([`Most`], after `PengVIn` `7ae3cb1`, GPL-3.0-or-later)
+/// may retain up to [`MAX_WATERMARK_IDLE_ARENAS`] spares (`128 MiB` per staging)
+/// to absorb rapid burst/camera transitions without reallocating upload heaps,
+/// dropping straight back to [`MAX_IDLE_ARENAS`] and [`IDLE_MS`] under pressure.
 const MAX_IDLE_ARENAS: usize = 3;
+const MAX_WATERMARK_IDLE_ARENAS: usize = 8;
+/// Baseline / under-pressure idle retention (`15 s`).
 const IDLE_MS: u64 = 15_000;
+/// Adaptive retention tiers when system RAM, commit, and VRAM headroom are ample.
+const KEEP_LOW_AMPLE_MS: u64 = 60_000;
+const KEEP_MID_AMPLE_MS: u64 = 180_000;
+const KEEP_HIGH_AMPLE_MS: u64 = 300_000;
+const MAX_OVERRIDE_KEEP_S: u64 = 3_600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrimPolicy {
+    keep_ms: u64,
+    allow_watermark: bool,
+}
+
+impl TrimPolicy {
+    const PRESSURE: Self = Self { keep_ms: IDLE_MS, allow_watermark: false };
+}
+
+fn parse_keep_override_s(raw: Option<&str>) -> Option<u64> {
+    let text = raw.map(str::trim).filter(|s| !s.is_empty())?;
+    match text.parse::<u64>() {
+        Ok(secs) => Some(secs.min(MAX_OVERRIDE_KEEP_S)),
+        Err(_) => {
+            tracing::warn!(value = text, "LARP_STAGING_KEEP_S: expected seconds; using adaptive retention");
+            None
+        }
+    }
+}
+
+/// Optional `LARP_STAGING_KEEP_S` override (seconds, clamped `0..=3600`) for ABBA profiling.
+fn keep_override_s() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_keep_override_s(std::env::var("LARP_STAGING_KEEP_S").ok().as_deref()))
+}
+
+/// Computes idle staging retention from an optional `LARP_STAGING_KEEP_S` override
+/// and lock-free/cached system-RAM, commit, and `cardmem` VRAM headroom readings.
+/// Returns `60–300 s` when headroom is ample, dropping back to `15 s` under pressure
+/// or when physical RAM cannot be queried.
+fn retention_policy_for(
+    override_s: Option<u64>,
+    avail_ram: Option<u64>,
+    commit_pressure: CommitPressure,
+    commit_headroom: Option<u64>,
+    vram_figures: Option<(u64, u64, u64)>,
+    non_local_tight: bool,
+) -> TrimPolicy {
+    if let Some(secs) = override_s {
+        let keep_ms = secs.saturating_mul(1_000);
+        return TrimPolicy {
+            keep_ms,
+            allow_watermark: keep_ms > IDLE_MS && commit_pressure != CommitPressure::Critical,
+        };
+    }
+    const GIB: u64 = 1 << 30;
+    let vram_pressure = vram_figures
+        .is_some_and(|(used, target, reserve)| used.saturating_add(reserve.saturating_mul(2)) > target);
+    let Some(ram) = avail_ram else {
+        return TrimPolicy::PRESSURE;
+    };
+    if commit_pressure != CommitPressure::Normal || non_local_tight || vram_pressure || ram < 4 * GIB {
+        return TrimPolicy::PRESSURE;
+    }
+    let vram_roomy = vram_figures
+        .is_none_or(|(used, target, reserve)| used.saturating_add(reserve.saturating_mul(4)) <= target);
+    let keep_ms = if ram >= 12 * GIB
+        && vram_roomy
+        && commit_headroom.is_none_or(|h| h >= 10 * GIB)
+    {
+        KEEP_HIGH_AMPLE_MS
+    } else if ram >= 8 * GIB && commit_headroom.is_none_or(|h| h >= 6 * GIB) {
+        KEEP_MID_AMPLE_MS
+    } else {
+        KEEP_LOW_AMPLE_MS
+    };
+    TrimPolicy { keep_ms, allow_watermark: true }
+}
+
+fn current_trim_policy() -> TrimPolicy {
+    let commit_pressure = crate::commit_pressure::current();
+    let override_s = keep_override_s();
+    if override_s.is_some() {
+        return retention_policy_for(override_s, None, commit_pressure, None, None, false);
+    }
+    let commit_headroom = crate::commit_pressure::last_headroom_bytes();
+    let avail_ram = crate::host::available_physical_ram();
+    let vram = crate::cardmem::cached_figures()
+        .filter(|f| f.budget != 0)
+        .map(|f| (f.used, f.target(), f.reserve()));
+    let non_local_tight = crate::cardmem::non_local_tight();
+    retention_policy_for(None, avail_ram, commit_pressure, commit_headroom, vram, non_local_tight)
+}
+
+/// Two-window sliding high-watermark of concurrently busy arenas (concept from
+/// `PengVIn` `7ae3cb1`, GPL-3.0-or-later). `pending` captures bursts observed on
+/// arena rollover between periodic `trim` calls without reading a clock on cuts.
+#[derive(Default)]
+struct Most {
+    now: usize,
+    before: usize,
+    pending: usize,
+    since: Option<u64>,
+}
+
+impl Most {
+    const fn new() -> Self {
+        Self { now: 0, before: 0, pending: 0, since: None }
+    }
+
+    #[inline]
+    fn observe_busy(&mut self, busy: usize) {
+        self.pending = self.pending.max(busy);
+    }
+
+    fn note(&mut self, busy: usize, at: u64, hold_ms: u64) {
+        let peak = busy.max(std::mem::take(&mut self.pending));
+        if hold_ms == 0 {
+            self.now = 0;
+            self.before = 0;
+            self.since = Some(at);
+            return;
+        }
+        let since = *self.since.get_or_insert(at);
+        let passed = at.saturating_sub(since);
+        if passed >= hold_ms {
+            self.before = if passed >= hold_ms.saturating_mul(2) { 0 } else { self.now };
+            self.now = 0;
+            self.since = Some(at);
+        }
+        self.now = self.now.max(peak);
+    }
+
+    #[inline]
+    fn held(&self) -> usize {
+        self.now.max(self.before)
+    }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -76,8 +218,8 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn expired(&mut self, finished: u64, now: u64, keep_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= keep_ms
     }
 }
 
@@ -87,6 +229,8 @@ pub(crate) struct Staging {
     arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// Recent peak concurrent busy arenas for adaptive retention (`Most`).
+    most: Most,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -102,7 +246,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, most: Most::new(), name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -116,6 +260,7 @@ impl Staging {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
+        let mut switched_finished = None;
         if !self.has_room(piece) {
             let finished = crate::host::finished();
             let free = self
@@ -127,8 +272,13 @@ impl Staging {
             };
             self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
+            switched_finished = Some(finished);
         }
-        Ok(self.cut_current(piece))
+        let out = self.cut_current(piece);
+        if let Some(finished) = switched_finished {
+            self.most.observe_busy(count_busy(&self.arenas, self.current, finished));
+        }
+        Ok(out)
     }
 
     /// Upload memory for `len` bytes from `made` (a [`Want`]'s, made with
@@ -160,7 +310,9 @@ impl Staging {
         if !self.has_room(piece) {
             self.current = Some(i);
         }
-        Ok(self.cut_current(piece))
+        let out = self.cut_current(piece);
+        self.most.observe_busy(count_busy(&self.arenas, self.current, crate::host::finished()));
+        Ok(out)
     }
 
     /// Checks [`Staging::cut`] first under the lock; only consumes `made` via
@@ -251,6 +403,7 @@ impl Staging {
                 a.used.next_multiple_of(16).saturating_add(len) <= ARENA
             })
         };
+        let mut switched_finished = None;
         if !has_room_aligned(self) {
             let finished = crate::host::finished();
             let free = self
@@ -277,6 +430,7 @@ impl Staging {
                 }
                 self.current = Some(i);
             }
+            switched_finished = Some(finished);
         }
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
@@ -285,7 +439,11 @@ impl Staging {
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: `at + len <= ARENA`.
-        Ok((None, at, unsafe { a.data.add(at as usize) }, Some(i)))
+        let ptr = unsafe { a.data.add(at as usize) };
+        if let Some(finished) = switched_finished {
+            self.most.observe_busy(count_busy(&self.arenas, self.current, finished));
+        }
+        Ok((None, at, ptr, Some(i)))
     }
 
     fn has_room(&self, piece: u64) -> bool {
@@ -316,21 +474,61 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut and leaves all hot-path
-    /// `cut()` calls free of deallocation. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas beyond the pressure-adjusted retention cap or unused
+    /// for the active retention window (`60–300 s` when headroom is ample, `15 s`
+    /// under pressure, or `LARP_STAGING_KEEP_S` override). Keeps the current arena
+    /// ready for the next cut and leaves all hot-path `cut()` calls free of
+    /// deallocation. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        trim_idle_arenas(&mut self.arenas, self.current, finished, now)
+        let policy = current_trim_policy();
+        trim_idle_arenas_with_policy(&mut self.arenas, self.current, finished, now, &mut self.most, policy)
+    }
+
+    #[cfg(test)]
+    fn trim_with_policy(&mut self, finished: u64, now: u64, policy: TrimPolicy) -> Vec<ID3D12Resource> {
+        trim_idle_arenas_with_policy(&mut self.arenas, self.current, finished, now, &mut self.most, policy)
     }
 }
 
+fn count_busy<B>(arenas: &[Option<Arena<B>>], current: Option<usize>, finished: u64) -> usize {
+    arenas
+        .iter()
+        .enumerate()
+        .filter(|(i, slot)| {
+            slot.as_ref().is_some_and(|a| Some(*i) == current || !a.usage.reusable(finished))
+        })
+        .count()
+}
+
+#[cfg(test)]
 fn trim_idle_arenas<B>(
     arenas: &mut Vec<Option<Arena<B>>>,
     current: Option<usize>,
     finished: u64,
     now: u64,
 ) -> Vec<B> {
+    let mut most = Most::new();
+    trim_idle_arenas_with_policy(arenas, current, finished, now, &mut most, TrimPolicy::PRESSURE)
+}
+
+fn trim_idle_arenas_with_policy<B>(
+    arenas: &mut Vec<Option<Arena<B>>>,
+    current: Option<usize>,
+    finished: u64,
+    now: u64,
+    most: &mut Most,
+    policy: TrimPolicy,
+) -> Vec<B> {
+    let busy = count_busy(arenas, current, finished);
+    most.note(busy, now, policy.keep_ms);
+    let max_idle = if policy.allow_watermark {
+        most.held()
+            .saturating_sub(busy)
+            .max(MAX_IDLE_ARENAS)
+            .min(MAX_WATERMARK_IDLE_ARENAS)
+    } else {
+        MAX_IDLE_ARENAS
+    };
     let mut idle = 0usize;
     let mut released = Vec::new();
     for (i, slot) in arenas.iter_mut().enumerate() {
@@ -340,12 +538,14 @@ fn trim_idle_arenas<B>(
         let Some(arena) = slot.as_mut() else {
             continue;
         };
-        let expired = arena.usage.expired(finished, now);
-        if arena.usage.reusable(finished) {
+        if !arena.usage.reusable(finished) {
+            continue;
+        }
+        let expired = arena.usage.expired(finished, now, policy.keep_ms);
+        if expired || idle >= max_idle {
+            released.push(slot.take().unwrap().buffer);
+        } else {
             idle += 1;
-            if expired || idle > MAX_IDLE_ARENAS {
-                released.push(slot.take().unwrap().buffer);
-            }
         }
     }
     while arenas.last().is_some_and(Option::is_none) {
@@ -577,15 +777,15 @@ mod tests {
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
+        assert!(!usage.expired(12, 0, IDLE_MS));
+        assert!(!usage.expired(12, IDLE_MS, IDLE_MS));
         usage.waiting = 0;
         usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
+        assert!(!usage.expired(13, 2 * IDLE_MS, IDLE_MS));
         let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(14, idle_since, IDLE_MS));
+        assert!(!usage.expired(14, idle_since + IDLE_MS - 1, IDLE_MS));
+        assert!(usage.expired(14, idle_since + IDLE_MS, IDLE_MS));
     }
 
     #[test]
@@ -602,11 +802,11 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim_with_policy(7, IDLE_MS, TrimPolicy::PRESSURE).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim_with_policy(7, IDLE_MS * 2, TrimPolicy::PRESSURE).is_empty());
+        assert!(staging.trim_with_policy(8, IDLE_MS * 3, TrimPolicy::PRESSURE).is_empty());
+        let released = staging.trim_with_policy(8, IDLE_MS * 4, TrimPolicy::PRESSURE);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);
@@ -673,5 +873,115 @@ mod tests {
         drop(evicted);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         assert!(!observed_lock_held_on_drop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn adaptive_retention_policy_scales_with_headroom_and_honors_override() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let roomy_vram = Some((6_000 * MIB, 16_000 * MIB, 1_000 * MIB));
+        let mod_vram = Some((12_500 * MIB, 16_000 * MIB, 1_000 * MIB));
+        let tight_vram = Some((14_500 * MIB, 16_000 * MIB, 1_000 * MIB));
+
+        assert_eq!(parse_keep_override_s(None), None);
+        assert_eq!(parse_keep_override_s(Some("")), None);
+        assert_eq!(parse_keep_override_s(Some("bad")), None);
+        assert_eq!(parse_keep_override_s(Some("0")), Some(0));
+        assert_eq!(parse_keep_override_s(Some(" 120 ")), Some(120));
+        assert_eq!(parse_keep_override_s(Some("99999")), Some(MAX_OVERRIDE_KEEP_S));
+
+        // Ample tiers: 60 s / 180 s / 300 s.
+        assert_eq!(
+            retention_policy_for(None, Some(16 * GIB), CommitPressure::Normal, Some(12 * GIB), roomy_vram, false),
+            TrimPolicy { keep_ms: 300_000, allow_watermark: true }
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(16 * GIB), CommitPressure::Normal, Some(12 * GIB), mod_vram, false),
+            TrimPolicy { keep_ms: 180_000, allow_watermark: true }
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(10 * GIB), CommitPressure::Normal, Some(8 * GIB), roomy_vram, false),
+            TrimPolicy { keep_ms: 180_000, allow_watermark: true }
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(5 * GIB), CommitPressure::Normal, Some(8 * GIB), roomy_vram, false),
+            TrimPolicy { keep_ms: 60_000, allow_watermark: true }
+        );
+
+        // Any pressure signal (or unknown RAM) drops straight back to 15 s without watermark expansion.
+        assert_eq!(
+            retention_policy_for(None, None, CommitPressure::Normal, Some(12 * GIB), roomy_vram, false),
+            TrimPolicy::PRESSURE
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(3 * GIB), CommitPressure::Normal, Some(12 * GIB), roomy_vram, false),
+            TrimPolicy::PRESSURE
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(16 * GIB), CommitPressure::Tight, Some(2 * GIB), roomy_vram, false),
+            TrimPolicy::PRESSURE
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(16 * GIB), CommitPressure::Normal, Some(12 * GIB), tight_vram, false),
+            TrimPolicy::PRESSURE
+        );
+        assert_eq!(
+            retention_policy_for(None, Some(16 * GIB), CommitPressure::Normal, Some(12 * GIB), roomy_vram, true),
+            TrimPolicy::PRESSURE
+        );
+
+        // Explicit `LARP_STAGING_KEEP_S` overrides adaptive window; watermark disabled at Critical commit.
+        assert_eq!(
+            retention_policy_for(Some(300), Some(2 * GIB), CommitPressure::Normal, None, tight_vram, true),
+            TrimPolicy { keep_ms: 300_000, allow_watermark: true }
+        );
+        assert_eq!(
+            retention_policy_for(Some(300), Some(2 * GIB), CommitPressure::Critical, None, tight_vram, true),
+            TrimPolicy { keep_ms: 300_000, allow_watermark: false }
+        );
+        assert_eq!(
+            retention_policy_for(Some(15), Some(32 * GIB), CommitPressure::Normal, None, roomy_vram, false),
+            TrimPolicy { keep_ms: 15_000, allow_watermark: false }
+        );
+        assert_eq!(
+            retention_policy_for(Some(0), Some(32 * GIB), CommitPressure::Normal, None, roomy_vram, false),
+            TrimPolicy { keep_ms: 0, allow_watermark: false }
+        );
+    }
+
+    #[test]
+    fn high_watermark_retains_burst_spares_until_expiry_or_pressure() {
+        let make_arena = |id: usize, sent_in: u64| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting: 0, sent_in, idle_since: None },
+            })
+        };
+        let ample = TrimPolicy { keep_ms: 60_000, allow_watermark: true };
+        let mut most = Most::new();
+        // 6 busy arenas (current = 0 + 5 in-flight at sent_in = 10).
+        let mut arenas: Vec<_> = (0..6).map(|id| make_arena(id, 10)).collect();
+        let current = Some(0);
+        assert!(trim_idle_arenas_with_policy(&mut arenas, current, 9, 0, &mut most, ample).is_empty());
+        assert_eq!(most.held(), 6);
+
+        // Submission 10 finishes: 5 idle spares stay retained under the 60 s high watermark (above MAX_IDLE_ARENAS = 3).
+        assert!(trim_idle_arenas_with_policy(&mut arenas, current, 10, 1_000, &mut most, ample).is_empty());
+        assert_eq!(arenas.iter().flatten().count(), 6);
+        assert!(trim_idle_arenas_with_policy(&mut arenas, current, 10, 20_000, &mut most, ample).is_empty());
+
+        // Pressure hits at t = 21 s (spares idle for 20 s >= 15 s): all 5 spares released immediately.
+        let freed = trim_idle_arenas_with_policy(&mut arenas, current, 10, 21_000, &mut most, TrimPolicy::PRESSURE);
+        assert_eq!(freed, vec![1, 2, 3, 4, 5]);
+        assert_eq!(arenas.len(), 1);
+
+        // A pending burst observed between trims survives a `>= 2 * hold_ms` gap and caps at MAX_WATERMARK_IDLE_ARENAS.
+        let mut arenas: Vec<_> = (0..=MAX_WATERMARK_IDLE_ARENAS + 3).map(|id| make_arena(id, 1)).collect();
+        most.observe_busy(MAX_WATERMARK_IDLE_ARENAS + 4);
+        let freed = trim_idle_arenas_with_policy(&mut arenas, Some(0), 1, 500_000, &mut most, ample);
+        assert_eq!(freed.len(), 3);
+        assert_eq!(arenas.iter().flatten().count(), MAX_WATERMARK_IDLE_ARENAS + 1);
     }
 }
