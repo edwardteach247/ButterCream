@@ -389,6 +389,50 @@ fn skip_shadow_classifier(hash: &str, stage: &str) -> bool {
     skip_shadow_classifier_for(hash, stage, extended_classifier())
 }
 
+/// W10B-1 (`VIBox` `e6cd302f`, `c2f138bd`, GPL-3.0-or-later):
+/// - `6697dff15287e544` (compute, `volumetric_froxel_march.hlsli` `VOL_TILE_STRIDE = 16u`):
+///   algorithmically identical to VODKA `1891845` (retired by VODKA 0.6.1 #663/#675, LarpCity
+///   `08a14ff`, and VIBox `e6cd302f` for bright blocks in nightclub fog). Skipped by default;
+///   set `LARP_SKIP_FROXEL_16=0` to re-enable for visual A/B.
+/// - `43e24028d4a1faef` (pixel, `PS_DeferredTextured`): binds `b0, space0` (`user_data_reg = 0`)
+///   with static `ud[2]`/`ud[3]` reads and no `USER_ZERO` guard, and its `b0` + static samplers
+///   bypass `GlobalGfx`'s `b1` pixel split — exposing the NVIDIA #2811 mesh-pipeline PS bug
+///   (drivers 566–621, RTX 20–50). Skipped by default on NVIDIA; kept ON on AMD/Intel. Set
+///   `LARP_SKIP_DEFERRED_TEXTURED=0` (force-enable) or `=1` (force-skip) to A/B.
+/// Both env vars use the `LARP_SKIP_` zero-cache prefix (`manifest::RUNTIME_ONLY_PREFIXES`).
+const FROXEL_MARCH_16: &str = "6697dff15287e544";
+const DEFERRED_TEXTURED_PS: &str = "43e24028d4a1faef";
+
+fn skip_froxel_16_for(val: Option<&str>) -> bool {
+    !val.map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn skip_deferred_textured_for(val: Option<&str>, is_nvidia: bool) -> bool {
+    match val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => is_nvidia,
+    }
+}
+
+fn nvidia_vendor() -> bool {
+    !NO_HOST.load(Relaxed) && crate::vendor::vendor() == crate::vendor::NVIDIA
+}
+
+fn skip_audited_w10b1(hash: &str, stage: &str) -> bool {
+    if stage == "compute" && hash.eq_ignore_ascii_case(FROXEL_MARCH_16) {
+        static SKIP: OnceLock<bool> = OnceLock::new();
+        return *SKIP.get_or_init(|| skip_froxel_16_for(std::env::var("LARP_SKIP_FROXEL_16").ok().as_deref()));
+    }
+    if stage == "pixel" && hash.eq_ignore_ascii_case(DEFERRED_TEXTURED_PS) {
+        static OVERRIDE: OnceLock<Option<String>> = OnceLock::new();
+        let val = OVERRIDE.get_or_init(|| std::env::var("LARP_SKIP_DEFERRED_TEXTURED").ok());
+        return skip_deferred_textured_for(val.as_deref(), nvidia_vendor());
+    }
+    false
+}
+
 // Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
 /// W9B-6: `LARP_NATIVE_QUAD` (default ON; `=0`: drawn whole), read once: replaced pixel
 /// programs' draws with a quad sample mask run their `.quad.dxil` variant ([`quad_variant`]).
@@ -532,6 +576,7 @@ pub(crate) fn binds_space0_sampler(hash: &str, stage: &str) -> bool {
         || skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
+        || skip_audited_w10b1(hash, stage)
     {
         return false;
     }
@@ -636,6 +681,7 @@ pub(crate) fn entry_identity(hash: &str, stage: &str) -> [u8; 32] {
         || skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
+        || skip_audited_w10b1(hash, stage)
     {
         return *blake3::hash(b"entry-replace:none").as_bytes();
     }
@@ -1589,6 +1635,13 @@ fn views_text(views: &[View]) -> String {
         .join(" ")
 }
 
+/// Whether a container actually binds the diagnostics RT-counts UAV (`u<SLOT_RT_COUNTS> space1`).
+fn binds_rt_counts(bindings: &[Binding]) -> bool {
+    bindings.iter().any(|b| {
+        b.kind == 7 && b.space == ROOT_CBV_SPACE && (b.lower..=b.upper).contains(&u32::from(SLOT_RT_COUNTS))
+    })
+}
+
 /// Whether a container binds the positions' pool (`u<SLOT_POOL> space1`).
 fn reads_positions(file: &File) -> bool {
     file.bindings.iter().any(|b| {
@@ -1608,7 +1661,7 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// dword, at the first dword after the translation's last (so the root
 /// constants, `user_data_dwords`, cover it). A view the translation already
 /// declares must be declared at the same place; why not otherwise.
-fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
+fn with_views(host: &HostShader, views: &[View], include_rt_counts: bool) -> Result<HostShader, String> {
     let mut with = host.clone();
     for v in views {
         let root = RootType::Other(USER_RTAS + u32::from(v.k));
@@ -1629,10 +1682,13 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
             with.root_srvs.push(slot);
         }
         if v.positions {
-            for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL, SLOT_RT_COUNTS] {
+            for slot in [crate::rt::SLOT_INSTANCES + v.k, crate::rt::SLOT_POOL] {
                 if !with.root_uavs.contains(&slot) {
                     with.root_uavs.push(slot);
                 }
+            }
+            if include_rt_counts && !with.root_uavs.contains(&SLOT_RT_COUNTS) {
+                with.root_uavs.push(SLOT_RT_COUNTS);
             }
         }
     }
@@ -1760,6 +1816,7 @@ pub(crate) fn has_file(hash: &str, stage: &str) -> bool {
     if skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
+        || skip_audited_w10b1(hash, stage)
     {
         return false;
     }
@@ -1775,6 +1832,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     if skipped_by_filter(hash)
         || skip_gated_mesh_foliage(hash, stage)
         || skip_shadow_classifier(hash, stage)
+        || skip_audited_w10b1(hash, stage)
     {
         return None;
     }
@@ -1822,7 +1880,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             NvidiaShadowPolicy::UseO3 => {}
         }
     }
-    let mut with = match with_views(host, &file.views) {
+    let mut with = match with_views(host, &file.views, binds_rt_counts(&file.bindings)) {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -2456,7 +2514,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0x1d4d_2029_c33a_d76f, // tile bitmask overlay pixel (W9B-4)
     0x21e7_1a82_55a2_3fba, // TL_PS_NoDir_PBR_MATERIAL_SHEEN (tl_pbr_lighting.hlsli, W9B+-1)
     0x2d0c_ace6_5bc0_5bb2, // hair pixel
-    0x43e2_4028_d4a1_faef, // prop/foliage g-buffer pixel
+    0x43e2_4028_d4a1_faef, // prop/foliage g-buffer pixel (W10B-1: skipped by default on NVIDIA; LARP_SKIP_DEFERRED_TEXTURED=0 to A/B)
     0x43fc_2af1_f709_20f1, // prop/foliage g-buffer pixel
     0x456f_02b5_2910_aabc, // DoF bokeh pixel
     0x48e7_4d16_cbfa_45e3, // TL_PS_NoDir_PBR_MATERIAL_STANDARD (tl_pbr_lighting.hlsli, W9B+-1)
@@ -2480,7 +2538,7 @@ const BYTES_IN_HEAP_SAFE_REPLACEMENTS: &[u64] = &[
     0x2809_db6c_31de_483d, // wave-coalesced atomic compute
     0x488b_12f5_81b3_7bfc, // disocclusion depth dilation
     0x5772_4872_8544_d74b, // volumetric fog upsample A (volumetric_fog_upsample.hlsli, W9B-4)
-    0x6697_dff1_5287_e544, // volumetric froxel march A (volumetric_froxel_march.hlsli, W9B-5)
+    0x6697_dff1_5287_e544, // volumetric froxel march A (volumetric_froxel_march.hlsli, W9B-5; W10B-1: skipped by default; LARP_SKIP_FROXEL_16=0 to A/B)
     0x7188_3e40_620a_567a, // RT reflections temporal reprojection (W9B-4)
     0x8dd8_d739_047f_e557, // wave-coalesced atomic compute
     0xa25e_d0e3_d4d5_21ba, // compute
@@ -2848,5 +2906,47 @@ mod tests {
         assert_eq!((parsed[1].kind, parsed[1].space, parsed[1].lower, parsed[1].structure), (4, 1, 252, false));
         assert_eq!((parsed[2].kind, parsed[2].space, parsed[2].lower, parsed[2].structure), (4, 1, 248, true));
         assert!(rdat_bindings(&[0u8; 4]).is_err());
+
+        // W10B-1: audited replacement skip gates.
+        assert!(skip_froxel_16_for(None));
+        assert!(skip_froxel_16_for(Some("1")));
+        assert!(!skip_froxel_16_for(Some("0")));
+        assert!(!skip_froxel_16_for(Some("off")));
+        assert!(skip_deferred_textured_for(None, true));
+        assert!(!skip_deferred_textured_for(None, false));
+        assert!(!skip_deferred_textured_for(Some("0"), true));
+        assert!(skip_deferred_textured_for(Some("1"), false));
+
+        // W10B-2: only bind SLOT_RT_COUNTS (u252) when the DXIL actually references it.
+        let base = HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            user_data_reg: 0,
+            packed_t252: false,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_samplers_mask: 0,
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            direct_constants: Vec::new(),
+        };
+        let views = [View { k: 0, slot: 1, dword: 32, positions: true }];
+        let without = with_views(&base, &views, false).expect("with_views without rt_counts");
+        assert!(!without.root_uavs.contains(&SLOT_RT_COUNTS));
+        assert!(without.root_uavs.contains(&crate::rt::SLOT_POOL));
+        assert!(without.root_uavs.contains(&crate::rt::SLOT_INSTANCES));
+        let with_counts = with_views(&base, &views, true).expect("with_views with rt_counts");
+        assert!(with_counts.root_uavs.contains(&SLOT_RT_COUNTS));
+        assert!(!binds_rt_counts(&parsed));
+        let u252 = [Binding { kind: 7, space: ROOT_CBV_SPACE, lower: 252, upper: 252, structure: false }];
+        assert!(binds_rt_counts(&u252));
     }
 }
