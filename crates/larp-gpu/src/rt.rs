@@ -1403,6 +1403,43 @@ fn fnv_word(mut h: u64, w: u64) -> u64 {
     h.wrapping_mul(0x0000_0100_0000_01b3)
 }
 
+struct RehydCapture {
+    fp: Option<(u64, std::ops::Range<usize>)>,
+    geoms: Option<std::ops::Range<usize>>,
+    xforms: std::ops::Range<usize>,
+}
+
+/// Bulk-reads all `count` 56-byte geometry descriptors into `out` (grown monotonically
+/// so steady-state calls skip zero-initialization) using the cached committed-span cursor.
+/// Returns `Some(count as usize)` only when every descriptor in `0..count` was read.
+#[inline]
+fn read_all_geom_words_into(
+    at: u64,
+    count: u32,
+    last_committed: &mut (u64, u64),
+    out: &mut Vec<[u32; 14]>,
+) -> Option<usize> {
+    let n = count as usize;
+    if n == 0 {
+        return Some(0);
+    }
+    if committed_array_cap_cached(at, count, 56, last_committed) < n {
+        return None;
+    }
+    if out.len() < n {
+        out.resize(n, [0u32; 14]);
+    }
+    let slice = &mut out[..n];
+    // SAFETY: plain `[u32; 14]` slice of `n * 56` initialized bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n * 56) };
+    if at == 0 || !crate::host::read_title_known(at as *const u8, bytes) {
+        for (i, slot) in slice.iter_mut().enumerate() {
+            *slot = read::<[u32; 14]>(at + (i as u64) * 56)?;
+        }
+    }
+    Some(n)
+}
+
 impl RehydrateFingerprint {
     #[cfg(test)]
     fn from_parts(header_hash: u64, ranges: Vec<(u64, u64, u64)>) -> Self {
@@ -1416,26 +1453,35 @@ impl RehydrateFingerprint {
 
     /// Captures a static rehydrate fingerprint into caller-provided reusable buffers
     /// without allocating a `Box` slice for entries that end up skipped, and appends
-    /// the raw 56-byte geometry descriptors so [`job_from_header_into`] can reuse them
+    /// the raw 56-byte geometry descriptors and read 3x4 transforms so both
+    /// `cache::key_from_header_with` and [`job_from_header_into`] can reuse them
     /// without re-reading title memory.
+    ///
+    /// Even if fingerprinting rejects an entry partway through (e.g. `pieces::holds`,
+    /// `regions::owned`, or unpublished epoch), the already-read `geoms` slice and
+    /// valid prefix of `xforms` are retained for reuse.
     #[allow(clippy::type_complexity)]
     fn capture_from_header_into(
         hdr_words: [u32; 6],
         last_committed: &mut (u64, u64),
         raw_geoms_out: &mut Vec<[u32; 14]>,
+        xforms_out: &mut Vec<(u32, [u32; 12])>,
         ranges_out: &mut Vec<(u64, u64, u64)>,
         packed_ib: &mut PackedIbCache,
-    ) -> Option<(u64, std::ops::Range<usize>, std::ops::Range<usize>)> {
-        let h = header_words(hdr_words).ok()?;
+    ) -> RehydCapture {
+        let empty = RehydCapture { fp: None, geoms: None, xforms: 0..0 };
+        let Ok(h) = header_words(hdr_words) else {
+            return empty;
+        };
         if h.top || (h.flags & 0x1 != 0) {
-            return None;
+            return empty;
         }
         let mut hh = 0xcbf2_9ce4_8422_2325u64;
         hh = fnv_word(hh, u64::from(h.flags));
         hh = fnv_word(hh, u64::from(h.count));
         let n = committed_array_cap_cached(h.descs, h.count, 56, last_committed);
         if n < h.count as usize {
-            return None;
+            return empty;
         }
         let geom_start = raw_geoms_out.len();
         let geom_end = geom_start + n;
@@ -1449,19 +1495,23 @@ impl RehydrateFingerprint {
                     let g = h.descs + (i as u64) * 56;
                     let Some(w) = read::<[u32; 14]>(g) else {
                         raw_geoms_out.truncate(geom_start);
-                        return None;
+                        return empty;
                     };
                     *slot = w;
                 }
             }
         }
+        let geoms = Some(geom_start..geom_end);
+        let xform_start = xforms_out.len();
         let range_start = ranges_out.len();
         ranges_out.reserve(n * 2);
-        for &gw in &raw_geoms_out[geom_start..geom_end] {
+        let partial = |ranges_out: &mut Vec<(u64, u64, u64)>, geoms, xform_len| {
+            ranges_out.truncate(range_start);
+            RehydCapture { fp: None, geoms, xforms: xform_start..xform_len }
+        };
+        for (i, &gw) in raw_geoms_out[geom_start..geom_end].iter().enumerate() {
             let Ok(desc) = describe_words(gw, 0) else {
-                raw_geoms_out.truncate(geom_start);
-                ranges_out.truncate(range_start);
-                return None;
+                return partial(ranges_out, geoms, xforms_out.len());
             };
             for idx in 0..7usize {
                 // Word 1 is `desc.transform` — a transient ring-buffer GPU VA whose
@@ -1475,13 +1525,12 @@ impl RehydrateFingerprint {
                 hh = fnv_word(hh, w);
             }
             if desc.transform != 0 {
-                let Some(t) = read::<[u64; 6]>(desc.transform) else {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                let Some(t) = read::<[u32; 12]>(desc.transform) else {
+                    return partial(ranges_out, geoms, xforms_out.len());
                 };
-                for w in t {
-                    hh = fnv_word(hh, w);
+                xforms_out.push((i as u32, t));
+                for j in 0..6usize {
+                    hh = fnv_word(hh, u64::from(t[2 * j]) | (u64::from(t[2 * j + 1]) << 32));
                 }
             }
             if desc.vertices > 0 {
@@ -1491,24 +1540,16 @@ impl RehydrateFingerprint {
                 } else {
                     Some((desc.vb, len))
                 }) else {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 };
                 if crate::pieces::holds(at, len) || crate::regions::owned(at as usize, len as usize) {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 }
                 let Some(end) = at.checked_add(len) else {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 };
                 let Some(epoch) = crate::watch::published_range_epoch(at as usize, end as usize) else {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 };
                 ranges_out.push((at, end, epoch));
             }
@@ -1525,24 +1566,22 @@ impl RehydrateFingerprint {
                     || crate::pieces::holds(desc.ib, indices)
                     || crate::regions::owned(desc.ib as usize, indices as usize)
                 {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 }
                 let Some(end) = desc.ib.checked_add(indices) else {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 };
                 let Some(epoch) = crate::watch::published_range_epoch(desc.ib as usize, end as usize) else {
-                    raw_geoms_out.truncate(geom_start);
-                    ranges_out.truncate(range_start);
-                    return None;
+                    return partial(ranges_out, geoms, xforms_out.len());
                 };
                 ranges_out.push((desc.ib, end, epoch));
             }
         }
-        Some((hh, range_start..ranges_out.len(), geom_start..geom_end))
+        RehydCapture {
+            fp: Some((hh, range_start..ranges_out.len())),
+            geoms,
+            xforms: xform_start..xforms_out.len(),
+        }
     }
 
     #[inline]
@@ -5025,6 +5064,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let p78_prof = p78_t0.is_some();
     let mut copies_buf = take_copies_buf();
     let mut raw_geoms = take_geom_scratch();
+    let mut key_xforms = if built_caching { take_key_xforms_scratch() } else { Vec::new() };
+    let mut built_packed_ib: Option<PackedIbCache> = None;
     for (i, w) in raw_descs.iter().enumerate() {
         if let Some(next) = raw_descs.get(i + 4)
             && u64_w(next, 0) != 0
@@ -5051,16 +5092,40 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         // no prior same-dest or TLAS job in this batch) consult `rt::cache` so
         // identical static meshes re-bound at any `dest` alias straight into
         // `StructureMap` for immediate TLAS `INSTANCES` forwarding with 0 GPU work.
-        let built_key = if built_caching
+        let (built_key, pre_geom_len) = if built_caching
             && prior_idx.is_none()
             && !any_instances
             && posts.is_empty()
             && w[2] != 0
             && (w[3] & 0x21) == 0
         {
-            cache::key_from_header(hdr_words)
+            match header_words(hdr_words) {
+                Ok(h) => {
+                    if let Some(gn) = read_all_geom_words_into(h.descs, h.count, &mut last_committed, &mut raw_geoms) {
+                        key_xforms.clear();
+                        let pib = built_packed_ib.get_or_insert_with(take_packed_ib_scratch);
+                        let k = cache::key_from_header_with(
+                            hdr_words,
+                            &mut last_committed,
+                            Some(&raw_geoms[..gn]),
+                            &[],
+                            Some(&mut key_xforms),
+                            false,
+                            |ib| match pib.inspect(ib) {
+                                crate::bvh::PackedIndices::Bytes(len) => len,
+                                _ => 0,
+                            },
+                        );
+                        (k, Some(gn))
+                    } else {
+                        cache::note_unreadable();
+                        (None, None)
+                    }
+                }
+                Err(_) => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         if let Some(k) = &built_key
             && let Some(hit) = cache::look(k)
@@ -5074,6 +5139,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         } else {
             None
         };
+        let (geom_src, pre_xf): (GeomSource<'_>, &[(u32, [u32; 12])]) = match pre_geom_len {
+            Some(gn) => (GeomSource::PreRead(&raw_geoms[..gn]), &key_xforms[..]),
+            None => (GeomSource::Unread(&mut raw_geoms), &[]),
+        };
         if let Some(mut job) = job_from_header_into(
             dest,
             hdr_words,
@@ -5084,10 +5153,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             omm_bake,
             p78_prof,
             &mut last_committed,
-            None,
-            None,
+            geom_src,
+            pre_xf,
+            built_packed_ib.as_mut(),
             &mut copies_buf,
-            &mut raw_geoms,
         ) {
             job.posts = posts;
             size_job(ready, &mut job);
@@ -5232,6 +5301,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }
     }
     drop(dir_pin);
+    if let Some(pib) = built_packed_ib {
+        put_packed_ib_scratch(pib);
+    }
+    if built_caching {
+        put_key_xforms_scratch(key_xforms);
+    }
     put_geom_scratch(raw_geoms);
     if any_update {
         put_standing_scratch(standing_infos);
@@ -5517,7 +5592,12 @@ struct RehydEntry {
     source: u64,
 }
 
-type RehydMeta = (Option<(u64, std::ops::Range<usize>)>, Option<std::ops::Range<usize>>, bool);
+struct RehydMeta {
+    fp: Option<(u64, std::ops::Range<usize>)>,
+    geoms: Option<std::ops::Range<usize>>,
+    xforms: std::ops::Range<usize>,
+    skip: bool,
+}
 
 /// In place of the DLL's `RehydrateRaytracingAccelerationStructureBatched2X(list, count, descs,
 /// cpu)`: full builds from the descriptions' inputs. Diagnostics builds also count the opaque
@@ -5596,25 +5676,24 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let mut meta = take_rehyd_meta_scratch();
     let mut rehyd_ranges = take_rehyd_ranges_scratch();
     let mut rehyd_geoms = take_rehyd_geoms_scratch();
+    let mut rehyd_xforms = take_rehyd_xforms_scratch();
     let mut packed_ib = take_packed_ib_scratch();
     meta.reserve(dests.len());
     if dedup_on {
         for e in &dests {
-            if let Some((hh, r_range, g_range)) = RehydrateFingerprint::capture_from_header_into(
+            let cap = RehydrateFingerprint::capture_from_header_into(
                 e.hdr,
                 &mut last_committed,
                 &mut rehyd_geoms,
+                &mut rehyd_xforms,
                 &mut rehyd_ranges,
                 &mut packed_ib,
-            ) {
-                meta.push((Some((hh, r_range)), Some(g_range), false));
-            } else {
-                meta.push((None, None, false));
-            }
+            );
+            meta.push(RehydMeta { fp: cap.fp, geoms: cap.geoms, xforms: cap.xforms, skip: false });
         }
     } else {
         for _ in 0..dests.len() {
-            meta.push((None, None, false));
+            meta.push(RehydMeta { fp: None, geoms: None, xforms: 0..0, skip: false });
         }
     }
     let mut over = 0usize;
@@ -5623,14 +5702,14 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         for (idx, e) in dests.iter().enumerate() {
             if let Some(s) = m.get(&e.dest) {
                 over += 1;
-                if let Some((hh, ref r_range)) = meta[idx].0
+                if let Some((hh, ref r_range)) = meta[idx].fp
                     && !s.top
                     && !s.updatable
                     && s.rehydrate_fp
                         .as_ref()
                         .is_some_and(|prev| prev.matches_unchanged_parts(hh, &rehyd_ranges[r_range.clone()]))
                 {
-                    meta[idx].2 = true;
+                    meta[idx].skip = true;
                     dedup_skips += 1;
                 }
             }
@@ -5651,29 +5730,102 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let p78_prof = p78_t0.is_some();
     let mut copies_buf = take_copies_buf();
     let mut raw_geoms = take_geom_scratch();
-    for (idx, (fp_parts, geom_range, skip)) in meta.drain(..).enumerate() {
+    let mut key_xforms = if caching { take_key_xforms_scratch() } else { Vec::new() };
+    for (idx, m) in meta.drain(..).enumerate() {
         if let Some(next) = dests.get(idx + 4)
             && next.hdr[2] > 0
         {
             prefetch_t0(u64::from(next.hdr[4]) | (u64::from(next.hdr[5]) << 32));
         }
         let e = dests[idx];
-        if skip {
+        if m.skip {
             continue;
         }
-        let fp = fp_parts.map(|(header_hash, r_range)| RehydrateFingerprint {
-            header_hash,
-            ranges: rehyd_ranges[r_range].into(),
-        });
-        let key = if caching { cache::key_from_header(e.hdr) } else { None };
+        let fp_parts = m.fp;
+        let known_unowned = fp_parts.is_some();
+        let (key, scratch_geom_len, use_key_xforms) = if caching {
+            let pre_xf = &rehyd_xforms[m.xforms.clone()];
+            if let Some(ref gr) = m.geoms {
+                let out_xf = if known_unowned {
+                    None
+                } else {
+                    key_xforms.clear();
+                    Some(&mut key_xforms)
+                };
+                let k = cache::key_from_header_with(
+                    e.hdr,
+                    &mut last_committed,
+                    Some(&rehyd_geoms[gr.clone()]),
+                    pre_xf,
+                    out_xf,
+                    known_unowned,
+                    |ib| match packed_ib.inspect(ib) {
+                        crate::bvh::PackedIndices::Bytes(len) => len,
+                        _ => 0,
+                    },
+                );
+                (k, None, !known_unowned)
+            } else {
+                match header_words(e.hdr) {
+                    Ok(h) if !h.top && (h.flags & 0x1 == 0) => {
+                        if let Some(gn) =
+                            read_all_geom_words_into(h.descs, h.count, &mut last_committed, &mut raw_geoms)
+                        {
+                            key_xforms.clear();
+                            let k = cache::key_from_header_with(
+                                e.hdr,
+                                &mut last_committed,
+                                Some(&raw_geoms[..gn]),
+                                &[],
+                                Some(&mut key_xforms),
+                                false,
+                                |ib| match packed_ib.inspect(ib) {
+                                    crate::bvh::PackedIndices::Bytes(len) => len,
+                                    _ => 0,
+                                },
+                            );
+                            (k, Some(gn), true)
+                        } else {
+                            cache::note_unreadable();
+                            (None, None, false)
+                        }
+                    }
+                    Ok(_) => (
+                        cache::key_from_header_with(e.hdr, &mut last_committed, None, &[], None, false, |_| 0),
+                        None,
+                        false,
+                    ),
+                    Err(_) => (None, None, false),
+                }
+            }
+        } else {
+            (None, None, false)
+        };
+        let build_fp = |parts: Option<(u64, std::ops::Range<usize>)>| {
+            parts.map(|(header_hash, r_range)| RehydrateFingerprint {
+                header_hash,
+                ranges: rehyd_ranges[r_range].into(),
+            })
+        };
         if let Some(k) = &key
             && let Some(hit) = cache::look(k)
         {
             wait_async_record_top(WAIT_REHYD);
-            reuse(e.dest, hit, fp);
+            reuse(e.dest, hit, build_fp(fp_parts));
             continue;
         }
-        let pre_read = geom_range.as_ref().map(|r| &rehyd_geoms[r.clone()]);
+        let geom_src = if let Some(ref gr) = m.geoms {
+            GeomSource::PreRead(&rehyd_geoms[gr.clone()])
+        } else if let Some(gn) = scratch_geom_len {
+            GeomSource::PreRead(&raw_geoms[..gn])
+        } else {
+            GeomSource::Unread(&mut raw_geoms)
+        };
+        let pre_xf: &[(u32, [u32; 12])] = if use_key_xforms {
+            &key_xforms[..]
+        } else {
+            &rehyd_xforms[m.xforms]
+        };
         if let Some(mut job) = job_from_header_into(
             e.dest,
             e.hdr,
@@ -5684,10 +5836,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             omm_bake,
             p78_prof,
             &mut last_committed,
-            pre_read,
+            geom_src,
+            pre_xf,
             Some(&mut packed_ib),
             &mut copies_buf,
-            &mut raw_geoms,
         ) {
             job.flags &= !0x20;
             let mut added_compact = false;
@@ -5700,7 +5852,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                     added_compact = true;
                 }
             }
-            job.rehydrate_fp = fp;
+            job.rehydrate_fp = build_fp(fp_parts);
             size_job(ready, &mut job);
             // Tiny BLASes below `REHYDRATE_COMPACT_MIN_BYTES` skip `STAGING_SLABS` in
             // `needs_rehydrate_staging`; strip our synthetic `ALLOW_COMPACTION` flag so
@@ -5724,8 +5876,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
     }
     drop(dir_pin);
+    if caching {
+        put_key_xforms_scratch(key_xforms);
+    }
     put_geom_scratch(raw_geoms);
     put_packed_ib_scratch(packed_ib);
+    put_rehyd_xforms_scratch(rehyd_xforms);
     put_rehyd_geoms_scratch(rehyd_geoms);
     put_rehyd_ranges_scratch(rehyd_ranges);
     put_rehyd_meta_scratch(meta);
@@ -6558,6 +6714,10 @@ thread_local! {
     static REHYD_META_SCRATCH: std::cell::RefCell<Vec<RehydMeta>> = const { std::cell::RefCell::new(Vec::new()) };
     static REHYD_RANGES_SCRATCH: std::cell::RefCell<Vec<(u64, u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     static REHYD_GEOMS_SCRATCH: std::cell::RefCell<Vec<[u32; 14]>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REHYD_XFORMS_SCRATCH: std::cell::RefCell<Vec<(u32, [u32; 12])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static KEY_XFORMS_SCRATCH: std::cell::RefCell<Vec<(u32, [u32; 12])>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static PACKED_IB_SCRATCH: std::cell::RefCell<PackedIbCache> = std::cell::RefCell::new(PackedIbCache::default());
 }
 
@@ -6732,6 +6892,22 @@ fn put_rehyd_geoms_scratch(buf: Vec<[u32; 14]>) {
     put_vec_scratch(&REHYD_GEOMS_SCRATCH, buf, true, 16384);
 }
 #[inline]
+fn take_rehyd_xforms_scratch() -> Vec<(u32, [u32; 12])> {
+    take_vec_scratch(&REHYD_XFORMS_SCRATCH, true)
+}
+#[inline]
+fn put_rehyd_xforms_scratch(buf: Vec<(u32, [u32; 12])>) {
+    put_vec_scratch(&REHYD_XFORMS_SCRATCH, buf, true, 16384);
+}
+#[inline]
+fn take_key_xforms_scratch() -> Vec<(u32, [u32; 12])> {
+    take_vec_scratch(&KEY_XFORMS_SCRATCH, true)
+}
+#[inline]
+fn put_key_xforms_scratch(buf: Vec<(u32, [u32; 12])>) {
+    put_vec_scratch(&KEY_XFORMS_SCRATCH, buf, true, 4096);
+}
+#[inline]
 fn take_packed_ib_scratch() -> PackedIbCache {
     PACKED_IB_SCRATCH.with(|c| {
         let mut cache = std::mem::take(&mut *c.borrow_mut());
@@ -6751,6 +6927,11 @@ fn put_packed_ib_scratch(mut cache: PackedIbCache) {
             *g = cache;
         }
     });
+}
+
+enum GeomSource<'a> {
+    Unread(&'a mut Vec<[u32; 14]>),
+    PreRead(&'a [[u32; 14]]),
 }
 
 /// The host form of the 24-byte D3D12 inputs header `w` (type, flags, count, layout, pointer) for
@@ -6776,10 +6957,10 @@ fn job_from_header(
         omm::bake_enabled(),
         false,
         &mut last_committed,
-        None,
+        GeomSource::Unread(&mut raw_geoms),
+        &[],
         None,
         &mut copies_out,
-        &mut raw_geoms,
     )
 }
 
@@ -6794,10 +6975,10 @@ fn job_from_header_into(
     omm_bake: bool,
     p78_prof: bool,
     last_committed: &mut (u64, u64),
-    pre_read_geoms: Option<&[[u32; 14]]>,
+    geoms: GeomSource<'_>,
+    pre_transforms: &[(u32, [u32; 12])],
     mut packed_ib: Option<&mut PackedIbCache>,
     copies_out: &mut CopyBatch,
-    raw_geoms: &mut Vec<[u32; 14]>,
 ) -> Option<Job> {
     let _zone = larp_tracy::zone!("rt::job_from_header");
     let prof_t0 = p78_prof.then(std::time::Instant::now);
@@ -6888,23 +7069,24 @@ fn job_from_header_into(
             copies_out.record(hit.held_idx, hit.only_held, at, len);
             return Some(job);
         }
-        let (n, bulk_slice): (usize, Option<&[[u32; 14]]>) = if let Some(pre) = pre_read_geoms {
-            (pre.len(), Some(pre))
-        } else {
-            let n = committed_array_cap_cached(at, count, 56, last_committed);
-            // Batch-read all `n * 56` geometry descriptor bytes in one VEH-protected copy.
-            // Grow `raw_geoms` monotonically (never shrinking `len`) so steady-state calls
-            // perform zero pre-zeroing `memset` without forming `&mut [u8]` to uninit memory.
-            if raw_geoms.len() < n {
-                raw_geoms.resize(n, [0u32; 14]);
+        let (n, bulk_slice): (usize, Option<&[[u32; 14]]>) = match geoms {
+            GeomSource::PreRead(pre) => (pre.len(), Some(pre)),
+            GeomSource::Unread(raw_geoms) => {
+                let n = committed_array_cap_cached(at, count, 56, last_committed);
+                // Batch-read all `n * 56` geometry descriptor bytes in one VEH-protected copy.
+                // Grow `raw_geoms` monotonically (never shrinking `len`) so steady-state calls
+                // perform zero pre-zeroing `memset` without forming `&mut [u8]` to uninit memory.
+                if raw_geoms.len() < n {
+                    raw_geoms.resize(n, [0u32; 14]);
+                }
+                // SAFETY: plain initialized `[u32; 14]` slice of `n * 56` bytes.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56) };
+                let slice = (at != 0
+                    && n > 0
+                    && crate::host::read_title_known(at as *const u8, bytes))
+                .then_some(&raw_geoms[..n]);
+                (n, slice)
             }
-            // SAFETY: plain initialized `[u32; 14]` slice of `n * 56` bytes.
-            let bytes = unsafe { std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56) };
-            let slice = (at != 0
-                && n > 0
-                && crate::host::read_title_known(at as *const u8, bytes))
-            .then_some(&raw_geoms[..n]);
-            (n, slice)
         };
         job.geometries = Vec::with_capacity(n);
         job.buf_bases = Vec::with_capacity(n);
@@ -6916,21 +7098,40 @@ fn job_from_header_into(
         let allow_empty_meshlet = allow_empty_refit && !top && (flags & 0x20 != 0) && n > 1;
         let mut empty_count = 0usize;
         let mut first_empty_refusal: Option<Refusal> = None;
+        let mut xf_pos = 0usize;
         for i in 0..n {
             if let Some(slice) = bulk_slice
                 && let Some(next) = slice.get(i + 4)
             {
-                let xform = u64::from(next[2]) | (u64::from(next[3]) << 32);
-                if xform != 0 {
-                    prefetch_t0(xform);
+                if pre_transforms.is_empty() {
+                    let xform = u64::from(next[2]) | (u64::from(next[3]) << 32);
+                    if xform != 0 {
+                        prefetch_t0(xform);
+                    }
                 }
                 if next[4] == 53 {
                     prefetch_t0(u64::from(next[8]) | (u64::from(next[9]) << 32));
                 }
             }
+            let pre_transform = if !pre_transforms.is_empty() {
+                let gi = i as u32;
+                while xf_pos < pre_transforms.len() && pre_transforms[xf_pos].0 < gi {
+                    xf_pos += 1;
+                }
+                if xf_pos < pre_transforms.len() && pre_transforms[xf_pos].0 == gi {
+                    let w = pre_transforms[xf_pos].1;
+                    xf_pos += 1;
+                    Some(w)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let res = if let Some(slice) = bulk_slice {
                 geometry_from_words(
                     slice[i],
+                    pre_transform,
                     copies_out,
                     shadow_cache.as_deref_mut(),
                     dir_pin,
@@ -7761,6 +7962,7 @@ fn geometry(
 > {
     geometry_from_words(
         read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?,
+        None,
         copies,
         shadow_cache,
         dir_pin,
@@ -7770,9 +7972,11 @@ fn geometry(
     )
 }
 
+#[inline]
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn geometry_from_words(
     w: [u32; 14],
+    pre_transform: Option<[u32; 12]>,
     copies: &mut CopyBatch,
     shadow_cache: Option<&mut ShadowCache>,
     dir_pin: &mut Option<crate::shadow::DirPin>,
@@ -7794,6 +7998,7 @@ fn geometry_from_words(
 > {
     geometry_from_words_core(
         w,
+        pre_transform,
         copies,
         shadow_cache,
         allow_empty_meshlet,
@@ -7834,6 +8039,7 @@ fn geometry_from_words_with(
     let mut batch = CopyBatch::default();
     let res = geometry_from_words_core(
         w,
+        None,
         &mut batch,
         None,
         allow_empty_meshlet,
@@ -7893,6 +8099,7 @@ fn make_empty_geometry_result(
 #[allow(clippy::type_complexity)]
 fn geometry_from_words_core(
     w: [u32; 14],
+    pre_transform: Option<[u32; 12]>,
     copies: &mut CopyBatch,
     mut shadow_cache: Option<&mut ShadowCache>,
     allow_empty_meshlet: bool,
@@ -7918,7 +8125,11 @@ fn geometry_from_words_core(
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
     let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?))
+        let words = match pre_transform {
+            Some(w) => w,
+            None => read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?,
+        };
+        Some((transform, words))
     } else {
         None
     };
