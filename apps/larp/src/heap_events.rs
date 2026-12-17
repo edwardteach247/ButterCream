@@ -1035,7 +1035,9 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 ///   never overflows into high 32 bits)
 /// - high 32 bits: monotonic `epoch` incremented by every `Setting::new`
 ///   (`fetch_add(EPOCH_ONE | 1, SeqCst)`), wrapping cleanly at bit 64.
-const SETTER_STRIPES: usize = 128;
+// 32 cache-line-padded stripes = 2 KiB (down from 128 = 8 KiB) to cut L1D
+// demand refills in `material_binding` while keeping rare concurrent setters isolated.
+const SETTER_STRIPES: usize = 32;
 const EPOCH_ONE: u64 = 1u64 << 32;
 
 #[repr(align(64))]
@@ -1055,7 +1057,7 @@ static SETTERS: Setters = Setters {
     done: Condvar::new(),
 };
 
-#[inline]
+#[inline(always)]
 fn setter_stripe(material: usize) -> usize {
     ((material >> 4) ^ (material >> 11)) & (SETTER_STRIPES - 1)
 }
