@@ -317,6 +317,7 @@ pub mod w4;
 /// so synchronous fallback heap sweeps defer to a non-critical worker (`15-larpception`).
 pub use draw::set_defer_heap_pass;
 
+pub use cpus::storage_threads_for_vram;
 /// Records asymmetric dual-CCD L3 physical-core masks for NVIDIA preload workers (`02-larpcity #6307`).
 pub use affinity::set_preload_cores;
 /// Resumable, bounded-duration `LARP_WARM_DRIVER_BLOBS` helpers (`pipeline::blobs`).
