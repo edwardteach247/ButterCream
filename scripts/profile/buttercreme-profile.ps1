@@ -580,6 +580,9 @@ $envMap = @{
 }
 if ($selectedTool -ne "tester") {
     $envMap["LARP_PAD_FILE"] = $padFile
+    # Prevent auto-armed 5-start DRED breadcrumbs/page-faults from a prior TDR/RenderDoc timeout
+    # silently skewing dev profiler traces (tester mode preserves auto-DRED; override via -ExtraEnv).
+    $envMap["LARP_D3D12_DRED"] = "0"
 }
 # Portable CNF package data/cache folders when present outside a git repo;
 # otherwise unify LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercreme-bench.ps1)
