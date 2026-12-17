@@ -1286,7 +1286,7 @@ unsafe fn mac_tiled_avx(
     h_im: &[f32],
     x_re: &[f32],
     x_im: &[f32],
-    pairs: &[(usize, usize, usize)],
+    pairs: &[(usize, usize, usize, usize)],
     yr: &mut [f32],
     yi: &mut [f32],
     b: usize,
@@ -1302,8 +1302,8 @@ unsafe fn mac_tiled_avx(
 
     let mut p_idx = 0;
     if pairs.len() >= 2 {
-        let (h0, x0, _) = pairs[0];
-        let (h1, x1, _) = pairs[1];
+        let (h0, x0, _, _) = pairs[0];
+        let (h1, x1, _, _) = pairs[1];
         let mut k = 0;
         while k < b {
             unsafe {
@@ -1350,8 +1350,8 @@ unsafe fn mac_tiled_avx(
     }
 
     while p_idx + 2 <= pairs.len() {
-        let (h0, x0, _) = pairs[p_idx];
-        let (h1, x1, _) = pairs[p_idx + 1];
+        let (h0, x0, _, _) = pairs[p_idx];
+        let (h1, x1, _, _) = pairs[p_idx + 1];
         let mut k = 0;
         while k < b {
             unsafe {
@@ -1394,7 +1394,7 @@ unsafe fn mac_tiled_avx(
     }
 
     while p_idx < pairs.len() {
-        let (h0, x0, _) = pairs[p_idx];
+        let (h0, x0, _, _) = pairs[p_idx];
         let mut k = 0;
         while k < b {
             unsafe {
@@ -1434,16 +1434,25 @@ struct FtzDazGuard(u32);
 impl FtzDazGuard {
     const FTZ_DAZ: u32 = 0x8040;
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn write_mxcsr(val: u32) {
+        // SAFETY: `ldmxcsr` is a standard SSE/x86-64 instruction; omitting
+        // `pure`/`nomem` ensures LLVM never hoists FP ops across the MXCSR boundary.
+        unsafe {
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &val, options(nostack, preserves_flags));
+        }
+    }
+
     #[inline(always)]
     unsafe fn enter() -> Self {
         let mut prev = 0u32;
-        // SAFETY: `stmxcsr`/`ldmxcsr` are standard SSE/x86-64 instructions; omitting
-        // `pure`/`nomem` ensures LLVM never hoists FP ops across the MXCSR boundary.
+        // SAFETY: `stmxcsr` is a standard SSE/x86-64 instruction; skip `ldmxcsr`
+        // completely when FTZ+DAZ are already enabled on this thread.
         unsafe {
             core::arch::asm!("stmxcsr [{}]", in(reg) &mut prev, options(nostack, preserves_flags));
             if (prev & Self::FTZ_DAZ) != Self::FTZ_DAZ {
-                let next = prev | Self::FTZ_DAZ;
-                core::arch::asm!("ldmxcsr [{}]", in(reg) &next, options(nostack, preserves_flags));
+                Self::write_mxcsr(prev | Self::FTZ_DAZ);
             }
         }
         Self(prev)
@@ -1455,11 +1464,8 @@ impl Drop for FtzDazGuard {
     #[inline(always)]
     fn drop(&mut self) {
         if (self.0 & Self::FTZ_DAZ) != Self::FTZ_DAZ {
-            let prev = self.0;
-            // SAFETY: restores exact caller MXCSR state.
-            unsafe {
-                core::arch::asm!("ldmxcsr [{}]", in(reg) &prev, options(nostack, preserves_flags));
-            }
+            // SAFETY: restores exact caller MXCSR state only when modified on entry.
+            unsafe { Self::write_mxcsr(self.0) };
         }
     }
 }
@@ -1507,6 +1513,7 @@ struct AlignedHalfFft([std::mem::MaybeUninit<f32>; MAX_HALF_FFT]);
 
 /// Bin-tiled fused AVX+FMA complex MAC: keeps 16 bins (`ar0/ai0/ar1/ai1`) in YMM
 /// registers across all active partitions, eliminating intermediate `yr/yi` loads/stores.
+/// Caller (`Convolver::process_with`) establishes FTZ+DAZ via [`FtzDazGuard`].
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -1515,7 +1522,7 @@ unsafe fn mac_tiled_avx_fma(
     h_im: &[f32],
     x_re: &[f32],
     x_im: &[f32],
-    pairs: &[(usize, usize, usize)],
+    pairs: &[(usize, usize, usize, usize)],
     yr: &mut [f32],
     yi: &mut [f32],
     b: usize,
@@ -1527,7 +1534,6 @@ unsafe fn mac_tiled_avx_fma(
         zero_f32(yi);
         return;
     }
-    let _ftz = unsafe { FtzDazGuard::enter() };
 
     let hr_base = h_re.as_ptr();
     let hi_base = h_im.as_ptr();
@@ -1535,7 +1541,7 @@ unsafe fn mac_tiled_avx_fma(
     let xi_base = x_im.as_ptr();
     let sr = yr.as_mut_ptr();
     let si = yi.as_mut_ptr();
-    let (h_first, x_first, _) = pairs[0];
+    let (h_first, x_first, _, _) = pairs[0];
     let rest = &pairs[1..];
 
     let mut k = 0;
@@ -1555,7 +1561,7 @@ unsafe fn mac_tiled_avx_fma(
             let mut ar1 = _mm256_fnmadd_ps(xi1, hi1, _mm256_mul_ps(xr1, hr1));
             let mut ai1 = _mm256_fmadd_ps(xi1, hr1, _mm256_mul_ps(xr1, hi1));
 
-            for &(hp, xp, _) in rest {
+            for &(hp, xp, _, _) in rest {
                 let hr0 = _mm256_loadu_ps(hr_base.add(hp + k));
                 let hi0 = _mm256_loadu_ps(hi_base.add(hp + k));
                 let xr0 = _mm256_loadu_ps(xr_base.add(xp + k));
@@ -1591,7 +1597,7 @@ unsafe fn mac_tiled_avx_fma(
             let xi0 = _mm256_loadu_ps(xi_base.add(x_first + k));
             let mut ar0 = _mm256_fnmadd_ps(xi0, hi0, _mm256_mul_ps(xr0, hr0));
             let mut ai0 = _mm256_fmadd_ps(xi0, hr0, _mm256_mul_ps(xr0, hi0));
-            for &(hp, xp, _) in rest {
+            for &(hp, xp, _, _) in rest {
                 let hr0 = _mm256_loadu_ps(hr_base.add(hp + k));
                 let hi0 = _mm256_loadu_ps(hi_base.add(hp + k));
                 let xr0 = _mm256_loadu_ps(xr_base.add(xp + k));
@@ -1633,7 +1639,6 @@ unsafe fn mac_tiled_avx2_fma(
         zero_f32(yi);
         return;
     }
-    let _ftz = unsafe { FtzDazGuard::enter() };
 
     let ht_base = h_tiled.as_ptr();
     let xt_base = x_tiled.as_ptr();
@@ -1768,7 +1773,6 @@ unsafe fn mac_tiled_avx512_fma(
         zero_f32(yi);
         return;
     }
-    let _ftz = unsafe { FtzDazGuard::enter() };
 
     let ht_base = h_tiled.as_ptr();
     let tile_stride = parts * 128;
@@ -2278,6 +2282,10 @@ impl Convolver {
         #[cfg(target_arch = "x86_64")]
         let used_vector = if kernels.vector && b >= 8 {
             if kernels.fma {
+                // SAFETY: hoisted outside VEX-enabled `mac_tiled_*` kernels so legacy
+                // `stmxcsr`/`ldmxcsr` stays out of AVX2/FMA codegen; skips `ldmxcsr` when
+                // FTZ+DAZ are already set and restores only if modified.
+                let _ftz = unsafe { FtzDazGuard::enter() };
                 if !self.x_tiled.is_empty() && larp_simd::cpu().avx2 && b.is_multiple_of(64) {
                     // SAFETY: `avx2 + fma` verified; `b` is multiple of 64; `h_tiled` and `x_tiled` 64B-aligned.
                     unsafe {
@@ -2292,8 +2300,6 @@ impl Convolver {
                         );
                     }
                 } else {
-                    let pairs3: Vec<(usize, usize, usize)> =
-                        self.active_pairs.iter().map(|&(a, b, c, _)| (a, b, c)).collect();
                     // SAFETY: `kernels.vector && kernels.fma` verified AVX+FMA; `b` is 512 or 1024.
                     unsafe {
                         mac_tiled_avx_fma(
@@ -2301,7 +2307,7 @@ impl Convolver {
                             &self.ir.h_im,
                             &self.x_re,
                             &self.x_im,
-                            &pairs3,
+                            &self.active_pairs,
                             yr,
                             yi,
                             b,
@@ -2309,8 +2315,6 @@ impl Convolver {
                     }
                 }
             } else {
-                let pairs3: Vec<(usize, usize, usize)> =
-                    self.active_pairs.iter().map(|&(a, b, c, _)| (a, b, c)).collect();
                 // SAFETY: `kernels.vector` verified AVX; `b` is 512 or 1024.
                 unsafe {
                     mac_tiled_avx(
@@ -2318,7 +2322,7 @@ impl Convolver {
                         &self.ir.h_im,
                         &self.x_re,
                         &self.x_im,
-                        &pairs3,
+                        &self.active_pairs,
                         yr,
                         yi,
                         b,
@@ -2514,5 +2518,28 @@ mod tests {
             c.process(&[0.0; 1024], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ftz_daz_guard_sets_and_restores_mxcsr() {
+        let read_mxcsr = || -> u32 {
+            let mut v = 0u32;
+            unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags)) };
+            v
+        };
+        let orig = read_mxcsr();
+        {
+            let _outer = unsafe { FtzDazGuard::enter() };
+            assert_eq!(read_mxcsr() & FtzDazGuard::FTZ_DAZ, FtzDazGuard::FTZ_DAZ);
+            // Nested entry when FTZ+DAZ are already set must leave MXCSR untouched on drop.
+            let mid = read_mxcsr();
+            {
+                let _inner = unsafe { FtzDazGuard::enter() };
+                assert_eq!(read_mxcsr(), mid);
+            }
+            assert_eq!(read_mxcsr(), mid);
+        }
+        assert_eq!(read_mxcsr(), orig);
     }
 }
