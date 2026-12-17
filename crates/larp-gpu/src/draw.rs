@@ -4193,16 +4193,18 @@ fn aligned_direct_plan(
     gpu: u64,
     end: u32,
     cbv: bool,
+    heap_cpu: bool,
 ) -> larp_shader::emit::DirectPlan {
-    // `DirectSource::Heap` (`heapfeed`) is strictly CPU-fed before list close (never
-    // GPU-written), just like `DirectSource::Cpu` (see `table_constants`). Staging
-    // off-256-byte `Heap` CBVs on the CPU via `list.scratch` + `defer_fill` avoids
-    // mid-pass `card_constants_padded` `CopyBufferRegion` + Enhanced Barrier `go_idle`
-    // stalls (ngfx: `472 -> 6,702`, `WFI 70.03%`, `-50%` FPS on `LARP_DIRECT_CBV=1`).
-    let on_card = !matches!(
-        source,
-        larp_shader::emit::DirectSource::Cpu | larp_shader::emit::DirectSource::Heap
-    );
+    // Non-`cards_own` `DirectSource::Heap` (`heapfeed`) is strictly CPU-fed before
+    // list close (never GPU-written), just like `DirectSource::Cpu` (see
+    // `table_constants`). Staging off-256-byte `Heap` CBVs on 256B-aligned CPU
+    // scratch avoids mid-pass `card_constants_padded` `CopyBufferRegion` + Enhanced
+    // Barrier `go_idle` stalls (`6,702 -> 547`, `WFI 70.03% -> 41.41%`).
+    let on_card = match source {
+        larp_shader::emit::DirectSource::Cpu => false,
+        larp_shader::emit::DirectSource::Heap => !heap_cpu,
+        larp_shader::emit::DirectSource::Card | larp_shader::emit::DirectSource::Copied => true,
+    };
     if cbv && gpu % 256 != 0 && plan == larp_shader::emit::DirectPlan::InPlace {
         larp_shader::emit::DirectPlan::Padded {
             copy: u64::from(end),
@@ -10648,9 +10650,22 @@ impl State {
         let end = u64::from(d.end);
         // V3-5.5: Root CBVs require 256-byte hardware bounds alignment for tail reads.
         let alloc = if cbv { end.next_multiple_of(256) } else { end };
+        let copy_max = size.min(d.end);
+        let heap_cpu = source == DirectSource::Heap
+            && !crate::heapfeed::overlaps_card_owned(address, u64::from(copy_max));
         let plan = direct_plan(source, width.saturating_sub(offset), size, d.end);
-        match aligned_direct_plan(plan, source, gpu + offset, size.min(d.end), cbv) {
+        match aligned_direct_plan(plan, source, gpu + offset, copy_max, cbv, heap_cpu) {
             DirectPlan::InPlace => Some((gpu + offset, false)),
+            DirectPlan::Padded { copy, on_card: false } if source == DirectSource::Heap => {
+                let (gpu, to) = list.scratch(alloc)?;
+                if copy < alloc {
+                    // SAFETY: `alloc` bytes of list scratch memory held until list reset;
+                    // `0..copy` is filled from committed `heapfeed` memory at list close.
+                    unsafe { std::ptr::write_bytes(to.add(copy as usize), 0, (alloc - copy) as usize) };
+                }
+                list.defer_heap_fill(to, address as *const u8, copy as usize);
+                Some((gpu, false))
+            }
             DirectPlan::Padded { copy, on_card: false } => {
                 let (gpu, to) = list.scratch(alloc)?;
                 // SAFETY: `alloc` bytes of list scratch memory held until list reset.
