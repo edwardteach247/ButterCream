@@ -2256,22 +2256,21 @@ fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &[u64; 12]) -> Option<u
     if slot.stored != 0 && slot.hash == h && slot.unordered == unordered {
         let sp = slot.words.0.as_ptr().cast::<u64>();
         // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
-        let diff = unsafe {
-            let a = (*sp ^ lanes[0])
-                | (*sp.add(1) ^ lanes[1])
-                | (*sp.add(2) ^ lanes[2])
-                | (*sp.add(3) ^ lanes[3]);
-            let b = (*sp.add(4) ^ lanes[4])
-                | (*sp.add(5) ^ lanes[5])
-                | (*sp.add(6) ^ lanes[6])
-                | (*sp.add(7) ^ lanes[7]);
-            let c = (*sp.add(8) ^ lanes[8])
-                | (*sp.add(9) ^ lanes[9])
-                | (*sp.add(10) ^ lanes[10])
-                | (*sp.add(11) ^ lanes[11]);
-            a | b | c
+        let eq = unsafe {
+            *sp == lanes[0]
+                && *sp.add(1) == lanes[1]
+                && *sp.add(2) == lanes[2]
+                && *sp.add(3) == lanes[3]
+                && *sp.add(4) == lanes[4]
+                && *sp.add(5) == lanes[5]
+                && *sp.add(6) == lanes[6]
+                && *sp.add(7) == lanes[7]
+                && *sp.add(8) == lanes[8]
+                && *sp.add(9) == lanes[9]
+                && *sp.add(10) == lanes[10]
+                && *sp.add(11) == lanes[11]
         };
-        if diff == 0 {
+        if eq {
             return Some(slot.stored - 1);
         }
     }
@@ -4310,7 +4309,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
-/// Overlap-safe inline copy of `count` (`1..=8`) 32-byte descriptor slots on
+/// Overlap-safe inline copy of `count` (`1..=16`) 32-byte descriptor slots on
 /// non-shader CPU heaps, avoiding CRT `memmove` / `MoveSmall4` calls.
 ///
 /// # Safety
@@ -4333,6 +4332,34 @@ unsafe fn copy_slots_32_inline(src: u64, dst: u64, count: u32) {
                 let at = k * 32;
                 let raw = ((src + at) as *const [u64; 4]).read_unaligned();
                 ((dst + at) as *mut [u64; 4]).write_unaligned(raw);
+            }
+        }
+    }
+}
+
+/// Overlap-safe inline copy of `count` (`1..=8`) 16-byte descriptor slots on
+/// non-shader CPU heaps, avoiding CRT `memmove` / `MoveSmall4` calls.
+///
+/// # Safety
+/// Both `[src, src + count*16)` and `[dst, dst + count*16)` must be valid readable/writable memory.
+#[inline(always)]
+unsafe fn copy_slots_16_inline(src: u64, dst: u64, count: u32) {
+    let n = u64::from(count);
+    let len = n * 16;
+    // SAFETY: caller guarantees both 16*count-byte ranges are valid; overlapping
+    // forward-shifted destinations (`dst > src && dst < src + len`) copy from the back.
+    unsafe {
+        if !(dst > src && dst < src + len) {
+            for k in 0..n {
+                let at = k * 16;
+                let raw = ((src + at) as *const [u64; 2]).read_unaligned();
+                ((dst + at) as *mut [u64; 2]).write_unaligned(raw);
+            }
+        } else {
+            for k in (0..n).rev() {
+                let at = k * 16;
+                let raw = ((src + at) as *const [u64; 2]).read_unaligned();
+                ((dst + at) as *mut [u64; 2]).write_unaligned(raw);
             }
         }
     }
@@ -4370,15 +4397,12 @@ fn copy_run<'a>(
     if resolved.is_none() && !shader_range_overlaps(dst, len) {
         // Destination is outside all shader-visible heaps (non-shader CPU heap):
         // skip striped seqlock atomics, host mirroring, and persistent-table tracking.
-        if step == 32 && count <= 8 {
+        if step == 32 && count <= 16 {
             // SAFETY: both ranges are `count * 32` bytes of descriptor slots the title owns.
             unsafe { copy_slots_32_inline(src, dst, count) };
-        } else if step == 16 && count == 1 {
-            // SAFETY: both pointers are 16-byte sampler descriptor slots the title owns.
-            unsafe {
-                let raw = (src as *const [u64; 2]).read_unaligned();
-                (dst as *mut [u64; 2]).write_unaligned(raw);
-            }
+        } else if step == 16 && count <= 8 {
+            // SAFETY: both ranges are `count * 16` bytes of sampler descriptor slots the title owns.
+            unsafe { copy_slots_16_inline(src, dst, count) };
         } else {
             // SAFETY: both ranges are `len` bytes of descriptor slots the title owns;
             // `ptr::copy` handles both disjoint and overlapping ranges cleanly.
@@ -4417,6 +4441,30 @@ fn copy_run<'a>(
                 // SAFETY: both ranges are 32-byte descriptor slots the title owns.
                 let raw = unsafe { ((src + at) as *const [u64; 4]).read_unaligned() };
                 unsafe { ((dst + at) as *mut [u64; 4]).write_unaligned(raw) };
+            }
+        }
+    } else if step == 16 {
+        if count == 1 {
+            let _writing = writing(dst);
+            // SAFETY: both ranges are 16-byte sampler descriptor slots the title owns; full load
+            // completes before store so intra-slot overlap is handled cleanly.
+            let raw = unsafe { (src as *const [u64; 2]).read_unaligned() };
+            unsafe { (dst as *mut [u64; 2]).write_unaligned(raw) };
+        } else if !(dst > src && dst < src + len) {
+            for k in 0..u64::from(count) {
+                let at = k * 16;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are 16-byte sampler descriptor slots the title owns.
+                let raw = unsafe { ((src + at) as *const [u64; 2]).read_unaligned() };
+                unsafe { ((dst + at) as *mut [u64; 2]).write_unaligned(raw) };
+            }
+        } else {
+            for k in (0..u64::from(count)).rev() {
+                let at = k * 16;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are 16-byte sampler descriptor slots the title owns.
+                let raw = unsafe { ((src + at) as *const [u64; 2]).read_unaligned() };
+                unsafe { ((dst + at) as *mut [u64; 2]).write_unaligned(raw) };
             }
         }
     } else {
@@ -4854,9 +4902,9 @@ mod null_view_tests {
 
     #[test]
     fn copy_slots_32_inline_handles_disjoint_and_overlapping() {
-        for count in 1u32..=8 {
-            for (src_off, dst_off) in [(0usize, 8), (8, 0), (4, 2), (2, 4), (3, 3)] {
-                let mut init = [[0u64; 4]; 16];
+        for count in 1u32..=16 {
+            for (src_off, dst_off) in [(0usize, 16), (16, 0), (4, 2), (2, 4), (3, 3)] {
+                let mut init = [[0u64; 4]; 32];
                 for (i, slot) in init.iter_mut().enumerate() {
                     let b = (i as u64 + 1) * 0x0101_0101_0000_0000;
                     *slot = [b | 1, b | 2, b | 3, b | 4];
@@ -4865,9 +4913,36 @@ mod null_view_tests {
                 let mut want = init;
                 let src = got.as_ptr().cast::<u8>() as u64 + (src_off as u64) * 32;
                 let dst = got.as_mut_ptr().cast::<u8>() as u64 + (dst_off as u64) * 32;
-                // SAFETY: `src_off + count <= 16` and `dst_off + count <= 16`.
+                // SAFETY: `src_off + count <= 32` and `dst_off + count <= 32`.
                 unsafe {
                     copy_slots_32_inline(src, dst, count);
+                    std::ptr::copy(
+                        want.as_ptr().add(src_off),
+                        want.as_mut_ptr().add(dst_off),
+                        count as usize,
+                    );
+                }
+                assert_eq!(got, want, "count={count} src={src_off} dst={dst_off}");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_slots_16_inline_handles_disjoint_and_overlapping() {
+        for count in 1u32..=8 {
+            for (src_off, dst_off) in [(0usize, 8), (8, 0), (4, 2), (2, 4), (3, 3)] {
+                let mut init = [[0u64; 2]; 16];
+                for (i, slot) in init.iter_mut().enumerate() {
+                    let b = (i as u64 + 1) * 0x0101_0101_0000_0000;
+                    *slot = [b | 1, b | 2];
+                }
+                let mut got = init;
+                let mut want = init;
+                let src = got.as_ptr().cast::<u8>() as u64 + (src_off as u64) * 16;
+                let dst = got.as_mut_ptr().cast::<u8>() as u64 + (dst_off as u64) * 16;
+                // SAFETY: `src_off + count <= 16` and `dst_off + count <= 16`.
+                unsafe {
+                    copy_slots_16_inline(src, dst, count);
                     std::ptr::copy(
                         want.as_ptr().add(src_off),
                         want.as_mut_ptr().add(dst_off),
