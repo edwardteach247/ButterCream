@@ -7069,6 +7069,11 @@ impl<'a> PreBatch<'a> {
         }
     }
 
+    #[inline(always)]
+    fn has_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     fn open_cmd(&mut self) -> &SmallCmd {
         if self.open.is_none() {
             let Some(small) = self.host.small_list() else {
@@ -23058,6 +23063,7 @@ impl Host {
         // `LARP_RT_BUILD_QUEUE=compute`: places in `lists` with RT build launches or waits.
         let mut rt_at: Vec<(usize, crate::rt::buildq::Boundary)> = Vec::new();
         let mut pending_solo: Option<&HostList> = None;
+        let mut leading_solo: Option<&HostList> = None;
         let materialize_solo = |pending_solo: &mut Option<&HostList>, prelude: &mut Vec<PreludeWork<CardFill>>| {
             if let Some(solo) = pending_solo.take() {
                 if let Some(batches) = solo.fold_barriers(true, unique) {
@@ -23241,6 +23247,13 @@ impl Host {
                     if prelude.is_empty()
                         && let Some(solo) = pending_solo.take()
                     {
+                        if lists.is_empty()
+                            && pre_lists.is_some()
+                            && fold_barriers
+                            && !crate::cardzones::active()
+                        {
+                            leading_solo = Some(solo);
+                        }
                         lists.push(Some(solo.list.clone().into()));
                         false
                     } else {
@@ -23338,7 +23351,13 @@ impl Host {
                 }
             }
         }
-        if !pending_preludes.is_empty() {
+        let defer_preludes_for_prebatch = late
+            && queue == crate::queues::GRAPHICS
+            && pre_lists.is_some()
+            && fold_barriers
+            && !crate::cardzones::active()
+            && crate::encode::coalesce_lists();
+        if !pending_preludes.is_empty() && !defer_preludes_for_prebatch {
             self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
         }
         let mut tail = if prelude.is_empty()
@@ -23493,6 +23512,64 @@ impl Host {
             Some(cb) => (Some(cb.plan), cb.pre_exec, cb.order_guard),
             None => (None, Vec::new(), None),
         };
+        static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut merged_slot0_into_pre = false;
+        if defer_preludes_for_prebatch
+            && let Some(pre) = pre_lists.as_mut()
+            && pre.has_open()
+        {
+            let last_c_now = LAST_COMPUTE_FRAME.load(Ordering::Relaxed);
+            let pre_compute_active_now = last_c_now != 0
+                && crate::frame::current().saturating_sub(last_c_now) <= 4;
+            if can_merge_leading_into_prebatch(
+                true,
+                fold_barriers,
+                true,
+                pre.sends_mask,
+                pre_compute_active_now,
+                card_pre_exec.is_empty(),
+                ends,
+                rt_at.iter().map(|&(p, _)| p),
+                jobs.iter().map(|&(p, _)| p),
+            ) {
+                if pending_preludes.first().is_some_and(|&(slot, _)| slot == 0)
+                    && lists.first().is_some_and(Option::is_none)
+                {
+                    let (_, mut work) = pending_preludes.remove(0);
+                    Self::record_prelude(pre.open_cmd(), &mut work);
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    merged_slot0_into_pre = true;
+                } else if let Some(solo) = leading_solo.take()
+                    && !lists.is_empty()
+                    && let Some(batches) = solo.fold_barriers(true, unique)
+                {
+                    let mut work = free_prelude_vecs.pop().unwrap_or_default();
+                    queue_barriers(&mut work, batches);
+                    if !work.is_empty() {
+                        Self::record_prelude(pre.open_cmd(), &mut work);
+                    }
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    crate::allocators::skipped();
+                    merged_slot0_into_pre = true;
+                } else if lists.is_empty()
+                    && let Some(SubmissionTail::SoloBarrier { solo, unique: solo_unique, .. }) = tail.as_ref()
+                    && let Some(batches) = solo.fold_barriers(true, *solo_unique)
+                {
+                    let mut work = free_prelude_vecs.pop().unwrap_or_default();
+                    queue_barriers(&mut work, batches);
+                    if !work.is_empty() {
+                        Self::record_prelude(pre.open_cmd(), &mut work);
+                    }
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    crate::allocators::skipped();
+                    tail = None;
+                }
+            }
+        }
+        if !pending_preludes.is_empty() {
+            crate::submitzones::to(crate::submitzones::Place::Preludes);
+            self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
+        }
         if let Some(tail) = tail {
             tail.close(this_submission, lists);
         }
@@ -23501,7 +23578,6 @@ impl Host {
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
-        static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if late && queue == crate::queues::COMPUTE {
             LAST_COMPUTE_FRAME.store(crate::frame::current().max(1), Ordering::Relaxed);
         }
@@ -23531,6 +23607,12 @@ impl Host {
                 Some(batch) => batch.finish(),
                 None => (Vec::new(), 0),
             };
+            if merged_slot0_into_pre {
+                // `pre.has_open()` was true, so `finish()` flushed the merged
+                // upload+prelude list as the final entry of `pre_vec`.
+                lists[0] = pre_vec.pop().expect("merged PreBatch produced a closed list");
+                pre_sends_mask = sends_mask;
+            }
             if !card_pre_exec.is_empty() {
                 pre_vec.extend(card_pre_exec);
                 sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, scoped_sends);
@@ -23558,7 +23640,7 @@ impl Host {
                 // needing those kinds wait only for the upload/card-sync prefix.
                 let pre_compute_active = last_c != 0
                     && crate::frame::current().saturating_sub(last_c) <= 4;
-                if pre_sends_mask != 0 && pre_count < lists.len() && pre_compute_active {
+                if !merged_slot0_into_pre && pre_sends_mask != 0 && pre_count < lists.len() && pre_compute_active {
                     ends.insert(0, pre_count);
                     for g in &mut groups_of {
                         *g += 1;
@@ -23754,7 +23836,7 @@ impl Host {
             for directory in staged_directories {
                 directory.read_by(queue, fence);
             }
-            if pre_count > 0 && pre_sends_mask != 0 {
+            if (pre_count > 0 || merged_slot0_into_pre) && pre_sends_mask != 0 {
                 let pre_fence = if pre_marked { marks.first().copied().unwrap_or(fence) } else { fence };
                 self.scoped_sends.publish_gfx_fence(pre_sends_mask, pre_fence);
             }
@@ -35340,6 +35422,33 @@ fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
     enabled && has_prelude
 }
 
+/// True iff the submission's leading prelude (`lists[0]` or a solo trailing
+/// barrier when `lists` is empty) can be appended directly onto `PreBatch`'s
+/// already-open `SmallCmd` without crossing a fence mark (`ends`), RT boundary,
+/// queue job, `card_before` prefix, or active async-compute scoped-send split.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn can_merge_leading_into_prebatch(
+    coalesce: bool,
+    fold_barriers: bool,
+    pre_has_open: bool,
+    pre_sends_mask: u8,
+    pre_compute_active: bool,
+    card_pre_exec_empty: bool,
+    ends: &[usize],
+    rt_positions: impl IntoIterator<Item = usize>,
+    job_positions: impl IntoIterator<Item = usize>,
+) -> bool {
+    coalesce
+        && fold_barriers
+        && pre_has_open
+        && card_pre_exec_empty
+        && !(pre_sends_mask != 0 && pre_compute_active)
+        && !ends.contains(&0)
+        && rt_positions.into_iter().all(|p| p > 0)
+        && job_positions.into_iter().all(|p| p > 0)
+}
+
 #[inline(always)]
 fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
     if work == GPU_TWIN_SYNCED && preserves_twin() { GPU_TWIN_SYNCED } else { GPU_COMMANDS }
@@ -37027,5 +37136,30 @@ mod pending_write_tests {
         // Out-of-range kind fails closed to SEND_MASK_ALL.
         assert_eq!(ScopedSendTracker::effective_mask(99, true), SEND_MASK_ALL);
         assert_eq!(t.required_compute_fence(99, true), (7, true));
+    }
+
+    #[test]
+    fn leading_prebatch_merge_respects_all_hard_cuts() {
+        let ok = can_merge_leading_into_prebatch(
+            true,
+            true,
+            true,
+            SEND_MASK_ALL,
+            false,
+            true,
+            &[1, 3],
+            [1usize, 4],
+            [2usize],
+        );
+        assert!(ok, "cuts strictly after slot 0 allow merging slot 0 into PreBatch");
+        assert!(can_merge_leading_into_prebatch(true, true, true, 0, true, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(false, true, true, 0, false, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, false, true, 0, false, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, false, 0, false, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, false, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 1, true, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, true, &[0], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, true, &[], [0], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, true, &[], [], [0]));
     }
 }
