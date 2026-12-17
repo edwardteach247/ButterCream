@@ -2143,6 +2143,19 @@ pub fn build_dispatch_rays_desc(
     }
 }
 
+/// V4-D1: Returns `D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS` (`0x400`)
+/// strictly when OMM capture/linkage is active AND `rt_tier >= D3D12_RAYTRACING_TIER_1_2`
+/// (`12`), else `0` (`D3D12_RAYTRACING_PIPELINE_FLAG_NONE`). Never set `0x400` on
+/// DXR 1.0/1.1 or pre-Ada devices where `CreateStateObject` refuses it.
+#[inline]
+pub(crate) const fn ser_pipeline_flags(omm_active: bool, rt_tier: i32) -> i32 {
+    if omm_active && rt_tier >= crate::rt::omm::d3d12::RAYTRACING_TIER_1_2 {
+        crate::rt::omm::d3d12::RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS
+    } else {
+        0
+    }
+}
+
 /// V3-6.1: Compiled DXR 1.2 RayGen-only `ID3D12StateObject` + 64-byte 1-entry upload SBT.
 /// Shares the compute pipeline's existing global `ID3D12RootSignature` and dispatches
 /// directly via `ID3D12GraphicsCommandList4::SetPipelineState1` + `DispatchRays`.
@@ -2190,9 +2203,11 @@ impl SerStateObject {
             MaxPayloadSizeInBytes: SER_MAX_PAYLOAD_BYTES,
             MaxAttributeSizeInBytes: SER_MAX_ATTRIBUTE_BYTES,
         };
+        let allow_omm = crate::rt::omm::is_capture_active() && crate::rt::omm::tier_1_2_supported(device);
+        let pipeline_flags = ser_pipeline_flags(allow_omm, crate::hostcaps::of(device).rt_tier);
         let pipeline_cfg = D3D12_RAYTRACING_PIPELINE_CONFIG1 {
             MaxTraceRecursionDepth: 1,
-            Flags: D3D12_RAYTRACING_PIPELINE_FLAG_NONE,
+            Flags: D3D12_RAYTRACING_PIPELINE_FLAGS(pipeline_flags),
         };
         let mut global_rs = D3D12_GLOBAL_ROOT_SIGNATURE {
             pGlobalRootSignature: ManuallyDrop::new(Some(root_signature.clone())),
@@ -2884,6 +2899,17 @@ mod tests {
         assert!(rt_ser_policy_for(Some("1"), true, true));
         assert!(!rt_ser_policy_for(Some("0"), true, true));
         assert!(!rt_ser_policy_for(Some("off"), true, true));
+
+        // V4-D1: ALLOW_OPACITY_MICROMAPS (0x400) strictly gated on OMM active AND DXR 1.2 (tier >= 12).
+        const ALLOW_OMM: i32 = crate::rt::omm::d3d12::RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS;
+        assert_eq!(ALLOW_OMM, 0x400);
+        assert_eq!(ser_pipeline_flags(false, 0), 0);
+        assert_eq!(ser_pipeline_flags(false, 11), 0);
+        assert_eq!(ser_pipeline_flags(true, 10), 0);
+        assert_eq!(ser_pipeline_flags(true, 11), 0);
+        assert_eq!(ser_pipeline_flags(false, 12), 0);
+        assert_eq!(ser_pipeline_flags(true, 12), ALLOW_OMM);
+        assert_eq!(ser_pipeline_flags(true, 13), ALLOW_OMM);
 
         // RayGen filename key parsing.
         let (h, stage, kind) = key("645f920002a6a43f.raygen.dxil", ".dxil").expect("raygen key");

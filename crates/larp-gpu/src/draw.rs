@@ -10325,6 +10325,9 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        if crate::rt::omm::is_capture_active() {
+            self.capture_omm_source_cold(p);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -17424,6 +17427,231 @@ impl State {
         0
     }
 
+    /// `V4-D1` DXR 1.2 OMM draw-time capture (called ONLY behind
+    /// `crate::rt::omm::is_capture_active()`, so RTX 30 / AMD / disabled hosts
+    /// pay one predicted-not-taken branch and zero calls, allocs, or locks).
+    /// Records observed IA/mesh draw buffers and registers IA position-span ->
+    /// UV/alpha-texture mappings keyed by the **title** vertex buffer VA
+    /// (`rt.rs` resolves via `omm::source_for_vertex_with_header(title_vb, ...)`).
+    #[cold]
+    #[inline(never)]
+    fn capture_omm_source_cold(&mut self, p: &HostPipeline) {
+        use crate::rt::omm;
+
+        if p.compute {
+            return;
+        }
+        if p.mesh {
+            let mut noted = 0usize;
+            const MAX_MESH_BUFS_PER_DRAW: usize = 16;
+            for stage in p.stages.iter().filter(|s| s.shader.stage == "mesh") {
+                for &(slot, _) in &stage.root_srvs {
+                    if noted >= MAX_MESH_BUFS_PER_DRAW {
+                        return;
+                    }
+                    if let Some(&Root::View(addr, size)) = self.graphics.get(usize::from(slot))
+                        && addr != 0
+                        && size != 0
+                    {
+                        omm_note_observed_buf_cached(addr, size, 0, 0, true);
+                        noted += 1;
+                    }
+                }
+                for table_plan in &stage.plan.tables {
+                    let Some(&Root::Table(table)) = self.graphics.get(usize::from(table_plan.slot)) else {
+                        continue;
+                    };
+                    for (k, named) in table_plan.named.iter().enumerate() {
+                        if noted >= MAX_MESH_BUFS_PER_DRAW {
+                            return;
+                        }
+                        let k32 = k as u32;
+                        if named.is_none() || k32 >= LIST_MOST {
+                            continue;
+                        }
+                        let Some(view) = crate::descriptor::view(table + u64::from(k32) * 32) else {
+                            continue;
+                        };
+                        if let Some((dxgi_fmt, stride)) = omm_srv_buffer_meta(&view)
+                            && let Some((addr, len)) = crate::descriptor::host::buffer_range(&view)
+                            && addr != 0
+                            && len != 0
+                        {
+                            omm_note_observed_buf_cached(addr, len, dxgi_fmt, stride, true);
+                            noted += 1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if p.slots == 0 {
+            return;
+        }
+        let mut rem = p.slots;
+        while rem != 0 {
+            let slot = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let v = self.vertex[slot];
+            if v.address == 0 || v.size == 0 {
+                continue;
+            }
+            let dxgi_fmt = p
+                .inputs
+                .iter()
+                .find(|e| e.slot as usize == slot && !e.per_instance)
+                .map_or(0, |e| e.format);
+            omm_note_observed_buf_cached(v.address, u64::from(v.size), dxgi_fmt, v.stride, false);
+        }
+
+        let Some(ps) = p.stages.iter().find(|s| s.shader.stage == "pixel") else {
+            return;
+        };
+        let Some((pos_in, uv_in, uv_fmt)) = omm_pick_ia_inputs(&p.inputs) else {
+            return;
+        };
+        let pos_v = self.vertex[pos_in.slot as usize];
+        let uv_v = self.vertex[uv_in.slot as usize];
+        if pos_v.address == 0 || pos_v.stride == 0 || uv_v.address == 0 || uv_v.stride == 0 {
+            return;
+        }
+        let uv_elem_bytes: u32 = if uv_fmt == omm::bake::UvFormat::F32x2 { 8 } else { 4 };
+        let Some(uv_end) = uv_in.offset.checked_add(uv_elem_bytes) else {
+            return;
+        };
+        if uv_end > uv_v.stride || u64::from(uv_end) > u64::from(uv_v.size) {
+            return;
+        }
+        let Some(pos_title_va) = pos_v.address.checked_add(u64::from(pos_in.offset)) else {
+            return;
+        };
+        let Some(pos_span_bytes) = u64::from(pos_v.size).checked_sub(u64::from(pos_in.offset)) else {
+            return;
+        };
+        if pos_title_va == 0 || pos_span_bytes < u64::from(pos_v.stride) {
+            return;
+        }
+        let view_heap_this = self.heaps[0];
+        if view_heap_this == 0 {
+            return;
+        }
+        let view_heap = crate::descriptor::heap(view_heap_this as This);
+        let Some(host_heap) = view_heap.host() else {
+            return;
+        };
+
+        let mut picked_alpha: Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64)> = None;
+        let try_handle = |handle: u64| -> Option<(usize, std::sync::Arc<crate::resource::HostTexture>, u64)> {
+            let raw_view = crate::descriptor::view(handle)?;
+            let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+            let View::Shader(res_id, _) = view else {
+                return None;
+            };
+            if self.depth == res_id || self.targets.contains(&res_id) {
+                return None;
+            }
+            let tex = crate::resource::host_copy_made(res_id as This)?;
+            const TARGET_DEPTH_UNORDERED: u32 = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+                | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+                | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) as u32;
+            if tex.rest().is_some() || (tex.flags() & TARGET_DEPTH_UNORDERED) != 0 {
+                return None;
+            }
+            // SAFETY: live shared host texture copy retained by `Arc`.
+            let desc = unsafe { tex.texture.GetDesc() };
+            let srv_fmt = omm::validate_texture2d_srv_desc(&desc)?;
+            if !omm_format_has_alpha(srv_fmt) {
+                return None;
+            }
+            Some((res_id, tex, handle))
+        };
+        'tables: for table_plan in &ps.plan.tables {
+            let Some(&Root::Table(table)) = self.graphics.get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            for (k, named) in table_plan.named.iter().enumerate() {
+                let k32 = k as u32;
+                if named.is_none() || k32 >= LIST_MOST {
+                    continue;
+                }
+                if let Some(hit) = try_handle(table + u64::from(k32) * 32) {
+                    picked_alpha = Some(hit);
+                    break 'tables;
+                }
+            }
+            for index in &table_plan.indexed {
+                let constant =
+                    self.user_value(false, index.constant_slot, RootType::Constants, index.constant_dword);
+                let k32 = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                if k32 >= LIST_MOST {
+                    continue;
+                }
+                if let Some(hit) = try_handle(table + u64::from(k32) * 32) {
+                    picked_alpha = Some(hit);
+                    break 'tables;
+                }
+            }
+        }
+        let Some((alpha_res, alpha_tex, alpha_handle)) = picked_alpha else {
+            return;
+        };
+
+        let Some(uv_shadow) = self.memo.find_ref(uv_v.address, u64::from(uv_v.size), Asker::Vertex).cloned() else {
+            return;
+        };
+        let uv_backed = u64::from(backed_view_size(uv_v.size, uv_shadow.left(uv_v.address)));
+        if uv_backed < 4 || uv_backed < u64::from(uv_end) {
+            return;
+        }
+        let uv_gpu_va = uv_shadow.gpu(uv_v.address);
+        if uv_gpu_va == 0 {
+            return;
+        }
+        let alpha_srv = view_heap
+            .index(alpha_handle)
+            .map_or(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: 0 }, |idx| host_heap.gpu_handle(idx));
+        let generation = omm_source_generation(
+            pos_v.stride,
+            uv_v.address,
+            uv_gpu_va,
+            uv_backed,
+            uv_v.stride,
+            uv_in.offset,
+            uv_fmt as u32,
+            alpha_res,
+            alpha_tex.texture.as_raw() as usize,
+            alpha_srv.ptr,
+        );
+        if omm_tls_vertex_hit(pos_title_va, generation) {
+            return;
+        }
+        if omm::has_vertex_source(pos_title_va, generation) {
+            omm_tls_vertex_store(pos_title_va, generation);
+            return;
+        }
+        let source = omm::AlphaSource {
+            uv_gpu_va,
+            uv_buf_bytes: uv_backed,
+            uv_stride: uv_v.stride,
+            uv_offset: uv_in.offset,
+            uv_format: uv_fmt as u32,
+            srv_heap: host_heap.heap.clone(),
+            alpha_srv,
+            cutoff: 0.5,
+            alpha_channel: 3,
+            flags: 0,
+            level: omm::bake::configured_level(),
+            format: omm::bake::configured_format(),
+            generation,
+            source_kind: omm::SourceKind::Ia,
+            uv_refresh: Some((std::sync::Arc::clone(&uv_shadow), uv_v.address)),
+            keep: vec![uv_shadow.buffer.clone(), alpha_tex.texture.clone()],
+            alpha_host_tex: Some(alpha_tex),
+        };
+        omm::register_vertex_span(pos_title_va, pos_span_bytes, pos_v.stride, source);
+        omm_tls_vertex_store(pos_title_va, generation);
+    }
+
     /// `V3-6.3` Work Graphs compute -> mesh culling bridge: when a culling compute
     /// pass produced 1D indirect mesh launch args on this list and Work Graphs are
     /// ready, compact/clamp them via `CullMeshBridgeNode` into a scratch slot.
@@ -19095,6 +19323,8 @@ impl State {
                             if !is_compute {
                                 if inputs_standing {
                                     self.mdei_note_standing_inputs(list, p.slots, exec_kind == INDEXED);
+                                } else if crate::rt::omm::is_capture_active() {
+                                    self.capture_omm_source_cold(p);
                                 }
                                 self.targets_used(list);
                             }
@@ -19688,6 +19918,8 @@ impl State {
                                 }
                                 if inputs_standing {
                                     self.mdei_note_standing_inputs(list, p.slots, need_ibv);
+                                } else if crate::rt::omm::is_capture_active() {
+                                    self.capture_omm_source_cold(p);
                                 }
                                 self.targets_used(list);
                                 self.note_drawn();
@@ -23386,6 +23618,196 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
 
 /// Whether any shader stage in `p` belongs to the visibility culling chain (`crate::cullfirst`).
 #[inline]
+/// Selects `(position, uv, uv_format)` from per-vertex IA input elements for `V4-D1`
+/// OMM capture: prefers lowest `(slot, offset)` 3/4-component position, then lowest
+/// distinct `(slot, offset)` 2-component UV (falling back to packed `R16G16B16A16`
+/// float/unorm UV pairs only when no 2-component UV is present).
+fn omm_pick_ia_inputs(
+    inputs: &[crate::pipeline::host::Input],
+) -> Option<(crate::pipeline::host::Input, crate::pipeline::host::Input, crate::rt::omm::bake::UvFormat)> {
+    use crate::rt::omm::bake::UvFormat;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let is_pos = |fmt: u32| {
+        matches!(
+            DXGI_FORMAT(fmt as i32),
+            DXGI_FORMAT_R32G32B32_FLOAT
+                | DXGI_FORMAT_R32G32B32A32_FLOAT
+                | DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R16G16B16A16_UNORM
+                | DXGI_FORMAT_R16G16B16A16_SNORM
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+        )
+    };
+    let uv2 = |fmt: u32| match DXGI_FORMAT(fmt as i32) {
+        DXGI_FORMAT_R32G32_FLOAT => Some(UvFormat::F32x2),
+        DXGI_FORMAT_R16G16_FLOAT => Some(UvFormat::F16x2),
+        DXGI_FORMAT_R16G16_UNORM => Some(UvFormat::U16Unorm2),
+        DXGI_FORMAT_R16G16_SNORM => Some(UvFormat::I16Snorm2),
+        _ => None,
+    };
+    let uv4_fallback = |fmt: u32| match DXGI_FORMAT(fmt as i32) {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(UvFormat::F16x2),
+        DXGI_FORMAT_R16G16B16A16_UNORM => Some(UvFormat::U16Unorm2),
+        _ => None,
+    };
+
+    let pos = inputs
+        .iter()
+        .copied()
+        .filter(|e| !e.per_instance && e.slot < 32 && is_pos(e.format))
+        .min_by_key(|e| (e.slot, e.offset))?;
+    let uv = inputs
+        .iter()
+        .copied()
+        .filter(|e| !e.per_instance && e.slot < 32 && (e.slot, e.offset) != (pos.slot, pos.offset))
+        .filter_map(|e| uv2(e.format).map(|f| (e, f)))
+        .min_by_key(|(e, _)| (e.slot, e.offset))
+        .or_else(|| {
+            inputs
+                .iter()
+                .copied()
+                .filter(|e| !e.per_instance && e.slot < 32 && (e.slot, e.offset) != (pos.slot, pos.offset))
+                .filter_map(|e| uv4_fallback(e.format).map(|f| (e, f)))
+                .min_by_key(|(e, _)| (e.slot, e.offset))
+        })?;
+    Some((pos, uv.0, uv.1))
+}
+
+/// Whether a concrete `Texture2D` SRV format carries an alpha channel suitable for
+/// `rt::omm::bake` (`alpha_channel = 3`, excluding normal-map/scalar formats like BC4/BC5/R8G8).
+fn omm_format_has_alpha(fmt: DXGI_FORMAT) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    matches!(
+        fmt,
+        DXGI_FORMAT_BC1_UNORM
+            | DXGI_FORMAT_BC1_UNORM_SRGB
+            | DXGI_FORMAT_BC2_UNORM
+            | DXGI_FORMAT_BC2_UNORM_SRGB
+            | DXGI_FORMAT_BC3_UNORM
+            | DXGI_FORMAT_BC3_UNORM_SRGB
+            | DXGI_FORMAT_BC7_UNORM
+            | DXGI_FORMAT_BC7_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_UNORM
+            | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_UNORM
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R10G10B10A2_UNORM
+            | DXGI_FORMAT_B5G5R5A1_UNORM
+            | DXGI_FORMAT_B4G4R4A4_UNORM
+            | DXGI_FORMAT_A8_UNORM
+    )
+}
+
+/// Extracts `(dxgi_format, stride)` from a read-only buffer SRV descriptor.
+fn omm_srv_buffer_meta(view: &View) -> Option<(u32, u32)> {
+    const BUFFER: u32 = 1;
+    let words: &[u32; 10] = match view {
+        View::Shader(_, Some(desc)) => desc,
+        View::Placed(false, resource, desc) if resource[0] == BUFFER => desc[..10].try_into().ok()?,
+        _ => return None,
+    };
+    let mut w = *words;
+    w[0] = crate::resource::pc_format(w[0]);
+    // SAFETY: 40 bytes in `D3D12_SHADER_RESOURCE_VIEW_DESC`'s layout (matches `descriptor::host::srv_desc`).
+    let desc = unsafe {
+        std::ptr::from_ref(&w)
+            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+            .read_unaligned()
+    };
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return None;
+    }
+    // SAFETY: `ViewDimension == D3D12_SRV_DIMENSION_BUFFER`.
+    let buf = unsafe { desc.Anonymous.Buffer };
+    let fmt = desc.Format.0 as u32;
+    let stride = if buf.StructureByteStride > 0 {
+        buf.StructureByteStride
+    } else if (buf.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0) != 0 {
+        4
+    } else {
+        crate::resource::element(fmt).map_or(0, |(b, _)| b as u32)
+    };
+    Some((fmt, stride))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn omm_source_generation(
+    pos_stride: u32,
+    uv_title_va: u64,
+    uv_gpu_va: u64,
+    uv_buf_bytes: u64,
+    uv_stride: u32,
+    uv_offset: u32,
+    uv_format: u32,
+    alpha_res: usize,
+    alpha_tex_ptr: usize,
+    alpha_srv_ptr: u64,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, u64::from(pos_stride));
+    mix(&mut h, uv_title_va);
+    mix(&mut h, uv_gpu_va);
+    mix(&mut h, uv_buf_bytes);
+    mix(&mut h, u64::from(uv_stride) | (u64::from(uv_offset) << 32));
+    mix(&mut h, u64::from(uv_format));
+    mix(&mut h, alpha_res as u64);
+    mix(&mut h, alpha_tex_ptr as u64);
+    mix(&mut h, alpha_srv_ptr);
+    if h == 0 { 1 } else { h }
+}
+
+const OMM_TLS_CACHE_LEN: usize = 128;
+
+thread_local! {
+    static OMM_SEEN_BUFS: std::cell::RefCell<[(u64, u64); OMM_TLS_CACHE_LEN]> =
+        const { std::cell::RefCell::new([(0, 0); OMM_TLS_CACHE_LEN]) };
+    static OMM_SEEN_VERTS: std::cell::RefCell<[(u64, u64); OMM_TLS_CACHE_LEN]> =
+        const { std::cell::RefCell::new([(0, 0); OMM_TLS_CACHE_LEN]) };
+}
+
+#[inline]
+fn omm_tls_slot(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 57) as usize & (OMM_TLS_CACHE_LEN - 1)
+}
+
+fn omm_note_observed_buf_cached(va: u64, len: u64, dxgi_fmt: u32, stride: u32, mesh: bool) {
+    let tag = len
+        .rotate_left(7)
+        ^ u64::from(dxgi_fmt)
+        ^ (u64::from(stride) << 32)
+        ^ (u64::from(mesh) << 63);
+    let already = OMM_SEEN_BUFS.with_borrow_mut(|cache| {
+        let slot = &mut cache[omm_tls_slot(va)];
+        if *slot == (va, tag) {
+            true
+        } else {
+            *slot = (va, tag);
+            false
+        }
+    });
+    if !already {
+        crate::rt::omm::note_observed_draw_buffer(va, len, dxgi_fmt, stride, mesh);
+    }
+}
+
+fn omm_tls_vertex_hit(vertex_va: u64, generation: u64) -> bool {
+    OMM_SEEN_VERTS.with_borrow(|cache| cache[omm_tls_slot(vertex_va)] == (vertex_va, generation))
+}
+
+fn omm_tls_vertex_store(vertex_va: u64, generation: u64) {
+    OMM_SEEN_VERTS.with_borrow_mut(|cache| cache[omm_tls_slot(vertex_va)] = (vertex_va, generation));
+}
+
 fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
     p.stages.iter().any(|s| s.shader.cull)
 }
@@ -23662,5 +24084,54 @@ mod r2_integration_tests {
         assert!(!fsr_reactive_upscaler_needs_capture(OWN, true, true));
         assert!(fsr_reactive_upscaler_needs_capture(OWN, false, true));
         assert!(!fsr_reactive_upscaler_needs_capture(OWN, false, false));
+    }
+
+    #[test]
+    fn omm_ia_input_and_alpha_format_selection_matches_bake_contract() {
+        use crate::pipeline::host::Input;
+        use crate::rt::omm::bake::UvFormat;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let inputs = [
+            Input { slot: 1, offset: 0, format: DXGI_FORMAT_R16G16_UNORM.0 as u32, per_instance: false },
+            Input { slot: 0, offset: 12, format: DXGI_FORMAT_R16G16B16A16_SNORM.0 as u32, per_instance: false },
+            Input { slot: 0, offset: 0, format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32, per_instance: false },
+            Input { slot: 2, offset: 0, format: DXGI_FORMAT_R32G32_FLOAT.0 as u32, per_instance: true },
+        ];
+        let (pos, uv, fmt) = omm_pick_ia_inputs(&inputs).expect("pos + uv2");
+        assert_eq!((pos.slot, pos.offset), (0, 0));
+        assert_eq!((uv.slot, uv.offset, fmt), (1, 0, UvFormat::U16Unorm2));
+
+        // Packed UV0+UV1 fallback when no 2-component UV exists (ignores SNORM tangent).
+        let packed = [
+            Input { slot: 0, offset: 0, format: DXGI_FORMAT_R32G32B32_FLOAT.0 as u32, per_instance: false },
+            Input { slot: 0, offset: 12, format: DXGI_FORMAT_R16G16B16A16_SNORM.0 as u32, per_instance: false },
+            Input { slot: 0, offset: 20, format: DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32, per_instance: false },
+        ];
+        let (_, uv_p, fmt_p) = omm_pick_ia_inputs(&packed).expect("packed uv4 fallback");
+        assert_eq!((uv_p.offset, fmt_p), (20, UvFormat::F16x2));
+
+        // Rejects 2D-only UI inputs with no 3D/4D position.
+        let ui = [
+            Input { slot: 0, offset: 0, format: DXGI_FORMAT_R32G32_FLOAT.0 as u32, per_instance: false },
+            Input { slot: 0, offset: 8, format: DXGI_FORMAT_R32G32_FLOAT.0 as u32, per_instance: false },
+        ];
+        assert!(omm_pick_ia_inputs(&ui).is_none());
+
+        assert!(omm_format_has_alpha(DXGI_FORMAT_BC1_UNORM));
+        assert!(omm_format_has_alpha(DXGI_FORMAT_BC3_UNORM_SRGB));
+        assert!(omm_format_has_alpha(DXGI_FORMAT_BC7_UNORM));
+        assert!(omm_format_has_alpha(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(omm_format_has_alpha(DXGI_FORMAT_A8_UNORM));
+        assert!(!omm_format_has_alpha(DXGI_FORMAT_BC5_UNORM));
+        assert!(!omm_format_has_alpha(DXGI_FORMAT_BC4_UNORM));
+        assert!(!omm_format_has_alpha(DXGI_FORMAT_R8G8_UNORM));
+        assert!(!omm_format_has_alpha(DXGI_FORMAT_B8G8R8X8_UNORM));
+
+        let g1 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 10, 20, 30);
+        let g2 = omm_source_generation(16, 0x1000, 0x2000, 512, 8, 0, 1, 11, 20, 30);
+        assert_ne!(g1, 0);
+        assert_ne!(g2, 0);
+        assert_ne!(g1, g2);
     }
 }
