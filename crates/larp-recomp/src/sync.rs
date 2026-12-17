@@ -1227,21 +1227,39 @@ unsafe extern "C" fn critical_section_wake_cold(lock: *mut u8) {
 
 #[cold]
 #[inline(never)]
-unsafe fn critical_section_unlock_zero_low_cas(state_atomic: &AtomicU64, mut state: u64) -> u64 {
-    loop {
+unsafe extern "C" fn critical_section_unlock_zero_low_and_wake_cold(lock: *mut u8, mut state: u64) {
+    // SAFETY: caller owns `lock` and observed `(state as u32) == 0`.
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let prev = loop {
         let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
         match state_atomic.compare_exchange_weak(state, desired, Release, Relaxed) {
-            Ok(_) => return state,
+            Ok(_) => break state,
             Err(actual) => {
                 state = actual;
                 core::hint::spin_loop();
             }
         }
+    };
+    if (prev as u32) & 0xffff_fffe != 0 {
+        unsafe { critical_section_wake_cold(lock) };
     }
 }
 
-/// Core wait-free `LOCK XADD` unlock logic shared by live entry point & unit tests.
-/// Returns `true` when waiters remain and the caller must wake them.
+/// Single wait-free `LOCK XADD` delta for unlocking `[lock + 0x00]` when `(state as u32) != 0`.
+///
+/// While the caller holds the lock, upper 32 bits (`owner`) are constant and waiters only
+/// increment lower 32 bits (`low >= 1`, so `low - 1` never borrows).
+/// `0xffff_fffe_ffff_ffff - (state & 0xffff_ffff_0000_0000)` equals
+/// `((0xffff_ffff - owner) << 32) - 1`, atomically setting high 32 bits to
+/// `0xffff_ffff` and decrementing `low` by 1.
+#[inline(always)]
+fn critical_section_unlock_xadd_delta(state: u64) -> u64 {
+    0xffff_fffe_ffff_ffffu64.wrapping_sub(state & 0xffff_ffff_0000_0000)
+}
+
+/// Core wait-free `LOCK XADD` unlock logic used by unit tests without invoking the
+/// title's wake helper. Returns `true` when waiters remain.
+#[cfg(test)]
 #[inline(always)]
 unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
     // SAFETY: caller owns `lock` (`[lock + 0x00]` high 32 bits = owner TID, low 32 bits >= 1).
@@ -1253,17 +1271,20 @@ unsafe fn critical_section_unlock_core(lock: *mut u8) -> bool {
             return false;
         }
         let state_atomic = &*(lock as *const AtomicU64);
-        let state = state_atomic.load(Relaxed);
+        let mut state = state_atomic.load(Relaxed);
         let prev = if (state as u32) != 0 {
-            // While this thread holds the lock, upper 32 bits (`owner`) are constant and
-            // waiters only increment lower 32 bits (`low >= 1`, so `low - 1` never borrows).
-            // `0xffff_fffe_ffff_ffff - (state & 0xffff_ffff_0000_0000)` equals
-            // `((0xffff_ffff - owner) << 32) - 1`, atomically setting high 32 bits to
-            // `0xffff_ffff` and decrementing `low` by 1 in a single wait-free `LOCK XADD`.
-            let delta = 0xffff_fffe_ffff_ffffu64.wrapping_sub(state & 0xffff_ffff_0000_0000);
-            state_atomic.fetch_add(delta, Release)
+            state_atomic.fetch_add(critical_section_unlock_xadd_delta(state), Release)
         } else {
-            critical_section_unlock_zero_low_cas(state_atomic, state)
+            loop {
+                let desired = UNLOCKED_STATE | u64::from((state as u32).wrapping_sub(1));
+                match state_atomic.compare_exchange_weak(state, desired, Release, Relaxed) {
+                    Ok(_) => break state,
+                    Err(actual) => {
+                        state = actual;
+                        core::hint::spin_loop();
+                    }
+                }
+            }
         };
         (prev as u32) & 0xffff_fffe != 0
     }
@@ -1275,9 +1296,25 @@ pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
         murmur3_write_unlock_cold();
         return;
     }
-    // SAFETY: mirrors `+0x4d9dab0` bit-for-bit via a single wait-free `LOCK XADD`.
+    // SAFETY: mirrors `+0x4d9dab0` bit-for-bit via a single wait-free `LOCK XADD`
+    // reading `owner` from `[lock + 0x00]` (same cache line as `depth` at `+0x10`,
+    // avoiding extra TEB TLS loads and CAS retries). Every cold path is a tail-called
+    // `extern "C"` helper so the hot path stays a zero-stack-frame leaf with no SEH.
     unsafe {
-        if critical_section_unlock_core(lock) {
+        let depth_ptr = lock.add(0x10) as *mut u32;
+        let next_depth = depth_ptr.read().wrapping_sub(1);
+        depth_ptr.write(next_depth);
+        if next_depth != 0 {
+            return;
+        }
+        let state_atomic = &*(lock as *const AtomicU64);
+        let state = state_atomic.load(Relaxed);
+        if (state as u32) == 0 {
+            critical_section_unlock_zero_low_and_wake_cold(lock, state);
+            return;
+        }
+        let prev = state_atomic.fetch_add(critical_section_unlock_xadd_delta(state), Release);
+        if (prev as u32) & 0xffff_fffe != 0 {
             critical_section_wake_cold(lock);
         }
     }
@@ -2007,6 +2044,20 @@ mod tests {
             assert!(!critical_section_unlock_core(lock));
             assert_eq!((lock as *const u64).read(), initial);
             assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+            // Zero-low fallback transitions to UNLOCKED_STATE | 0xffff_ffff (`prev` low == 0 -> no wake).
+            (lock as *mut u64).write(0x77u64 << 32);
+            (lock.add(0x10) as *mut u32).write(1);
+            assert!(!critical_section_unlock_core(lock));
+            assert_eq!((lock as *const u64).read(), UNLOCKED_STATE | 0xffff_ffff);
+            // Live entry point: recursive decrement and uncontended unlock without invoking wake.
+            (lock as *mut u64).write((0x55u64 << 32) | 1);
+            (lock.add(0x10) as *mut u32).write(2);
+            recomp_critical_section_unlock(lock);
+            assert_eq!((lock as *const u64).read(), (0x55u64 << 32) | 1);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 1);
+            recomp_critical_section_unlock(lock);
+            assert_eq!((lock as *const u64).read(), UNLOCKED_STATE);
+            assert_eq!((lock.add(0x10) as *const u32).read(), 0);
         }
     }
 
