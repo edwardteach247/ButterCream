@@ -980,6 +980,32 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Whether a Low graphics preset (`LARP_GRAPHICS=low`, `LARP_ULTRA_HIGH_FPS_TEST=1`,
+/// or `graphics_quality_preset = 0`) is active at startup.
+pub fn low_preset() -> bool {
+    if ultra_high_fps_test_enabled() {
+        return true;
+    }
+    if std::env::var("LARP_GRAPHICS")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("low"))
+    {
+        return true;
+    }
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return false;
+    };
+    s.opts.iter().any(|o| {
+        o.def.key == "graphics_quality_preset"
+            && o.env
+                .as_ref()
+                .map(|(_, v)| *v)
+                .or_else(|| o.running.map(|i| o.def.choices[i].value))
+                .is_some_and(|v| v < 0.5)
+    })
+}
+
 pub fn load(path: PathBuf) {
     // False when the file is there but did not read: the menu then writes nothing over it.
     let mut writable = true;

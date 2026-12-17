@@ -1413,6 +1413,13 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    // system.ai (+0x678, fields +0x10..+0x1c -> +0x688..+0x694) and system.physics (+0x6d8, +0x10 -> +0x6e8)
+    // quality offsets inside the 0x6F8 fw_settings block (`Panzanella/linux-native` `39ad84b` offset ref, W10D-2).
+    untested("ai_behavior_quality", "AI behavior quality", "Quality of pedestrian and driver AI behavior.", 0x688, Kind::I32, QUALITY, When::Now),
+    untested("ai_components_quality", "AI components quality", "Quality of AI subsystems and components.", 0x68c, Kind::I32, QUALITY, When::Now),
+    untested("ai_motion_quality", "AI motion quality", "Quality of AI locomotion and movement updates.", 0x690, Kind::I32, QUALITY, When::Now),
+    untested("ai_timeslicing_quality", "AI time-slicing quality", "Update budget and time-slicing quality of distant AI.", 0x694, Kind::I32, QUALITY, When::Now),
+    untested("physics_quality", "Physics quality", "Quality of rigid-body and world physics simulation.", 0x6e8, Kind::I32, QUALITY, When::Now),
 ];
 
 #[cfg(test)]
@@ -1479,5 +1486,43 @@ mod level_tests {
         assert_eq!(refl.env, None);
         assert!(matches!(refl.when, super::When::Start(_)));
         assert_eq!(refl.target.layer_default(), Some("off"));
+    }
+
+    #[test]
+    fn w10d2_ai_and_physics_fw_settings_have_zero_collisions() {
+        let expected = [
+            ("ai_behavior_quality", 0x688),
+            ("ai_components_quality", 0x68c),
+            ("ai_motion_quality", 0x690),
+            ("ai_timeslicing_quality", 0x694),
+            ("physics_quality", 0x6e8),
+        ];
+        for (key, at) in expected {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!(s.target, field(at, Kind::I32), "{key}");
+            assert_eq!(s.choices, QUALITY, "{key}");
+            assert!(at + 4 <= super::BLOCK_SIZE, "{key} out of BLOCK_SIZE");
+        }
+        let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+        for s in SETTINGS.iter() {
+            match s.target {
+                super::Target::Field { at, kind } => {
+                    let len = if kind == Kind::Bool { 1 } else { 4 };
+                    assert!(at + len <= super::BLOCK_SIZE, "{} out of BLOCK_SIZE", s.key);
+                    spans.push((at, at + len, s.key));
+                }
+                super::Target::OutputSize { width_at, height_at } => {
+                    spans.push((width_at, width_at + 4, s.key));
+                    spans.push((height_at, height_at + 4, s.key));
+                }
+                _ => {}
+            }
+        }
+        spans.sort();
+        for pair in spans.windows(2) {
+            if expected.iter().any(|&(k, _)| k == pair[0].2 || k == pair[1].2) {
+                assert!(pair[0].1 <= pair[1].0, "fw_settings offset collision: {pair:?}");
+            }
+        }
     }
 }
