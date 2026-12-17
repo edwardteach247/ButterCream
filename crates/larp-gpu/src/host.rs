@@ -5872,8 +5872,10 @@ pub(crate) const PASS_STATE_NONE: u8 = 0;
 pub(crate) const PASS_STATE_FULL: u8 = 1;
 pub(crate) const PASS_STATE_KEEP_HEAPS: u8 = 2;
 
-/// Dynamic view-heap slots borrowed by `record_plane_pass` on a `HostList`;
-/// returned automatically when the list is cleared, released, or dropped.
+/// Dynamic view-heap slots borrowed by `record_plane_pass` / `alloc_bound_heap_slots`
+/// on a `HostList` as `(heap_key, first, count)` where `heap_key` is the monotonic
+/// `descriptor::Heap::key()` expected by `descriptor::release_dynamic`; returned
+/// automatically when the list is cleared, released, or dropped.
 #[derive(Default)]
 struct PlaneSlots(Vec<(usize, u32, u32)>);
 
@@ -6417,6 +6419,14 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        if *self.has_notes.get_mut() && DRED_ON_CACHE.load(Ordering::Relaxed) == 2 {
+            remove_sent_notes(self.list.as_raw() as usize);
+        }
+    }
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -7023,14 +7033,24 @@ fn record_plane_pass(
     let needed = (slice_range.len() * mip_range.len()) as u32;
     let bound_heap = if twin_same_heap_enabled() {
         let h = host_list.bound_view_heap.load(Ordering::Relaxed);
-        if h != 0
-            && let Some(hh) = crate::descriptor::heap(h as crate::object::This).host()
-            && let Some(first) = hh.dynamic(needed)
-        {
-            host_list.plane_slots.lock().unwrap_or_else(|e| e.into_inner()).0.push((h, first, needed));
-            host_list.has_plane_slots.store(true, Ordering::Relaxed);
-            host_list.mark_cold(COLD_PLANE_SLOTS);
-            Some((hh, first))
+        if h != 0 {
+            let title_heap = crate::descriptor::heap(h as crate::object::This);
+            if let Some(hh) = title_heap.host()
+                && let Some(first) = hh.dynamic(needed)
+            {
+                // Store monotonic `Heap::key()` (not raw `This`), matching `descriptor::release_dynamic` (`W8A-14`).
+                host_list
+                    .plane_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+                    .push((title_heap.key(), first, needed));
+                host_list.has_plane_slots.store(true, Ordering::Relaxed);
+                host_list.mark_cold(COLD_PLANE_SLOTS);
+                Some((hh, first))
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -7257,6 +7277,23 @@ fn record_twin_copy(
 /// already-submitted flights still name the exact shaders in the DRED breadcrumb dump.
 static SENT_NOTES: std::sync::LazyLock<Mutex<FastMap<usize, Vec<(String, Option<(u64, u64)>)>>>> =
     std::sync::LazyLock::new(Mutex::default);
+
+/// Maximum retained `SENT_NOTES` entries per command list (matches DRED's fixed
+/// 65,536-op auto-breadcrumb ring `DRED_HISTORY_RING`; `report_removal` skips
+/// marker pairing past that count).
+const SENT_NOTES_CAP: usize = 65_536;
+
+fn push_sent_note(list_key: usize, what: String, range: Option<(u64, u64)>) {
+    let mut all = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = all.entry(list_key).or_default();
+    if entry.len() < SENT_NOTES_CAP {
+        entry.push((what, range));
+    }
+}
+
+fn remove_sent_notes(list_key: usize) {
+    SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&list_key);
+}
 
 static DRED_ON_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -23297,7 +23334,14 @@ impl HostList {
                 }
             }
             if (cold & COLD_NOTES) != 0 && std::mem::replace(self.has_notes.get_mut(), false) {
-                self.notes.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+                let notes = self.notes.get_mut().unwrap_or_else(|e| e.into_inner());
+                notes.clear();
+                if notes.capacity() > 1024 {
+                    notes.shrink_to(256);
+                }
+                if dred_on() {
+                    remove_sent_notes(self.list.as_raw() as usize);
+                }
             }
             if (cold & COLD_CARD_DECLARED) != 0
                 && std::mem::replace(self.has_card_declared.get_mut(), false)
@@ -23654,12 +23698,14 @@ impl HostList {
             }
             if (cold & COLD_NOTES) != 0 && self.has_notes.load(Ordering::Relaxed) {
                 self.has_notes.store(false, Ordering::Relaxed);
-                self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                notes.clear();
+                if notes.capacity() > 1024 {
+                    notes.shrink_to(256);
+                }
+                drop(notes);
                 if dred_on() {
-                    SENT_NOTES
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(self.list.as_raw() as usize));
+                    remove_sent_notes(self.list.as_raw() as usize);
                 }
             }
             if (cold & COLD_CARD_DECLARED) != 0 && self.has_card_declared.load(Ordering::Relaxed) {
@@ -24701,13 +24747,15 @@ impl HostList {
         if h == 0 {
             return None;
         }
-        let hh = crate::descriptor::heap(h as crate::object::This).host()?;
+        let title_heap = crate::descriptor::heap(h as crate::object::This);
+        let hh = title_heap.host()?;
         let first = hh.dynamic(needed)?;
+        // Store monotonic `Heap::key()` (not raw `This`), matching `descriptor::release_dynamic` (`W8A-14`).
         self.plane_slots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .0
-            .push((h, first, needed));
+            .push((title_heap.key(), first, needed));
         self.has_plane_slots.store(true, Ordering::Relaxed);
         self.mark_cold(COLD_PLANE_SLOTS);
         Some((hh.cpu(first), hh.gpu_handle(first), hh.step()))
@@ -24906,12 +24954,7 @@ impl HostList {
             self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
         };
         if dred_on() {
-            SENT_NOTES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(self.list.as_raw() as usize)
-                .or_default()
-                .push((what.clone(), range));
+            push_sent_note(self.list.as_raw() as usize, what.clone(), range);
         }
         self.notes
             .lock()
@@ -35019,6 +35062,26 @@ mod pending_write_tests {
         }
         SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         assert!(!SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key));
+
+        // Repeated recycle cycles must not leak entries, and a single list is capped at SENT_NOTES_CAP.
+        let key2 = 0xDEAD_BEEF_5678usize;
+        for _ in 0..3 {
+            push_sent_note(key2, "draw: ps_test".to_owned(), None);
+            assert_eq!(SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&key2).map(Vec::len), Some(1));
+            remove_sent_notes(key2);
+            assert!(!SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key2));
+        }
+        {
+            let mut m = SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            m.insert(key2, vec![("x".to_owned(), None); SENT_NOTES_CAP]);
+        }
+        push_sent_note(key2, "overflow".to_owned(), None);
+        assert_eq!(
+            SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).get(&key2).map(Vec::len),
+            Some(SENT_NOTES_CAP)
+        );
+        remove_sent_notes(key2);
+        assert!(!SENT_NOTES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key2));
     }
 
     #[test]
