@@ -7,7 +7,6 @@
 //! transition blinks queued by camera sub-states while already in first-person
 //! view.
 
-use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -35,7 +34,7 @@ const SYNC_ON: u8 = 2;
 
 struct ViewStateRuntime {
     layout: ViewStateLayout,
-    after_stub: usize,
+    pre_toggle_target: usize,
     set_view_mode: usize,
     get_pref_dist: usize,
     apply_dist_mode: usize,
@@ -52,10 +51,6 @@ static APPLIED: AtomicBool = AtomicBool::new(false);
 /// Pending native-prompt toggle for `settings::menu` (`SYNC_NONE`, `SYNC_OFF`, `SYNC_ON`).
 static NATIVE_SYNC: AtomicU8 = AtomicU8::new(SYNC_NONE);
 static VS_RT: OnceLock<ViewStateRuntime> = OnceLock::new();
-
-thread_local! {
-    static VS_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
-}
 
 /// Sets the first-person view switch (`crate::settings`).
 pub fn set(on: bool) {
@@ -302,38 +297,30 @@ unsafe fn step_view_state(vs: *mut u8, layout: &ViewStateLayout, ops: &ViewState
     }
 }
 
-unsafe extern "C" fn view_state_pre_toggle_entered(regs: *mut Regs) {
-    // SAFETY: `callhook` saved volatile registers; `rcx` is `view_state *this`.
-    let regs = unsafe { &mut *regs };
+/// Direct Win64 call-site wrapper for `view_state_pre_toggle_call`
+/// (`0x1442242BA -> 0x1420B9640`): verified 2-GPR ABI `(rcx = view_state *, rdx = ped *)`
+/// with no `r8`/`r9`/`xmm0..xmm5`/stack args; keeps balanced `CALL`/`RET` (zero RSB poisoning).
+unsafe extern "win64" fn view_state_pre_toggle_wrapper(vs: u64, arg2: u64) -> u64 {
     let Some(rt) = VS_RT.get() else {
-        return;
-    };
-    if !ptr_ok(regs.rcx) {
-        return;
-    }
-    VS_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx)));
-    regs.ret = rt.after_stub as u64;
-}
-
-unsafe extern "C" fn view_state_pre_toggle_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, vs)) = VS_CALLS.with(|c| c.borrow_mut().pop()) else {
         std::process::abort();
     };
-    // SAFETY: `after_stub` stack return slot.
-    unsafe { *slot = ret };
-    let Some(rt) = VS_RT.get() else {
-        return;
-    };
-    const OPS: ViewStateOps = ViewStateOps {
-        set_view_mode: title_set_view_mode,
-        get_pref_dist: title_get_pref_dist,
-        apply_dist_mode: title_apply_dist_mode,
-        update_presets: title_update_presets,
-        is_gameplay_dominant: title_is_gameplay_dominant,
-        native_fp_pressed: title_native_fp_pressed,
-    };
-    // SAFETY: `vs` is the live view-state object on the update thread.
-    unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS) };
+    // SAFETY: verified target `title+0x20B9640` with matching 2-GPR Win64 ABI.
+    let orig: unsafe extern "win64" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(rt.pre_toggle_target) };
+    let ret = unsafe { orig(vs, arg2) };
+    if ptr_ok(vs) {
+        const OPS: ViewStateOps = ViewStateOps {
+            set_view_mode: title_set_view_mode,
+            get_pref_dist: title_get_pref_dist,
+            apply_dist_mode: title_apply_dist_mode,
+            update_presets: title_update_presets,
+            is_gameplay_dominant: title_is_gameplay_dominant,
+            native_fp_pressed: title_native_fp_pressed,
+        };
+        // SAFETY: `vs` is the live view-state object on the update thread.
+        unsafe { step_view_state(vs as *mut u8, &rt.layout, &OPS) };
+    }
+    ret
 }
 
 fn should_inject_native_fp_prompt(mgr: u64, existing_hash: u32, ctx: u64) -> bool {
@@ -367,19 +354,21 @@ unsafe extern "C" fn register_prompt_entered(regs: *mut Regs) {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
-    let after_stub = match callhook::after_stub(view_state_pre_toggle_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "first-person: failed to allocate view_state return stub; the first-person option does nothing"
-            );
-            return;
-        }
+    let site = base + p.view_state_pre_toggle_call;
+    let target = base + p.view_state_pre_toggle_target;
+    let Ok(rel) = i32::try_from(target as i64 - (site + 5) as i64) else {
+        tracing::warn!(
+            rva = format_args!("{:#x}", p.view_state_pre_toggle_call),
+            "first-person: view_state pre-toggle target out of rel32 range; the first-person option does nothing"
+        );
+        return;
     };
+    let mut old_call = [0xE8u8; 5];
+    old_call[1..].copy_from_slice(&rel.to_le_bytes());
+
     let _ = VS_RT.set(ViewStateRuntime {
         layout: p.view_state_layout,
-        after_stub,
+        pre_toggle_target: target,
         set_view_mode: base + p.set_view_mode,
         get_pref_dist: base + p.get_pref_dist,
         apply_dist_mode: base + p.apply_dist_mode,
@@ -391,11 +380,12 @@ pub unsafe fn install_view_state(base: usize, p: &FirstPersonHooks) {
         gameplay_director: base + p.gameplay_director,
     });
 
-    let site = base + p.view_state_pre_toggle_call;
-    let target = base + p.view_state_pre_toggle_target;
     // Install the primary `view_state::Update` hook first; leave the rest untouched if it fails.
-    // SAFETY: caller guarantees mapped image before title threads start; `redirect_call` verifies call target.
-    match unsafe { callhook::redirect_call(site, target, view_state_pre_toggle_entered) } {
+    // SAFETY: caller guarantees mapped image before title threads start; `call_site` verifies
+    // the exact 5-byte `call target` encoding before patching.
+    match unsafe {
+        larp_loader::call_site(site, &old_call, view_state_pre_toggle_wrapper as *const () as usize)
+    } {
         Ok(()) => tracing::debug!(
             rva = format_args!("{:#x}", p.view_state_pre_toggle_call),
             "hook: first-person view_state pre-toggle installed"
