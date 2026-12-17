@@ -9,7 +9,7 @@
 //!
 //! On by default; `LARP_RESIDENCY_PRIORITY=0` (or off/false/no) disables it.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, HANDLE};
@@ -197,18 +197,102 @@ struct PagingFence {
     value: u64,
 }
 
+const WAITED_INLINE: usize = 8;
+
+/// Inline set of command-queue raw pointers that already waited on a pending
+/// paging fence (avoids per-texture `Vec` heap allocation for the 2-5 host queues).
+#[derive(Default)]
+struct WaitedQueues {
+    inline: [usize; WAITED_INLINE],
+    len: u8,
+    overflow: Vec<usize>,
+}
+
+impl WaitedQueues {
+    #[inline]
+    fn contains(&self, key: usize) -> bool {
+        self.inline[..self.len as usize].contains(&key) || self.overflow.contains(&key)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: usize) {
+        if self.contains(key) {
+            return;
+        }
+        let n = self.len as usize;
+        if n < WAITED_INLINE {
+            self.inline[n] = key;
+            self.len += 1;
+        } else {
+            self.overflow.push(key);
+        }
+    }
+}
+
+/// Lock-free per-queue high-watermark cache of the latest `ASYNC_STATE` generation
+/// waited on by each long-lived host queue. Slots are assigned once under
+/// `ASYNC_PAGING` (never reassigned to another pointer), so readers are wait-free.
+struct QueueGateCache {
+    keys: [AtomicUsize; WAITED_INLINE],
+    gens: [AtomicU64; WAITED_INLINE],
+}
+
+impl QueueGateCache {
+    const fn new() -> Self {
+        Self {
+            keys: [const { AtomicUsize::new(0) }; WAITED_INLINE],
+            gens: [const { AtomicU64::new(0) }; WAITED_INLINE],
+        }
+    }
+
+    #[inline]
+    fn is_gated(&self, key: usize, epoch: u64) -> bool {
+        for i in 0..WAITED_INLINE {
+            let k = self.keys[i].load(Ordering::Acquire);
+            if k == 0 {
+                return false;
+            }
+            if k == key {
+                return self.gens[i].load(Ordering::Acquire) >= epoch;
+            }
+        }
+        false
+    }
+
+    /// Must be called while holding `ASYNC_PAGING`.
+    #[inline]
+    fn mark_locked(&self, key: usize, epoch: u64) {
+        if key == 0 {
+            return;
+        }
+        for i in 0..WAITED_INLINE {
+            let k = self.keys[i].load(Ordering::Relaxed);
+            if k == key {
+                self.gens[i].store(epoch, Ordering::Release);
+                return;
+            }
+            if k == 0 {
+                self.gens[i].store(epoch, Ordering::Relaxed);
+                self.keys[i].store(key, Ordering::Release);
+                return;
+            }
+        }
+    }
+}
+
 /// Retains the COM resource until its paging fence signals so concurrent
 /// title-side destruction cannot race with an in-flight `EnqueueMakeResident`.
 struct PendingTexture {
     resource: ID3D12Resource,
     fence: ID3D12Fence,
     value: u64,
-    waited: Vec<usize>,
+    waited: WaitedQueues,
 }
 
 struct AsyncPaging {
     free: Vec<PagingFence>,
     pending: Vec<PendingTexture>,
+    epoch: u64,
 }
 
 // SAFETY: D3D12 resources and fences are free-threaded.
@@ -221,9 +305,14 @@ unsafe impl Send for AsyncDevice {}
 unsafe impl Sync for AsyncDevice {}
 
 static ASYNC_DEVICE: OnceLock<AsyncDevice> = OnceLock::new();
-static ASYNC_PAGING: Mutex<AsyncPaging> = Mutex::new(AsyncPaging { free: Vec::new(), pending: Vec::new() });
-/// Length of `AsyncPaging::pending`: 0 lets [`gate_queue`] return without locking.
-static ASYNC_PENDING: AtomicU64 = AtomicU64::new(0);
+static ASYNC_PAGING: Mutex<AsyncPaging> = Mutex::new(AsyncPaging { free: Vec::new(), pending: Vec::new(), epoch: 0 });
+/// `0` when `AsyncPaging::pending` is empty; otherwise the nonzero monotonic
+/// generation of the most recently pushed pending texture. Lets [`gate_queue`]
+/// return without locking when idle or when the queue already waited on `gen`.
+static ASYNC_STATE: AtomicU64 = AtomicU64::new(0);
+static WAITED_QUEUES: QueueGateCache = QueueGateCache::new();
+/// Periodic non-blocking prune cadence when a single queue keeps hitting `WAITED_QUEUES`.
+static PRUNE_SKIP: AtomicU64 = AtomicU64::new(0);
 /// `[enqueued, refused, cpu_waits, queue_waits]`.
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -362,13 +451,25 @@ pub(crate) fn enqueue_texture(device: &ID3D12Device, resource: &ID3D12Resource) 
         return false;
     }
     f.value = value;
+    // If WDDM already completed residency synchronously, recycle the fence without
+    // bumping `ASYNC_STATE`, retaining a COM ref, or waking `gate_queue`.
+    // SAFETY: plain fence completion query (`u64::MAX` once the device is removed).
+    let completed = unsafe { f.fence.GetCompletedValue() };
+    if completed >= value {
+        if can_recycle_fence(completed, value) {
+            p.free.push(f);
+        }
+        ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    p.epoch = p.epoch.wrapping_add(1).max(1);
     p.pending.push(PendingTexture {
         resource: resource.clone(),
         fence: f.fence,
         value,
-        waited: Vec::new(),
+        waited: WaitedQueues::default(),
     });
-    ASYNC_PENDING.store(p.pending.len() as u64, Ordering::Release);
+    ASYNC_STATE.store(p.epoch, Ordering::Release);
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -388,35 +489,54 @@ fn prune_async(p: &mut AsyncPaging, retired: &mut Vec<ID3D12Resource>) {
             i += 1;
         }
     }
-    ASYNC_PENDING.store(p.pending.len() as u64, Ordering::Release);
+    if p.pending.is_empty() {
+        ASYNC_STATE.store(0, Ordering::Release);
+    }
 }
 
 /// Inserts a GPU `queue.Wait` for every still-pending async texture residency
-/// that `queue` has not already waited on. Single `Acquire` load when idle.
+/// that `queue` has not already waited on. Single `Acquire` load when idle, and
+/// skips locking while `queue` has already waited on the current generation.
 #[inline]
 pub(crate) fn gate_queue(queue: &ID3D12CommandQueue) {
-    if ASYNC_PENDING.load(Ordering::Acquire) == 0 {
+    let epoch = ASYNC_STATE.load(Ordering::Acquire);
+    if epoch == 0 {
         return;
     }
-    gate_queue_slow(queue);
+    gate_queue_slow(queue, epoch);
 }
 
 #[cold]
-fn gate_queue_slow(queue: &ID3D12CommandQueue) {
+fn gate_queue_slow(queue: &ID3D12CommandQueue, seen_gen: u64) {
+    let key = queue.as_raw() as usize;
+    if WAITED_QUEUES.is_gated(key, seen_gen) {
+        // Still try-prune periodically so a completed resource is never pinned
+        // indefinitely if only one queue remains active.
+        if (PRUNE_SKIP.fetch_add(1, Ordering::Relaxed) & 63) == 0 {
+            let mut retired = Vec::new();
+            if let Ok(mut p) = ASYNC_PAGING.try_lock()
+                && !p.pending.is_empty()
+            {
+                prune_async(&mut p, &mut retired);
+            }
+            drop(retired);
+        }
+        return;
+    }
     let mut retired = Vec::new();
     let mut fallback = Vec::new();
-    let key = queue.as_raw() as usize;
     {
         let mut p = async_paging();
         prune_async(&mut p, &mut retired);
+        let cur_epoch = p.epoch;
         for e in &mut p.pending {
-            if e.waited.contains(&key) {
+            if e.waited.contains(key) {
                 continue;
             }
             // SAFETY: live command queue and paging fence on the same device.
             match unsafe { queue.Wait(&e.fence, e.value) } {
                 Ok(()) => {
-                    e.waited.push(key);
+                    e.waited.insert(key);
                     ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
                 }
                 Err(err) => {
@@ -431,6 +551,9 @@ fn gate_queue_slow(queue: &ID3D12CommandQueue) {
                     }
                 }
             }
+        }
+        if !p.pending.is_empty() && fallback.is_empty() && cur_epoch != 0 {
+            WAITED_QUEUES.mark_locked(key, cur_epoch);
         }
     }
     for (fence, value) in fallback {
@@ -641,5 +764,35 @@ mod tests {
         assert!(super::can_recycle_fence(2, 1));
         assert!(!super::can_recycle_fence(0, 1));
         assert!(!super::can_recycle_fence(u64::MAX, 1));
+    }
+
+    #[test]
+    fn waited_queues_inline_overflow_and_gate_cache_generations() {
+        let mut w = super::WaitedQueues::default();
+        for i in 1..=10usize {
+            w.insert(i * 0x100);
+            w.insert(i * 0x100); // duplicate ignored
+        }
+        assert_eq!(w.len as usize, super::WAITED_INLINE);
+        assert_eq!(w.overflow.len(), 2);
+        for i in 1..=10usize {
+            assert!(w.contains(i * 0x100));
+        }
+        assert!(!w.contains(0x9999));
+
+        let cache = super::QueueGateCache::new();
+        assert!(!cache.is_gated(0x1000, 1));
+        cache.mark_locked(0x1000, 1);
+        assert!(cache.is_gated(0x1000, 1));
+        assert!(!cache.is_gated(0x1000, 2));
+        assert!(!cache.is_gated(0x2000, 1));
+        cache.mark_locked(0x1000, 3);
+        assert!(cache.is_gated(0x1000, 2));
+        assert!(cache.is_gated(0x1000, 3));
+        // Beyond inline capacity stays conservatively `false`.
+        for i in 1..=super::WAITED_INLINE {
+            cache.mark_locked(0x10000 + i * 0x10, 5);
+        }
+        assert!(!cache.is_gated(0x99990, 1));
     }
 }

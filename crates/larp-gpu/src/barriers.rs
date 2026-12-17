@@ -2883,9 +2883,6 @@ pub(crate) struct Read {
     copy_zero_copies: Vec<usize>,
     /// Original index into `aliased_copies` matching each entry in `copy_zero_there`.
     copy_zero_picked: Vec<usize>,
-    /// Reusable scratch spans/runs for non-overlapping parallel clear batching (W10B-3).
-    clear_spans: Vec<discard_zero::Span>,
-    clear_runs: Vec<std::ops::Range<usize>>,
     /// Reusable per-resource multiplicity table for O(N) `copied_batch_into` (`res -> (last_idx, state)`).
     copy_zero_seen: crate::host::FastMap<usize, (usize, u8)>,
     /// Prior in-list tracked layouts for `aliased_clears` (`W9A+-2` S3 Blackwell L2 flush).
@@ -3379,9 +3376,13 @@ impl Read {
         self.buffer_copies.clear();
         self.twins.clear();
         self.aliased_clears.clear();
-        self.aliased_clear_poison.clear();
+        if !self.aliased_clear_poison.is_empty() {
+            self.aliased_clear_poison.clear();
+        }
         self.aliased_copies.clear();
-        self.aliased_copy_poison.clear();
+        if !self.aliased_copy_poison.is_empty() {
+            self.aliased_copy_poison.clear();
+        }
         self.twin_aliases.clear();
         self.twin_uavs.clear();
         self.forget.clear();
@@ -3452,8 +3453,9 @@ impl Read {
         let host_tex = &self.copies[at];
         let mut is_aliased_clear = false;
         let mut is_aliased_copy = false;
+        let discard_active = discard_zero::active();
         let classify = |host_tex: &crate::resource::HostTexture, sub: [u32; 6], by_copy: bool| {
-            if !discard_zero::active() {
+            if !discard_active {
                 return discard_zero::Act::Zero;
             }
             discard_zero::classify_and_record(host_tex, sub, r.layout[1], !host_tex.clear_color_is_zero(), by_copy)
@@ -3467,7 +3469,9 @@ impl Read {
                 if act != discard_zero::Act::Skip {
                     is_aliased_clear = true;
                     self.aliased_clears.push((tex_idx, at, r.sub));
-                    self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                    if discard_active {
+                        self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                    }
                 }
             }
         } else if r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] != LAYOUT_UNDEFINED {
@@ -3499,7 +3503,9 @@ impl Read {
                         if act != discard_zero::Act::Skip {
                             is_aliased_clear = true;
                             self.aliased_clears.push((tex_idx, at, r.sub));
-                            self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                            if discard_active {
+                                self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                            }
                         }
                     }
                     Taken::Copied => {
@@ -3507,7 +3513,9 @@ impl Read {
                         if act != discard_zero::Act::Skip {
                             is_aliased_copy = true;
                             self.aliased_copies.push((tex_idx, at));
-                            self.aliased_copy_poison.push(act == discard_zero::Act::Poison);
+                            if discard_active {
+                                self.aliased_copy_poison.push(act == discard_zero::Act::Poison);
+                            }
                         }
                     }
                     _ => {}
@@ -3522,7 +3530,9 @@ impl Read {
             if act != discard_zero::Act::Skip {
                 is_aliased_clear = true;
                 self.aliased_clears.push((tex_idx, at, r.sub));
-                self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                if discard_active {
+                    self.aliased_clear_poison.push(act == discard_zero::Act::Poison);
+                }
             }
         }
         host_tex.clear_known_zero_at_birth();
@@ -4908,7 +4918,7 @@ const FLUSH_FOR_RT_CLEAR: Global = Global {
 };
 
 fn ensure_rt_clear_flush(kept: &mut Vec<Global>) {
-    if !kept.iter().any(|&g| g == FULL || g == FLUSH_FOR_RT_CLEAR) {
+    if !kept.iter().any(|&g| global_subsumed_by(FLUSH_FOR_RT_CLEAR, g)) {
         kept.push(FLUSH_FOR_RT_CLEAR);
     }
 }
@@ -4951,8 +4961,28 @@ fn parse_s3_fast_clear(raw: Option<&str>) -> bool {
     )
 }
 
-/// Runtime toggle for Blackwell GB202 S3 ROP fast-clear + L2 flush (`LARP_S3_FAST_CLEAR`,
-/// default ON; `0`/`off`/`false`/`no` disables).
+#[inline]
+fn is_blackwell_gpu(vendor: u32, device: u32) -> bool {
+    vendor == crate::vendor::NVIDIA
+        && crate::vendor::classify_nvidia_device(device) == crate::vendor::NvidiaArch::Blackwell
+}
+
+/// Decides whether the Blackwell GB202 companion ROP L2 flush (`FLUSH_FOR_RT_CLEAR`)
+/// is active (`V4-B4`): default (`None` / `"auto"`) enables it only on NVIDIA
+/// Blackwell (`GB20x`), while explicit `1`/`on`/`true`/`yes`/`force` forces it on
+/// any GPU (e.g. spoofed-vendor Wine) and `0`/`off`/`false`/`no` disables it.
+fn s3_l2_flush_for_arch(raw: Option<&str>, is_blackwell: bool) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes" | "force") => true,
+        _ => is_blackwell,
+    }
+}
+
+/// Runtime toggle for S3 ROP fast-clear (`ALLOW_RENDER_TARGET` promotion and
+/// `KnownZero` birth elision, default ON on all GPUs; `0`/`off`/`false`/`no`
+/// disables). The companion Blackwell GB202 L2 flush (`FLUSH_FOR_RT_CLEAR`) is
+/// gated separately by [`s3_l2_flush_enabled`].
 pub(crate) fn s3_fast_clear_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -4960,6 +4990,47 @@ pub(crate) fn s3_fast_clear_enabled() -> bool {
         tracing::info!(enabled, "barriers: S3 ROP fast-clear + Blackwell L2 flush (LARP_S3_FAST_CLEAR)");
         enabled
     })
+}
+
+/// Whether the Blackwell GB202 companion ROP L2 flush (`FLUSH_FOR_RT_CLEAR` and
+/// `prior_in_list_states` lookup) runs on `LAYOUT_UNDEFINED` discard clears (`V4-B4`).
+/// Defaults to `true` only on NVIDIA Blackwell (`GB20x`); explicit
+/// `LARP_S3_FAST_CLEAR=1` overrides on non-Blackwell GPUs.
+#[inline]
+fn s3_l2_flush_enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
+    match STATE.load(Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> (bool, bool, bool, bool) {
+        let raw = std::env::var("LARP_S3_FAST_CLEAR").ok();
+        let vendor = crate::vendor::vendor();
+        let blackwell = is_blackwell_gpu(vendor, crate::vendor::device());
+        let enabled = s3_l2_flush_for_arch(raw.as_deref(), blackwell);
+        let explicit = raw
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("auto"));
+        (enabled, blackwell, explicit, vendor != 0 || explicit)
+    }
+    let (enabled, blackwell, explicit, ready) = init();
+    if ready
+        && STATE
+            .compare_exchange(0, if enabled { 2 } else { 1 }, Relaxed, Relaxed)
+            .is_ok()
+    {
+        tracing::info!(
+            enabled,
+            blackwell,
+            explicit,
+            "barriers: S3 Blackwell GB202 L2 flush scope (LARP_S3_FAST_CLEAR)"
+        );
+    }
+    enabled
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
@@ -5016,7 +5087,10 @@ fn prepare_aliased_zeros(read: &mut Read, do_clears: bool, do_copies: bool, s3_e
                 .iter()
                 .find(|&&(ti, _)| ti == tex_idx)
                 .map_or(PriorInList::Untouched, |&(_, p)| p);
-            let s3_entry = s3_enabled && t.sync[0] != SYNC_SPLIT && t.sync[1] != SYNC_SPLIT;
+            let s3_entry = s3_enabled
+                && t.layout[0] == LAYOUT_UNDEFINED
+                && t.sync[0] != SYNC_SPLIT
+                && t.sync[1] != SYNC_SPLIT;
             if t.layout[1] == LAYOUT_RENDER_TARGET {
                 if s3_entry
                     && let PriorInList::Uniform(prior_layout, prior_sync_after) = prior
@@ -5160,35 +5234,18 @@ fn apply_side_effects_after(
         list.invalidate_twin_contents();
     }
     if do_clears {
-        let n = read.aliased_clears.len();
-        if n == 1 {
-            let &(_, at, sub) = &read.aliased_clears[0];
-            let poison = read.aliased_clear_poison.first().copied().unwrap_or(false);
+        // Issue all aliased RT / promoted-UAV discard clears in a single parallel
+        // batch (pre-`3608656` behavior). Without exact per-resource
+        // `(heap, offset, size)` placement spans from `poolheap.rs`, splitting via
+        // slab-wide `discard_zero::pooled_span` (`(heap, 0, u64::MAX)`) falsely
+        // collides disjoint textures sharing a 128 MiB slab and injects spurious
+        // global `SYNC_RENDER_TARGET -> SYNC_RENDER_TARGET` barriers
+        // (`fe__pixel_shader_barriers` 34 -> 317, `list start` +0.248 ms/f in
+        // 3.6.0 `ngfx` / Auto F11) plus per-clear `poolheap::heap_of` COM calls.
+        let has_poison = !read.aliased_clear_poison.is_empty();
+        for (idx, &(_, at, sub)) in read.aliased_clears.iter().enumerate() {
+            let poison = has_poison && read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
             clear_aliased_rt(list, &read.copies[at], sub, poison);
-        } else {
-            const BETWEEN_CLEARS: Global = Global {
-                sync: [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET],
-                access: [ACCESS_RENDER_TARGET, ACCESS_RENDER_TARGET],
-            };
-            read.clear_spans.clear();
-            read.clear_spans.extend(
-                read.aliased_clears
-                    .iter()
-                    .map(|&(_, at, sub)| discard_zero::resource_span(&read.copies[at], sub)),
-            );
-            let spans = &read.clear_spans;
-            discard_zero::runs_apart_into(n, |j, k| discard_zero::meet(spans[j], spans[k]), &mut read.clear_runs);
-            discard_zero::note_batch(n, read.clear_runs.len());
-            for (k, run) in read.clear_runs.iter().enumerate() {
-                if k > 0 {
-                    record(&list.list7, &[BETWEEN_CLEARS], &[], &[]);
-                }
-                for idx in run.clone() {
-                    let &(_, at, sub) = &read.aliased_clears[idx];
-                    let poison = read.aliased_clear_poison.get(idx).copied().unwrap_or(false);
-                    clear_aliased_rt(list, &read.copies[at], sub, poison);
-                }
-            }
         }
         if !read.post_clear_barriers.is_empty() {
             record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.post_clear_barriers);
@@ -5197,53 +5254,19 @@ fn apply_side_effects_after(
     if !read.copy_zero_there.is_empty()
         && let Some(zeros) = zero_texels()
     {
-        let n = read.copy_zero_there.len();
-        let src_for = |idx: usize| -> &ID3D12Resource {
-            let poison = read
-                .copy_zero_picked
-                .get(idx)
-                .and_then(|&p| read.aliased_copy_poison.get(p).copied())
-                .unwrap_or(false);
-            if poison { poison_texels().unwrap_or(zeros) } else { zeros }
-        };
-        if n == 1 {
-            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
-            copy_zeros(&list.list7, &read.copies[read.copy_zero_copies[0]], read.copy_zero_there[0].sub, src_for(0));
-            record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
-        } else {
-            read.clear_spans.clear();
-            read.clear_spans.extend(
-                read.copy_zero_there
-                    .iter()
-                    .zip(&read.copy_zero_copies)
-                    .map(|(t, &at)| discard_zero::resource_span(&read.copies[at], t.sub)),
-            );
-            let spans = &read.clear_spans;
-            discard_zero::runs_apart_into(n, |j, k| discard_zero::meet(spans[j], spans[k]), &mut read.clear_runs);
-            discard_zero::note_batch(n, read.clear_runs.len());
-            if read.clear_runs.len() == 1 {
-                record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
-                for (idx, (t, &at)) in read.copy_zero_there.iter().zip(&read.copy_zero_copies).enumerate() {
-                    copy_zeros(&list.list7, &read.copies[at], t.sub, src_for(idx));
-                }
-                record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
-            } else {
-                const BETWEEN_COPIES: Global = Global {
-                    sync: [SYNC_COPY, SYNC_COPY],
-                    access: [ACCESS_COPY_DEST, ACCESS_COPY_DEST],
-                };
-                for (k, run) in read.clear_runs.iter().enumerate() {
-                    let g: &[Global] = if k > 0 { &[BETWEEN_COPIES] } else { &[] };
-                    record(&list.list7, g, &[], &read.copy_zero_there[run.clone()]);
-                    for idx in run.clone() {
-                        let t = &read.copy_zero_there[idx];
-                        let at = read.copy_zero_copies[idx];
-                        copy_zeros(&list.list7, &read.copies[at], t.sub, src_for(idx));
-                    }
-                    record(&list.list7, &[], &[], &read.copy_zero_back[run.clone()]);
-                }
-            }
+        let has_poison = !read.aliased_copy_poison.is_empty();
+        record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_there);
+        for (idx, (t, &at)) in read.copy_zero_there.iter().zip(&read.copy_zero_copies).enumerate() {
+            let poison = has_poison
+                && read
+                    .copy_zero_picked
+                    .get(idx)
+                    .and_then(|&p| read.aliased_copy_poison.get(p).copied())
+                    .unwrap_or(false);
+            let src = if poison { poison_texels().unwrap_or(zeros) } else { zeros };
+            copy_zeros(&list.list7, &read.copies[at], t.sub, src);
         }
+        record_in_place(&list.list7, is_compute, &mut Vec::new(), &mut Vec::new(), &mut read.copy_zero_back);
     }
     if !read.twin_aliases.is_empty() {
         list.twin_aliases(&read.twin_aliases);
@@ -5365,8 +5388,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         let do_clears = !read.aliased_clears.is_empty() && !is_compute;
         let do_copies = !read.aliased_copies.is_empty() && !is_compute;
         let do_zeros = do_clears || do_copies;
-        let s3_enabled = s3_fast_clear_enabled();
-        if do_clears && s3_enabled {
+        let s3_l2_flush = do_clears && s3_l2_flush_enabled();
+        if s3_l2_flush {
             list.prior_in_list_states(&read.copies, &read.textures, &read.aliased_clears, &mut read.prior_in_list);
         } else if !read.prior_in_list.is_empty() {
             read.prior_in_list.clear();
@@ -5402,7 +5425,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.copy_zero_picked.clear();
         }
         if do_zeros {
-            prepare_aliased_zeros(read, do_clears, do_copies, s3_enabled);
+            prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
             if !read.widened_sync.is_empty() {
                 list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
             }
@@ -8384,6 +8407,70 @@ mod scoped_copy_tests {
         assert_eq!(read2.textures[0].sync, [SYNC_ALL, SYNC_RENDER_TARGET]);
         assert_eq!(read2.textures[0].access, [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET]);
         assert_eq!(read2.kept, vec![FLUSH_FOR_RT_CLEAR]);
+
+        // V4-B4: `s3_l2_flush_for_arch` defaults on only for Blackwell; explicit 1/0 override.
+        assert!(!s3_l2_flush_for_arch(None, false));
+        assert!(s3_l2_flush_for_arch(None, true));
+        assert!(!s3_l2_flush_for_arch(Some("auto"), false));
+        assert!(s3_l2_flush_for_arch(Some("auto"), true));
+        assert!(s3_l2_flush_for_arch(Some("1"), false));
+        assert!(s3_l2_flush_for_arch(Some("force"), false));
+        assert!(!s3_l2_flush_for_arch(Some("0"), true));
+        assert!(!s3_l2_flush_for_arch(Some("off"), true));
+        assert!(is_blackwell_gpu(crate::vendor::NVIDIA, 0x2B85));
+        assert!(!is_blackwell_gpu(crate::vendor::NVIDIA, 0x2208)); // RTX 3080 Ti (Ampere)
+        assert!(!is_blackwell_gpu(crate::vendor::NVIDIA, 0x2684)); // RTX 4090 (Ada)
+        assert!(!is_blackwell_gpu(crate::vendor::AMD, 0x2B85));
+
+        // Non-Blackwell (`s3_l2_flush = false`): no global `FLUSH_FOR_RT_CLEAR`, keeps
+        // scoped `SyncBefore`, and only widens `SYNC_NONE` on the texture barrier itself.
+        let mut read3 = Read::default();
+        read3.textures.push(Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: 0x4000 as *mut std::ffi::c_void,
+            sub: WHOLE,
+            flags: 1,
+        });
+        read3.textures.push(Texture {
+            sync: [SYNC_NONE, SYNC_RENDER_TARGET],
+            access: [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+            resource: 0x5000 as *mut std::ffi::c_void,
+            sub: WHOLE,
+            flags: 1,
+        });
+        read3.aliased_clears.push((0, 0, WHOLE));
+        read3.aliased_clears.push((1, 1, WHOLE));
+        prepare_aliased_zeros(&mut read3, true, false, false);
+        assert!(read3.kept.is_empty());
+        assert_eq!(read3.textures[0].sync[0], SYNC_COMPUTE_SHADING);
+        assert_eq!(read3.textures[1].sync[0], SYNC_ALL);
+
+        // Even with `s3_l2_flush = true`, an explicit non-`UNDEFINED` DISCARD layout does
+        // not emit a blanket `FLUSH_FOR_RT_CLEAR` or drop its prior `AccessBefore`.
+        let mut read4 = Read::default();
+        read4.textures.push(Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_RENDER_TARGET],
+            access: [ACCESS_RENDER_TARGET, ACCESS_RENDER_TARGET],
+            layout: [LAYOUT_RENDER_TARGET, LAYOUT_RENDER_TARGET],
+            resource: 0x6000 as *mut std::ffi::c_void,
+            sub: WHOLE,
+            flags: 1,
+        });
+        read4.aliased_clears.push((0, 0, WHOLE));
+        prepare_aliased_zeros(&mut read4, true, false, true);
+        assert!(read4.kept.is_empty());
+        assert_eq!(read4.textures[0].access[0], ACCESS_RENDER_TARGET);
+
+        // `ensure_rt_clear_flush` skips pushing when a subsuming barrier (`SYNC_DRAW`) exists.
+        let mut kept = vec![Global {
+            sync: [SYNC_ALL, SYNC_DRAW],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        }];
+        ensure_rt_clear_flush(&mut kept);
+        assert_eq!(kept.len(), 1);
     }
 
     #[test]

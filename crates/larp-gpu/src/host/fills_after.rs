@@ -23,7 +23,7 @@
 //! submission's earlier lists, guarded by Enhanced Buffer Barriers
 //! `barriers::card_copy_buffers_before_on`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,97 +62,107 @@ pub(crate) fn over_takes_on() -> bool {
 /// Diagnostic counters: `[lists_runs, card_own_runs, takes_runs, left_own, left_unbacked]`.
 static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// Coalesced set of non-overlapping half-open title address ranges `[from, to)`.
+/// Coalesced set of non-overlapping half-open title address ranges `[from, to)`,
+/// stored as a sorted flat slice-backed `Vec` so `clear()` preserves capacity and
+/// `add()` performs zero B-tree node or scratch-`Vec` heap allocations (`V4-A3`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Spans(BTreeMap<u64, u64>);
+pub(crate) struct Spans(Vec<(u64, u64)>);
 
 impl Spans {
     /// Adds `[from, to)` and coalesces any touching or overlapping intervals.
-    pub(crate) fn add(&mut self, mut from: u64, mut to: u64) {
+    pub(crate) fn add(&mut self, from: u64, to: u64) {
         if from >= to {
             return;
         }
-        if let Some((&prev_from, &prev_to)) = self.0.range(..=from).next_back()
-            && prev_to >= from
-        {
-            from = prev_from;
-            to = to.max(prev_to);
+        if let Some(last) = self.0.last_mut() {
+            if from > last.1 {
+                self.0.push((from, to));
+                return;
+            }
+            if from >= last.0 {
+                if to > last.1 {
+                    last.1 = to;
+                }
+                return;
+            }
         }
-        let mut remove = Vec::new();
-        for (&start, &end) in self.0.range(from..=to) {
-            to = to.max(end);
-            remove.push(start);
+        let lo = self.0.partition_point(|&(_, end)| end < from);
+        let hi = lo + self.0[lo..].partition_point(|&(start, _)| start <= to);
+        if lo == hi {
+            self.0.insert(lo, (from, to));
+        } else {
+            let merged_from = from.min(self.0[lo].0);
+            let merged_to = to.max(self.0[hi - 1].1);
+            self.0[lo] = (merged_from, merged_to);
+            if hi > lo + 1 {
+                self.0.drain(lo + 1..hi);
+            }
         }
-        for start in remove {
-            self.0.remove(&start);
-        }
-        self.0.insert(from, to);
     }
 
     /// Merges every range of `other` into `self`.
     pub(crate) fn join(&mut self, other: &Self) {
-        for (&from, &to) in &other.0 {
+        if other.0.is_empty() {
+            return;
+        }
+        if self.0.is_empty() {
+            self.0.extend_from_slice(&other.0);
+            return;
+        }
+        for &(from, to) in &other.0 {
             self.add(from, to);
         }
     }
 
     /// Whether any range in `self` overlaps `[from, to)`.
+    #[inline]
     pub(crate) fn meets(&self, from: u64, to: u64) -> bool {
-        if from >= to || self.0.is_empty() {
-            return false;
-        }
-        if let Some((_, &prev_to)) = self.0.range(..=from).next_back()
-            && prev_to > from
-        {
-            return true;
-        }
-        self.0.range(from..to).next().is_some()
+        meets_sorted(&self.0, from, to)
     }
 
     /// Ranges in `self` intersecting `[from, to)`, clipped to `[from, to)`.
+    #[allow(dead_code)]
     pub(crate) fn within(&self, from: u64, to: u64) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
         if from >= to || self.0.is_empty() {
-            return out;
+            return Vec::new();
         }
-        if let Some((&prev_from, &prev_to)) = self.0.range(..=from).next_back()
-            && prev_to > from
-        {
-            out.push((prev_from.max(from), prev_to.min(to)));
-        }
-        for (&start, &end) in self.0.range(from..to) {
-            if out.last().is_some_and(|&(_, last_end)| start < last_end) {
-                continue;
-            }
-            out.push((start.max(from), end.min(to)));
-        }
-        out
+        within_sorted(&self.0, from, to).collect()
     }
 
-    /// Gaps in `[from, to)` not covered by any range in `self`.
-    pub(crate) fn missing(&self, from: u64, to: u64) -> Vec<(u64, u64)> {
-        let mut out = Vec::new();
+    /// Invokes `f(a, b)` for each gap in `[from, to)` not covered by `self`,
+    /// without allocating.
+    #[inline]
+    fn for_each_missing(&self, from: u64, to: u64, mut f: impl FnMut(u64, u64)) {
         if from >= to {
-            return out;
+            return;
         }
         let mut cursor = from;
-        for (a, b) in self.within(from, to) {
+        for (a, b) in within_sorted(&self.0, from, to) {
             if a > cursor {
-                out.push((cursor, a));
+                f(cursor, a);
             }
             cursor = cursor.max(b);
         }
         if cursor < to {
-            out.push((cursor, to));
+            f(cursor, to);
         }
+    }
+
+    /// Gaps in `[from, to)` not covered by any range in `self`.
+    #[allow(dead_code)]
+    pub(crate) fn missing(&self, from: u64, to: u64) -> Vec<(u64, u64)> {
+        let mut out = Vec::new();
+        self.for_each_missing(from, to, |a, b| out.push((a, b)));
         out
     }
 
+    #[inline]
     #[allow(dead_code)]
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    #[inline]
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
@@ -166,9 +176,9 @@ pub(crate) struct Own {
     /// Same writes grouped by the `Shadow` copy each write went through
     /// (ordered with most-recently-written copies last).
     pub(crate) through: Vec<(Arc<Shadow>, Spans)>,
-    /// Scratch destination CPU pointers whose deferred fill followed a write
-    /// of its own bytes on the same list.
-    pub(crate) after: HashSet<usize>,
+    /// Sorted, deduplicated scratch destination CPU pointers whose deferred fill
+    /// followed a write of its own bytes on the same list (reuses capacity on clear).
+    pub(crate) after: Vec<usize>,
 }
 
 impl Own {
@@ -206,7 +216,18 @@ impl Own {
     /// Notes a deferred fill of `[from, from + len)` into scratch pointer `into`.
     pub(crate) fn filled(&mut self, from: u64, len: u64, into: usize) {
         if !self.written.is_empty() && self.written.meets(from, from.saturating_add(len)) {
-            self.after.insert(into);
+            if let Some(&last) = self.after.last() {
+                if into > last {
+                    self.after.push(into);
+                    return;
+                }
+                if into == last {
+                    return;
+                }
+            }
+            if let Err(pos) = self.after.binary_search(&into) {
+                self.after.insert(pos, into);
+            }
         }
     }
 
@@ -307,7 +328,141 @@ fn cut_to<S: Source>(source: &S, from: u64, to: u64) -> Option<(u64, u64)> {
     (from < to).then_some((from, to))
 }
 
-type Meeting<'a, S> = (&'a S, bool, Option<&'a Spans>, Why);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SrcId {
+    Take(u32),
+    Earlier(u32),
+    Fed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlannedIdx {
+    fill: Fill,
+    source: SrcId,
+    at: u64,
+    copied: u64,
+    why: Why,
+}
+
+/// Lifetime-free reusable scratch buffers for [`runs_into`] / [`plan_into`].
+#[derive(Default)]
+struct PlanScratch {
+    /// `(source_id, covers_card_own, why)`; `SrcId::Earlier(i)` implies `&against.through[i].1`.
+    meeting: Vec<(SrcId, bool, Why)>,
+    held: Vec<Option<(u64, u64)>>,
+    taken: Spans,
+    planned: Vec<PlannedIdx>,
+}
+
+#[inline]
+fn resolve_source<'a, S>(against: &Against<'a, S>, id: SrcId) -> &'a S {
+    match id {
+        SrcId::Take(i) => &against.takes[i as usize],
+        SrcId::Earlier(i) => &against.through[i as usize].0,
+        SrcId::Fed => against.fed.expect("SrcId::Fed requires against.fed.is_some()"),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_run<S: Source>(
+    fill: Fill,
+    src_id: SrcId,
+    source: &S,
+    from: u64,
+    to: u64,
+    why: Why,
+    taken: &mut Spans,
+    planned: &mut Vec<PlannedIdx>,
+) {
+    let Some((from, to)) = cut_to(source, from, to) else {
+        return;
+    };
+    taken.for_each_missing(from, to, |at, past| {
+        planned.push(PlannedIdx {
+            fill,
+            source: src_id,
+            at,
+            copied: past - at,
+            why,
+        });
+    });
+    taken.add(from, to);
+}
+
+fn runs_into<S: Source>(fill: Fill, end: u64, against: &Against<'_, S>, scratch: &mut PlanScratch) {
+    scratch.meeting.clear();
+    scratch.held.clear();
+    scratch.taken.clear();
+    for (idx, (_, spans)) in against.through.iter().enumerate().rev() {
+        if spans.meets(fill.from, end) {
+            scratch.meeting.push((SrcId::Earlier(idx as u32), false, Why::Lists));
+        }
+    }
+    if let Some(fed) = against.fed
+        && meets_sorted(against.card_own, fill.from, end)
+    {
+        match scratch.meeting.iter_mut().find(|(id, ..)| resolve_source(against, *id).same(fed)) {
+            Some((_, own, _)) => *own = true,
+            None => scratch.meeting.push((SrcId::Fed, true, Why::CardOwn)),
+        }
+    }
+    scratch
+        .held
+        .extend(scratch.meeting.iter().map(|&(id, ..)| cut_to(resolve_source(against, id), fill.from, end)));
+    let apart = scratch.held.iter().enumerate().all(|(index, one)| {
+        scratch.held.iter().skip(index + 1).all(|other| match (one, other) {
+            (Some((from, to)), Some((other_from, other_to))) => to <= other_from || other_to <= from,
+            _ => true,
+        })
+    });
+    let taken = &mut scratch.taken;
+    let planned = &mut scratch.planned;
+    // Priority 1: taken GPU-owned buffers.
+    for (idx, take) in against.takes.iter().enumerate() {
+        emit_run(fill, SrcId::Take(idx as u32), take, fill.from, end, Why::Takes, taken, planned);
+    }
+    // Priority 2 & 3: newest-first earlier-list writes, then fed-heap cards_own.
+    for &(src_id, own, why) in &scratch.meeting {
+        let source = resolve_source(against, src_id);
+        if apart {
+            emit_run(fill, src_id, source, fill.from, end, why, taken, planned);
+            continue;
+        }
+        if let SrcId::Earlier(idx) = src_id {
+            for (a, b) in within_sorted(&against.through[idx as usize].1.0, fill.from, end) {
+                emit_run(fill, src_id, source, a, b, Why::Lists, taken, planned);
+            }
+        }
+        if own {
+            for (a, b) in within_sorted(against.card_own, fill.from, end) {
+                emit_run(fill, src_id, source, a, b, Why::CardOwn, taken, planned);
+            }
+        }
+    }
+}
+
+fn plan_into<S: Source>(
+    fills: impl IntoIterator<Item = Fill>,
+    after_own: impl Fn(usize) -> bool,
+    against: &Against<'_, S>,
+    scratch: &mut PlanScratch,
+) -> u64 {
+    scratch.planned.clear();
+    let mut left_own = 0u64;
+    for fill in fills {
+        let before = scratch.planned.len();
+        runs_into(fill, fill.from.saturating_add(fill.read), against, scratch);
+        if scratch.planned.len() == before {
+            continue;
+        }
+        if after_own(fill.into) {
+            scratch.planned.truncate(before);
+            left_own += 1;
+        }
+    }
+    left_own
+}
 
 /// Decomposes `[fill.from, end)` into disjoint GPU-copy runs according to the
 /// 4-priority precedence:
@@ -315,109 +470,172 @@ type Meeting<'a, S> = (&'a S, bool, Option<&'a Spans>, Why);
 /// 2. Newest-first earlier-list declared writes (`Why::Lists`),
 /// 3. Fed-heap `cards_own` GPU-only sub-ranges (`Why::CardOwn`),
 /// 4. Remaining gaps stay from the CPU `Step::Fill`.
+#[allow(dead_code)]
 pub(crate) fn runs<S: Source>(fill: Fill, end: u64, against: &Against<'_, S>) -> Vec<Planned<S>> {
-    let mut meeting: Vec<Meeting<'_, S>> = Vec::new();
-    for (source, spans) in against.through.iter().rev() {
-        if spans.meets(fill.from, end) {
-            meeting.push((source, false, Some(spans), Why::Lists));
-        }
-    }
-    if let Some(fed) = against.fed
-        && meets_sorted(against.card_own, fill.from, end)
-    {
-        match meeting.iter_mut().find(|(known, ..)| known.same(fed)) {
-            Some((_, own, _, _)) => *own = true,
-            None => meeting.push((fed, true, None, Why::CardOwn)),
-        }
-    }
-    let held: Vec<Option<(u64, u64)>> = meeting
-        .iter()
-        .map(|(source, ..)| cut_to(*source, fill.from, end))
-        .collect();
-    let apart = held.iter().enumerate().all(|(index, one)| {
-        held.iter().skip(index + 1).all(|other| match (one, other) {
-            (Some((from, to)), Some((other_from, other_to))) => {
-                to <= other_from || other_to <= from
-            }
-            _ => true,
+    let mut scratch = PlanScratch::default();
+    runs_into(fill, end, against, &mut scratch);
+    scratch
+        .planned
+        .into_iter()
+        .map(|p| Planned {
+            fill: p.fill,
+            source: resolve_source(against, p.source).clone(),
+            at: p.at,
+            copied: p.copied,
+            why: p.why,
         })
-    });
-    let mut taken = Spans::default();
-    let mut out = Vec::new();
-    let mut emit = |source: &S, (from, to): (u64, u64), why: Why| {
-        let Some((from, to)) = cut_to(source, from, to) else {
-            return;
-        };
-        for (at, past) in taken.missing(from, to) {
-            out.push(Planned {
-                fill,
-                source: source.clone(),
-                at,
-                copied: past - at,
-                why,
-            });
-        }
-        taken.add(from, to);
-    };
-    // Priority 1: taken GPU-owned buffers.
-    for take in against.takes {
-        emit(take, (fill.from, end), Why::Takes);
-    }
-    // Priority 2 & 3: newest-first earlier-list writes, then fed-heap cards_own.
-    for &(source, own, written, why) in &meeting {
-        if apart {
-            emit(source, (fill.from, end), why);
-            continue;
-        }
-        if let Some(spans) = written {
-            for range in spans.within(fill.from, end) {
-                emit(source, range, Why::Lists);
-            }
-        }
-        if own {
-            for range in within_sorted(against.card_own, fill.from, end) {
-                emit(source, range, Why::CardOwn);
-            }
-        }
-    }
-    out
+        .collect()
 }
 
 /// Plans all fills of a single list against `against`, skipping any fill whose
 /// destination followed an own-list write (`after_own`).
+#[allow(dead_code)]
 pub(crate) fn plan<S: Source>(
     fills: impl IntoIterator<Item = Fill>,
     after_own: impl Fn(usize) -> bool,
     against: &Against<'_, S>,
 ) -> (Vec<Planned<S>>, u64) {
-    let mut planned = Vec::new();
-    let mut left_own = 0u64;
-    for fill in fills {
-        let runs = runs(fill, fill.from.saturating_add(fill.read), against);
-        if runs.is_empty() {
-            continue;
-        }
-        if after_own(fill.into) {
-            left_own += 1;
+    let mut scratch = PlanScratch::default();
+    let left_own = plan_into(fills, after_own, against, &mut scratch);
+    let planned = scratch
+        .planned
+        .into_iter()
+        .map(|p| Planned {
+            fill: p.fill,
+            source: resolve_source(against, p.source).clone(),
+            at: p.at,
+            copied: p.copied,
+            why: p.why,
+        })
+        .collect();
+    (planned, left_own)
+}
+
+fn join_pooled<S: Source>(
+    earlier: &mut Vec<(S, Spans)>,
+    through: &[(S, Spans)],
+    span_pool: &mut Vec<Spans>,
+) {
+    for (source, spans) in through {
+        if let Some(pos) = earlier.iter().position(|(known, _)| known.same(source)) {
+            earlier[pos..].rotate_left(1);
+            if let Some((_, joined)) = earlier.last_mut() {
+                joined.join(spans);
+            }
         } else {
-            planned.extend(runs);
+            let mut copy = span_pool.pop().unwrap_or_default();
+            copy.clear();
+            copy.join(spans);
+            earlier.push((source.clone(), copy));
         }
     }
-    (planned, left_own)
 }
 
 /// Merges a list's `through` write map into the submission's `earlier` write map,
 /// keeping the most-recently-written copies at the back so `.rev()` inspects
 /// newest writes first.
+#[allow(dead_code)]
 pub(crate) fn join<S: Source>(earlier: &mut Vec<(S, Spans)>, through: &[(S, Spans)]) {
-    for (source, spans) in through {
-        if let Some(pos) = earlier.iter().position(|(known, _)| known.same(source)) {
-            let (src, mut joined) = earlier.remove(pos);
-            joined.join(spans);
-            earlier.push((src, joined));
-        } else {
-            earlier.push((source.clone(), spans.clone()));
+    let mut empty_pool = Vec::new();
+    join_pooled(earlier, through, &mut empty_pool);
+}
+
+const DUP_INLINE_LIMIT: usize = 8;
+
+#[inline]
+fn has_duplicate_small(addrs: &[usize]) -> bool {
+    for i in 0..addrs.len() {
+        let p = addrs[i];
+        for &q in &addrs[i + 1..] {
+            if q == p {
+                return true;
+            }
         }
+    }
+    false
+}
+
+#[inline]
+fn has_duplicate_sorted(seen: &mut Vec<usize>) -> bool {
+    seen.sort_unstable();
+    seen.windows(2).any(|w| w[0] == w[1])
+}
+
+#[inline]
+fn trim_vec<T>(v: &mut Vec<T>) {
+    const MAX_CAP: usize = 4096;
+    const KEEP_CAP: usize = 256;
+    v.clear();
+    if v.capacity() > MAX_CAP {
+        v.shrink_to(KEEP_CAP);
+    }
+}
+
+/// Reusable per-thread scratch arena for [`plan_for_submission`] (`V4-A3`).
+/// Always drained in [`ScratchGuard::drop`] so no `Arc<Shadow>` or COM
+/// `ID3D12Resource` handle is ever retained across submissions.
+#[derive(Default)]
+struct SubmitScratch {
+    seen: Vec<usize>,
+    earlier: Vec<(Arc<Shadow>, Spans)>,
+    span_pool: Vec<Spans>,
+    written: Spans,
+    fills: Vec<Fill>,
+    after_own: Vec<usize>,
+    takes: Vec<Arc<Shadow>>,
+    plan: PlanScratch,
+    staged: Vec<super::CardFill>,
+}
+
+impl SubmitScratch {
+    fn reset(&mut self) {
+        for (_, mut spans) in self.earlier.drain(..) {
+            spans.clear();
+            if self.span_pool.len() < 64 && spans.0.capacity() > 0 {
+                if spans.0.capacity() > 1024 {
+                    spans.0.shrink_to(1024);
+                }
+                self.span_pool.push(spans);
+            }
+        }
+        trim_vec(&mut self.earlier);
+        trim_vec(&mut self.seen);
+        trim_vec(&mut self.written.0);
+        trim_vec(&mut self.fills);
+        trim_vec(&mut self.after_own);
+        trim_vec(&mut self.takes);
+        trim_vec(&mut self.plan.meeting);
+        trim_vec(&mut self.plan.held);
+        trim_vec(&mut self.plan.taken.0);
+        trim_vec(&mut self.plan.planned);
+        trim_vec(&mut self.staged);
+    }
+}
+
+thread_local! {
+    static SUBMIT_SCRATCH: RefCell<SubmitScratch> = RefCell::new(SubmitScratch::default());
+}
+
+struct ScratchGuard(SubmitScratch);
+
+impl ScratchGuard {
+    fn take() -> Self {
+        let scratch = SUBMIT_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default())
+            .unwrap_or_default();
+        Self(scratch)
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        self.0.reset();
+        let returned = std::mem::take(&mut self.0);
+        let _ = SUBMIT_SCRATCH.try_with(|cell| {
+            if let Ok(mut g) = cell.try_borrow_mut() {
+                *g = returned;
+            }
+        });
     }
 }
 
@@ -433,74 +651,115 @@ pub(crate) fn plan_for_submission(runs: &[&super::HostList]) {
     if runs.is_empty() || !behind_writes_on() {
         return;
     }
+    // Cheap up-front check: exit without locking or allocating when 0 lists hold
+    // deferred CBV fills, and stop accumulating earlier writes once the last
+    // list with fills has been planned.
+    let Some(last_fill_idx) = runs.iter().rposition(|l| l.has_cbv_fills.load(Ordering::Relaxed)) else {
+        return;
+    };
     // Skip duplicate list pointers in a single submission (replayed lists cannot
     // take distinct per-position preludes).
-    if runs.len() > 1 {
-        let mut seen = HashSet::with_capacity(runs.len());
-        if !runs.iter().all(|l| seen.insert(std::ptr::from_ref(*l) as usize)) {
+    if runs.len() > 1 && runs.len() <= DUP_INLINE_LIMIT {
+        let mut addrs = [0usize; DUP_INLINE_LIMIT];
+        for (dst, l) in addrs.iter_mut().zip(runs) {
+            *dst = std::ptr::from_ref(*l) as usize;
+        }
+        if has_duplicate_small(&addrs[..runs.len()]) {
             return;
         }
     }
+    let mut guard = ScratchGuard::take();
+    let s = &mut guard.0;
+    if runs.len() > DUP_INLINE_LIMIT {
+        s.seen.clear();
+        s.seen.extend(runs.iter().map(|l| std::ptr::from_ref(*l) as usize));
+        if has_duplicate_sorted(&mut s.seen) {
+            return;
+        }
+    }
+
     let takes_on = over_takes_on();
     let card_own = crate::heapfeed::card_owned_snapshot();
-    let fed = crate::heapfeed::fed_shadow().cloned();
-    let mut earlier: Vec<(Arc<Shadow>, Spans)> = Vec::new();
-    let mut written = Spans::default();
+    let fed = if card_own.is_empty() {
+        None
+    } else {
+        crate::heapfeed::fed_shadow()
+    };
 
-    for &list in runs {
-        if list.has_copies.load(Ordering::Relaxed) {
-            let (fills, after_own) = {
+    for (idx, &list) in runs[..=last_fill_idx].iter().enumerate() {
+        let check_fills = list.has_cbv_fills.load(Ordering::Relaxed)
+            && (takes_on || !s.written.is_empty() || !card_own.is_empty());
+        let collect_writes = idx < last_fill_idx && list.has_fills_writes.load(Ordering::Relaxed);
+        if !check_fills && !collect_writes {
+            continue;
+        }
+        let mut merged_writes = false;
+        if check_fills {
+            s.fills.clear();
+            s.after_own.clear();
+            let mut any_touched_taken = false;
+            {
                 let deferred = list.deferred_ro();
-                let mut fills = Vec::new();
                 for step in &deferred.copies {
                     if let &super::Step::Fill(dst, src, len, from) = step
-                        && matches!(from, super::StepFrom::FillTable | super::StepFrom::FillRoot)
-                        && len > 0
+                        && super::is_deferred_cbv_fill(from, len)
                     {
                         let start = src as u64;
                         let end = start.saturating_add(len as u64);
-                        if written.meets(start, end)
-                            || meets_sorted(&card_own, start, end)
-                            || (takes_on && crate::regions::touches_taken(src, len))
-                        {
-                            fills.push(Fill { from: start, read: len as u64, into: dst });
+                        let touched_taken = takes_on && crate::regions::touches_taken(src, len);
+                        if touched_taken || s.written.meets(start, end) || meets_sorted(&card_own, start, end) {
+                            any_touched_taken |= touched_taken;
+                            s.fills.push(Fill { from: start, read: len as u64, into: dst });
                         }
                     }
                 }
-                let after = if fills.is_empty() {
-                    HashSet::new()
-                } else {
-                    deferred.fills_own.after.clone()
-                };
-                (fills, after)
-            };
+                if !s.fills.is_empty() {
+                    if !deferred.fills_own.after.is_empty() {
+                        s.after_own.extend_from_slice(&deferred.fills_own.after);
+                    }
+                } else if collect_writes {
+                    // No colliding fills on this list: fold its writes under the same lock.
+                    if !deferred.fills_own.written.is_empty() {
+                        join_pooled(&mut s.earlier, &deferred.fills_own.through, &mut s.span_pool);
+                        s.written.join(&deferred.fills_own.written);
+                    }
+                    merged_writes = true;
+                }
+            }
 
-            if !fills.is_empty() {
-                let mut takes: Vec<Arc<Shadow>> = Vec::new();
-                if takes_on {
-                    for fill in &fills {
+            if !s.fills.is_empty() {
+                s.takes.clear();
+                if any_touched_taken {
+                    for fill in &s.fills {
                         for copy in crate::shadow::taken_copies_meeting(fill.from, fill.read) {
-                            if !takes.iter().any(|k| Arc::ptr_eq(k, &copy)) {
-                                takes.push(copy);
+                            if !s.takes.iter().any(|k| Arc::ptr_eq(k, &copy)) {
+                                s.takes.push(copy);
                             }
                         }
                     }
                 }
                 let against = Against {
-                    through: &earlier,
+                    through: &s.earlier,
                     card_own: &card_own,
-                    fed: fed.as_ref(),
-                    takes: &takes,
+                    fed,
+                    takes: &s.takes,
                 };
-                let (planned, left_own) = plan(fills, |into| after_own.contains(&into), &against);
+                let after_own = &s.after_own;
+                let left_own = plan_into(
+                    s.fills.iter().copied(),
+                    |into| !after_own.is_empty() && after_own.binary_search(&into).is_ok(),
+                    &against,
+                    &mut s.plan,
+                );
                 if left_own > 0 {
                     STATS[3].fetch_add(left_own, Ordering::Relaxed);
                 }
-                if !planned.is_empty() {
-                    let mut staged = Vec::with_capacity(planned.len());
+                if !s.plan.planned.is_empty() {
+                    s.staged.clear();
                     let mut unbacked = 0u64;
-                    for p in planned {
-                        let Some(src_off) = p.source.offset_in(p.at) else {
+                    for &p in &s.plan.planned {
+                        let source = resolve_source(&against, p.source);
+                        let Some(src_off) = source.offset_in(p.at) else {
                             unbacked += 1;
                             continue;
                         };
@@ -510,7 +769,7 @@ pub(crate) fn plan_for_submission(runs: &[&super::HostList]) {
                         };
                         let dst_off = chunk_at + (p.at - p.fill.from);
                         // Ensure source copy is refreshed/held before the prelude copies from it.
-                        p.source.refresh(
+                        source.refresh(
                             list,
                             p.at,
                             p.copied,
@@ -522,27 +781,27 @@ pub(crate) fn plan_for_submission(runs: &[&super::HostList]) {
                             Why::Takes => 2,
                         };
                         STATS[stat_idx].fetch_add(1, Ordering::Relaxed);
-                        staged.push((chunk, dst_off, p.source, src_off, p.copied));
+                        s.staged.push((chunk, dst_off, Arc::clone(source), src_off, p.copied));
                     }
                     if unbacked > 0 {
                         STATS[4].fetch_add(unbacked, Ordering::Relaxed);
                     }
-                    if !staged.is_empty() {
+                    if !s.staged.is_empty() {
                         list.card_fills
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .extend(staged);
+                            .extend(s.staged.drain(..));
                         list.has_card_fills.store(true, Ordering::Relaxed);
                         list.mark_cold(super::COLD_CARD_FILLS);
                     }
                 }
             }
         }
-        if list.has_fills_writes.load(Ordering::Relaxed) {
+        if collect_writes && !merged_writes {
             let deferred = list.deferred_ro();
             if !deferred.fills_own.written.is_empty() {
-                join(&mut earlier, &deferred.fills_own.through);
-                written.join(&deferred.fills_own.written);
+                join_pooled(&mut s.earlier, &deferred.fills_own.through, &mut s.span_pool);
+                s.written.join(&deferred.fills_own.written);
             }
         }
     }
@@ -668,5 +927,123 @@ mod tests {
         assert_eq!(earlier[0].0, b);
         assert_eq!(earlier[1].0, a);
         assert_eq!(earlier[1].1.within(0, 100), vec![(0, 20)]);
+    }
+
+    #[test]
+    fn empty_submission_and_duplicate_ptr_checks() {
+        plan_for_submission(&[]);
+        assert!(!has_duplicate_small(&[]));
+        assert!(!has_duplicate_small(&[0x100]));
+        assert!(!has_duplicate_small(&[0x100, 0x200, 0x300]));
+        assert!(has_duplicate_small(&[0x100, 0x200, 0x100]));
+        let mut big = vec![9, 1, 5, 3, 7, 2, 8, 4, 6];
+        assert!(!has_duplicate_sorted(&mut big));
+        big.push(5);
+        assert!(has_duplicate_sorted(&mut big));
+    }
+
+    #[test]
+    fn spans_edge_cases_and_own_after_dedup_sorted() {
+        let mut s = Spans::default();
+        s.add(10, 10);
+        s.add(20, 10);
+        assert!(s.is_empty());
+        s.add(50, 60);
+        s.add(10, 20);
+        s.add(30, 40);
+        s.add(0, 5);
+        s.add(15, 55); // collapses [10,20), [30,40), [50,60) into [10,60)
+        s.add(20, 30); // subsumed
+        assert_eq!(s.0, vec![(0, 5), (10, 60)]);
+        assert_eq!(s.missing(0, 70), vec![(5, 10), (60, 70)]);
+        s.add(u64::MAX - 4, u64::MAX);
+        assert!(s.meets(u64::MAX - 1, u64::MAX));
+        let cap = s.0.capacity();
+        s.clear();
+        assert!(s.is_empty());
+        assert_eq!(s.0.capacity(), cap);
+
+        let mut own = Own::default();
+        own.written.add(0x100, 0x200);
+        own.filled(0x300, 0x10, 0x999); // disjoint -> ignored
+        own.filled(0x120, 0x10, 0x300);
+        own.filled(0x120, 0x10, 0x100);
+        own.filled(0x120, 0x10, 0x200);
+        own.filled(0x120, 0x10, 0x200); // duplicate -> ignored
+        own.filled(0x120, 0x10, 0x400); // monotonic fast append
+        assert_eq!(own.after, vec![0x100, 0x200, 0x300, 0x400]);
+    }
+
+    #[test]
+    fn scratch_planner_matches_runs_and_plan_across_reused_multi_fill_submissions() {
+        let take = MockCopy { id: 1, start: 0x1100, len: 0x100 };
+        let copy_a = MockCopy { id: 2, start: 0x1000, len: 0x800 };
+        let fed = MockCopy { id: 4, start: 0x1000, len: 0x2000 };
+        let copy_c = MockCopy { id: 5, start: 0x3000, len: 0x100 };
+
+        let mut spans_a = Spans::default();
+        spans_a.add(0x1180, 0x1300);
+        let mut spans_fed = Spans::default();
+        spans_fed.add(0x1040, 0x1080);
+        let mut spans_c = Spans::default();
+        spans_c.add(0x3010, 0x3020);
+
+        let mut pool = Vec::new();
+        let mut earlier = Vec::new();
+        join_pooled(&mut earlier, &[(copy_a.clone(), spans_a), (fed.clone(), spans_fed)], &mut pool);
+        join_pooled(&mut earlier, &[(copy_c.clone(), spans_c)], &mut pool);
+        // `fed` appears in both `through` and `against.fed`, merged with `own = true`.
+        let card_own = [(0x1280, 0x1500), (0x2000, 0x2100)];
+        let takes = [take.clone()];
+        let against = Against {
+            through: &earlier,
+            card_own: &card_own,
+            fed: Some(&fed),
+            takes: &takes,
+        };
+        let fills = [
+            Fill { from: 0x1000, read: 0x800, into: 10 },
+            Fill { from: 0x1000, read: 0x800, into: 20 }, // skipped via after_own
+            Fill { from: 0x2000, read: 0x200, into: 30 }, // fed card_own only (apart)
+            Fill { from: 0x3000, read: 0x400, into: 40 }, // disjoint copy_c (apart)
+            Fill { from: 0x9000, read: 0x100, into: 50 }, // no overlap
+        ];
+        let after_own = [20usize];
+        let (expected, exp_left) = plan(fills, |into| after_own.binary_search(&into).is_ok(), &against);
+        assert_eq!(exp_left, 1);
+        assert_eq!(
+            expected,
+            vec![
+                Planned { fill: fills[0], source: take.clone(), at: 0x1100, copied: 0x100, why: Why::Takes },
+                Planned { fill: fills[0], source: fed.clone(), at: 0x1040, copied: 0x40, why: Why::Lists },
+                Planned { fill: fills[0], source: fed.clone(), at: 0x1280, copied: 0x280, why: Why::CardOwn },
+                Planned { fill: fills[0], source: copy_a.clone(), at: 0x1200, copied: 0x80, why: Why::Lists },
+                Planned { fill: fills[2], source: fed.clone(), at: 0x2000, copied: 0x200, why: Why::CardOwn },
+                Planned { fill: fills[3], source: copy_c.clone(), at: 0x3000, copied: 0x100, why: Why::Lists },
+            ]
+        );
+
+        let mut scratch = PlanScratch::default();
+        for _ in 0..3 {
+            let left = plan_into(fills, |into| after_own.binary_search(&into).is_ok(), &against, &mut scratch);
+            assert_eq!(left, exp_left);
+            let got: Vec<Planned<MockCopy>> = scratch
+                .planned
+                .iter()
+                .map(|p| Planned {
+                    fill: p.fill,
+                    source: resolve_source(&against, p.source).clone(),
+                    at: p.at,
+                    copied: p.copied,
+                    why: p.why,
+                })
+                .collect();
+            assert_eq!(got, expected);
+        }
+        // Empty fill list on a warmed scratch emits nothing and keeps capacity.
+        let cap = scratch.planned.capacity();
+        assert_eq!(plan_into(std::iter::empty(), |_| false, &against, &mut scratch), 0);
+        assert!(scratch.planned.is_empty());
+        assert_eq!(scratch.planned.capacity(), cap);
     }
 }
