@@ -50,6 +50,69 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     read_known(at)
 }
 
+/// Outcome of inspecting a console packed index buffer (DXGI format 53) header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PackedIndices {
+    /// Readable header with at least one block record; holds the conservative
+    /// byte extent covering the header, block records, triangle words, and
+    /// referenced 16-bit indices.
+    Bytes(u64),
+    /// Readable header whose block-record count is zero (`d0 & 0x1FFFF == 0`)
+    /// with a plausible triangle count, e.g. a meshlet sub-geometry whose index
+    /// buffer the title cleared during an equipment swap.
+    Cleared,
+    /// Header address is null or unreadable (unmapped/unbound page).
+    Unreadable,
+    /// Readable header with an implausible triangle count (`d1 > 0x1FFF_FFFF`).
+    Invalid,
+}
+
+/// Inspects a console packed index buffer (DXGI format 53) at `ib` (see
+/// [`packed_indices`]), distinguishing a cleared (`blocks == 0`) or unreadable
+/// header from a valid byte extent or an implausible triangle count.
+pub(crate) fn inspect_packed_indices(ib: u64) -> PackedIndices {
+    // A piece's address is not memory: its system copy is read
+    // (`crate::pieces`).
+    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
+    let Some([d0, d1]) = read_known::<[u32; 2]>(ib) else {
+        return PackedIndices::Unreadable;
+    };
+    if d1 > 0x1FFF_FFFF {
+        return PackedIndices::Invalid;
+    }
+    let blocks = u64::from(d0 & 0x1FFFF);
+    if blocks == 0 {
+        return PackedIndices::Cleared;
+    }
+    let triangles = 12 + 16 * blocks;
+    let indices = triangles + 4 * u64::from(d1);
+    let mut furthest = 0u64;
+    let rec_len = (blocks * 16) as usize;
+    thread_local! {
+        static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let read_ok = RECORDS.with_borrow_mut(|records| {
+        if records.len() < rec_len {
+            records.resize(rec_len, 0);
+        }
+        let slice = &mut records[..rec_len];
+        if crate::host::read_title_known((ib + 12) as *const u8, slice) {
+            for r in slice.chunks_exact(16) {
+                let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
+                let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
+                furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !read_ok {
+        furthest = 0x1FFFF;
+    }
+    PackedIndices::Bytes(indices + 2 * furthest + 256 + 4)
+}
+
 /// The bytes of an index buffer in the console's packed format (DXGI
 /// format 53 in a geometry description), at `ib`, as the builder's
 /// triangle loaders read it (`ReloadTriangles.ll`, `LoadTriangles.ll`): a
@@ -58,50 +121,13 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// counts them), then 16-bit indices, which a block record places at up
 /// to 2 × 0x1FFFF bytes and a triangle's dword up to 254 bytes further.
 /// The end is taken from all block records (falling back to 0x1FFFF if
-/// reading fails); 0 if the header cannot be read. The bytes are read from
-/// the system copy of a piece's address.
+/// reading fails); 0 if the header cannot be read or is cleared/invalid.
+/// The bytes are read from the system copy of a piece's address.
 pub(crate) fn packed_indices(ib: u64) -> u64 {
-    // A piece's address is not memory: its system copy is read
-    // (`crate::pieces`).
-    let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let Some([d0, d1]) = read_known::<[u32; 2]>(ib) else {
-        return 0;
-    };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    if blocks == 0 || d1 > 0x1FFF_FFFF {
-        return 0;
+    match inspect_packed_indices(ib) {
+        PackedIndices::Bytes(len) => len,
+        PackedIndices::Cleared | PackedIndices::Unreadable | PackedIndices::Invalid => 0,
     }
-    let triangles = 12 + 16 * blocks;
-    let indices = triangles + 4 * u64::from(d1);
-    let mut furthest = 0u64;
-    let rec_len = (blocks * 16) as usize;
-    if rec_len > 0 {
-        thread_local! {
-            static RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let read_ok = RECORDS.with_borrow_mut(|records| {
-            if records.len() < rec_len {
-                records.resize(rec_len, 0);
-            }
-            let slice = &mut records[..rec_len];
-            if crate::host::read_title_known((ib + 12) as *const u8, slice) {
-                for r in slice.chunks_exact(16) {
-                    let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
-                    let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-                    furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xFFFF)));
-                }
-                true
-            } else {
-                false
-            }
-        });
-        if !read_ok {
-            furthest = 0x1FFFF;
-        }
-    } else {
-        furthest = 0x1FFFF;
-    }
-    indices + 2 * furthest + 256 + 4
 }
 
 /// The address a view of a ray-tracing structure names, for a shader that takes it as
@@ -400,5 +426,29 @@ mod tests {
         // SAFETY: `buf` is a live 24-byte array.
         let words = unsafe { buf.as_ptr().cast::<[u64; 3]>().read_unaligned() };
         assert_eq!(words, [7, 8, 9]);
+    }
+
+    #[test]
+    fn inspect_packed_indices_distinguishes_cleared_unreadable_invalid_and_valid() {
+        use super::{PackedIndices, inspect_packed_indices, packed_indices};
+        assert_eq!(inspect_packed_indices(0), PackedIndices::Unreadable);
+        assert_eq!(packed_indices(0), 0);
+
+        let cleared_zero = [0u32; 4];
+        assert_eq!(inspect_packed_indices(cleared_zero.as_ptr() as u64), PackedIndices::Cleared);
+        assert_eq!(packed_indices(cleared_zero.as_ptr() as u64), 0);
+
+        // High bits outside the 17-bit block count may be non-zero while `blocks == 0`.
+        let cleared_high_bits = [0x0002_0000u32, 12, 0, 0];
+        assert_eq!(inspect_packed_indices(cleared_high_bits.as_ptr() as u64), PackedIndices::Cleared);
+
+        let invalid = [0u32, 0x2000_0000, 0, 0];
+        assert_eq!(inspect_packed_indices(invalid.as_ptr() as u64), PackedIndices::Invalid);
+        assert_eq!(packed_indices(invalid.as_ptr() as u64), 0);
+
+        // 1 block record (16 zero bytes) + 2 triangles -> 12 + 16 + 8 + 0 + 256 + 4 = 296 bytes.
+        let valid = [1u32, 2, 0, 0, 0, 0, 0, 0];
+        assert_eq!(inspect_packed_indices(valid.as_ptr() as u64), PackedIndices::Bytes(296));
+        assert_eq!(packed_indices(valid.as_ptr() as u64), 296);
     }
 }
