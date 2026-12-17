@@ -945,17 +945,36 @@ fn any_thread_fh_slot_in_flight() -> bool {
 }
 
 enum DirectFlight {
-    Slot(&'static ThreadDirectSlot, u32),
-    FhSlot(&'static ThreadDirectSlot, u32),
+    Slot(&'static AtomicU32, u32),
     Stripe(usize),
     FhStripe(usize),
+}
+
+#[cold]
+#[inline(never)]
+fn enter_direct_flight_stripe(from: usize, fh_pre_ok: bool) -> (DirectFlight, u64, u64) {
+    let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
+    if fh_pre_ok {
+        DIRECT_FH_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
+        (
+            DirectFlight::FhStripe(in_flight_idx),
+            COPY_FENCES.frame_heap_fence.load(Ordering::SeqCst),
+            u64::MAX,
+        )
+    } else {
+        DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
+        (
+            DirectFlight::Stripe(in_flight_idx),
+            COPY_FENCES.frame_heap_fence.load(Ordering::SeqCst),
+            COPY_FENCES.other_fence.load(Ordering::SeqCst),
+        )
+    }
 }
 
 #[inline(always)]
 fn exit_direct_flight(flight: DirectFlight) {
     match flight {
-        DirectFlight::Slot(slot, prev) => slot.depth.store(prev, Ordering::Release),
-        DirectFlight::FhSlot(slot, prev) => slot.fh_depth.store(prev, Ordering::Release),
+        DirectFlight::Slot(depth, prev) => depth.store(prev, Ordering::Release),
         DirectFlight::Stripe(idx) => {
             DIRECT_IN_FLIGHT[idx].0.fetch_sub(1, Ordering::Release);
         }
@@ -2004,11 +2023,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     // so once `stop != 0` is observed `Acquire`, both are visible via `Relaxed`.
     let stop = META.range[1].load(Ordering::Acquire) as usize;
     let start = META.range[0].load(Ordering::Relaxed) as usize;
-    if stop != 0 && (address >= stop || end <= start) {
+    let from = address.max(start);
+    let to = end.min(stop);
+    if from >= to {
+        if stop == 0 {
+            written_fallback(address, end, len, start, stop, META.direct_ptr.load(Ordering::Relaxed), event);
+        }
         return;
     }
     let direct = META.direct_ptr.load(Ordering::Relaxed);
-    if direct == 0 || stop == 0 {
+    if direct == 0 {
         written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
@@ -2023,12 +2047,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     //   `frame_heap_fence` is idle. `TransientPool`, `Material`,
     //   `RecordPool`, `InstanceLists`, `gpupool`, and `<3`-buffered heaps ALWAYS
     //   fall through to `copy_queue` + `ahead::copy_barrier` (0% HUD/Map risk).
-    let from = address.max(start);
-    let to = end.min(stop);
-    let copy_len = to.saturating_sub(from);
-    if copy_len == 0 {
-        return;
-    }
+    let copy_len = to - from;
     crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
     let general_pre_ok = !crate::queue::ahead::is_outstanding() && copy_dma_idle();
     let fh_seq = if !general_pre_ok
@@ -2040,60 +2059,24 @@ pub fn written(address: usize, len: usize, event: Event) {
     } else {
         None
     };
-    let fh_pre_ok = fh_seq.is_some();
-    if general_pre_ok || fh_pre_ok {
+    let fh_only = fh_seq.is_some();
+    if general_pre_ok || fh_only {
         let lockless = lockless_direct_enabled();
-        let (flight, fh_target, other_target, fh_only) = if !fh_pre_ok
-            && lockless
+        let (flight, fh_target, other_target) = if lockless
             && let Some(slot_idx) = thread_direct_slot()
         {
             let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
-            let prev = slot.depth.load(Ordering::Relaxed);
+            let depth = if fh_only { &slot.fh_depth } else { &slot.depth };
+            let prev = depth.load(Ordering::Relaxed);
             // Plain MOV into thread-private L1 cacheline; paired with
             // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
-            slot.depth.store(prev + 1, Ordering::Relaxed);
+            depth.store(prev + 1, Ordering::Relaxed);
             std::sync::atomic::compiler_fence(Ordering::SeqCst);
-            (
-                DirectFlight::Slot(slot, prev),
-                COPY_FENCES.frame_heap_fence.load(Ordering::Acquire),
-                COPY_FENCES.other_fence.load(Ordering::Acquire),
-                false,
-            )
-        } else if fh_pre_ok {
-            if lockless
-                && let Some(slot_idx) = thread_direct_slot()
-            {
-                let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
-                let prev = slot.fh_depth.load(Ordering::Relaxed);
-                // Plain MOV into thread-private L1 cacheline; paired with
-                // `FlushProcessWriteBuffers()` on the Frame-Heap fallback path.
-                slot.fh_depth.store(prev + 1, Ordering::Relaxed);
-                std::sync::atomic::compiler_fence(Ordering::SeqCst);
-                (
-                    DirectFlight::FhSlot(slot, prev),
-                    COPY_FENCES.frame_heap_fence.load(Ordering::Acquire),
-                    u64::MAX,
-                    true,
-                )
-            } else {
-                let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
-                DIRECT_FH_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
-                (
-                    DirectFlight::FhStripe(in_flight_idx),
-                    COPY_FENCES.frame_heap_fence.load(Ordering::SeqCst),
-                    u64::MAX,
-                    true,
-                )
-            }
+            let fh_target = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+            let other_target = if fh_only { u64::MAX } else { COPY_FENCES.other_fence.load(Ordering::Acquire) };
+            (DirectFlight::Slot(depth, prev), fh_target, other_target)
         } else {
-            let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
-            DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
-            (
-                DirectFlight::Stripe(in_flight_idx),
-                COPY_FENCES.frame_heap_fence.load(Ordering::SeqCst),
-                COPY_FENCES.other_fence.load(Ordering::SeqCst),
-                false,
-            )
+            enter_direct_flight_stripe(from, fh_only)
         };
         // Re-verify `ahead::is_outstanding()`, selective Frame Heap window `seq`,
         // and domain copy fence(s) AFTER entering `DirectFlight` (Dekker!).
