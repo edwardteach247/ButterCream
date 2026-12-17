@@ -429,24 +429,164 @@ pub(crate) fn slot_table_ring_enabled() -> bool {
     on
 }
 
+/// Per-thread bump chunk carved from `SlotTableRing` (`V4-A6`) so recorders and
+/// encode workers amortize the global `RingGuard::cursor` CAS while leaving
+/// ample headroom inside each 8 MiB quadrant (`14 × 64 KiB = 896 KiB`).
+const TLS_RING_CHUNK_BYTES: u64 = 64 << 10;
+
+static NEXT_RING_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+
 #[repr(align(64))]
-struct RingGuard {
-    cursor: AtomicU64,
-    quad_retire_frame: [AtomicU64; SLOT_RING_QUADRANTS],
+struct AlignedU64(AtomicU64);
+
+/// Read-mostly epoch & identity metadata isolated on its own cache line away
+/// from the hot `cursor` and per-quadrant retirement fences.
+#[repr(align(64))]
+struct RingMeta {
+    id: AtomicU64,
+    /// Monotonic quadrant index (`cursor / quad_size`), updated on quadrant exit.
+    quad_epoch: AtomicU64,
+    /// Explicit epoch tag bumped on forced invalidation / reset.
+    reset_epoch: AtomicU64,
 }
+
+#[derive(Clone, Copy)]
+struct TlsRingChunk {
+    ring_id: u64,
+    quad_abs: u64,
+    reset_epoch: u64,
+    frame: u64,
+    pos: u64,
+    end: u64,
+}
+
+impl TlsRingChunk {
+    const fn empty() -> Self {
+        Self { ring_id: 0, quad_abs: 0, reset_epoch: 0, frame: 0, pos: 0, end: 0 }
+    }
+}
+
+thread_local! {
+    static TLS_RING_CHUNK: std::cell::Cell<TlsRingChunk> = const { std::cell::Cell::new(TlsRingChunk::empty()) };
+}
+
+#[repr(C, align(64))]
+struct RingGuard {
+    cursor: AlignedU64,
+    meta: RingMeta,
+    quad_retire_frame: [AlignedU64; SLOT_RING_QUADRANTS],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<AlignedU64>() >= 64);
+    assert!(std::mem::offset_of!(RingGuard, meta) - std::mem::offset_of!(RingGuard, cursor) >= 64);
+    assert!(std::mem::offset_of!(RingGuard, quad_retire_frame) - std::mem::offset_of!(RingGuard, meta) >= 64);
+};
 
 impl RingGuard {
     const fn new() -> Self {
         Self {
-            cursor: AtomicU64::new(0),
-            quad_retire_frame: [const { AtomicU64::new(0) }; SLOT_RING_QUADRANTS],
+            cursor: AlignedU64(AtomicU64::new(0)),
+            meta: RingMeta {
+                id: AtomicU64::new(0),
+                quad_epoch: AtomicU64::new(0),
+                reset_epoch: AtomicU64::new(0),
+            },
+            quad_retire_frame: [const { AlignedU64(AtomicU64::new(0)) }; SLOT_RING_QUADRANTS],
         }
+    }
+
+    #[inline(always)]
+    fn guard_id(&self) -> u64 {
+        let id = self.meta.id.load(Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+        #[cold]
+        #[inline(never)]
+        fn init_id(slot: &AtomicU64) -> u64 {
+            let fresh = NEXT_RING_GUARD_ID.fetch_add(1, Ordering::Relaxed);
+            match slot.compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => fresh,
+                Err(existing) => existing,
+            }
+        }
+        init_id(&self.meta.id)
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    fn bump_epoch(&self) {
+        self.meta.reset_epoch.fetch_add(1, Ordering::Release);
     }
 
     #[inline(always)]
     fn current_quad_abs(&self, cap: u64) -> u64 {
         let quad_size = cap / SLOT_RING_QUADRANTS as u64;
-        self.cursor.load(Ordering::Relaxed) / quad_size
+        self.cursor.0.load(Ordering::Relaxed) / quad_size
+    }
+
+    /// Per-thread 64 KiB bump-chunk allocator backed by [`Self::alloc_with`].
+    /// Invalidates cached chunks automatically on quadrant rollover, frame
+    /// advance, explicit [`Self::bump_epoch`], or switching ring instances.
+    /// Requests `>= chunk_bytes` (e.g. `draw.rs`'s 64 KiB `State::table_slab`)
+    /// bypass TLS directly so a partially used chunk is never discarded.
+    #[inline]
+    fn alloc_tls(
+        &self,
+        cap: u64,
+        size: u64,
+        align: u64,
+        cur_frame: u64,
+        landed_frame: u64,
+    ) -> Option<(u64, u64)> {
+        debug_assert!(align.is_power_of_two());
+        let quad_size = cap / SLOT_RING_QUADRANTS as u64;
+        if size == 0 || size > quad_size / 2 {
+            return None;
+        }
+        let chunk_bytes = TLS_RING_CHUNK_BYTES.min(quad_size / 2);
+        if size >= chunk_bytes || align > chunk_bytes {
+            return self.alloc_with(cap, size, align, cur_frame, landed_frame);
+        }
+        let ring_id = self.guard_id();
+        let quad_epoch = self.meta.quad_epoch.load(Ordering::Acquire);
+        let reset_epoch = self.meta.reset_epoch.load(Ordering::Acquire);
+        let mask = align - 1;
+        TLS_RING_CHUNK.with(|cell| {
+            let mut chunk = cell.get();
+            if chunk.ring_id == ring_id
+                && chunk.quad_abs == quad_epoch
+                && chunk.reset_epoch == reset_epoch
+                && chunk.frame == cur_frame
+            {
+                let aligned = (chunk.pos + mask) & !mask;
+                if aligned.checked_add(size).is_some_and(|next| next <= chunk.end) {
+                    chunk.pos = aligned + size;
+                    cell.set(chunk);
+                    return Some((aligned, chunk.quad_abs));
+                }
+            }
+            let chunk_align = align.max(16);
+            if let Some((base, quad_abs)) =
+                self.alloc_with(cap, chunk_bytes, chunk_align, cur_frame, landed_frame)
+            {
+                // Stamp `reset_epoch` captured *before* `alloc_with` so a concurrent
+                // `bump_epoch()` forces the next call to discard this chunk.
+                cell.set(TlsRingChunk {
+                    ring_id,
+                    quad_abs,
+                    reset_epoch,
+                    frame: cur_frame,
+                    pos: base + size,
+                    end: base + chunk_bytes,
+                });
+                return Some((base, quad_abs));
+            }
+            // Near a blocked quadrant wrap where a full chunk cannot fit, fall back
+            // to an exact allocation without spuriously failing.
+            self.alloc_with(cap, size, align, cur_frame, landed_frame)
+        })
     }
 
     /// Lock-free aligned sub-allocation returning `(byte_offset, quad_abs)`.
@@ -465,7 +605,7 @@ impl RingGuard {
             return None;
         }
         let mask = align - 1;
-        let mut pos = self.cursor.load(Ordering::Relaxed);
+        let mut pos = self.cursor.0.load(Ordering::Relaxed);
         loop {
             let cur_quad_abs = pos / quad_size;
             let cur_quad = (cur_quad_abs as usize) & (SLOT_RING_QUADRANTS - 1);
@@ -484,13 +624,14 @@ impl RingGuard {
             };
             // Check target quadrant's GPU fence whenever handing out byte 0 of a quadrant.
             if start == target_quad as u64 * quad_size {
-                let retire = self.quad_retire_frame[target_quad].load(Ordering::Acquire);
+                let retire = self.quad_retire_frame[target_quad].0.load(Ordering::Acquire);
                 if retire != 0 && landed_frame < retire {
                     return None;
                 }
             }
-            let exited_cur_quad = (next_pos / quad_size) > cur_quad_abs;
-            match self.cursor.compare_exchange_weak(
+            let next_quad_abs = next_pos / quad_size;
+            let exited_cur_quad = next_quad_abs > cur_quad_abs;
+            match self.cursor.0.compare_exchange_weak(
                 pos,
                 next_pos,
                 Ordering::AcqRel,
@@ -499,7 +640,9 @@ impl RingGuard {
                 Ok(_) => {
                     if exited_cur_quad {
                         self.quad_retire_frame[cur_quad]
-                            .store(cur_frame.saturating_add(1), Ordering::Release);
+                            .0
+                            .fetch_max(cur_frame.saturating_add(1), Ordering::Release);
+                        self.meta.quad_epoch.fetch_max(next_quad_abs, Ordering::Release);
                     }
                     return Some((start, target_quad_abs));
                 }
@@ -598,10 +741,10 @@ pub(crate) fn slot_table_ring_touch_quad(quad_abs: u64) -> bool {
     }
     let idx = (quad_abs as usize) & (SLOT_RING_QUADRANTS - 1);
     let retire = crate::frame::current().saturating_add(1);
-    r.guard.quad_retire_frame[idx].fetch_max(retire, Ordering::SeqCst);
+    r.guard.quad_retire_frame[idx].0.fetch_max(retire, Ordering::SeqCst);
     // Re-verify cursor did not wrap past `quad_abs + 2` concurrently.
     let quad_size = r.cap / SLOT_RING_QUADRANTS as u64;
-    let cur_after = r.guard.cursor.load(Ordering::SeqCst) / quad_size;
+    let cur_after = r.guard.cursor.0.load(Ordering::SeqCst) / quad_size;
     cur_after.saturating_sub(quad_abs) <= 1
 }
 
@@ -610,7 +753,7 @@ pub(crate) fn slot_table_ring_touch_quad(quad_abs: u64) -> bool {
 #[inline]
 pub(crate) fn slot_table_ring_alloc(bytes: u64, align: u64) -> Option<(usize, u64, *mut u8, u64)> {
     let r = slot_table_ring()?;
-    let (offset, quad_abs) = r.guard.alloc_with(
+    let (offset, quad_abs) = r.guard.alloc_tls(
         r.cap,
         bytes,
         align,
@@ -769,5 +912,75 @@ mod tests {
         // Once landed=11 >= retire=11, quadrant 0 opens at quad_abs=4!
         let (o8, q8) = g.alloc_with(cap, 2048, 16, 13, 11).unwrap();
         assert_eq!((o8, q8), (0, 4));
+    }
+
+    #[test]
+    fn slot_ring_tls_chunk_carving_concurrent_and_epoch_rollover() {
+        let cap = 4 * (1 << 20); // 4 × 1 MiB quadrants -> 64 KiB TLS chunks
+        let g = Arc::new(RingGuard::new());
+        let threads = 8usize;
+        let per_thread = 64usize;
+        let alloc_size = 512u64;
+        let handles: Vec<_> = (0..threads)
+            .map(|tid| {
+                let g = Arc::clone(&g);
+                std::thread::spawn(move || {
+                    let align = [16u64, 32, 64, 128][tid & 3];
+                    let mut spans = Vec::with_capacity(per_thread);
+                    for _ in 0..per_thread {
+                        let (off, quad) = g.alloc_tls(cap, alloc_size, align, 1, 0).expect("tls alloc");
+                        assert_eq!(off & (align - 1), 0, "misaligned offset {off} for align {align}");
+                        assert_eq!(quad, 0);
+                        assert!(off + alloc_size <= cap);
+                        spans.push((off, off + alloc_size));
+                    }
+                    spans
+                })
+            })
+            .collect();
+        let mut all: Vec<(u64, u64)> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        all.sort_unstable();
+        for w in all.windows(2) {
+            assert!(w[0].1 <= w[1].0, "overlapping TLS ring spans: {:?} vs {:?}", w[0], w[1]);
+        }
+        // Each thread carved exactly one 64 KiB chunk (32 KiB used < 64 KiB).
+        assert_eq!(g.cursor.0.load(Ordering::Acquire), (threads as u64) * TLS_RING_CHUNK_BYTES);
+
+        // Single-thread chunk reuse within the same frame/epoch does not move `cursor`.
+        let (a0, q0) = g.alloc_tls(cap, 256, 16, 1, 0).unwrap();
+        let after_first = g.cursor.0.load(Ordering::Acquire);
+        let (a1, q1) = g.alloc_tls(cap, 256, 16, 1, 0).unwrap();
+        assert_eq!((a1, q1), (a0 + 256, q0));
+        assert_eq!(g.cursor.0.load(Ordering::Acquire), after_first);
+
+        // Frame advance invalidates the cached TLS chunk and carves a fresh 64 KiB chunk.
+        let (b0, _) = g.alloc_tls(cap, 256, 16, 2, 1).unwrap();
+        assert_eq!(b0, after_first);
+        let after_frame = g.cursor.0.load(Ordering::Acquire);
+        assert_eq!(after_frame, after_first + TLS_RING_CHUNK_BYTES);
+
+        // Explicit epoch rollover invalidates the cached TLS chunk within the same frame.
+        g.bump_epoch();
+        let (c0, _) = g.alloc_tls(cap, 256, 16, 2, 1).unwrap();
+        assert_eq!(c0, after_frame);
+        let after_epoch = g.cursor.0.load(Ordering::Acquire);
+        assert_eq!(after_epoch, after_frame + TLS_RING_CHUNK_BYTES);
+
+        // Quadrant rollover by another allocation invalidates stale quad-0 TLS chunk.
+        while g.current_quad_abs(cap) == 0 {
+            let _ = g.alloc_with(cap, TLS_RING_CHUNK_BYTES * 4, 16, 2, 1).unwrap();
+        }
+        let (_, q_next) = g.alloc_tls(cap, 256, 16, 2, 1).unwrap();
+        assert_eq!(q_next, 1);
+
+        // Requests >= 64 KiB bypass TLS without discarding the cached chunk's tail.
+        let before_big = g.cursor.0.load(Ordering::Acquire);
+        let (big, q_big) = g.alloc_tls(cap, TLS_RING_CHUNK_BYTES, 16, 2, 1).unwrap();
+        assert_eq!((big, q_big), (before_big, 1));
+        assert_eq!(g.cursor.0.load(Ordering::Acquire), before_big + TLS_RING_CHUNK_BYTES);
+        let (tail, q_tail) = g.alloc_tls(cap, 256, 16, 2, 1).unwrap();
+        assert_eq!(q_tail, 1);
+        assert!(tail < big, "64 KiB bypass must preserve existing TLS chunk tail");
+        assert_eq!(g.cursor.0.load(Ordering::Acquire), before_big + TLS_RING_CHUNK_BYTES);
     }
 }

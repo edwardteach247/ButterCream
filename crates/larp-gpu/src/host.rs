@@ -509,14 +509,15 @@ fn keep_small_with_resources(
     SMALL_LISTS_COUNT.store(pool.len(), Ordering::Release);
 }
 
-/// Wave D.2: keeps a batch of closed `Small` prelude lists under ONE `SMALL_LISTS` lock.
-fn keep_small_batch(number: u64, batch: Vec<Small>) {
+/// Wave D.2: keeps a batch of closed `Small` prelude lists under ONE `SMALL_LISTS` lock,
+/// draining `batch` in place so callers can reuse its backing allocation.
+fn keep_small_batch(number: u64, batch: &mut Vec<Small>) {
     if batch.is_empty() {
         return;
     }
     let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
     let ordered = !pool.back().is_some_and(|e| e.0 > number);
-    for (lease, cmd) in batch {
+    for (lease, cmd) in batch.drain(..) {
         lease.closed();
         if ordered {
             pool.push_back((number, lease, cmd, Vec::new(), Vec::new()));
@@ -10729,16 +10730,35 @@ const QUEUE_RING_CAP: usize = 512;
 const QUEUE_RING_MASK: usize = QUEUE_RING_CAP - 1;
 
 #[repr(align(64))]
+struct AlignedUsize(std::sync::atomic::AtomicUsize);
+
+impl AlignedUsize {
+    const fn new(v: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(v))
+    }
+}
+
+#[repr(C, align(64))]
 struct QueueFlightRing {
     slots: [std::sync::atomic::AtomicPtr<Flight>; QUEUE_RING_CAP],
-    tail: std::sync::atomic::AtomicUsize,
-    head: std::sync::atomic::AtomicUsize,
-    reclaim_head: std::sync::atomic::AtomicUsize,
-    reader_guard: std::sync::atomic::AtomicUsize,
-    diag_guard: std::sync::atomic::AtomicUsize,
-    in_flight_lists: std::sync::atomic::AtomicUsize,
-    in_flight_flights: std::sync::atomic::AtomicUsize,
+    tail: AlignedUsize,
+    head: AlignedUsize,
+    reclaim_head: AlignedUsize,
+    reader_guard: AlignedUsize,
+    diag_guard: AlignedUsize,
+    in_flight_lists: AlignedUsize,
+    in_flight_flights: AlignedUsize,
 }
+
+const _: () = {
+    assert!(std::mem::offset_of!(QueueFlightRing, tail) >= QUEUE_RING_CAP * std::mem::size_of::<usize>());
+    assert!(std::mem::offset_of!(QueueFlightRing, head) - std::mem::offset_of!(QueueFlightRing, tail) >= 64);
+    assert!(std::mem::offset_of!(QueueFlightRing, reclaim_head) - std::mem::offset_of!(QueueFlightRing, head) >= 64);
+    assert!(std::mem::offset_of!(QueueFlightRing, reader_guard) - std::mem::offset_of!(QueueFlightRing, reclaim_head) >= 64);
+    assert!(std::mem::offset_of!(QueueFlightRing, diag_guard) - std::mem::offset_of!(QueueFlightRing, reader_guard) >= 64);
+    assert!(std::mem::offset_of!(QueueFlightRing, in_flight_lists) - std::mem::offset_of!(QueueFlightRing, diag_guard) >= 64);
+    assert!(std::mem::offset_of!(QueueFlightRing, in_flight_flights) - std::mem::offset_of!(QueueFlightRing, in_flight_lists) >= 64);
+};
 
 // SAFETY: Slots transfer exclusive `Box<Flight>` ownership from producer to consumer,
 // while `with_flights` only accesses `&Flight` (`Sync` via `OnceLock<Touch>`) under
@@ -10750,53 +10770,53 @@ impl QueueFlightRing {
     const fn new() -> Self {
         Self {
             slots: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; QUEUE_RING_CAP],
-            tail: std::sync::atomic::AtomicUsize::new(0),
-            head: std::sync::atomic::AtomicUsize::new(0),
-            reclaim_head: std::sync::atomic::AtomicUsize::new(0),
-            reader_guard: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            diag_guard: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            in_flight_lists: std::sync::atomic::AtomicUsize::new(0),
-            in_flight_flights: std::sync::atomic::AtomicUsize::new(0),
+            tail: AlignedUsize::new(0),
+            head: AlignedUsize::new(0),
+            reclaim_head: AlignedUsize::new(0),
+            reader_guard: AlignedUsize::new(usize::MAX),
+            diag_guard: AlignedUsize::new(usize::MAX),
+            in_flight_lists: AlignedUsize::new(0),
+            in_flight_flights: AlignedUsize::new(0),
         }
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
-        self.in_flight_flights.load(Ordering::Acquire)
+        self.in_flight_flights.0.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     fn lists(&self) -> usize {
-        self.in_flight_lists.load(Ordering::Acquire)
+        self.in_flight_lists.0.load(Ordering::Acquire)
     }
 
     #[inline(always)]
     fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+        self.head.0.load(Ordering::Acquire) == self.tail.0.load(Ordering::Acquire)
     }
 
     /// Producer-only (`self.submitted`): enqueues `flight` lock-free.
     fn push(&self, flight: Box<Flight>) {
-        let t = self.tail.load(Ordering::Relaxed);
-        while t.wrapping_sub(self.reclaim_head.load(Ordering::Acquire)) >= QUEUE_RING_CAP {
+        let t = self.tail.0.load(Ordering::Relaxed);
+        while t.wrapping_sub(self.reclaim_head.0.load(Ordering::Acquire)) >= QUEUE_RING_CAP {
             wake_relay_always();
             std::thread::yield_now();
         }
         let lists_count = flight.lists_count;
         let raw = Box::into_raw(flight);
         self.slots[t & QUEUE_RING_MASK].store(raw, Ordering::Release);
-        self.in_flight_lists.fetch_add(lists_count, Ordering::Relaxed);
-        self.in_flight_flights.fetch_add(1, Ordering::Relaxed);
-        self.tail.store(t.wrapping_add(1), Ordering::SeqCst);
+        self.in_flight_lists.0.fetch_add(lists_count, Ordering::Relaxed);
+        self.in_flight_flights.0.fetch_add(1, Ordering::Relaxed);
+        self.tail.0.store(t.wrapping_add(1), Ordering::SeqCst);
     }
 
     /// Lock-free pinned view of all active flights in this queue (`self.submitted` reader).
     fn with_flights<R>(&self, f: impl FnOnce(&[&Flight]) -> R) -> R {
-        let t = self.tail.load(Ordering::Acquire);
-        let mut h = self.head.load(Ordering::Acquire);
+        let t = self.tail.0.load(Ordering::Acquire);
+        let mut h = self.head.0.load(Ordering::Acquire);
         loop {
-            self.reader_guard.store(h, Ordering::SeqCst);
-            let h2 = self.head.load(Ordering::SeqCst);
+            self.reader_guard.0.store(h, Ordering::SeqCst);
+            let h2 = self.head.0.load(Ordering::SeqCst);
             if h == h2 {
                 break;
             }
@@ -10808,7 +10828,7 @@ impl QueueFlightRing {
                 self.0.store(usize::MAX, Ordering::Release);
             }
         }
-        let _pin = Pin(&self.reader_guard);
+        let _pin = Pin(&self.reader_guard.0);
         let count = t.wrapping_sub(h);
         if count == 0 {
             return f(&[]);
@@ -10848,11 +10868,11 @@ impl QueueFlightRing {
     fn with_flights_diag<R>(&self, f: impl FnOnce(&[&Flight]) -> R) -> R {
         static DIAG_LOCK: Mutex<()> = Mutex::new(());
         let _dl = DIAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let t = self.tail.load(Ordering::Acquire);
-        let mut h = self.head.load(Ordering::Acquire);
+        let t = self.tail.0.load(Ordering::Acquire);
+        let mut h = self.head.0.load(Ordering::Acquire);
         loop {
-            self.diag_guard.store(h, Ordering::SeqCst);
-            let h2 = self.head.load(Ordering::SeqCst);
+            self.diag_guard.0.store(h, Ordering::SeqCst);
+            let h2 = self.head.0.load(Ordering::SeqCst);
             if h == h2 {
                 break;
             }
@@ -10864,7 +10884,7 @@ impl QueueFlightRing {
                 self.0.store(usize::MAX, Ordering::Release);
             }
         }
-        let _pin = Pin(&self.diag_guard);
+        let _pin = Pin(&self.diag_guard.0);
         let count = t.wrapping_sub(h);
         let mut out = Vec::with_capacity(count);
         for idx in 0..count {
@@ -10880,8 +10900,8 @@ impl QueueFlightRing {
     /// Consumer-only (`larp-relay`): inspects `(number, fence, has_cpu_writeback)` of head.
     #[inline]
     fn peek_head_info(&self) -> Option<(u64, u64, bool)> {
-        let h = self.head.load(Ordering::Relaxed);
-        let t = self.tail.load(Ordering::Acquire);
+        let h = self.head.0.load(Ordering::Relaxed);
+        let t = self.tail.0.load(Ordering::Acquire);
         if h == t {
             return None;
         }
@@ -10896,8 +10916,8 @@ impl QueueFlightRing {
 
     /// Consumer-only (`larp-relay`): visits all active flights (TDR reporting).
     fn for_each_consumer(&self, mut f: impl FnMut(&Flight)) {
-        let h = self.head.load(Ordering::Relaxed);
-        let t = self.tail.load(Ordering::Acquire);
+        let h = self.head.0.load(Ordering::Relaxed);
+        let t = self.tail.0.load(Ordering::Acquire);
         let count = t.wrapping_sub(h);
         for idx in 0..count {
             let ptr = self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK].load(Ordering::Acquire);
@@ -10910,24 +10930,24 @@ impl QueueFlightRing {
 
     /// Consumer-only (`larp-relay`): pops head and waits out any sub-microsecond active reader pin.
     fn pop_head(&self) -> Option<Box<Flight>> {
-        let h = self.head.load(Ordering::Relaxed);
-        let t = self.tail.load(Ordering::Acquire);
+        let h = self.head.0.load(Ordering::Relaxed);
+        let t = self.tail.0.load(Ordering::Acquire);
         if h == t {
             return None;
         }
-        self.head.store(h.wrapping_add(1), Ordering::SeqCst);
-        while self.reader_guard.load(Ordering::SeqCst) <= h
-            || self.diag_guard.load(Ordering::SeqCst) <= h
+        self.head.0.store(h.wrapping_add(1), Ordering::SeqCst);
+        while self.reader_guard.0.load(Ordering::SeqCst) <= h
+            || self.diag_guard.0.load(Ordering::SeqCst) <= h
         {
             std::hint::spin_loop();
         }
         let ptr = self.slots[h & QUEUE_RING_MASK].swap(std::ptr::null_mut(), Ordering::AcqRel);
-        self.reclaim_head.store(h.wrapping_add(1), Ordering::Release);
+        self.reclaim_head.0.store(h.wrapping_add(1), Ordering::Release);
         debug_assert!(!ptr.is_null());
         // SAFETY: exclusive ownership transferred from producer; all reader pins are > h.
         let flight = unsafe { Box::from_raw(ptr) };
-        self.in_flight_lists.fetch_sub(flight.lists_count, Ordering::Relaxed);
-        self.in_flight_flights.fetch_sub(1, Ordering::Release);
+        self.in_flight_lists.0.fetch_sub(flight.lists_count, Ordering::Relaxed);
+        self.in_flight_flights.0.fetch_sub(1, Ordering::Release);
         Some(flight)
     }
 }
@@ -14121,10 +14141,11 @@ impl Host {
         SubmissionTail::Prelude(small)
     }
 
-    /// Wave D.2: pops `n` closed `SmallCmd`s in ONE `READY_SMALL_LISTS` lock
-    /// (creating any shortfall lazily) for 2-stage parallel prelude recording.
-    fn take_small_cmds(&self, n: usize) -> Vec<SmallCmd> {
-        let mut out = Vec::with_capacity(n);
+    /// Wave D.2: pops `n` closed `SmallCmd`s into `out` in ONE `READY_SMALL_LISTS`
+    /// lock (creating any shortfall lazily) so prelude recording reuses `out`'s buffer.
+    fn take_small_cmds_into(&self, n: usize, out: &mut Vec<SmallCmd>) {
+        out.clear();
+        out.reserve(n);
         {
             let mut pool = READY_SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             while out.len() < n {
@@ -14150,20 +14171,22 @@ impl Host {
             let list10 = list.cast::<ID3D12GraphicsCommandList10>().ok();
             out.push(SmallCmd { list, list7, list10 });
         }
-        out
     }
 
     /// Wave D.2 (2-Stage Parallel Submit Prep): records `pending` prelude groups
-    /// (`TitleBarriers`, `MdeiGather`, `Fills`, `Sync`) concurrently across
-    /// `run_parallel_handles` (each worker opening on its lock-free thread-affine
-    /// `DIRECT` allocator, recording, and closing its own command list), then
-    /// splices all closed lists into `lists` and retires all leases in ONE lock.
+    /// (`TitleBarriers`, `MdeiGather`, `Fills`, `Sync`) inline when `< 6` (without
+    /// allocating `PreludeTask`/`ptrs` staging buffers) or concurrently across
+    /// `run_parallel_handles_cfg` when `>= 6`, then splices all closed lists into
+    /// `lists` and retires all leases in ONE lock. Reuses TLS scratch buffers and
+    /// returns emptied inner `PreludeWork` vectors to `free_vecs`.
     fn finish_parallel_preludes(
         &self,
         number: u64,
-        mut pending: Vec<(usize, Vec<PreludeWork<CardFill>>)>,
+        pending: &mut Vec<(usize, Vec<PreludeWork<CardFill>>)>,
+        free_vecs: &mut Vec<Vec<PreludeWork<CardFill>>>,
         lists: &mut [Option<ID3D12CommandList>],
     ) {
+        const PARALLEL_PRELUDE_MIN: usize = 6;
         if pending.is_empty() {
             return;
         }
@@ -14179,9 +14202,10 @@ impl Host {
             }
             lists[slot] = Some(cmd.list.clone().into());
             keep_small(number, (lease, cmd), Vec::new());
+            recycle_prelude_vec(work, free_vecs);
             return;
         }
-        let _zone = larp_tracy::zone!("submit: parallel preludes");
+
         struct PreludeTask {
             slot: usize,
             work: Vec<PreludeWork<CardFill>>,
@@ -14194,6 +14218,61 @@ impl Host {
         // its own `PreludeTask` element via unique pointer.
         unsafe impl Send for PreludeTask {}
 
+        #[derive(Default)]
+        struct PreludeScratch {
+            cmds: Vec<SmallCmd>,
+            tasks: Vec<PreludeTask>,
+            ptrs: Vec<u64>,
+            to_keep: Vec<Small>,
+        }
+        thread_local! {
+            static PRELUDE_SCRATCH: std::cell::RefCell<PreludeScratch> =
+                const { std::cell::RefCell::new(PreludeScratch { cmds: Vec::new(), tasks: Vec::new(), ptrs: Vec::new(), to_keep: Vec::new() }) };
+        }
+        struct Guard(PreludeScratch);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.cmds.reuse();
+                self.0.tasks.reuse();
+                self.0.ptrs.reuse();
+                self.0.to_keep.reuse();
+                let taken = std::mem::take(&mut self.0);
+                let _ = PRELUDE_SCRATCH.try_with(|c| {
+                    if let Ok(mut slot) = c.try_borrow_mut() {
+                        *slot = taken;
+                    }
+                });
+            }
+        }
+        let mut guard = Guard(PRELUDE_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut())));
+        let PreludeScratch { cmds, tasks, ptrs, to_keep } = &mut guard.0;
+
+        let n = pending.len();
+        self.take_small_cmds_into(n, cmds);
+        to_keep.clear();
+        to_keep.reserve(n);
+        if n < PARALLEL_PRELUDE_MIN {
+            for ((slot, mut work), cmd) in pending.drain(..).zip(cmds.drain(..)) {
+                let lease = match crate::submitzones::host(|| {
+                    crate::allocators::open(crate::allocators::DIRECT, &cmd.list)
+                }) {
+                    Ok(lease) => lease,
+                    Err(e) => fail(format_args!("submission prelude did not open ({e})")),
+                };
+                Self::record_prelude(&cmd, &mut work);
+                // SAFETY: open list owned exclusively by this submission.
+                if let Err(e) = unsafe { cmd.list.Close() } {
+                    fail(format_args!("a submission prelude list did not close ({e})"));
+                }
+                lists[slot] = Some(cmd.list.clone().into());
+                to_keep.push((lease, cmd));
+                recycle_prelude_vec(work, free_vecs);
+            }
+            keep_small_batch(number, to_keep);
+            return;
+        }
+
+        let _zone = larp_tracy::zone!("submit: parallel preludes");
         fn run_prelude_task(ptr: u64) {
             // SAFETY: unique `&mut PreludeTask` per handle inside `run_parallel_handles`.
             let task = unsafe { &mut *(ptr as *mut PreludeTask) };
@@ -14212,26 +14291,23 @@ impl Host {
             task.lease = Some(lease);
         }
 
-        let cmds = self.take_small_cmds(pending.len());
-        let mut tasks: Vec<PreludeTask> = pending
-            .into_iter()
-            .zip(cmds)
-            .map(|((slot, work), cmd)| PreludeTask {
-                slot,
-                work,
-                cmd: Some(cmd),
-                lease: None,
-                closed: None,
-            })
-            .collect();
-        let ptrs: Vec<u64> = tasks.iter_mut().map(|t| std::ptr::from_mut(t) as u64).collect();
-        run_parallel_handles_cfg(&ptrs, 6, 2, run_prelude_task);
-        let mut to_keep: Vec<Small> = Vec::with_capacity(tasks.len());
-        for task in tasks {
+        tasks.clear();
+        tasks.extend(pending.drain(..).zip(cmds.drain(..)).map(|((slot, work), cmd)| PreludeTask {
+            slot,
+            work,
+            cmd: Some(cmd),
+            lease: None,
+            closed: None,
+        }));
+        ptrs.clear();
+        ptrs.extend(tasks.iter_mut().map(|t| std::ptr::from_mut(t) as u64));
+        run_parallel_handles_cfg(ptrs, PARALLEL_PRELUDE_MIN, 2, run_prelude_task);
+        for task in tasks.drain(..) {
             lists[task.slot] = task.closed;
             if let (Some(lease), Some(cmd)) = (task.lease, task.cmd) {
                 to_keep.push((lease, cmd));
             }
+            recycle_prelude_vec(task.work, free_vecs);
         }
         keep_small_batch(number, to_keep);
     }
@@ -20811,6 +20887,10 @@ impl Host {
         PUSHED_MAX.fetch_max(flight_num, Ordering::Release);
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         wake_relay_for_queue(flight_q);
+        // The flight is published on `QUEUE_RINGS[flight_q]` and `LINE`; drop
+        // `self.submitted` before `relay_wait(WHY_MOST)` so `execute_present_copy`
+        // and the other queue never block behind the 256-list soft cap (`V4-A6`).
+        drop(submitted);
         crate::submitzones::to(crate::submitzones::Place::Most);
         let cap = late_most();
         if total_in_flight_lists() >= cap {
@@ -20820,7 +20900,6 @@ impl Host {
         // (The lists of landed flights are reset by the lander, which each
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
-        drop(submitted);
         if queue == crate::queues::GRAPHICS {
             crate::dlssfg::graphics_submitted(self, n_lists);
         }
@@ -21351,21 +21430,79 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        #[derive(Default)]
+        struct SubmitScratch {
+            fresh: crate::descriptor::host::Refreshes,
+            lists: Vec<Option<ID3D12CommandList>>,
+            #[cfg(feature = "diagnostics")]
+            firsts: Vec<usize>,
+            prelude: Vec<PreludeWork<CardFill>>,
+            ends: Vec<usize>,
+            pending_preludes: Vec<(usize, Vec<PreludeWork<CardFill>>)>,
+            free_prelude_vecs: Vec<Vec<PreludeWork<CardFill>>>,
+        }
+        thread_local! {
+            static SUBMIT_SCRATCH: std::cell::RefCell<SubmitScratch> =
+                const { std::cell::RefCell::new(SubmitScratch {
+                    fresh: Vec::new(),
+                    lists: Vec::new(),
+                    #[cfg(feature = "diagnostics")]
+                    firsts: Vec::new(),
+                    prelude: Vec::new(),
+                    ends: Vec::new(),
+                    pending_preludes: Vec::new(),
+                    free_prelude_vecs: Vec::new(),
+                }) };
+        }
+        struct SubmitScratchGuard(SubmitScratch);
+        impl Drop for SubmitScratchGuard {
+            fn drop(&mut self) {
+                for (_, work) in self.0.pending_preludes.drain(..) {
+                    recycle_prelude_vec(work, &mut self.0.free_prelude_vecs);
+                }
+                self.0.pending_preludes.reuse();
+                self.0.fresh.reuse();
+                self.0.lists.reuse();
+                #[cfg(feature = "diagnostics")]
+                self.0.firsts.reuse();
+                self.0.prelude.reuse();
+                self.0.ends.reuse();
+                if self.0.free_prelude_vecs.len() > 16 {
+                    self.0.free_prelude_vecs.truncate(16);
+                }
+                let taken = std::mem::take(&mut self.0);
+                let _ = SUBMIT_SCRATCH.try_with(|c| {
+                    if let Ok(mut slot) = c.try_borrow_mut() {
+                        *slot = taken;
+                    }
+                });
+            }
+        }
+        let mut submit_scratch = SubmitScratchGuard(SUBMIT_SCRATCH.with(|c| std::mem::take(&mut *c.borrow_mut())));
+        let SubmitScratch {
+            fresh,
+            lists,
+            #[cfg(feature = "diagnostics")]
+            firsts,
+            prelude,
+            ends,
+            pending_preludes,
+            free_prelude_vecs,
+        } = &mut submit_scratch.0;
         // Both slot remakes settle before taking a making stripe (`W9A-6` / `#6873`).
         // The submission lock excludes new GPU readers until this batch is sent.
-        let mut fresh = Vec::new();
-        self.let_replaced_pools_go(&mut submitted_guard, COARSE_MS.load(Ordering::Relaxed), &mut fresh);
+        self.let_replaced_pools_go(&mut submitted_guard, COARSE_MS.load(Ordering::Relaxed), fresh);
         if !runs.is_empty() {
             crate::descriptor::host::handoff(
                 || self.settle_guard(&mut submitted_guard, WHY_REBIND),
-                || crate::descriptor::rebind_pending(&mut fresh),
+                || crate::descriptor::rebind_pending(fresh),
             );
             if !fresh.is_empty()
                 || crate::descriptor::host::has_active_rebinds()
                 || REBOUND_LISTS_ACTIVE.load(Ordering::Acquire) != 0
             {
                 for list in runs {
-                    list.refresh_rebound(&mut fresh);
+                    list.refresh_rebound(fresh);
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -21537,15 +21674,15 @@ impl Host {
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len() + 1);
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        lists.reserve(2 * runs.len() + 1);
+        // Where each run's lists start in `lists` (diagnostics `LARP_GPU_TIMING` only).
+        #[cfg(feature = "diagnostics")]
+        firsts.reserve(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
-        let mut prelude: Vec<PreludeWork<CardFill>> = Vec::new();
         let fold_barriers = !own && !dred_on() && queue == crate::queues::GRAPHICS;
         #[cfg(feature = "diagnostics")]
         let fold_barriers = fold_barriers
@@ -21657,7 +21794,6 @@ impl Host {
         let mut noted = PreludeNotes { object_writes, ..PreludeNotes::default() };
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
-        let mut ends: Vec<usize> = Vec::new();
         let mut jobs: Vec<(usize, QueueJob)> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
         // `LARP_RT_BUILD_QUEUE=compute`: places in `lists` with RT build launches or waits.
@@ -21673,7 +21809,6 @@ impl Host {
         };
         let passthrough = prelude_passthrough();
         let parallel_preludes = !crate::cardzones::active();
-        let mut pending_preludes: Vec<(usize, Vec<PreludeWork<CardFill>>)> = Vec::new();
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         let mut mdei_hoisted_through: usize = 0;
         let mut in_preludes = false;
@@ -21727,6 +21862,7 @@ impl Host {
                 crate::submitzones::to(crate::submitzones::Place::Preludes);
                 in_preludes = true;
             }
+            #[cfg(feature = "diagnostics")]
             firsts.push(lists.len());
             let repeat = list.repeat();
             let rt_boundary = list.rt_boundary_now();
@@ -21734,14 +21870,14 @@ impl Host {
                 let repeat_sync = repeat.again && repeat.syncs;
                 let fills = list.prelude_fills(&mut noted);
                 if repeat_sync || !fills.is_empty() {
-                    materialize_solo(&mut pending_solo, &mut prelude);
+                    materialize_solo(&mut pending_solo, prelude);
                 }
-                queue_prelude(&mut prelude, repeat_sync, fills);
+                queue_prelude(prelude, repeat_sync, fills);
                 // Phase 18B: hoist MDEI argument gathers for `list` and any contiguous
                 // following read-only lists into ONE coalesced prelude compute pass,
                 // eliminating mid-render-pass Graphics<->Compute switches.
                 if i >= mdei_hoisted_through && list.has_mdei_pre() {
-                    materialize_solo(&mut pending_solo, &mut prelude);
+                    materialize_solo(&mut pending_solo, prelude);
                     let mut collected: Vec<std::sync::Arc<Vec<crate::indirect::MdeiDispatchBatch>>> = Vec::new();
                     if let Some(b) = list.mdei_batches() {
                         collected.push(b);
@@ -21803,18 +21939,19 @@ impl Host {
                         }
                         continue;
                     }
-                    materialize_solo(&mut pending_solo, &mut prelude);
+                    materialize_solo(&mut pending_solo, prelude);
                     if let Some(batches) = list.fold_barriers(true, unique) {
                         list.layouts_submitted();
-                        queue_barriers(&mut prelude, batches);
+                        queue_barriers(prelude, batches);
                     }
                     let standalone = if write_mark || separate {
                         if parallel_preludes && !prelude.is_empty() {
-                            pending_preludes.push((lists.len(), std::mem::take(&mut prelude)));
+                            let spare = free_prelude_vecs.pop().unwrap_or_default();
+                            pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
                             lists.push(None);
                             true
                         } else {
-                            self.flush_prelude(this_submission, &mut prelude, &mut lists)
+                            self.flush_prelude(this_submission, prelude, lists)
                         }
                     } else {
                         false
@@ -21847,13 +21984,14 @@ impl Host {
                         lists.push(Some(solo.list.clone().into()));
                         false
                     } else {
-                        materialize_solo(&mut pending_solo, &mut prelude);
+                        materialize_solo(&mut pending_solo, prelude);
                         if parallel_preludes && !prelude.is_empty() {
-                            pending_preludes.push((lists.len(), std::mem::take(&mut prelude)));
+                            let spare = free_prelude_vecs.pop().unwrap_or_default();
+                            pending_preludes.push((lists.len(), std::mem::replace(prelude, spare)));
                             lists.push(None);
                             true
                         } else {
-                            self.flush_prelude(this_submission, &mut prelude, &mut lists)
+                            self.flush_prelude(this_submission, prelude, lists)
                         }
                     }
                 } else {
@@ -21941,7 +22079,7 @@ impl Host {
             }
         }
         if !pending_preludes.is_empty() {
-            self.finish_parallel_preludes(this_submission, pending_preludes, &mut lists);
+            self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
         }
         let mut tail = if prelude.is_empty()
             && let Some(solo) = pending_solo.take()
@@ -21957,11 +22095,11 @@ impl Host {
                 None
             }
         } else {
-            materialize_solo(&mut pending_solo, &mut prelude);
+            materialize_solo(&mut pending_solo, prelude);
             if share_trailing_prelude(!prelude.is_empty(), late && fold_barriers) {
-                Some(self.open_prelude(&mut prelude))
+                Some(self.open_prelude(prelude))
             } else {
-                self.flush_prelude(this_submission, &mut prelude, &mut lists);
+                self.flush_prelude(this_submission, prelude, lists);
                 None
             }
         };
@@ -22090,7 +22228,7 @@ impl Host {
             None => (None, Vec::new(), None),
         };
         if let Some(tail) = tail {
-            tail.close(this_submission, &mut lists);
+            tail.close(this_submission, lists);
         }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -22133,7 +22271,7 @@ impl Host {
             if !pre_vec.is_empty() {
                 pre_count = pre_vec.len();
                 pre_needs_sends_at = needs_sends;
-                for e in &mut ends {
+                for e in &mut *ends {
                     *e += pre_count;
                 }
                 for (pos, _) in &mut jobs {
@@ -22145,8 +22283,7 @@ impl Host {
                 if pre_count == 1 {
                     lists.insert(0, pre_vec.pop().unwrap());
                 } else {
-                    pre_vec.extend(lists);
-                    lists = pre_vec;
+                    lists.splice(0..0, pre_vec);
                 }
                 // When title async compute is actively submitting and title draws
                 // follow `[pre_lists..., card_before...]` needing `sends_at`, place a
@@ -22417,6 +22554,7 @@ impl Host {
             }
             let _ = (i, started);
         }
+        #[cfg(feature = "diagnostics")]
         let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
@@ -33699,6 +33837,14 @@ fn dedup_layout_entry_indices(
         } else if seen_sub.insert((ptr, sub)) {
             keep.push(idx);
         }
+    }
+}
+
+#[inline]
+fn recycle_prelude_vec(mut work: Vec<PreludeWork<CardFill>>, free: &mut Vec<Vec<PreludeWork<CardFill>>>) {
+    work.clear();
+    if free.len() < 16 && work.capacity() > 0 && work.capacity() <= 64 {
+        free.push(work);
     }
 }
 
