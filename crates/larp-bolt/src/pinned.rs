@@ -50,9 +50,17 @@ pub fn collect_pinned_functions(
         }
     }
 
-    // 2. Any `.reloc` entry inside `.text`.
+    // 2. Any `.reloc` entry inside `.text`, plus any non-`.text` `DIR64` slot
+    // targeting a mid-function RVA (jump-table case / resume label).
     for rva in collect_text_relocs(pe, info, text_rva, text_end) {
         pinned_rvas.insert(rva);
+    }
+    for slot in collect_dir64_text_slots(pe, info, text_rva, text_end) {
+        if let Some(idx) = find_function(funcs, slot.target_rva)
+            && funcs[idx].begin_rva != slot.target_rva
+        {
+            pinned_rvas.insert(funcs[idx].begin_rva);
+        }
     }
 
     // 3. `rage_opt` dynamic `±0x4000000` `lock cmpxchg` sites inside `.text`.
@@ -97,17 +105,24 @@ pub fn collect_pinned_functions(
     Ok(pinned_funcs)
 }
 
-/// Collects every `.text` RVA referenced by an `IMAGE_REL_BASED_DIR64` base
-/// relocation in non-`.text` sections (`.rdata` vtables, function-pointer
-/// tables, global callbacks). Small functions called primarily via vtables
-/// incur an extra `E9` stub hop if moved without rewriting vtables.
-pub fn collect_indirect_text_targets(
+/// One `IMAGE_REL_BASED_DIR64` relocation slot outside `.text` whose value
+/// points into `.text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dir64Slot {
+    pub slot_rva: u32,
+    pub target_rva: u32,
+    pub in_rdata: bool,
+}
+
+/// Collects every non-`.text` `IMAGE_REL_BASED_DIR64` relocation slot pointing
+/// into `[text_rva, text_end)`, sorted by `slot_rva`.
+pub fn collect_dir64_text_slots(
     pe: &[u8],
     info: &ImageInfo,
     text_rva: u32,
     text_end: u32,
-) -> HashSet<u32> {
-    let mut out = HashSet::new();
+) -> Vec<Dir64Slot> {
+    let mut out = Vec::new();
     let Some(dir_off) = layout::data_directory_offset(pe, layout::dir::BASERELOC) else {
         return out;
     };
@@ -118,6 +133,12 @@ pub fn collect_indirect_text_targets(
     let Some(start) = info.rva_to_file_offset(rva).filter(|_| size != 0) else {
         return out;
     };
+    let rdata_range = info
+        .sections
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(".rdata"))
+        .map(|s| (s.rva, s.rva.saturating_add(s.virtual_size.min(s.file_size))));
+
     let (mut at, end) = (start as usize, (start as usize + size as usize).min(pe.len()));
     while at + 8 <= end {
         let (Some(page), Some(blk)) = (layout::read_u32(pe, at), layout::read_u32(pe, at + 4))
@@ -146,14 +167,91 @@ pub fn collect_indirect_text_targets(
                         && trva >= text_rva
                         && trva < text_end
                     {
-                        out.insert(trva);
+                        let in_rdata = rdata_range
+                            .is_some_and(|(rs, re)| slot_rva >= rs && slot_rva.saturating_add(8) <= re);
+                        out.push(Dir64Slot {
+                            slot_rva,
+                            target_rva: trva,
+                            in_rdata,
+                        });
                     }
                 }
             }
         }
         at += blk;
     }
+    out.sort_unstable_by_key(|s| s.slot_rva);
     out
+}
+
+/// Conservatively identifies `.rdata` `DIR64` slots belonging to switch jump tables.
+///
+/// Groups contiguous 8-byte `.rdata` `DIR64` runs and marks an entire run as a
+/// jump table whenever any slot in the run:
+/// - is referenced by a `RIP`-relative load/LEA inside a function containing an
+///   indirect branch (`hint_rvas`), or
+/// - points strictly inside a `.pdata` function (`begin_rva < target_rva < end_rva`).
+pub fn collect_jump_table_slots(
+    slots: &[Dir64Slot],
+    funcs: &[RuntimeFunction],
+    hint_rvas: &HashSet<u32>,
+) -> HashSet<u32> {
+    let mut jt = HashSet::new();
+    let rdata: Vec<Dir64Slot> = slots.iter().copied().filter(|s| s.in_rdata).collect();
+    let mut i = 0usize;
+    while i < rdata.len() {
+        let start = i;
+        i += 1;
+        while i < rdata.len() && rdata[i].slot_rva == rdata[i - 1].slot_rva.saturating_add(8) {
+            i += 1;
+        }
+        let run = &rdata[start..i];
+        let is_jt = run.iter().any(|s| {
+            hint_rvas.contains(&s.slot_rva)
+                || find_function(funcs, s.target_rva).is_some_and(|fi| funcs[fi].begin_rva != s.target_rva)
+        });
+        if is_jt {
+            for s in run {
+                jt.insert(s.slot_rva);
+            }
+        }
+    }
+    jt
+}
+
+/// Collects `.rdata` RVAs referenced literally in ButterCreme's Rust source tree
+/// so vtable/pointer slots inspected or patched by hooks are never rewritten.
+pub fn collect_pinned_rdata_slots(
+    info: &ImageInfo,
+    src_root: Option<&Path>,
+) -> Result<HashSet<u32>> {
+    let mut out = HashSet::new();
+    let Some(root) = src_root else {
+        return Ok(out);
+    };
+    let Some(rdata) = info.sections.iter().find(|s| s.name.eq_ignore_ascii_case(".rdata")) else {
+        return Ok(out);
+    };
+    let start = rdata.rva;
+    let end = rdata.rva.saturating_add(rdata.virtual_size.min(rdata.file_size));
+    scan_source_pinned_rvas(root, info.image_base, start, end, &mut out)?;
+    Ok(out)
+}
+
+/// Collects every `.text` RVA referenced by an `IMAGE_REL_BASED_DIR64` base
+/// relocation in non-`.text` sections (`.rdata` vtables, function-pointer
+/// tables, global callbacks). Small functions called primarily via vtables
+/// incur an extra `E9` stub hop if moved without rewriting vtables.
+pub fn collect_indirect_text_targets(
+    pe: &[u8],
+    info: &ImageInfo,
+    text_rva: u32,
+    text_end: u32,
+) -> HashSet<u32> {
+    collect_dir64_text_slots(pe, info, text_rva, text_end)
+        .into_iter()
+        .map(|s| s.target_rva)
+        .collect()
 }
 
 fn collect_text_relocs(pe: &[u8], info: &ImageInfo, text_rva: u32, text_end: u32) -> Vec<u32> {

@@ -1,0 +1,271 @@
+<#
+.SYNOPSIS
+    Offline profile-guided PE32+ hot-code layout helper for ButterCreme-FullNative (larp-bolt v2).
+.DESCRIPTION
+    Builds (or reuses) `larp-bolt.exe`, optionally converts an AMD uProf session directory or
+    Windows ETW `.etl` trace into a hot-address profile, and emits a relocated guest PE32+
+    binary (`game_scarlett_master.bolt.exe`) without ever modifying or overwriting the original
+    `game_scarlett_master.exe`.
+
+    NOTE ON `llvm-bolt` vs `larp.exe`:
+    `llvm-bolt` does not support Windows PE/COFF binaries (and is not installed locally).
+    Host `larp.exe` code layout is handled by 2-stage LLVM PGO + Fat-LTO via
+    `scripts\build-pgo.ps1`. This script targets only the guest PE32+ executable
+    (`game_scarlett_master.exe`) via ButterCreme's native `larp-bolt` crate.
+.EXAMPLE
+    .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "C:\path\to\report.csv"
+.EXAMPLE
+    .\scripts\bolt\run-larp-bolt.ps1 -ProfilePath "report.csv","lbr_edges.csv" -HotBudgetMb 6 -AslrBase 0x7ff6a1200000
+.EXAMPLE
+    .\scripts\bolt\run-larp-bolt.ps1 -UProfSessionDir "C:\path\to\AMDuProf-Attached-..." -HotBudgetMb 8
+.EXAMPLE
+    .\scripts\bolt\run-larp-bolt.ps1 -EtlPath "C:\path\to\trace.etl" -HotBudgetMb 6
+#>
+[CmdletBinding()]
+param(
+    [string]$InputExe = '%LARP_GAME_DIR%\game_scarlett_master.exe',
+    [string]$OutputExe = '',
+    [string[]]$ProfilePath = @(),
+    [string]$UProfSessionDir = '',
+    [string]$EtlPath = '',
+    [string]$AslrBase = '',
+    [string]$ImageBase = '',
+    [ValidateRange(1, 16)]
+    [int]$HotBudgetMb = 6,
+    [ValidateRange(0, 4)]
+    [int]$Hops = 1,
+    [string]$BoltExe = '',
+    [ValidateSet('fast-rel', 'release')]
+    [string]$BuildProfile = 'fast-rel',
+    [string]$ScanSrc = '',
+    [switch]$SkipScanSrc,
+    [switch]$SkipIndirect,
+    [switch]$NoRetargetRdata,
+    [switch]$NoVerify,
+    [string]$WorkDir = '',
+    [string]$CopyToCacheDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = (Resolve-Path -LiteralPath (Join-Path (Join-Path $PSScriptRoot '..') '..')).Path
+if (-not $ScanSrc) {
+    $ScanSrc = $repoRoot
+}
+if (-not $OutputExe) {
+    $inDir = Split-Path -Parent $InputExe
+    $OutputExe = Join-Path $inDir 'game_scarlett_master.bolt.exe'
+}
+
+if (-not (Test-Path -LiteralPath $InputExe -PathType Leaf)) {
+    throw "Input executable not found: '$InputExe'"
+}
+
+$inFull = [System.IO.Path]::GetFullPath($InputExe)
+$outFull = [System.IO.Path]::GetFullPath($OutputExe)
+if ([string]::Equals($inFull, $outFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to overwrite the original executable '$inFull'. Pass a distinct -OutputExe path."
+}
+$outLeaf = Split-Path -Leaf $outFull
+if ([string]::Equals($outLeaf, 'game_scarlett_master.exe', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $inDirFull = Split-Path -Parent $inFull
+    $outDirFull = Split-Path -Parent $outFull
+    if ([string]::Equals($inDirFull, $outDirFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to overwrite '$inFull' in place."
+    }
+}
+
+$resolvedProfiles = New-Object System.Collections.Generic.List[string]
+foreach ($p in $ProfilePath) {
+    if ([string]::IsNullOrWhiteSpace($p)) {
+        continue
+    }
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+        throw "Profile file not found: '$p'"
+    }
+    $resolvedProfiles.Add((Resolve-Path -LiteralPath $p).Path)
+}
+
+if (-not $WorkDir) {
+    $WorkDir = Join-Path ([System.IO.Path]::GetTempPath()) 'larp-bolt-work'
+}
+
+if ($UProfSessionDir) {
+    if (-not (Test-Path -LiteralPath $UProfSessionDir -PathType Container)) {
+        throw "AMD uProf session directory not found: '$UProfSessionDir'"
+    }
+    $existingCsv = Join-Path $UProfSessionDir 'report.csv'
+    if (Test-Path -LiteralPath $existingCsv -PathType Leaf) {
+        Write-Host "[larp-bolt] Reusing existing uProf report: $existingCsv"
+        $resolvedProfiles.Add((Resolve-Path -LiteralPath $existingCsv).Path)
+    } else {
+        $uprofCli = Get-Command -Name 'AMDuProfCLI.exe' -ErrorAction SilentlyContinue
+        if (-not $uprofCli) {
+            throw "AMDuProfCLI.exe not found on PATH; cannot convert '$UProfSessionDir'."
+        }
+        New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+        $uprofOut = Join-Path $WorkDir 'uprof-report'
+        New-Item -ItemType Directory -Path $uprofOut -Force | Out-Null
+        Write-Host "[larp-bolt] Exporting AMD uProf session -> $uprofOut"
+        & $uprofCli.Source report --input-dir $UProfSessionDir --show-percentage --cutoff 0 --report-output $uprofOut
+        if ($LASTEXITCODE -ne 0) {
+            throw "AMDuProfCLI report failed with exit code $LASTEXITCODE."
+        }
+        $genCsv = Join-Path $uprofOut 'report.csv'
+        if (-not (Test-Path -LiteralPath $genCsv -PathType Leaf)) {
+            throw "AMDuProfCLI completed without producing '$genCsv'."
+        }
+        $resolvedProfiles.Add($genCsv)
+    }
+}
+
+$detectedEtlBase = ''
+if ($EtlPath) {
+    if (-not (Test-Path -LiteralPath $EtlPath -PathType Leaf)) {
+        throw "ETW trace not found: '$EtlPath'"
+    }
+    $xperf = Get-Command -Name 'xperf.exe' -ErrorAction SilentlyContinue
+    if (-not $xperf) {
+        throw "xperf.exe not found on PATH; cannot convert '$EtlPath'."
+    }
+    New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+    $etwTxt = Join-Path $WorkDir 'etw_profile.txt'
+    Write-Host "[larp-bolt] Exporting ETW profile -> $etwTxt"
+    & $xperf.Source -i $EtlPath -o $etwTxt -a profile -detail
+    if ($LASTEXITCODE -ne 0) {
+        throw "xperf profile export failed with exit code $LASTEXITCODE."
+    }
+    if (-not $AslrBase) {
+        $imgTxt = Join-Path $WorkDir 'etw_imageload.txt'
+        & $xperf.Source -i $EtlPath -o $imgTxt -a dumper -range 0 100000000 2>$null
+        if (Test-Path -LiteralPath $imgTxt -PathType Leaf) {
+            $match = Select-String -Path $imgTxt -Pattern 'I-DCStart|ImageLoad' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Line -match 'larp-image|game_scarlett' -and $_.Line -match '(0x[0-9a-fA-F]{8,16})' } |
+                Select-Object -First 1
+            if ($match -and ($match.Line -match '(0x[0-9a-fA-F]{8,16})')) {
+                $detectedEtlBase = $Matches[1]
+                Write-Host "[larp-bolt] Detected guest module base from ETW: $detectedEtlBase"
+            }
+        }
+    }
+    $resolvedProfiles.Add($etwTxt)
+}
+
+if ($resolvedProfiles.Count -eq 0) {
+    throw 'At least one profile input is required (-ProfilePath, -UProfSessionDir, or -EtlPath).'
+}
+
+if (-not $BoltExe) {
+    $targetRoot = $env:CARGO_TARGET_DIR
+    if (-not $targetRoot) {
+        $targetRoot = Join-Path $repoRoot 'target'
+    }
+    $candidates = @(
+        (Join-Path (Join-Path $targetRoot $BuildProfile) 'larp-bolt.exe'),
+        (Join-Path (Join-Path $targetRoot 'release') 'larp-bolt.exe'),
+        (Join-Path (Join-Path $targetRoot 'fast-rel') 'larp-bolt.exe')
+    )
+    foreach ($cand in $candidates) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) {
+            $BoltExe = $cand
+            break
+        }
+    }
+    if (-not $BoltExe) {
+        Write-Host "[larp-bolt] Building larp-bolt (--profile $BuildProfile)..."
+        Push-Location -LiteralPath $repoRoot
+        try {
+            & cargo build --profile $BuildProfile -p larp-bolt
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build -p larp-bolt failed with exit code $LASTEXITCODE."
+            }
+        } finally {
+            Pop-Location
+        }
+        $BoltExe = Join-Path (Join-Path $targetRoot $BuildProfile) 'larp-bolt.exe'
+    }
+}
+
+if (-not (Test-Path -LiteralPath $BoltExe -PathType Leaf)) {
+    throw "larp-bolt executable not found: '$BoltExe'"
+}
+
+$argsList = New-Object System.Collections.Generic.List[string]
+$argsList.Add('--input')
+$argsList.Add($inFull)
+$argsList.Add('--output')
+$argsList.Add($outFull)
+foreach ($prof in $resolvedProfiles) {
+    $argsList.Add('--profile')
+    $argsList.Add($prof)
+}
+$argsList.Add('--hot-budget-mb')
+$argsList.Add($HotBudgetMb.ToString())
+$argsList.Add('--hops')
+$argsList.Add($Hops.ToString())
+if (-not $SkipScanSrc) {
+    $argsList.Add('--scan-src')
+    $argsList.Add($ScanSrc)
+}
+$effectiveAslr = $AslrBase
+if (-not $effectiveAslr -and $detectedEtlBase) {
+    $effectiveAslr = $detectedEtlBase
+}
+if ($effectiveAslr) {
+    $argsList.Add('--aslr-base')
+    $argsList.Add($effectiveAslr)
+} elseif ($ImageBase) {
+    $argsList.Add('--image-base')
+    $argsList.Add($ImageBase)
+}
+if ($SkipIndirect) {
+    $argsList.Add('--skip-indirect')
+}
+if ($NoRetargetRdata) {
+    $argsList.Add('--no-retarget-rdata')
+}
+if (-not $NoVerify) {
+    $argsList.Add('--verify')
+}
+
+Write-Host '[larp-bolt] Note: llvm-bolt does not support Windows PE/COFF (not installed locally).'
+Write-Host '[larp-bolt] Host larp.exe layout is handled by LLVM PGO + Fat-LTO (scripts\build-pgo.ps1).'
+Write-Host "[larp-bolt] Binary   : $BoltExe"
+Write-Host "[larp-bolt] Input    : $inFull (read-only)"
+Write-Host "[larp-bolt] Output   : $outFull"
+Write-Host "[larp-bolt] Budget   : $HotBudgetMb MiB (clamped 1..=16 MiB and available code)"
+Write-Host "[larp-bolt] Profiles : $($resolvedProfiles.Count)"
+
+$outputLines = & $BoltExe @argsList
+$exitCode = $LASTEXITCODE
+foreach ($line in $outputLines) {
+    Write-Host $line
+}
+if ($exitCode -ne 0) {
+    throw "larp-bolt exited with code $exitCode."
+}
+
+$sourceHash = ''
+$movedSummary = ''
+$hotSummary = ''
+foreach ($line in $outputLines) {
+    $s = [string]$line
+    if ($s -match '^source hash\s+([0-9a-fA-F]{64})') {
+        $sourceHash = $Matches[1]
+    } elseif ($s -match '^moved funcs\s+(.+)$') {
+        $movedSummary = $Matches[1].Trim()
+    } elseif ($s -match '^\.texthot VA\s+(.+)$') {
+        $hotSummary = $Matches[1].Trim()
+    }
+}
+
+Write-Host "[larp-bolt] Summary  : budget=${HotBudgetMb}MiB | moved=($movedSummary) | texthot=($hotSummary)"
+Write-Host "[larp-bolt] To use   : set LARP_BOLT_IMAGE=$outFull"
+
+if ($CopyToCacheDir -and $sourceHash.Length -ge 16) {
+    $imagesDir = Join-Path $CopyToCacheDir 'images'
+    New-Item -ItemType Directory -Path $imagesDir -Force | Out-Null
+    $cacheDst = Join-Path $imagesDir ("larp-bolt-{0}.exe" -f $sourceHash.Substring(0, 16))
+    Copy-Item -LiteralPath $outFull -Destination $cacheDst -Force
+    Write-Host "[larp-bolt] Copied   : $cacheDst (auto-discovered by larp.exe)"
+}

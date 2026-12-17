@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl};
 
 use crate::pdata::RuntimeFunction;
+use crate::pinned::Dir64Slot;
 
 /// Minimum and maximum sizes for functions eligible for `.text.hot` packing.
 pub const MIN_FUNC_BYTES: u32 = 16;
@@ -129,6 +130,15 @@ pub fn analyze_function(
             if !co.has_displacement() || co.displacement_size() != 4 {
                 ok = false;
                 break;
+            }
+            if let Some(trva) = target_va
+                .checked_sub(image_base)
+                .and_then(|v| u32::try_from(v).ok())
+                && trva >= text_rva
+                && trva < text_end
+            {
+                // If this references a mid-function RVA in another function, `lib.rs` will pin it.
+                mid_function_targets.insert(trva);
             }
         }
     }
@@ -312,6 +322,146 @@ pub fn retarget_unmoved_function(
     patches.len()
 }
 
+/// Scans one `.pdata` function to discover:
+/// - `mid_function_targets`: external non-call branch targets and `RIP`-relative
+///   `.text` references (callers filter `trva != func.begin_rva` to pin any
+///   function referenced mid-body).
+/// - `jump_table_hints`: `.rdata` `RIP`-relative addresses referenced by functions
+///   that execute an indirect branch (`FlowControl::IndirectBranch`, i.e. switch
+///   jump tables), so [`crate::pinned::collect_jump_table_slots`] keeps those
+///   contiguous `DIR64` runs untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_jump_table_hints(
+    func_bytes: &[u8],
+    begin_rva: u32,
+    image_base: u64,
+    text_rva: u32,
+    text_end: u32,
+    rdata_range: Option<(u32, u32)>,
+    mid_function_targets: &mut HashSet<u32>,
+    jump_table_hints: &mut HashSet<u32>,
+) {
+    if func_bytes.is_empty() {
+        return;
+    }
+    let start_va = image_base + u64::from(begin_rva);
+    let end_va = start_va + func_bytes.len() as u64;
+    let mut decoder = Decoder::with_ip(64, func_bytes, start_va, DecoderOptions::NONE);
+    let mut has_indirect_branch = false;
+    let mut local_rdata_refs: Vec<u32> = Vec::new();
+
+    while decoder.can_decode() {
+        let ins = decoder.decode();
+        if ins.code() == Code::INVALID {
+            break;
+        }
+        match ins.flow_control() {
+            FlowControl::IndirectBranch => {
+                has_indirect_branch = true;
+            }
+            FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch => {
+                let target_va = ins.near_branch_target();
+                if target_va != 0
+                    && (target_va < start_va || target_va >= end_va)
+                    && let Some(trva) = target_va
+                        .checked_sub(image_base)
+                        .and_then(|v| u32::try_from(v).ok())
+                    && trva >= text_rva
+                    && trva < text_end
+                {
+                    mid_function_targets.insert(trva);
+                }
+            }
+            _ => {}
+        }
+        if ins.is_ip_rel_memory_operand()
+            && let Some(trva) = ins
+                .ip_rel_memory_address()
+                .checked_sub(image_base)
+                .and_then(|v| u32::try_from(v).ok())
+        {
+            if trva >= text_rva
+                && trva < text_end
+                && (trva < begin_rva || trva >= begin_rva.saturating_add(func_bytes.len() as u32))
+            {
+                mid_function_targets.insert(trva);
+            }
+            if let Some((rs, re)) = rdata_range
+                && trva >= rs
+                && trva < re
+            {
+                local_rdata_refs.push(trva);
+            }
+        }
+    }
+
+    if has_indirect_branch {
+        jump_table_hints.extend(local_rdata_refs);
+    }
+}
+
+/// Retargets `.rdata` `IMAGE_REL_BASED_DIR64` vtable and function-pointer slots
+/// pointing to relocated hot functions so indirect/virtual calls enter `.texthot`
+/// directly without bouncing through 5-byte `E9` stubs. The existing `.reloc`
+/// entry remains intact so Windows ASLR rebases the new VA automatically.
+///
+/// Strictly skips:
+/// - non-`.rdata` slots (`.data`, `.tls`, etc.),
+/// - slots classified as switch jump-table entries (`jump_table_slots`),
+/// - slots targeting pinned functions (`pinned_target_rvas`), and
+/// - `.rdata` slots referenced literally in ButterCreme's source (`pinned_slot_rvas`).
+///
+/// Returns `(retargeted_count, skipped_jump_table_count)`.
+pub fn retarget_rdata_dir64(
+    pe: &mut [u8],
+    info: &larp_pe::ImageInfo,
+    slots: &[Dir64Slot],
+    jump_table_slots: &HashSet<u32>,
+    pinned_target_rvas: &HashSet<u32>,
+    pinned_slot_rvas: &HashSet<u32>,
+    moved_map: &HashMap<u32, u32>,
+) -> (usize, usize) {
+    let mut retargeted = 0usize;
+    let mut skipped_jt = 0usize;
+    for slot in slots {
+        if !slot.in_rdata {
+            continue;
+        }
+        if jump_table_slots.contains(&slot.slot_rva) {
+            if moved_map.contains_key(&slot.target_rva) {
+                skipped_jt += 1;
+            }
+            continue;
+        }
+        if pinned_target_rvas.contains(&slot.target_rva)
+            || pinned_slot_rvas.contains(&slot.slot_rva)
+        {
+            continue;
+        }
+        let Some(&new_rva) = moved_map.get(&slot.target_rva) else {
+            continue;
+        };
+        let Some(fo) = info.rva_to_file_offset(slot.slot_rva).map(|o| o as usize) else {
+            continue;
+        };
+        if fo + 8 > pe.len() {
+            continue;
+        }
+        let Some(old_va) = info.image_base.checked_add(u64::from(slot.target_rva)) else {
+            continue;
+        };
+        let Some(new_va) = info.image_base.checked_add(u64::from(new_rva)) else {
+            continue;
+        };
+        if pe[fo..fo + 8] != old_va.to_le_bytes() {
+            continue;
+        }
+        pe[fo..fo + 8].copy_from_slice(&new_va.to_le_bytes());
+        retargeted += 1;
+    }
+    (retargeted, skipped_jt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +515,46 @@ mod tests {
         let _ = udec.decode();
         let u1 = udec.decode();
         assert_eq!(u1.near_branch_target(), image_base + 0x0B20_0100);
+    }
+
+    #[test]
+    fn indirect_branch_and_non_simple_unwind_stay_unmovable() {
+        let image_base = 0x1_4000_0000u64;
+        // `lea rax, [rip + 0x1ff9]` (-> 0x3000 in .rdata); `jmp rax`; padded with `nop`s to 16 B.
+        let mut switch_fn = [0x90u8; 16];
+        switch_fn[0..7].copy_from_slice(&[0x48, 0x8D, 0x05, 0xF9, 0x1F, 0x00, 0x00]);
+        switch_fn[7..9].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+        let rf = RuntimeFunction {
+            begin_rva: 0x1000,
+            end_rva: 0x1010,
+            unwind_rva: 0x5000,
+            simple_unwind: true,
+        };
+        let mut mid = HashSet::new();
+        let a = analyze_function(0, rf, &switch_fn, image_base, 0x1000, 0x2000, &mut mid);
+        assert!(!a.movable, "indirect branch (switch jump table) must stay unmovable");
+
+        let mut hints = HashSet::new();
+        collect_jump_table_hints(
+            &switch_fn,
+            0x1000,
+            image_base,
+            0x1000,
+            0x2000,
+            Some((0x3000, 0x4000)),
+            &mut mid,
+            &mut hints,
+        );
+        assert!(hints.contains(&0x3000));
+
+        // Clean `nop; ...; ret` function with `simple_unwind = false` (SEH handler) must stay unmovable.
+        let mut seh_fn = [0x90u8; 16];
+        seh_fn[15] = 0xC3;
+        let rf_seh = RuntimeFunction {
+            simple_unwind: false,
+            ..rf
+        };
+        let a_seh = analyze_function(0, rf_seh, &seh_fn, image_base, 0x1000, 0x2000, &mut mid);
+        assert!(!a_seh.movable, "SEH/CHAININFO function must stay unmovable");
     }
 }
