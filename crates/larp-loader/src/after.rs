@@ -32,6 +32,16 @@ const AFTER_STUB_STRIDE: usize = 32;
 static AFTER_SLAB: Mutex<AfterSlab> = Mutex::new(AfterSlab { base: 0, used: 0 });
 
 unsafe fn alloc_after_stub(code: &[u8]) -> Option<usize> {
+    if code.len() > AFTER_STUB_STRIDE {
+        return None;
+    }
+    // Prefer the trailing co-located `stub_slab` (when active and within ±2 GiB of the
+    // image, `call_site` also emits a direct `call rel32` without a relay).
+    if let Some(addr) = crate::windows::alloc_from_stub_slab(AFTER_STUB_STRIDE, AFTER_STUB_STRIDE) {
+        // SAFETY: exclusively carved slice inside `stub_slab` (never freed via `VirtualFree`;
+        // `write_slab_code` preserves pre-launch RWX instead of stripping execute permission).
+        return unsafe { crate::tls::write_slab_code(addr, AFTER_STUB_STRIDE, code) }.then_some(addr);
+    }
     let mut slab = AFTER_SLAB.lock().unwrap_or_else(|e| e.into_inner());
     if slab.base == 0 || slab.used + AFTER_STUB_STRIDE > AFTER_SLAB_BYTES {
         // SAFETY: reserving a fresh RW slab that we immediately flip to RX after writing.
@@ -195,6 +205,10 @@ larp_after_thunk:
 /// it, no exception through it); no title code runs yet.
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
+    // SAFETY: mapped code, by contract; check before leaking `Site` or consuming a slab slot.
+    if old[0] != 0xE8 || unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
     let site: *const Site = Box::leak(Box::new(Site { callee, after, cookie }));
     // `mov r11, site_ptr; mov rax, thunk; jmp rax`, in a page of its own.
