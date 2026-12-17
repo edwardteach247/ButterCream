@@ -2690,7 +2690,9 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
 /// active, so Series S (`FFX_FSR4`) falls back cleanly to native TAAU (6).
 pub fn upscaler_fallback(base: usize, mode: &larp_game::hooks::UpscalerMode) {
     UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
-    hook_own_upscaler_sizes(base, mode);
+    // V4-A7 / W8A-2 (#6755): match `upscaler()` above — do not install
+    // `hook_own_upscaler_sizes` when `LARP_UPSCALER=off` or `--safe-strict`
+    // (crashes 4/4 on startup).
     let f = &mode.pick;
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
