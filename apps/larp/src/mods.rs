@@ -417,9 +417,62 @@ pub fn load_mods() {
     load_from(&mod_dirs(), load_library, report);
 }
 
+/// Returns whether `VISE_STATUS_TOGGLE_VK` should be defaulted to `"0"` so
+/// VISE's bundled `vise-menu.asi` starts its diagnostic status overlay hidden
+/// without stealing a hotkey (`08-victory-xmem` `f89a5870`, GPL-3.0-or-later).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn should_default_vise_status_vk(existing: Option<&OsStr>) -> bool {
+    existing.is_none()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_vise_mod_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "vicehook.dll"
+        || (lower.starts_with("vise") && (lower.ends_with(".dll") || lower.ends_with(".asi")))
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn has_vise_payload(dirs: &[PathBuf], exe_dir: Option<&Path>) -> bool {
+    if exe_dir.is_some_and(|d| {
+        d.join("vise_core.dll").is_file() || d.join("vise").join("vise_core.dll").is_file()
+    }) {
+        return true;
+    }
+    if dirs.iter().any(|d| is_all_off(d)) {
+        return false;
+    }
+    dirs.iter().any(|dir| {
+        dir.join("vise").join("vise_core.dll").is_file()
+            || mod_files(dir).iter().any(|p| is_vise_mod_name(&file_name(p)))
+    })
+}
+
+/// Defaults `VISE_STATUS_TOGGLE_VK=0` (when unset by the user) if a VISE or
+/// `ViceHook` payload is present, before loading any DLL so `set_var` runs
+/// while startup is still single-threaded.
+#[cfg(windows)]
+fn ensure_vise_status_default() {
+    if !should_default_vise_status_vk(std::env::var_os("VISE_STATUS_TOGGLE_VK").as_deref()) {
+        return;
+    }
+    let mods_disabled = std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
+    let dirs = if mods_disabled { Vec::new() } else { mod_dirs() };
+    let exe = std::env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    if has_vise_payload(&dirs, exe_dir) {
+        // SAFETY: called from `load_all` during single-threaded startup before
+        // `load_winmm` / `load_mfg` / `load_mods` can spawn DLL threads.
+        unsafe { std::env::set_var("VISE_STATUS_TOGGLE_VK", "0") };
+        tracing::info!("mods: defaulted VISE_STATUS_TOGGLE_VK=0 (set explicitly to override)");
+    }
+}
+
 /// Loads `winmm.dll` (a proxy beside `larp.exe`, else Windows' own), MFG
 /// Unlocker and `mods\`, in that order.
 pub fn load_all(host: crate::host_name::Guard) {
+    #[cfg(windows)]
+    ensure_vise_status_default();
     load_winmm(host.shown_as());
     load_mfg();
     load_mods();
@@ -478,7 +531,10 @@ fn load_winmm(_host_name: Option<&str>) {}
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, error_meaning, load_folders, load_from, windows_reserved};
+    use super::{
+        ModEvent, error_meaning, has_vise_payload, load_folders, load_from,
+        should_default_vise_status_vk, windows_reserved,
+    };
     use std::path::{Path, PathBuf};
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
@@ -604,5 +660,38 @@ mod tests {
         assert!(error_meaning(127).is_some());
         assert!(error_meaning(193).is_some());
         assert_eq!(error_meaning(5), None);
+    }
+
+    #[test]
+    fn vise_status_vk_defaults_only_when_unset_and_payload_detected() {
+        use std::ffi::OsStr;
+
+        assert!(should_default_vise_status_vk(None));
+        assert!(!should_default_vise_status_vk(Some(OsStr::new("HOME"))));
+        assert!(!should_default_vise_status_vk(Some(OsStr::new("0"))));
+        assert!(!should_default_vise_status_vk(Some(OsStr::new(""))));
+
+        let temp = Temp::new("vise");
+        let mods = temp.0.join("mods");
+        let exe = temp.0.join("bin");
+        assert!(!has_vise_payload(&[mods.clone()], Some(&exe)));
+
+        temp.write("mods/other.dll", "");
+        assert!(!has_vise_payload(&[mods.clone()], Some(&exe)));
+
+        let hook = temp.write("mods/ViceHook.dll", "");
+        assert!(has_vise_payload(&[mods.clone()], Some(&exe)));
+
+        let marker = temp.write("mods/all-off.txt", "");
+        assert!(!has_vise_payload(&[mods.clone()], Some(&exe)));
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(hook).unwrap();
+
+        let nested = temp.write("mods/vise/vise_core.dll", "");
+        assert!(has_vise_payload(&[mods.clone()], Some(&exe)));
+        std::fs::remove_file(nested).unwrap();
+
+        temp.write("bin/vise_core.dll", "");
+        assert!(has_vise_payload(&[mods], Some(&exe)));
     }
 }
