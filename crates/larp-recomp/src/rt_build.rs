@@ -1,0 +1,1192 @@
+//! Opt-in native-Rust recompilation of retail `1.0.2.1` `build_b`
+//! (`0x143260DB0..0x143261FAD`, 4,606 B — `phase 78` RT BVH staging,
+//! compaction, BLAS/TLAS batched builds, and dynamic updates).
+//!
+//! Gated behind `LARP_RECOMP_BUILD_B=1` (**default OFF**). Fail-closed unless:
+//! - `blake3_hex` starts with retail 1.0.2.1 prefix `b99f876b74d4a77f`,
+//! - the mapped PE header's `SizeOfImage` covers all verified RVAs,
+//! - the 24-byte entry prologue (`+0x0326_0DB0`), 6-byte Loop 1 header
+//!   (`+0x0326_1032`), 17-byte epilogue (`+0x0326_1F9D`), and all 11 `i32`
+//!   entries of jump table `+0x0675_6AF4` match retail `1.0.2.1` verbatim.
+//!
+//! Optimizations over stock `0x143260DB0` (preserving exact observable state):
+//! - Memoizes Loop 1's resolved `items_634c` SwissTable value pointers into a
+//!   reusable TLS buffer and reuses them in Loop 3 after validating matching
+//!   `count`, `items` pointer, `table_idx`, live `groups` pointer, and
+//!   `entry.key == item.key` (eliminating redundant SwissTable lookups while
+//!   staying 100% immune to any Loop 1/Loop 2 rehash).
+//! - Replaces stack `_chkstk` VLAs in Loops 2 and 3 with reusable TLS `Vec`s.
+//! - Prefetches 4 entries ahead (`prefetcht0`) in Loops 1, 2, 3 (both item and
+//!   memoized value pointer), and 5.
+//! - Hoists Loop 1's PSO table pointer chain (`0x14840DAA8`/`0x14840DAB8`)
+//!   outside the loop and elides redundant `vtable+0x60` (`SetPSO`) calls when
+//!   consecutive items pick the same non-null PSO (reloading and invalidating
+//!   across the slow path `0x143261390..0x14326140F` that calls `0x143261FB0`).
+
+#![cfg(all(windows, target_arch = "x86_64"))]
+
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
+
+use crate::{DetourPool, FunctionTarget, RecompStatus, install_detour};
+
+const BUILD_1021: &str = "b99f876b74d4a77f";
+
+/// Stage indices emitted to the optional `LARP_P78_PROFILE` / Tracy probe.
+pub const STAGE_PRE: u8 = 0;
+pub const STAGE_L1: u8 = 1;
+pub const STAGE_L2: u8 = 2;
+pub const STAGE_RT_2E8: u8 = 3;
+pub const STAGE_L3: u8 = 4;
+pub const STAGE_RT_2E0_BLAS: u8 = 5;
+pub const STAGE_RT_2F0: u8 = 6;
+pub const STAGE_RT_2E0_TLAS: u8 = 7;
+pub const STAGE_L4: u8 = 8;
+pub const STAGE_L5: u8 = 9;
+pub const STAGE_COUNT: usize = 10;
+
+pub type StageProbeFn = extern "win64" fn(u8);
+
+const RVA_BUILD_B: usize = 0x0326_0DB0;
+const RVA_LOOP1_HDR: usize = 0x0326_1032;
+const RVA_EPILOGUE: usize = 0x0326_1F9D;
+const RVA_JUMP_TABLE: usize = 0x0675_6AF4;
+const MIN_IMAGE_SIZE: usize = RVA_JUMP_TABLE + JUMP_TABLE_1021.len() * 4;
+
+// First 24 bytes of `0x143260DB0` (stops before `mov rsi, rcx` and `gs:[0x58]`).
+const PROLOGUE_1021: [u8; 24] = [
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
+    0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8,
+    0x00, 0x00, 0x00, 0x48, 0x8D, 0xAC, 0x24, 0x80,
+];
+
+const LOOP1_HDR_1021: [u8; 6] = [0x8B, 0x1D, 0x14, 0x53, 0x1A, 0x05];
+
+const EPILOGUE_1021: [u8; 17] = [
+    0x48, 0x8D, 0x65, 0x28, 0x5B, 0x5F, 0x5E, 0x41,
+    0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0x5D,
+    0xC3,
+];
+
+// 11 `i32` offsets relative to `0x146756AF4` for `kind` 0..=10.
+const JUMP_TABLE_1021: [i32; 11] = [
+    -0x34F_5881, // 0 -> 0x143261273
+    -0x34F_5881, // 1 -> 0x143261273
+    -0x34F_582E, // 2 -> 0x1432612C6
+    -0x34F_57C4, // 3 -> 0x143261330
+    -0x34F_57B1, // 4 -> 0x143261343
+    -0x34F_5808, // 5 -> 0x1432612EC
+    -0x34F_57F5, // 6 -> 0x1432612FF
+    -0x34F_57CE, // 7 -> 0x143261326
+    -0x34F_56BE, // 8 -> 0x143261436 (default)
+    -0x34F_578E, // 9 -> 0x143261366
+    -0x34F_5798, // 10 -> 0x14326135C
+];
+
+// Callee RVAs (retail 1.0.2.1).
+const FN_0003_7930: usize = 0x0003_7930;
+const FN_0007_51B0: usize = 0x0007_51B0;
+const FN_0007_5420: usize = 0x0007_5420;
+const FN_0261_DDC0: usize = 0x0261_DDC0;
+const FN_0326_0D50: usize = 0x0326_0D50;
+const FN_0326_1FB0: usize = 0x0326_1FB0;
+const FN_04E3_E310: usize = 0x04E3_E310;
+const FN_04E3_E340: usize = 0x04E3_E340;
+const FN_04E6_CF90: usize = 0x04E6_CF90;
+const FN_04E8_F430: usize = 0x04E8_F430;
+const FN_04E9_29D0: usize = 0x04E9_29D0;
+const FN_04EE_2B60: usize = 0x04EE_2B60;
+const FN_04FA_7A70: usize = 0x04FA_7A70;
+const FN_04FA_7A90: usize = 0x04FA_7A90;
+const FN_052A_0A00: usize = 0x052A_0A00;
+const FN_055B_B360: usize = 0x055B_B360;
+const FN_055D_B994: usize = 0x055D_B994;
+
+// Data / constant RVAs (retail 1.0.2.1).
+const RVA_NEG_ZERO_MASK: usize = 0x05FC_6F10;
+const RVA_7C1_73B0: usize = 0x07C1_73B0;
+const RVA_7C1_73B4: usize = 0x07C1_73B4;
+const RVA_ITEMS_634C: usize = 0x0840_634C;
+const RVA_ITEMS_6350: usize = 0x0840_6350;
+const RVA_ITEMS_635C: usize = 0x0840_635C;
+const RVA_ITEMS_6360: usize = 0x0840_6360;
+const RVA_840_6380: usize = 0x0840_6380;
+const RVA_840_6388: usize = 0x0840_6388;
+const RVA_840_6390: usize = 0x0840_6390;
+const RVA_840_6398: usize = 0x0840_6398;
+const RVA_840_63A0: usize = 0x0840_63A0;
+const RVA_840_63A8: usize = 0x0840_63A8;
+const RVA_840_63C2: usize = 0x0840_63C2;
+const RVA_840_63C6: usize = 0x0840_63C6;
+const RVA_840_63C8: usize = 0x0840_63C8;
+const RVA_840_63CC: usize = 0x0840_63CC;
+const RVA_840_63CE: usize = 0x0840_63CE;
+const RVA_840_6440: usize = 0x0840_6440;
+const RVA_840_C814: usize = 0x0840_C814;
+const RVA_SWISS_B: usize = 0x0840_D850;
+const RVA_SWISS_A: usize = 0x0840_D870;
+const RVA_ITEMS_D894: usize = 0x0840_D894;
+const RVA_ITEMS_D898: usize = 0x0840_D898;
+const RVA_TABLE_IDX: usize = 0x0840_D8A8;
+const RVA_840_D8D0: usize = 0x0840_D8D0;
+const RVA_FLAG_D8E1: usize = 0x0840_D8E1;
+const RVA_FLAG_D8E3: usize = 0x0840_D8E3;
+const RVA_FLAG_D8E4: usize = 0x0840_D8E4;
+const RVA_DISP_D8F0: usize = 0x0840_D8F0;
+const RVA_DISP_D8F4: usize = 0x0840_D8F4;
+const RVA_PSO_L1_OBJ: usize = 0x0840_DAA8;
+const RVA_PSO_FIX_OBJ: usize = 0x0840_DAB0;
+const RVA_PSO_L1_IDX: usize = 0x0840_DAB8;
+const RVA_PSO_FIX_IDX: usize = 0x0840_DAB9;
+const RVA_PSO_L4_OBJ: usize = 0x0840_DAC0;
+const RVA_PSO_L4_IDX: usize = 0x0840_DAC8;
+const RVA_840_DACA: usize = 0x0840_DACA;
+const RVA_840_DACC: usize = 0x0840_DACC;
+const RVA_840_DACE: usize = 0x0840_DACE;
+const RVA_840_DC78: usize = 0x0840_DC78;
+const RVA_840_DCB8: usize = 0x0840_DCB8;
+const RVA_840_DCC0: usize = 0x0840_DCC0;
+const RVA_842_07B0: usize = 0x0842_07B0;
+const RVA_842_07B8: usize = 0x0842_07B8;
+const RVA_842_07C0: usize = 0x0842_07C0;
+const RVA_842_07C8: usize = 0x0842_07C8;
+const RVA_842_07D8: usize = 0x0842_07D8;
+const RVA_842_07F8: usize = 0x0842_07F8;
+const RVA_PSO_L5_OBJ: usize = 0x0856_2680;
+const RVA_PSO_L5_IDX: usize = 0x0856_2688;
+const RVA_856_268A: usize = 0x0856_268A;
+const RVA_856_268C: usize = 0x0856_268C;
+const RVA_8D7_A9D0: usize = 0x08D7_A9D0;
+const RVA_999_EF14: usize = 0x0999_EF14;
+
+const SWISS_GROUP_BYTES: usize = 0x790;
+const SWISS_ENTRY_BYTES: usize = 0x78;
+
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static INSTALLED: AtomicBool = AtomicBool::new(false);
+static STAGE_PROBE: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RECOMP_BUILD_B")
+            .ok()
+            .and_then(|v| crate::parse_bool(&v))
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+pub fn is_installed() -> bool {
+    INSTALLED.load(Ordering::Acquire)
+}
+
+/// Registers (or clears) an optional stage-transition callback used when
+/// `LARP_P78_PROFILE=1` or Tracy is enabled alongside `LARP_RECOMP_BUILD_B=1`.
+pub fn set_stage_probe(probe: Option<StageProbeFn>) {
+    let ptr = probe.map_or(std::ptr::null_mut(), |f| f as *mut ());
+    STAGE_PROBE.store(ptr, Ordering::Release);
+}
+
+#[inline(always)]
+fn emit_stage(stage: u8) {
+    let ptr = STAGE_PROBE.load(Ordering::Relaxed);
+    if !ptr.is_null() {
+        // SAFETY: `ptr` was stored from a valid `StageProbeFn` via `set_stage_probe`.
+        let f: StageProbeFn = unsafe { std::mem::transmute(ptr) };
+        f(stage);
+    }
+}
+
+#[inline(always)]
+fn prefetch_t0(ptr: *const u8) {
+    if (ptr as usize) >= 0x10000 {
+        // SAFETY: x86 `prefetcht0` is a non-faulting hint even on unmapped addresses.
+        unsafe { core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0) };
+    }
+}
+
+#[inline]
+fn pe_size_of_image(base: usize) -> Option<usize> {
+    if base < 0x10000 {
+        return None;
+    }
+    // SAFETY: caller provides the base of a mapped PE image.
+    unsafe {
+        if (base as *const u16).read() != 0x5A4D {
+            return None;
+        }
+        let lfanew = ((base + 0x3C) as *const u32).read() as usize;
+        if !(0x40..=0x1000).contains(&lfanew) {
+            return None;
+        }
+        if ((base + lfanew) as *const u32).read() != 0x0000_4550 {
+            return None;
+        }
+        Some(((base + lfanew + 0x50) as *const u32).read() as usize)
+    }
+}
+
+fn verify_jump_table(bytes: &[u8]) -> bool {
+    if bytes.len() != JUMP_TABLE_1021.len() * 4 {
+        return false;
+    }
+    for (i, &expected) in JUMP_TABLE_1021.iter().enumerate() {
+        let got = i32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        if got != expected {
+            return false;
+        }
+    }
+    true
+}
+
+/// Installs the opt-in native `build_b` (`0x143260DB0`) detour if
+/// `LARP_RECOMP_BUILD_B=1` is set and all retail 1.0.2.1 byte signatures match.
+///
+/// # Safety
+/// Must be called before `spawn_main` starts title threads, while `base` points
+/// to the mapped title PE image and its stub slab is still writable.
+pub unsafe fn install(blake3_hex: &str, base: usize) -> bool {
+    if !enabled() || !blake3_hex.starts_with(BUILD_1021) {
+        return false;
+    }
+    let Some(size) = pe_size_of_image(base) else {
+        tracing::warn!("larp-recomp::rt_build: invalid PE header, staying on stock build_b");
+        return false;
+    };
+    if size < MIN_IMAGE_SIZE {
+        tracing::warn!(size, need = MIN_IMAGE_SIZE, "larp-recomp::rt_build: image too small, staying on stock");
+        return false;
+    }
+    // SAFETY: `size >= MIN_IMAGE_SIZE` covers all three slices inside the mapped image.
+    let (l1_ok, epi_ok, jt_ok) = unsafe {
+        let l1 = std::slice::from_raw_parts((base + RVA_LOOP1_HDR) as *const u8, LOOP1_HDR_1021.len());
+        let epi = std::slice::from_raw_parts((base + RVA_EPILOGUE) as *const u8, EPILOGUE_1021.len());
+        let jt = std::slice::from_raw_parts((base + RVA_JUMP_TABLE) as *const u8, JUMP_TABLE_1021.len() * 4);
+        (l1 == LOOP1_HDR_1021, epi == EPILOGUE_1021, verify_jump_table(jt))
+    };
+    if !l1_ok || !epi_ok || !jt_ok {
+        tracing::warn!(
+            l1_ok,
+            epi_ok,
+            jt_ok,
+            "larp-recomp::rt_build: retail 1.0.2.1 signature mismatch, staying on stock build_b"
+        );
+        return false;
+    }
+    crate::sync::init_base(base);
+    IMAGE_BASE.store(base, Ordering::Release);
+    let Some(mut pool) = DetourPool::new(base) else {
+        tracing::warn!("larp-recomp::rt_build: failed to allocate detour pool, staying on stock build_b");
+        return false;
+    };
+    let target = FunctionTarget {
+        name: "rt_build_b",
+        offset: RVA_BUILD_B,
+        prologue: &PROLOGUE_1021,
+        replacement: build_b_entry as *const () as usize,
+    };
+    // SAFETY: pre-launch single-threaded detour install on verified prologue.
+    let status = unsafe { install_detour(base, size, &mut pool, &target) };
+    pool.seal();
+    if status == RecompStatus::Done {
+        INSTALLED.store(true, Ordering::Release);
+        tracing::info!(
+            "larp-recomp::rt_build: installed opt-in native build_b at +0x0326_0DB0 (LARP_RECOMP_BUILD_B=1)"
+        );
+        true
+    } else {
+        tracing::warn!(?status, "larp-recomp::rt_build: detour failed, staying on stock build_b");
+        false
+    }
+}
+
+#[repr(C, align(16))]
+struct Align16([u32; 8]);
+
+#[repr(C)]
+struct SwissOut {
+    groups: *mut u8,
+    total_slots: u32,
+    slot: u32,
+    inserted: u8,
+    _pad: [u8; 7],
+}
+
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    groups: usize,
+    val: *mut u8,
+    key: u64,
+}
+
+#[derive(Default)]
+struct BuildBScratch {
+    memo: Vec<MemoEntry>,
+    l2_a: Vec<usize>,
+    l2_b: Vec<usize>,
+    l2_c: Vec<usize>,
+    rehyd_a: Vec<usize>,
+    rehyd_b: Vec<usize>,
+    rehyd_c: Vec<usize>,
+    blas_a: Vec<usize>,
+    blas_b: Vec<usize>,
+    blas_c: Vec<u8>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<BuildBScratch> = RefCell::new(BuildBScratch::default());
+}
+
+#[derive(Clone, Copy)]
+struct PsoTable {
+    pso_arr: *const usize,
+    meta: *const u8,
+    base_slot: u32,
+}
+
+impl PsoTable {
+    #[inline(always)]
+    unsafe fn load(base: usize, obj_rva: usize, idx_rva: usize) -> Self {
+        unsafe {
+            let obj = *((base + obj_rva) as *const *const u8);
+            let idx = *((base + idx_rva) as *const u8) as usize;
+            let desc = *(obj.add(0xC68) as *const *const u32);
+            let pso_arr = *(obj.add(0xC60) as *const *const usize);
+            let meta = *(obj.add(0xC70) as *const *const u8);
+            // `bextr ecx, dword ptr [desc + 4*idx], 0x90f` (start=15, len=9).
+            let base_slot = (desc.add(idx).read() >> 15) & 0x1FF;
+            Self { pso_arr, meta, base_slot }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn lookup(self, offset: u32, byte_off: usize) -> usize {
+        unsafe {
+            let row = self.base_slot.wrapping_add(offset) as usize;
+            let pso_idx = self.meta.add(row * 24 + byte_off).read() as usize;
+            self.pso_arr.add(pso_idx).read()
+        }
+    }
+}
+
+/// Exact mapping of the Loop 1 jump table (`0x146756AF4`, `kind` `0..=10`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn select_loop1_pso_offset(
+    kind: u32,
+    word0: u32,
+    flag_a: u8,
+    flag_b: u8,
+    d8e1: bool,
+    has_p8: bool,
+    w38: u32,
+    d10: i32,
+) -> u32 {
+    let fa2 = u32::from(flag_a).wrapping_add(u32::from(flag_a));
+    match kind {
+        0 | 1 => {
+            let mut r8 = fa2;
+            if has_p8 {
+                r8 |= w38 >> 31;
+            }
+            if flag_b != 0 {
+                r8 = 4;
+            }
+            if kind == 0 && (w38 & 0x4000_0000) != 0 {
+                r8 = 5;
+            }
+            if d8e1 { r8.wrapping_add(0x15) } else { r8 }
+        }
+        2 => {
+            let mut edx = fa2.wrapping_add(0x0A);
+            if has_p8 {
+                edx |= w38 >> 31;
+            }
+            if d8e1 { edx.wrapping_add(0x15) } else { edx }
+        }
+        3 => if d8e1 { 0x23 } else { 0x0F },
+        4 => if d8e1 { 0x24 } else { 0x10 },
+        5 => if d8e1 { 0x25 } else { 0x11 },
+        6 => {
+            let edx = if d10 == -1 {
+                0x12
+            } else if (word0 & (1 << 11)) != 0 {
+                fa2.wrapping_add(7)
+            } else {
+                fa2.wrapping_add(6)
+            };
+            if d8e1 && edx != 0x12 { edx.wrapping_add(0x15) } else { edx }
+        }
+        7 => 0x0E,
+        9 => 0x13,
+        10 => 0x14,
+        _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Loop3Emit {
+    Skip,
+    Rehydrate(usize, usize, usize),
+    Blas(usize, usize, u8),
+}
+
+/// Exact decision logic of Loop 3 (`0x1432619BC..0x143261A90`).
+#[inline]
+fn classify_loop3_item(r8d: u32, p18: usize, p20: usize, p28: usize, w40: u32) -> Loop3Emit {
+    if (r8d & (1 << 9)) != 0 && p18 != 0 && p20 != 0 && (w40 & 0x4000) == 0 {
+        return Loop3Emit::Rehydrate(p18, p20, p28);
+    }
+    let r10d = r8d & 0x30;
+    let is_20 = r10d == 0x20;
+    if p28 == 0 {
+        return Loop3Emit::Skip;
+    }
+    if p18 == 0 && !(is_20 && p20 != 0) {
+        return Loop3Emit::Skip;
+    }
+    if (w40 & 0x4000) != 0 {
+        let mode = (r8d >> 4) & 3;
+        if mode == 0 || mode == 3 {
+            return Loop3Emit::Skip;
+        }
+    }
+    let second = if is_20 && p20 != 0 { p20 } else { p18 };
+    Loop3Emit::Blas(p28, second, u8::from(is_20))
+}
+
+/// Exact bit-packing of Loop 5 (`0x143261ED4..0x143261F30`).
+#[inline]
+fn pack_loop5_args(v3c: u32, w: u32, w28: u32, w38: u32, w40: u32) -> (u32, u32, u32, u32, u32) {
+    let lo = v3c & 0xFFFF;
+    let hi = v3c >> 16;
+    let edx = hi | (w << 16);
+    let r8d = ((w28 & !3) << 29) | (w & 0x7FFF_0000) | lo;
+    let a5 = w38 & 0x7FFF_FFFF;
+    let gx = (w >> 16).wrapping_add(0x1F) >> 5;
+    (edx, r8d, w40, a5, gx)
+}
+
+#[inline(always)]
+fn elide_pso(last: &mut usize, next: usize) -> bool {
+    if next != 0 && *last == next {
+        true
+    } else {
+        *last = next;
+        false
+    }
+}
+
+#[inline(always)]
+unsafe fn is_mode_1_or_2(ctx: *mut u8) -> bool {
+    unsafe {
+        let inner = *(ctx.add(8) as *const *const u8);
+        inner.add(0x12295).read().wrapping_sub(1) <= 1
+    }
+}
+
+#[inline(always)]
+unsafe fn swiss_table_ptr(base: usize, tidx: usize, flag: u8) -> *mut u8 {
+    let root = if flag == 1 { RVA_SWISS_A } else { RVA_SWISS_B };
+    (base + root + (tidx << 4)) as *mut u8
+}
+
+#[inline(always)]
+unsafe fn swiss_lookup(base: usize, tidx: usize, flag: u8, item: *const u8) -> (*mut u8, *mut u8) {
+    unsafe {
+        let table = swiss_table_ptr(base, tidx, flag);
+        let mut out = SwissOut { groups: std::ptr::null_mut(), total_slots: 0, slot: 0, inserted: 0, _pad: [0; 7] };
+        let f: unsafe extern "win64" fn(*mut u8, *mut SwissOut, *const u64) -> *mut u8 =
+            std::mem::transmute(base + if flag == 1 { FN_04EE_2B60 } else { FN_055B_B360 });
+        if flag == 1 {
+            let key = *(item as *const u64);
+            f(table, &mut out, &key);
+        } else {
+            f(table, &mut out, item as *const u64);
+        }
+        let lane = (out.slot & 0xF) as usize;
+        let grp = (out.slot >> 4) as usize;
+        let val = out.groups.add(grp * SWISS_GROUP_BYTES + lane * SWISS_ENTRY_BYTES + 0x18);
+        (out.groups, val)
+    }
+}
+
+#[inline(always)]
+unsafe fn vtbl_fn<T: Copy>(obj: *const u8, off: usize) -> T {
+    unsafe {
+        let vtbl = *(obj as *const *const u8);
+        *(vtbl.add(off) as *const T)
+    }
+}
+
+extern "win64" fn build_b_entry(
+    ctx: *mut u8,
+    a2: *const u8,
+    a3: *const u8,
+    a4: *const u8,
+    a5: *const u8,
+) {
+    let base = IMAGE_BASE.load(Ordering::Relaxed);
+    SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            // SAFETY: verified retail 1.0.2.1 title image and valid caller pointers.
+            unsafe { build_b_impl(base, ctx, a2, a3, a4, a5, &mut scratch) };
+        } else {
+            let mut local = BuildBScratch::default();
+            // SAFETY: same as above (defensive re-entrancy fallback).
+            unsafe { build_b_impl(base, ctx, a2, a3, a4, a5, &mut local) };
+        }
+    });
+}
+
+unsafe fn build_b_impl(
+    base: usize,
+    ctx: *mut u8,
+    a2: *const u8,
+    a3: *const u8,
+    a4: *const u8,
+    a5: *const u8,
+    scratch: &mut BuildBScratch,
+) {
+    unsafe {
+        let call_marker_begin: unsafe extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_04FA_7A70);
+        let call_marker_end: unsafe extern "win64" fn(*mut u8) = std::mem::transmute(base + FN_04FA_7A90);
+        let call_0007_51b0: unsafe extern "win64" fn() -> u32 = std::mem::transmute(base + FN_0007_51B0);
+        let call_0007_5420: unsafe extern "win64" fn() -> usize = std::mem::transmute(base + FN_0007_5420);
+        let call_04e3_e340: unsafe extern "win64" fn(u32) -> u8 = std::mem::transmute(base + FN_04E3_E340);
+        let call_04e6_cf90: unsafe extern "win64" fn(*const u8) -> u32 = std::mem::transmute(base + FN_04E6_CF90);
+        let call_055d_b994: unsafe extern "win64" fn() = std::mem::transmute(base + FN_055D_B994);
+
+        type VtSetPso = unsafe extern "win64" fn(*mut u8, usize);
+        type Vt70 = unsafe extern "win64" fn(*mut u8, u32, u32, u32, u32);
+        type Vt78 = unsafe extern "win64" fn(*mut u8, u32, u32, u32);
+        type Vt80 = unsafe extern "win64" fn(*mut u8, u32, u32);
+        type Vt88 = unsafe extern "win64" fn(*mut u8, u32);
+        type Vt90 = unsafe extern "win64" fn(*mut u8, u32, usize);
+        type VtB8 = unsafe extern "win64" fn(*mut u8, u32, *const u8, u32);
+        type VtF0 = unsafe extern "win64" fn(*mut u8, u32, usize, usize, usize);
+        type Vt160 = unsafe extern "win64" fn(*mut u8, u32, u32, u32);
+        type Vt1B0 = unsafe extern "win64" fn(*mut u8, usize, u16);
+        type Vt298 = unsafe extern "win64" fn(*mut u8, usize);
+        type Vt2E0 = unsafe extern "win64" fn(
+            *mut u8,
+            *const usize,
+            *const usize,
+            *const u8,
+            u32,
+            usize,
+            usize,
+            u8,
+        );
+        type Vt2E8 = unsafe extern "win64" fn(*mut u8, *const usize, *const usize, *const usize, u32);
+
+        // --- Prologue / initial bindings (0x143260DB0..0x143261032) ---
+        emit_stage(STAGE_PRE);
+        call_marker_begin(*(ctx.add(8) as *const *mut u8), 0x33);
+
+        let mut buf = Align16([0u32; 8]);
+        buf.0[..4].copy_from_slice(&*((base + RVA_840_D8D0) as *const [u32; 4]));
+        let tls = crate::sync::current_title_tls_block();
+        if tls.add(8).read() == 0 {
+            call_055d_b994();
+        }
+        let xor_mask = *((base + RVA_NEG_ZERO_MASK) as *const u32);
+        let tls_obj = *(tls.add(0x12B8) as *const *const u8);
+        let vec_e0 = *(tls_obj.add(0xE0) as *const [u32; 4]);
+        for k in 0..4 {
+            buf.0[4 + k] = vec_e0[k] ^ xor_mask;
+        }
+        let slot_b8 = u32::from(*((base + RVA_840_63C8) as *const u16));
+        vtbl_fn::<VtB8>(ctx, 0xB8)(ctx, slot_b8, buf.0.as_ptr().cast::<u8>(), 0x20);
+
+        let rdi_dc78 = *((base + RVA_840_DC78) as *const usize);
+        if rdi_dc78 != 0 {
+            let stride: usize = if *((base + RVA_842_07D8) as *const u8) != 0 { 0x10000 } else { 0x6000 };
+            let fi = call_0007_51b0() as usize;
+            let slot_f0 = u32::from(*((base + RVA_840_63C6) as *const u16));
+            vtbl_fn::<VtF0>(ctx, 0xF0)(ctx, slot_f0, rdi_dc78, fi.wrapping_mul(stride), 0x40);
+        }
+
+        let call_04e3_e310: unsafe extern "win64" fn() -> usize = std::mem::transmute(base + FN_04E3_E310);
+        let rbx_res = call_04e3_e310();
+        let dcb8_arr = *((base + RVA_840_DCB8) as *const *const *const u8);
+        let dcb8_idx = call_04e6_cf90(dcb8_arr.cast::<u8>()) as usize;
+        let rdi_res = *((*dcb8_arr.add(dcb8_idx)).add(0x28) as *const usize);
+
+        if is_mode_1_or_2(ctx) {
+            vtbl_fn::<Vt1B0>(ctx, 0x200)(ctx, *((base + RVA_842_07C0) as *const usize), 5);
+            vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *((base + RVA_842_07C8) as *const usize), 5);
+            vtbl_fn::<Vt298>(ctx, 0x298)(ctx, rbx_res);
+            vtbl_fn::<Vt298>(ctx, 0x298)(ctx, rdi_res);
+        }
+        vtbl_fn::<Vt90>(ctx, 0x90)(
+            ctx,
+            u32::from(*((base + RVA_840_63C2) as *const u16)),
+            *((base + RVA_842_07B8) as *const usize),
+        );
+        vtbl_fn::<Vt90>(ctx, 0xD0)(ctx, u32::from(*((base + RVA_7C1_73B0) as *const u16)), rbx_res);
+        if *((base + RVA_FLAG_D8E1) as *const u8) == 1 {
+            let call_0003_7930: unsafe extern "win64" fn(u32) -> usize = std::mem::transmute(base + FN_0003_7930);
+            let t = call_0003_7930(0);
+            vtbl_fn::<Vt298>(ctx, 0x298)(ctx, t);
+            vtbl_fn::<Vt90>(ctx, 0xD0)(ctx, u32::from(*((base + RVA_7C1_73B4) as *const u16)), t);
+        }
+        vtbl_fn::<Vt90>(ctx, 0xD0)(ctx, u32::from(*((base + RVA_840_DACC) as *const u16)), rdi_res);
+
+        // --- Loop 1 (0x143261032..0x14326171D) ---
+        emit_stage(STAGE_L1);
+        let count1 = *((base + RVA_ITEMS_634C) as *const u32) as usize;
+        let mut memo_ptr1 = 0usize;
+        let mut memo_count1 = 0usize;
+        let mut memo_tidx1 = 0u32;
+        if count1 != 0 {
+            let items1 = *((base + RVA_ITEMS_6350) as *const *const u8);
+            memo_ptr1 = items1 as usize;
+            memo_count1 = count1;
+            memo_tidx1 = *((base + RVA_TABLE_IDX) as *const u32);
+            scratch.memo.clear();
+            scratch.memo.reserve(count1);
+            let mut pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
+            let mut last_pso = 0usize;
+            let mut prefix_sum = 0u32;
+
+            for i in 0..count1 {
+                if i + 4 < count1 {
+                    prefetch_t0(items1.add((i + 4) * 16));
+                }
+                let item = items1.add(i * 16);
+                let flag = item.add(8).read();
+                let tidx = *((base + RVA_TABLE_IDX) as *const u32) as usize;
+                let (groups, r12) = swiss_lookup(base, tidx, flag, item);
+                scratch.memo.push(MemoEntry { groups: groups as usize, val: r12, key: *(item as *const u64) });
+
+                let p58 = *(r12.add(0x58) as *const *const u8);
+                if p58.is_null() {
+                    continue;
+                }
+                let word0 = *(r12 as *const u32);
+                let count44 = *(r12.add(0x44) as *const u32);
+                let kind0 = word0 & 0xF;
+                let r14d = count44 / if kind0 == 0xA { 3 } else { 1 };
+
+                let (flag_a, flag_b, ran_slow) = if kind0.wrapping_sub(1) < 2 {
+                    let mut found = 0u8;
+                    let mut p28 = *(r12.add(0x28) as *const *const u8);
+                    let mut k = 0usize;
+                    while k < (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize {
+                        let cur58 = *(r12.add(0x58) as *const *const u8);
+                        let id = *(cur58.add(0x38 + k * 0x48) as *const u32) & 0x3FFF_FFFF;
+                        if id != 0 {
+                            if call_04e3_e340(id) != 0 {
+                                found = 1;
+                                break;
+                            }
+                            p28 = *(r12.add(0x28) as *const *const u8);
+                        }
+                        k += 1;
+                    }
+                    (found, 0u8, false)
+                } else if kind0 == 6 {
+                    let sub = *(p58.add(0x28) as *const *const u8);
+                    type Vt128 = unsafe extern "win64" fn(*const u8) -> *const u8;
+                    let di = vtbl_fn::<Vt128>(sub, 0x128)(sub);
+                    let mut found = 0u8;
+                    let mut p28 = *(r12.add(0x28) as *const *const u8);
+                    let mut k = 0usize;
+                    while k < (*(p28.add(0x18) as *const u32) & 0x7FFF_FFFF) as usize {
+                        let cur58 = *(r12.add(0x58) as *const *const u8);
+                        // `bextr ecx, dword ptr [cur58 + 0x30 + k*0x48], 0x811` (start=17, len=8).
+                        let idx = (*(cur58.add(0x30 + k * 0x48) as *const u32) >> 17) & 0xFF;
+                        let limit = u32::from(*(di.add(0x118) as *const u16));
+                        if idx < limit {
+                            let arr = *(di.add(0x110) as *const *const u32);
+                            let id = arr.add(idx as usize).read();
+                            if id != 0 {
+                                if call_04e3_e340(id) != 0 {
+                                    found = 1;
+                                    break;
+                                }
+                                p28 = *(r12.add(0x28) as *const *const u8);
+                            }
+                        }
+                        k += 1;
+                    }
+                    (found, 0u8, false)
+                } else {
+                    let obj = *(p58.add(0x28) as *const *const u8);
+                    if obj.is_null() {
+                        (0u8, 0u8, false)
+                    } else {
+                        let id = *(obj.add(0xE4) as *const u32);
+                        let b12a = obj.add(0x12A).read();
+                        let fa = if id != 0 { call_04e3_e340(id) } else { 0 };
+                        let fb = (b12a >> 4) & 1;
+                        let b125 = obj.add(0x125).read() as i8;
+                        let b126 = obj.add(0x126).read();
+                        let mut slow = false;
+                        if b125 < 0 || (b126 & 2) != 0 {
+                            type Vt58 = unsafe extern "win64" fn(*const u8, *mut u32);
+                            let mut tmp_id = 0u32;
+                            vtbl_fn::<Vt58>(obj, 0x58)(obj, &mut tmp_id);
+                            let call_04e9_29d0: unsafe extern "win64" fn(u32) -> usize =
+                                std::mem::transmute(base + FN_04E9_29D0);
+                            let res = call_04e9_29d0(tmp_id);
+                            let mut arg = if res != 0 { *(res.wrapping_add(0x60) as *const usize) } else { 0 };
+                            if (b126 & 2) != 0 {
+                                let d = *((base + RVA_999_EF14) as *const u32);
+                                let call_04e8_f430: unsafe extern "win64" fn(usize, u32) -> usize =
+                                    std::mem::transmute(base + FN_04E8_F430);
+                                let alt = call_04e8_f430(res.wrapping_add(0x10), d);
+                                if alt != 0 {
+                                    arg = *(alt.wrapping_add(8) as *const usize);
+                                }
+                            }
+                            let call_0261_ddc0: unsafe extern "win64" fn(usize) =
+                                std::mem::transmute(base + FN_0261_DDC0);
+                            let call_0326_1fb0: unsafe extern "win64" fn(*mut u8, usize) =
+                                std::mem::transmute(base + FN_0326_1FB0);
+                            call_0261_ddc0(arg);
+                            call_0326_1fb0(ctx, arg);
+                            slow = true;
+                        }
+                        (fa, fb, slow)
+                    }
+                };
+
+                if ran_slow {
+                    last_pso = 0;
+                    pso_tbl = PsoTable::load(base, RVA_PSO_L1_OBJ, RVA_PSO_L1_IDX);
+                }
+
+                let mode_eax = call_0007_51b0();
+                let kind = (*(r12 as *const u32)) & 0xF;
+                let p58_now = *(r12.add(0x58) as *const *const u8);
+                let has_p8 = *(p58_now.add(8) as *const usize) != 0;
+                let w38 = *(p58_now.add(0x38) as *const u32);
+                let d10 = *(p58_now.add(0x10) as *const i32);
+                let d8e1 = *((base + RVA_FLAG_D8E1) as *const u8) != 0;
+                let pso_off = select_loop1_pso_offset(kind, word0, flag_a, flag_b, d8e1, has_p8, w38, d10);
+                let pso = pso_tbl.lookup(pso_off, 5);
+                if !elide_pso(&mut last_pso, pso) {
+                    vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
+                }
+
+                let groups_x = r14d.wrapping_add(0x1F) >> 5;
+                let dil = u32::from(mode_eax >= 2);
+                let kind_now = (*(r12 as *const u32)) & 0xF;
+                let r9d = dil + 2 * u32::from(kind_now == 1);
+                let cur58 = *(r12.add(0x58) as *const *const u8);
+                let cur28 = *(r12.add(0x28) as *const *const u8);
+                let a5_u32 = *(cur58.add(0x30) as *const u32);
+                let r8d = *(cur28.add(0x18) as *const u32) & 0x7FFF_FFFF;
+                vtbl_fn::<Vt70>(ctx, 0x70)(ctx, prefix_sum, r8d, r9d, a5_u32);
+                vtbl_fn::<Vt160>(ctx, 0x160)(ctx, groups_x, 1, 1);
+                let step = *((*(r12.add(0x28) as *const *const u8)).add(0x18) as *const u32);
+                prefix_sum = prefix_sum.wrapping_add(step & 0x7FFF_FFFF);
+            }
+        }
+
+        // Post-Loop-1 fixed dispatches + marker end (0x143261522..0x14326171D).
+        if is_mode_1_or_2(ctx) {
+            vtbl_fn::<Vt1B0>(ctx, 0x200)(ctx, *((base + RVA_840_6380) as *const usize), 5);
+            vtbl_fn::<Vt1B0>(ctx, 0x200)(ctx, *((base + RVA_840_6390) as *const usize), 5);
+        }
+        if *((base + RVA_DISP_D8F0) as *const u32) != 0 {
+            vtbl_fn::<Vt90>(ctx, 0x90)(ctx, u32::from(*((base + RVA_840_63CC) as *const u16)), *((base + RVA_840_6388) as *const usize));
+            let pso = PsoTable::load(base, RVA_PSO_FIX_OBJ, RVA_PSO_FIX_IDX).lookup(0, 5);
+            vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
+            let r9d = u32::from(*((*((base + RVA_840_6380) as *const *const u8)).add(0xC) as *const u16)) & 0xFFF;
+            vtbl_fn::<Vt78>(ctx, 0x78)(ctx, 0, *((base + RVA_840_C814) as *const u32), r9d);
+            let gx = (*((base + RVA_DISP_D8F0) as *const u32)).wrapping_add(0x3F) >> 6;
+            vtbl_fn::<Vt160>(ctx, 0x160)(ctx, gx, 1, 1);
+        }
+        if *((base + RVA_DISP_D8F4) as *const u32) != 0 {
+            vtbl_fn::<Vt90>(ctx, 0x90)(ctx, u32::from(*((base + RVA_840_63CE) as *const u16)), *((base + RVA_840_6398) as *const usize));
+            let pso = PsoTable::load(base, RVA_PSO_FIX_OBJ, RVA_PSO_FIX_IDX).lookup(0, 0x1D);
+            vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso);
+            vtbl_fn::<Vt80>(ctx, 0x80)(ctx, 0, *((base + RVA_840_C814) as *const u32));
+            let gx = (*((base + RVA_DISP_D8F4) as *const u32)).wrapping_add(0x3F) >> 6;
+            vtbl_fn::<Vt160>(ctx, 0x160)(ctx, gx, 1, 1);
+        }
+        call_marker_end(*(ctx.add(8) as *const *mut u8));
+
+        // --- Loop 2 (0x14326171D..0x14326186E) ---
+        emit_stage(STAGE_L2);
+        let count2 = *((base + RVA_ITEMS_635C) as *const u32) as usize;
+        if count2 != 0 {
+            scratch.l2_a.clear();
+            scratch.l2_b.clear();
+            scratch.l2_c.clear();
+            scratch.l2_a.reserve(count2);
+            scratch.l2_b.reserve(count2);
+            scratch.l2_c.reserve(count2);
+            for i in 0..count2 {
+                let items2 = *((base + RVA_ITEMS_6360) as *const *const u8);
+                if i + 4 < count2 {
+                    prefetch_t0(items2.add((i + 4) * 16));
+                }
+                let item = items2.add(i * 16);
+                let tidx = *((base + RVA_TABLE_IDX) as *const u32) as usize;
+                let (_, val) = swiss_lookup(base, tidx, item.add(8).read(), item);
+                let p28 = *(val.add(0x28) as *const usize);
+                if p28 == 0 {
+                    continue;
+                }
+                let p18 = *(val.add(0x18) as *const usize);
+                if p18 == 0 {
+                    continue;
+                }
+                let p20 = *(val.add(0x20) as *const usize);
+                if p20 == 0 {
+                    continue;
+                }
+                let b41 = val.add(0x41).read();
+                if (b41 & 0x80) != 0 {
+                    continue;
+                }
+                let p38 = *(val.add(0x38) as *const u64) & 0x0000_FFFF_FFFF_FFFF;
+                scratch.l2_a.push(p18);
+                scratch.l2_b.push(p20);
+                scratch.l2_c.push(p38 as usize);
+                val.add(0x41).write(b41 | 0x80);
+            }
+            emit_stage(STAGE_RT_2E8);
+            vtbl_fn::<Vt2E8>(ctx, 0x2E8)(
+                ctx,
+                scratch.l2_a.as_ptr(),
+                scratch.l2_b.as_ptr(),
+                scratch.l2_c.as_ptr(),
+                scratch.l2_a.len() as u32,
+            );
+        }
+
+        // --- Loop 3 (0x14326186E..0x143261B92) ---
+        emit_stage(STAGE_L3);
+        let obj_7b0 = *((base + RVA_842_07B0) as *const *const u8);
+        *((base + RVA_842_07F8) as *mut usize) = *(obj_7b0.add(0x18) as *const usize);
+        let count3 = *((base + RVA_ITEMS_634C) as *const u32) as usize;
+        if count3 != 0 || *((base + RVA_FLAG_D8E4) as *const u8) == 0 {
+            scratch.rehyd_a.clear();
+            scratch.rehyd_b.clear();
+            scratch.rehyd_c.clear();
+            scratch.rehyd_a.reserve(count3);
+            scratch.rehyd_b.reserve(count3);
+            scratch.rehyd_c.reserve(count3);
+            scratch.blas_a.resize(count3 + 2, 0);
+            scratch.blas_b.resize(count3 + 2, 0);
+            scratch.blas_c.resize(count3 + 2, 0);
+            let mut blas_cnt = 0u32;
+
+            for i in 0..count3 {
+                let items3 = *((base + RVA_ITEMS_6350) as *const *const u8);
+                let tidx3 = *((base + RVA_TABLE_IDX) as *const u32);
+                let memo_ok = count3 == memo_count1
+                    && items3 as usize == memo_ptr1
+                    && tidx3 == memo_tidx1
+                    && i < scratch.memo.len();
+                if i + 4 < count3 {
+                    prefetch_t0(items3.add((i + 4) * 16));
+                    if memo_ok && i + 4 < scratch.memo.len() {
+                        prefetch_t0(scratch.memo[i + 4].val);
+                    }
+                }
+                let item = items3.add(i * 16);
+                let flag = item.add(8).read();
+                let key = *(item as *const u64);
+                let val = if memo_ok {
+                    let m = scratch.memo[i];
+                    let tbl = swiss_table_ptr(base, tidx3 as usize, flag);
+                    let cur_groups = *(tbl.add(8) as *const usize);
+                    if cur_groups != 0
+                        && m.groups == cur_groups
+                        && m.key == key
+                        && *(m.val.sub(8) as *const u64) == key
+                    {
+                        m.val
+                    } else {
+                        swiss_lookup(base, tidx3 as usize, flag, item).1
+                    }
+                } else {
+                    swiss_lookup(base, tidx3 as usize, flag, item).1
+                };
+                let r8d = *(val as *const u32);
+                let p18 = *(val.add(0x18) as *const usize);
+                let p20 = *(val.add(0x20) as *const usize);
+                let p28 = *(val.add(0x28) as *const usize);
+                let w40 = *(val.add(0x40) as *const u32);
+                match classify_loop3_item(r8d, p18, p20, p28, w40) {
+                    Loop3Emit::Skip => {}
+                    Loop3Emit::Rehydrate(a, b, c) => {
+                        scratch.rehyd_a.push(a);
+                        scratch.rehyd_b.push(b);
+                        scratch.rehyd_c.push(c);
+                        *(val.add(0x40) as *mut u32) = w40 | 0x4000;
+                    }
+                    Loop3Emit::Blas(a, b, c) => {
+                        let dst = blas_cnt as usize;
+                        scratch.blas_a[dst] = a;
+                        scratch.blas_b[dst] = b;
+                        scratch.blas_c[dst] = c;
+                        blas_cnt += 1;
+                        *(val.add(0x40) as *mut u32) = w40 | 0x4000;
+                    }
+                }
+            }
+
+            let call_boot_append: unsafe extern "win64" fn(*mut usize, *mut usize, *mut u8, *mut u32) =
+                std::mem::transmute(base + FN_0326_0D50);
+            call_boot_append(
+                scratch.blas_a.as_mut_ptr(),
+                scratch.blas_b.as_mut_ptr(),
+                scratch.blas_c.as_mut_ptr(),
+                &mut blas_cnt,
+            );
+            let t0 = call_0007_5420();
+            emit_stage(STAGE_RT_2E0_BLAS);
+            vtbl_fn::<Vt2E0>(ctx, 0x2E0)(
+                ctx,
+                scratch.blas_a.as_ptr(),
+                scratch.blas_b.as_ptr(),
+                scratch.blas_c.as_ptr(),
+                blas_cnt,
+                *((base + RVA_842_07F8) as *const usize),
+                t0,
+                1,
+            );
+            emit_stage(STAGE_RT_2F0);
+            vtbl_fn::<Vt2E8>(ctx, 0x2F0)(
+                ctx,
+                scratch.rehyd_a.as_ptr(),
+                scratch.rehyd_b.as_ptr(),
+                scratch.rehyd_c.as_ptr(),
+                scratch.rehyd_a.len() as u32,
+            );
+            emit_stage(STAGE_L3);
+        }
+
+        let t1 = call_0007_5420();
+        emit_stage(STAGE_RT_2E0_TLAS);
+        vtbl_fn::<Vt2E0>(ctx, 0x2E0)(
+            ctx,
+            *(a2 as *const *const usize),
+            *(a3 as *const *const usize),
+            *(a4 as *const *const u8),
+            *(a2.add(8) as *const u32),
+            *((base + RVA_842_07F8) as *const usize),
+            t1,
+            0,
+        );
+
+        // --- Loop 4 (0x143261B92..0x143261CE2) ---
+        emit_stage(STAGE_L4);
+        let pso4 = PsoTable::load(base, RVA_PSO_L4_OBJ, RVA_PSO_L4_IDX).lookup(0, 5);
+        vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso4);
+        let mut i4 = 0usize;
+        while i4 < *(a5.add(8) as *const u32) as usize {
+            let arr4 = *(a5 as *const *const u8);
+            let e = arr4.add(i4 * 0x18);
+            if is_mode_1_or_2(ctx) {
+                vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *(e as *const usize), 5);
+            }
+            vtbl_fn::<Vt90>(ctx, 0x90)(ctx, u32::from(*((base + RVA_840_DACA) as *const u16)), *(e as *const usize));
+            vtbl_fn::<Vt90>(ctx, 0xD0)(ctx, u32::from(*((base + RVA_840_DACE) as *const u16)), *(e.add(8) as *const usize));
+            let cnt = *(e.add(0x10) as *const u32);
+            vtbl_fn::<Vt88>(ctx, 0x88)(ctx, cnt);
+            let cnt2 = *(e.add(0x10) as *const u32);
+            vtbl_fn::<Vt160>(ctx, 0x160)(ctx, cnt2.wrapping_add(0x3F) >> 6, 1, 1);
+            if is_mode_1_or_2(ctx) {
+                vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *(e as *const usize), 3);
+            }
+            i4 += 1;
+        }
+
+        // --- Loop 5 (0x143261CE2..0x143261F9D) ---
+        if *((base + RVA_FLAG_D8E3) as *const u8) != 0 {
+            emit_stage(STAGE_L5);
+            call_marker_begin(*(ctx.add(8) as *const *mut u8), 0);
+            let pso5 = PsoTable::load(base, RVA_PSO_L5_OBJ, RVA_PSO_L5_IDX).lookup(0, 5);
+            vtbl_fn::<VtSetPso>(ctx, 0x60)(ctx, pso5);
+            if is_mode_1_or_2(ctx) {
+                vtbl_fn::<Vt1B0>(ctx, 0x1F0)(ctx, *((base + RVA_840_63A8) as *const usize), 5);
+                vtbl_fn::<Vt1B0>(ctx, 0x1B0)(ctx, *((base + RVA_8D7_A9D0) as *const usize), 3);
+                let arr = *((base + RVA_840_DCC0) as *const *const usize);
+                let ai = call_04e6_cf90(arr.cast::<u8>()) as usize;
+                vtbl_fn::<Vt1B0>(ctx, 0x1B0)(ctx, arr.add(ai).read(), 3);
+            } else {
+                if tls.add(8).read() == 0 {
+                    call_055d_b994();
+                }
+                let obj = *(tls.add(0x12B8) as *const usize);
+                let call_052a_0a00: unsafe extern "win64" fn(usize, *mut u8) =
+                    std::mem::transmute(base + FN_052A_0A00);
+                call_052a_0a00(obj, ctx);
+            }
+            vtbl_fn::<Vt90>(ctx, 0x90)(
+                ctx,
+                u32::from(*((base + RVA_856_268A) as *const u16)),
+                *((base + RVA_840_63A8) as *const usize),
+            );
+            let arr = *((base + RVA_840_DCC0) as *const *const *const u8);
+            let ai = call_04e6_cf90(arr.cast::<u8>()) as usize;
+            vtbl_fn::<Vt90>(ctx, 0xD0)(
+                ctx,
+                u32::from(*((base + RVA_856_268C) as *const u16)),
+                *((*arr.add(ai)).add(0x28) as *const usize),
+            );
+            let count5 = *((base + RVA_ITEMS_D894) as *const u32) as usize;
+            if count5 != 0 {
+                let items5 = *((base + RVA_ITEMS_D898) as *const *const u8);
+                for i in 0..count5 {
+                    if i + 4 < count5 {
+                        prefetch_t0(items5.add((i + 4) * 16));
+                    }
+                    let it = items5.add(i * 16);
+                    let obj = *(it as *const *const u8);
+                    let idx = *(obj.add(0x12E) as *const u16);
+                    if idx == 0xFFFF {
+                        continue;
+                    }
+                    let tbl = *((base + RVA_840_6440) as *const *const u8);
+                    let rec = tbl.add(usize::from(idx) * 0x44);
+                    let v3c = *(rec.add(0x3C) as *const u32);
+                    if (v3c >> 16) == 0xFFFF {
+                        continue;
+                    }
+                    let w = *(it.add(8) as *const u32);
+                    let (edx, r8d, r9d, a5_u32, gx) = pack_loop5_args(
+                        v3c,
+                        w,
+                        *(rec.add(0x28) as *const u32),
+                        *(rec.add(0x38) as *const u32),
+                        *(rec.add(0x40) as *const u32),
+                    );
+                    vtbl_fn::<Vt70>(ctx, 0x70)(ctx, edx, r8d, r9d, a5_u32);
+                    vtbl_fn::<Vt160>(ctx, 0x160)(ctx, gx, 1, 1);
+                }
+            }
+            if is_mode_1_or_2(ctx) {
+                vtbl_fn::<Vt1B0>(ctx, 0x200)(ctx, *((base + RVA_840_63A0) as *const usize), 3);
+            }
+            call_marker_end(*(ctx.add(8) as *const *mut u8));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jump_table_targets_match_retail_1021() {
+        let base_va = 0x1_4675_6AF4_i64;
+        let expected_vas = [
+            0x1_4326_1273, 0x1_4326_1273, 0x1_4326_12C6, 0x1_4326_1330,
+            0x1_4326_1343, 0x1_4326_12EC, 0x1_4326_12FF, 0x1_4326_1326,
+            0x1_4326_1436, 0x1_4326_1366, 0x1_4326_135C,
+        ];
+        for (off, exp) in JUMP_TABLE_1021.iter().zip(expected_vas) {
+            assert_eq!(base_va + i64::from(*off), exp);
+        }
+        let mut raw = Vec::new();
+        for off in JUMP_TABLE_1021 {
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        assert!(verify_jump_table(&raw));
+        raw[0] ^= 1;
+        assert!(!verify_jump_table(&raw));
+        assert!(!verify_jump_table(&raw[..40]));
+    }
+
+    #[test]
+    fn loop1_pso_offset_matches_all_cases() {
+        // Case 0/1 base, bit31 (has_p8), flag_b=1 override, kind=0 bit30 override, d8e1 +0x15.
+        assert_eq!(select_loop1_pso_offset(0, 0, 0, 0, false, false, 0, 0), 0);
+        assert_eq!(select_loop1_pso_offset(0, 0, 1, 0, false, true, 0x8000_0000, 0), 3);
+        assert_eq!(select_loop1_pso_offset(0, 0, 1, 0, false, false, 0x8000_0000, 0), 2);
+        assert_eq!(select_loop1_pso_offset(0, 0, 0, 1, false, false, 0, 0), 4);
+        assert_eq!(select_loop1_pso_offset(0, 0, 0, 1, false, false, 0x4000_0000, 0), 5);
+        assert_eq!(select_loop1_pso_offset(1, 0, 0, 1, false, false, 0x4000_0000, 0), 4);
+        assert_eq!(select_loop1_pso_offset(0, 0, 0, 0, true, false, 0x4000_0000, 0), 0x1A);
+        // Case 2
+        assert_eq!(select_loop1_pso_offset(2, 0, 0, 0, false, false, 0, 0), 0x0A);
+        assert_eq!(select_loop1_pso_offset(2, 0, 1, 0, false, true, 0x8000_0000, 0), 0x0D);
+        assert_eq!(select_loop1_pso_offset(2, 0, 1, 0, true, true, 0x8000_0000, 0), 0x22);
+        // Cases 3, 4, 5
+        assert_eq!(select_loop1_pso_offset(3, 0, 0, 0, false, false, 0, 0), 0x0F);
+        assert_eq!(select_loop1_pso_offset(3, 0, 0, 0, true, false, 0, 0), 0x23);
+        assert_eq!(select_loop1_pso_offset(4, 0, 0, 0, false, false, 0, 0), 0x10);
+        assert_eq!(select_loop1_pso_offset(4, 0, 0, 0, true, false, 0, 0), 0x24);
+        assert_eq!(select_loop1_pso_offset(5, 0, 0, 0, false, false, 0, 0), 0x11);
+        assert_eq!(select_loop1_pso_offset(5, 0, 0, 0, true, false, 0, 0), 0x25);
+        // Case 6 (d10 == -1 stays 0x12 even when d8e1 == true)
+        assert_eq!(select_loop1_pso_offset(6, 0, 0, 0, false, false, 0, -1), 0x12);
+        assert_eq!(select_loop1_pso_offset(6, 0, 0, 0, true, false, 0, -1), 0x12);
+        assert_eq!(select_loop1_pso_offset(6, 0, 0, 0, false, false, 0, 0), 6);
+        assert_eq!(select_loop1_pso_offset(6, 1 << 11, 1, 0, false, false, 0, 0), 9);
+        assert_eq!(select_loop1_pso_offset(6, 1 << 11, 1, 0, true, false, 0, 0), 0x1E);
+        // Cases 7, 8, 9, 10, default
+        assert_eq!(select_loop1_pso_offset(7, 0, 0, 0, true, false, 0, 0), 0x0E);
+        assert_eq!(select_loop1_pso_offset(8, 0, 0, 0, true, false, 0, 0), 0);
+        assert_eq!(select_loop1_pso_offset(9, 0, 0, 0, true, false, 0, 0), 0x13);
+        assert_eq!(select_loop1_pso_offset(10, 0, 0, 0, true, false, 0, 0), 0x14);
+        assert_eq!(select_loop1_pso_offset(15, 0, 0, 0, true, false, 0, 0), 0);
+    }
+
+    #[test]
+    fn loop3_classification_matches_retail_branches() {
+        // Rehydrate requires bit9, p18!=0, p20!=0, bit14 clear.
+        assert_eq!(classify_loop3_item(1 << 9, 1, 2, 3, 0), Loop3Emit::Rehydrate(1, 2, 3));
+        // If bit14 is already set and mode==0, skip.
+        assert_eq!(classify_loop3_item(1 << 9, 1, 2, 3, 0x4000), Loop3Emit::Skip);
+        // If bit14 is set and mode==1 or 2, emit BLAS.
+        assert_eq!(classify_loop3_item(0x10, 1, 2, 3, 0x4000), Loop3Emit::Blas(3, 1, 0));
+        assert_eq!(classify_loop3_item(0x20, 1, 2, 3, 0x4000), Loop3Emit::Blas(3, 2, 1));
+        // Mode==2 with p18==0 still emits using p20 when p20!=0 (0x143261A84 branch).
+        assert_eq!(classify_loop3_item(0x20, 0, 2, 3, 0), Loop3Emit::Blas(3, 2, 1));
+        // Mode==2 with p20==0 falls back to p18.
+        assert_eq!(classify_loop3_item(0x20, 1, 0, 3, 0), Loop3Emit::Blas(3, 1, 1));
+        // Mode==3 with bit14 set skips; without bit14 emits.
+        assert_eq!(classify_loop3_item(0x30, 1, 0, 3, 0x4000), Loop3Emit::Skip);
+        assert_eq!(classify_loop3_item(0x30, 1, 0, 3, 0), Loop3Emit::Blas(3, 1, 0));
+        // Missing p28 or missing both p18 & p20 skips.
+        assert_eq!(classify_loop3_item(0, 1, 2, 0, 0), Loop3Emit::Skip);
+        assert_eq!(classify_loop3_item(0x20, 0, 0, 3, 0), Loop3Emit::Skip);
+    }
+
+    #[test]
+    fn loop5_packing_and_pso_elision() {
+        let (edx, r8d, r9d, a5, gx) = pack_loop5_args(0x0012_0034, 0x0041_5678, 0x0000_0007, 0x8000_00AB, 0xDEAD);
+        assert_eq!(edx, 0x5678_0012);
+        // bit2 of w28 (0x4) shifts left 29 -> bit31.
+        assert_eq!(r8d, 0x8041_0034);
+        assert_eq!(r9d, 0xDEAD);
+        assert_eq!(a5, 0x0000_00AB);
+        assert_eq!(gx, (0x41 + 31) >> 5);
+
+        let mut last = 0usize;
+        assert!(!elide_pso(&mut last, 0x1000));
+        assert!(elide_pso(&mut last, 0x1000));
+        assert!(!elide_pso(&mut last, 0x2000));
+        // Null PSO is never elided.
+        assert!(!elide_pso(&mut last, 0));
+        assert!(!elide_pso(&mut last, 0));
+    }
+
+    #[test]
+    fn pe_size_of_image_rejects_bad_headers_and_install_fails_closed() {
+        let mut fake = vec![0u8; 0x200];
+        assert_eq!(pe_size_of_image(0), None);
+        assert_eq!(pe_size_of_image(fake.as_ptr() as usize), None);
+        fake[0] = b'M';
+        fake[1] = b'Z';
+        fake[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        fake[0x80..0x84].copy_from_slice(b"PE\0\0");
+        fake[0xD0..0xD4].copy_from_slice(&0x0B00_0000u32.to_le_bytes());
+        assert_eq!(pe_size_of_image(fake.as_ptr() as usize), Some(0x0B00_0000));
+        // Wrong build hash always fails closed.
+        assert!(!unsafe { install("0000000000000000", fake.as_ptr() as usize) });
+    }
+}
