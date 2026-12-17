@@ -88,6 +88,7 @@ static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static TAKEN: AtomicU64 = AtomicU64::new(NOT_TAKEN);
 const NOT_TAKEN: u64 = u64::MAX;
 const UPSCALER_SHIFT: u32 = 32;
+const FSR_VERSION_SHIFT: u32 = 48;
 
 /// Why DLSS, FSR, DittoSR, DLSS-RR and XeSS, by their number less one, cannot answer in this run.
 static MISSING: [OnceLock<String>; 5] = [const { OnceLock::new() }; 5];
@@ -139,7 +140,7 @@ fn name(upscaler: u32) -> &'static str {
 
 /// The upscaler of what is asked or taken.
 fn upscaler_of(taken: u64) -> u32 {
-    (taken >> UPSCALER_SHIFT) as u32
+    ((taken >> UPSCALER_SHIFT) & 0xFFFF) as u32
 }
 
 /// The upscaler asked for, as it can answer: the default is DLSS where it
@@ -206,7 +207,10 @@ fn asked_scale_for(upscaler: u32) -> f32 {
 
 fn asked_for() -> u64 {
     let upscaler = asked_upscaler();
-    u64::from(asked_scale_for(upscaler).to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
+    let fsr_ver = if upscaler == FSR { u64::from(crate::fsr::asked_version().tag()) } else { 0 };
+    u64::from(asked_scale_for(upscaler).to_bits())
+        | (u64::from(upscaler) << UPSCALER_SHIFT)
+        | (fsr_ver << FSR_VERSION_SHIFT)
 }
 
 /// Effective upscaler render scale in `(0.0, 1.0]` for indirect-dispatch budget

@@ -467,6 +467,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_AUTO_DETILE_BYTES",
     "LARP_CBV_COOLING",
     "LARP_QPC_PACE",
+    "LARP_TEARING",
+    "LARP_FSR_VERSION",
+    "LARP_DSTORAGE_OVERLAPPED",
+    "LARP_HOST_RAM_FLOOR_MB",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -513,6 +517,7 @@ const PLACES: &[&str] = &[
     "LARP_WRONGGPU_PATH",
     "LARP_DLSSG_HOST_PATH",
     "LARP_IGDEXT_PATH",
+    "LARP_AGS_PATH",
     "LARP_NR",
 ];
 

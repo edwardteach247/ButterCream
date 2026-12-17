@@ -337,6 +337,7 @@ impl Drop for Runtime {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
+        crate::host::drain_for_context_reset();
     }
 }
 

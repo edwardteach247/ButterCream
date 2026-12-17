@@ -2936,7 +2936,7 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
             if worker.list.Close().is_err() {
                 false
             } else if let Ok(command) = worker.list.cast::<ID3D12CommandList>() {
-                worker.queue.ExecuteCommandLists(&[Some(command)]);
+                crate::host::queue_execute(&worker.queue, &[Some(command)]);
                 worker.wait_for_fence(device)
             } else {
                 false
