@@ -10,6 +10,15 @@
 
 use std::sync::OnceLock;
 
+/// Maximum `Pool::Recording` worker count (`GH #3`): retail `1.0.2.1` has a
+/// 12-bit context-slot mask `0x1475E7EB8 = 0x0FFF` (`0..=11`, `title+0x247116e`),
+/// so `10` recording workers + `1` render thread = `11 <= 12` (1 spare slot).
+pub const MAX_RECORDING_THREADS: usize = 10;
+
+/// Minimum logical P-core threads in a single LLC/CCD before preferring that
+/// single domain (or restricting a hybrid thread's selected CPU sets to P-cores).
+const MIN_PRIMARY_CCD_THREADS: u32 = 8;
+
 /// The logical processors in the process's affinity mask, at least 1; the
 /// PC's count where the system does not say. Asked once.
 pub fn usable() -> usize {
@@ -40,6 +49,216 @@ fn in_mask(mask: Option<usize>, all: usize) -> usize {
     }
 }
 
+/// Normalized logical processor entry from `GetSystemCpuSetInformation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuSet {
+    pub id: u32,
+    pub group: u16,
+    pub logical_index: u8,
+    pub core_index: u8,
+    pub llc_index: u8,
+    pub efficiency_class: u8,
+}
+
+/// One Last-Level Cache (LLC / CCD) domain containing P-core processors inside
+/// the active process affinity mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LlcGroup {
+    pub llc_index: u8,
+    pub fast_mask: u64,
+    pub all_mask: u64,
+    pub cache_bytes: u64,
+}
+
+/// Hybrid- and CCD-aware CPU topology intersected with `GetProcessAffinityMask`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpuSetTopology {
+    pub summary: Topology,
+    pub p_core_mask: u64,
+    pub e_core_mask: u64,
+    pub primary_ccd_mask: u64,
+    pub fast_logical: usize,
+    pub llc_groups: Vec<LlcGroup>,
+    pub p_core_ids: Vec<u32>,
+    pub primary_ccd_ids: Vec<u32>,
+}
+
+impl CpuSetTopology {
+    /// Builds a fail-closed topology from `CpuSet` records, intersected with
+    /// `allowed_mask` (`0` means unrestricted), and optional `(bytes, mask)` L3
+    /// cache sizes from `RelationCache` (used to prefer a larger 3D V-Cache CCD).
+    ///
+    /// Returns `None` if no group-0 logical processor falls inside `allowed_mask`.
+    pub fn from_sets(sets: &[CpuSet], allowed_mask: u64, l3_sizes: &[(u64, u64)]) -> Option<Self> {
+        let mut seen = 0u64;
+        let mut filtered: Vec<CpuSet> = Vec::with_capacity(sets.len());
+        for &s in sets {
+            if s.group != 0 || s.logical_index >= 64 {
+                continue;
+            }
+            let bit = 1u64 << s.logical_index;
+            if (allowed_mask != 0 && (allowed_mask & bit) == 0) || (seen & bit) != 0 {
+                continue;
+            }
+            seen |= bit;
+            filtered.push(s);
+        }
+        if filtered.is_empty() {
+            return None;
+        }
+        filtered.sort_unstable_by_key(|s| s.logical_index);
+
+        let best_class = filtered.iter().map(|s| s.efficiency_class).max()?;
+        let mut p_core_mask = 0u64;
+        let mut e_core_mask = 0u64;
+        let mut p_core_counts = [0u8; 256];
+        let mut e_core_seen = [false; 256];
+        let mut llc_all = [0u64; 256];
+        let mut llc_fast = [0u64; 256];
+        let mut p_core_ids = Vec::with_capacity(filtered.len());
+
+        for &s in &filtered {
+            let bit = 1u64 << s.logical_index;
+            llc_all[usize::from(s.llc_index)] |= bit;
+            if s.efficiency_class == best_class {
+                p_core_mask |= bit;
+                p_core_counts[usize::from(s.core_index)] =
+                    p_core_counts[usize::from(s.core_index)].saturating_add(1);
+                llc_fast[usize::from(s.llc_index)] |= bit;
+                p_core_ids.push(s.id);
+            } else {
+                e_core_mask |= bit;
+                e_core_seen[usize::from(s.core_index)] = true;
+            }
+        }
+
+        let fast_cores = p_core_counts.iter().filter(|&&c| c > 0).count().max(1);
+        let slow_cores = e_core_seen.iter().filter(|&&present| present).count();
+        let smt = p_core_counts.iter().any(|&c| c > 1);
+        let fast_logical = p_core_mask.count_ones() as usize;
+        let logical = filtered.len();
+
+        let mut llc_groups = Vec::new();
+        for idx in 0..256usize {
+            let fast_mask = llc_fast[idx];
+            if fast_mask == 0 {
+                continue;
+            }
+            let cache_bytes = l3_sizes
+                .iter()
+                .filter(|&&(_, mask)| (mask & fast_mask) != 0)
+                .map(|&(size, _)| size)
+                .max()
+                .unwrap_or(0);
+            llc_groups.push(LlcGroup {
+                llc_index: idx as u8,
+                fast_mask,
+                all_mask: llc_all[idx],
+                cache_bytes,
+            });
+        }
+
+        let primary_ccd_mask = select_primary_ccd(&mut llc_groups, p_core_mask);
+        let primary_ccd_ids = filtered
+            .iter()
+            .filter(|s| s.efficiency_class == best_class && (primary_ccd_mask & (1u64 << s.logical_index)) != 0)
+            .map(|s| s.id)
+            .collect();
+
+        Some(Self {
+            summary: Topology { fast_cores, slow_cores, logical, smt },
+            p_core_mask,
+            e_core_mask,
+            primary_ccd_mask,
+            fast_logical,
+            llc_groups,
+            p_core_ids,
+            primary_ccd_ids,
+        })
+    }
+
+    fn from_legacy_cores(cores: &[(u8, u64)], allowed: u64, l3_sizes: &[(u64, u64)]) -> Option<Self> {
+        let summary = Topology::from_cores(cores, allowed)?;
+        let masked: Vec<(u8, u64)> = cores
+            .iter()
+            .map(|&(class, mask)| (class, if allowed == 0 { mask } else { mask & allowed }))
+            .filter(|&(_, m)| m != 0)
+            .collect();
+        let best = masked.iter().map(|&(c, _)| c).max()?;
+        let p_core_mask = masked.iter().filter(|&&(c, _)| c == best).fold(0u64, |a, &(_, m)| a | m);
+        let e_core_mask = masked.iter().filter(|&&(c, _)| c != best).fold(0u64, |a, &(_, m)| a | m);
+        let mut llc_groups = Vec::new();
+        let mut covered = 0u64;
+        for &(size, mask) in l3_sizes {
+            let fast_mask = mask & p_core_mask;
+            if fast_mask == 0 || llc_groups.iter().any(|g: &LlcGroup| g.fast_mask == fast_mask) {
+                continue;
+            }
+            covered |= fast_mask;
+            llc_groups.push(LlcGroup {
+                llc_index: llc_groups.len() as u8,
+                fast_mask,
+                all_mask: mask & (p_core_mask | e_core_mask),
+                cache_bytes: size,
+            });
+        }
+        let leftover = p_core_mask & !covered;
+        if leftover != 0 || llc_groups.is_empty() {
+            llc_groups.push(LlcGroup {
+                llc_index: llc_groups.len() as u8,
+                fast_mask: if leftover != 0 { leftover } else { p_core_mask },
+                all_mask: if leftover != 0 { leftover } else { p_core_mask | e_core_mask },
+                cache_bytes: 0,
+            });
+        }
+        let primary_ccd_mask = select_primary_ccd(&mut llc_groups, p_core_mask);
+        Some(Self {
+            summary,
+            p_core_mask,
+            e_core_mask,
+            primary_ccd_mask,
+            fast_logical: (p_core_mask.count_ones() as usize).max(1),
+            llc_groups,
+            p_core_ids: Vec::new(),
+            primary_ccd_ids: Vec::new(),
+        })
+    }
+
+    pub fn is_hybrid(&self) -> bool {
+        self.e_core_mask != 0
+    }
+
+    pub fn ccd_count(&self) -> usize {
+        self.llc_groups.len().max(1)
+    }
+
+    pub fn threads(&self, pool: Pool) -> usize {
+        match pool {
+            Pool::Recording => recording_threads_for(self.fast_logical),
+            _ => Budget::of(&self.summary).threads(pool),
+        }
+    }
+}
+
+fn select_primary_ccd(llc_groups: &mut [LlcGroup], p_core_mask: u64) -> u64 {
+    llc_groups.sort_unstable_by(|a, b| {
+        let a_enough = a.fast_mask.count_ones() >= MIN_PRIMARY_CCD_THREADS;
+        let b_enough = b.fast_mask.count_ones() >= MIN_PRIMARY_CCD_THREADS;
+        b_enough
+            .cmp(&a_enough)
+            .then_with(|| b.cache_bytes.cmp(&a.cache_bytes))
+            .then_with(|| b.fast_mask.count_ones().cmp(&a.fast_mask.count_ones()))
+            .then_with(|| a.fast_mask.trailing_zeros().cmp(&b.fast_mask.trailing_zeros()))
+    });
+    if llc_groups.len() <= 1 {
+        p_core_mask
+    } else if llc_groups[0].fast_mask.count_ones() >= MIN_PRIMARY_CCD_THREADS {
+        llc_groups[0].fast_mask
+    } else {
+        p_core_mask
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Topology {
     pub fast_cores: usize,
@@ -56,6 +275,16 @@ impl Topology {
             slow_cores: slow,
             logical: fast * (1 + usize::from(smt)) + slow,
             smt,
+        }
+    }
+
+    /// Logical processors belonging to the fastest core class (P-cores), at least 1.
+    pub fn fast_logical(&self) -> usize {
+        if self.slow_cores == 0 {
+            self.logical.max(1)
+        } else {
+            let max_fast = self.fast_cores.max(1) * (1 + usize::from(self.smt));
+            max_fast.min(self.logical.saturating_sub(self.slow_cores)).max(1)
         }
     }
 
@@ -76,19 +305,7 @@ impl Topology {
     }
 
     pub fn detect() -> Topology {
-        let mask = process_mask().0 as u64;
-        match system_cores().and_then(|cores| Topology::from_cores(&cores, mask)) {
-            Some(t) => t,
-            None => {
-                let logical = usable();
-                Topology {
-                    fast_cores: (logical / 2).max(1),
-                    slow_cores: 0,
-                    logical,
-                    smt: logical > 1,
-                }
-            }
-        }
+        detect_cpu_set_topology().summary
     }
 
     pub fn describe(&self) -> String {
@@ -106,9 +323,127 @@ impl Topology {
     }
 }
 
+fn detect_cpu_set_topology() -> CpuSetTopology {
+    let mask = process_mask().0 as u64;
+    let caches = system_l3_caches().unwrap_or_default();
+    if let Some(sets) = system_cpu_sets()
+        && let Some(topo) = CpuSetTopology::from_sets(&sets, mask, &caches)
+    {
+        return topo;
+    }
+    if let Some(cores) = system_cores()
+        && let Some(topo) = CpuSetTopology::from_legacy_cores(&cores, mask, &caches)
+    {
+        return topo;
+    }
+    let logical = usable();
+    CpuSetTopology {
+        summary: Topology {
+            fast_cores: (logical / 2).max(1),
+            slow_cores: 0,
+            logical,
+            smt: logical > 1,
+        },
+        p_core_mask: mask,
+        e_core_mask: 0,
+        primary_ccd_mask: mask,
+        fast_logical: logical.max(1),
+        llc_groups: Vec::new(),
+        p_core_ids: Vec::new(),
+        primary_ccd_ids: Vec::new(),
+    }
+}
+
+fn system_topology() -> &'static CpuSetTopology {
+    static TOPO: OnceLock<CpuSetTopology> = OnceLock::new();
+    TOPO.get_or_init(detect_cpu_set_topology)
+}
+
 pub fn this_pc() -> &'static Topology {
-    static PC: OnceLock<Topology> = OnceLock::new();
-    PC.get_or_init(Topology::detect)
+    &system_topology().summary
+}
+
+/// Bitmask of highest-`EfficiencyClass` (P-core) logical processors in the
+/// active process affinity mask (`0` only when the OS gave no mask).
+pub fn p_core_mask() -> u64 {
+    system_topology().p_core_mask
+}
+
+/// Bitmask of lower-`EfficiencyClass` (E-core) logical processors in the
+/// active process affinity mask (`0` on symmetric CPUs).
+pub fn e_core_mask() -> u64 {
+    system_topology().e_core_mask
+}
+
+/// Preferred single LLC/CCD P-core bitmask when it holds at least 8 logical
+/// P-core threads (preferring the largest L3 on asymmetric X3D CPUs); otherwise
+/// equals [`p_core_mask`].
+pub fn primary_ccd_mask() -> u64 {
+    system_topology().primary_ccd_mask
+}
+
+/// Exact count of P-core logical processors in the active process affinity mask
+/// (at least 1; equals [`usable`] on symmetric CPUs).
+pub fn fast_logical() -> usize {
+    system_topology().fast_logical
+}
+
+/// Number of distinct LLC/CCD domains containing P-cores (at least 1).
+pub fn ccd_count() -> usize {
+    system_topology().ccd_count()
+}
+
+/// True when the process affinity mask spans multiple `EfficiencyClass` tiers.
+pub fn is_hybrid() -> bool {
+    system_topology().is_hybrid()
+}
+
+/// Applies `SetThreadSelectedCpuSets` to the calling thread via dynamic
+/// `kernel32.dll` lookup. Returns `false` if unavailable, empty, or rejected.
+pub fn set_thread_selected_cpu_sets(cpu_set_ids: &[u32]) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+
+    let Ok(count) = u32::try_from(cpu_set_ids.len()) else {
+        return false;
+    };
+    if count == 0 {
+        return false;
+    }
+    type SetSelectedFn = unsafe extern "system" fn(HANDLE, *const u32, u32) -> i32;
+    static API: OnceLock<Option<SetSelectedFn>> = OnceLock::new();
+    let Some(set_fn) = *API.get_or_init(|| {
+        // SAFETY: `kernel32.dll` is permanently loaded in every Win32 process.
+        unsafe {
+            let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if k32.is_null() {
+                return None;
+            }
+            GetProcAddress(k32, c"SetThreadSelectedCpuSets".as_ptr().cast()).map(|f| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, SetSelectedFn>(f)
+            })
+        }
+    }) else {
+        return false;
+    };
+    // SAFETY: `GetCurrentThread()` pseudo-handle and live `cpu_set_ids` slice.
+    unsafe { set_fn(GetCurrentThread(), cpu_set_ids.as_ptr(), count) != 0 }
+}
+
+/// Sets the calling thread's selected CPU sets to P-cores on hybrid CPUs with
+/// at least 8 logical P-core threads (unless `LARP_CORES=free`). Strict no-op
+/// returning `false` on symmetric CPUs.
+pub fn pin_to_p_cores_if_hybrid() -> bool {
+    let topo = system_topology();
+    if !topo.is_hybrid()
+        || topo.p_core_mask.count_ones() < MIN_PRIMARY_CCD_THREADS
+        || topo.p_core_ids.is_empty()
+        || std::env::var("LARP_CORES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("free"))
+    {
+        return false;
+    }
+    set_thread_selected_cpu_sets(&topo.p_core_ids)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +474,24 @@ pub struct Budget {
     pub spare: usize,
 }
 
+fn recording_threads_for(fast_logical: usize) -> usize {
+    // Wave B.1 + C.2 + V3-2.7 + GitHub #3 + V4-E3: size latency-sensitive
+    // recording workers by P-core (highest `EfficiencyClass`) logical threads
+    // inside the process affinity mask so hybrid E-cores never oversubscribe
+    // P-core-bound recording threads, while 8C/16T keeps 8 and dual-CCD
+    // 12C/24T / 16C/32T keep 10. Cap strictly at `MAX_RECORDING_THREADS = 10`:
+    // retail `1.0.2.1` initializes a second 16-bit context-slot mask
+    // `0x1475E7EB8 = 0x0FFF` (12 slots `0..=11`, `title+0x247116e`), so
+    // `10` workers + `1` render thread = `11 <= 12` (1 spare slot).
+    match fast_logical {
+        0..=11 => 5,
+        12..=15 => 6,
+        16..=23 => 8,
+        _ => MAX_RECORDING_THREADS,
+    }
+    .min(MAX_RECORDING_THREADS)
+}
+
 impl Budget {
     pub fn of(pc: &Topology) -> Budget {
         let fast = pc.fast_cores.max(1);
@@ -153,23 +506,11 @@ impl Budget {
     pub fn threads(&self, pool: Pool) -> usize {
         let logical = self.pc.logical.max(1);
         match pool {
+            // Compile and DirectStorage pools can safely spill onto E-cores.
             Pool::Pipelines => (logical * 3 / 4).clamp(2, 24),
             Pool::Wide => (self.spare + 1).clamp(2, 6),
             Pool::Storage => (logical / 2).clamp(2, 8),
-            // Wave B.1 + C.2 + V3-2.7 + GitHub #3 fix: 8C/16T (7700X) keeps optimal 8
-            // recording workers. Cap `>= 24T` at 10 (not 12/14): retail `1.0.2.1`
-            // initializes a second 16-bit context-slot mask `0x1475E7EB8 = 0x0FFF`
-            // (12 slots `0..=11`, `title+0x247116e`). Exceeding 12 concurrent contexts
-            // (`12 workers + 1 render = 13`) causes `title+0x5eb21b0` to store
-            // `0xFFFFFFFF` into `[grcContext + 0x12190]` and crash at `title+0x4dbce6e`.
-            // 10 workers + 1 render thread = 11 <= 12 (1 spare slot) until all 473
-            // references to `[grcContext + 0x12190]` and `0x14a943ac0` are audited.
-            Pool::Recording => match logical {
-                0..=11 => 5,
-                12..=15 => 6,
-                16..=23 => 8,
-                _ => 10,
-            },
+            Pool::Recording => recording_threads_for(self.pc.fast_logical()),
         }
     }
 }
@@ -192,7 +533,7 @@ pub fn threads(pool: Pool) -> usize {
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| tracing::info!("threads: {}", line()));
     if auto() {
-        Budget::of(this_pc()).threads(pool)
+        system_topology().threads(pool)
     } else {
         before(pool, usable())
     }
@@ -211,11 +552,12 @@ pub fn storage_threads_for_vram(base: usize, dedicated_vram_mib: u64, is_uma: bo
 }
 
 fn line() -> String {
-    let budget = Budget::of(this_pc());
+    let topo = system_topology();
+    let budget = Budget::of(&topo.summary);
     let pools = Pool::ALL
         .iter()
         .map(|&p| {
-            let (rule, old) = (budget.threads(p), before(p, usable()));
+            let (rule, old) = (topo.threads(p), before(p, usable()));
             if auto() || rule == old {
                 format!("{} {rule}", p.name())
             } else {
@@ -224,12 +566,135 @@ fn line() -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
+    let locality = if topo.is_hybrid() || topo.ccd_count() > 1 {
+        format!(
+            ", {}P logical, {} CCD(s), primary_ccd={:#x}, p_mask={:#x}, e_mask={:#x}",
+            topo.fast_logical,
+            topo.ccd_count(),
+            topo.primary_ccd_mask,
+            topo.p_core_mask,
+            topo.e_core_mask,
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "this process: {}; kept 1 core to submit, {} for the title; pools {}: {pools}",
+        "this process: {}{locality}; kept 1 core to submit, {} for the title; pools {}: {pools}",
         budget.pc.describe(),
         budget.title_cores,
         if auto() { "by the PC" } else { "as before (LARP_THREADS_AUTO=0)" }
     )
+}
+
+fn system_cpu_sets() -> Option<Vec<CpuSet>> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::SystemInformation::SYSTEM_CPU_SET_INFORMATION;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    type GetCpuSetsFn =
+        unsafe extern "system" fn(*mut SYSTEM_CPU_SET_INFORMATION, u32, *mut u32, HANDLE, u32) -> i32;
+    let get_fn: GetCpuSetsFn = unsafe {
+        let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        if k32.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(k32, c"GetSystemCpuSetInformation".as_ptr().cast())?;
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, GetCpuSetsFn>(proc)
+    };
+    let process = unsafe { GetCurrentProcess() };
+    let mut len = 0u32;
+    // SAFETY: null buffer queries required byte count.
+    unsafe { get_fn(std::ptr::null_mut(), 0, &mut len, process, 0) };
+    if len == 0 {
+        return None;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    let cap = (words.len() * 8).min(u32::MAX as usize) as u32;
+    // SAFETY: buffer holds `cap >= len` bytes with 8-byte alignment.
+    if unsafe { get_fn(words.as_mut_ptr().cast(), cap, &mut len, process, 0) } == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    parse_cpu_sets(&bytes)
+}
+
+fn parse_cpu_sets(buf: &[u8]) -> Option<Vec<CpuSet>> {
+    use windows_sys::Win32::System::SystemInformation::SYSTEM_CPU_SET_INFORMATION;
+
+    const MIN_SIZE: usize = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    const CPU_SET_TYPE: i32 = 0; // `CpuSetInformation`
+    let mut sets = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= buf.len() {
+        let size = u32::from_le_bytes(buf[at..at + 4].try_into().ok()?) as usize;
+        if size < MIN_SIZE || at.checked_add(size).is_none_or(|end| end > buf.len()) {
+            return None;
+        }
+        let kind = i32::from_le_bytes(buf[at + 4..at + 8].try_into().ok()?);
+        if kind == CPU_SET_TYPE {
+            // SAFETY: `at + MIN_SIZE <= buf.len()`; `read_unaligned` handles arbitrary byte offsets.
+            let info = unsafe { buf.as_ptr().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+            // SAFETY: `Type == CpuSetInformation` selects the `CpuSet` union variant.
+            let cs = unsafe { info.Anonymous.CpuSet };
+            sets.push(CpuSet {
+                id: cs.Id,
+                group: cs.Group,
+                logical_index: cs.LogicalProcessorIndex,
+                core_index: cs.CoreIndex,
+                llc_index: cs.LastLevelCacheIndex,
+                efficiency_class: cs.EfficiencyClass,
+            });
+        }
+        at += size;
+    }
+    (!sets.is_empty()).then_some(sets)
+}
+
+fn system_l3_caches() -> Option<Vec<(u64, u64)>> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationCache,
+    };
+
+    let mut len = 0u32;
+    // SAFETY: null buffer queries required byte count.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return None;
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: buffer holds `len` bytes with 8-byte alignment.
+    if unsafe { GetLogicalProcessorInformationEx(RelationCache, words.as_mut_ptr().cast(), &mut len) } == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    parse_l3_caches(&bytes)
+}
+
+fn parse_l3_caches(buf: &[u8]) -> Option<Vec<(u64, u64)>> {
+    const RELATION_CACHE: u64 = 2;
+    const MIN_ENTRY: usize = 56;
+    let word = |at: usize, n: usize| buf[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    let mut caches = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= buf.len() {
+        let size = word(at + 4, 4) as usize;
+        if size < 8 || at + size > buf.len() {
+            return None;
+        }
+        if word(at, 4) == RELATION_CACHE && size >= MIN_ENTRY && buf[at + 8] == 3 && word(at + 48, 2) == 0 {
+            let group_count = word(at + 38, 2);
+            if group_count <= 1 {
+                let cache_size = word(at + 12, 4);
+                let mask = word(at + 40, 8);
+                if cache_size > 0 && mask != 0 {
+                    caches.push((cache_size, mask));
+                }
+            }
+        }
+        at += size;
+    }
+    Some(caches)
 }
 
 fn system_cores() -> Option<Vec<(u8, u64)>> {
@@ -307,14 +772,19 @@ mod tests {
             (Topology::of(8, 0, true), [12, 4, 8, 8]),
             (Topology::of(12, 0, true), [18, 6, 8, 10]),
             (Topology::of(16, 0, true), [24, 6, 8, 10]),
-            (Topology::of(6, 8, true), [15, 3, 8, 8]),
+            (Topology::of(6, 8, true), [15, 3, 8, 6]),
             (Topology::of(3, 0, true), [4, 2, 3, 5]),
         ];
         for (pc, want) in cases {
             assert_eq!(sizes(pc), want, "{}", pc.describe());
         }
-        // GitHub #3: hybrid 8P+8E (24T) must stay <= 10 so 10 + 1 render <= 12-bit 0x1475E7EB8 mask.
-        assert_eq!(Budget::of(&Topology::of(8, 8, true)).threads(Pool::Recording), 10);
+        // GitHub #3 + V4-E3: hybrid 8P/16T + 8E/8T (24T) sizes Recording by its 16 P-core
+        // logical threads (= 8 <= 10), while Pipelines (18) and Storage (8) spill onto E-cores.
+        assert_eq!(sizes(Topology::of(8, 8, true)), [18, 4, 8, 8]);
+        // Non-SMT Core Ultra 8P/8T + 16E/16T (24T): Recording stays 5 (no oversubscription).
+        assert_eq!(sizes(Topology::of(8, 16, false)), [18, 4, 8, 5]);
+        // High-core symmetric stays strictly capped at MAX_RECORDING_THREADS (10).
+        assert_eq!(recording_threads_for(64), MAX_RECORDING_THREADS);
     }
 
     fn record(class: u8, smt: bool, mask: u64) -> Vec<u8> {
@@ -361,11 +831,158 @@ mod tests {
         }
     }
 
+    fn make_cpu_set(id: u32, logical: u8, core: u8, llc: u8, class: u8) -> CpuSet {
+        CpuSet {
+            id,
+            group: 0,
+            logical_index: logical,
+            core_index: core,
+            llc_index: llc,
+            efficiency_class: class,
+        }
+    }
+
+    fn cpu_set_record_bytes(s: CpuSet) -> [u8; 32] {
+        let mut r = [0u8; 32];
+        r[0..4].copy_from_slice(&32u32.to_le_bytes());
+        r[4..8].copy_from_slice(&0i32.to_le_bytes());
+        r[8..12].copy_from_slice(&s.id.to_le_bytes());
+        r[12..14].copy_from_slice(&s.group.to_le_bytes());
+        r[14] = s.logical_index;
+        r[15] = s.core_index;
+        r[16] = s.llc_index;
+        r[18] = s.efficiency_class;
+        r
+    }
+
+    #[test]
+    fn synthetic_cpu_sets_single_ccd_zen4_8c16t() {
+        let sets: Vec<CpuSet> = (0..16u8)
+            .map(|l| make_cpu_set(256 + u32::from(l), l, l / 2, 0, 0))
+            .collect();
+        let topo = CpuSetTopology::from_sets(&sets, 0xFFFF, &[(32 << 20, 0xFFFF)]).unwrap();
+        assert_eq!(topo.summary, Topology::of(8, 0, true));
+        assert!(!topo.is_hybrid());
+        assert_eq!(topo.ccd_count(), 1);
+        assert_eq!(topo.p_core_mask, 0xFFFF);
+        assert_eq!(topo.e_core_mask, 0);
+        assert_eq!(topo.primary_ccd_mask, 0xFFFF);
+        assert_eq!(topo.fast_logical, 16);
+        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [12, 4, 8, 8]);
+    }
+
+    #[test]
+    fn synthetic_cpu_sets_dual_ccd_zen5_16c32t_and_x3d() {
+        let sets: Vec<CpuSet> = (0..32u8)
+            .map(|l| make_cpu_set(256 + u32::from(l), l, l / 2, l / 16, 0))
+            .collect();
+        // Symmetric 32 MiB + 32 MiB dual-CCD prefers lowest-numbered CCD0.
+        let sym = CpuSetTopology::from_sets(
+            &sets,
+            0xFFFF_FFFF,
+            &[(32 << 20, 0x0000_FFFF), (32 << 20, 0xFFFF_0000)],
+        )
+        .unwrap();
+        assert_eq!(sym.summary, Topology::of(16, 0, true));
+        assert!(!sym.is_hybrid());
+        assert_eq!(sym.ccd_count(), 2);
+        assert_eq!(sym.p_core_mask, 0xFFFF_FFFF);
+        assert_eq!(sym.primary_ccd_mask, 0x0000_FFFF);
+        assert_eq!(sym.primary_ccd_ids.len(), 16);
+        assert_eq!(sym.threads(Pool::Recording), 10);
+
+        // Asymmetric X3D with 96 MiB V-Cache on CCD1 prefers CCD1.
+        let x3d = CpuSetTopology::from_sets(
+            &sets,
+            0xFFFF_FFFF,
+            &[(32 << 20, 0x0000_FFFF), (96 << 20, 0xFFFF_0000)],
+        )
+        .unwrap();
+        assert_eq!(x3d.primary_ccd_mask, 0xFFFF_0000);
+
+        // Affinity restricting CCD0 to 4T while CCD1 has 16T prefers CCD1.
+        let skewed = CpuSetTopology::from_sets(&sets, 0xFFFF_000F, &[]).unwrap();
+        assert_eq!(skewed.primary_ccd_mask, 0xFFFF_0000);
+        assert_eq!(skewed.fast_logical, 20);
+        assert_eq!(skewed.threads(Pool::Recording), 8);
+
+        // Tiny split affinity (4T CCD0 + 4T CCD1, neither >= 8T) unions both CCDs.
+        let tiny = CpuSetTopology::from_sets(&sets, 0x000F_000F, &[]).unwrap();
+        assert_eq!(tiny.primary_ccd_mask, 0x000F_000F);
+        assert_eq!(tiny.threads(Pool::Recording), 5);
+    }
+
+    #[test]
+    fn synthetic_cpu_sets_intel_hybrid_8p16t_8e8t() {
+        let mut sets = Vec::new();
+        for l in 0..16u8 {
+            sets.push(make_cpu_set(256 + u32::from(l), l, l / 2, 0, 1));
+        }
+        for e in 0..8u8 {
+            let l = 16 + e;
+            sets.push(make_cpu_set(256 + u32::from(l), l, 8 + e, 0, 0));
+        }
+        let topo = CpuSetTopology::from_sets(&sets, 0x00FF_FFFF, &[(30 << 20, 0x00FF_FFFF)]).unwrap();
+        assert_eq!(topo.summary, Topology::of(8, 8, true));
+        assert!(topo.is_hybrid());
+        assert_eq!(topo.ccd_count(), 1);
+        assert_eq!(topo.p_core_mask, 0x0000_FFFF);
+        assert_eq!(topo.e_core_mask, 0x00FF_0000);
+        assert_eq!(topo.primary_ccd_mask, 0x0000_FFFF);
+        assert_eq!(topo.p_core_ids.len(), 16);
+        assert_eq!(topo.fast_logical, 16);
+        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [18, 4, 8, 8]);
+
+        // Restricting process affinity strictly to E-cores fails gracefully (all alike).
+        let e_only = CpuSetTopology::from_sets(&sets, 0x00FF_0000, &[]).unwrap();
+        assert!(!e_only.is_hybrid());
+        assert_eq!(e_only.p_core_mask, 0x00FF_0000);
+        assert_eq!(e_only.e_core_mask, 0);
+        assert_eq!(e_only.fast_logical, 8);
+        assert_eq!(e_only.threads(Pool::Recording), 5);
+
+        // Round-trip binary `SYSTEM_CPU_SET_INFORMATION` parsing.
+        let mut raw = Vec::new();
+        for &s in &sets {
+            raw.extend_from_slice(&cpu_set_record_bytes(s));
+        }
+        assert_eq!(parse_cpu_sets(&raw).unwrap(), sets);
+        assert!(parse_cpu_sets(&raw[..16]).is_none());
+        assert!(parse_cpu_sets(&[]).is_none());
+    }
+
+    #[test]
+    fn synthetic_cpu_sets_restricted_6c12t_affinity() {
+        let sets: Vec<CpuSet> = (0..16u8)
+            .map(|l| make_cpu_set(256 + u32::from(l), l, l / 2, 0, 0))
+            .collect();
+        let topo = CpuSetTopology::from_sets(&sets, 0x0FFF, &[(32 << 20, 0xFFFF)]).unwrap();
+        assert_eq!(topo.summary, Topology::of(6, 0, true));
+        assert_eq!(topo.p_core_mask, 0x0FFF);
+        assert_eq!(topo.e_core_mask, 0);
+        assert_eq!(topo.primary_ccd_mask, 0x0FFF);
+        assert_eq!(topo.fast_logical, 12);
+        assert_eq!(Pool::ALL.map(|p| topo.threads(p)), [9, 3, 6, 6]);
+
+        // Empty intersection or non-group-0-only fails closed to `None`.
+        let g1 = [CpuSet { id: 1, group: 1, logical_index: 0, core_index: 0, llc_index: 0, efficiency_class: 0 }];
+        assert!(CpuSetTopology::from_sets(&g1, 0xFFFF, &[]).is_none());
+        assert!(CpuSetTopology::from_sets(&sets, 0xFFFF_0000, &[]).is_none());
+    }
+
     #[test]
     fn this_process() {
         let n = usable();
         assert!(n >= 1 && n <= std::thread::available_parallelism().map_or(usize::MAX, |n| n.get()));
         let pc = Topology::detect();
         assert!(pc.fast_cores >= 1 && pc.logical >= pc.fast_cores + pc.slow_cores && pc.logical <= n);
+        assert!(fast_logical() >= 1 && fast_logical() <= n);
+        assert!(ccd_count() >= 1);
+        assert_eq!(p_core_mask() & e_core_mask(), 0);
+        if p_core_mask() != 0 {
+            assert_eq!(primary_ccd_mask() & !p_core_mask(), 0);
+            assert_ne!(primary_ccd_mask(), 0);
+        }
+        assert!(!set_thread_selected_cpu_sets(&[]));
     }
 }

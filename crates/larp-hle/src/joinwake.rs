@@ -236,10 +236,23 @@ fn queued_from(cursors: &[(u32, u32)]) -> u32 {
 }
 
 /// Pure wake-count calculation for unit testing and hook execution.
+#[cfg(test)]
 fn compute_wake_ask(m: Mode, p: PoolState) -> (u32, u32) {
-    let ask = match m {
+    compute_wake_ask_capped(m, p, usize::MAX)
+}
+
+/// Wake-count calculation capped by the active affinity mask's P-core logical
+/// processor count (`fast_logical`) in `Mode::Queued` / `Mode::Report` so tiny
+/// affinity masks do not wake more concurrent workers than hardware threads.
+/// `Mode::All` preserves the explicit full-pool wake.
+fn compute_wake_ask_capped(m: Mode, p: PoolState, fast_logical: usize) -> (u32, u32) {
+    let cap = match m {
         Mode::All => p.n,
-        _ => p.busy.saturating_add(p.queued).min(p.n),
+        _ => p.n.min(u32::try_from(fast_logical.max(1)).unwrap_or(u32::MAX)),
+    };
+    let ask = match m {
+        Mode::All => cap,
+        _ => p.busy.saturating_add(p.queued).min(cap),
     };
     let wake = ask.saturating_sub(p.busy);
     (ask, wake)
@@ -319,6 +332,15 @@ fn identify_main() {
         return;
     }
     tracing::info!(priority = before, "join wake: title-main identified");
+    // Keep the latency-critical join/main thread off E-cores on hybrid CPUs
+    // (strict no-op on symmetric CPUs and when `LARP_CORES=free`).
+    if crate::cpus::pin_to_p_cores_if_hybrid() {
+        tracing::info!(
+            p_mask = format_args!("{:#x}", crate::cpus::p_core_mask()),
+            fast_logical = crate::cpus::fast_logical(),
+            "join wake: title-main selected CPU sets restricted to P-cores"
+        );
+    }
     let Some(p) = main_priority(
         std::env::var("LARP_MAIN_PRIO").ok().as_deref(),
         before,
@@ -443,11 +465,12 @@ fn compute_pool_plan(m: Mode, track: bool) -> [(usize, u32); 5] {
             C.could_help.fetch_add(1, Relaxed);
         }
     }
+    let fast_logical = crate::cpus::fast_logical();
     for i in 0..4 {
         if let Some(p) = s[i] {
-            let (ask, wake) = compute_wake_ask(m, p);
+            let (ask, wake) = compute_wake_ask_capped(m, p, fast_logical);
             if m == Mode::Report {
-                let (_, would) = compute_wake_ask(Mode::Queued, p);
+                let (_, would) = compute_wake_ask_capped(Mode::Queued, p, fast_logical);
                 C.would_wake.fetch_add(u64::from(would), Relaxed);
             } else if wake > 0 {
                 plan[i] = (pool_addr(i), ask);
@@ -467,7 +490,8 @@ fn compute_pool_plan(m: Mode, track: bool) -> [(usize, u32); 5] {
                 match (0..4).find(|&k| pool_addr(k) == link) {
                     Some(k) if k != 0 => {
                         if let Some(q) = state(k) {
-                            let ask = q.busy.saturating_add(excess).min(q.n);
+                            let q_cap = q.n.min(u32::try_from(fast_logical.max(1)).unwrap_or(u32::MAX));
+                            let ask = q.busy.saturating_add(excess).min(q_cap);
                             let wake = ask.saturating_sub(q.busy);
                             if wake > 0 {
                                 if plan[k].0 != 0 {
@@ -493,13 +517,16 @@ fn compute_pool_plan(m: Mode, track: bool) -> [(usize, u32); 5] {
 }
 
 /// Computes scaled RAGE internal job-pool worker count for high-core PCs
-/// (`>= 24` logical CPUs, Wave C.2 Wall V2-2) while keeping `<= 16T` CPUs
-/// (e.g., 8C/16T 7700X) at stock counts to avoid oversubscription.
+/// (`>= 24` P-core logical CPUs inside the active process affinity mask,
+/// Wave C.2 Wall V2-2 + V4-E3) while keeping `<= 16T` symmetric CPUs (e.g.
+/// 8C/16T 7700X), affinity-restricted masks, and Intel hybrid CPUs whose
+/// P-core threads are `<= 16T` (e.g. 8P/16T + 8E/8T or 8P/16T + 16E/16T) at
+/// stock counts to avoid oversubscribing P-cores.
 /// `LARP_JOB_POOL_WORKERS=0|off` disables; `=N` sets an explicit Pool 0 target (up to 16).
 fn scaled_job_pool_workers(
     pool_idx: u32,
     orig_workers: u32,
-    logical_cpus: usize,
+    fast_logical_cpus: usize,
     env_override: Option<&str>,
 ) -> u32 {
     if orig_workers == 0 || orig_workers >= 16 {
@@ -519,14 +546,15 @@ fn scaled_job_pool_workers(
             };
         }
     }
-    if logical_cpus < 24 {
+    if fast_logical_cpus < 24 {
         return orig_workers;
     }
-    // V3-2.7: scale Pool 0/1 cleanly alongside 12-14 recording workers (6 spilled onto CCD1
-    // on 16C/32T X3D) without oversubscribing CCD1's 16 threads.
+    // V3-2.7 + V4-E3: scale Pool 0/1 cleanly alongside `<= 10` recording workers
+    // (GH #3 cap; excess spilled onto CCD1 on dual-CCD X3D) without
+    // oversubscribing CCD1's 16 threads.
     match pool_idx {
-        0 => orig_workers.max(((logical_cpus / 4) as u32).clamp(orig_workers, 8)),
-        1 => orig_workers.max(((logical_cpus / 5) as u32).clamp(orig_workers, 6)),
+        0 => orig_workers.max(((fast_logical_cpus / 4) as u32).clamp(orig_workers, 8)),
+        1 => orig_workers.max(((fast_logical_cpus / 5) as u32).clamp(orig_workers, 6)),
         _ => orig_workers,
     }
 }
@@ -548,11 +576,16 @@ unsafe extern "C" fn on_create_pool(regs: *mut Regs) {
     if pool_idx >= 4 || !(0x1_0000..0x0000_8000_0000_0000).contains(&desc_ptr) || (desc_ptr & 7) != 0 {
         return;
     }
-    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    // Use P-core logical processors intersected with `GetProcessAffinityMask`
+    // (not raw `available_parallelism`) so hybrid E-cores and affinity caps do
+    // not inflate Pool 0/1 beyond P-core headroom.
+    let fast_logical = crate::cpus::fast_logical();
+    let usable = crate::cpus::usable();
+    let hybrid = crate::cpus::is_hybrid();
     let env_raw = std::env::var("LARP_JOB_POOL_WORKERS").ok();
     // SAFETY: `desc_ptr` is a live `PoolDesc` passed by the title during pool startup.
     let desc = unsafe { (desc_ptr as *const PoolDesc).read() };
-    let target = scaled_job_pool_workers(pool_idx, desc.worker_count, logical, env_raw.as_deref());
+    let target = scaled_job_pool_workers(pool_idx, desc.worker_count, fast_logical, env_raw.as_deref());
     if target <= desc.worker_count {
         return;
     }
@@ -584,7 +617,9 @@ unsafe extern "C" fn on_create_pool(regs: *mut Regs) {
         pool = pool_idx,
         orig = desc.worker_count,
         scaled = target,
-        logical_cpus = logical,
+        fast_logical,
+        usable_cpus = usable,
+        hybrid,
         "job pool: scaled worker count for high-core host (LARP_JOB_POOL_WORKERS=0 disables)"
     );
 }
@@ -957,9 +992,31 @@ mod tests {
         assert_eq!(scaled_job_pool_workers(0, 6, 32, None), 8);
         assert_eq!(scaled_job_pool_workers(1, 4, 32, None), 6);
         assert_eq!(scaled_job_pool_workers(2, 2, 32, None), 2);
+        // Hybrid 8P/16T + 8E/8T (24T total, 16 fast) and 8P/16T + 16E/16T (32T total, 16 fast),
+        // plus affinity-restricted 6C/12T, stay at stock P-core counts.
+        assert_eq!(scaled_job_pool_workers(0, 6, 12, None), 6);
+        assert_eq!(scaled_job_pool_workers(1, 4, 12, None), 4);
+        assert_eq!(scaled_job_pool_workers(0, 4, 16, None), 4);
+        assert_eq!(scaled_job_pool_workers(0, 4, 24, None), 6);
         // Explicit env kill-switch and override.
         assert_eq!(scaled_job_pool_workers(0, 6, 32, Some("0")), 6);
         assert_eq!(scaled_job_pool_workers(0, 6, 16, Some("9")), 9);
+    }
+
+    #[test]
+    fn compute_wake_ask_capped_respects_tight_affinity_and_mode_all() {
+        let p = PoolState { n: 6, busy: 1, queued: 8 };
+        // Tight 2C/4T affinity caps queued wake at 4 total awake workers.
+        assert_eq!(compute_wake_ask_capped(Mode::Queued, p, 4), (4, 3));
+        assert_eq!(compute_wake_ask_capped(Mode::Report, p, 4), (4, 3));
+        // Mode::All keeps full pool wake.
+        assert_eq!(compute_wake_ask_capped(Mode::All, p, 4), (6, 5));
+        // Zero fast_logical clamps safely to 1.
+        assert_eq!(compute_wake_ask_capped(Mode::Queued, PoolState { n: 6, busy: 0, queued: 4 }, 0), (1, 1));
+        // Already busier than cap wakes 0.
+        assert_eq!(compute_wake_ask_capped(Mode::Queued, PoolState { n: 6, busy: 5, queued: 4 }, 4), (4, 0));
+        // Standard 8C/16T or 8P/16T hybrid leaves full pool capacity untouched.
+        assert_eq!(compute_wake_ask_capped(Mode::Queued, p, 16), (6, 5));
     }
 
     #[test]
