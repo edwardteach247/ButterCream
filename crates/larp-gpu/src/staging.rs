@@ -37,6 +37,56 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+/// Cache-line / Write-Combining-line alignment for fresh cuts of `>= 64 B`.
+const CUT_ALIGN_WIDE: u64 = 64;
+/// Compact alignment preserved for tiny fresh cuts (`< 64 B`).
+const CUT_ALIGN_SMALL: u64 = 16;
+
+const _: () = assert!(
+    ARENA.is_multiple_of(CUT_ALIGN_WIDE)
+        && ARENA_PIECE_MOST.is_multiple_of(CUT_ALIGN_WIDE)
+        && ARENA_PIECE_MOST <= ARENA
+        && CUT_ALIGN_WIDE.is_multiple_of(CUT_ALIGN_SMALL)
+);
+
+/// Alignment for a fresh arena cut of `len` bytes: `64 B` for `len >= 64` so
+/// earlier tiny cuts cannot shift subsequent 64 B-aligned guest copies onto
+/// `dst & 63 == 16/48` (which splits 50% of 32 B AVX2 loads in `safecopy`),
+/// keeping `16 B` for `< 64` so small cuts pack without wasting WC space.
+#[inline(always)]
+const fn cut_align(len: u64) -> u64 {
+    if len >= CUT_ALIGN_WIDE { CUT_ALIGN_WIDE } else { CUT_ALIGN_SMALL }
+}
+
+/// Computes `(offset, new_used)` for a fresh cut of `len` bytes inside an
+/// arena at `used`, returning `None` if it does not fit within [`ARENA`].
+/// When `round_end_16` is true (`cut` / `cut_with`), reserves
+/// `len.max(1).next_multiple_of(16)` bytes so trailing tiny `< 64 B` cuts can
+/// still pack into leftover bytes of a 64 B line; when false (`cut_ref_from`),
+/// leaves `new_used == offset + len` so contiguous writes coalesce via
+/// [`Staging::try_extend`].
+#[inline(always)]
+const fn arena_cut_span(used: u64, len: u64, round_end_16: bool) -> Option<(u64, u64)> {
+    let mask = cut_align(len) - 1;
+    let Some(bumped) = used.checked_add(mask) else {
+        return None;
+    };
+    let at = bumped & !mask;
+    let advance = if round_end_16 {
+        let small_mask = CUT_ALIGN_SMALL - 1;
+        let min_len = if len == 0 { 1 } else { len };
+        let Some(p) = min_len.checked_add(small_mask) else {
+            return None;
+        };
+        p & !small_mask
+    } else {
+        len
+    };
+    let Some(end) = at.checked_add(advance) else {
+        return None;
+    };
+    if end <= ARENA { Some((at, end)) } else { None }
+}
 /// Baseline maximum number of idle spare arenas retained per [`Staging`] between
 /// sweeps (`3 × 16 MiB = 48 MiB`). Under ample RAM/VRAM headroom, the recent
 /// two-window high watermark ([`Most`], after `PengVIn` `7ae3cb1`, GPL-3.0-or-later)
@@ -359,9 +409,8 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
-        let piece = len.max(1).next_multiple_of(16);
         let mut switched_finished = None;
-        if !self.has_room(piece) {
+        if !self.has_room(len) {
             let finished = crate::host::finished();
             let free = self
                 .arenas
@@ -377,7 +426,7 @@ impl Staging {
             self.current = Some(i);
             switched_finished = Some(finished);
         }
-        let out = self.cut_current(piece);
+        let out = self.cut_current(len);
         if let Some(finished) = switched_finished {
             self.most.observe_busy(count_busy(&self.arenas, self.current, finished));
         }
@@ -410,11 +459,10 @@ impl Staging {
             self.arenas[i] = arena;
         }
         self.note_arena_added();
-        let piece = len.max(1).next_multiple_of(16);
-        if !self.has_room(piece) {
+        if !self.has_room(len) {
             self.current = Some(i);
         }
-        let out = self.cut_current(piece);
+        let out = self.cut_current(len);
         self.most.observe_busy(count_busy(&self.arenas, self.current, crate::host::finished()));
         Ok(out)
     }
@@ -482,8 +530,9 @@ impl Staging {
     /// Like [`Staging::cut_from`], but avoids cloning `ID3D12Resource` on arena
     /// cuts (returns `own_buffer: None` for arena slices; `Some(buffer)` only
     /// for rare `> ARENA_PIECE_MOST` dedicated buffers) and leaves `a.used` at
-    /// `offset + len` (starting each fresh cut 16-byte aligned) so contiguous
-    /// follow-up writes can coalesce via [`Staging::try_extend`].
+    /// `offset + len` (starting each fresh cut 64-byte aligned for `len >= 64`
+    /// and 16-byte aligned for `len < 64`) so contiguous follow-up writes can
+    /// coalesce via [`Staging::try_extend`].
     pub(crate) fn cut_ref_from(
         &mut self,
         len: u64,
@@ -502,10 +551,7 @@ impl Staging {
             };
         }
         let has_room_aligned = |s: &Self| {
-            s.current.is_some_and(|i| {
-                let a = s.arenas[i].as_ref().unwrap();
-                a.used.next_multiple_of(16).saturating_add(len) <= ARENA
-            })
+            s.current.is_some_and(|i| arena_cut_span(s.arenas[i].as_ref().unwrap().used, len, false).is_some())
         };
         let mut switched_finished = None;
         if !has_room_aligned(self) {
@@ -542,8 +588,8 @@ impl Staging {
         }
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
-        let at = a.used.next_multiple_of(16);
-        a.used = at + len;
+        let (at, end) = arena_cut_span(a.used, len, false).expect("current arena has room for cut");
+        a.used = end;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: `at + len <= ARENA`.
@@ -554,17 +600,17 @@ impl Staging {
         Ok((None, at, ptr, Some(i)))
     }
 
-    fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+    fn has_room(&self, len: u64) -> bool {
+        self.current.is_some_and(|i| arena_cut_span(self.arenas[i].as_ref().unwrap().used, len, true).is_some())
     }
 
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
-    /// room for it.
-    fn cut_current(&mut self, piece: u64) -> Piece {
+    /// A piece of `len` bytes (64-byte aligned for `len >= 64`, 16-byte aligned
+    /// for `< 64`) from the current arena, which has room for it.
+    fn cut_current(&mut self, len: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
         let a = self.arenas[i].as_mut().unwrap();
-        let at = a.used;
-        a.used += piece;
+        let (at, end) = arena_cut_span(a.used, len, true).expect("current arena has room for cut");
+        a.used = end;
         a.usage.waiting += 1;
         a.usage.idle_since = None;
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
@@ -734,6 +780,10 @@ impl Want {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        debug_assert!(
+            data.is_null() || (data as usize).is_multiple_of(CUT_ALIGN_WIDE as usize),
+            "D3D12 upload buffer base {data:p} must be at least 64-byte aligned"
+        );
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
@@ -870,7 +920,8 @@ impl PinnedStaging {
         Self { buffer: None, ring: RingCore::new(cap), name, tracked_bytes: 0, idle_since: None }
     }
 
-    /// Attempts to cut `len` bytes (`align`-aligned) from the persistent ring,
+    /// Attempts to cut `len` bytes (at least `align`-aligned, and 64-byte aligned
+    /// for `len >= 64` to match [`Staging`]) from the persistent ring,
     /// lazily creating the backing upload buffer once. Returns `None` if `len`
     /// exceeds half the ring capacity or the ring is momentarily full.
     ///
@@ -893,7 +944,8 @@ impl PinnedStaging {
         }
         self.idle_since = None;
         self.ring.reclaim(0);
-        let (off, ticket) = self.ring.alloc(len, align)?;
+        let eff_align = align.max(cut_align(len));
+        let (off, ticket) = self.ring.alloc(len, eff_align)?;
         let (buf, base) = self.buffer.as_ref()?;
         // SAFETY: `off + len <= self.ring.cap`.
         Some((buf.clone(), off, unsafe { base.add(off as usize) }, ticket))
@@ -1217,5 +1269,109 @@ mod tests {
         assert_eq!(freed, vec![3, 1, 4]);
         assert_eq!(idle, WARM_MIN_IDLE_ARENAS);
         assert_eq!(live, WARM_MIN_IDLE_ARENAS + 1);
+    }
+
+    #[test]
+    fn arena_cuts_align_64b_for_wide_and_bound_padding_overhead() {
+        const BASE: usize = 0x1000_0000; // 4 KiB / 64 KiB aligned D3D12 mapping base.
+        for round_end_16 in [true, false] {
+            let mut used = 0u64;
+            let mut total_payload = 0u64;
+            let mut total_pad_before = 0u64;
+            let mut wide_cuts = 0u64;
+            let seq = [
+                1u64, 3, 7, 15, 16, 17, 31, 32, 48, 63, 64, 16, 65, 1, 128, 16, 256, 48, 512, 3, 70, 16, 70, 16, 1024,
+                0, 64, 16, 4096, 13, 64,
+            ];
+            for &len in &seq {
+                let (at, end) = arena_cut_span(used, len, round_end_16).expect("fits in 16 MiB arena");
+                let dst = BASE + at as usize;
+                assert!(at >= used);
+                if len >= 64 {
+                    assert_eq!(dst % 64, 0, "round_end_16={round_end_16} len={len} at={at}");
+                    let max_pad = if round_end_16 { 48 } else { 63 };
+                    assert!(
+                        at - used <= max_pad,
+                        "padding before >=64 B cut exceeds {max_pad} B: {used} -> {at}"
+                    );
+                    wide_cuts += 1;
+                } else {
+                    assert_eq!(dst % 16, 0, "round_end_16={round_end_16} len={len} at={at}");
+                    let max_pad = if round_end_16 { 0 } else { 15 };
+                    assert!(
+                        at - used <= max_pad,
+                        "padding before <64 B cut exceeds {max_pad} B: {used} -> {at}"
+                    );
+                }
+                let expected_end = if round_end_16 { at + len.max(1).next_multiple_of(16) } else { at + len };
+                assert_eq!(end, expected_end);
+                total_pad_before += at - used;
+                total_payload += len;
+                used = end;
+            }
+            // Extra alignment overhead beyond `16 B` is strictly <= 48 B per `>= 64 B` cut.
+            let small_pad_max = if round_end_16 { 0 } else { 15 };
+            assert!(total_pad_before <= wide_cuts * 48 + (seq.len() as u64) * small_pad_max);
+            assert!(used >= total_payload);
+        }
+
+        // `cut_ref_from` keeps `used == at + len` so `try_extend` stays contiguous,
+        // and the next `>= 64 B` cut realigns cleanly to 64 B.
+        let (at1, used1) = arena_cut_span(0, 12, false).unwrap();
+        assert_eq!((at1, used1), (0, 12));
+        let extended = used1 + 5; // simulated `try_extend(0, 12, 5)`
+        let (at2, used2) = arena_cut_span(extended, 64, false).unwrap();
+        assert_eq!((at2, used2), (64, 128));
+
+        // Pure `< 64 B` streams pay zero extra overhead over 16 B alignment.
+        let mut used = 0u64;
+        for _ in 0..256 {
+            let (at, end) = arena_cut_span(used, 16, true).unwrap();
+            assert_eq!(at, used);
+            used = end;
+        }
+        assert_eq!(used, 256 * 16);
+
+        // Pure 64 B-multiple streams pay zero extra overhead.
+        used = 0;
+        for _ in 0..256 {
+            let (at, end) = arena_cut_span(used, 256, true).unwrap();
+            assert_eq!(at, used);
+            used = end;
+        }
+        assert_eq!(used, 256 * 256);
+
+        // Trailing tiny 16 B cuts pack inside the leftover tail of a non-multiple `>= 64 B` cut.
+        let (a0, u0) = arena_cut_span(0, 70, true).unwrap();
+        let (a1, u1) = arena_cut_span(u0, 16, true).unwrap();
+        let (a2, u2) = arena_cut_span(u1, 64, true).unwrap();
+        assert_eq!((a0, u0, a1, u1, a2, u2), (0, 80, 80, 96, 128, 192));
+
+        // Arena rollover when 64 B alignment pushes past `ARENA`.
+        assert_eq!(arena_cut_span(ARENA - 80, 64, false), Some((ARENA - 64, ARENA)));
+        assert_eq!(arena_cut_span(ARENA - 80, 64, true), Some((ARENA - 64, ARENA)));
+        assert_eq!(arena_cut_span(ARENA - 64, 64, true), Some((ARENA - 64, ARENA)));
+        assert_eq!(arena_cut_span(ARENA - 63, 64, false), None);
+        assert_eq!(arena_cut_span(ARENA - 48, 64, true), None);
+        assert_eq!(arena_cut_span(ARENA - 48, 48, true), Some((ARENA - 48, ARENA)));
+        assert_eq!(arena_cut_span(u64::MAX, 16, true), None);
+        assert_eq!(arena_cut_span(0, ARENA_PIECE_MOST, true), Some((0, ARENA_PIECE_MOST)));
+
+        // Ring core honors `align.max(cut_align(len))` across odd cuts, wrap, and reclaim.
+        let mut ring = RingCore::new(1024);
+        let mut tickets = Vec::new();
+        for &len in &[16u64, 64, 24, 128, 16, 256, 48, 300] {
+            let eff = 16u64.max(cut_align(len));
+            assert!(eff.is_power_of_two());
+            let (off, t) = ring.alloc(len, eff).expect("fits before wrap");
+            assert_eq!(off % eff, 0);
+            tickets.push(t);
+        }
+        // Tail wrap leaves `used` accurately accounted so reclaiming restores `(0, 0, 0)`.
+        for t in tickets {
+            ring.mark_ticket(t, 1);
+        }
+        ring.reclaim(1);
+        assert_eq!((ring.used, ring.read, ring.write), (0, 0, 0));
     }
 }
