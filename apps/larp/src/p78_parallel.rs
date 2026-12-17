@@ -29,15 +29,32 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, SetThreadPriority, SwitchToThread,
-    THREAD_PRIORITY_ABOVE_NORMAL, WakeByAddressAll,
+    GetCurrentProcess, GetCurrentThread, INFINITE, SetThreadPriority,
+    THREAD_PRIORITY_ABOVE_NORMAL, WaitOnAddress, WakeByAddressAll, WakeByAddressSingle,
 };
 
 /// Build 1.0.2.1 BLAKE3 prefix (same build guard as `subrender_lpt.rs`).
 const BUILD_1021: &str = "b99f876b74d4a77f";
 
-const NUM_WORKERS: usize = 5;
-const SLICE_WORKERS: usize = 4; // w = 0..4 dynamically steal chunks of b0/b1; w = 4 overlaps independent buckets
+// Workers `0..4` dynamically steal chunks of each bucket (`0` = caller, `1..3` = persistent OS
+// threads `larp-p78-1..3`).
+//
+// A 5th bucket-overlap worker (`larp-p78-4`) was removed because `buckets[0] + 0xE0` always
+// points to `&buckets[1]` (`b0 + 0x460`, confirmed across all runs: `nb=3`, `c0=b0+0x460`,
+// `c1=0`, `c2=0`), so the `b0_child == 0` guard never dispatched work to it. Overlapping `b1`
+// concurrently with `b0` is unsafe:
+// - `0x144E93BD0` (`FN_BUCKET_APPEND`, `0x144E93C39` -> `0x144E940B5`) recursively appends
+//   forwarded instances from `b0` into `b0->+0xE0` (`b1`), so `b1`'s epilogue (`0x143265E57`,
+//   scanning `b1+0x38[0..b1+0x10C]` outside `LOCK_BUCKET`) would race with `W0..W3`'s appends.
+// - `0x1406A8870` (`R_H1`, `0x1406AB0FB..0x1406AB112`) executes an unlocked
+//   `inc dword ptr [b1+0x110]` while `0x143262946..0x143262970` compares `[b1+0x110]` against
+//   `[b1+0x330]`.
+// Overlapping `b2` alone (`0.03–0.09 ms/f`) does not justify an extra `ABOVE_NORMAL` thread,
+// 2 MiB stack, 128 KiB `DATA_SLAB`, ~98 KiB `CODE_SLAB`, per-dispatch futex wake, and 20% slice
+// of the `d918`/`647e`/`644c` budgets; `b1` is already 4-way sliced when `total >= MIN_SLICE_ITEMS`.
+const NUM_WORKERS: usize = 4;
+const EXPECTED_SLICE_WORKERS: u32 = (NUM_WORKERS - 1) as u32;
+const JOIN_SPIN_ITERS: u32 = 128;
 const MIN_SLICE_ITEMS: u32 = 96;
 const CHUNK_SIZE: u32 = 24;
 const D918_SLAB_SIZE: u32 = 256;
@@ -122,7 +139,6 @@ const BSS_644C: usize = 0x0840_644C;
 const BSS_D894: usize = 0x0840_D894;
 const BSS_DB10: usize = 0x0840_DB10;
 const BSS_DC54: usize = 0x0840_DC54;
-const BSS_BUCKETS_COUNT: usize = 0x0840_A4F4;
 const BSS_BUCKETS_ARRAY: usize = 0x0840_A500;
 const BSS_DCB0_CAP: usize = 0x0840_DCA8; // u32 capacity of 0x14840DCB0 array
 const BSS_DCB0_LEN: usize = 0x0840_DCAC; // u32 length of 0x14840DCB0 array
@@ -135,7 +151,6 @@ const FN_D918_CAP: usize = 0x04EE_01B0;
 const FN_647E_CAP: usize = 0x0554_F7C0;
 const FN_647C_ALLOC: usize = 0x055B_B6A0;
 const FN_BUCKET_APPEND: usize = 0x04E9_3BD0;
-const FN_BUCKET_ACTIVE: usize = 0x04FD_8590;
 const FN_SWISS_A_REHASH: usize = 0x0200_AB10;
 const FN_SWISS_B_REHASH: usize = 0x0200_A950;
 const FN_DCB0_GROW: usize = 0x05D4_25E0;
@@ -202,35 +217,29 @@ const OFF_CHUNK_TOTAL: usize = 0x01C4; // u32 total entities in current sliced b
 const OFF_D918_NEXT: usize = 0x0200; // u32 atomic next-slab cursor for `d918` material staging
 const OFF_D918_GLOBAL_CAP: usize = 0x0204; // u32 global ceiling for sliced-worker `d918` slabs
 
-const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + 0x1000; // 644 KiB
-const CODE_SLAB_BYTES: usize = 0xE_0000; // 896 KiB (5 * ~96 KiB + 3-domain wrappers & seqlock stubs)
+const DATA_SLAB_BYTES: usize = SHARED_DATA_OFF + 0x1000; // 516 KiB (4 * 128 KiB + 4 KiB)
+const CODE_SLAB_BYTES: usize = 0xC_0000; // 768 KiB (4 * ~98 KiB + 3-domain wrappers & seqlock stubs)
+/// Conservative span covering the entire build 1.0.2.1 PE image (`SizeOfImage = 0xB06_D000`)
+/// for RIP-relative `disp32` reach verification when placing `CODE_SLAB` in `stub_slab`.
+const IMAGE_REL32_SPAN: usize = 0x1000_0000;
 
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static DATA_SLAB: AtomicUsize = AtomicUsize::new(0);
 static SCRATCH_SEEDED: AtomicBool = AtomicBool::new(false);
 static WORKER_ENTRIES: [AtomicUsize; NUM_WORKERS] = [const { AtomicUsize::new(0) }; NUM_WORKERS];
 
-// Dispatch coordination between Worker 0 (main p78 thread) and persistent workers 1..4.
+// Dispatch coordination between Worker 0 (main p78 thread) and persistent workers 1..3.
 static DISPATCH_EPOCH: AtomicU32 = AtomicU32::new(0);
 static B0_SLICES_DONE: AtomicU32 = AtomicU32::new(0);
-static B0_SLICE_EXPECTED: AtomicU32 = AtomicU32::new(0);
-static W4_DONE: AtomicU32 = AtomicU32::new(0);
-static W4_ACTIVE: AtomicBool = AtomicBool::new(false);
 static B0_SLICED_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 static DISPATCH_BUCKET_B0: AtomicUsize = AtomicUsize::new(0);
-static DISPATCH_W4_BUCKETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-static DISPATCH_W4_COUNT: AtomicU32 = AtomicU32::new(0);
 static DISPATCH_TLS_1448: AtomicU64 = AtomicU64::new(0);
 static DISPATCH_MXCSR: AtomicU32 = AtomicU32::new(0);
-
-// Bitmask of bucket indices (1..3) already completed concurrently by Worker 4 in this frame.
-static PRECOMPUTED_MASK: AtomicU32 = AtomicU32::new(0);
 
 // Diagnostics / telemetry counters.
 static WARN_TIGHT_ONCE: AtomicBool = AtomicBool::new(false);
 static PARALLEL_DISPATCHES: AtomicU64 = AtomicU64::new(0);
-static OVERLAP_W4_COUNT: AtomicU64 = AtomicU64::new(0);
 
 // Per-callee lock profiling (active ONLY when `LARP_P78_LOCK_PROF=1`, zero cost otherwise).
 const PROF_SLOTS: usize = 24;
@@ -256,7 +265,6 @@ static PROF_SPINS: [AtomicU64; PROF_SLOTS] = [const { AtomicU64::new(0) }; PROF_
 static PROF_WORKER_TSC: [AtomicU64; NUM_WORKERS] = [const { AtomicU64::new(0) }; NUM_WORKERS];
 static PROF_DOM_ENTERS: [[AtomicU64; NUM_WORKERS]; 4] =
     [const { [const { AtomicU64::new(0) }; NUM_WORKERS] }; 4];
-static PROF_B_CHILD_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn domain_lock_seq(dom: u32) -> (usize, Option<usize>) {
     match dom {
@@ -422,23 +430,61 @@ extern "win64" fn p78_atomic_647c(count: u16) -> u16 {
     }
 }
 
+/// Spins briefly (`spin_iters`) and then sleeps on Win32 `WaitOnAddress` until `*atom >= target`.
+///
+/// Lost-wakeup-free when every writer increments `atom` with `Release`/`AcqRel` before calling
+/// `WakeByAddressSingle`/`WakeByAddressAll` upon reaching `target`, and only the sole waiter
+/// resets `atom` after this call returns (no ABA across epochs): `WaitOnAddress` atomically
+/// checks `*atom == cur` before parking, and re-loops on any spurious wakeup or intermediate bump.
+#[inline]
+fn wait_u32_at_least(atom: &AtomicU32, target: u32, spin_iters: u32) {
+    let mut cur = atom.load(Ordering::Acquire);
+    if cur >= target {
+        return;
+    }
+    for _ in 0..spin_iters {
+        std::hint::spin_loop();
+        cur = atom.load(Ordering::Acquire);
+        if cur >= target {
+            return;
+        }
+    }
+    while cur < target {
+        // SAFETY: `atom` and `cur` are aligned 4-byte integers live for the call.
+        unsafe {
+            let _ = WaitOnAddress(
+                (atom as *const AtomicU32).cast::<c_void>(),
+                (&cur as *const u32).cast::<c_void>(),
+                size_of::<u32>(),
+                INFINITE,
+            );
+        }
+        cur = atom.load(Ordering::Acquire);
+    }
+}
+
+/// Returns `true` iff every RIP-relative `disp32` from `[from_base, from_base + from_len]`
+/// to `[to_base, to_base + to_len]` fits in a signed 32-bit integer.
+#[inline]
+fn span_within_rel32(from_base: usize, from_len: usize, to_base: usize, to_len: usize) -> bool {
+    let Some(from_end) = from_base.checked_add(from_len) else {
+        return false;
+    };
+    let Some(to_end) = to_base.checked_add(to_len) else {
+        return false;
+    };
+    let low = (to_base as i128) - (from_end as i128);
+    let high = (to_end as i128) - (from_base as i128);
+    i32::try_from(low).is_ok() && i32::try_from(high).is_ok()
+}
+
 /// Called by Worker 0 right at `0x143265E57` (end of `b0`'s main loop, BEFORE running
 /// `b0`'s epilogue) to guarantee Workers 1..3 have finished appending all `b0` instances.
 extern "win64" fn p78_w0_join_b0_slices() {
     if !B0_SLICED_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let expected = B0_SLICE_EXPECTED.load(Ordering::Acquire);
-    let mut spins = 0u32;
-    while B0_SLICES_DONE.load(Ordering::Acquire) < expected {
-        if spins < 256 {
-            std::hint::spin_loop();
-            spins += 1;
-        } else {
-            unsafe { SwitchToThread() };
-            spins = 0;
-        }
-    }
+    wait_u32_at_least(&B0_SLICES_DONE, EXPECTED_SLICE_WORKERS, JOIN_SPIN_ITERS);
 }
 
 /// Small x86-64 machine-code emitter into `CODE_SLAB`.
@@ -798,17 +844,35 @@ fn clone_and_relocate_region(
     Ok(dst)
 }
 
-/// Builds all 5 per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
+/// Builds all 4 per-worker cloned code instances & shared atomic/lock stubs in `CODE_SLAB`.
 fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
+    // `DATA_SLAB` stays read-write in `near_data` (the loader's trailing `stub_slab` is sealed
+    // `PAGE_EXECUTE_READ` by `LoadedImage::finalize_large_page_protections`).
     let data_slab = larp_loader::near_data(base + 0x0400_0000, DATA_SLAB_BYTES)
         .map_err(|e| anyhow::anyhow!("near_data(DATA_SLAB) failed: {e}"))?;
     DATA_SLAB.store(data_slab, Ordering::Release);
 
-    let code_slab = larp_loader::near_data(base + 0x0400_0000, CODE_SLAB_BYTES)
-        .map_err(|e| anyhow::anyhow!("near_data(CODE_SLAB) failed: {e}"))?;
+    // `V4-E2`: prefer the loader's trailing `2 MiB MEM_LARGE_PAGES` stub slab when available and
+    // within `rel32` reach of both the image and `DATA_SLAB` (saves ~98 4 KiB iTLB entries).
+    // Note: `p78_parallel::install` runs before `finalize_large_page_protections()`, so when
+    // `code_from_stub_slab` is `true` the slab is currently RWX and sealed RX as a whole by the
+    // loader (calling `VirtualProtect` on a sub-2MiB slice would fail on `MEM_LARGE_PAGES`).
+    let (code_slab, code_from_stub_slab) = match larp_loader::alloc_from_stub_slab(CODE_SLAB_BYTES, 64) {
+        Some(addr)
+            if span_within_rel32(addr, CODE_SLAB_BYTES, data_slab, DATA_SLAB_BYTES)
+                && span_within_rel32(addr, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN) =>
+        {
+            (addr, true)
+        }
+        _ => {
+            let addr = larp_loader::near_data(base + 0x0400_0000, CODE_SLAB_BYTES)
+                .map_err(|e| anyhow::anyhow!("near_data(CODE_SLAB) failed: {e}"))?;
+            (addr, false)
+        }
+    };
     let mut cw = CodeWriter::new(code_slab, CODE_SLAB_BYTES);
 
-    // ---- Shared stubs (used by all 5 workers) ----
+    // ---- Shared stubs (used by all 4 workers) ----
     cw.align(16);
     let stub_lock_add_db10 = cw.pc();
     cw.emit_rel32_at(&[0xF0, 0x48, 0x01, 0x05], base + BSS_DB10)?;
@@ -1611,7 +1675,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         // and `0x143262907` (next chunk when current chunk finishes; jumps directly to `0x1432626DD`).
         // Also refills the worker's `d918` 640-slot slab on chunk boundaries so `d918` has zero
         // static-partition holes and never hits per-worker ceilings!
-        let (stub_slice_bounds, stub_chunk_next) = if w < SLICE_WORKERS {
+        let (stub_slice_bounds, stub_chunk_next) = {
             let chunk_next_addr = shared_data_addr(OFF_CHUNK_NEXT);
             let chunk_total_addr = shared_data_addr(OFF_CHUNK_TOTAL);
             let d918_next_addr = shared_data_addr(OFF_D918_NEXT);
@@ -1705,9 +1769,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
                 cw.emit_jmp_rel32(ep_target)?;
             }
 
-            (Some(p_first), Some(p_next))
-        } else {
-            (None, None)
+            (p_first, p_next)
         };
 
         let (stub_w0_pub, stub_w0_join) = if w == 0 {
@@ -1735,7 +1797,7 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
             (None, None)
         };
 
-        let stub_slice_skip = if (1..SLICE_WORKERS).contains(&w) {
+        let stub_slice_skip = if w >= 1 {
             cw.align(16);
             let p = cw.pc();
             cw.emit_rel32_at(&[0x8B, 0x05], shared_data_addr(OFF_TARGET_EPOCH))?;
@@ -1803,12 +1865,8 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
                     )?;
 
                     // Dynamic chunk-stealing hooks
-                    if let Some(sb) = stub_slice_bounds {
-                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_2640 - rs, 5, 0xE9, sb, &[0x44, 0x89, 0x7C, 0x24, 0x6C])?;
-                    }
-                    if let Some(cn) = stub_chunk_next {
-                        patch_rel32_in_clone(&mut cloned, cb, 0x0326_2907 - rs, 5, 0xE9, cn, &[0xE9, 0x4B, 0x35, 0x00, 0x00])?;
-                    }
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_2640 - rs, 5, 0xE9, stub_slice_bounds, &[0x44, 0x89, 0x7C, 0x24, 0x6C])?;
+                    patch_rel32_in_clone(&mut cloned, cb, 0x0326_2907 - rs, 5, 0xE9, stub_chunk_next, &[0xE9, 0x4B, 0x35, 0x00, 0x00])?;
                     if let Some(pub_s) = stub_w0_pub {
                         patch_rel32_in_clone(&mut cloned, cb, 0x0326_25E4 - rs, 7, 0xE9, pub_s, &[0x89, 0xAC, 0x24, 0x58, 0x02, 0x00, 0x00])?;
                     }
@@ -1927,9 +1985,11 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
 
     unsafe {
         std::ptr::copy_nonoverlapping(cw.buf.as_ptr(), code_slab as *mut u8, cw.buf.len());
-        let mut old = 0u32;
-        if VirtualProtect(code_slab as *const c_void, CODE_SLAB_BYTES, PAGE_EXECUTE_READ, &mut old) == 0 {
-            anyhow::bail!("p78_parallel: VirtualProtect(RX) failed");
+        if !code_from_stub_slab {
+            let mut old = 0u32;
+            if VirtualProtect(code_slab as *const c_void, CODE_SLAB_BYTES, PAGE_EXECUTE_READ, &mut old) == 0 {
+                anyhow::bail!("p78_parallel: VirtualProtect(RX) failed");
+            }
         }
         FlushInstructionCache(GetCurrentProcess(), code_slab as *const c_void, cw.buf.len());
     }
@@ -1938,9 +1998,10 @@ fn build_cloned_code(base: usize) -> anyhow::Result<[usize; NUM_WORKERS]> {
         code_bytes = cw.buf.len(),
         data_bytes = DATA_SLAB_BYTES,
         regions = NUM_REGIONS,
+        from_stub_slab = code_from_stub_slab,
         code_slab = format_args!("{code_slab:#x}"),
         data_slab = format_args!("{data_slab:#x}"),
-        "p78_parallel: built 5 cloned RT visibility instances (0x143261FD0 + 11 helpers)"
+        "p78_parallel: built 4 cloned RT visibility instances (0x143261FD0 + 19 helper regions)"
     );
     Ok(entries)
 }
@@ -2020,23 +2081,18 @@ fn worker_loop(w: usize) {
             }
         }
 
-        if w < SLICE_WORKERS {
-            if B0_SLICED_ACTIVE.load(Ordering::Acquire) {
-                let wt0 = crate::subrender_order::rdtsc_now();
-                let bucket = DISPATCH_BUCKET_B0.load(Ordering::Acquire);
-                entry(bucket);
-                PROF_WORKER_TSC[w].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
-                B0_SLICES_DONE.fetch_add(1, Ordering::Release);
-            }
-        } else if W4_ACTIVE.load(Ordering::Acquire) {
-            let n = DISPATCH_W4_COUNT.load(Ordering::Acquire) as usize;
-            for i in 0..n {
-                let b = DISPATCH_W4_BUCKETS[i].load(Ordering::Acquire);
-                if b != 0 {
-                    entry(b);
+        if B0_SLICED_ACTIVE.load(Ordering::Acquire) {
+            let wt0 = crate::subrender_order::rdtsc_now();
+            let bucket = DISPATCH_BUCKET_B0.load(Ordering::Acquire);
+            entry(bucket);
+            PROF_WORKER_TSC[w].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
+            // `AcqRel` (x86 `lock xadd`) publishes all worker writes and ensures the counter
+            // increment is globally visible before waking `W0` out of `WaitOnAddress`.
+            if B0_SLICES_DONE.fetch_add(1, Ordering::AcqRel) + 1 >= EXPECTED_SLICE_WORKERS {
+                unsafe {
+                    WakeByAddressSingle((&raw const B0_SLICES_DONE).cast::<c_void>());
                 }
             }
-            W4_DONE.store(cur, Ordering::Release);
         }
     }
 }
@@ -2062,7 +2118,7 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
             } {
                 Ok(()) => {
                     tracing::info!(
-                        "p78_parallel: installed V3-2.1 4-way b0 slicing + concurrent b1/b2 + 4-ahead prefetch at 0x016E_FAB6"
+                        "p78_parallel: installed V3-2.1 4-way dynamic chunk slicing + 4-ahead prefetch at 0x016E_FAB6"
                     );
                     true
                 }
@@ -2082,7 +2138,6 @@ pub fn install(blake3_hex: &str, base: usize) -> bool {
 #[inline]
 unsafe fn setup_worker_partitions(
     base: usize,
-    active_workers: usize,
     cap_d918: u32,
     cap_647e: u32,
     cap_644c: u32,
@@ -2095,53 +2150,40 @@ unsafe fn setup_worker_partitions(
     let avail_647e = cap_647e.saturating_sub(u32::from(cur_647e));
     let avail_644c = cap_644c.saturating_sub(cur_644c);
 
-    if avail_d918 < (active_workers as u32) * D918_SLAB_SIZE
-        || avail_647e < (active_workers as u32) * 256
-        || (cap_644c > 0 && avail_644c < (active_workers as u32) * 32)
+    let div = NUM_WORKERS as u32;
+    if avail_d918 < div * D918_SLAB_SIZE
+        || avail_647e < div * 256
+        || (cap_644c > 0 && avail_644c < div * 32)
     {
         return None;
     }
 
-    // Sliced workers (0..SLICE_WORKERS) dynamically pull 640-slot `d918` slabs on chunk boundaries!
-    // If W4 is also overlapping independent buckets, reserve the top 1/5 of `d918` for W4.
-    let d918_slice_cap = if active_workers > SLICE_WORKERS {
-        let w4_share = avail_d918 / (active_workers as u32);
-        let w4_start = cap_d918 - w4_share;
-        unsafe {
-            (worker_data_addr(SLICE_WORKERS, OFF_D918) as *mut u16).write(w4_start as u16);
-            (worker_data_addr(SLICE_WORKERS, OFF_D918_CAP) as *mut u32).write(cap_d918);
-        }
-        w4_start
-    } else {
-        cap_d918
-    };
+    // All 4 slice workers dynamically pull `D918_SLAB_SIZE`-slot `d918` slabs on chunk boundaries.
+    let d918_slice_cap = cap_d918;
     unsafe {
         (shared_data_addr(OFF_D918_NEXT) as *mut u32).write(u32::from(cur_d918));
         (shared_data_addr(OFF_D918_GLOBAL_CAP) as *mut u32).write(d918_slice_cap);
     }
 
-    let div = active_workers as u32;
     let stride_647e = avail_647e / div;
     let stride_644c = avail_644c / div;
 
     let mut c647e_starts = [0u16; NUM_WORKERS];
     let mut c644c_starts = [0u32; NUM_WORKERS];
 
-    for w in 0..active_workers {
+    for w in 0..NUM_WORKERS {
         let wu = w as u32;
         let es = u32::from(cur_647e) + wu * stride_647e;
-        let ee = if w + 1 == active_workers { cap_647e } else { es + stride_647e };
+        let ee = if w + 1 == NUM_WORKERS { cap_647e } else { es + stride_647e };
         let cs = cur_644c + wu * stride_644c;
-        let ce = if w + 1 == active_workers { cap_644c } else { cs + stride_644c };
+        let ce = if w + 1 == NUM_WORKERS { cap_644c } else { cs + stride_644c };
 
         c647e_starts[w] = es as u16;
         c644c_starts[w] = cs;
 
         unsafe {
-            if w < SLICE_WORKERS {
-                (worker_data_addr(w, OFF_D918) as *mut u16).write(0);
-                (worker_data_addr(w, OFF_D918_CAP) as *mut u32).write(0);
-            }
+            (worker_data_addr(w, OFF_D918) as *mut u16).write(0);
+            (worker_data_addr(w, OFF_D918_CAP) as *mut u32).write(0);
             (worker_data_addr(w, OFF_647E) as *mut u16).write(es as u16);
             (worker_data_addr(w, OFF_647E_CAP) as *mut u32).write(ee);
             (worker_data_addr(w, OFF_644C) as *mut u32).write(cs);
@@ -2154,7 +2196,6 @@ unsafe fn setup_worker_partitions(
 #[inline]
 unsafe fn merge_worker_partitions(
     base: usize,
-    active_workers: usize,
     d918_slice_cap: u32,
     c647e_starts: &[u16; NUM_WORKERS],
     c644c_starts: &[u32; NUM_WORKERS],
@@ -2176,14 +2217,7 @@ unsafe fn merge_worker_partitions(
         );
     }
 
-    if active_workers > SLICE_WORKERS {
-        let w4_d = unsafe { (worker_data_addr(SLICE_WORKERS, OFF_D918) as *const u16).read() };
-        if u32::from(w4_d) > d918_slice_cap && w4_d > max_d918 {
-            max_d918 = w4_d;
-        }
-    }
-
-    for w in 0..active_workers {
+    for w in 0..NUM_WORKERS {
         unsafe {
             let e = (worker_data_addr(w, OFF_647E) as *const u16).read();
             if e > c647e_starts[w] && e > max_647e {
@@ -2212,16 +2246,6 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         3
     };
 
-    if bidx > 0 && bidx < 4 {
-        let bit = 1u32 << bidx;
-        if (PRECOMPUTED_MASK.fetch_and(!bit, Ordering::AcqRel) & bit) != 0 {
-            crate::subrender_lpt::record_p78_3261fd0_profile(bidx, 0);
-            return 0;
-        }
-    } else if bidx == 0 {
-        PRECOMPUTED_MASK.store(0, Ordering::Release);
-    }
-
     let prof = crate::subrender_lpt::p78_profile_enabled();
     let t0 = if prof { crate::subrender_order::rdtsc_now() } else { 0 };
 
@@ -2248,7 +2272,7 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
 
     unsafe { ensure_scratch_seeded(base) };
     // Pre-grow double-buffered SwissTables A (`0x14840D870`) and B (`0x14840D850`) on Worker 0
-    // BEFORE waking Workers 1..4 so `groups` pointers never reallocate during unlocked inline probes!
+    // BEFORE waking Workers 1..3 so `groups` pointers never reallocate during unlocked inline probes!
     unsafe {
         let rehash_a: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_A_REHASH);
         let rehash_b: extern "win64" fn(*mut u8, u32) = std::mem::transmute(base + FN_SWISS_B_REHASH);
@@ -2281,55 +2305,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         (f_d918(), f_647e(), ((base + BSS_6448) as *const u32).read())
     };
 
-    let mut w4_buckets = [0usize; 3];
-    let mut w4_count = 0usize;
-    let mut w4_mask = 0u32;
-    if bidx == 0 {
-        unsafe {
-            let nb = ((base + BSS_BUCKETS_COUNT) as *const u32).read().min(4) as usize;
-            let b0_child = ((bucket + 0xE0) as *const usize).read();
-            if !PROF_B_CHILD_LOGGED.swap(true, Ordering::Relaxed) {
-                let mut children = [0usize; 4];
-                for bi in 0..nb {
-                    children[bi] = ((arr_base + bi * BUCKET_STRIDE + 0xE0) as *const usize).read();
-                }
-                tracing::info!(
-                    nb,
-                    b0 = format_args!("{:#x}", arr_base),
-                    c0 = format_args!("{:#x}", children[0]),
-                    c1 = format_args!("{:#x}", children[1]),
-                    c2 = format_args!("{:#x}", children[2]),
-                    "p78_parallel: bucket +0xE0 links"
-                );
-            }
-            if nb > 1 && b0_child == 0 {
-                let f_active: extern "win64" fn(usize) -> u8 =
-                    std::mem::transmute(base + FN_BUCKET_ACTIVE);
-                let mut any_child = false;
-                for bi in 1..nb {
-                    let bp = arr_base + bi * BUCKET_STRIDE;
-                    if ((bp + 0xE0) as *const usize).read() != 0 {
-                        any_child = true;
-                        break;
-                    }
-                }
-                if !any_child {
-                    for bi in 1..nb {
-                        let bp = arr_base + bi * BUCKET_STRIDE;
-                        if f_active(bp) != 0 {
-                            w4_buckets[w4_count] = bp;
-                            w4_count += 1;
-                            w4_mask |= 1u32 << bi;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let active_workers = if w4_count > 0 { NUM_WORKERS } else { SLICE_WORKERS };
     let Some((d918_slice_cap, c647e_starts, c644c_starts)) =
-        (unsafe { setup_worker_partitions(base, active_workers, cap_d918, cap_647e, cap_644c) })
+        (unsafe { setup_worker_partitions(base, cap_d918, cap_647e, cap_644c) })
     else {
         let orig: extern "system" fn(usize) -> u64 =
             unsafe { std::mem::transmute(base + R_MAIN_START) };
@@ -2365,20 +2342,8 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
         (shared_data_addr(OFF_PROLOGUE_EPOCH) as *mut u32).write(0);
     }
     B0_SLICES_DONE.store(0, Ordering::Relaxed);
-    B0_SLICE_EXPECTED.store((SLICE_WORKERS - 1) as u32, Ordering::Release);
     B0_SLICED_ACTIVE.store(true, Ordering::Release);
     DISPATCH_BUCKET_B0.store(bucket, Ordering::Release);
-
-    if w4_count > 0 {
-        for i in 0..w4_count {
-            DISPATCH_W4_BUCKETS[i].store(w4_buckets[i], Ordering::Relaxed);
-        }
-        DISPATCH_W4_COUNT.store(w4_count as u32, Ordering::Release);
-        W4_ACTIVE.store(true, Ordering::Release);
-        OVERLAP_W4_COUNT.fetch_add(1, Ordering::Relaxed);
-    } else {
-        W4_ACTIVE.store(false, Ordering::Release);
-    }
 
     DISPATCH_EPOCH.store(next_epoch, Ordering::Release);
     unsafe {
@@ -2392,25 +2357,10 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
     PROF_WORKER_TSC[0].fetch_add(crate::subrender_order::rdtsc_now().wrapping_sub(wt0), Ordering::Relaxed);
 
     p78_w0_join_b0_slices();
-    if w4_count > 0 {
-        let mut spins = 0u32;
-        while W4_DONE.load(Ordering::Acquire) != next_epoch {
-            if spins < 256 {
-                std::hint::spin_loop();
-                spins += 1;
-            } else {
-                unsafe { SwitchToThread() };
-                spins = 0;
-            }
-        }
-        PRECOMPUTED_MASK.store(w4_mask, Ordering::Release);
-    }
-
     B0_SLICED_ACTIVE.store(false, Ordering::Release);
-    W4_ACTIVE.store(false, Ordering::Release);
 
     unsafe {
-        merge_worker_partitions(base, active_workers, d918_slice_cap, &c647e_starts, &c644c_starts);
+        merge_worker_partitions(base, d918_slice_cap, &c647e_starts, &c644c_starts);
     }
 
     let n_disp = PARALLEL_DISPATCHES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2444,7 +2394,6 @@ extern "system" fn p78_hook_3261fd0_entry(bucket: usize) -> u64 {
             let w3 = crate::subrender_order::tsc_delta_us(PROF_WORKER_TSC[3].load(Ordering::Relaxed) / n_disp);
             tracing::info!(
                 dispatches = n_disp,
-                overlap_w4 = OVERLAP_W4_COUNT.load(Ordering::Relaxed),
                 total,
                 dt_us = dt,
                 w_us = format_args!("{w0}/{w1}/{w2}/{w3}"),
@@ -2560,5 +2509,70 @@ mod tests {
             i2.ip_rel_memory_address() as usize,
             fake_data + 2 * WORKER_DATA_STRIDE + OFF_SCRATCH + (0x0841_7244 - BSS_SCRATCH_START)
         );
+    }
+
+    #[test]
+    fn worker_count_excludes_dead_w4_and_rel32_span_check() {
+        assert_eq!(NUM_WORKERS, 4);
+        assert_eq!(EXPECTED_SLICE_WORKERS, 3);
+        let base = 0x1_4000_0000usize;
+        let stub = base + 0x0B20_0000;
+        let data_below = base + 0x0400_0000 - 0x4000_0000;
+        assert!(span_within_rel32(stub, CODE_SLAB_BYTES, data_below, DATA_SLAB_BYTES));
+        assert!(span_within_rel32(stub, CODE_SLAB_BYTES, base, IMAGE_REL32_SPAN));
+        assert!(!span_within_rel32(stub, CODE_SLAB_BYTES, stub + 0x8000_0000, DATA_SLAB_BYTES));
+        assert!(!span_within_rel32(usize::MAX - 8, 64, base, DATA_SLAB_BYTES));
+    }
+
+    #[test]
+    fn wait_u32_at_least_wakes_without_lost_wakeup() {
+        use std::sync::{Arc, Barrier};
+
+        let epoch = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(NUM_WORKERS));
+        let mut handles = Vec::new();
+        for _ in 1..NUM_WORKERS {
+            let epoch = Arc::clone(&epoch);
+            let done = Arc::clone(&done);
+            let stop = Arc::clone(&stop);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut seen = 0u32;
+                loop {
+                    wait_u32_at_least(&epoch, seen + 1, 0);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    seen = epoch.load(Ordering::Acquire);
+                    if done.fetch_add(1, Ordering::AcqRel) + 1 >= EXPECTED_SLICE_WORKERS {
+                        unsafe {
+                            WakeByAddressSingle(Arc::as_ptr(&done).cast::<c_void>());
+                        }
+                    }
+                }
+            }));
+        }
+        start.wait();
+        for round in 1..=128u32 {
+            done.store(0, Ordering::Relaxed);
+            epoch.store(round, Ordering::Release);
+            unsafe {
+                WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
+            }
+            // Alternate `0` (immediate `WaitOnAddress`) and `JOIN_SPIN_ITERS`.
+            wait_u32_at_least(&done, EXPECTED_SLICE_WORKERS, if round & 1 == 0 { 0 } else { JOIN_SPIN_ITERS });
+            assert_eq!(done.load(Ordering::Acquire), EXPECTED_SLICE_WORKERS);
+        }
+        stop.store(true, Ordering::Release);
+        epoch.store(129, Ordering::Release);
+        unsafe {
+            WakeByAddressAll(Arc::as_ptr(&epoch).cast::<c_void>());
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
