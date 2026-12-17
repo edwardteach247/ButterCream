@@ -460,15 +460,41 @@ fn resolve_pending_parts(list: &mut List) {
     }
     let old = std::mem::take(&mut list.earlier);
     // Steal and encode any still-queued chunks belonging to this list inline
-    // while workers finish earlier in-flight chunks, avoiding tail condvar waits.
+    // while workers finish earlier in-flight chunks, coalescing contiguous
+    // wait-free runs into ONE `HostList` + `State` when `LARP_COALESCE_LISTS=1`.
+    let allow_coalesce = crate::encode::coalesce_lists();
     loop {
         let mut stole = false;
-        for part in &old {
-            if let PartHost::Pending(ref handle) = part.host
-                && handle.try_steal_self()
+        let mut i = 0usize;
+        while i < old.len() {
+            if let PartHost::Pending(ref handle) = old[i].host
+                && !handle.is_ready()
             {
-                stole = true;
+                let n = if allow_coalesce {
+                    let mut run: Vec<&crate::encode::ChunkHandle> = vec![handle];
+                    let mut j = i + 1;
+                    while j < old.len() {
+                        if old[j].waits.is_empty()
+                            && let PartHost::Pending(ref next_h) = old[j].host
+                            && !next_h.is_ready()
+                        {
+                            run.push(next_h);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    crate::encode::ChunkHandle::try_steal_run(&run)
+                } else {
+                    usize::from(handle.try_steal_self())
+                };
+                if n > 0 {
+                    stole = true;
+                    i += n;
+                    continue;
+                }
             }
+            i += 1;
         }
         if !stole {
             break;
@@ -1130,6 +1156,23 @@ pub(crate) fn resolve_detached(lists: &mut Vec<Detached>, order: &mut Vec<usize>
                             }
                             lists.push(d);
                         }
+                    }
+                } else if let Some(prev) = lists.last_mut() {
+                    // Absorbed into the preceding coalesced `HostList`: keep any
+                    // trailing uploads, readback hold, or shared split state alive
+                    // until the merged host list lands.
+                    if !ups.is_empty() {
+                        if prev._uploads.is_empty() {
+                            prev._uploads = std::mem::take(&mut ups);
+                        } else {
+                            prev._uploads.append(&mut ups);
+                        }
+                    }
+                    if let Some((held, part_is_last)) = readback_hold {
+                        prev.hold_readbacks(held, part_is_last);
+                    }
+                    if prev.split.is_none() && split.is_some() {
+                        prev.split = split.clone();
                     }
                 }
                 if let Some(mut st) = item._state {
@@ -1866,12 +1909,15 @@ fn cut(this: This, wait: ValueWait) {
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
     waited_at(&wait, list.kind);
     if list.split_active {
-        if let Some(enc) = list.encoder.as_deref_mut()
-            && let Some(handle) = enc.seal_remaining()
-        {
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
-            list.has_pending_chunks = true;
+        if let Some(enc) = list.encoder.as_deref_mut() {
+            if let Some(handle) = enc.seal_remaining() {
+                let waits = std::mem::take(&mut list.gate);
+                list.earlier.push(Part { waits, host: PartHost::Pending(handle) });
+                list.has_pending_chunks = true;
+            }
+            // Hard synchronization cut: prevent worker-side chunk coalescing
+            // from merging post-`ValueWait` ops into a pre-wait `HostList`.
+            enc.break_coalesce_chain();
         }
         list.gate.push(wait);
         return;
