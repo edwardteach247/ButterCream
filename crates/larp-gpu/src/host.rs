@@ -11757,6 +11757,7 @@ struct QueueFlightRing {
     diag_guard: AlignedUsize,
     in_flight_lists: AlignedUsize,
     in_flight_flights: AlignedUsize,
+    diag_lock: Mutex<()>,
 }
 
 const _: () = {
@@ -11786,6 +11787,7 @@ impl QueueFlightRing {
             diag_guard: AlignedUsize::new(usize::MAX),
             in_flight_lists: AlignedUsize::new(0),
             in_flight_flights: AlignedUsize::new(0),
+            diag_lock: Mutex::new(()),
         }
     }
 
@@ -11874,10 +11876,11 @@ impl QueueFlightRing {
     }
 
     /// Safe diagnostic snapshot across arbitrary threads using `diag_guard`.
+    /// Uses a per-ring `diag_lock` so callers inspecting `QUEUE_RINGS[0]` and
+    /// `QUEUE_RINGS[1]` together (`log_removal_context`, `removal_data_in_line`,
+    /// `unfinished_flights`) do not self-deadlock on a shared static mutex.
     fn with_flights_diag<R>(&self, f: impl FnOnce(&[&Flight]) -> R) -> R {
-        static DIAG_LOCK: Mutex<()> = Mutex::new(());
-        let _dl = DIAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let t = self.tail.0.load(Ordering::Acquire);
+        let _dl = self.diag_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut h = self.head.0.load(Ordering::Acquire);
         loop {
             self.diag_guard.0.store(h, Ordering::SeqCst);
@@ -11894,7 +11897,10 @@ impl QueueFlightRing {
             }
         }
         let _pin = Pin(&self.diag_guard.0);
-        let count = t.wrapping_sub(h);
+        // Load `tail` strictly after pinning `head` so a concurrent consumer pop
+        // cannot advance `h` past a stale `t` and underflow `t.wrapping_sub(h)`.
+        let t = self.tail.0.load(Ordering::Acquire);
+        let count = t.wrapping_sub(h).min(QUEUE_RING_CAP);
         let mut out = Vec::with_capacity(count);
         for idx in 0..count {
             let ptr = self.slots[h.wrapping_add(idx) & QUEUE_RING_MASK].load(Ordering::Acquire);
@@ -21272,6 +21278,11 @@ impl Host {
                     self.behind_copies(GRAPHICS);
                     self.behind_upload(GRAPHICS);
                     let _ = self.behind_rt_tiles(GRAPHICS);
+                    // When `buildq` shares `Host.queues[COMPUTE]`, it signals its own `q.fence`
+                    // (not `self.fences[COMPUTE]`), so `behind(GRAPHICS, COMPUTE, false)` alone
+                    // would miss a just-launched RT build before a split `DIRECT` list.
+                    self.queue_op(GRAPHICS);
+                    crate::rt::buildq::wait_queue(GRAPHICS, &self.queues[GRAPHICS]);
                 }
                 touched_graphics = true;
             }
@@ -21364,14 +21375,14 @@ impl Host {
     }
 
     /// [`Host::send_groups`] extended for `LARP_RT_BUILD_QUEUE=compute` boundaries.
-    fn send_groups_rt(
-        &self,
+    fn send_groups_rt<'a>(
+        &'a self,
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
         rt: &[(usize, crate::rt::buildq::Boundary)],
-        rt_tiles_wait: Option<(&ID3D12Fence, u64)>,
+        mut rt_tiles_wait: Option<(&'a ID3D12Fence, u64)>,
         jobs: Vec<(usize, QueueJob)>,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         if !lists.is_empty() {
@@ -21401,11 +21412,32 @@ impl Host {
             }
             let launches = rt[r..].iter().take_while(|b| b.0 == at).any(|b| !b.1.launches.is_empty());
             let is_end = ends.get(e) == Some(&at);
-            let mark = if is_end || launches { Some(self.signal(submitted, queue)?) } else { None };
+            let mut mark = if is_end || launches { Some(self.signal(submitted, queue)?) } else { None };
             while ends.get(e) == Some(&at) {
                 marks.push(mark.unwrap_or_default());
                 crate::queues::marked(queue);
                 e += 1;
+            }
+            if launches && crate::sparse::rt_enabled() {
+                // Ensure `larp-rt-record` finishes recording batches launched here before
+                // checking `sparse::has_pending()`: `record_jobs` can allocate new sparse
+                // RT chunks (`Class::Positions` / `Class::Structures`) after `Host::submit`'s
+                // initial `sparse::send`, otherwise `buildq` writes into NULL-mapped tiles
+                // (`0x887A0006` during `Primary_GatherVBuffer_WithFar`).
+                crate::rt::buildq::wait_boundary_records(&rt[r..], Some(at));
+                if crate::sparse::has_pending() {
+                    if let Some(m) = mark {
+                        self.last_rt_touch_fence[queue].fetch_max(m, Ordering::Release);
+                    }
+                    crate::sparse::send(self);
+                    if self.rt_graphics_tiles_made.load(Ordering::Acquire) {
+                        self.sends_signal(submitted, true);
+                        if queue == crate::queues::GRAPHICS {
+                            mark = Some(self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire));
+                        }
+                    }
+                    rt_tiles_wait = self.behind_rt_tiles(queue);
+                }
             }
             let other = crate::queues::other(queue);
             let other_rt_fence = if crate::rt::buildq::targeted_fences_enabled() {
@@ -21810,12 +21842,15 @@ impl Host {
     }
 
     fn sends_signal(&self, submitted: &mut [u64; 2], late: bool) {
-        let rt_tiles = self.rt_graphics_tiles_made.load(Ordering::Acquire)
-            && self.rt_graphics_tiles_made.swap(false, Ordering::AcqRel);
         let pending = self.scoped_sends.take_pending_mask();
-        if pending == 0 || !late {
+        if !late {
             return;
         }
+        let rt_tiles = self.rt_graphics_tiles_made.load(Ordering::Acquire);
+        if pending == 0 && !rt_tiles {
+            return;
+        }
+        let rt_tiles = rt_tiles && self.rt_graphics_tiles_made.swap(false, Ordering::AcqRel);
         match self.signal(submitted, crate::queues::GRAPHICS) {
             Ok(value) => {
                 self.scoped_sends.publish_gfx_fence(pending, value);
@@ -23973,9 +24008,17 @@ impl Host {
         self.drain_copy_submitted();
         self.behind_copies(crate::queues::GRAPHICS);
         self.behind_upload_all(crate::queues::GRAPHICS);
-        if has_rt_work {
-            let _ = self.behind_rt_tiles(crate::queues::GRAPHICS);
+        if !rt_at.is_empty() && crate::sparse::rt_enabled() {
+            crate::rt::buildq::wait_boundary_records(&rt_at, None);
+            if crate::sparse::has_pending() {
+                crate::sparse::send(self);
+            }
         }
+        let sync_rt_tiles = if has_rt_work {
+            self.behind_rt_tiles(crate::queues::GRAPHICS)
+        } else {
+            None
+        };
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
@@ -23990,7 +24033,12 @@ impl Host {
                             self.last_rt_touch_fence[crate::queues::GRAPHICS].fetch_max(value, Ordering::Release);
                         }
                         if !rt_at.is_empty() && i + 1 == groups.len() {
-                            crate::rt::buildq::sync_sent(&self.fences[crate::queues::GRAPHICS], value, &rt_at);
+                            crate::rt::buildq::sync_sent(
+                                &self.fences[crate::queues::GRAPHICS],
+                                value,
+                                &rt_at,
+                                sync_rt_tiles,
+                            );
                         }
                         self.card_sent(crate::queues::GRAPHICS);
                         self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
@@ -37470,6 +37518,14 @@ mod pending_write_tests {
                 CopyBatchStep { disjoint: false, reader: true, ahead: false, waits: [110, 0] },
             ]
         );
+    }
+
+    #[test]
+    fn queue_flight_ring_with_flights_diag_nested_does_not_deadlock() {
+        let r0 = QueueFlightRing::new();
+        let r1 = QueueFlightRing::new();
+        let seen = r0.with_flights_diag(|gfx| r1.with_flights_diag(|cmp| (gfx.len(), cmp.len())));
+        assert_eq!(seen, (0, 0));
     }
 
     #[test]

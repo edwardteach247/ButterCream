@@ -356,6 +356,7 @@ try {
         } catch {}
     }
     $proc = Start-Process -FilePath $exePath -ArgumentList ($cliArgs -join " ") -WorkingDirectory $binDir -WindowStyle Normal -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+    $null = $proc.Handle
 
     # 1. Wait for startup
     Write-Host "[buttercreme-bench] Waiting for game startup..."
@@ -421,6 +422,7 @@ try {
             $proc.Kill()
             $null = $proc.WaitForExit(5000)
         }
+        try { $null = $proc.WaitForExit(5000) } catch {}
         $exitCode = $proc.ExitCode
     } else {
         Write-Host ("[buttercreme-bench] World entered at {0}s (draws={1}, fps={2:F1})! Starting {3}s warmup..." -f $worldEnteredS, $script:logState.LatestDraws, $script:logState.LatestFps, $warmupS)
@@ -524,6 +526,7 @@ try {
                 $null = $proc.WaitForExit(5000)
             }
         }
+        try { $null = $proc.WaitForExit(5000) } catch {}
         $exitCode = $proc.ExitCode
     }
 }
@@ -560,7 +563,8 @@ finally {
     } finally { $outStream.Dispose() }
 }
 
-if ($tourMode -and (Test-Path -LiteralPath $phasesJson)) {
+$tourHadPhases = $tourMode -and (Test-Path -LiteralPath $phasesJson)
+if ($tourHadPhases) {
     # Enrich host-written tour-v1 phases.json with harness run metadata.
     $tourObj = Get-Content -LiteralPath $phasesJson -Raw | ConvertFrom-Json
     $tourObj | Add-Member -NotePropertyName "run_name" -NotePropertyValue $runName -Force
@@ -602,4 +606,7 @@ if ($BaselineDir) {
 & python @pyArgs
 if ($LASTEXITCODE -ne 0) {
     throw "analyze_run.py failed with code $LASTEXITCODE"
+}
+if ($tourMode -and (-not $tourHadPhases -or ($null -ne $exitCode -and $exitCode -ne 0))) {
+    throw "Tour run failed/incomplete (exit_code=$exitCode, phases_written=$tourHadPhases). See $stderrLog"
 }

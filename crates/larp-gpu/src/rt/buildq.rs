@@ -744,12 +744,14 @@ fn compute_wait_target(
 /// `larp-rt-record` (or a later flush) instead of stalling `larp-submit` in
 /// `wait_async_record`:
 /// - `wait` must be `false` (the following title list does not wait on `buildq`);
-/// - must not be on the shared host `COMPUTE` queue (preserves `host.rs`'s
-///   `rt_boundaries_leave_unwaited_launch` same-queue FIFO assumption);
+/// - must not share `Host.queues[COMPUTE]` (`larp-rt-record` draining concurrently
+///   would submit directly onto `Host.queues[COMPUTE]` outside `Host::submit` / `QUEUE_ORDER`);
+/// - must not use sparse RT reserved buffers (`record_jobs` can allocate new sparse tiles
+///   and `larp-rt-record` cannot invoke `sparse::send` without holding the submission lock);
 /// - disabled under `d3d12_debug()` so cross-queue validation stays lockstep.
 #[inline]
-fn can_defer_launch(wait: bool, shared_host_compute: bool, slot: usize, d3d12_debug: bool) -> bool {
-    !wait && !(shared_host_compute && slot == crate::queues::COMPUTE) && !d3d12_debug
+fn can_defer_launch(wait: bool, shared_host_compute: bool, rt_uses_sparse: bool, d3d12_debug: bool) -> bool {
+    !wait && !shared_host_compute && !rt_uses_sparse && !d3d12_debug
 }
 
 struct DeferredLaunch {
@@ -927,6 +929,29 @@ pub(super) fn drain_deferred_ready() {
 ///    flights, or conservative `signalled[other]` when `LARP_RT_TARGETED_FENCES=0`);
 /// 3. `rt_tiles` (`CopyJob::RtTiles` `rt_tiles_fence`) before `UpdateTileMappings`
 ///    targets are written on `buildq` (`Extra-5A-15` `id=1047` Invariant #1/#2).
+/// Waits for `larp-rt-record` to finish recording every unclaimed `Pending` in
+/// `boundaries` (restricted to `pos == at` when `at` is `Some`). Zero-lock fast
+/// path via `RT_RECORD_DONE` when recording has already completed.
+#[inline]
+pub(crate) fn wait_boundary_records(boundaries: &[(usize, Boundary)], at: Option<usize>) {
+    for (pos, b) in boundaries {
+        if let Some(target) = at
+            && *pos != target
+        {
+            break;
+        }
+        for p in &b.launches {
+            if p.claimed.load(Ordering::Acquire) {
+                continue;
+            }
+            let rec_seq = p.record_seq.load(Ordering::Acquire);
+            if rec_seq > 0 {
+                super::wait_async_record(rec_seq);
+            }
+        }
+    }
+}
+
 pub(crate) fn boundary(
     queue_idx: usize,
     queue: &ID3D12CommandQueue,
@@ -943,7 +968,12 @@ pub(crate) fn boundary(
         return;
     };
     let slot = queue_idx.min(1);
-    let can_defer = can_defer_launch(b.wait, q.shared_host_compute, slot, crate::host::d3d12_debug());
+    let can_defer = can_defer_launch(
+        b.wait,
+        q.shared_host_compute,
+        crate::sparse::rt_enabled(),
+        crate::host::d3d12_debug(),
+    );
     if !can_defer {
         ensure_deferred_visible(q);
     }
@@ -1175,13 +1205,18 @@ fn retire(q: &Queue) {
 }
 
 /// Fallback if a synchronous submission ever carries RT build boundaries.
-pub(crate) fn sync_sent(fence: &ID3D12Fence, value: u64, boundaries: &[(usize, Boundary)]) {
+pub(crate) fn sync_sent(
+    fence: &ID3D12Fence,
+    value: u64,
+    boundaries: &[(usize, Boundary)],
+    rt_tiles: Option<(&ID3D12Fence, u64)>,
+) {
     let Some(q) = queue() else { return };
     ensure_deferred_visible(q);
     let fences = [fence.clone(), fence.clone()];
     for (_, b) in boundaries {
         for p in &b.launches {
-            launch(q, p, &fences, [value, 0], None);
+            launch(q, p, &fences, [value, 0], rt_tiles);
         }
         if b.wait {
             guard(TRACE_EARLY);
@@ -1336,12 +1371,11 @@ mod tests {
 
     #[test]
     fn can_defer_launch_respects_wait_shared_compute_and_debug() {
-        assert!(can_defer_launch(false, true, crate::queues::GRAPHICS, false));
-        assert!(can_defer_launch(false, false, crate::queues::COMPUTE, false));
-        assert!(can_defer_launch(false, false, crate::queues::GRAPHICS, false));
-        assert!(!can_defer_launch(true, false, crate::queues::GRAPHICS, false));
-        assert!(!can_defer_launch(false, true, crate::queues::COMPUTE, false));
-        assert!(!can_defer_launch(false, false, crate::queues::GRAPHICS, true));
+        assert!(can_defer_launch(false, false, false, false));
+        assert!(!can_defer_launch(true, false, false, false));
+        assert!(!can_defer_launch(false, true, false, false));
+        assert!(!can_defer_launch(false, false, true, false));
+        assert!(!can_defer_launch(false, false, false, true));
     }
 
     #[test]

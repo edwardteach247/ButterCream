@@ -235,6 +235,13 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 /// Whether [`send`] has immediate map/dead work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Lock-free check for whether RT reserved buffers (`Class::Positions` / `Class::Structures`)
+/// are enabled (`TIER >= TIER_1` and neither `LARP_WINE_NO_SPARSE` nor `LARP_RT_WHOLE` active).
+#[inline]
+pub(crate) fn rt_enabled() -> bool {
+    TIER.load(Ordering::Relaxed) >= D3D12_TILED_RESOURCES_TIER_1.0
+}
+
 /// Lock-free check for whether [`send`] currently has pending tile map/dead work.
 #[inline]
 pub(crate) fn has_pending() -> bool {
