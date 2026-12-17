@@ -2952,12 +2952,14 @@ impl HostHeap {
 
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
+    #[inline(always)]
     pub(crate) fn title_null(&self) -> u32 {
         self.dynamic_base - 1
     }
 
     /// The title slots this heap has virtual slots for (up to `VIRTUAL_VIEWS_MAX`
     /// when `LARP_INDIRECTION_TABLE=1`, else `phys_cap`).
+    #[inline(always)]
     pub(crate) fn count(&self) -> u32 {
         self.count
     }
@@ -4121,6 +4123,7 @@ impl HostHeap {
     }
 
     /// The shader-visible handle of slot `index`.
+    #[inline(always)]
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),
