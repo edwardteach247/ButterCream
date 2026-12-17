@@ -105,42 +105,66 @@ impl Event {
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
 
-/// Whether the title-side hooks are all in ([`hooked`]).
-static HOOKED: AtomicBool = AtomicBool::new(false);
+/// Read-mostly configuration and fed-heap bounds packed onto one 64-byte cache
+/// line so mutable `QUEUED` and copy-fence counters never false-share with them.
+#[repr(align(64))]
+struct ReadMostlyMeta {
+    /// Whether the title-side hooks are all in ([`hooked`]).
+    hooked: AtomicBool,
+    /// Cached `tracing::enabled!(DEBUG)` gate refreshed in `hooked()` and `line()`
+    /// so Release `count()` exits in one relaxed load instead of 223M `tracing_core`
+    /// dispatcher calls per PGO run.
+    debug_counts: AtomicBool,
+    /// Whether the heap is not fed: said once, at the first ask for its title
+    /// buffer that finds it cannot be ([`feeding`], [`refused`]).
+    not_fed: AtomicBool,
+    /// Fast `AtomicU8`-cached gate for `LARP_AHEAD_SELECTIVE_REBAR` (`0=uninit, 1=off, 2=on`).
+    selective_rebar_cache: AtomicU8,
+    /// Fast `AtomicU8`-cached gate for `LARP_HEAPFEED_LOCKLESS` (`0=uninit, 1=off, 2=on`).
+    lockless_direct_cache: AtomicU8,
+    /// The heap's title range `[start, end)` once its card buffer is made (`0, 0`
+    /// before): asked with no lock. Set once, under the feed's lock.
+    range: [AtomicU64; 2],
+    /// Persistent write-combined CPU mapping of the fed graphics heap when backed
+    /// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
+    direct_ptr: AtomicUsize,
+}
 
-/// Cached `tracing::enabled!(DEBUG)` gate refreshed in `hooked()` and `line()`
-/// so Release `count()` exits in one relaxed load instead of 223M `tracing_core`
-/// dispatcher calls per PGO run.
-static DEBUG_COUNTS: AtomicBool = AtomicBool::new(false);
-
-/// Whether the heap is not fed: said once, at the first ask for its title
-/// buffer that finds it cannot be ([`feeding`], [`refused`]).
-static NOT_FED: AtomicBool = AtomicBool::new(false);
+static META: ReadMostlyMeta = ReadMostlyMeta {
+    hooked: AtomicBool::new(false),
+    debug_counts: AtomicBool::new(false),
+    not_fed: AtomicBool::new(false),
+    selective_rebar_cache: AtomicU8::new(0),
+    lockless_direct_cache: AtomicU8::new(0),
+    range: [const { AtomicU64::new(0) }; 2],
+    direct_ptr: AtomicUsize::new(0),
+};
 
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {
-    DEBUG_COUNTS.store(tracing::enabled!(tracing::Level::DEBUG), Ordering::Relaxed);
-    HOOKED.store(true, Ordering::Relaxed);
+    META.debug_counts
+        .store(tracing::enabled!(tracing::Level::DEBUG), Ordering::Relaxed);
+    META.hooked.store(true, Ordering::Relaxed);
 }
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 #[inline]
 pub fn on() -> bool {
-    HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
+    META.hooked.load(Ordering::Relaxed) && !META.not_fed.load(Ordering::Acquire)
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap is asked for
 /// a copy (`crate::shadow`): whether the heap is fed. Says once why not.
 pub(crate) fn feeding(start: u64, len: u64) -> bool {
-    if NOT_FED.load(Ordering::Acquire) {
+    if META.not_fed.load(Ordering::Acquire) {
         return false;
     }
     if made() {
         return true;
     }
-    if !HOOKED.load(Ordering::Relaxed) {
+    if !META.hooked.load(Ordering::Relaxed) {
         refused(
             start,
             len,
@@ -159,14 +183,14 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
 /// The heap is not fed from now on, for `why`: each title buffer in it has
 /// a host copy of its own, as other title memory (said once).
 pub(crate) fn refused(start: u64, len: u64, why: &str) {
-    if !NOT_FED.swap(true, Ordering::AcqRel) {
+    if !META.not_fed.swap(true, Ordering::AcqRel) {
         tracing::warn!("the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}");
     }
 }
 
 /// Whether the card buffer is made ([`fill`]).
 pub(crate) fn made() -> bool {
-    RANGE[1].load(Ordering::Acquire) != 0
+    META.range[1].load(Ordering::Acquire) != 0
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap that the fed
@@ -324,21 +348,17 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
-/// The heap's title range `[start, end)` once its card buffer is made (0, 0
-/// before): asked with no lock. Set once, under the feed's lock.
-static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[repr(align(64))]
+struct AlignedQueued(AtomicBool);
 
-/// Whether copies are queued (asked at every submission).
-static QUEUED: AtomicBool = AtomicBool::new(false);
-
-/// Persistent write-combined CPU mapping of the fed graphics heap when backed
-/// by `D3D12_HEAP_TYPE_GPU_UPLOAD` (`0` = standard DEFAULT VRAM + copy-queue path).
-static DIRECT_PTR: AtomicUsize = AtomicUsize::new(0);
+/// Whether copies are queued (asked at every submission); isolated on its own
+/// 64-byte cache line away from read-mostly [`META`] and [`COPY_FENCES`].
+static QUEUED: AlignedQueued = AlignedQueued(AtomicBool::new(false));
 
 /// Whether the fed graphics heap is backed by direct CPU-visible `GPU_UPLOAD` memory.
 #[inline]
 pub(crate) fn is_direct() -> bool {
-    DIRECT_PTR.load(Ordering::Relaxed) != 0
+    META.direct_ptr.load(Ordering::Relaxed) != 0
 }
 
 /// Copy-fence domain bitmask (`17E-1` split copy fences):
@@ -355,22 +375,31 @@ const COPY_MASK_OTHER: u8 = 1 << 1;
 const FENCE_BLOCKED_UNFLUSHED: u64 = u64::MAX - 1;
 const FENCE_BLOCKED_FLUSHED: u64 = u64::MAX;
 
-/// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
-/// touching verified Frame Heaps 1–3 (`0` = idle, `>= FENCE_BLOCKED_UNFLUSHED` =
-/// queued or unsignaled). Checked by selective Frame Heap 1–3 direct ReBAR writes
-/// even while `ahead::is_outstanding()`, and by general direct ReBAR writes.
-static FRAME_HEAP_COPY_FENCE: AtomicU64 = AtomicU64::new(0);
-/// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
-/// touching non-Frame-Heap ranges (`TransientPool`, `Material`, `RecordPool`,
-/// `InstanceLists`, `gpupool`, `<3`-buffered heaps; `0` = idle,
-/// `>= FENCE_BLOCKED_UNFLUSHED` = queued or unsignaled). Never stalls verified
-/// Frame Heap 1–3 selective ReBAR writes while `ahead::is_outstanding()`.
-static OTHER_COPY_FENCE: AtomicU64 = AtomicU64::new(0);
-/// Monotonic generations bumped on copy-queue fallback per domain while
-/// `DIRECT_PTR != 0`, preventing an older [`copy_signaled`] from overwriting a
-/// newer `u64::MAX` barrier in the same domain.
-static FRAME_HEAP_COPY_GEN: AtomicU64 = AtomicU64::new(0);
-static OTHER_COPY_GEN: AtomicU64 = AtomicU64::new(0);
+/// Split copy-queue fences and fallback generations grouped on a dedicated
+/// 64-byte cache line away from read-mostly [`META`] and [`QUEUED`].
+#[repr(align(64))]
+struct CopyFences {
+    /// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
+    /// touching verified Frame Heaps 1–3 (`0` = idle, `>= FENCE_BLOCKED_UNFLUSHED` =
+    /// queued or unsignaled).
+    frame_heap_fence: AtomicU64,
+    /// Copy-queue fence value signaled behind the latest fed-heap copy-queue DMA
+    /// touching non-Frame-Heap ranges (`TransientPool`, `Material`, `RecordPool`,
+    /// `InstanceLists`, `gpupool`, `<3`-buffered heaps).
+    other_fence: AtomicU64,
+    /// Monotonic generations bumped on copy-queue fallback per domain while
+    /// `META.direct_ptr != 0`, preventing an older [`copy_signaled`] from
+    /// overwriting a newer `u64::MAX` barrier in the same domain.
+    frame_heap_gen: AtomicU64,
+    other_gen: AtomicU64,
+}
+
+static COPY_FENCES: CopyFences = CopyFences {
+    frame_heap_fence: AtomicU64::new(0),
+    other_fence: AtomicU64::new(0),
+    frame_heap_gen: AtomicU64::new(0),
+    other_gen: AtomicU64::new(0),
+};
 
 const GEN_MASK: u64 = (1u64 << 31) - 1;
 const GEN_OTHER_SHIFT: u32 = 31;
@@ -425,7 +454,7 @@ pub(crate) fn copy_gen_needs_ahead_barrier(copy_gen: u64) -> bool {
 /// direct ReBAR while `ahead::is_outstanding()`, keeping `TransientPool`,
 /// `Material`, `RecordPool`, `InstanceLists`, and `<3`-buffered regions strictly
 /// on `copy_queue` + `ahead::copy_barrier`.
-static SELECTIVE_REBAR_CACHE: AtomicU8 = AtomicU8::new(0);
+/// Cached in `META.selective_rebar_cache` (`0=uninit, 1=off, 2=on`).
 #[cfg(feature = "diagnostics")]
 static DIAG_FH_AHEAD_WRITES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
@@ -449,13 +478,14 @@ fn init_selective_rebar_enabled() -> bool {
         );
         on
     });
-    SELECTIVE_REBAR_CACHE.store(if on { 2 } else { 1 }, Ordering::Release);
+    META.selective_rebar_cache
+        .store(if on { 2 } else { 1 }, Ordering::Release);
     on
 }
 
 #[inline(always)]
 fn selective_rebar_enabled() -> bool {
-    match SELECTIVE_REBAR_CACHE.load(Ordering::Relaxed) {
+    match META.selective_rebar_cache.load(Ordering::Relaxed) {
         2 => true,
         1 => false,
         _ => init_selective_rebar_enabled(),
@@ -727,10 +757,8 @@ fn any_direct_fh_in_flight() -> bool {
     DIRECT_FH_IN_FLIGHT.iter().any(|c| c.0.load(Ordering::SeqCst) != 0)
 }
 
-/// Fast `AtomicU8`-cached gate for `LARP_HEAPFEED_LOCKLESS` (`0=uninit, 1=off, 2=on`).
-/// Default ON (`0`/`false`/`off`/`no` disables) for A/B bisection.
-static LOCKLESS_DIRECT_CACHE: AtomicU8 = AtomicU8::new(0);
-
+/// Fast `AtomicU8`-cached gate for `LARP_HEAPFEED_LOCKLESS` stored in
+/// `META.lockless_direct_cache` (`0=uninit, 1=off, 2=on`). Default ON.
 fn parse_lockless_direct(val: Option<&str>) -> bool {
     !val.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
@@ -749,13 +777,14 @@ fn init_lockless_direct_enabled() -> bool {
         );
         on
     });
-    LOCKLESS_DIRECT_CACHE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    META.lockless_direct_cache
+        .store(if on { 2 } else { 1 }, Ordering::Release);
     on
 }
 
 #[inline(always)]
 fn lockless_direct_enabled() -> bool {
-    match LOCKLESS_DIRECT_CACHE.load(Ordering::Relaxed) {
+    match META.lockless_direct_cache.load(Ordering::Relaxed) {
         2 => true,
         1 => false,
         _ => init_lockless_direct_enabled(),
@@ -785,6 +814,7 @@ const fn needs_stripe_lock_with(event: Event, len: usize, lockless: bool) -> boo
 
 /// Whether a direct `GPU_UPLOAD` write of `len` bytes for `event` requires
 /// per-8-KiB `DIRECT_LOCKS` serialization.
+#[cfg(test)]
 #[inline(always)]
 fn needs_stripe_lock(event: Event, len: usize) -> bool {
     needs_stripe_lock_with(event, len, lockless_direct_enabled())
@@ -836,8 +866,14 @@ impl ThreadDirectGuard {
     }
 }
 
+const SLOT_CACHE_UNINIT: usize = 0;
+const SLOT_CACHE_NONE: usize = 1;
+
 impl Drop for ThreadDirectGuard {
     fn drop(&mut self) {
+        // Poison the `const`-TLS fast cache BEFORE publishing `alive = false` so
+        // any subsequent TLS destructor on this thread falls back to `DIRECT_IN_FLIGHT`.
+        THREAD_DIRECT_SLOT_CACHE.set(SLOT_CACHE_NONE);
         if let Some(idx) = self.slot {
             DIRECT_SLOTS[idx].depth.store(0, Ordering::Release);
             DIRECT_SLOTS[idx].fh_depth.store(0, Ordering::Release);
@@ -847,12 +883,34 @@ impl Drop for ThreadDirectGuard {
 }
 
 thread_local! {
+    /// Destructor-free `const`-TLS cache (`0` = uninit, `1` = destroyed/overflow,
+    /// `>= 2` = `idx + 2`) avoiding `LocalKey::try_with` init/state checks on every write.
+    static THREAD_DIRECT_SLOT_CACHE: std::cell::Cell<usize> = const { std::cell::Cell::new(SLOT_CACHE_UNINIT) };
     static THREAD_DIRECT_SLOT: ThreadDirectGuard = ThreadDirectGuard::acquire();
+}
+
+#[cold]
+#[inline(never)]
+fn thread_direct_slot_slow(cached: usize) -> Option<usize> {
+    if cached == SLOT_CACHE_NONE {
+        return None;
+    }
+    let slot = THREAD_DIRECT_SLOT.try_with(|g| g.slot).ok().flatten();
+    THREAD_DIRECT_SLOT_CACHE.set(match slot {
+        Some(idx) => idx + 2,
+        None => SLOT_CACHE_NONE,
+    });
+    slot
 }
 
 #[inline(always)]
 fn thread_direct_slot() -> Option<usize> {
-    THREAD_DIRECT_SLOT.try_with(|g| g.slot).ok().flatten()
+    let cached = THREAD_DIRECT_SLOT_CACHE.get();
+    if cached >= 2 {
+        Some(cached - 2)
+    } else {
+        thread_direct_slot_slow(cached)
+    }
 }
 
 #[inline]
@@ -943,12 +1001,12 @@ fn arm_fallback_fence(fence: &AtomicU64, epoch: &AtomicU64, lockless: bool) -> u
 
 #[inline]
 fn frame_heap_copy_dma_idle() -> bool {
-    fence_idle(&FRAME_HEAP_COPY_FENCE)
+    fence_idle(&COPY_FENCES.frame_heap_fence)
 }
 
 #[inline]
 fn copy_dma_idle() -> bool {
-    fence_idle(&FRAME_HEAP_COPY_FENCE) && fence_idle(&OTHER_COPY_FENCE)
+    fence_idle(&COPY_FENCES.frame_heap_fence) && fence_idle(&COPY_FENCES.other_fence)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -985,10 +1043,14 @@ fn apply_copy_signaled(
 /// when neither `feed.queued` nor an active `take_for_send` holds that domain.
 fn restore_unused_fallback_fences(feed: &mut Feed, mask: u8) {
     if (mask & COPY_MASK_FH != 0) && ((feed.queued_mask | feed.in_send_mask) & COPY_MASK_FH == 0) {
-        FRAME_HEAP_COPY_FENCE.store(feed.last_signaled[0], Ordering::Release);
+        COPY_FENCES
+            .frame_heap_fence
+            .store(feed.last_signaled[0], Ordering::Release);
     }
     if (mask & COPY_MASK_OTHER != 0) && ((feed.queued_mask | feed.in_send_mask) & COPY_MASK_OTHER == 0) {
-        OTHER_COPY_FENCE.store(feed.last_signaled[1], Ordering::Release);
+        COPY_FENCES
+            .other_fence
+            .store(feed.last_signaled[1], Ordering::Release);
     }
 }
 
@@ -997,17 +1059,17 @@ fn restore_unused_fallback_fences(feed: &mut Feed, mask: u8) {
 /// only the domain fence(s) touched by that batch so `TransientPool` copy-queue
 /// traffic never blocks Frame Heap 1–3 direct ReBAR writes.
 pub(crate) fn copy_signaled(copy_gen: u64, fence_val: u64) {
-    if DIRECT_PTR.load(Ordering::Relaxed) == 0 {
+    if META.direct_ptr.load(Ordering::Relaxed) == 0 {
         return;
     }
     let mut feed = feed();
     let queued_mask = feed.queued_mask;
     let Feed { in_send_mask, last_signaled, .. } = &mut *feed;
     apply_copy_signaled(
-        &FRAME_HEAP_COPY_FENCE,
-        &OTHER_COPY_FENCE,
-        FRAME_HEAP_COPY_GEN.load(Ordering::Relaxed),
-        OTHER_COPY_GEN.load(Ordering::Relaxed),
+        &COPY_FENCES.frame_heap_fence,
+        &COPY_FENCES.other_fence,
+        COPY_FENCES.frame_heap_gen.load(Ordering::Relaxed),
+        COPY_FENCES.other_gen.load(Ordering::Relaxed),
         queued_mask,
         in_send_mask,
         last_signaled,
@@ -1088,6 +1150,13 @@ fn wait_staging_epoch(epoch: usize) {
 struct StripeLock(AtomicU32);
 
 impl StripeLock {
+    #[inline(always)]
+    fn try_lock(&self) -> bool {
+        self.0
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+    }
+
     #[inline(always)]
     fn lock(&self) {
         if self
@@ -1199,15 +1268,104 @@ fn lock_single_stripe(addr: usize) -> SingleStripeGuard {
     SingleStripeGuard(idx)
 }
 
+/// Maximum consecutive non-wrapping 8 KiB stripes acquired opportunistically via
+/// `try_lock` in one batched [`copy_chunked`] transfer (up to 64 KiB per `take()`).
+const MAX_STRIPE_BATCH: usize = 8;
+
+/// Acquires the stripe covering `cur` with a blocking `lock()`, then extends up
+/// to [`MAX_STRIPE_BATCH`] strictly consecutive ascending non-wrapping stripes
+/// (`next_idx < DIRECT_STRIPES`) via non-blocking `try_lock()`. Because extra
+/// stripes are strictly `try_lock` and never wrap, this cannot deadlock or
+/// double-lock a stripe even for copies `> 16 MiB`.
+///
+/// Returns `(start_idx, count, locked_end)` where `DIRECT_LOCKS[start_idx..start_idx + count]`
+/// are locked and `[cur, locked_end)` is covered (`cur < locked_end <= b`).
+#[inline]
+fn lock_stripe_run(cur: usize, b: usize) -> (usize, usize, usize) {
+    let mut stripe = cur >> DIRECT_STRIPE_SHIFT;
+    let start_idx = stripe & (DIRECT_STRIPES - 1);
+    DIRECT_LOCKS[start_idx].lock();
+    let mut locked_end = ((stripe + 1) << DIRECT_STRIPE_SHIFT).min(b);
+    let mut count = 1usize;
+    while locked_end < b && count < MAX_STRIPE_BATCH {
+        let next_idx = start_idx + count;
+        if next_idx >= DIRECT_STRIPES {
+            break;
+        }
+        if !DIRECT_LOCKS[next_idx].try_lock() {
+            break;
+        }
+        stripe += 1;
+        locked_end = ((stripe + 1) << DIRECT_STRIPE_SHIFT).min(b);
+        count += 1;
+    }
+    (start_idx, count, locked_end)
+}
+
+#[inline]
+fn unlock_stripe_run(start_idx: usize, count: usize) {
+    for lock in &DIRECT_LOCKS[start_idx..start_idx + count] {
+        lock.unlock();
+    }
+}
+
+/// Copies `[a, b)` into `direct` under [`DIRECT_LOCKS`], batching up to
+/// [`MAX_STRIPE_BATCH`] contiguous uncontended stripes into a single `take()`
+/// call so large `WriteBack > 16 KiB` / `Material` / `RecordPool` runs keep
+/// `avx2_wide`'s prefetch stream warm and avoid staggered 8 KiB `xchg` WCB drains.
+#[inline]
+fn copy_chunked(start: usize, direct: usize, a: usize, b: usize) {
+    if ((a ^ (b - 1)) >> DIRECT_STRIPE_SHIFT) == 0 {
+        let lock = &DIRECT_LOCKS[(a >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1)];
+        lock.lock();
+        let dst = (direct + (a - start)) as *mut u8;
+        // `take()` calls VEH-protected `safecopy` + `ReadProcessMemory` fallback and
+        // cannot Rust-unwind, so direct lock/unlock avoids drop-glue unwind blocks.
+        take(a, dst, b - a);
+        lock.unlock();
+        return;
+    }
+    let mut cur = a;
+    while cur < b {
+        let (start_idx, count, locked_end) = lock_stripe_run(cur, b);
+        #[cfg(target_arch = "x86_64")]
+        if locked_end < b {
+            let next_lock_idx = (locked_end >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
+            // SAFETY: non-faulting read prefetch of the next static stripe lock.
+            unsafe {
+                std::arch::x86_64::_mm_prefetch(
+                    (&DIRECT_LOCKS[next_lock_idx] as *const StripeLock).cast::<i8>(),
+                    std::arch::x86_64::_MM_HINT_T0,
+                );
+            }
+        }
+        let dst = (direct + (cur - start)) as *mut u8;
+        take(cur, dst, locked_end - cur);
+        unlock_stripe_run(start_idx, count);
+        cur = locked_end;
+    }
+}
+
 /// Lock-free-readable snapshot of GPU-owned ranges (frame heaps 4 & 5) for the
 /// direct `GPU_UPLOAD` write fast path, updated alongside `feed().cards_own`.
 /// Fast seqlock inline cache holds up to `CARDS_OWN_INLINE_CAP` ranges with zero
 /// `RwLock` atomic RMW contention on reads; overflows cleanly to `CARDS_OWN`.
 const CARDS_OWN_INLINE_CAP: usize = 8;
-static CARDS_OWN_SEQ: AtomicU64 = AtomicU64::new(0);
-static CARDS_OWN_LEN: AtomicUsize = AtomicUsize::new(0);
-static CARDS_OWN_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
-static CARDS_OWN_MAX: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(align(64))]
+struct CardsOwnMeta {
+    seq: AtomicU64,
+    len: AtomicUsize,
+    min: AtomicUsize,
+    max: AtomicUsize,
+}
+
+static CARDS_OWN_META: CardsOwnMeta = CardsOwnMeta {
+    seq: AtomicU64::new(0),
+    len: AtomicUsize::new(0),
+    min: AtomicUsize::new(usize::MAX),
+    max: AtomicUsize::new(0),
+};
 static CARDS_OWN_SLOTS: [[AtomicUsize; 2]; CARDS_OWN_INLINE_CAP] =
     [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; CARDS_OWN_INLINE_CAP];
 static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
@@ -1216,15 +1374,15 @@ static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
 /// outside every GPU-owned frame-heap range (skipping the 16-load seqlock + scan).
 #[inline]
 fn outside_cards_own_envelope(from: usize, to: usize) -> bool {
-    let s1 = CARDS_OWN_SEQ.load(Ordering::Acquire);
+    let s1 = CARDS_OWN_META.seq.load(Ordering::Acquire);
     if s1 & 1 != 0 {
         return false;
     }
-    let min = CARDS_OWN_MIN.load(Ordering::Relaxed);
-    let max = CARDS_OWN_MAX.load(Ordering::Relaxed);
+    let min = CARDS_OWN_META.min.load(Ordering::Relaxed);
+    let max = CARDS_OWN_META.max.load(Ordering::Relaxed);
     let outside = to <= min || from >= max;
     std::sync::atomic::fence(Ordering::Acquire);
-    outside && CARDS_OWN_SEQ.load(Ordering::Relaxed) == s1
+    outside && CARDS_OWN_META.seq.load(Ordering::Relaxed) == s1
 }
 
 /// Reads the inline `cards_own` snapshot without any atomic RMW. Returns `None`
@@ -1232,11 +1390,11 @@ fn outside_cards_own_envelope(from: usize, to: usize) -> bool {
 /// writer is actively updating (caller falls back to `CARDS_OWN.read()`).
 #[inline]
 fn try_read_cards_own_inline() -> Option<(usize, [(usize, usize); CARDS_OWN_INLINE_CAP])> {
-    let s1 = CARDS_OWN_SEQ.load(Ordering::Acquire);
+    let s1 = CARDS_OWN_META.seq.load(Ordering::Acquire);
     if s1 & 1 != 0 {
         return None;
     }
-    let len = CARDS_OWN_LEN.load(Ordering::Relaxed);
+    let len = CARDS_OWN_META.len.load(Ordering::Relaxed);
     if len > CARDS_OWN_INLINE_CAP {
         return None;
     }
@@ -1245,7 +1403,7 @@ fn try_read_cards_own_inline() -> Option<(usize, [(usize, usize); CARDS_OWN_INLI
         *dst = (slot[0].load(Ordering::Relaxed), slot[1].load(Ordering::Relaxed));
     }
     std::sync::atomic::fence(Ordering::Acquire);
-    if CARDS_OWN_SEQ.load(Ordering::Relaxed) != s1 {
+    if CARDS_OWN_META.seq.load(Ordering::Relaxed) != s1 {
         return None;
     }
     Some((len, buf))
@@ -1283,7 +1441,7 @@ thread_local! {
 #[inline]
 pub(crate) fn flush_wc() {
     #[cfg(target_arch = "x86_64")]
-    if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
+    if META.direct_ptr.load(Ordering::Relaxed) != 0 {
         // SAFETY: drains write-combining buffers before GPU submission.
         unsafe { std::arch::x86_64::_mm_sfence() };
     }
@@ -1291,7 +1449,7 @@ pub(crate) fn flush_wc() {
 
 #[inline(always)]
 fn count(at: usize, n: u64) {
-    if !cfg!(feature = "diagnostics") && !DEBUG_COUNTS.load(Ordering::Relaxed) {
+    if !cfg!(feature = "diagnostics") && !META.debug_counts.load(Ordering::Relaxed) {
         return;
     }
     count_slow(at, n);
@@ -1399,7 +1557,9 @@ impl Feed {
         }
         let (own_buffer, offset, data, arena) = self.staging.cut_ref_from(len, made)?;
         self.queued.push(Queued { own_buffer, offset, arena, at, len });
-        QUEUED.store(true, Ordering::Release);
+        if !QUEUED.0.load(Ordering::Relaxed) {
+            QUEUED.0.store(true, Ordering::Release);
+        }
         STAGING_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
         Ok(Some((from, data, to - from)))
     }
@@ -1467,12 +1627,16 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.queued.push(Queued { own_buffer, offset, arena, at, len });
-            QUEUED.store(true, Ordering::Release);
+            if !QUEUED.0.load(Ordering::Relaxed) {
+                QUEUED.0.store(true, Ordering::Release);
+            }
             return Ok(());
         }
         take(from, data, to - from);
         self.queued.push(Queued { own_buffer, offset, arena, at, len });
-        QUEUED.store(true, Ordering::Release);
+        if !QUEUED.0.load(Ordering::Relaxed) {
+            QUEUED.0.store(true, Ordering::Release);
+        }
         Ok(())
     }
 }
@@ -1516,9 +1680,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         unsafe { std::arch::x86_64::_mm_sfence() };
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         let _ = FED.set(shadow.clone());
-        DIRECT_PTR.store(direct, Ordering::Release);
-        RANGE[0].store(start as u64, Ordering::Release);
-        RANGE[1].store(end as u64, Ordering::Release);
+        META.direct_ptr.store(direct, Ordering::Release);
+        META.range[0].store(start as u64, Ordering::Release);
+        META.range[1].store(end as u64, Ordering::Release);
         drop(feed);
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: direct GPU_UPLOAD ReBAR buffer (LARP_FED_HEAP_DIRECT=1); \
@@ -1566,8 +1730,8 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
-        RANGE[0].store(start as u64, Ordering::Release);
-        RANGE[1].store(end as u64, Ordering::Release);
+        META.range[0].store(start as u64, Ordering::Release);
+        META.range[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
         tracing::info!(
@@ -1587,15 +1751,15 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
 #[inline]
 pub(crate) fn holds(at: u64, len: u64) -> bool {
-    let end = RANGE[1].load(Ordering::Acquire);
-    end != 0 && at >= RANGE[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+    let end = META.range[1].load(Ordering::Acquire);
+    end != 0 && at >= META.range[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
 }
 
 /// The fed heap's `[start, end)` title address range once its card buffer is made.
 #[inline(always)]
 pub(crate) fn range() -> Option<(u64, u64)> {
-    let end = RANGE[1].load(Ordering::Acquire);
-    (end != 0).then(|| (RANGE[0].load(Ordering::Relaxed), end))
+    let end = META.range[1].load(Ordering::Acquire);
+    (end != 0).then(|| (META.range[0].load(Ordering::Relaxed), end))
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -1715,205 +1879,230 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+#[inline(always)]
+fn direct_write_whole(start: usize, direct: usize, from: usize, to: usize, event: Event, use_locks: bool) {
+    if use_locks {
+        copy_chunked(start, direct, from, to);
+    } else {
+        let dst = (direct + (from - start)) as *mut u8;
+        take(from, dst, to - from);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: core-local WC Line-Fill Buffer drain on this writing
+        // core before releasing `ThreadDirectSlot::depth` or returning
+        // (neither plain MOV `depth.store(prev, Release)` nor
+        // `larp-submit`'s `flush_wc()` drains this core's WC buffers).
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+    count(2 * event as usize, 1);
+    count(2 * event as usize + 1, (to - from) as u64);
+}
+
+#[inline]
+fn direct_write_against(
+    start: usize,
+    direct: usize,
+    from: usize,
+    to: usize,
+    event: Event,
+    use_locks: bool,
+    own: &[(usize, usize)],
+) {
+    if !own.iter().any(|&(a, b)| a < to && b > from) {
+        direct_write_whole(start, direct, from, to, event, use_locks);
+        return;
+    }
+    let pieces = outside(from, to, own);
+    let mut kept = 0usize;
+    for (a, b) in pieces {
+        if use_locks {
+            copy_chunked(start, direct, a, b);
+        } else {
+            let dst = (direct + (a - start)) as *mut u8;
+            take(a, dst, b - a);
+        }
+        kept += b - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (b - a) as u64);
+    }
+    if !use_locks && kept != 0 {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: core-local WC Line-Fill Buffer drain after lockless
+        // piecewise WC copies on this writing core.
+        unsafe {
+            std::arch::x86_64::_mm_sfence();
+        }
+    }
+    let passed = to - from;
+    if kept < passed {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (passed - kept) as u64);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn direct_write_checked(start: usize, direct: usize, from: usize, to: usize, event: Event, use_locks: bool) {
+    if let Some((len, buf)) = try_read_cards_own_inline() {
+        direct_write_against(start, direct, from, to, event, use_locks, &buf[..len]);
+    } else {
+        let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+        direct_write_against(start, direct, from, to, event, use_locks, &own);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn can_direct_slow(from: usize, to: usize, event: Event, fh_target: u64, other_target: u64, fh_only: bool) -> bool {
+    let fh_idle =
+        fh_target == 0 || (fh_target < FENCE_BLOCKED_UNFLUSHED && crate::host::copy_completed_at_least(fh_target));
+    if fh_only {
+        return fh_idle && selective_rebar_enabled() && is_safe_frame_heap_ahead_range(from, to, event);
+    }
+    let other_idle = other_target == 0
+        || (other_target < FENCE_BLOCKED_UNFLUSHED && crate::host::copy_completed_at_least(other_target));
+    if !crate::queue::ahead::is_outstanding() && fh_idle && other_idle {
+        true
+    } else {
+        fh_idle && selective_rebar_enabled() && is_safe_frame_heap_ahead_range(from, to, event)
+    }
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
     let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    // `fill()` stores `direct_ptr` and `range[0]` before `range[1]` (`Release`),
+    // so once `stop != 0` is observed `Acquire`, both are visible via `Relaxed`.
+    let stop = META.range[1].load(Ordering::Acquire) as usize;
+    let start = META.range[0].load(Ordering::Relaxed) as usize;
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    let direct = META.direct_ptr.load(Ordering::Relaxed);
+    if direct == 0 || stop == 0 {
+        written_fallback(address, end, len, start, stop, direct, event);
         return;
     }
     // Safe direct write path into GPU_UPLOAD ReBAR VRAM:
     // - Normal (`!ahead::is_outstanding()`): allowed when BOTH copy fences are
     //   idle (`copy_dma_idle()`).
     // - Selective Frame-Ahead (`17E-1`, `LARP_AHEAD_SELECTIVE_REBAR=1`): even
-    //   while `ahead::is_outstanding()` (or while `OTHER_COPY_FENCE` drains
+    //   while `ahead::is_outstanding()` (or while `other_fence` drains
     //   `TransientPool` DMA), verified `count >= 3` Frame Heaps 1–3
     //   (`Event::WriteBack | Event::Flip`) strictly disjoint from the previous
     //   2 frames' active bases stay on direct ReBAR whenever
-    //   `FRAME_HEAP_COPY_FENCE` is idle. `TransientPool`, `Material`,
+    //   `frame_heap_fence` is idle. `TransientPool`, `Material`,
     //   `RecordPool`, `InstanceLists`, `gpupool`, and `<3`-buffered heaps ALWAYS
     //   fall through to `copy_queue` + `ahead::copy_barrier` (0% HUD/Map risk).
-    let direct = DIRECT_PTR.load(Ordering::Acquire);
-    if direct != 0 && stop != 0 {
-        let from = address.max(start);
-        let to = end.min(stop);
-        let ahead_out = crate::queue::ahead::is_outstanding();
-        let general_pre_ok = !ahead_out && copy_dma_idle();
-        let fh_pre_ok = !general_pre_ok
-            && selective_rebar_enabled()
-            && frame_heap_copy_dma_idle()
-            && is_safe_frame_heap_ahead_range(from, to, event);
-        if general_pre_ok || fh_pre_ok {
-            let lockless = lockless_direct_enabled();
-            let (flight, fh_target, other_target, fh_only) = if fh_pre_ok {
-                if lockless
-                    && let Some(slot_idx) = thread_direct_slot()
-                {
-                    let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
-                    let prev = slot.fh_depth.load(Ordering::Relaxed);
-                    // Plain MOV into thread-private L1 cacheline; paired with
-                    // `FlushProcessWriteBuffers()` on the Frame-Heap fallback path.
-                    slot.fh_depth.store(prev + 1, Ordering::Relaxed);
-                    std::sync::atomic::compiler_fence(Ordering::SeqCst);
-                    (
-                        DirectFlight::FhSlot(slot, prev),
-                        FRAME_HEAP_COPY_FENCE.load(Ordering::Acquire),
-                        u64::MAX,
-                        true,
-                    )
-                } else {
-                    let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
-                    DIRECT_FH_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
-                    (
-                        DirectFlight::FhStripe(in_flight_idx),
-                        FRAME_HEAP_COPY_FENCE.load(Ordering::SeqCst),
-                        u64::MAX,
-                        true,
-                    )
-                }
-            } else if lockless
+    let from = address.max(start);
+    let to = end.min(stop);
+    #[cfg(target_arch = "x86_64")]
+    if to > from {
+        let p = from as *const i8;
+        // SAFETY: `prefetchnta` is a non-faulting hint; warms `[0..256)` during
+        // the Dekker check while `avx2_wide` warms `[256..512)` on entry.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(p, std::arch::x86_64::_MM_HINT_NTA);
+            if to - from >= 256 {
+                std::arch::x86_64::_mm_prefetch(p.add(64), std::arch::x86_64::_MM_HINT_NTA);
+                std::arch::x86_64::_mm_prefetch(p.add(128), std::arch::x86_64::_MM_HINT_NTA);
+                std::arch::x86_64::_mm_prefetch(p.add(192), std::arch::x86_64::_MM_HINT_NTA);
+            }
+        }
+    }
+    let general_pre_ok = !crate::queue::ahead::is_outstanding() && copy_dma_idle();
+    let fh_pre_ok = !general_pre_ok
+        && selective_rebar_enabled()
+        && frame_heap_copy_dma_idle()
+        && is_safe_frame_heap_ahead_range(from, to, event);
+    if general_pre_ok || fh_pre_ok {
+        let lockless = lockless_direct_enabled();
+        let (flight, fh_target, other_target, fh_only) = if !fh_pre_ok
+            && lockless
+            && let Some(slot_idx) = thread_direct_slot()
+        {
+            let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
+            let prev = slot.depth.load(Ordering::Relaxed);
+            // Plain MOV into thread-private L1 cacheline; paired with
+            // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
+            slot.depth.store(prev + 1, Ordering::Relaxed);
+            std::sync::atomic::compiler_fence(Ordering::SeqCst);
+            (
+                DirectFlight::Slot(slot, prev),
+                COPY_FENCES.frame_heap_fence.load(Ordering::Acquire),
+                COPY_FENCES.other_fence.load(Ordering::Acquire),
+                false,
+            )
+        } else if fh_pre_ok {
+            if lockless
                 && let Some(slot_idx) = thread_direct_slot()
             {
                 let slot = &DIRECT_SLOTS[slot_idx & (MAX_DIRECT_THREADS - 1)];
-                let prev = slot.depth.load(Ordering::Relaxed);
+                let prev = slot.fh_depth.load(Ordering::Relaxed);
                 // Plain MOV into thread-private L1 cacheline; paired with
-                // `FlushProcessWriteBuffers()` on the rare fallback copy-queue path.
-                slot.depth.store(prev + 1, Ordering::Relaxed);
+                // `FlushProcessWriteBuffers()` on the Frame-Heap fallback path.
+                slot.fh_depth.store(prev + 1, Ordering::Relaxed);
                 std::sync::atomic::compiler_fence(Ordering::SeqCst);
                 (
-                    DirectFlight::Slot(slot, prev),
-                    FRAME_HEAP_COPY_FENCE.load(Ordering::Acquire),
-                    OTHER_COPY_FENCE.load(Ordering::Acquire),
-                    false,
+                    DirectFlight::FhSlot(slot, prev),
+                    COPY_FENCES.frame_heap_fence.load(Ordering::Acquire),
+                    u64::MAX,
+                    true,
                 )
             } else {
                 let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
-                DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
+                DIRECT_FH_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
                 (
-                    DirectFlight::Stripe(in_flight_idx),
-                    FRAME_HEAP_COPY_FENCE.load(Ordering::SeqCst),
-                    OTHER_COPY_FENCE.load(Ordering::SeqCst),
-                    false,
+                    DirectFlight::FhStripe(in_flight_idx),
+                    COPY_FENCES.frame_heap_fence.load(Ordering::SeqCst),
+                    u64::MAX,
+                    true,
                 )
-            };
-            let fh_idle = fh_target == 0
-                || (fh_target < FENCE_BLOCKED_UNFLUSHED && crate::host::copy_completed_at_least(fh_target));
-            // Re-verify `ahead::is_outstanding()`, selective Frame Heap range,
-            // and domain copy fence(s) AFTER entering `DirectFlight` (Dekker!).
-            let can_direct = if fh_only {
-                fh_idle
-                    && selective_rebar_enabled()
-                    && is_safe_frame_heap_ahead_range(from, to, event)
-            } else {
-                let other_idle = other_target == 0
-                    || (other_target < FENCE_BLOCKED_UNFLUSHED && crate::host::copy_completed_at_least(other_target));
-                if !crate::queue::ahead::is_outstanding() && fh_idle && other_idle {
-                    true
+            }
+        } else {
+            let in_flight_idx = (from >> DIRECT_STRIPE_SHIFT) & (DIRECT_IN_FLIGHT_STRIPES - 1);
+            DIRECT_IN_FLIGHT[in_flight_idx].0.fetch_add(1, Ordering::SeqCst);
+            (
+                DirectFlight::Stripe(in_flight_idx),
+                COPY_FENCES.frame_heap_fence.load(Ordering::SeqCst),
+                COPY_FENCES.other_fence.load(Ordering::SeqCst),
+                false,
+            )
+        };
+        // Re-verify `ahead::is_outstanding()`, selective Frame Heap range,
+        // and domain copy fence(s) AFTER entering `DirectFlight` (Dekker!).
+        let can_direct = (!fh_only
+            && (fh_target | other_target) == 0
+            && !crate::queue::ahead::is_outstanding())
+            || can_direct_slow(from, to, event, fh_target, other_target, fh_only);
+        if can_direct {
+            #[cfg(feature = "diagnostics")]
+            if fh_only && from < to {
+                DIAG_FH_AHEAD_WRITES.fetch_add(1, Ordering::Relaxed);
+                DIAG_FH_AHEAD_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
+            }
+            if from < to {
+                let use_locks = needs_stripe_lock_with(event, to - from, lockless);
+                if outside_cards_own_envelope(from, to) {
+                    direct_write_whole(start, direct, from, to, event, use_locks);
                 } else {
-                    fh_idle
-                        && selective_rebar_enabled()
-                        && is_safe_frame_heap_ahead_range(from, to, event)
+                    direct_write_checked(start, direct, from, to, event, use_locks);
                 }
-            };
-            if can_direct {
-                #[cfg(feature = "diagnostics")]
-                if fh_only && from < to {
-                    DIAG_FH_AHEAD_WRITES.fetch_add(1, Ordering::Relaxed);
-                    DIAG_FH_AHEAD_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
-                }
-                if from < to {
-                    let use_locks = needs_stripe_lock(event, to - from);
-                    // Copy per 8 KiB stripe boundary so each thread holds at most ONE
-                    // stripe lock at a time: eliminates multi-stripe lock convoys on
-                    // large WriteBack/TransientRelease flushes AND eliminates `Vec<usize>`.
-                    let copy_chunked = |a: usize, b: usize| {
-                        if ((a ^ (b - 1)) >> DIRECT_STRIPE_SHIFT) == 0 {
-                            let lock = &DIRECT_LOCKS[(a >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1)];
-                            lock.lock();
-                            let dst = (direct + (a - start)) as *mut u8;
-                            // `take()` calls VEH-protected `safecopy` + `ReadProcessMemory` fallback and
-                            // cannot Rust-unwind, so direct lock/unlock avoids drop-glue unwind blocks.
-                            take(a, dst, b - a);
-                            lock.unlock();
-                            return;
-                        }
-                        let mut cur = a;
-                        while cur < b {
-                            let next_boundary = ((cur >> DIRECT_STRIPE_SHIFT) + 1) << DIRECT_STRIPE_SHIFT;
-                            let chunk_end = next_boundary.min(b);
-                            let lock = &DIRECT_LOCKS[(cur >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1)];
-                            lock.lock();
-                            let dst = (direct + (cur - start)) as *mut u8;
-                            take(cur, dst, chunk_end - cur);
-                            lock.unlock();
-                            cur = chunk_end;
-                        }
-                    };
-                    let direct_write = |own: &[(usize, usize)]| {
-                        if !own.iter().any(|&(a, b)| a < to && b > from) {
-                            if use_locks {
-                                copy_chunked(from, to);
-                            } else {
-                                let dst = (direct + (from - start)) as *mut u8;
-                                take(from, dst, to - from);
-                                #[cfg(target_arch = "x86_64")]
-                                // SAFETY: core-local WC Line-Fill Buffer drain on this writing
-                                // core before releasing `ThreadDirectSlot::depth` or returning
-                                // (neither plain MOV `depth.store(prev, Release)` nor
-                                // `larp-submit`'s `flush_wc()` drains this core's WC buffers).
-                                unsafe {
-                                    std::arch::x86_64::_mm_sfence();
-                                }
-                            }
-                            count(2 * event as usize, 1);
-                            count(2 * event as usize + 1, (to - from) as u64);
-                        } else {
-                            let pieces = outside(from, to, own);
-                            let mut kept = 0usize;
-                            for (a, b) in pieces {
-                                if use_locks {
-                                    copy_chunked(a, b);
-                                } else {
-                                    let dst = (direct + (a - start)) as *mut u8;
-                                    take(a, dst, b - a);
-                                }
-                                kept += b - a;
-                                count(2 * event as usize, 1);
-                                count(2 * event as usize + 1, (b - a) as u64);
-                            }
-                            if !use_locks && kept != 0 {
-                                #[cfg(target_arch = "x86_64")]
-                                // SAFETY: core-local WC Line-Fill Buffer drain after lockless
-                                // piecewise WC copies on this writing core.
-                                unsafe {
-                                    std::arch::x86_64::_mm_sfence();
-                                }
-                            }
-                            let passed = to - from;
-                            if kept < passed {
-                                count(REFUSED, 1);
-                                count(REFUSED + 1, (passed - kept) as u64);
-                            }
-                        }
-                    };
-                    if outside_cards_own_envelope(from, to) {
-                        direct_write(&[]);
-                    } else if let Some((len, buf)) = try_read_cards_own_inline() {
-                        direct_write(&buf[..len]);
-                    } else {
-                        let own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
-                        direct_write(&own);
-                    }
-                }
-                exit_direct_flight(flight);
-                return;
             }
             exit_direct_flight(flight);
+            return;
         }
+        exit_direct_flight(flight);
     }
+    written_fallback(address, end, len, start, stop, direct, event);
+}
+
+#[cold]
+#[inline(never)]
+fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: usize, direct: usize, event: Event) {
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1940,12 +2129,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             // announcement!), then promote to `FENCE_BLOCKED_FLUSHED`.
             let lockless = lockless_direct_enabled();
             let fh_state = if fallback_mask & COPY_MASK_FH != 0 {
-                arm_fallback_fence(&FRAME_HEAP_COPY_FENCE, &FRAME_HEAP_COPY_GEN, lockless)
+                arm_fallback_fence(&COPY_FENCES.frame_heap_fence, &COPY_FENCES.frame_heap_gen, lockless)
             } else {
                 0
             };
             let other_state = if fallback_mask & COPY_MASK_OTHER != 0 {
-                arm_fallback_fence(&OTHER_COPY_FENCE, &OTHER_COPY_GEN, lockless)
+                arm_fallback_fence(&COPY_FENCES.other_fence, &COPY_FENCES.other_gen, lockless)
             } else {
                 0
             };
@@ -1957,7 +2146,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                     windows_sys::Win32::System::Threading::FlushProcessWriteBuffers();
                 }
                 if fh_state == 1 {
-                    let _ = FRAME_HEAP_COPY_FENCE.compare_exchange(
+                    let _ = COPY_FENCES.frame_heap_fence.compare_exchange(
                         FENCE_BLOCKED_UNFLUSHED,
                         FENCE_BLOCKED_FLUSHED,
                         Ordering::Release,
@@ -1965,7 +2154,7 @@ pub fn written(address: usize, len: usize, event: Event) {
                     );
                 }
                 if other_state == 1 {
-                    let _ = OTHER_COPY_FENCE.compare_exchange(
+                    let _ = COPY_FENCES.other_fence.compare_exchange(
                         FENCE_BLOCKED_UNFLUSHED,
                         FENCE_BLOCKED_FLUSHED,
                         Ordering::Release,
@@ -1976,9 +2165,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             if fh_state == 2 || other_state == 2 {
                 let mut flush_spins = 0u32;
                 while (fh_state == 2
-                    && FRAME_HEAP_COPY_FENCE.load(Ordering::Acquire) == FENCE_BLOCKED_UNFLUSHED)
+                    && COPY_FENCES.frame_heap_fence.load(Ordering::Acquire) == FENCE_BLOCKED_UNFLUSHED)
                     || (other_state == 2
-                        && OTHER_COPY_FENCE.load(Ordering::Acquire) == FENCE_BLOCKED_UNFLUSHED)
+                        && COPY_FENCES.other_fence.load(Ordering::Acquire) == FENCE_BLOCKED_UNFLUSHED)
                 {
                     wait_backoff(&mut flush_spins);
                 }
@@ -1997,9 +2186,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         let held = std::time::Instant::now();
         if has_direct && fallback_mask != 0 {
             let fh_cleared = (fallback_mask & COPY_MASK_FH != 0)
-                && FRAME_HEAP_COPY_FENCE.load(Ordering::Relaxed) != FENCE_BLOCKED_FLUSHED;
+                && COPY_FENCES.frame_heap_fence.load(Ordering::Relaxed) != FENCE_BLOCKED_FLUSHED;
             let other_cleared = (fallback_mask & COPY_MASK_OTHER != 0)
-                && OTHER_COPY_FENCE.load(Ordering::Relaxed) != FENCE_BLOCKED_FLUSHED;
+                && COPY_FENCES.other_fence.load(Ordering::Relaxed) != FENCE_BLOCKED_FLUSHED;
             if fh_cleared || other_cleared {
                 // A concurrent `copy_signaled()` cleared a touched fence before we
                 // entered `FEED.lock()`; drop lock and re-run Dekker handshake.
@@ -2131,7 +2320,8 @@ pub fn written(address: usize, len: usize, event: Event) {
 /// card buffer as an announcement does, since title memory is the truth of
 /// every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let end = META.range[1].load(Ordering::Acquire) as usize;
+    let start = META.range[0].load(Ordering::Relaxed) as usize;
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -2154,21 +2344,21 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
         let mut guard = CARDS_OWN.write().unwrap_or_else(|e| e.into_inner());
         let env_min = joined.first().map_or(usize::MAX, |r| r.0);
         let env_max = joined.last().map_or(0, |r| r.1);
-        let seq = CARDS_OWN_SEQ.load(Ordering::Relaxed);
-        CARDS_OWN_SEQ.store(seq.wrapping_add(1), Ordering::Release);
+        let seq = CARDS_OWN_META.seq.load(Ordering::Relaxed);
+        CARDS_OWN_META.seq.store(seq.wrapping_add(1), Ordering::Release);
         std::sync::atomic::fence(Ordering::Release);
-        CARDS_OWN_MIN.store(env_min, Ordering::Relaxed);
-        CARDS_OWN_MAX.store(env_max, Ordering::Relaxed);
+        CARDS_OWN_META.min.store(env_min, Ordering::Relaxed);
+        CARDS_OWN_META.max.store(env_max, Ordering::Relaxed);
         if joined.len() <= CARDS_OWN_INLINE_CAP {
             for (slot, &(a, b)) in CARDS_OWN_SLOTS.iter().zip(joined.iter()) {
                 slot[0].store(a, Ordering::Relaxed);
                 slot[1].store(b, Ordering::Relaxed);
             }
-            CARDS_OWN_LEN.store(joined.len(), Ordering::Relaxed);
+            CARDS_OWN_META.len.store(joined.len(), Ordering::Relaxed);
         } else {
-            CARDS_OWN_LEN.store(CARDS_OWN_INLINE_CAP + 1, Ordering::Relaxed);
+            CARDS_OWN_META.len.store(CARDS_OWN_INLINE_CAP + 1, Ordering::Relaxed);
         }
-        CARDS_OWN_SEQ.store(seq.wrapping_add(2), Ordering::Release);
+        CARDS_OWN_META.seq.store(seq.wrapping_add(2), Ordering::Release);
         *guard = joined.clone();
     }
     feed().cards_own = joined;
@@ -3063,7 +3253,8 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    DEBUG_COUNTS.store(tracing::enabled!(tracing::Level::DEBUG), Ordering::Relaxed);
+    META.debug_counts
+        .store(tracing::enabled!(tracing::Level::DEBUG), Ordering::Relaxed);
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
@@ -3206,7 +3397,7 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    QUEUED.0.load(Ordering::Acquire)
 }
 
 /// Sweep-line deduplication planner for overlapping staged fed-heap copies
@@ -3293,7 +3484,7 @@ pub(crate) fn take_for_send(
 ) -> Option<(Vec<Queued>, Vec<Option<ID3D12Resource>>, ID3D12Resource, u64)> {
     let (mut queued, arenas, buffer, copy_gen, drain_epoch) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
+        QUEUED.0.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
@@ -3312,23 +3503,23 @@ pub(crate) fn take_for_send(
                 }
             }
         }
-        let copy_gen = if DIRECT_PTR.load(Ordering::Relaxed) != 0 {
+        let copy_gen = if META.direct_ptr.load(Ordering::Relaxed) != 0 {
             let mask = if batch_mask != 0 {
                 batch_mask
             } else {
                 COPY_MASK_FH | COPY_MASK_OTHER
             };
             if mask & COPY_MASK_FH != 0 {
-                FRAME_HEAP_COPY_FENCE.store(u64::MAX, Ordering::Release);
+                COPY_FENCES.frame_heap_fence.store(u64::MAX, Ordering::Release);
             }
             if mask & COPY_MASK_OTHER != 0 {
-                OTHER_COPY_FENCE.store(u64::MAX, Ordering::Release);
+                COPY_FENCES.other_fence.store(u64::MAX, Ordering::Release);
             }
             feed.in_send_mask |= mask;
             pack_copy_gen(
                 mask,
-                FRAME_HEAP_COPY_GEN.load(Ordering::Relaxed),
-                OTHER_COPY_GEN.load(Ordering::Relaxed),
+                COPY_FENCES.frame_heap_gen.load(Ordering::Relaxed),
+                COPY_FENCES.other_gen.load(Ordering::Relaxed),
             )
         } else {
             0
@@ -3541,6 +3732,7 @@ mod tests {
         let idx_a = std::thread::spawn(|| {
             let idx = thread_direct_slot().expect("first thread should acquire a slot");
             assert!(idx < MAX_DIRECT_THREADS);
+            assert_eq!(THREAD_DIRECT_SLOT_CACHE.get(), idx + 2);
             assert_eq!(thread_direct_slot(), Some(idx));
             assert!(DIRECT_SLOTS[idx].alive.load(Ordering::Acquire));
             assert!(DIRECT_SLOT_HIGH_WATER.load(Ordering::Acquire) > idx);
@@ -3622,6 +3814,14 @@ mod tests {
         assert!(!DIRECT_SLOTS[idx_b].alive.load(Ordering::Acquire));
         assert_eq!(DIRECT_SLOTS[idx_b].depth.load(Ordering::Acquire), 0);
         assert!(!any_thread_slot_in_flight());
+
+        // Verify `SLOT_CACHE_NONE` (post-drop / overflow sentinel) returns `None` without touching slots.
+        std::thread::spawn(|| {
+            THREAD_DIRECT_SLOT_CACHE.set(SLOT_CACHE_NONE);
+            assert_eq!(thread_direct_slot(), None);
+        })
+        .join()
+        .unwrap();
 
         // Verify zero slot leaks across more sequential thread lifetimes than MAX_DIRECT_THREADS.
         for _ in 0..(MAX_DIRECT_THREADS + 16) {
@@ -3914,5 +4114,68 @@ mod tests {
         card_owned_snapshot_into(&mut buf);
         assert!(buf.is_empty());
         assert_eq!(buf.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn stripe_batch_and_cache_line_layout_invariants() {
+        assert_eq!(std::mem::align_of::<ReadMostlyMeta>(), 64);
+        assert_eq!(std::mem::align_of::<AlignedQueued>(), 64);
+        assert_eq!(std::mem::align_of::<CopyFences>(), 64);
+        assert_eq!(std::mem::align_of::<CardsOwnMeta>(), 64);
+        let meta_line = std::ptr::addr_of!(META) as usize >> 6;
+        let queued_line = std::ptr::addr_of!(QUEUED) as usize >> 6;
+        let fences_line = std::ptr::addr_of!(COPY_FENCES) as usize >> 6;
+        let own_line = std::ptr::addr_of!(CARDS_OWN_META) as usize >> 6;
+        assert_ne!(meta_line, queued_line);
+        assert_ne!(meta_line, fences_line);
+        assert_ne!(queued_line, fences_line);
+        assert_ne!(own_line, queued_line);
+
+        let stripe_bytes = 1usize << DIRECT_STRIPE_SHIFT;
+        // High stripe block disjoint from other unit tests (indices 1500..1516).
+        let base = 1500 * stripe_bytes + 123;
+
+        // Multi-stripe uncontended run caps at `MAX_STRIPE_BATCH`.
+        let end = base + (MAX_STRIPE_BATCH + 3) * stripe_bytes;
+        let (s0, c0, e0) = lock_stripe_run(base, end);
+        assert_eq!(s0, 1500);
+        assert_eq!(c0, MAX_STRIPE_BATCH);
+        assert_eq!(e0, (1500 + MAX_STRIPE_BATCH) * stripe_bytes);
+        unlock_stripe_run(s0, c0);
+
+        // Contended middle stripe stops cleanly without deadlock or double-locking.
+        let held = lock_single_stripe((1500 + 2) * stripe_bytes);
+        let (s1, c1, e1) = lock_stripe_run(base, base + 6 * stripe_bytes);
+        assert_eq!(s1, 1500);
+        assert_eq!(c1, 2);
+        assert_eq!(e1, (1500 + 2) * stripe_bytes);
+        unlock_stripe_run(s1, c1);
+        drop(held);
+
+        // Wrap-around across `DIRECT_STRIPES - 1 -> 0` stops before wrapping.
+        let wrap_base = (DIRECT_STRIPES - 2) * stripe_bytes + 17;
+        let wrap_end = (DIRECT_STRIPES + 3) * stripe_bytes + 99;
+        let (sw, cw, ew) = lock_stripe_run(wrap_base, wrap_end);
+        assert_eq!(sw, DIRECT_STRIPES - 2);
+        assert_eq!(cw, 2);
+        assert_eq!(ew, DIRECT_STRIPES * stripe_bytes);
+        unlock_stripe_run(sw, cw);
+        let (sw2, cw2, ew2) = lock_stripe_run(ew, wrap_end);
+        assert_eq!(sw2, 0);
+        assert_eq!(cw2, 4);
+        assert_eq!(ew2, wrap_end);
+        unlock_stripe_run(sw2, cw2);
+
+        // `copy_chunked` byte fidelity across single-stripe and multi-stripe (> 64 KiB) unaligned buffers.
+        let len = MAX_STRIPE_BATCH * stripe_bytes + 13_579;
+        let src: Vec<u8> = (0..len).map(|i| ((i * 97 + 19) & 0xFF) as u8).collect();
+        let mut dst = vec![0xCCu8; len];
+        let a = src.as_ptr() as usize;
+        copy_chunked(a, dst.as_mut_ptr() as usize, a, a + 100);
+        assert_eq!(&dst[..100], &src[..100]);
+        assert_eq!(dst[100], 0xCC);
+        copy_chunked(a, dst.as_mut_ptr() as usize, a + 17, a + len - 11);
+        assert_eq!(&dst[17..len - 11], &src[17..len - 11]);
+        assert_eq!(dst[len - 11], 0xCC);
     }
 }
