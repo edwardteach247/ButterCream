@@ -1021,37 +1021,6 @@ unsafe fn copy_desc32(src: *const u8, dst: *mut u8) {
 }
 
 #[inline(always)]
-unsafe fn resolve_gfx_flagged_slow<const DESC_OFF: usize>(
-    base: usize,
-    ctx: *mut u8,
-    e: u32,
-    flags: *mut u16,
-    views: *mut *const u8,
-    resolve_dirty: unsafe extern "C" fn(usize, *mut u8, usize, *mut *const u8, u16) -> *const u8,
-    null_desc: impl Fn(u32) -> *const u8,
-    did_dirty: &mut bool,
-) -> *const u8 {
-    unsafe {
-        let slot = (e & 0x7FF) as usize;
-        let flag_ptr = flags.add(slot);
-        let view_ptr = views.add(slot);
-        let flag_val = *flag_ptr;
-        let view = if flag_val != 0 {
-            *flag_ptr = 0;
-            *did_dirty = true;
-            resolve_dirty(base, ctx, slot, view_ptr, flag_val)
-        } else {
-            *view_ptr
-        };
-        if !view.is_null() {
-            *(view.add(DESC_OFF) as *const *const u8)
-        } else {
-            null_desc(e)
-        }
-    }
-}
-
-#[inline(always)]
 unsafe fn prefetch_t0_ptr(p: *const u8) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -1061,294 +1030,17 @@ unsafe fn prefetch_t0_ptr(p: *const u8) {
     let _ = p;
 }
 
-/// 3-stage register-carried prefetch pipeline (`flags/views -> view+DESC_OFF -> desc`)
-/// reading each entry, flag, view, and descriptor pointer once in steady state instead
-/// of re-loading 2–4x per iteration across `i+3/i+2/i+1/i` bounds checks.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-unsafe fn fill_gfx_flagged_range<const DESC_OFF: usize>(
-    base: usize,
-    ctx: *mut u8,
-    entries: *const u32,
-    n: usize,
-    flags: *mut u16,
-    views: *mut *const u8,
-    dst: *mut u8,
-    resolve_dirty: unsafe extern "C" fn(usize, *mut u8, usize, *mut *const u8, u16) -> *const u8,
-    null_desc: impl Fn(u32) -> *const u8 + Copy,
-) {
-    use std::ptr::null;
-    unsafe {
-        if n < 4 {
-            for i in 0..n {
-                let s = (*entries.add(i) & 0x7FF) as usize;
-                prefetch_t0_ptr(flags.add(s).cast());
-                prefetch_t0_ptr(views.add(s).cast());
-            }
-            let mut dirty = false;
-            for i in 0..n {
-                let e = *entries.add(i);
-                let desc = resolve_gfx_flagged_slow::<DESC_OFF>(
-                    base, ctx, e, flags, views, resolve_dirty, null_desc, &mut dirty,
-                );
-                copy_desc32(desc, dst.add(((e >> 11) & 0x7FE0) as usize));
-            }
-            return;
-        }
-
-        let mut e0 = *entries;
-        let s0 = (e0 & 0x7FF) as usize;
-        let mut e1 = *entries.add(1);
-        let s1 = (e1 & 0x7FF) as usize;
-        let mut e2 = *entries.add(2);
-        let s2 = (e2 & 0x7FF) as usize;
-        prefetch_t0_ptr(flags.add(s1).cast());
-        prefetch_t0_ptr(views.add(s1).cast());
-        prefetch_t0_ptr(flags.add(s2).cast());
-        prefetch_t0_ptr(views.add(s2).cast());
-
-        let mut d0 = if *flags.add(s0) == 0 {
-            let v = *views.add(s0);
-            if !v.is_null() {
-                let d = *(v.add(DESC_OFF) as *const *const u8);
-                prefetch_t0_ptr(d);
-                d
-            } else {
-                null()
-            }
-        } else {
-            null()
-        };
-        let mut v1 = if *flags.add(s1) == 0 {
-            let v = *views.add(s1);
-            if !v.is_null() {
-                prefetch_t0_ptr(v.add(DESC_OFF));
-            }
-            v
-        } else {
-            null()
-        };
-
-        let steady = n - 3;
-        for i in 0..steady {
-            let e3 = *entries.add(i + 3);
-            let s3 = (e3 & 0x7FF) as usize;
-            prefetch_t0_ptr(flags.add(s3).cast());
-            prefetch_t0_ptr(views.add(s3).cast());
-
-            let sc2 = (e2 & 0x7FF) as usize;
-            let mut v2 = if *flags.add(sc2) == 0 {
-                let v = *views.add(sc2);
-                if !v.is_null() {
-                    prefetch_t0_ptr(v.add(DESC_OFF));
-                }
-                v
-            } else {
-                null()
-            };
-            let mut d1 = if !v1.is_null() {
-                let d = *(v1.add(DESC_OFF) as *const *const u8);
-                prefetch_t0_ptr(d);
-                d
-            } else {
-                null()
-            };
-            let desc = if !d0.is_null() {
-                d0
-            } else {
-                let mut dirty = false;
-                let res = resolve_gfx_flagged_slow::<DESC_OFF>(
-                    base, ctx, e0, flags, views, resolve_dirty, null_desc, &mut dirty,
-                );
-                if dirty {
-                    d1 = null();
-                    v2 = null();
-                }
-                res
-            };
-            copy_desc32(desc, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-            e0 = e1;
-            d0 = d1;
-            e1 = e2;
-            v1 = v2;
-            e2 = e3;
-        }
-
-        // Drain final 3 pipelined entries.
-        let sc2 = (e2 & 0x7FF) as usize;
-        let mut v2 = if *flags.add(sc2) == 0 {
-            let v = *views.add(sc2);
-            if !v.is_null() {
-                prefetch_t0_ptr(v.add(DESC_OFF));
-            }
-            v
-        } else {
-            null()
-        };
-        let mut d1 = if !v1.is_null() {
-            let d = *(v1.add(DESC_OFF) as *const *const u8);
-            prefetch_t0_ptr(d);
-            d
-        } else {
-            null()
-        };
-        let desc0 = if !d0.is_null() {
-            d0
-        } else {
-            let mut dirty = false;
-            let res = resolve_gfx_flagged_slow::<DESC_OFF>(
-                base, ctx, e0, flags, views, resolve_dirty, null_desc, &mut dirty,
-            );
-            if dirty {
-                d1 = null();
-                v2 = null();
-            }
-            res
-        };
-        copy_desc32(desc0, dst.add(((e0 >> 11) & 0x7FE0) as usize));
-
-        let mut d2 = if !v2.is_null() {
-            let d = *(v2.add(DESC_OFF) as *const *const u8);
-            prefetch_t0_ptr(d);
-            d
-        } else {
-            null()
-        };
-        let desc1 = if !d1.is_null() {
-            d1
-        } else {
-            let mut dirty = false;
-            let res = resolve_gfx_flagged_slow::<DESC_OFF>(
-                base, ctx, e1, flags, views, resolve_dirty, null_desc, &mut dirty,
-            );
-            if dirty {
-                d2 = null();
-            }
-            res
-        };
-        copy_desc32(desc1, dst.add(((e1 >> 11) & 0x7FE0) as usize));
-
-        let mut dirty = false;
-        let desc2 = if !d2.is_null() {
-            d2
-        } else {
-            resolve_gfx_flagged_slow::<DESC_OFF>(
-                base, ctx, e2, flags, views, resolve_dirty, null_desc, &mut dirty,
-            )
-        };
-        copy_desc32(desc2, dst.add(((e2 >> 11) & 0x7FE0) as usize));
-    }
-}
-
-#[inline(always)]
-unsafe fn fill_gfx_uav_range(
-    entries: *const u32,
-    n: usize,
-    views: *const *const u8,
-    null_uavs: *const *const u8,
-    dst: *mut u8,
-) {
-    use std::ptr::null;
-    unsafe {
-        if n < 4 {
-            for i in 0..n {
-                prefetch_t0_ptr(views.add((*entries.add(i) & 0x7FF) as usize).cast());
-            }
-            for i in 0..n {
-                let e = *entries.add(i);
-                let view = *views.add((e & 0x7FF) as usize);
-                let desc = if !view.is_null() {
-                    *(view.add(0x18) as *const *const u8)
-                } else {
-                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
-                    *null_uavs.add(kind)
-                };
-                copy_desc32(desc, dst.add(((e >> 11) & 0x7FE0) as usize));
-            }
-            return;
-        }
-        let mut e0 = *entries;
-        let mut e1 = *entries.add(1);
-        let mut e2 = *entries.add(2);
-        prefetch_t0_ptr(views.add((e1 & 0x7FF) as usize).cast());
-        prefetch_t0_ptr(views.add((e2 & 0x7FF) as usize).cast());
-        let v0 = *views.add((e0 & 0x7FF) as usize);
-        let mut d0 = if !v0.is_null() {
-            let d = *(v0.add(0x18) as *const *const u8);
-            prefetch_t0_ptr(d);
-            d
-        } else {
-            null()
-        };
-        let mut v1 = *views.add((e1 & 0x7FF) as usize);
-        if !v1.is_null() {
-            prefetch_t0_ptr(v1.add(0x18));
-        }
-        let emit = |e: u32, d: *const u8| {
-            let desc = if !d.is_null() {
-                d
-            } else {
-                let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
-                *null_uavs.add(kind)
-            };
-            copy_desc32(desc, dst.add(((e >> 11) & 0x7FE0) as usize));
-        };
-        for i in 0..(n - 3) {
-            let e3 = *entries.add(i + 3);
-            prefetch_t0_ptr(views.add((e3 & 0x7FF) as usize).cast());
-            let v2 = *views.add((e2 & 0x7FF) as usize);
-            if !v2.is_null() {
-                prefetch_t0_ptr(v2.add(0x18));
-            }
-            let d1 = if !v1.is_null() {
-                let d = *(v1.add(0x18) as *const *const u8);
-                prefetch_t0_ptr(d);
-                d
-            } else {
-                null()
-            };
-            emit(e0, d0);
-            e0 = e1;
-            d0 = d1;
-            e1 = e2;
-            v1 = v2;
-            e2 = e3;
-        }
-        let v2 = *views.add((e2 & 0x7FF) as usize);
-        if !v2.is_null() {
-            prefetch_t0_ptr(v2.add(0x18));
-        }
-        let d1 = if !v1.is_null() {
-            let d = *(v1.add(0x18) as *const *const u8);
-            prefetch_t0_ptr(d);
-            d
-        } else {
-            null()
-        };
-        emit(e0, d0);
-        let d2 = if !v2.is_null() {
-            let d = *(v2.add(0x18) as *const *const u8);
-            prefetch_t0_ptr(d);
-            d
-        } else {
-            null()
-        };
-        emit(e1, d1);
-        emit(e2, d2);
-    }
-}
-
 /// Native Rust replacement for `GFX_TABLE_FILL_RVA` (`+0x4d9efd0`, 544 B —
 /// **Rank #5 exclusive guest hotspot** in Admin ETW C-MID!).
 ///
 /// Kept `#[inline(never)]` so `for i in 0..4` unrolling in
 /// `recomp_bind_gfx_descriptor_tables_alt` does not duplicate 4 copies across
-/// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined so the
-/// 3 descriptor-copy loops remain leaf-free with minimal register spills.
-/// Uses a register-carried 3-stage `prefetcht0` pipeline (`views/flags -> view
-/// -> desc_ptr`) so each entry is loaded once in steady state with zero inner
-/// bounds checks, and explicit 256-bit copies to hide L1D misses across the
-/// 36 KiB `ctx` view/flag tables and heap descriptors.
+/// multiple L1I/iTLB pages, with rare dirty-slot callbacks outlined behind
+/// `extern "C"` boundaries so the 3 descriptor-copy loops stay compact with
+/// zero SEH frames and minimal register spills. Uses 3-stage `prefetcht0`
+/// across `views/flags -> view -> desc_ptr` (guarded by `flag == 0 && !view.is_null()`)
+/// and explicit 256-bit copies to hide L1D misses across the 36 KiB `ctx`
+/// view/flag tables and random heap descriptors.
 #[inline(never)]
 unsafe fn fill_gfx_table_native(
     base: usize,
@@ -1366,20 +1058,19 @@ unsafe fn fill_gfx_table_native(
         let uav_entries = srv_entries.add(n_srv);
         let cbv_entries = uav_entries.add(n_uav);
 
-        // Prime entry 0 of each active section (SRV first so it overlaps UAV/CBV prefetches).
+        // Prime the first UAV/CBV table entries while the preceding SRV loop runs.
+        #[cfg(target_arch = "x86_64")]
         if n_srv != 0 {
-            let s0 = (*srv_entries & 0x7FF) as usize;
-            prefetch_t0_ptr((ring_ctx.sub(0xC580) as *const u16).add(s0).cast());
-            prefetch_t0_ptr((ring_ctx.sub(0x12740) as *const *const u8).add(s0).cast());
-        }
-        if n_uav != 0 {
-            let s0 = (*uav_entries & 0x7FF) as usize;
-            prefetch_t0_ptr((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast());
-        }
-        if n_cbv != 0 {
-            let s0 = (*cbv_entries & 0x7FF) as usize;
-            prefetch_t0_ptr((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast());
-            prefetch_t0_ptr((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast());
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            if n_cbv != 0 {
+                let s0 = (*cbv_entries & 0x7FF) as usize;
+                _mm_prefetch((ring_ctx.sub(0xB6C0) as *const u16).add(s0).cast(), _MM_HINT_T0);
+                _mm_prefetch((ring_ctx.sub(0xD240) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
+            }
+            if n_uav != 0 {
+                let s0 = (*uav_entries & 0x7FF) as usize;
+                _mm_prefetch((ring_ctx.sub(0xEDC0) as *const *const u8).add(s0).cast(), _MM_HINT_T0);
+            }
         }
 
         // 1. SRV entries (`[layout + 0x0B]`).
@@ -1387,27 +1078,93 @@ unsafe fn fill_gfx_table_native(
             let srv_flags = ring_ctx.sub(0xC580) as *mut u16;
             let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
             let null_srvs = (base + GFX_NULL_SRV_DESCS_RVA) as *const *const u8;
-            fill_gfx_flagged_range::<0x18>(
-                base,
-                ctx,
-                srv_entries,
-                n_srv,
-                srv_flags,
-                srv_views,
-                dst,
-                resolve_dirty_gfx_srv_cold,
-                |e| {
+            for i in 0..n_srv {
+                #[cfg(target_arch = "x86_64")]
+                if i + 1 < n_srv {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if i + 2 < n_srv {
+                        if i + 3 < n_srv {
+                            let s3 = (*srv_entries.add(i + 3) & 0x7FF) as usize;
+                            _mm_prefetch(srv_flags.add(s3).cast(), _MM_HINT_T0);
+                            _mm_prefetch(srv_views.add(s3).cast(), _MM_HINT_T0);
+                        }
+                        let s2 = (*srv_entries.add(i + 2) & 0x7FF) as usize;
+                        if *srv_flags.add(s2) == 0 {
+                            let v2 = *srv_views.add(s2);
+                            if !v2.is_null() {
+                                _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
+                            }
+                        }
+                    }
+                    let s1 = (*srv_entries.add(i + 1) & 0x7FF) as usize;
+                    if *srv_flags.add(s1) == 0 {
+                        let v1 = *srv_views.add(s1);
+                        if !v1.is_null() {
+                            let d1 = *(v1.add(0x18) as *const *const u8);
+                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
+                        }
+                    }
+                }
+                let e = *srv_entries.add(i);
+                let slot = (e & 0x7FF) as usize;
+                let flag_ptr = srv_flags.add(slot);
+                let view_ptr = srv_views.add(slot);
+                let flag_val = *flag_ptr;
+                let view = if flag_val != 0 {
+                    *flag_ptr = 0;
+                    resolve_dirty_gfx_srv_cold(base, ctx, slot, view_ptr, flag_val)
+                } else {
+                    *view_ptr
+                };
+                let desc_ptr = if !view.is_null() {
+                    *(view.add(0x18) as *const *const u8)
+                } else {
                     let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
                     *null_srvs.add(kind)
-                },
-            );
+                };
+                let dst_off = ((e >> 11) & 0x7FE0) as usize;
+                copy_desc32(desc_ptr, dst.add(dst_off));
+            }
         }
 
         // 2. UAV entries (`[layout + 0x0D]`).
         if n_uav != 0 {
             let uav_views = ring_ctx.sub(0xEDC0) as *const *const u8;
             let null_uavs = (base + GFX_NULL_UAV_DESCS_RVA) as *const *const u8;
-            fill_gfx_uav_range(uav_entries, n_uav, uav_views, null_uavs, dst);
+            for i in 0..n_uav {
+                #[cfg(target_arch = "x86_64")]
+                if i + 1 < n_uav {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if i + 2 < n_uav {
+                        if i + 3 < n_uav {
+                            let s3 = (*uav_entries.add(i + 3) & 0x7FF) as usize;
+                            _mm_prefetch(uav_views.add(s3).cast(), _MM_HINT_T0);
+                        }
+                        let s2 = (*uav_entries.add(i + 2) & 0x7FF) as usize;
+                        let v2 = *uav_views.add(s2);
+                        if !v2.is_null() {
+                            _mm_prefetch(v2.add(0x18).cast(), _MM_HINT_T0);
+                        }
+                    }
+                    let s1 = (*uav_entries.add(i + 1) & 0x7FF) as usize;
+                    let v1 = *uav_views.add(s1);
+                    if !v1.is_null() {
+                        let d1 = *(v1.add(0x18) as *const *const u8);
+                        _mm_prefetch(d1.cast(), _MM_HINT_T0);
+                    }
+                }
+                let e = *uav_entries.add(i);
+                let slot = (e & 0x7FF) as usize;
+                let view = *uav_views.add(slot);
+                let desc_ptr = if !view.is_null() {
+                    *(view.add(0x18) as *const *const u8)
+                } else {
+                    let kind = if (e as i16) < 0 { 4 } else { ((e >> 12) & 3) as usize };
+                    *null_uavs.add(kind)
+                };
+                let dst_off = ((e >> 11) & 0x7FE0) as usize;
+                copy_desc32(desc_ptr, dst.add(dst_off));
+            }
         }
 
         // 3. CBV entries (`[layout + 0x0F]`).
@@ -1415,17 +1172,52 @@ unsafe fn fill_gfx_table_native(
             let cbv_flags = ring_ctx.sub(0xB6C0) as *mut u16;
             let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
             let null_cbv_desc = *((base + GFX_NULL_CBV_DESC_RVA) as *const *const u8);
-            fill_gfx_flagged_range::<0x38>(
-                base,
-                ctx,
-                cbv_entries,
-                n_cbv,
-                cbv_flags,
-                cbv_views,
-                dst,
-                resolve_dirty_gfx_cbv_cold,
-                |_| null_cbv_desc,
-            );
+            for k in 0..n_cbv {
+                #[cfg(target_arch = "x86_64")]
+                if k + 1 < n_cbv {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    if k + 2 < n_cbv {
+                        if k + 3 < n_cbv {
+                            let s3 = (*cbv_entries.add(k + 3) & 0x7FF) as usize;
+                            _mm_prefetch(cbv_flags.add(s3).cast(), _MM_HINT_T0);
+                            _mm_prefetch(cbv_views.add(s3).cast(), _MM_HINT_T0);
+                        }
+                        let s2 = (*cbv_entries.add(k + 2) & 0x7FF) as usize;
+                        if *cbv_flags.add(s2) == 0 {
+                            let v2 = *cbv_views.add(s2);
+                            if !v2.is_null() {
+                                _mm_prefetch(v2.add(0x38).cast(), _MM_HINT_T0);
+                            }
+                        }
+                    }
+                    let s1 = (*cbv_entries.add(k + 1) & 0x7FF) as usize;
+                    if *cbv_flags.add(s1) == 0 {
+                        let v1 = *cbv_views.add(s1);
+                        if !v1.is_null() {
+                            let d1 = *(v1.add(0x38) as *const *const u8);
+                            _mm_prefetch(d1.cast(), _MM_HINT_T0);
+                        }
+                    }
+                }
+                let e = *cbv_entries.add(k);
+                let slot = (e & 0x7FF) as usize;
+                let flag_ptr = cbv_flags.add(slot);
+                let view_ptr = cbv_views.add(slot);
+                let flag_val = *flag_ptr;
+                let view = if flag_val != 0 {
+                    *flag_ptr = 0;
+                    resolve_dirty_gfx_cbv_cold(base, ctx, slot, view_ptr, flag_val)
+                } else {
+                    *view_ptr
+                };
+                let desc_ptr = if !view.is_null() {
+                    *(view.add(0x38) as *const *const u8)
+                } else {
+                    null_cbv_desc
+                };
+                let dst_off = ((e >> 11) & 0x7FE0) as usize;
+                copy_desc32(desc_ptr, dst.add(dst_off));
+            }
         }
     }
 }
@@ -3102,62 +2894,42 @@ mod tests {
     }
 
     #[test]
-    fn fill_gfx_flagged_range_handles_short_counts_and_dirty_invalidation() {
-        static UPDATED_DESC: [u8; 32] = [0x77; 32];
-        static UPDATED_VIEW: [usize; 4] = [0, 0, 0, 0];
-        let mut updated_view = UPDATED_VIEW;
-        updated_view[0x18 / 8] = UPDATED_DESC.as_ptr() as usize;
-
-        unsafe extern "C" fn resolve_dirty(
-            _base: usize,
-            ctx: *mut u8,
-            slot: usize,
-            view_ptr: *mut *const u8,
-            _flag: u16,
-        ) -> *const u8 {
-            let new_view = ctx as *const u8;
-            unsafe {
-                *view_ptr = new_view;
-                // Also mutate the next slot to confirm pipelined `d1`/`v2` reload after dirty.
-                if slot == 0 {
-                    *view_ptr.add(1) = new_view;
-                }
-            }
-            new_view
-        }
-
-        let old_desc = [0x11u8; 32];
+    fn fill_gfx_table_native_handles_short_and_empty_sections() {
+        let mut ctx_buf = vec![0u8; 0x13000];
+        let ring_ctx = unsafe { ctx_buf.as_mut_ptr().add(0x12780) };
+        let desc = [0x42u8; 32];
         let null_desc = [0xeeu8; 32];
-        let mut old_view = [0usize; 4];
-        old_view[0x18 / 8] = old_desc.as_ptr() as usize;
-        let enc = |slot: u32, dst_slot: u32| slot | ((dst_slot * 32) << 11);
+        let mut view = [0usize; 8];
+        view[0x18 / 8] = desc.as_ptr() as usize;
+        view[0x38 / 8] = desc.as_ptr() as usize;
 
-        for n in [1usize, 2, 3, 4, 6] {
-            let mut flags = [0u16; 8];
-            let mut views = [old_view.as_ptr().cast::<u8>(); 8];
-            flags[0] = 1;
-            let entries: Vec<u32> = (0..n as u32).map(|i| enc(i, i)).collect();
-            let mut dst = vec![0u8; n * 32];
-            unsafe {
-                fill_gfx_flagged_range::<0x18>(
-                    0,
-                    updated_view.as_mut_ptr().cast(),
-                    entries.as_ptr(),
-                    n,
-                    flags.as_mut_ptr(),
-                    views.as_mut_ptr(),
-                    dst.as_mut_ptr(),
-                    resolve_dirty,
-                    |_| null_desc.as_ptr(),
-                );
+        let null_globals = [null_desc.as_ptr() as usize; 12];
+        let fake_base = (null_globals.as_ptr() as usize).wrapping_sub(GFX_NULL_SRV_DESCS_RVA);
+        unsafe {
+            let srv_views = ring_ctx.sub(0x12740) as *mut *const u8;
+            let uav_views = ring_ctx.sub(0xEDC0) as *mut *const u8;
+            let cbv_views = ring_ctx.sub(0xD240) as *mut *const u8;
+            for i in 0..4 {
+                *srv_views.add(i) = view.as_ptr().cast();
+                *uav_views.add(i) = view.as_ptr().cast();
+                *cbv_views.add(i) = view.as_ptr().cast();
             }
-            assert_eq!(flags[0], 0);
-            assert_eq!(&dst[0..32], &UPDATED_DESC, "n={n} slot 0");
-            if n >= 2 {
-                assert_eq!(&dst[32..64], &UPDATED_DESC, "n={n} slot 1 must observe dirty update");
+        }
+        let enc = |slot: u32, dst_slot: u32| slot | ((dst_slot * 32) << 11);
+        for (n_srv, n_uav, n_cbv) in [(0, 0, 0), (1, 0, 0), (0, 2, 0), (0, 0, 3), (2, 1, 2)] {
+            let total = n_srv + n_uav + n_cbv;
+            let mut layout = vec![0u8; 0x18 + total * 4];
+            layout[0x0B] = n_srv as u8;
+            layout[0x0D] = n_uav as u8;
+            layout[0x0F] = n_cbv as u8;
+            for i in 0..total {
+                let e = enc((i % 3) as u32, i as u32);
+                layout[0x18 + i * 4..0x18 + (i + 1) * 4].copy_from_slice(&e.to_le_bytes());
             }
-            for i in 2..n {
-                assert_eq!(&dst[i * 32..(i + 1) * 32], &old_desc, "n={n} slot {i}");
+            let mut dst = vec![0u8; total * 32];
+            unsafe { fill_gfx_table_native(fake_base, ring_ctx, layout.as_ptr(), dst.as_mut_ptr()) };
+            for i in 0..total {
+                assert_eq!(&dst[i * 32..(i + 1) * 32], &desc, "({n_srv},{n_uav},{n_cbv}) slot {i}");
             }
         }
     }

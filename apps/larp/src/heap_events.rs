@@ -1035,14 +1035,16 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 ///   never overflows into high 32 bits)
 /// - high 32 bits: monotonic `epoch` incremented by every `Setting::new`
 ///   (`fetch_add(EPOCH_ONE | 1, SeqCst)`), wrapping cleanly at bit 64.
-// 32 cache-line-padded stripes = 2 KiB (down from 128 = 8 KiB) to cut L1D
-// demand refills in `material_binding` while keeping rare concurrent setters isolated.
-const SETTER_STRIPES: usize = 32;
+// 128 cache-line-padded stripes = 8 KiB: stays L1D-resident while giving 4x
+// lower cross-core `LOCK XADD` invalidation / false-collision probability than
+// 32 stripes (2 KiB regressed `material_binding` refills 114.1 -> 119.3 PTI).
+const SETTER_STRIPES: usize = 128;
 const EPOCH_ONE: u64 = 1u64 << 32;
 
 #[repr(align(64))]
 struct SetterStripe(AtomicU64);
 
+#[repr(C)]
 struct Setters {
     stripes: [SetterStripe; SETTER_STRIPES],
     waiters: AtomicUsize,
@@ -1266,13 +1268,21 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 #[cfg(not(feature = "diagnostics"))]
 #[cold]
 #[inline(never)]
-unsafe fn announce_material_written(ptr: usize, bytes: usize) {
+unsafe extern "C" fn announce_material_written_cold(ptr: usize, bytes: usize) {
     heapfeed::written(ptr, bytes, Event::Material);
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(always)]
+unsafe fn announce_material_written(ptr: usize, bytes: usize) {
+    // Route through a `nounwind` `extern "C"` callee so `material_binding` emits
+    // no SEH catch-and-abort frame while keeping `UnstampedMaterialFn`'s signature.
+    unsafe { announce_material_written_cold(ptr, bytes) };
 }
 
 #[cold]
 #[inline(never)]
-fn material_binding_sync_cold(stripe_idx: usize) {
+extern "C" fn material_binding_sync_cold(stripe_idx: usize) {
     fence(Ordering::SeqCst);
     if (SETTERS.stripes[stripe_idx].0.load(Ordering::Relaxed) as u32) != 0 {
         setters_done(stripe_idx);
