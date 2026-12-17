@@ -17,7 +17,7 @@ use zrox_link::{ModInput, layout::game::SUPPORTED};
 
 /// ButterCreme-safe embedded `zrox.toml` for `LARP_ZROX=1` trainer mode:
 /// disables hotkeys that collide with ButterCreme (`F7` First Person,
-/// `F9` Perf Overlay, `F10` Settings Menu).
+/// `F9` Perf Overlay, `F10` Settings Menu, `F11` Profiler Capture).
 const SAFE_TRAINER_CONFIG: &str = r#"[zrox]
 log_file = true
 model_wait_ms = 5000
@@ -30,7 +30,7 @@ clear_wanted = "none"
 never_wanted = "F8"
 invincible = "none"
 spawn_companion = "none"
-spawn_prop = "F11"
+spawn_prop = "none"
 inspect = "F12"
 look = "Shift+F12"
 "#;
@@ -361,4 +361,15 @@ pub fn install(
         "zrox_load: in-process .zrox section linked and hooked (KLVS and Z-ROX)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SAFE_TRAINER_CONFIG;
+
+    #[test]
+    fn safe_trainer_config_avoids_f11_profiler_collision() {
+        assert!(SAFE_TRAINER_CONFIG.contains("spawn_prop = \"none\""));
+        assert!(!SAFE_TRAINER_CONFIG.contains("\"F11\""));
+    }
 }
