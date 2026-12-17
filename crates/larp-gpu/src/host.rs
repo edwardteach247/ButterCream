@@ -7206,7 +7206,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.plane().is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -24816,7 +24816,7 @@ impl HostList {
             twin.colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
-            twin.plane.is_some(),
+            twin.has_stencil(),
         );
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
@@ -24902,7 +24902,7 @@ impl HostList {
                     }),
                 },
             });
-            if let Some(plane) = &twin.plane {
+            if let Some(plane) = twin.plane() {
                 barriers.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -24977,7 +24977,7 @@ impl HostList {
         // When a depth+stencil texture only ever had a depth-plane UAV created
         // (never a stencil UAV), skip the expensive stencil `through`-buffer copy.
         let (asked_colour, _) = twin.uav_asked();
-        if crate::perf_flags::opt_twin_elide() && !asked_colour && twin.plane.is_some() {
+        if crate::perf_flags::opt_twin_elide() && !asked_colour && twin.has_stencil() {
             return;
         }
         let keep = crate::resource::twin_keep();
@@ -25047,7 +25047,7 @@ impl HostList {
         };
         let colour_kept_clean = kept_wrote.is_some_and(|w| (w & 1) == 0);
         let plane_kept_clean = kept_wrote.is_some_and(|w| (w & 2) == 0);
-        let need_colour = !elide || asked_colour || twin.plane.is_none();
+        let need_colour = !elide || asked_colour || !twin.has_stencil();
         if need_colour {
             if colour_kept_clean {
                 crate::resource::TWINS_KEPT[1].fetch_add(1, Ordering::Relaxed);
@@ -25060,7 +25060,7 @@ impl HostList {
                 crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
             }
         }
-        let Some(plane) = &twin.plane else { return false };
+        let Some(plane) = twin.plane() else { return false };
         if elide && !asked_plane {
             return false;
         }
