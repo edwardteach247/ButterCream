@@ -1080,65 +1080,82 @@ impl Module {
             if bar_positions.is_empty() {
                 continue;
             }
-            let entry_covered =
-                b == 0 || (avail_in[b] & (BARRIER_SYNC | BARRIER_TGSM)) == (BARRIER_SYNC | BARRIER_TGSM);
+            const TGSM_FULL: u32 = BARRIER_SYNC | BARRIER_TGSM;
+            let entry_covered = b == 0 || (avail_in[b] & TGSM_FULL) == TGSM_FULL;
             let exit_ret = matches!(self.blocks[b].term, Some(Term::Ret));
+            let mut last_kept_bar: Option<usize> = None;
             for (bi, &pos) in bar_positions.iter().enumerate() {
                 let bar_id = body[pos];
                 let Some(mode) = self.barrier_mode(bar_id) else {
                     continue;
                 };
-                if mode & !(BARRIER_SYNC | BARRIER_TGSM) != 0 {
-                    continue;
-                }
-                let start = if bi == 0 {
-                    if !entry_covered {
-                        continue;
-                    }
-                    0
-                } else {
-                    bar_positions[bi - 1] + 1
-                };
-                let end = if bi + 1 < bar_positions.len() {
-                    bar_positions[bi + 1]
-                } else if exit_ret {
-                    body.len()
-                } else {
-                    continue;
-                };
-                let collect_slice = |slice: &[u32]| -> Option<Vec<(bool, LdsSymSlice)>> {
-                    let mut out = Vec::new();
-                    for &id in slice {
-                        if removed[id as usize] {
-                            continue;
-                        }
-                        let eff = self.inst_mem_effect(id, &effects);
-                        if eff.atomic || eff.rov || eff.other_write || eff.uav_read || eff.uav_write {
-                            return None;
-                        }
-                        if eff.lds_read || eff.lds_write {
-                            let (is_write, sym) = self.classify_lds_access(id, threads)?;
-                            if matches!(sym, LdsSymSlice::Unknown) {
-                                return None;
+                let covers_tgsm = (mode & TGSM_FULL) == TGSM_FULL;
+                let can_strip = mode & !TGSM_FULL == 0 && {
+                    let start = match last_kept_bar {
+                        Some(p) => Some(p + 1),
+                        None if entry_covered => Some(0),
+                        None => None,
+                    };
+                    // Stop the forward window only at a subsequent not-yet-stripped barrier
+                    // that covers every bit of `mode` (a UAV-only or fence-only barrier
+                    // must not shield a `BARRIER_SYNC | BARRIER_TGSM` barrier).
+                    let end = bar_positions[bi + 1..]
+                        .iter()
+                        .copied()
+                        .find(|&np| {
+                            self.barrier_mode(body[np])
+                                .is_some_and(|nm| (nm & mode) == mode)
+                        })
+                        .or_else(|| exit_ret.then_some(body.len()));
+                    match (start, end) {
+                        (Some(start), Some(end)) => {
+                            let collect_slice = |slice: &[u32]| -> Option<Vec<(bool, LdsSymSlice)>> {
+                                let mut out = Vec::new();
+                                for &id in slice {
+                                    if removed[id as usize] {
+                                        continue;
+                                    }
+                                    let eff = self.inst_mem_effect(id, &effects);
+                                    if eff.atomic
+                                        || eff.rov
+                                        || eff.other_write
+                                        || eff.uav_read
+                                        || eff.uav_write
+                                    {
+                                        return None;
+                                    }
+                                    if eff.lds_read || eff.lds_write {
+                                        let (is_write, sym) =
+                                            self.classify_lds_access(id, threads)?;
+                                        if matches!(sym, LdsSymSlice::Unknown) {
+                                            return None;
+                                        }
+                                        out.push((is_write, sym));
+                                    }
+                                }
+                                Some(out)
+                            };
+                            match (
+                                collect_slice(&body[start..pos]),
+                                collect_slice(&body[pos + 1..end]),
+                            ) {
+                                (Some(before), Some(after)) => !before.iter().any(|&(bw, ba)| {
+                                    after.iter().any(|&(aw, aa)| {
+                                        (bw || aw)
+                                            && lds_slices_may_conflict_cross_thread(ba, aa, threads)
+                                    })
+                                }),
+                                _ => false,
                             }
-                            out.push((is_write, sym));
                         }
+                        _ => false,
                     }
-                    Some(out)
                 };
-                let (Some(before), Some(after)) =
-                    (collect_slice(&body[start..pos]), collect_slice(&body[pos + 1..end]))
-                else {
-                    continue;
-                };
-                let has_hazard = before.iter().any(|&(bw, ba)| {
-                    after.iter().any(|&(aw, aa)| {
-                        (bw || aw) && lds_slices_may_conflict_cross_thread(ba, aa, threads)
-                    })
-                });
-                if !has_hazard {
+                if can_strip {
                     removed[bar_id as usize] = true;
                     changed = true;
+                } else if covers_tgsm {
+                    last_kept_bar = Some(pos);
                 }
             }
         }
@@ -4208,6 +4225,127 @@ mod tests {
                 .filter(|&&i| m.barrier_mode(i).is_some())
                 .count();
             assert_eq!(bars, 1, "cross-thread LDS barrier must be preserved");
+        }
+    }
+
+    #[test]
+    fn d2_1_symbolic_lds_alias_tracks_last_kept_barrier_and_strips_redundant() {
+        let setup = |m: &mut Module| {
+            let i32t = m.int(32);
+            let voidt = m.void();
+            let lds_arr = m.array(16, i32t);
+            let lds = m.global("lds", lds_arr, 3);
+            let bar_ty = m.func_ty(voidt, vec![i32t, i32t]);
+            m.ptr(bar_ty);
+            let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoDuplicate), false);
+            (i32t, lds, bar_fn)
+        };
+        let tgsm = BARRIER_SYNC | BARRIER_TGSM;
+        let ctx = compute_ctx([64, 1, 1], Some(32), 16);
+
+        // Case 1 (V4-A9): W(LDS[0]) / bar0 / W(LDS[1]) / bar1 / R(LDS[0]) / ret.
+        // `bar0` can be stripped (LDS[0] vs LDS[1] disjoint), so `bar1`'s backward window
+        // must expand past stripped `bar0` to include W(LDS[0]) and retain `bar1`.
+        {
+            let (mut m, b) = base_module();
+            let (_, lds, bar_fn) = setup(&mut m);
+            let (op80, mode, k0, k1, v42) = (m.i32(80), m.i32(tgsm), m.i32(0), m.i32(1), m.i32(42));
+            let p0 = m.element(b, lds, k0);
+            let p1 = m.element(b, lds, k1);
+            m.store(b, p0, v42);
+            let V::Inst(bar0) = m.call(b, bar_fn, vec![op80, mode]) else { unreachable!() };
+            m.store(b, p1, v42);
+            let V::Inst(bar1) = m.call(b, bar_fn, vec![op80, mode]) else { unreachable!() };
+            let r0 = m.load(b, p0);
+            let _ = r0;
+            m.terminate(b, Term::Ret);
+
+            assert!(m.pass_barrier(&ctx), "bar0 should be stripped");
+            let kept: Vec<usize> = m.blocks[b]
+                .body
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &id)| m.barrier_mode(id).is_some().then_some(idx))
+                .collect();
+            let store_p1_idx = m.blocks[b]
+                .body
+                .iter()
+                .position(|&id| matches!(m.insts[id as usize].op, Op::Store(p, _) if p == p1))
+                .unwrap();
+            let load_p0_idx = m.blocks[b]
+                .body
+                .iter()
+                .position(|&id| matches!(m.insts[id as usize].op, Op::Load(p) if p == p0))
+                .unwrap();
+            assert_eq!(kept.len(), 1, "exactly one barrier (bar1) must remain (bar0={bar0}, bar1={bar1})");
+            assert!(
+                store_p1_idx < kept[0] && kept[0] < load_p0_idx,
+                "retained barrier must sit between W(LDS[1]) and R(LDS[0])"
+            );
+            m.write();
+        }
+
+        // Case 2: Non-covering forward barrier (UAV-only) must not truncate the forward window.
+        // W(LDS[0]) / bar0(SYNC|TGSM) / W(LDS[1]) / bar_uav(UAV_GLOBAL) / R(LDS[0]) / bar2(SYNC|TGSM) / ret.
+        {
+            let (mut m, b) = base_module();
+            let (i32t, lds, bar_fn) = setup(&mut m);
+            let rty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(rty);
+            let uav_load = m.function("dx.op.bufferLoad.i32", rty, Some(Attr::ReadOnly), false);
+            let (op80, m_tgsm, m_uav, k0, k1, v1) = (
+                m.i32(80),
+                m.i32(tgsm),
+                m.i32(BARRIER_UAV_GLOBAL),
+                m.i32(0),
+                m.i32(1),
+                m.i32(1),
+            );
+            let p0 = m.element(b, lds, k0);
+            let p1 = m.element(b, lds, k1);
+            m.store(b, p0, v1);
+            m.call(b, bar_fn, vec![op80, m_tgsm]);
+            m.store(b, p1, v1);
+            m.call(b, bar_fn, vec![op80, m_uav]);
+            let _ = m.load(b, p0);
+            m.call(b, bar_fn, vec![op80, m_tgsm]);
+            // Keep `summary.has_uav_read` true so Step 1 preserves `bar_uav`.
+            let _ = m.call(b, uav_load, vec![k0, k0]);
+            m.terminate(b, Term::Ret);
+
+            m.pass_barrier(&ctx);
+            let modes: Vec<u32> = m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| m.barrier_mode(id))
+                .collect();
+            assert!(
+                modes.first() == Some(&tgsm),
+                "bar0(SYNC|TGSM) must not be shielded by UAV-only barrier; kept modes={modes:?}"
+            );
+            m.write();
+        }
+
+        // Case 3: Truly redundant barriers with all-disjoint accesses are all stripped.
+        {
+            let (mut m, b) = base_module();
+            let (_, lds, bar_fn) = setup(&mut m);
+            let (op80, mode, k0, k1, k2, v7) =
+                (m.i32(80), m.i32(tgsm), m.i32(0), m.i32(1), m.i32(2), m.i32(7));
+            let p0 = m.element(b, lds, k0);
+            let p1 = m.element(b, lds, k1);
+            let p2 = m.element(b, lds, k2);
+            m.store(b, p0, v7);
+            m.call(b, bar_fn, vec![op80, mode]);
+            m.call(b, bar_fn, vec![op80, mode]);
+            m.store(b, p1, v7);
+            m.call(b, bar_fn, vec![op80, mode]);
+            m.store(b, p2, v7);
+            m.terminate(b, Term::Ret);
+
+            assert!(m.pass_barrier(&ctx));
+            assert_eq!(count_barriers(&m), 0, "all disjoint/redundant barriers must be stripped");
+            m.write();
         }
     }
 
