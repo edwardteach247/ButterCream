@@ -178,6 +178,45 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
     WINDOWS.alias(at)
 }
 
+/// Always-compiled relaxed cumulative counters for `crate::memman` telemetry.
+/// Note (`C9-1`): `streamed.rs` NEVER blind-decommits live non-texture geometry
+/// (`61.8%` of `no_pages` chunks are active geometry `pieces`); these counters
+/// are strictly observational.
+static PLACED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
+static GIVEN_UP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Approximate currently live streamed-chunk bytes for `crate::memman` telemetry
+/// (exact active `Class::Streamed` final bytes in `diagnostics` builds; saturating
+/// upper-bound delta in release builds because tiny-slab placements may replace
+/// prior ranges without calling [`released`]). Never used to trigger decommit of
+/// live geometry chunks.
+#[inline]
+pub(crate) fn telemetry_bytes() -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::finals::counts::now(Class::Streamed).1
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        PLACED_BYTES
+            .load(Relaxed)
+            .saturating_sub(RELEASED_BYTES.load(Relaxed))
+            .saturating_sub(GIVEN_UP_BYTES.load(Relaxed))
+    }
+}
+
+/// Cumulative `(placed_bytes, released_bytes, given_up_bytes)` telemetry totals.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn telemetry_totals() -> (u64, u64, u64) {
+    (
+        PLACED_BYTES.load(Relaxed),
+        RELEASED_BYTES.load(Relaxed),
+        GIVEN_UP_BYTES.load(Relaxed),
+    )
+}
+
 /// Diagnostics: placements and releases told.
 #[cfg(feature = "diagnostics")]
 static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -430,7 +469,16 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    let chunks: std::borrow::Cow<'_, [(usize, usize)]> =
+        if chunks.iter().all(|&(title, size)| title != 0 && size != 0) {
+            std::borrow::Cow::Borrowed(chunks)
+        } else {
+            std::borrow::Cow::Owned(chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect())
+        };
+    let placed_total: u64 = chunks.iter().fold(0u64, |acc, &(_, size)| acc.saturating_add(size as u64));
+    if placed_total > 0 {
+        PLACED_BYTES.fetch_add(placed_total, Relaxed);
+    }
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     #[cfg(feature = "diagnostics")]
@@ -439,7 +487,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
         GIVE_UP.record_placement(&chunks, &given, arena);
     }
     crate::mips::placed_arena_textures(&chunks);
-    for &(title, size) in &chunks {
+    for &(title, size) in chunks.iter() {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
@@ -485,7 +533,8 @@ fn discard_tex_pages_now() -> bool {
             // texture working set on 16–32 GB hosts (only auto-skip on 64 GB+
             // rigs with > 24 GiB completely free RAM).
             const TWENTY_FOUR_GIB: u64 = 24 * 1024 * 1024 * 1024;
-            crate::host::available_physical_ram().is_none_or(|avail| avail <= TWENTY_FOUR_GIB)
+            crate::memman::budget_hint() == crate::memman::BUDGET_SOFT
+                || crate::host::available_physical_ram().is_none_or(|avail| avail <= TWENTY_FOUR_GIB)
         }
     }
 }
@@ -520,6 +569,7 @@ fn give_up(pages: &[(usize, usize)]) {
             decommitted += queued;
         }
         if decommitted > 0 {
+            GIVEN_UP_BYTES.fetch_add(decommitted, Relaxed);
             crate::mips::given_up(decommitted, 0, 0);
         }
         return;
@@ -572,6 +622,9 @@ fn give_up(pages: &[(usize, usize)]) {
     if refused > 0 {
         GIVE_UP.fallback_discard_refused_bytes.fetch_add(refused, Relaxed);
     }
+    if discarded + reset > 0 {
+        GIVEN_UP_BYTES.fetch_add(discarded + reset, Relaxed);
+    }
     crate::mips::given_up(discarded, reset, refused);
 }
 
@@ -609,6 +662,9 @@ pub fn released(windows: Windows, title: usize, size: usize, how: Release) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[1].fetch_add(1, Relaxed);
+    if size > 0 {
+        RELEASED_BYTES.fetch_add(size as u64, Relaxed);
+    }
     let start = windows.bound(title);
     crate::finals::end(
         start,
