@@ -42,6 +42,8 @@ pub(super) struct Lists {
     pub(super) tops: Vec<Top>,
     pub(super) built_resources: Vec<ID3D12Resource>,
     pub(super) built_ptrs: Vec<*mut core::ffi::c_void>,
+    pub(super) slab_res: Vec<ID3D12Resource>,
+    pub(super) slab_ptrs: Vec<*mut core::ffi::c_void>,
     pub(super) dropped_structures: Vec<Structure>,
     pub(super) held_leases: Vec<Arc<Lease>>,
     pub(super) held_tlas_ranges: Vec<Arc<Vec<Arc<Range>>>>,
@@ -105,6 +107,8 @@ impl Drop for Guard {
         lists.held_tlas_ranges.clear();
         lists.held_leases.clear();
         lists.dropped_structures.clear();
+        lists.slab_ptrs.clear();
+        lists.slab_res.clear();
         lists.built_ptrs.clear();
         lists.built_resources.clear();
         lists.tops.clear();

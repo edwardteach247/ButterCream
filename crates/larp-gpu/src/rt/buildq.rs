@@ -398,11 +398,11 @@ pub(crate) struct Pending {
     /// Highest `larp-rt-record` sequence number enqueued onto this `Pending` (`0` = none).
     /// `launch()` waits until `RT_RECORD_DONE >= record_seq` before closing & submitting `list`.
     record_seq: AtomicU64,
-    /// Deferred post-launch callbacks (e.g. `rt::cache` `sent = true` publication,
-    /// `shown_built` `Remake` `LaunchGate` arming)
-    /// executed inside `launch()` ONLY AFTER `queue_execute`, dual-lane BLAS fences, and
-    /// `q.signaled` have all published so any cache hit is strictly GPU-ordered behind `p`.
-    after_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Shared post-launch completion flag (e.g. `rt::cache` `sent = true` publication,
+    /// `shown_built` `Remake` `LaunchGate` arming), set `true` (`Release`) inside `launch()`
+    /// ONLY AFTER `queue_execute`, dual-lane BLAS fences, `p.fence`, and `q.signaled` have all
+    /// published so any cache hit or `Remake` is strictly GPU-ordered behind `p`.
+    post_launched: Arc<AtomicBool>,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
     /// by the compute `HostList` can inspect completion without creating a reference cycle.
@@ -424,21 +424,9 @@ impl Pending {
         self.record_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
-    pub(super) fn defer_after_launch(&self, f: impl FnOnce() + Send + 'static) {
-        self.after_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    }
-
-    fn run_after_launch(&self) {
-        let callbacks = {
-            let mut guard = self.after_launch.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *guard)
-        };
-        for cb in callbacks {
-            cb();
-        }
+    #[inline]
+    pub(super) fn post_launched_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.post_launched)
     }
 }
 
@@ -617,16 +605,27 @@ unsafe impl Send for IdleList {}
 static IDLE: Mutex<Vec<IdleList>> = Mutex::new(Vec::new());
 const IDLE_MOST: usize = 32;
 static RUNNING: Mutex<VecDeque<(u64, crate::cardzones::Sending, IdleList)>> = Mutex::new(VecDeque::new());
-static RUNNING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Fence value of `RUNNING.front()` (`0` when `RUNNING` is empty). Updated strictly under
+/// `RUNNING`'s lock so `retire()` skips locking whenever `RUNNING` is empty or `done < front`.
+static RUNNING_FRONT: AtomicU64 = AtomicU64::new(0);
 
 fn take_list() -> Option<Box<HostList>> {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let list = match idle {
         Some(IdleList(list)) => {
+            // Recycled lists were already verified `D3D12_COMMAND_LIST_TYPE_COMPUTE` at creation.
             list.open();
             Some(list)
         }
-        None => crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok().map(Box::new),
+        None => {
+            let list = Box::new(crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok()?);
+            // SAFETY: plain query on our newly created list.
+            if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                guard(WRONG_QUEUE);
+                return None;
+            }
+            Some(list)
+        }
     }?;
     crate::cardzones::own(&list, "layer: ray tracing BLAS build (async compute)");
     Some(list)
@@ -638,17 +637,12 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         return Some(p);
     }
     let list = take_list()?;
-    // SAFETY: plain query on our list.
-    if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        guard(WRONG_QUEUE);
-        return None;
-    }
     PENDING_UNLAUNCHED.fetch_add(1, Ordering::AcqRel);
     let p = Arc::new(Pending {
         list: Mutex::new(Some(list)),
         launched: AtomicBool::new(false),
         record_seq: AtomicU64::new(0),
-        after_launch: Mutex::new(Vec::new()),
+        post_launched: Arc::new(AtomicBool::new(false)),
         fence: Arc::new(AtomicU64::new(0)),
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
         abandoned: Arc::new(AtomicBool::new(false)),
@@ -811,10 +805,6 @@ fn launch(
         return;
     };
     list.close();
-    // SAFETY: plain query on our closed list.
-    if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        guard(WRONG_QUEUE);
-    }
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let mut sending = crate::cardzones::Sending::default();
@@ -865,16 +855,22 @@ fn launch(
     p.fence.store(sig, Ordering::Release);
     q.signaled.store(sig, Ordering::Release);
     drop(value);
-    p.run_after_launch();
+    p.post_launched.store(true, Ordering::Release);
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
-    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((sig, sending, IdleList(list)));
-    RUNNING_COUNT.fetch_add(1, Ordering::Release);
+    {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = running.is_empty();
+        running.push_back((sig, sending, IdleList(list)));
+        if was_empty {
+            RUNNING_FRONT.store(sig, Ordering::Release);
+        }
+    }
 }
 
 /// Retires any completed async-compute RT lists (running their deferred post-build
 /// CPU writes and recycling their command lists). Safe to call from `larp-land`.
 pub(crate) fn retire_completed() {
-    if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
+    if RUNNING_FRONT.load(Ordering::Acquire) == 0 {
         return;
     }
     if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
@@ -883,15 +879,20 @@ pub(crate) fn retire_completed() {
 }
 
 fn retire(q: &Queue) {
-    if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
+    let front = RUNNING_FRONT.load(Ordering::Acquire);
+    if front == 0 {
         return;
     }
     let done = q.poll_completed();
+    if done < front {
+        return;
+    }
     let ran: Vec<(u64, crate::cardzones::Sending, IdleList)> = {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let n = running.iter().take_while(|r| r.0 <= done).count();
         if n > 0 {
-            RUNNING_COUNT.fetch_sub(n, Ordering::Release);
+            let next_front = running.get(n).map_or(0, |r| r.0);
+            RUNNING_FRONT.store(next_front, Ordering::Release);
         }
         running.drain(..n).collect()
     };
