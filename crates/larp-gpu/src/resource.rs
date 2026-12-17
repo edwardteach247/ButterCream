@@ -1521,11 +1521,15 @@ pub(crate) struct HostTexture {
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
     /// Cached immutable `D3D12_RESOURCE_DESC` metadata (`Format.0`, `Dimension.0`,
-    /// `SampleDesc.Count`) from creation so barrier hot paths (`taken`,
-    /// `clear_aliased_rt`, `copy_zeros`) never re-invoke `ID3D12Resource::GetDesc()`.
+    /// `SampleDesc.Count`, `Width`, `Height`, `DepthOrArraySize`) from creation
+    /// so barrier hot paths (`taken`, `clear_aliased_rt`, `copy_zeros`,
+    /// `discard_zero`) never re-invoke `ID3D12Resource::GetDesc()`.
     desc_format: i32,
     desc_dimension: i32,
     desc_samples: u32,
+    desc_width: u32,
+    desc_height: u32,
+    desc_depth_or_array: u16,
     /// Lazily cached subresource footprints for `crate::barriers::copy_zeros`.
     zero_footprints: std::sync::OnceLock<CopyZeroInfo>,
     /// Whether its contents come from title memory ([`fills`]), for the
@@ -2570,6 +2574,9 @@ impl HostTexture {
             desc_format: desc.Format.0,
             desc_dimension: desc.Dimension.0,
             desc_samples: desc.SampleDesc.Count,
+            desc_width: desc.Width.min(u64::from(u32::MAX)) as u32,
+            desc_height: desc.Height,
+            desc_depth_or_array: desc.DepthOrArraySize,
             zero_footprints: std::sync::OnceLock::new(),
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
@@ -2604,6 +2611,13 @@ impl HostTexture {
             self.shape[0].max(1),
             self.shape[1].max(1),
         )
+    }
+
+    /// Cached immutable texture extent `(width, height, depth_or_array_size)`
+    /// captured once at `HostTexture::new` (preserves 3D depth, unlike `shape[1]`).
+    #[inline(always)]
+    pub(crate) fn desc_extent(&self) -> (u32, u32, u16) {
+        (self.desc_width, self.desc_height, self.desc_depth_or_array)
     }
 
     /// Lazily queries and caches all subresource `D3D12_SUBRESOURCE_FOOTPRINT`s in a single
