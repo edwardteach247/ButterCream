@@ -12,46 +12,11 @@ static const uint WG_SPLIT = 8u;
 static const uint WG_PART = 65535u;
 static const uint WG_MAX_BUDGET = 0x7FFFFFFEu;
 
-struct MdeiGatherRecord {
-    uint3 dispatch_grid : SV_DispatchGrid;
-    uint job_count;
-    uint jobs_offset_dw;
-    uint flags;
-    uint2 _pad;
-};
-
-[Shader("node")]
-[NodeIsProgramEntry]
-[NodeLaunch("broadcasting")]
-[NodeMaxDispatchGrid(65535, 1, 1)]
-[NumThreads(64, 1, 1)]
-void MdeiGatherNode(
-    DispatchNodeInputRecord<MdeiGatherRecord> input,
-    uint3 tid : SV_DispatchThreadID)
-{
-    MdeiGatherRecord rec = input.Get();
-    if (tid.x >= rec.job_count) return;
-    uint jb = (rec.jobs_offset_dw + tid.x * 5u) * 4u;
-    uint4 j0 = g_src1.Load4(jb);
-    uint dst_dw = j0.x;
-    uint src_dw = j0.y;
-    uint prefix_dw = j0.z;
-    uint prefix_len = j0.w;
-    uint args_len = g_src1.Load(jb + 16u);
-    uint i = 0u;
-    [loop]
-    for (; i + 3u < prefix_len; i += 4u) {
-        g_dst0.Store4((dst_dw + i) * 4u, g_src1.Load4((prefix_dw + i) * 4u));
-    }
-    [loop]
-    for (; i < prefix_len; ++i) {
-        g_dst0.Store((dst_dw + i) * 4u, g_src1.Load((prefix_dw + i) * 4u));
-    }
-    [loop]
-    for (uint k = 0u; k < args_len; ++k) {
-        g_dst0.Store((dst_dw + prefix_len + k) * 4u, g_src0.Load((src_dw + k) * 4u));
-    }
-}
+static const uint MDEI_FLAG_CHAIN_CLAMP = 1u;
+static const uint RT_BATCH_FLAG_CHAIN_TRIANGLES = 1u;
+static const uint RT_PREP_FLAG_DECODE = 1u;
+static const uint RT_PREP_FLAG_POSITIONS = 2u;
+static const uint RT_PREP_FLAG_TRIANGLES = 4u;
 
 struct IndirectClampRecord {
     uint3 dispatch_grid : SV_DispatchGrid;
@@ -65,6 +30,80 @@ struct IndirectClampRecord {
     uint budget_limit;
     uint max_1d_dispatch_x;
 };
+
+struct MdeiGatherRecord {
+    uint3 dispatch_grid : SV_DispatchGrid;
+    uint job_count;
+    uint jobs_offset_dw;
+    uint flags;
+    uint clamp_record_off_dw;
+    uint _pad;
+};
+
+// Compacts `[cpu_prefix_dwords, gpu_indirect_args]` into dense MDEI records.
+// When `MDEI_FLAG_CHAIN_CLAMP` is set, group 0 emits a 12-dword `IndirectClampRecord`
+// read from `g_src1` at `clamp_record_off_dw * 4` directly into `IndirectClampSplitNode`
+// (caller guarantees the chained clamp writes a disjoint region of `g_dst0` and binds
+// the budget buffer on `g_dst1`; `g_src0` stays read-only SRV for both nodes).
+[Shader("node")]
+[NodeIsProgramEntry]
+[NodeLaunch("broadcasting")]
+[NodeMaxDispatchGrid(65535, 1, 1)]
+[NumThreads(64, 1, 1)]
+void MdeiGatherNode(
+    DispatchNodeInputRecord<MdeiGatherRecord> input,
+    [MaxRecords(1)] [NodeId("IndirectClampSplitNode")] NodeOutput<IndirectClampRecord> clamp_out,
+    uint3 gid : SV_GroupID,
+    uint3 gtid : SV_GroupThreadID,
+    uint3 tid : SV_DispatchThreadID)
+{
+    MdeiGatherRecord rec = input.Get();
+    if (tid.x < rec.job_count) {
+        uint jb = (rec.jobs_offset_dw + tid.x * 5u) * 4u;
+        uint4 j0 = g_src1.Load4(jb);
+        uint dst_dw = j0.x;
+        uint src_dw = j0.y;
+        uint prefix_dw = j0.z;
+        uint prefix_len = j0.w;
+        uint args_len = g_src1.Load(jb + 16u);
+        uint i = 0u;
+        [loop]
+        for (; i + 3u < prefix_len; i += 4u) {
+            g_dst0.Store4((dst_dw + i) * 4u, g_src1.Load4((prefix_dw + i) * 4u));
+        }
+        [loop]
+        for (; i < prefix_len; ++i) {
+            g_dst0.Store((dst_dw + i) * 4u, g_src1.Load((prefix_dw + i) * 4u));
+        }
+        [loop]
+        for (uint k = 0u; k < args_len; ++k) {
+            g_dst0.Store((dst_dw + prefix_len + k) * 4u, g_src0.Load((src_dw + k) * 4u));
+        }
+    }
+
+    bool emit_clamp = (rec.flags & MDEI_FLAG_CHAIN_CLAMP) != 0u && gid.x == 0u;
+    GroupNodeOutputRecords<IndirectClampRecord> clamp_rec =
+        clamp_out.GetGroupNodeOutputRecords(emit_clamp ? 1u : 0u);
+    if (emit_clamp && gtid.x == 0u) {
+        uint cb = rec.clamp_record_off_dw * 4u;
+        uint4 c0 = g_src1.Load4(cb);
+        uint4 c1 = g_src1.Load4(cb + 16u);
+        uint4 c2 = g_src1.Load4(cb + 32u);
+        IndirectClampRecord dst;
+        dst.dispatch_grid = uint3(clamp(c0.x, 1u, WG_PART), 1u, 1u);
+        dst.kind = c0.w;
+        dst.stride = c1.x;
+        dst.records = c1.y;
+        dst.args_offset = c1.z;
+        dst.has_count = c1.w;
+        dst.count_offset = c2.x;
+        dst.max_mesh_1d = c2.y;
+        dst.budget_limit = c2.z;
+        dst.max_1d_dispatch_x = c2.w;
+        clamp_rec.Get() = dst;
+    }
+    clamp_rec.OutputComplete();
+}
 
 groupshared uint wg_clamp_costs[64];
 groupshared uint wg_clamp_fits[64];
@@ -284,8 +323,92 @@ struct RtBatchRecord {
     uint item_offset_bytes;
     uint kind;
     uint flags;
-    uint _pad;
+    uint chain_offset_bytes;
 };
+
+struct RtStageDesc {
+    uint3 dispatch_grid;
+    uint item_count;
+    uint item_offset_bytes;
+    uint kind;
+    uint flags;
+    uint chain_offset_bytes;
+};
+
+struct RtPrepEntryRecord {
+    uint flags;
+    uint3 _pad;
+    RtStageDesc decode;
+    RtStageDesc positions;
+    RtStageDesc triangles;
+};
+
+RtBatchRecord wg_stage_to_batch(RtStageDesc s) {
+    RtBatchRecord b;
+    b.dispatch_grid = uint3(clamp(s.dispatch_grid.x, 1u, WG_PART), 1u, 1u);
+    b.item_count = s.item_count;
+    b.item_offset_bytes = s.item_offset_bytes;
+    b.kind = s.kind;
+    b.flags = s.flags;
+    b.chain_offset_bytes = s.chain_offset_bytes;
+    return b;
+}
+
+RtBatchRecord wg_load_chained_batch(uint byte_off) {
+    uint4 r0 = g_src0.Load4(byte_off);
+    uint4 r1 = g_src0.Load4(byte_off + 16u);
+    RtBatchRecord b;
+    b.dispatch_grid = uint3(clamp(r0.x, 1u, WG_PART), 1u, 1u);
+    b.item_count = r0.w;
+    b.item_offset_bytes = r1.x;
+    b.kind = r1.y;
+    b.flags = r1.z;
+    b.chain_offset_bytes = r1.w;
+    return b;
+}
+
+// Thread-launch fan-out entry for RT BLAS preparation. Emits any combination of
+// `RtDecodeNode`, `RtPositionsNode`, and `RtTrianglesNode` via `[NodeOutput]`
+// edges in a single GPU-driven `DispatchGraph` (and acts as a zero-memory no-op
+// when `flags == 0` for one-shot backing-memory initialization).
+[Shader("node")]
+[NodeIsProgramEntry]
+[NodeLaunch("thread")]
+void RtPrepEntryNode(
+    ThreadNodeInputRecord<RtPrepEntryRecord> input,
+    [MaxRecords(1)] [NodeId("RtDecodeNode")] NodeOutput<RtBatchRecord> decode_out,
+    [MaxRecords(1)] [NodeId("RtPositionsNode")] NodeOutput<RtBatchRecord> positions_out,
+    [MaxRecords(1)] [NodeId("RtTrianglesNode")] NodeOutput<RtBatchRecord> triangles_out)
+{
+    RtPrepEntryRecord rec = input.Get();
+    bool emit_dec = (rec.flags & RT_PREP_FLAG_DECODE) != 0u
+        && rec.decode.item_count > 0u
+        && rec.decode.dispatch_grid.x > 0u;
+    bool emit_pos = (rec.flags & RT_PREP_FLAG_POSITIONS) != 0u
+        && rec.positions.item_count > 0u
+        && rec.positions.dispatch_grid.x > 0u;
+    bool emit_tri = (rec.flags & RT_PREP_FLAG_TRIANGLES) != 0u
+        && rec.triangles.item_count > 0u
+        && rec.triangles.dispatch_grid.x > 0u;
+
+    ThreadNodeOutputRecords<RtBatchRecord> dec_r = decode_out.GetThreadNodeOutputRecords(emit_dec ? 1u : 0u);
+    if (emit_dec) {
+        dec_r.Get() = wg_stage_to_batch(rec.decode);
+    }
+    dec_r.OutputComplete();
+
+    ThreadNodeOutputRecords<RtBatchRecord> pos_r = positions_out.GetThreadNodeOutputRecords(emit_pos ? 1u : 0u);
+    if (emit_pos) {
+        pos_r.Get() = wg_stage_to_batch(rec.positions);
+    }
+    pos_r.OutputComplete();
+
+    ThreadNodeOutputRecords<RtBatchRecord> tri_r = triangles_out.GetThreadNodeOutputRecords(emit_tri ? 1u : 0u);
+    if (emit_tri) {
+        tri_r.Get() = wg_stage_to_batch(rec.triangles);
+    }
+    tri_r.OutputComplete();
+}
 
 uint wg_u16at(uint o, uint bias, uint src_bytes) {
     if (o > src_bytes || src_bytes - o < 2u) return 0u;
@@ -331,45 +454,65 @@ uint3 wg_corners(uint t, uint triangles, uint bias, uint limit, uint first, uint
 [NumThreads(64, 1, 1)]
 void RtDecodeNode(
     DispatchNodeInputRecord<RtBatchRecord> input,
+    [MaxRecords(1)] [NodeId("RtTrianglesNode")] NodeOutput<RtBatchRecord> triangles_out,
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
     RtBatchRecord rec = input.Get();
-    if (rec.item_count == 0u) return;
-    uint g = gid.x;
-    uint lo = 0u;
-    uint hi = rec.item_count - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        uint end_g = g_src0.Load(rec.item_offset_bytes + 32u * mid + 24u);
-        if (g < end_g) hi = mid; else lo = mid + 1u;
-    }
-    uint4 w0 = g_src0.Load4(rec.item_offset_bytes + 32u * lo);
-    uint4 w1 = g_src0.Load4(rec.item_offset_bytes + 32u * lo + 16u);
-    if (g < w1.y || g >= w1.z) return;
-    uint triangles = w0.x;
-    uint mode = w0.y;
-    uint bias = w0.z;
-    uint limit = w0.w;
-    uint dst_offset = w1.x;
-    uint p = (g - w1.y) * 64u + gtid.x;
-    if (2u * p >= triangles) return;
-    uint swap = mode >> 31u;
-    uint src_bytes = mode & 0x7FFFFFFCu;
-    uint3 packed = uint3(0u, 0u, 0u);
-    if (src_bytes >= 12u) {
-        uint blocks = g_src1.Load(bias) & 0x1FFFFu;
-        uint words = g_src1.Load(bias + 4u);
-        if (blocks != 0u && words <= 0x1FFFFFFFu) {
-            uint first = 12u + 16u * blocks;
-            if (first <= src_bytes) {
-                uint3 a = wg_corners(2u * p, triangles, bias, limit, first, words, blocks, swap, src_bytes);
-                uint3 b = wg_corners(2u * p + 1u, triangles, bias, limit, first, words, blocks, swap, src_bytes);
-                packed = uint3(a.x | (a.y << 16u), a.z | (b.x << 16u), b.y | (b.z << 16u));
+    if (rec.item_count > 0u) {
+        uint g = gid.x;
+        uint lo = 0u;
+        uint hi = rec.item_count - 1u;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1u;
+            uint end_g = g_src0.Load(rec.item_offset_bytes + 32u * mid + 24u);
+            if (g < end_g) hi = mid; else lo = mid + 1u;
+        }
+        uint4 w0 = g_src0.Load4(rec.item_offset_bytes + 32u * lo);
+        uint4 w1 = g_src0.Load4(rec.item_offset_bytes + 32u * lo + 16u);
+        if (g >= w1.y && g < w1.z) {
+            uint triangles = w0.x;
+            uint mode = w0.y;
+            uint bias = w0.z;
+            uint limit = w0.w;
+            uint dst_offset = w1.x;
+            uint p = (g - w1.y) * 64u + gtid.x;
+            if (2u * p < triangles) {
+                uint swap = mode >> 31u;
+                uint src_bytes = mode & 0x7FFFFFFCu;
+                uint3 packed = uint3(0u, 0u, 0u);
+                if (src_bytes >= 12u) {
+                    uint blocks = g_src1.Load(bias) & 0x1FFFFu;
+                    uint words = g_src1.Load(bias + 4u);
+                    if (blocks != 0u && words <= 0x1FFFFFFFu) {
+                        uint first = 12u + 16u * blocks;
+                        if (first <= src_bytes) {
+                            uint3 a = wg_corners(2u * p, triangles, bias, limit, first, words, blocks, swap, src_bytes);
+                            uint3 b = wg_corners(2u * p + 1u, triangles, bias, limit, first, words, blocks, swap, src_bytes);
+                            packed = uint3(a.x | (a.y << 16u), a.z | (b.x << 16u), b.y | (b.z << 16u));
+                        }
+                    }
+                }
+                g_dst0.Store3(dst_offset + 12u * p, packed);
             }
         }
     }
-    g_dst0.Store3(dst_offset + 12u * p, packed);
+
+    // Optional single-group handoff to `RtTrianglesNode` when caller guarantees
+    // all triangle-copy SRV inputs (`g_src1..g_src3`) are already readable and
+    // do not alias `g_dst0`.
+    bool emit_tri = (rec.flags & RT_BATCH_FLAG_CHAIN_TRIANGLES) != 0u
+        && rec.dispatch_grid.x == 1u
+        && gid.x == 0u;
+    if (emit_tri) {
+        Barrier(UAV_MEMORY, DEVICE_SCOPE | GROUP_SYNC);
+    }
+    GroupNodeOutputRecords<RtBatchRecord> tri_r =
+        triangles_out.GetGroupNodeOutputRecords(emit_tri ? 1u : 0u);
+    if (emit_tri && gtid.x == 0u) {
+        tri_r.Get() = wg_load_chained_batch(rec.chain_offset_bytes);
+    }
+    tri_r.OutputComplete();
 }
 
 // Console quantised vertex format 16 -> R32G32B32_FLOAT (matches `rt::megakernel::POSITIONS_MEGA`).
@@ -381,50 +524,67 @@ void RtDecodeNode(
 [NumThreads(64, 1, 1)]
 void RtPositionsNode(
     DispatchNodeInputRecord<RtBatchRecord> input,
+    [MaxRecords(1)] [NodeId("RtTrianglesNode")] NodeOutput<RtBatchRecord> triangles_out,
     uint3 gid : SV_GroupID,
     uint3 gtid : SV_GroupThreadID)
 {
     RtBatchRecord rec = input.Get();
-    if (rec.item_count == 0u) return;
-    uint g = gid.x;
-    uint lo = 0u;
-    uint hi = rec.item_count - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        uint end_g = g_src0.Load(rec.item_offset_bytes + 32u * mid + 24u);
-        if (g < end_g) hi = mid; else lo = mid + 1u;
-    }
-    uint4 w0 = g_src0.Load4(rec.item_offset_bytes + 32u * lo);
-    uint4 w1 = g_src0.Load4(rec.item_offset_bytes + 32u * lo + 16u);
-    if (g < w1.y || g >= w1.z) return;
-    uint vertices = w0.x;
-    uint stride = w0.y;
-    uint bias = w0.z;
-    uint sanitize = w0.w;
-    uint dst_offset = w1.x;
-    uint v = (g - w1.y) * 64u + gtid.x;
-    if (v >= vertices) return;
-    uint4 head = g_src1.Load4(bias);
-    float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(g_src1.Load3(bias + 16u));
-    uint2 d = g_src1.Load2(bias + 32u + stride * v);
-    float3 q = float3(
-        float(d.x >> 8u),
-        float(((d.y & 0xFFFFu) << 8u) | (d.x & 0xFFu)),
-        float(d.y >> 16u)
-    );
-    float3 p = q * scale + offset;
-    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    uint3 u = asuint(o);
-    if (any((u & 0x7F800000u) == 0x7F800000u)) {
-        u = uint3(0x7FC00000u, 0u, 0u);
-    } else if (sanitize != 0u) {
-        uint3 m = u & 0x7FFFFFFFu;
-        if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-            u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    if (rec.item_count > 0u) {
+        uint g = gid.x;
+        uint lo = 0u;
+        uint hi = rec.item_count - 1u;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1u;
+            uint end_g = g_src0.Load(rec.item_offset_bytes + 32u * mid + 24u);
+            if (g < end_g) hi = mid; else lo = mid + 1u;
+        }
+        uint4 w0 = g_src0.Load4(rec.item_offset_bytes + 32u * lo);
+        uint4 w1 = g_src0.Load4(rec.item_offset_bytes + 32u * lo + 16u);
+        if (g >= w1.y && g < w1.z) {
+            uint vertices = w0.x;
+            uint stride = w0.y;
+            uint bias = w0.z;
+            uint sanitize = w0.w;
+            uint dst_offset = w1.x;
+            uint v = (g - w1.y) * 64u + gtid.x;
+            if (v < vertices) {
+                uint4 head = g_src1.Load4(bias);
+                float3 offset = asfloat(head.xyz);
+                float3 scale = asfloat(g_src1.Load3(bias + 16u));
+                uint2 d = g_src1.Load2(bias + 32u + stride * v);
+                float3 q = float3(
+                    float(d.x >> 8u),
+                    float(((d.y & 0xFFFFu) << 8u) | (d.x & 0xFFu)),
+                    float(d.y >> 16u)
+                );
+                float3 p = q * scale + offset;
+                float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+                uint3 u = asuint(o);
+                if (any((u & 0x7F800000u) == 0x7F800000u)) {
+                    u = uint3(0x7FC00000u, 0u, 0u);
+                } else if (sanitize != 0u) {
+                    uint3 m = u & 0x7FFFFFFFu;
+                    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+                        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+                    }
+                }
+                g_dst0.Store3(dst_offset + 12u * v, u);
+            }
         }
     }
-    g_dst0.Store3(dst_offset + 12u * v, u);
+
+    bool emit_tri = (rec.flags & RT_BATCH_FLAG_CHAIN_TRIANGLES) != 0u
+        && rec.dispatch_grid.x == 1u
+        && gid.x == 0u;
+    if (emit_tri) {
+        Barrier(UAV_MEMORY, DEVICE_SCOPE | GROUP_SYNC);
+    }
+    GroupNodeOutputRecords<RtBatchRecord> tri_r =
+        triangles_out.GetGroupNodeOutputRecords(emit_tri ? 1u : 0u);
+    if (emit_tri && gtid.x == 0u) {
+        tri_r.Get() = wg_load_chained_batch(rec.chain_offset_bytes);
+    }
+    tri_r.OutputComplete();
 }
 
 uint wg_byte_at(uint a) { return (g_src1.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
