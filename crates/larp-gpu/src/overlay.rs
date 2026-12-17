@@ -15,7 +15,6 @@
 //! on the recording threads.
 
 mod font;
-pub mod framewarp;
 mod painted;
 pub mod panels;
 pub mod perf;

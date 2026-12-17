@@ -487,7 +487,6 @@ const RUNTIME_ONLY_PREFIXES: &[&str] = &[
     "LARP_DATA_",
     "LARP_HDR_",
     "LARP_FSR_REACTIVE_",
-    "LARP_FRAME_WARP",
     "LARP_RT_OMM_",
 ];
 
@@ -1144,8 +1143,6 @@ mod tests {
             "LARP_CAPTURE_FULLRES",
             "LARP_PRESENT_VSYNC",
             "LARP_VSYNC",
-            "LARP_FRAME_WARP",
-            "LARP_FRAME_WARP_STRENGTH",
             "LARP_COMMIT_PRESSURE",
             "LARP_RT_SER",
             "LARP_WORK_GRAPHS",
