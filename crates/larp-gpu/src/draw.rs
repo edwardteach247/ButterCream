@@ -2255,6 +2255,120 @@ struct StageListsPackReq<'a> {
     compute: bool,
 }
 
+#[inline(always)]
+fn get_shift_epoch(cached: &mut Option<u64>, host: &crate::descriptor::host::HostHeap) -> u64 {
+    match *cached {
+        Some(epoch) => epoch,
+        None => {
+            let epoch = host.table_shift_epoch();
+            *cached = Some(epoch);
+            epoch
+        }
+    }
+}
+
+#[inline(always)]
+fn get_hv_range(
+    cached: &mut Option<Option<(u64, u64)>>,
+    host: &crate::descriptor::host::HostHeap,
+) -> Option<(u64, u64)> {
+    match *cached {
+        Some(range) => range,
+        None => {
+            let range = host.heap_view_range();
+            *cached = Some(range);
+            range
+        }
+    }
+}
+
+#[inline(always)]
+fn get_stage_ctx<'a>(
+    local: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
+    cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+    moved: [u64; 3],
+) -> &'a crate::descriptor::stage::StageLookupCtx {
+    match local {
+        Some(c) => c,
+        slot @ None => {
+            *slot = Some(stage_ctx_for(cache, moved));
+            match slot {
+                Some(c) => c,
+                None => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Initializes `CarryLoopState` directly inside `slot` on the first miss of
+/// `State::stand`'s fast carry loop (`all_in_heap && counts_clean && shifts_clean`),
+/// keeping the `Some` path flat inline and avoiding an outlined
+/// `Option::get_or_insert_with` closure call with 22 captured references.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn init_fast_carry_state_cold<'a, 'b>(
+    slot: &'b mut Option<CarryLoopState<'a>>,
+    host: &'a crate::descriptor::host::HostHeap,
+    shifts_cache: &mut Option<&'a [std::sync::atomic::AtomicU8]>,
+    table: u64,
+    first: u32,
+    in_heap: u32,
+    list_id: u64,
+    now: &Counts,
+    reads: &Reads<'a>,
+    reads_single: bool,
+    reads_bits0: u64,
+    owing_words: usize,
+    pack_t252: bool,
+    unbuilt: bool,
+    init_dynamic_slots: bool,
+) -> &'b mut CarryLoopState<'a> {
+    let shifts = match *shifts_cache {
+        Some(s) => s,
+        None => {
+            let s = if pack_t252 { host.shift_slice() } else { &[] };
+            *shifts_cache = Some(s);
+            s
+        }
+    };
+    *slot = Some(CarryLoopState {
+        shifts,
+        stage_ctx_local: None,
+        table,
+        first,
+        in_heap,
+        list_id,
+        now: *now,
+        reads: *reads,
+        reads_single,
+        reads_bits0,
+        hv_range: None,
+        title_null: host.title_null(),
+        owing_words,
+        owing_lo: usize::MAX,
+        owing_hi: 0,
+        carried_slow: 0,
+        lasts_mask: 0,
+        all_in_heap: true,
+        counts_clean: true,
+        shifts_clean: true,
+        emptied: false,
+        opened: false,
+        pack_t252,
+        unbuilt,
+        has_packed_shift: false,
+        has_dynamic_slots: init_dynamic_slots,
+        changed: false,
+        bytes_dirty: false,
+        touched_counts: false,
+    });
+    match slot {
+        Some(c) => c,
+        None => unreachable!(),
+    }
+}
+
 struct CarryLoopState<'a> {
     shifts: &'a [std::sync::atomic::AtomicU8],
     stage_ctx_local: Option<crate::descriptor::stage::StageLookupCtx>,
@@ -11166,7 +11280,7 @@ impl State {
                         let cache_hit: Option<(Arg, u64)> = None;
                         #[cfg(not(feature = "diagnostics"))]
                         let shift_epoch = if cache_ways > 0 && pack_t252 {
-                            *cached_shift_epoch.get_or_insert_with(|| bl.host.table_shift_epoch())
+                            get_shift_epoch(&mut cached_shift_epoch, bl.host)
                         } else {
                             0
                         };
@@ -12360,7 +12474,14 @@ impl State {
         epochs: &mut Option<(u64, u64)>,
         dir_pin: &mut Option<crate::shadow::DirPin>,
     ) -> Option<u64> {
-        let (seq, opened) = *epochs.get_or_insert_with(|| (crate::descriptor::stage::seq(), crate::bufobj::opened()));
+        let (seq, opened) = match *epochs {
+            Some(pair) => pair,
+            None => {
+                let pair = (crate::descriptor::stage::seq(), crate::bufobj::opened());
+                *epochs = Some(pair);
+                pair
+            }
+        };
         let s_idx = slot as usize;
         if s_idx < ROOT_SRV_CACHE_SLOTS && (self.root_srv_cache_mask[bind_idx] & (1u8 << s_idx)) != 0 {
             let c = self.root_srv_cache[bind_idx][s_idx];
@@ -14940,7 +15061,7 @@ impl State {
         let mut first_chunk: usize = 0;
         let mut all_same_chunk = true;
         let mut now_shift_epoch = if pack_t252 {
-            *cached_shift_epoch.get_or_insert_with(|| host.table_shift_epoch())
+            get_shift_epoch(cached_shift_epoch, host)
         } else {
             0
         };
@@ -15467,11 +15588,8 @@ impl State {
         let bytes_word = if may_be_bytes
             && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
         {
-            let placed_active = s
-                .stage_ctx_local
-                .get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, s.now.moved))
-                .placed_active;
-            let hv_range = *s.hv_range.get_or_insert_with(|| ctx.host.heap_view_range());
+            let placed_active = get_stage_ctx(&mut s.stage_ctx_local, stage_ctx_cache, s.now.moved).placed_active;
+            let hv_range = get_hv_range(&mut s.hv_range, ctx.host);
             bytes_word_from_range_ctx(
                 ctx.list,
                 s.list_id,
@@ -15544,7 +15662,7 @@ impl State {
                     crate::descriptor::ParsedRecord::Constant(address, size)
                         if address != 0 && size != 0 && self.fed_held_list == s.list_id =>
                     {
-                        let hv_range = *s.hv_range.get_or_insert_with(|| ctx.host.heap_view_range());
+                        let hv_range = get_hv_range(&mut s.hv_range, ctx.host);
                         hv_range.and_then(|(start, end)| {
                             (address >= start
                                 && address.saturating_add(u64::from(size)) <= end
@@ -15566,7 +15684,7 @@ impl State {
                 if let Some(e) = inline_const {
                     e
                 } else {
-                    let stage_ctx = s.stage_ctx_local.get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, s.now.moved));
+                    let stage_ctx = get_stage_ctx(&mut s.stage_ctx_local, stage_ctx_cache, s.now.moved);
                     let mut entry_touched = false;
                     let e = self.list_entry(
                         ctx,
@@ -15738,9 +15856,7 @@ impl State {
             let bytes_word = if may_be_bytes
                 && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
             {
-                let placed_active = stage_ctx_local
-                    .get_or_insert_with(|| stage_ctx_for(req.stage_ctx_cache, req.now.moved))
-                    .placed_active;
+                let placed_active = get_stage_ctx(&mut stage_ctx_local, req.stage_ctx_cache, req.now.moved).placed_active;
                 bytes_word_from_range_ctx(
                     ctx.list,
                     req.list_id,
@@ -15871,7 +15987,7 @@ impl State {
                         if let Some(pair) = dup_hit {
                             pair
                         } else {
-                            let stage_ctx = stage_ctx_local.get_or_insert_with(|| stage_ctx_for(req.stage_ctx_cache, req.now.moved));
+                            let stage_ctx = get_stage_ctx(&mut stage_ctx_local, req.stage_ctx_cache, req.now.moved);
                             let entry = self.list_entry(
                                 ctx,
                                 in_range,
@@ -16449,7 +16565,14 @@ impl State {
         let mut shifts_cache: Option<&[std::sync::atomic::AtomicU8]> = None;
         macro_rules! get_shifts {
             () => {
-                *shifts_cache.get_or_insert_with(|| if pack_t252 { host.shift_slice() } else { &[] })
+                match shifts_cache {
+                    Some(s) => s,
+                    None => {
+                        let s = if pack_t252 { host.shift_slice() } else { &[] };
+                        shifts_cache = Some(s);
+                        s
+                    }
+                }
             };
         }
         let ctx = ListEntryCtx { list, host, heap_key, staged_here, stores };
@@ -16658,7 +16781,26 @@ impl State {
                             continue;
                         }
                         built.owed = owed;
-                        let c = carry_opt.get_or_insert_with(|| make_carry!(owing_lo, owing_hi, bytes_dirty));
+                        let c = match carry_opt {
+                            Some(ref mut c) => c,
+                            ref mut slot @ None => init_fast_carry_state_cold(
+                                slot,
+                                host,
+                                &mut shifts_cache,
+                                table,
+                                first,
+                                in_heap,
+                                list_id,
+                                &now,
+                                &reads,
+                                reads_single,
+                                reads_bits0,
+                                owing_words,
+                                pack_t252,
+                                unbuilt,
+                                init_dynamic_slots,
+                            ),
+                        };
                         c.owing_lo = owing_lo;
                         c.owing_hi = owing_hi;
                         c.bytes_dirty = bytes_dirty;
