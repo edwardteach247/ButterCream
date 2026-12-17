@@ -19353,11 +19353,41 @@ impl State {
                     || stage.heap_structures
                     || plan.memory
                     || !stage.root_uavs.is_empty()
-                    || !stage.root_cbvs.is_empty()
-                    || !plan.direct.is_empty()
-                    || (!plan.lists && !plan.table_used.is_empty())
+                    || !stage
+                        .root_cbvs
+                        .iter()
+                        .all(|&(s, _)| larp_shader::emit::is_direct_constant_slot(s))
+                    || (!plan.lists && (!plan.table_used.is_empty() || !plan.direct.is_empty()))
                 {
                     return;
+                }
+                if !plan.direct.is_empty() {
+                    let Some(heap) = view_heap else {
+                        return;
+                    };
+                    let refresh_key = list.refresh_key();
+                    for d in &plan.direct {
+                        if d.table_param >= 64 || !plan.tables.iter().any(|tp| tp.slot == d.table_param) {
+                            return;
+                        }
+                        used_table_mask |= 1u64 << d.table_param;
+                        let Some(&Root::Table(table)) = roots_ref.get(usize::from(d.table_param)) else {
+                            return;
+                        };
+                        if heap.index(table).is_none() || d.entry >= entries_in(heap, table) {
+                            return;
+                        }
+                        let Some(View::Constant(address, size)) =
+                            crate::descriptor::view(table + u64::from(d.entry) * 32)
+                        else {
+                            return;
+                        };
+                        let cbv = stage.root_cbvs.iter().any(|&(s, _)| s == d.root_slot);
+                        let key = (address, size, d.end | if cbv { DIRECT_CBV_KEY } else { 0 });
+                        if !matches!(self.direct.get(refresh_key, key), Some(Some(_))) {
+                            return;
+                        }
+                    }
                 }
                 if let Some((_, dwords)) = stage.user_data {
                     if (dwords as usize) > SENT_WORDS_INLINE {
@@ -19380,6 +19410,9 @@ impl State {
                     }
                 }
                 for &(slot, _) in &stage.root_srvs {
+                    if larp_shader::emit::is_direct_constant_slot(slot) {
+                        continue;
+                    }
                     if slot >= larp_shader::emit::SLOT_DIRECT_BASE {
                         return;
                     }
@@ -19556,6 +19589,9 @@ impl State {
                 if (views_changed || !self.mdei_run.all_srvs_cached) && !stage.root_srvs.is_empty() {
                     let plan = &stage.plan;
                     for &(slot, param) in &stage.root_srvs {
+                        if larp_shader::emit::is_direct_constant_slot(slot) {
+                            continue;
+                        }
                         let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot)) else {
                             self.sent.end_mdei_capture();
                             return false;
