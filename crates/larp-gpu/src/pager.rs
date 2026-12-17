@@ -1204,15 +1204,11 @@ impl Locked {
             return ceiling;
         }
         let used = self.used();
-        let effective_room = if room == 0 {
-            EMERGENCY_PAUSE_LOAN
-        } else if !self.streaming_pause_flag_only() {
-            room.min(FRONTEND_PAUSE_LOAN)
-        } else {
-            room
-        };
-        let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(effective_room));
-        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        let flag_only = self.streaming_pause_flag_only();
+        let rest = rest_budget();
+        let fresh = compute_pause_ceiling(used, OWN.load(Relaxed), room, rest, flag_only);
+        let floor = if flag_only { used } else { used.max(rest & !0xFFFF) };
+        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(floor) };
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Relaxed);
         ceiling
@@ -1265,9 +1261,13 @@ impl Locked {
         let Some(room) = room else {
             return Pause::Blind;
         };
+        let flag_only = self.streaming_pause_flag_only();
         let ceiling = self.pause_ceiling(look, room);
         let used = self.used();
-        let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
+        let mut held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
+        if !flag_only {
+            held = held.max(rest_budget() & !0xFFFF);
+        }
         if budget > held {
             self.set_budget(held);
             if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {
@@ -1333,6 +1333,22 @@ fn loan(used: u64, asked: u64, budget: u64, ceiling: u64) -> Option<u64> {
     let ceiling = ceiling & !0xFFFF;
     let need = used.checked_add(asked)?;
     (need <= ceiling).then(|| (need.saturating_add(LOAN_STEP) & !0xFFFF).max(budget).min(ceiling))
+}
+
+fn compute_pause_ceiling(used: u64, own: u64, room: u64, rest: u64, flag_only: bool) -> u64 {
+    let effective_room = if room == 0 {
+        EMERGENCY_PAUSE_LOAN
+    } else if !flag_only {
+        room.min(FRONTEND_PAUSE_LOAN)
+    } else {
+        room
+    };
+    let fresh = loan_ceiling(used, own, Some(effective_room));
+    // GitHub #4: during boot/frontend (`LOCAL_PLAYER == 0`, `!flag_only`), `FRONTEND_PAUSE_LOAN`
+    // (384 MiB) only caps *extra* loans above `rest_budget()` — never shrink `t.budget` below
+    // `rest_budget()`, otherwise Safe Mode (`--stream-budget 2000`) collapses to 384 MiB and
+    // refuses `platform:/shaders/v2/fxdb` (420 MiB Series S / 900 MiB Series X -> `title+0x2219650`).
+    if flag_only { fresh } else { fresh.max(rest & !0xFFFF) }
 }
 
 fn loan_ceiling(used: u64, own: u64, room: Option<u64>) -> u64 {
@@ -3394,6 +3410,15 @@ mod tests {
         assert_eq!(repaid(3000 * MIB, 2000 * MIB, 2500 * MIB + 1), 2500 * MIB + 0x10000);
         assert_eq!(repaid(3000 * MIB, 2000 * MIB, 1800 * MIB), 2000 * MIB);
         assert_eq!(repaid(2500 * MIB, 2000 * MIB, 2600 * MIB), 2500 * MIB);
+
+        // GitHub #4: frontend/boot (`flag_only=false`) with Safe Mode `--stream-budget 2000`
+        // must never crush ceiling below `rest_budget()` (384 MiB < 420 MiB Series S `fxdb`).
+        assert_eq!(compute_pause_ceiling(0, 3977 * MIB, 3822 * MIB, 2000 * MIB, false), 2000 * MIB);
+        // Once `used` approaches `rest`, frontend still caps *extra* headroom to `FRONTEND_PAUSE_LOAN`.
+        assert_eq!(compute_pause_ceiling(1800 * MIB, 3977 * MIB, 3822 * MIB, 2000 * MIB, false), 2184 * MIB);
+        // True title `STREAMING_PAUSE` (`flag_only=true`) keeps the full `room`-based ceiling.
+        assert_eq!(compute_pause_ceiling(0, 3977 * MIB, 300 * MIB, 2000 * MIB, true), 300 * MIB);
+        assert_eq!(compute_pause_ceiling(0, 3977 * MIB, 3822 * MIB, 2000 * MIB, true), 3822 * MIB);
     }
 
     #[test]
