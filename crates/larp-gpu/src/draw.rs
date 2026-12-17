@@ -17409,9 +17409,10 @@ impl State {
                     stage::QuickLookup::Hit(q, hint) => {
                         #[cfg(not(feature = "diagnostics"))]
                         {
-                            let fast_skip = q.of_nothing()
-                                || (q.list_steady_tex() && kind == ResourceType::Srv)
-                                || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list.id());
+                            let fast_skip = q.has_fast_skip()
+                                && (q.of_nothing()
+                                    || (q.list_steady_tex() && kind == ResourceType::Srv)
+                                    || (q.fed_held_read() && kind != ResourceType::Uav && self.fed_held_list == list.id()));
                             if fast_skip {
                                 stage_ctx_val.cache_quick_hint(hint);
                                 return Some(Entry {
@@ -17466,15 +17467,7 @@ impl State {
                     }
                     stage::QuickLookup::Miss => stage::QuickHint::None,
                 };
-                if let stage::QuickHint::Kept(k) = kept_hint {
-                    let base = k.cast::<u8>();
-                    prefetch_t0(base);
-                    prefetch_t0(base.wrapping_add(64));
-                    prefetch_t0(base.wrapping_add(128));
-                    prefetch_t0(base.wrapping_add(192));
-                    prefetch_t0(base.wrapping_add(256));
-                    prefetch_t0(base.wrapping_add(320));
-                }
+                stage::prefetch_quick_hint(&kept_hint);
                 return self.list_entry_finish_take(
                     ctx,
                     &r,
@@ -17533,28 +17526,27 @@ impl State {
                     crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
                 }
                 let index = taken.index();
-                let n = stage_ctx.numbered(index);
                 count_view(match (taken.made, taken.found) {
                     (true, _) => Sight::Made,
                     (false, Found::Table) => Sight::Table,
                     (false, Found::Carried) => Sight::Carried,
                     (false, Found::Fallback) => Sight::Fallback,
                 });
-                let texture = taken.is_texture();
-                let (was_named, existing_ready) = match n {
-                    Some(n) if known_seen.2 != 0 && index == known_seen.0 && n == known_seen.1 => {
-                        let named = known_seen.2 == 2;
-                        count_view(if named { Sight::Repeat } else { Sight::First });
-                        (named, None)
-                    }
-                    Some(n) => {
-                        let (named, ready) = self.seen.named_and_ready(n, kind);
-                        count_view(if named { Sight::Repeat } else { Sight::First });
-                        (named, if named { ready } else { None })
-                    }
-                    None => {
-                        count_view(Sight::First);
-                        (false, None)
+                let (n, was_named, existing_ready) = if known_seen.2 != 0 && index == known_seen.0 {
+                    let named = known_seen.2 == 2;
+                    count_view(if named { Sight::Repeat } else { Sight::First });
+                    (Some(known_seen.1), named, None)
+                } else {
+                    match stage_ctx.numbered(index) {
+                        Some(n) => {
+                            let (named, ready) = self.seen.named_and_ready(n, kind);
+                            count_view(if named { Sight::Repeat } else { Sight::First });
+                            (Some(n), named, if named { ready } else { None })
+                        }
+                        None => {
+                            count_view(Sight::First);
+                            (None, false, None)
+                        }
                     }
                 };
                 let ready = match existing_ready {
@@ -17580,6 +17572,7 @@ impl State {
                         }
                         let steady_to_store = if why == 0 { res } else { None };
                         if let Some(n) = n {
+                            let texture = taken.is_texture();
                             if !was_named {
                                 self.seen.mark_named_and_ready(n, texture, steady_to_store);
                             } else if let Some(steady) = steady_to_store {
@@ -22245,11 +22238,8 @@ fn readable_staged(
             assert!(std::mem::align_of::<crate::shadow::Shadow>() >= 8);
             assert!(std::mem::align_of::<crate::resource::HostTexture>() >= 8);
         }
-        match taken.resolve() {
-            crate::descriptor::stage::StagedResolved::Buffer {
-                view: _,
-                answer: ((shadow, address, len), _stamp, _range),
-            } => {
+        match taken.resolve_fast(kind == ResourceType::Srv) {
+            crate::descriptor::stage::StagedFast::Buffer { shadow, address, len } => {
                 if kind != ResourceType::Uav {
                     let list_id = list.id();
                     let ptr = std::sync::Arc::as_ptr(shadow) as usize;
@@ -22266,44 +22256,29 @@ fn readable_staged(
                 shadow.used_again();
                 readable_buffer(list, kind, shadow, address, len, stores, fed_held_list)
             }
-            crate::descriptor::stage::StagedResolved::Texture { view: tview, texture: Some(kept) } => {
-                let placed_is_some = kept.placed.is_some();
-                let resolved_view = kept.placed.as_ref().unwrap_or(tview);
-                if kind == ResourceType::Srv
-                    && !kept.side.alias
-                    && !kept.side.cast
-                    && let Some(copy) = kept.side.copy.as_ref()
-                    && matches!(resolved_view, View::Shader(..))
-                {
-                    let list_id = list.id();
-                    let tex_writes = list.texture_writes();
-                    let ptr = std::sync::Arc::as_ptr(copy) as usize;
-                    if readable_cache.lookup_texture(list_id, tex_writes, ptr) {
-                        list.note_gpu_commands(|| true);
-                        return Some(Steady::Texture);
-                    }
-                    let res = readable_texture_side(
-                        list,
-                        kind,
-                        resolved_view,
-                        false,
-                        Some(copy),
-                        kept.side.twin.as_ref(),
-                        false,
-                        placed_is_some,
-                        true,
-                        cast_dirty,
-                        cast_use,
-                    );
-                    const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
-                    if matches!(res, Some(Steady::Texture))
-                        && copy.rest().is_none()
-                        && (copy.flags() & RT_DS_UAV) == 0
-                    {
+            crate::descriptor::stage::StagedFast::ShaderTexture { resource, copy, placed } => {
+                let list_id = list.id();
+                let tex_writes = list.texture_writes();
+                let ptr = std::sync::Arc::as_ptr(copy) as usize;
+                if readable_cache.lookup_texture(list_id, tex_writes, ptr) {
+                    list.note_gpu_commands(|| true);
+                    return Some(Steady::Texture);
+                }
+                const SHADER_READ: u32 = 0x40 | 0x80;
+                const RT_DS_UAV: u32 = 0x1 | 0x2 | 0x8;
+                list.uses(resource as This, copy, SHADER_READ);
+                let no_write_or_rest = (copy.flags() & RT_DS_UAV) == 0 && copy.rest().is_none();
+                if !placed || no_write_or_rest {
+                    if no_write_or_rest {
                         readable_cache.insert_texture(list_id, tex_writes, ptr);
                     }
-                    return res;
+                    return Some(Steady::Texture);
                 }
+                None
+            }
+            crate::descriptor::stage::StagedFast::Texture { view: tview, texture: Some(kept) } => {
+                let placed_is_some = kept.placed.is_some();
+                let resolved_view = kept.placed.as_ref().unwrap_or(tview);
                 readable_texture_side(
                     list,
                     kind,
@@ -22318,8 +22293,8 @@ fn readable_staged(
                     cast_use,
                 )
             }
-            crate::descriptor::stage::StagedResolved::Texture { view: uview, texture: None }
-            | crate::descriptor::stage::StagedResolved::Other { view: uview } => {
+            crate::descriptor::stage::StagedFast::Texture { view: uview, texture: None }
+            | crate::descriptor::stage::StagedFast::Other { view: uview } => {
                 readable_unstaged(list, kind, uview, stores, cast_dirty, cast_use, fed_held_list)
             }
         }

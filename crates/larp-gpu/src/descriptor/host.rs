@@ -7876,25 +7876,28 @@ fn placed_texture_with(view: &View, making: bool) -> Option<View> {
 ///   host view is made of it, and is kept until the title releases the
 ///   texture, which ends the views of it (`super::stage::forgot`; the
 ///   textures made for placed views are kept for the run).
+#[repr(C)]
 pub(crate) struct TextureUse {
+    /// The host side of the view (as placed). Placed first so `Kept::texture`
+    /// keeps `TextureSide` (`copy`/`twin`/`cast`/`alias`) inside CL1 (`64..128 B`).
+    pub(crate) side: TextureSide,
     /// A view the title placed, as a view of the texture made for its
     /// memory or cast over it ([`placed_texture`]); none for any other view.
     pub(crate) placed: Option<View>,
-    /// The host side of the view (as placed).
-    pub(crate) side: TextureSide,
 }
 
 /// A texture view's host side, as a use asks for it ([`TextureUse`]).
+#[repr(C)]
 #[derive(Default)]
 pub(crate) struct TextureSide {
-    /// A view the title placed in another format that is a view of the
-    /// texture the host writes there (`crate::formatviews`).
-    pub(crate) cast: bool,
     /// The texture's host copy.
     pub(crate) copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// Of an unordered view of a depth texture: its colour twin, which the
     /// writes go to (`crate::resource::Twin`).
     pub(crate) twin: Option<std::sync::Arc<crate::resource::Twin>>,
+    /// A view the title placed in another format that is a view of the
+    /// texture the host writes there (`crate::formatviews`).
+    pub(crate) cast: bool,
     /// The staged descriptor outlives individual writers at this address
     /// (`W9C-6` / `50-larp-nerr d0a1346`): resolve and pin the current alias
     /// dynamically via `crate::resource::alias_of(this)` while recording.
