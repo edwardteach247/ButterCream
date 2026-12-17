@@ -29,7 +29,6 @@
 //!   colors remain zeroed.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -39,6 +38,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
 use windows::core::Interface;
 
+use crate::host::FastMap;
 use crate::resource::HostTexture;
 
 /// Backing span `(space, start, end)` for parallel clear batching, or `None`
@@ -290,16 +290,17 @@ fn built_in() -> &'static [Row] {
     ROWS.get_or_init(|| rows_from(include_str!("discard_classes.txt")))
 }
 
-type Resolved = HashMap<Class, (u32, bool)>;
+type Resolved = FastMap<Class, (u32, bool)>;
 
 /// Resolves `rows` at `(render, output)`. Any `need = true` row wins over a
 /// `need = false` row colliding on the same `Class`, regardless of row order.
 /// Unknown sizes (any side 0) yield an empty map.
 fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> Resolved {
-    let mut out: Resolved = HashMap::new();
+    let mut out: Resolved = FastMap::default();
     if render.0 == 0 || render.1 == 0 || output.0 == 0 || output.1 == 0 {
         return out;
     }
+    out.reserve(rows.len());
     for row in rows {
         if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
             continue;
@@ -387,6 +388,7 @@ impl DiscardPoison {
 
 /// Decides the discard action for a texture matching table row `at` (`None` = unlisted).
 /// Default (`whitelist = false, poison = None`) always returns [`Act::Zero`].
+#[inline(always)]
 pub(crate) fn decide(whitelist: bool, at: Option<(u32, bool)>, poison: &DiscardPoison, non_zero_clear: bool) -> Act {
     let listed_skip = at.is_some_and(|(_, need)| !need);
     let skipped = whitelist && listed_skip && !non_zero_clear;
@@ -467,6 +469,7 @@ pub(crate) fn active() -> bool {
     }
 }
 
+#[inline(always)]
 fn config() -> &'static Config {
     CONFIG.get().unwrap_or_else(init_config)
 }
@@ -522,8 +525,12 @@ impl Extents {
         (r, (((d >> 16) & 0xffff) as u32, (d & 0xffff) as u32))
     }
 
+    #[cfg(test)]
     fn resolved(&self) -> Arc<Resolved> {
-        let key = self.sizes.load(Ordering::Relaxed);
+        self.resolved_for(self.sizes.load(Ordering::Relaxed))
+    }
+
+    fn resolved_for(&self, key: u64) -> Arc<Resolved> {
         let mut held = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, map)) = held.as_ref()
             && *at == key
@@ -584,20 +591,133 @@ fn current_sizes() -> ((u32, u32), (u32, u32)) {
     ((0, 0), output)
 }
 
-fn resolved_cached(key: u64) -> Arc<Resolved> {
-    thread_local! {
-        static CACHE: RefCell<Option<(u64, Arc<Resolved>)>> = const { RefCell::new(None) };
+/// Per-thread cache holding the resolved class table for the current frame
+/// epoch plus local classification counters (`[zero, poison, skip, unlisted]`)
+/// flushed on frame rollover / thread exit so the hot path performs zero `Arc`
+/// refcount RMWs, zero `current_sizes()` / `GetClientRect` calls, and zero
+/// shared-cache-line `AtomicU64::fetch_add`s per barrier.
+struct TlsCache {
+    frame: u64,
+    key: u64,
+    resolved: Option<Arc<Resolved>>,
+    counts: [u64; 4],
+}
+
+impl TlsCache {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, key: 0, resolved: None, counts: [0; 4] }
     }
-    CACHE.with(|cell| {
-        if let Some((at, map)) = cell.borrow().as_ref()
-            && *at == key
-        {
-            return map.clone();
+
+    #[cold]
+    #[inline(never)]
+    fn refresh(&mut self, frame: u64, extents: &Extents, fetch_sizes: impl FnOnce() -> ((u32, u32), (u32, u32))) {
+        let (render, output) = fetch_sizes();
+        let key = extents.publish(render, output);
+        self.frame = frame;
+        if self.key != key || (key != 0 && self.resolved.is_none()) {
+            self.key = key;
+            self.resolved = (key != 0).then(|| extents.resolved_for(key));
         }
-        let map = TITLE.resolved();
-        *cell.borrow_mut() = Some((key, map.clone()));
-        map
-    })
+    }
+
+    #[inline(always)]
+    fn record_local(&mut self, act: Act, unlisted: bool) {
+        let idx = match act {
+            Act::Zero => 0,
+            Act::Poison => 1,
+            Act::Skip => 2,
+        };
+        self.counts[idx] += 1;
+        if unlisted {
+            self.counts[3] += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn classify_cached(
+        &mut self,
+        class: &Class,
+        whitelist: bool,
+        poison: &DiscardPoison,
+        non_zero_clear: bool,
+    ) -> (u64, Option<(u32, bool)>, Act) {
+        let row = self.resolved.as_ref().and_then(|map| map.get(class).copied());
+        let act = decide(whitelist, row, poison, non_zero_clear);
+        self.record_local(act, row.is_none());
+        (self.key, row, act)
+    }
+
+    #[cfg(test)]
+    fn lookup_and_decide(
+        &mut self,
+        frame: u64,
+        extents: &Extents,
+        fetch_sizes: impl FnOnce() -> ((u32, u32), (u32, u32)),
+        class: &Class,
+        whitelist: bool,
+        poison: &DiscardPoison,
+        non_zero_clear: bool,
+    ) -> (u64, Option<(u32, bool)>, Act) {
+        if frame == 0 || self.frame != frame {
+            self.refresh(frame, extents, fetch_sizes);
+        }
+        self.classify_cached(class, whitelist, poison, non_zero_clear)
+    }
+
+    #[cfg(test)]
+    fn take_counts(&mut self) -> [u64; 4] {
+        std::mem::take(&mut self.counts)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flush_global_counts(counts: &mut [u64; 4]) {
+    let [z, p, s, u] = std::mem::take(counts);
+    if z != 0 {
+        CNT_ZERO.fetch_add(z, Ordering::Relaxed);
+    }
+    if p != 0 {
+        CNT_POISON.fetch_add(p, Ordering::Relaxed);
+    }
+    if s != 0 {
+        CNT_SKIP.fetch_add(s, Ordering::Relaxed);
+    }
+    if u != 0 {
+        CNT_UNLISTED.fetch_add(u, Ordering::Relaxed);
+    }
+}
+
+struct GlobalTlsCache(TlsCache);
+
+impl Drop for GlobalTlsCache {
+    fn drop(&mut self) {
+        flush_global_counts(&mut self.0.counts);
+    }
+}
+
+#[inline(always)]
+fn class_from_meta(
+    format: u32,
+    dimension: i32,
+    width: u32,
+    height: u32,
+    depth_or_array: u16,
+    mips: u32,
+    layout_after: u32,
+) -> Class {
+    let (depth, layers) = if dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 {
+        (u32::from(depth_or_array).max(1), 1)
+    } else {
+        (1, u32::from(depth_or_array).max(1))
+    };
+    Class {
+        format,
+        extent: (width, height.max(1), depth),
+        mips: mips.max(1),
+        layers,
+        layout_after,
+    }
 }
 
 /// Estimated bytes of one mip level with `block`x`block` blocks of `element` bytes each.
@@ -635,7 +755,7 @@ struct Tally {
     last_summary: Instant,
     last_classes: Instant,
     dirty: bool,
-    keys: HashMap<Key, (u64, u64)>,
+    keys: FastMap<Key, (u64, u64)>,
 }
 
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
@@ -664,11 +784,56 @@ extern "C" fn flush_at_exit() {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn record_classify(
+    class: Class,
+    samples: u32,
+    sub: [u32; 6],
+    key: u64,
+    row: Option<(u32, bool)>,
+    act: Act,
+    by_copy: bool,
+) {
+    ATEXIT_REG.call_once(|| {
+        // SAFETY: `flush_at_exit` is a plain C-ABI function that uses only `try_lock`.
+        unsafe { atexit(flush_at_exit) };
+    });
+    let now_frame = crate::frame::current();
+    let bytes = texel_bytes(class, samples, sub);
+    let mut guard = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|t| t.sizes != key) {
+        if let Some(prev) = guard.as_mut()
+            && prev.dirty
+        {
+            prev.dirty = false;
+            write(prev, now_frame.max(prev.last), true, "resize");
+        }
+        *guard = None;
+    }
+    let t = guard.get_or_insert_with(|| {
+        let now = Instant::now();
+        Tally {
+            sizes: key,
+            since: now_frame,
+            last: now_frame,
+            last_summary: now,
+            last_classes: now,
+            dirty: false,
+            keys: FastMap::default(),
+        }
+    });
+    t.last = now_frame;
+    t.dirty = true;
+    let entry = t.keys.entry(Key { class, act, row, by_copy }).or_default();
+    entry.0 += 1;
+    entry.1 = entry.1.saturating_add(bytes);
+}
+
 /// Classifies one aliased/discarded texture clear or zero-copy and records
 /// telemetry when `LARP_DISCARD_CLASSIFY=1` or `LARP_DISCARD_POISON` is active.
 /// Callers should gate on [`active`] so the default path pays 1 relaxed load.
-#[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn classify_and_record(
     host_tex: &HostTexture,
     sub: [u32; 6],
@@ -676,71 +841,27 @@ pub(crate) fn classify_and_record(
     non_zero_clear: bool,
     by_copy: bool,
 ) -> Act {
-    let cfg = config();
-    // SAFETY: plain cached descriptor query on a live `ID3D12Resource`.
-    let desc = unsafe { host_tex.texture.GetDesc() };
-    let (depth, layers) = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        (u32::from(desc.DepthOrArraySize).max(1), 1)
-    } else {
-        (1, u32::from(desc.DepthOrArraySize).max(1))
-    };
-    let class = Class {
-        format: desc.Format.0 as u32,
-        extent: (desc.Width.min(u64::from(u32::MAX)) as u32, desc.Height.max(1), depth),
-        mips: u32::from(desc.MipLevels).max(1),
-        layers,
-        layout_after,
-    };
-    let (render, output) = current_sizes();
-    let key = TITLE.publish(render, output);
-    let row = if key != 0 {
-        resolved_cached(key).get(&class).copied()
-    } else {
-        None
-    };
-    let act = decide(cfg.whitelist, row, &cfg.poison, non_zero_clear);
-    match act {
-        Act::Zero => CNT_ZERO.fetch_add(1, Ordering::Relaxed),
-        Act::Poison => CNT_POISON.fetch_add(1, Ordering::Relaxed),
-        Act::Skip => CNT_SKIP.fetch_add(1, Ordering::Relaxed),
-    };
-    if row.is_none() {
-        CNT_UNLISTED.fetch_add(1, Ordering::Relaxed);
+    if !active() {
+        return Act::Zero;
     }
-    if cfg.classify {
-        ATEXIT_REG.call_once(|| {
-            // SAFETY: `flush_at_exit` is a plain C-ABI function that uses only `try_lock`.
-            unsafe { atexit(flush_at_exit) };
-        });
-        let now_frame = crate::frame::current();
-        let bytes = texel_bytes(class, desc.SampleDesc.Count.max(1), sub);
-        let mut guard = TALLY.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|t| t.sizes != key) {
-            if let Some(prev) = guard.as_mut()
-                && prev.dirty
-            {
-                prev.dirty = false;
-                write(prev, now_frame.max(prev.last), true, "resize");
-            }
-            *guard = None;
+    let cfg = config();
+    let (_, format, dimension, samples, mips, _) = host_tex.desc_meta();
+    let (width, height, depth_or_array) = host_tex.desc_extent();
+    let class = class_from_meta(format as u32, dimension, width, height, depth_or_array, mips, layout_after);
+    let frame = crate::frame::current();
+    thread_local! {
+        static CACHE: RefCell<GlobalTlsCache> = const { RefCell::new(GlobalTlsCache(TlsCache::new())) };
+    }
+    let (key, row, act) = CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if frame == 0 || cache.0.frame != frame {
+            flush_global_counts(&mut cache.0.counts);
+            cache.0.refresh(frame, &TITLE, current_sizes);
         }
-        let t = guard.get_or_insert_with(|| {
-            let now = Instant::now();
-            Tally {
-                sizes: key,
-                since: now_frame,
-                last: now_frame,
-                last_summary: now,
-                last_classes: now,
-                dirty: false,
-                keys: HashMap::new(),
-            }
-        });
-        t.last = now_frame;
-        t.dirty = true;
-        let entry = t.keys.entry(Key { class, act, row, by_copy }).or_default();
-        entry.0 += 1;
-        entry.1 = entry.1.saturating_add(bytes);
+        cache.0.classify_cached(&class, cfg.whitelist, &cfg.poison, non_zero_clear)
+    });
+    if cfg.classify {
+        record_classify(class, samples.max(1), sub, key, row, act, by_copy);
     }
     act
 }
@@ -1063,5 +1184,61 @@ mod tests {
         ext.publish((4096, 1440), QUALITY.1);
         assert!(ext.resolved().is_empty());
         assert_eq!(unpack(pack(BALANCED.0, BALANCED.1)), BALANCED);
+    }
+
+    #[test]
+    fn discard_cached_meta_and_tls_cache_update_on_size_change() {
+        use std::cell::Cell;
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+        let c2d = class_from_meta(26, D3D12_RESOURCE_DIMENSION_TEXTURE2D.0, 2560, 1440, 6, 4, 0x3);
+        assert_eq!(c2d, Class { format: 26, extent: (2560, 1440, 1), mips: 4, layers: 6, layout_after: 0x3 });
+        let c3d = class_from_meta(26, D3D12_RESOURCE_DIMENSION_TEXTURE3D.0, 128, 0, 16, 0, 0x5);
+        assert_eq!(c3d, Class { format: 26, extent: (128, 1, 16), mips: 1, layers: 1, layout_after: 0x5 });
+
+        let ext = Extents::new();
+        let mut cache = TlsCache::new();
+        let fetches = Cell::new(0u32);
+        let size = Cell::new(QUALITY);
+        let fetch = || {
+            fetches.set(fetches.get() + 1);
+            size.get()
+        };
+
+        let q_cls = class(26, QUALITY.0, 1, 0x3);
+        let q_rad = radiance(QUALITY.0);
+        let b_cls = class(26, BALANCED.0, 1, 0x3);
+
+        // Frame 1: resolves QUALITY once and reuses it across subsequent barriers in the same frame.
+        let (_, r1, a1) = cache.lookup_and_decide(1, &ext, fetch, &q_cls, true, &DiscardPoison::None, false);
+        assert_eq!((r1, a1), (Some((2, false)), Act::Skip));
+        let ptr_q = Arc::as_ptr(cache.resolved.as_ref().unwrap());
+        let (_, r2, a2) = cache.lookup_and_decide(1, &ext, fetch, &q_rad, true, &DiscardPoison::None, false);
+        assert_eq!((r2, a2), (Some((13, true)), Act::Zero));
+        assert_eq!(fetches.get(), 1, "same frame must not re-query sizes");
+
+        // Frame 2 with unchanged sizes: re-queries sizes once, retains identical Arc<Resolved> without re-resolving.
+        let (_, r3, a3) = cache.lookup_and_decide(2, &ext, fetch, &b_cls, true, &DiscardPoison::None, false);
+        assert_eq!((r3, a3), (None, Act::Zero));
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(Arc::as_ptr(cache.resolved.as_ref().unwrap()), ptr_q);
+
+        // Frame 3 with resized BALANCED extents: refreshes Resolved and updates classification cleanly.
+        size.set(BALANCED);
+        let (_, r4, a4) = cache.lookup_and_decide(3, &ext, fetch, &b_cls, true, &DiscardPoison::None, false);
+        assert_eq!((r4, a4), (Some((2, false)), Act::Skip));
+        assert_ne!(Arc::as_ptr(cache.resolved.as_ref().unwrap()), ptr_q);
+        let (_, r5, a5) = cache.lookup_and_decide(3, &ext, fetch, &q_cls, true, &DiscardPoison::None, false);
+        assert_eq!((r5, a5), (None, Act::Zero));
+
+        // Frame 4 with unknown (0, 0) render size: drops resolved table and returns conservative Act::Zero.
+        size.set(((0, 0), QUALITY.1));
+        let (_, r6, a6) = cache.lookup_and_decide(4, &ext, fetch, &b_cls, true, &DiscardPoison::None, false);
+        assert_eq!((r6, a6), (None, Act::Zero));
+        assert!(cache.resolved.is_none());
+
+        // Local counts: 4 Zero (r2, r3, r5, r6), 0 Poison, 2 Skip (r1, r4), 3 unlisted (r3, r5, r6).
+        assert_eq!(cache.take_counts(), [4, 0, 2, 3]);
+        assert_eq!(cache.take_counts(), [0, 0, 0, 0]);
     }
 }
