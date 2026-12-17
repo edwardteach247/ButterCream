@@ -372,7 +372,16 @@ fn run(every: u64) {
             continue;
         }
         let t_find = Instant::now();
-        let found: Vec<(usize, usize)> = find_full().into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
+        let raw_found = if is_retrim {
+            find_full()
+        } else if let Some(cached) = cached_find()
+            && (!is_early || !cached.is_empty())
+        {
+            cached
+        } else {
+            find_full()
+        };
+        let found: Vec<(usize, usize)> = raw_found.into_iter().filter(|&(_, len)| len >= MIN_VIEW_BYTES).collect();
         let find_ms = t_find.elapsed().as_millis();
         if !needs_probe(&found) {
             WARM_MAPPED.store(true, Ordering::Relaxed);
@@ -572,6 +581,59 @@ pub(crate) fn trim_now(budget: Duration, include_done: bool) -> u64 {
     before.saturating_sub(after)
 }
 
+/// `WIN32_MEMORY_REGION_INFORMATION::Flags` bit positions (`memoryapi.h`).
+const REGION_MAPPED_DATA_FILE: u32 = 1 << 1;
+const REGION_MAPPED_PAGE_FILE: u32 = 1 << 3;
+const REGION_MAPPED_PHYSICAL: u32 = 1 << 4;
+const REGION_DIRECT_MAPPED: u32 = 1 << 5;
+/// File-backed section views that can name an NVIDIA `DXCache\*.nvph` file.
+const REGION_DATA_FILE_MASK: u32 = REGION_MAPPED_DATA_FILE | REGION_DIRECT_MAPPED;
+/// Any `MEM_MAPPED`-class view (including pagefile-backed views used by tests).
+const REGION_ANY_MAPPED_MASK: u32 =
+    REGION_MAPPED_DATA_FILE | REGION_MAPPED_PAGE_FILE | REGION_MAPPED_PHYSICAL | REGION_DIRECT_MAPPED;
+
+/// O(1) VAD-only allocation query via `QueryVirtualMemoryInformation`
+/// (`MemoryRegionInfo`): returns the full allocation (`AllocationBase`,
+/// `RegionSize`, `Flags`) regardless of differing per-page protections or
+/// commitment states, without triggering `ntoskrnl!MiQueryAddressState` /
+/// `MiGetPageProtection` PTE walks on untracked D3D12/NVIDIA AWE or rotated
+/// VADs. Returns `None` on `MEM_FREE` holes, past end-of-VAS, or if unsupported.
+fn query_region(at: usize) -> Option<windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{
+        MemoryRegionInfo, QueryVirtualMemoryInformation, WIN32_MEMORY_REGION_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut region = WIN32_MEMORY_REGION_INFORMATION::default();
+    // SAFETY: queries our own process into a matching, fully sized output struct.
+    let ok = unsafe {
+        QueryVirtualMemoryInformation(
+            GetCurrentProcess(),
+            at as *const _,
+            MemoryRegionInfo,
+            (&raw mut region).cast(),
+            size_of::<WIN32_MEMORY_REGION_INFORMATION>(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(region)
+}
+
+#[inline]
+fn region_flags(r: &windows_sys::Win32::System::Memory::WIN32_MEMORY_REGION_INFORMATION) -> u32 {
+    // SAFETY: `Flags` is the integer view of the `WIN32_MEMORY_REGION_INFORMATION` bitfield union.
+    unsafe { r.Anonymous.Flags }
+}
+
+#[inline]
+fn is_data_file_region(flags: u32) -> bool {
+    (flags & REGION_DATA_FILE_MASK) != 0
+}
+
+#[inline]
+fn is_mapped_region(flags: u32) -> bool {
+    (flags & REGION_ANY_MAPPED_MASK) != 0
+}
+
 fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     // SAFETY: plain data filled in by the query.
@@ -611,6 +673,13 @@ fn skip_allocation_next(
     deadline: Option<Instant>,
 ) -> (usize, Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>, bool) {
     const PAGE: usize = 4096;
+    if let Some(r) = query_region(from)
+        && r.AllocationBase as usize == alloc_base
+        && let Some(end) = (r.AllocationBase as usize).checked_add(r.RegionSize)
+        && end >= from
+    {
+        return (end, None, false);
+    }
     let Some(first) = prefetched.or_else(|| query(from)) else {
         return (from, None, false);
     };
@@ -702,19 +771,29 @@ fn mapped_is_driver_cache(base: usize, name: &mut [u16; 1024]) -> bool {
 /// Returns `None` when the scan finishes, or `Some(resume_at)` if `deadline`
 /// expired mid-scan.
 ///
-/// Carries the next `MEMORY_BASIC_INFORMATION` forward across iterations to
-/// eliminate the 2x double-`VirtualQuery` per region, skips permanent title
-/// committed heaps & the pager arena in O(1), and only engages galloping
-/// binary search (`skip_allocation_next`) after 8 consecutive sub-regions of
-/// the same `AllocationBase` so normal allocations never trigger binary-search
-/// PTE walks inside `ntoskrnl!MiGetPageProtection`.
+/// Skips permanent title heaps & the pager arena in O(1), then prefers
+/// `QueryVirtualMemoryInformation(MemoryRegionInfo)` so every allocated VAD
+/// (including fragmented/AWE/WDDM/rotated GPU allocations not tracked in
+/// `ALL_RESERVED`) is jumped in a single O(1) VAD lookup with zero PTE walks.
+/// `VirtualQuery` is used only to step across `MEM_FREE` gaps (which have no
+/// VAD or PTEs) or as a fallback if a concurrent mapping raced `query_region`
+/// or the host lacks `QueryVirtualMemoryInformation`.
 fn find_stepped(
     start_at: usize,
     views: &mut Vec<(usize, usize)>,
     deadline: Option<Instant>,
 ) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION};
-    const MIN_CACHE_REGION: usize = MIN_VIEW_BYTES;
+    find_stepped_matching(start_at, MIN_VIEW_BYTES, views, deadline, mapped_is_driver_cache)
+}
+
+fn find_stepped_matching(
+    start_at: usize,
+    min_view_bytes: usize,
+    views: &mut Vec<(usize, usize)>,
+    deadline: Option<Instant>,
+    mut matches: impl FnMut(usize, &mut [u16; 1024]) -> bool,
+) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_MAPPED, MEMORY_BASIC_INFORMATION};
     const FRAGMENTED_STREAK_TRIGGER: u32 = 8;
     let mut at = start_at;
     let mut cur: Option<MEMORY_BASIC_INFORMATION> = None;
@@ -738,6 +817,31 @@ fn find_stepped(
         {
             return Some(at);
         }
+        if cur.is_none()
+            && let Some(r) = query_region(at)
+        {
+            let base = r.AllocationBase as usize;
+            if base != 0
+                && let Some(end) = base.checked_add(r.RegionSize)
+                && end > at
+            {
+                if is_data_file_region(region_flags(&r))
+                    && r.RegionSize >= min_view_bytes
+                    && !views.iter().any(|&(b, _)| b == base)
+                    && matches(base, &mut name)
+                {
+                    views.push((base, r.RegionSize));
+                }
+                prev_alloc = 0;
+                same_alloc_streak = 0;
+                steps = steps.wrapping_add(1);
+                if deadline.is_none() && steps.is_multiple_of(128) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                at = end;
+                continue;
+            }
+        }
         let Some(m) = cur.take().or_else(|| query(at)) else {
             break;
         };
@@ -745,11 +849,14 @@ fn find_stepped(
         let region_end = base.checked_add(m.RegionSize);
         let alloc = m.AllocationBase as usize;
         let mut next = region_end;
-        if m.Type == MEM_MAPPED && alloc == base {
+        if m.State == MEM_FREE {
+            prev_alloc = 0;
+            same_alloc_streak = 0;
+        } else if m.Type == MEM_MAPPED && alloc == base {
             prev_alloc = alloc;
             same_alloc_streak = 1;
-            if m.RegionSize >= MIN_CACHE_REGION {
-                if mapped_is_driver_cache(base, &mut name) {
+            if m.RegionSize >= min_view_bytes {
+                if !views.iter().any(|&(b, _)| b == base) && matches(base, &mut name) {
                     let (end, after, timed_out) = match region_end {
                         Some(re) => skip_allocation_next(base, re, None, deadline),
                         None => (base, None, false),
@@ -776,7 +883,10 @@ fn find_stepped(
                             return Some(base);
                         }
                         let len = end.saturating_sub(base);
-                        if len >= MIN_CACHE_REGION && mapped_is_driver_cache(base, &mut name) {
+                        if len >= min_view_bytes
+                            && !views.iter().any(|&(b, _)| b == base)
+                            && matches(base, &mut name)
+                        {
                             views.push((base, len));
                         }
                         if end > base {
@@ -837,6 +947,23 @@ fn still_view(base: usize, at: usize) -> bool {
     query(at).is_some_and(|m| m.Type == MEM_MAPPED && m.AllocationBase as usize == base)
 }
 
+/// Whether `[at, at + len)` still lies inside a mapped view rooted at `base`.
+/// Uses a single O(1) `QueryVirtualMemoryInformation` call instead of two
+/// `VirtualQuery` PTE walks per 4 MiB chunk, falling back to `still_view` only
+/// when `query_region` returns `None` (unmapped hole or unsupported host).
+fn still_view_range(base: usize, at: usize, len: usize) -> bool {
+    if let Some(end) = at.checked_add(len)
+        && let Some(r) = query_region(at)
+    {
+        let r_base = r.AllocationBase as usize;
+        return r_base == base
+            && at >= r_base
+            && r_base.checked_add(r.RegionSize).is_some_and(|r_end| end <= r_end)
+            && is_mapped_region(region_flags(&r));
+    }
+    still_view(base, at) && still_view(base, at.saturating_add(len.saturating_sub(1)))
+}
+
 /// Takes `[base + offset, base + len)` out of the working set, [`PIECE`] bytes
 /// at a time with `pause` between, stopping early if the view was unmapped or
 /// `deadline` is reached. Returns the updated offset (`>= len` when complete).
@@ -851,7 +978,7 @@ fn take_out_budgeted(
     while offset < len {
         let n = PIECE.min(len - offset);
         let at = base.saturating_add(offset);
-        if !still_view(base, at) || !still_view(base, at + n - 1) {
+        if !still_view_range(base, at, n) {
             return len;
         }
         // SAFETY: a view of the process's own, verified just above; on memory
@@ -1038,5 +1165,92 @@ mod tests {
         assert!(needs_probe(&[small, (0x2000, (1 << 30) - 4096)]));
         assert!(!needs_probe(&[small, (0x2000, 1 << 30)]));
         assert!(!needs_probe(&[(0x2000, (1 << 30) + 4096)]));
+    }
+
+    #[test]
+    fn find_stepped_uses_region_info_for_split_data_file_and_skips_private() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile,
+            VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+
+        const FILE_LEN: usize = 2 << 20;
+        const PRIV_LEN: usize = 4 << 20;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("larp-dc-test-{}-{unique}.tmp", std::process::id()));
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        std::fs::write(&path, vec![0x5au8; FILE_LEN]).unwrap();
+
+        // SAFETY: temporary file, mapping, and private allocation created and freed in this test.
+        unsafe {
+            let file = CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(file, INVALID_HANDLE_VALUE);
+            let section = CreateFileMappingW(file, std::ptr::null(), PAGE_READWRITE, 0, FILE_LEN as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let view = MapViewOfFile(section, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, FILE_LEN).Value as usize;
+            assert_ne!(view, 0);
+            let mut old = 0u32;
+            // Split the first page's protection so `VirtualQuery` would see 2 regions,
+            // while `QueryVirtualMemoryInformation` must still report one 2 MiB region.
+            assert_ne!(VirtualProtect(view as *const _, 4096, PAGE_READONLY, &mut old), 0);
+
+            // Fragmented private allocation must be skipped in one region jump and never matched.
+            let priv_base = VirtualAlloc(std::ptr::null(), PRIV_LEN, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(priv_base, 0);
+            for off in (0..PRIV_LEN).step_by(256 << 10) {
+                assert_ne!(VirtualProtect((priv_base + off) as *const _, 4096, PAGE_READONLY, &mut old), 0);
+            }
+            assert_eq!(skip_allocation(priv_base, priv_base), priv_base + PRIV_LEN);
+
+            // Pagefile-backed view must not be flagged as a data file, though `still_view_range` accepts it.
+            let anon = CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, FILE_LEN as u32, std::ptr::null());
+            assert!(!anon.is_null());
+            let anon_view = MapViewOfFile(anon, FILE_MAP_WRITE, 0, 0, FILE_LEN).Value as usize;
+            assert_ne!(anon_view, 0);
+
+            assert!(still_view_range(view, view, FILE_LEN));
+            assert!(!still_view_range(view, view, FILE_LEN + 4096));
+            assert!(!still_view_range(priv_base, priv_base, PRIV_LEN));
+            assert!(still_view_range(anon_view, anon_view, FILE_LEN));
+
+            let mut checked = Vec::new();
+            let mut found = Vec::new();
+            let stopped = find_stepped_matching(0, FILE_LEN, &mut found, None, |base, _| {
+                checked.push(base);
+                base == view || base == priv_base || base == anon_view
+            });
+            assert_eq!(stopped, None);
+            assert!(checked.contains(&view));
+            assert!(!checked.contains(&priv_base));
+            assert!(!checked.contains(&anon_view));
+            assert_eq!(found, vec![(view, FILE_LEN)]);
+
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: anon_view as *mut _ });
+            CloseHandle(anon);
+            assert!(!still_view_range(anon_view, anon_view, 4096));
+            VirtualFree(priv_base as *mut _, 0, MEM_RELEASE);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            CloseHandle(section);
+            CloseHandle(file);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
