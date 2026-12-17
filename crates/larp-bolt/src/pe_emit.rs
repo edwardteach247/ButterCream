@@ -51,13 +51,13 @@ impl BoltProvenance {
     }
 }
 
-/// Computes the virtual addresses of `.pdata2` (section-aligned) and `.text.hot`
-/// (`2 MiB`-aligned, placed LAST so it is adjacent to `V3-2.4`'s trailing stub slab).
-pub fn plan_new_section_vas(
+/// Checked counterpart of [`plan_new_section_vas`] that returns an error
+/// instead of panicking on `u32` RVA overflow.
+pub fn try_plan_new_section_vas(
     info: &ImageInfo,
     section_alignment: u32,
     pdata2_len: u32,
-) -> (u32, u32) {
+) -> Result<(u32, u32)> {
     let max_va_end = info
         .sections
         .iter()
@@ -66,11 +66,29 @@ pub fn plan_new_section_vas(
         .unwrap_or(info.size_of_image)
         .max(info.size_of_image);
     let align = section_alignment.max(0x1000);
-    let pdata2_va = max_va_end.next_multiple_of(align);
-    let after_pdata2 = pdata2_va.saturating_add(pdata2_len).next_multiple_of(align);
-    // Align `.text.hot` to 2 MiB so `MEM_LARGE_PAGES` maps it onto dedicated pure-RX huge pages!
-    let hot_va = after_pdata2.next_multiple_of(2 << 20);
-    (pdata2_va, hot_va)
+    let pdata2_va = max_va_end
+        .checked_next_multiple_of(align)
+        .ok_or_else(|| anyhow::anyhow!("overflow aligning .pdata2 VA past {max_va_end:#x}"))?;
+    let after_pdata2 = pdata2_va
+        .checked_add(pdata2_len)
+        .and_then(|v| v.checked_next_multiple_of(align))
+        .ok_or_else(|| anyhow::anyhow!("overflow placing .pdata2 ({pdata2_len:#x} bytes)"))?;
+    // Align `.texthot` to 2 MiB so `MEM_LARGE_PAGES` maps it onto dedicated pure-RX huge pages!
+    let hot_va = after_pdata2
+        .checked_next_multiple_of(2 << 20)
+        .ok_or_else(|| anyhow::anyhow!("overflow aligning .texthot VA to 2 MiB"))?;
+    Ok((pdata2_va, hot_va))
+}
+
+/// Computes the virtual addresses of `.pdata2` (section-aligned) and `.text.hot`
+/// (`2 MiB`-aligned, placed LAST so it is adjacent to `V3-2.4`'s trailing stub slab).
+pub fn plan_new_section_vas(
+    info: &ImageInfo,
+    section_alignment: u32,
+    pdata2_len: u32,
+) -> (u32, u32) {
+    try_plan_new_section_vas(info, section_alignment, pdata2_len)
+        .expect("PE virtual address range overflow planning .pdata2/.texthot")
 }
 
 /// Appends `.pdata2` (read-only merged `RUNTIME_FUNCTION` table) and `.text.hot`
@@ -95,6 +113,16 @@ pub fn emit_bolt_pe(
     let section_align = layout::read_u32(&pe, opt + 32).unwrap_or(0x1000).max(0x1000);
     let file_align = layout::read_u32(&pe, opt + 36).unwrap_or(0x200).max(0x200);
     let size_of_headers = layout::read_u32(&pe, opt + 60).unwrap_or(0x1000) as usize;
+
+    let pdata2_len_u32 = u32::try_from(pdata2_bytes.len())
+        .map_err(|_| anyhow::anyhow!(".pdata2 exceeds 4 GiB"))?;
+    let hot_len_u32 = u32::try_from(hot_bytes.len())
+        .map_err(|_| anyhow::anyhow!(".texthot exceeds 4 GiB"))?;
+    if (hot_va & ((2 << 20) - 1)) != 0 || pdata2_va.saturating_add(pdata2_len_u32) > hot_va {
+        bail!(
+            "invalid section placement (.pdata2={pdata2_va:#x}+{pdata2_len_u32:#x}, .texthot={hot_va:#x})"
+        );
+    }
 
     let sec_table_end = opt + size_of_opt + usize::from(num_sections) * 40;
     if sec_table_end + 80 > size_of_headers {
@@ -147,8 +175,9 @@ pub fn emit_bolt_pe(
     pe[fh + 2..fh + 4].copy_from_slice(&new_num_sections.to_le_bytes());
 
     let new_size_of_image = hot_va
-        .saturating_add(hot_bytes.len() as u32)
-        .next_multiple_of(section_align);
+        .checked_add(hot_len_u32)
+        .and_then(|v| v.checked_next_multiple_of(section_align))
+        .ok_or_else(|| anyhow::anyhow!("SizeOfImage overflow after appending .texthot"))?;
     pe[opt + 56..opt + 60].copy_from_slice(&new_size_of_image.to_le_bytes());
     pe[opt + layout::OPT_CHECKSUM..opt + layout::OPT_CHECKSUM + 4].copy_from_slice(&0u32.to_le_bytes());
 
@@ -160,6 +189,112 @@ pub fn emit_bolt_pe(
     // Append provenance trailer at EOF (outside all PE sections).
     pe.extend_from_slice(&provenance.to_bytes());
     Ok(pe)
+}
+
+/// Verifies structural invariants of an emitted BOLT PE32+ image:
+/// - `larp-pe` header parsing and `BCBOLT01` provenance footer (plus optional source hash).
+/// - `.pdata2` and 2 MiB-aligned pure-RX `.texthot` section headers and contiguous VAs.
+/// - `EXCEPTION` directory anchored at `.pdata2`, strictly sorted and within `SizeOfImage`.
+/// Returns the verified non-zero `.pdata2` `RUNTIME_FUNCTION` entry count.
+pub fn verify_bolt_pe(pe: &[u8], expected_source_hash: Option<&[u8; 32]>) -> Result<usize> {
+    let info = ImageInfo::parse(pe)?;
+    let prov = BoltProvenance::from_pe_bytes(pe)
+        .ok_or_else(|| anyhow::anyhow!("missing BCBOLT01 provenance footer"))?;
+    if let Some(expected) = expected_source_hash
+        && &prov.source_hash != expected
+    {
+        bail!("BCBOLT01 source_hash mismatch");
+    }
+    let opt = layout::optional_header_offset(pe)
+        .ok_or_else(|| anyhow::anyhow!("missing PE optional header"))?;
+    let section_align = layout::read_u32(pe, opt + 32).unwrap_or(0x1000).max(0x1000);
+
+    let mut prev_rva_end = 0u32;
+    for s in &info.sections {
+        if s.rva < prev_rva_end {
+            bail!(
+                "section '{}' at {:#x} overlaps previous section end {prev_rva_end:#x}",
+                s.name,
+                s.rva
+            );
+        }
+        let span = s.virtual_size.max(s.file_size);
+        let end = s
+            .rva
+            .checked_add(span)
+            .ok_or_else(|| anyhow::anyhow!("section '{}' VA overflow", s.name))?;
+        if end > info.size_of_image {
+            bail!(
+                "section '{}' end {end:#x} exceeds SizeOfImage {:#x}",
+                s.name,
+                info.size_of_image
+            );
+        }
+        if s.file_size > 0
+            && (s.file_offset as usize).saturating_add(s.file_size as usize) > pe.len()
+        {
+            bail!("section '{}' raw bytes extend past EOF", s.name);
+        }
+        prev_rva_end = end.next_multiple_of(section_align);
+    }
+
+    let pdata2 = info
+        .sections
+        .iter()
+        .find(|s| s.name == ".pdata2")
+        .ok_or_else(|| anyhow::anyhow!("missing .pdata2 section"))?;
+    let hot = info
+        .sections
+        .iter()
+        .find(|s| s.name == ".texthot")
+        .ok_or_else(|| anyhow::anyhow!("missing .texthot section"))?;
+    if hot.rva != prov.hot_section_rva {
+        bail!(
+            ".texthot RVA {:#x} != provenance hot_section_rva {:#x}",
+            hot.rva,
+            prov.hot_section_rva
+        );
+    }
+    if (hot.rva & ((2 << 20) - 1)) != 0 {
+        bail!(".texthot RVA {:#x} is not 2 MiB-aligned", hot.rva);
+    }
+    if hot.characteristics != 0x6000_0020 {
+        bail!(
+            ".texthot characteristics {:#x} != 0x60000020 (RX)",
+            hot.characteristics
+        );
+    }
+    if hot.virtual_size != prov.hot_bytes {
+        bail!(
+            ".texthot VirtualSize {:#x} != provenance hot_bytes {:#x}",
+            hot.virtual_size,
+            prov.hot_bytes
+        );
+    }
+    let pdata2_end = pdata2
+        .rva
+        .saturating_add(pdata2.virtual_size.max(pdata2.file_size))
+        .next_multiple_of(section_align);
+    if pdata2_end != hot.rva {
+        bail!(
+            ".pdata2 end {pdata2_end:#x} is not virtually contiguous with .texthot {:#x}",
+            hot.rva
+        );
+    }
+
+    let exc_dir = layout::data_directory_offset(pe, layout::dir::EXCEPTION)
+        .ok_or_else(|| anyhow::anyhow!("missing EXCEPTION directory"))?;
+    let exc_rva = layout::read_u32(pe, exc_dir).unwrap_or(0);
+    let exc_size = layout::read_u32(pe, exc_dir + 4).unwrap_or(0);
+    if exc_rva != pdata2.rva || exc_size > pdata2.file_size || exc_size > pdata2.virtual_size {
+        bail!(
+            "EXCEPTION directory ({exc_rva:#x}+{exc_size:#x}) is not anchored inside .pdata2 ({:#x}, raw={:#x})",
+            pdata2.rva,
+            pdata2.file_size
+        );
+    }
+
+    crate::pdata::validate_pdata_entries(pe, &info)
 }
 
 #[inline]

@@ -1,12 +1,14 @@
-//! Offline profile-guided PE32+ BOLT binary layout optimizer (`V3-2.5`).
+//! Offline profile-guided PE32+ BOLT binary layout optimizer (`V3-2.5` / `V4-E2`).
 //!
-//! Consumes `Tour-Explosion` AMD uProf / ETW hot-address profiles, maps samples to
-//! `.pdata` `RUNTIME_FUNCTION`s, expands the hot working set along static direct
-//! call-graph edges (HFSort / C3 chain clustering), packs the ~2–6 MiB hot working
-//! set into a 2 MiB-aligned `.texthot` section with direct hot-to-hot call
-//! retargeting and 5-byte `E9 rel32` stubs at original RVAs (preserving 100% of
-//! vtables & indirect callers), emits a strictly sorted `.pdata2` unwind table, and
-//! appends a `BCBOLT01` provenance footer verified by `apps/larp/src/run.rs`.
+//! Consumes `Tour-Explosion` AMD uProf / ETW / PerfView hot-address and optional
+//! LBR/call-edge profiles (supporting canonical VAs, raw RVAs, and ASLR-rebased
+//! runtime VAs), maps samples to `.pdata` `RUNTIME_FUNCTION`s, orders candidates
+//! with HFSort / C3 call-chain clustering, packs up to `6 MiB` (default; clamped
+//! `1..=16 MiB` via `--hot-budget-mb`) into a 2 MiB-aligned pure-RX `.texthot`
+//! section, retargets direct `.text` callers and `.rdata` `DIR64` vtable/pointer
+//! slots (strictly skipping jump-table entries and pinned targets), emits a
+//! strictly sorted `.pdata2` unwind table, and appends a `BCBOLT01` provenance
+//! footer verified by `apps/larp/src/run.rs`.
 
 pub mod pdata;
 pub mod pe_emit;
@@ -22,11 +24,33 @@ use larp_pe::{ImageInfo, layout};
 
 pub use pe_emit::{BoltProvenance, FOOTER_MAGIC, FOOTER_SIZE};
 
+/// Minimum, default, and maximum `.texthot` packing budgets (in MiB and bytes).
+pub const MIN_HOT_BUDGET_MB: usize = 1;
+pub const DEFAULT_HOT_BUDGET_MB: usize = 6;
+pub const MAX_HOT_BUDGET_MB: usize = 16;
+pub const MIN_HOT_BUDGET_BYTES: usize = MIN_HOT_BUDGET_MB << 20;
+pub const DEFAULT_HOT_BUDGET_BYTES: usize = DEFAULT_HOT_BUDGET_MB << 20;
+pub const MAX_HOT_BUDGET_BYTES: usize = MAX_HOT_BUDGET_MB << 20;
+
+/// Maximum single HFSort/C3 cluster size (256 KiB — fits inside Zen 4 L2 cache).
+const C3_MAX_CLUSTER_BYTES: usize = 256 << 10;
+/// Maximum allowed execution-density degradation ratio when merging C3 clusters.
+const C3_MAX_DENSITY_RATIO: f64 = 8.0;
+/// Minimum share of a callee's incoming edge weight required to merge into its top caller.
+const C3_MIN_PRED_SHARE: f64 = 0.10;
+
+/// Clamps a requested `--hot-budget-mb` value to `1..=16 MiB` and then bounds it
+/// by `available_bytes` (available code / padding / `rel32` headroom).
+pub fn clamp_hot_budget_bytes(requested_mb: usize, available_bytes: usize) -> usize {
+    let mb_bytes = requested_mb.clamp(MIN_HOT_BUDGET_MB, MAX_HOT_BUDGET_MB) << 20;
+    mb_bytes.min(available_bytes)
+}
+
 /// Options controlling offline BOLT hot-code layout.
 #[derive(Debug, Clone)]
 pub struct BoltOptions<'a> {
-    /// Maximum packed `.texthot` size in bytes (default: 1536 KiB = fits inside 1 × 2 MiB huge page
-    /// AND within Zen 4's 512-entry 4 KiB L2 iTLB).
+    /// Maximum packed `.texthot` size in bytes (default: 6 MiB = `6 << 20`;
+    /// clamped internally to `MAX_HOT_BUDGET_BYTES` and available `rel32`/PE bounds).
     pub budget_bytes: usize,
     /// Optional ButterCreme repository root scanned to auto-pin every RVA touched by hooks.
     pub scan_src: Option<&'a Path>,
@@ -34,19 +58,24 @@ pub struct BoltOptions<'a> {
     pub extra_pinned: Vec<u32>,
     /// Maximum call-graph propagation hops from profiled seed functions (default: 1).
     pub callgraph_hops: usize,
-    /// Skip moving functions targeted by `.rdata`/`.data` `DIR64` relocations (vtables /
-    /// function pointers) so 0 indirect calls ever bounce through `E9` stubs in old `.text`.
+    /// Skip moving functions targeted by `.rdata`/`.data` `DIR64` relocations (default:
+    /// `false` so vtable functions can be packed and retargeted via `retarget_rdata_vtable`).
     pub skip_indirect_targets: bool,
+    /// Retarget `.rdata` `DIR64` vtable/function-pointer relocations pointing to
+    /// relocated hot functions (strictly skipping jump-table runs and pinned targets;
+    /// default: `true`).
+    pub retarget_rdata_vtable: bool,
 }
 
 impl Default for BoltOptions<'_> {
     fn default() -> Self {
         Self {
-            budget_bytes: 1536 << 10,
+            budget_bytes: DEFAULT_HOT_BUDGET_BYTES,
             scan_src: None,
             extra_pinned: Vec::new(),
             callgraph_hops: 1,
-            skip_indirect_targets: true,
+            skip_indirect_targets: false,
+            retarget_rdata_vtable: true,
         }
     }
 }
@@ -63,15 +92,189 @@ pub struct BoltReport {
     pub moved_funcs: usize,
     pub skipped_unsafe: usize,
     pub hot_bytes: usize,
+    pub effective_budget_bytes: usize,
     pub pdata2_va: u32,
     pub hot_section_va: u32,
     pub direct_hot_edges: usize,
+    pub profile_edges_used: usize,
     pub retargeted_text_callsites: usize,
+    pub retargeted_rdata_slots: usize,
+    pub skipped_jump_table_slots: usize,
+    pub verified_pdata_entries: usize,
 }
 
 /// Reads and validates the `BCBOLT01` provenance footer from a BOLT-optimized PE.
 pub fn read_provenance(pe: &[u8]) -> Option<BoltProvenance> {
     BoltProvenance::from_pe_bytes(pe)
+}
+
+/// Verifies structural and `.pdata2` invariants of an emitted BOLT PE32+ image.
+pub fn verify_pe(pe: &[u8], expected_source_hash: Option<&[u8; 32]>) -> Result<usize> {
+    pe_emit::verify_bolt_pe(pe, expected_source_hash)
+}
+
+/// Orders candidate functions `(func_idx, score, aligned_size)` within `budget_bytes`
+/// using HFSort / C3 (call-chain clustering) when `edges` (`(caller, callee) -> weight`)
+/// are present, falling back cleanly to heat-density (`score / size^0.75`) sort when
+/// no usable edge weights exist.
+pub fn hfsort_c3_order(
+    candidates: &[(usize, f64, usize)],
+    edges: &HashMap<(usize, usize), f64>,
+    budget_bytes: usize,
+) -> Vec<usize> {
+    if candidates.is_empty() || budget_bytes == 0 {
+        return Vec::new();
+    }
+
+    // Deduplicate candidates while keeping deterministic index ordering.
+    let mut nodes: Vec<(usize, f64, usize)> = Vec::with_capacity(candidates.len());
+    let mut idx_pos: HashMap<usize, usize> = HashMap::with_capacity(candidates.len());
+    for &(fidx, score, size) in candidates {
+        if let Some(&pos) = idx_pos.get(&fidx) {
+            nodes[pos].1 += score;
+        } else {
+            idx_pos.insert(fidx, nodes.len());
+            nodes.push((fidx, score, size));
+        }
+    }
+
+    // Collect incoming edges restricted to distinct candidate nodes.
+    let mut incoming: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nodes.len()];
+    let mut has_any_edge = false;
+    for (&(caller, callee), &w) in edges {
+        if caller == callee || !(w.is_finite() && w > 0.0) {
+            continue;
+        }
+        if let (Some(&cp), Some(&dp)) = (idx_pos.get(&caller), idx_pos.get(&callee)) {
+            incoming[dp].push((cp, w));
+            has_any_edge = true;
+        }
+    }
+
+    if !has_any_edge {
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by(|&a, &b| {
+            let da = nodes[a].1 / (nodes[a].2.max(64) as f64).powf(0.75);
+            let db = nodes[b].1 / (nodes[b].2.max(64) as f64).powf(0.75);
+            db.total_cmp(&da).then_with(|| nodes[a].0.cmp(&nodes[b].0))
+        });
+        let mut out = Vec::with_capacity(order.len());
+        let mut used = 0usize;
+        for pos in order {
+            let (fidx, _, sz) = nodes[pos];
+            if used.saturating_add(sz) <= budget_bytes {
+                used += sz;
+                out.push(fidx);
+            }
+        }
+        return out;
+    }
+
+    #[derive(Debug)]
+    struct Cluster {
+        members: Vec<usize>,
+        size: usize,
+        samples: f64,
+    }
+
+    let mut clusters: Vec<Option<Cluster>> = (0..nodes.len())
+        .map(|pos| {
+            Some(Cluster {
+                members: vec![pos],
+                size: nodes[pos].2,
+                samples: nodes[pos].1,
+            })
+        })
+        .collect();
+    let mut node_cluster: Vec<usize> = (0..nodes.len()).collect();
+
+    // Process hottest callees first, merging each into its dominant caller's cluster.
+    let mut visit_order: Vec<usize> = (0..nodes.len()).collect();
+    visit_order.sort_by(|&a, &b| {
+        nodes[b]
+            .1
+            .total_cmp(&nodes[a].1)
+            .then_with(|| nodes[a].0.cmp(&nodes[b].0))
+    });
+
+    for pos in visit_order {
+        let preds = &incoming[pos];
+        if preds.is_empty() {
+            continue;
+        }
+        let total_in: f64 = preds.iter().map(|&(_, w)| w).sum();
+        if total_in <= 0.0 {
+            continue;
+        }
+        let best_pred = preds
+            .iter()
+            .copied()
+            .max_by(|&(p1, w1), &(p2, w2)| {
+                w1.total_cmp(&w2)
+                    .then_with(|| nodes[p1].1.total_cmp(&nodes[p2].1))
+                    .then_with(|| nodes[p2].0.cmp(&nodes[p1].0))
+            });
+        let Some((pred_pos, best_w)) = best_pred else {
+            continue;
+        };
+        if best_w < total_in * C3_MIN_PRED_SHARE {
+            continue;
+        }
+        let pred_cid = node_cluster[pred_pos];
+        let cur_cid = node_cluster[pos];
+        if pred_cid == cur_cid {
+            continue;
+        }
+        let (Some(pred_c), Some(cur_c)) = (&clusters[pred_cid], &clusters[cur_cid]) else {
+            continue;
+        };
+        let merged_size = pred_c.size.saturating_add(cur_c.size);
+        if merged_size > C3_MAX_CLUSTER_BYTES {
+            continue;
+        }
+        let pred_density = pred_c.samples / pred_c.size.max(1) as f64;
+        let cur_density = cur_c.samples / cur_c.size.max(1) as f64;
+        let merged_samples = pred_c.samples + cur_c.samples;
+        let merged_density = merged_samples / merged_size.max(1) as f64;
+        if merged_density * C3_MAX_DENSITY_RATIO < pred_density
+            || merged_density * C3_MAX_DENSITY_RATIO < cur_density
+        {
+            continue;
+        }
+        let cur_owned = clusters[cur_cid].take().unwrap();
+        let pred_mut = clusters[pred_cid].as_mut().unwrap();
+        for &m in &cur_owned.members {
+            node_cluster[m] = pred_cid;
+        }
+        pred_mut.members.extend(cur_owned.members);
+        pred_mut.size = merged_size;
+        pred_mut.samples = merged_samples;
+    }
+
+    // Rank clusters by execution density (`samples / size`) descending.
+    let mut live: Vec<Cluster> = clusters.into_iter().flatten().collect();
+    live.sort_by(|a, b| {
+        let da = a.samples / a.size.max(1) as f64;
+        let db = b.samples / b.size.max(1) as f64;
+        db.total_cmp(&da)
+            .then_with(|| nodes[a.members[0]].0.cmp(&nodes[b.members[0]].0))
+    });
+
+    let mut ordered = Vec::with_capacity(nodes.len());
+    let mut used = 0usize;
+    for cluster in live {
+        for pos in cluster.members {
+            let (fidx, _, sz) = nodes[pos];
+            if used.saturating_add(sz) <= budget_bytes {
+                used += sz;
+                ordered.push(fidx);
+            }
+        }
+        if used >= budget_bytes {
+            break;
+        }
+    }
+    ordered
 }
 
 /// Optimizes a PE32+ executable in memory using the aggregated `profile_data`,
@@ -93,11 +296,38 @@ pub fn optimize_pe(
     let text_end = text_rva.saturating_add(text_len);
     let text_file_off = text.file_offset as usize;
     let text_code = &original[text_file_off..text_file_off + text_len as usize];
+    let rdata_range = info
+        .sections
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(".rdata"))
+        .map(|s| (s.rva, s.rva.saturating_add(s.virtual_size.min(s.file_size))));
 
     let funcs = pdata::parse_pdata(original, &info)?;
     let total_pdata_funcs = funcs.len();
 
-    let pinned_funcs = pinned::collect_pinned_functions(
+    // Plan `.pdata2` and 2 MiB-aligned `.texthot` VAs up front so we can clamp
+    // the hot packing budget strictly within signed `rel32` and `u32` image limits.
+    let pdata2_byte_len = u32::try_from(funcs.len().saturating_mul(12))
+        .map_err(|_| anyhow::anyhow!(".pdata2 table exceeds 4 GiB"))?;
+    let opt_off = layout::optional_header_offset(original)
+        .ok_or_else(|| anyhow::anyhow!("missing PE optional header"))?;
+    let section_align = layout::read_u32(original, opt_off + 32).unwrap_or(0x1000).max(0x1000);
+    let (pdata2_va, hot_section_va) =
+        pe_emit::try_plan_new_section_vas(&info, section_align, pdata2_byte_len)?;
+
+    let rel32_dist = hot_section_va.saturating_sub(text_rva) as usize;
+    let rel32_headroom = (i32::MAX as usize).saturating_sub(rel32_dist);
+    let u32_headroom = (u32::MAX - hot_section_va).saturating_sub(section_align) as usize;
+    let effective_budget = opts
+        .budget_bytes
+        .min(MAX_HOT_BUDGET_BYTES)
+        .min(rel32_headroom)
+        .min(u32_headroom);
+    if effective_budget < rewrite::MIN_FUNC_BYTES as usize {
+        bail!("effective hot budget ({effective_budget} B) leaves no room inside rel32/PE bounds");
+    }
+
+    let mut pinned_funcs = pinned::collect_pinned_functions(
         original,
         &info,
         &funcs,
@@ -106,17 +336,80 @@ pub fn optimize_pe(
         opts.scan_src,
         &opts.extra_pinned,
     )?;
-    let indirect_targets = if opts.skip_indirect_targets {
-        pinned::collect_indirect_text_targets(original, &info, text_rva, text_end)
+    let pinned_rdata_slots = pinned::collect_pinned_rdata_slots(&info, opts.scan_src)?;
+    let dir64_slots = pinned::collect_dir64_text_slots(original, &info, text_rva, text_end);
+    let indirect_targets: HashSet<u32> = if opts.skip_indirect_targets {
+        dir64_slots.iter().map(|s| s.target_rva).collect()
     } else {
         HashSet::new()
     };
 
-    // Step 1: Aggregate sample weights per containing `.pdata` function.
+    // Scan `.pdata` functions for mid-function targets and `.rdata` jump-table hints.
+    let mut mid_targets: HashSet<u32> = HashSet::new();
+    let mut jump_table_hints: HashSet<u32> = HashSet::new();
+    for f in &funcs {
+        if f.begin_rva < text_rva || f.end_rva > text_end {
+            continue;
+        }
+        let rel = (f.begin_rva - text_rva) as usize;
+        let sz = f.size() as usize;
+        if let Some(bytes) = text_code.get(rel..rel + sz) {
+            rewrite::collect_jump_table_hints(
+                bytes,
+                f.begin_rva,
+                info.image_base,
+                text_rva,
+                text_end,
+                rdata_range,
+                &mut mid_targets,
+                &mut jump_table_hints,
+            );
+        }
+    }
+    let jump_table_slots =
+        pinned::collect_jump_table_slots(&dir64_slots, &funcs, &jump_table_hints);
+    // Keep any function targeted by a classified jump-table slot pinned in place.
+    for slot in &dir64_slots {
+        if jump_table_slots.contains(&slot.slot_rva)
+            && let Some(idx) = pdata::find_function(&funcs, slot.target_rva)
+        {
+            pinned_funcs.insert(idx);
+        }
+    }
+
+    // Step 1: Aggregate sample weights (and optional LBR/call-edge weights) per function.
     let mut scores: HashMap<usize, f64> = HashMap::new();
     for (&rva, &weight) in &profile_data.samples {
         if let Some(fidx) = pdata::find_function(&funcs, rva) {
             *scores.entry(fidx).or_insert(0.0) += weight;
+        }
+    }
+    let mut lbr_edges: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut lbr_out_total: HashMap<usize, f64> = HashMap::new();
+    let mut lbr_out_list: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
+    let mut profile_edges_used = 0usize;
+    for (&(src_rva, dst_rva), &weight) in &profile_data.edges {
+        if !(weight.is_finite() && weight > 0.0) {
+            continue;
+        }
+        if let (Some(sf), Some(df)) = (
+            pdata::find_function(&funcs, src_rva),
+            pdata::find_function(&funcs, dst_rva),
+        ) && sf != df
+        {
+            *lbr_edges.entry((sf, df)).or_insert(0.0) += weight;
+            *lbr_out_total.entry(sf).or_insert(0.0) += weight;
+            profile_edges_used += 1;
+        }
+    }
+    for (&(sf, df), &w) in &lbr_edges {
+        lbr_out_list.entry(sf).or_default().push((df, w));
+    }
+    let samples_empty = scores.is_empty();
+    if samples_empty {
+        for (&(sf, df), &w) in &lbr_edges {
+            *scores.entry(sf).or_insert(0.0) += w * 0.5;
+            *scores.entry(df).or_insert(0.0) += w * 0.5;
         }
     }
     let seeded_funcs = scores.len();
@@ -124,11 +417,10 @@ pub fn optimize_pe(
         bail!("profile matched 0 functions inside .text ({text_rva:#x}..{text_end:#x})");
     }
 
-    // Step 2: Expand candidate set along static direct call-graph edges (HFSort/C3)
+    // Step 2: Expand candidate set along static direct call-graph edges (and LBR edges)
     // and analyze every candidate function with `iced-x86`.
     let mut analyzed: HashMap<usize, rewrite::AnalyzedFunction> = HashMap::new();
-    let mut edges: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
-    let mut mid_targets: HashSet<u32> = HashSet::new();
+    let mut c3_edges: HashMap<(usize, usize), f64> = HashMap::new();
 
     let mut frontier: Vec<usize> = scores.keys().copied().collect();
     for hop in 0..=opts.callgraph_hops {
@@ -147,33 +439,51 @@ pub fn optimize_pe(
                 &mut mid_targets,
             );
             let caller_score = scores.get(&fidx).copied().unwrap_or(0.0);
-            let out_deg = a.external_targets.len().max(1) as f64;
-            let mut callee_edges: HashMap<usize, usize> = HashMap::new();
-            for &trva in &a.external_targets {
-                if let Some(cidx) = pdata::find_function(&funcs, trva)
-                    && cidx != fidx
-                    && funcs[cidx].begin_rva == trva
-                {
-                    *callee_edges.entry(cidx).or_insert(0) += 1;
-                }
-            }
-            let mut weighted: Vec<(usize, f64)> = Vec::with_capacity(callee_edges.len());
-            for (cidx, count) in callee_edges {
-                let edge_w = caller_score * (count as f64) / out_deg;
-                weighted.push((cidx, edge_w));
-                if hop < opts.callgraph_hops && edge_w > 0.0 {
-                    // Decay propagation by 0.30x per hop, favoring compact hot helpers.
-                    let size_bonus = (256.0 / (f64::from(funcs[cidx].size()).max(64.0))).min(2.0);
-                    let prop = edge_w * 0.30 * size_bonus;
-                    let entry = scores.entry(cidx).or_insert(0.0);
-                    if *entry == 0.0 {
-                        next_frontier.push(cidx);
+            if let Some(lbr_list) = lbr_out_list.get(&fidx) {
+                let total_w = lbr_out_total.get(&fidx).copied().unwrap_or(1.0).max(1e-12);
+                for &(cidx, raw_w) in lbr_list {
+                    // Normalize LBR counts onto the sample-score scale so mixed callers compare cleanly.
+                    let edge_w = if samples_empty {
+                        raw_w
+                    } else {
+                        caller_score.max(1e-6) * (raw_w / total_w)
+                    };
+                    *c3_edges.entry((fidx, cidx)).or_insert(0.0) += edge_w;
+                    if hop < opts.callgraph_hops && edge_w > 0.0 {
+                        let size_bonus = (256.0 / (f64::from(funcs[cidx].size()).max(64.0))).min(2.0);
+                        let prop = edge_w * 0.30 * size_bonus;
+                        let entry = scores.entry(cidx).or_insert(0.0);
+                        if *entry == 0.0 {
+                            next_frontier.push(cidx);
+                        }
+                        *entry += prop;
                     }
-                    *entry += prop;
+                }
+            } else {
+                let out_deg = a.external_targets.len().max(1) as f64;
+                let mut callee_edges: HashMap<usize, usize> = HashMap::new();
+                for &trva in &a.external_targets {
+                    if let Some(cidx) = pdata::find_function(&funcs, trva)
+                        && cidx != fidx
+                        && funcs[cidx].begin_rva == trva
+                    {
+                        *callee_edges.entry(cidx).or_insert(0) += 1;
+                    }
+                }
+                for (cidx, count) in callee_edges {
+                    let edge_w = caller_score * (count as f64) / out_deg;
+                    *c3_edges.entry((fidx, cidx)).or_insert(0.0) += edge_w;
+                    if hop < opts.callgraph_hops && edge_w > 0.0 {
+                        let size_bonus = (256.0 / (f64::from(funcs[cidx].size()).max(64.0))).min(2.0);
+                        let prop = edge_w * 0.30 * size_bonus;
+                        let entry = scores.entry(cidx).or_insert(0.0);
+                        if *entry == 0.0 {
+                            next_frontier.push(cidx);
+                        }
+                        *entry += prop;
+                    }
                 }
             }
-            weighted.sort_by(|x, y| y.1.total_cmp(&x.1));
-            edges.insert(fidx, weighted);
             analyzed.insert(fidx, a);
         }
         frontier = next_frontier;
@@ -182,7 +492,7 @@ pub fn optimize_pe(
         }
     }
 
-    // Any function jumped into mid-body by another function is disqualified for 100% safety.
+    // Any function referenced mid-body by another function is disqualified for safety.
     let mut mid_disqualified: HashSet<usize> = HashSet::new();
     for trva in mid_targets {
         if let Some(idx) = pdata::find_function(&funcs, trva)
@@ -192,12 +502,9 @@ pub fn optimize_pe(
         }
     }
 
-    // Step 3: Rank all movable, unpinned candidates by heat density (`score / size^0.75`)
-    // and cluster them in HFSort / C3 call-chain order! Skipping `.rdata`/`.data` vtable
-    // indirect targets (when `skip_indirect_targets` is enabled) ensures 0 virtual calls
-    // ever bounce through `E9` stubs in old `.text`.
+    // Step 3: Filter eligible movable functions and cluster with HFSort / C3.
     let mut indirect_skipped = 0usize;
-    let mut ranked: Vec<(usize, f64)> = scores
+    let candidates: Vec<(usize, f64, usize)> = scores
         .iter()
         .filter_map(|(&fidx, &score)| {
             if score <= 0.0 || pinned_funcs.contains(&fidx) || mid_disqualified.contains(&fidx) {
@@ -211,8 +518,8 @@ pub fn optimize_pe(
             if !a.movable {
                 return None;
             }
-            let sz_norm = (f64::from(funcs[fidx].size()).max(64.0)).powf(0.75);
-            Some((fidx, score / sz_norm))
+            let aligned_sz = align_up(funcs[fidx].size() as usize, 16);
+            Some((fidx, score, aligned_sz))
         })
         .collect();
     let skipped_unsafe = scores
@@ -223,61 +530,11 @@ pub fn optimize_pe(
                     || !analyzed.get(fidx).is_some_and(|a| a.movable))
         })
         .count();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let eligible_set: HashSet<usize> = ranked.iter().map(|&(idx, _)| idx).collect();
-    let mut placed: HashSet<usize> = HashSet::with_capacity(ranked.len());
-    let mut ordered: Vec<usize> = Vec::with_capacity(ranked.len());
-    let mut used_bytes = 0usize;
-
-    // Greedy C3 / HFSort chain packing: place hottest unplaced root, then follow its
-    // hottest unplaced direct callee chain so caller+callee share L1i cache lines / pages!
-    for &(seed_idx, _) in &ranked {
-        if placed.contains(&seed_idx) {
-            continue;
-        }
-        let mut cur = seed_idx;
-        let mut chain_len = 0usize;
-        loop {
-            let aligned_sz = align_up(funcs[cur].size() as usize, 16);
-            if used_bytes + aligned_sz > opts.budget_bytes {
-                break;
-            }
-            placed.insert(cur);
-            ordered.push(cur);
-            used_bytes += aligned_sz;
-            chain_len += 1;
-            if chain_len >= 12 {
-                break;
-            }
-            let next = edges.get(&cur).and_then(|list| {
-                list.iter()
-                    .find(|&&(callee, _)| eligible_set.contains(&callee) && !placed.contains(&callee))
-                    .map(|&(callee, _)| callee)
-            });
-            match next {
-                Some(n) => cur = n,
-                None => break,
-            }
-        }
-        if used_bytes >= opts.budget_bytes {
-            break;
-        }
-    }
-
+    let ordered = hfsort_c3_order(&candidates, &c3_edges, effective_budget);
     if ordered.is_empty() {
         bail!("no safe unpinned functions could be selected for BOLT layout");
     }
-
-    // Step 4: Plan `.pdata2` and 2 MiB-aligned `.texthot` VAs.
-    // Note: total `.pdata2` entry count equals original count (each moved function replaces
-    // its old entry with its new `.texthot` entry; 5-byte stub at old_begin is a leaf jmp).
-    let pdata2_byte_len = (funcs.len() * 12) as u32;
-    let opt_off = layout::optional_header_offset(original)
-        .ok_or_else(|| anyhow::anyhow!("missing PE optional header"))?;
-    let section_align = layout::read_u32(original, opt_off + 32).unwrap_or(0x1000);
-    let (pdata2_va, hot_section_va) =
-        pe_emit::plan_new_section_vas(&info, section_align, pdata2_byte_len);
 
     // Assign exact `.texthot` RVAs (16-byte aligned).
     let mut moved_map: HashMap<u32, u32> = HashMap::with_capacity(ordered.len());
@@ -324,7 +581,6 @@ pub fn optimize_pe(
         let padded_len = align_up(hot_buf.len(), 16);
         hot_buf.resize(padded_len, 0xCC);
 
-        // Emit 5-byte `E9 rel32` stub at original `.text` RVA and poison dead tail.
         let slot_start = text_file_off + rel_in_text;
         rewrite::write_stub_and_poison_tail(
             &mut out_pe[slot_start..slot_start + sz],
@@ -333,9 +589,8 @@ pub fn optimize_pe(
         )?;
     }
 
-    // Step 5b: Retarget ALL direct `call rel32` / `jmp rel32` / `jcc rel32` callsites
-    // inside unmoved, non-pinned `.text` functions so callers in `.text` jump directly
-    // into `.texthot` with ZERO `E9` trampoline bounces or double iTLB/L1i misses!
+    // Step 5b: Retarget direct `call rel32` / `jmp rel32` / `jcc rel32` sites inside
+    // unmoved, non-pinned `.text` functions directly into `.texthot`.
     let mut retargeted_text_callsites = 0usize;
     for (fidx, f) in funcs.iter().enumerate() {
         if pinned_funcs.contains(&fidx) || moved_map.contains_key(&f.begin_rva) {
@@ -358,14 +613,30 @@ pub fn optimize_pe(
         );
     }
 
+    // Step 5c: Retarget `.rdata` `DIR64` vtables/function pointers to relocated hot
+    // functions, strictly skipping jump-table runs, pinned targets, and source-cited slots.
+    let pinned_target_rvas: HashSet<u32> = pinned_funcs.iter().map(|&i| funcs[i].begin_rva).collect();
+    let (retargeted_rdata_slots, skipped_jump_table_slots) = if opts.retarget_rdata_vtable {
+        rewrite::retarget_rdata_dir64(
+            &mut out_pe,
+            &info,
+            &dir64_slots,
+            &jump_table_slots,
+            &pinned_target_rvas,
+            &pinned_rdata_slots,
+            &moved_map,
+        )
+    } else {
+        (0, 0)
+    };
+
     // Step 6: Build strictly sorted `.pdata2` table.
     let mut new_pdata: Vec<(u32, u32, u32)> = Vec::with_capacity(funcs.len());
-    for (i, f) in funcs.iter().enumerate() {
+    for f in &funcs {
         if let Some(&new_begin) = moved_map.get(&f.begin_rva) {
             let new_end = new_begin.saturating_add(f.size());
             new_pdata.push((new_begin, new_end, f.unwind_rva));
         } else {
-            let _ = i;
             new_pdata.push((f.begin_rva, f.end_rva, f.unwind_rva));
         }
     }
@@ -394,8 +665,8 @@ pub fn optimize_pe(
         provenance,
     )?;
 
-    // Self-verify the emitted PE parses cleanly with `larp-pe`!
-    let _verified = ImageInfo::parse(&final_pe)?;
+    // Self-verify emitted PE headers, `.pdata2` sort/bounds, `.texthot` alignment, and footer.
+    let verified_pdata_entries = pe_emit::verify_bolt_pe(&final_pe, Some(source_hash.as_bytes()))?;
 
     Ok((
         final_pe,
@@ -409,10 +680,15 @@ pub fn optimize_pe(
             moved_funcs: placements.len(),
             skipped_unsafe,
             hot_bytes: hot_buf.len(),
+            effective_budget_bytes: effective_budget,
             pdata2_va,
             hot_section_va,
             direct_hot_edges,
+            profile_edges_used,
             retargeted_text_callsites,
+            retargeted_rdata_slots,
+            skipped_jump_table_slots,
+            verified_pdata_entries,
         },
     ))
 }
@@ -425,4 +701,223 @@ fn align_up(v: usize, align: usize) -> usize {
 #[inline]
 fn align_up_u32(v: u32, align: u32) -> u32 {
     (v + align - 1) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a minimal valid PE32+ image with `.text`, `.rdata`, `.pdata`, and `.reloc`
+    /// plus plenty of header slack (`SizeOfHeaders = 0x400`) for `.pdata2` and `.texthot`.
+    fn build_synthetic_pe(
+        text: &[u8],
+        rdata: &[u8],
+        pdata_entries: &[(u32, u32, u32)],
+        dir64_reloc_rvas: &[u32],
+    ) -> Vec<u8> {
+        const IMAGE_BASE: u64 = 0x1_4000_0000;
+        const FILE_ALIGN: usize = 0x200;
+        const SEC_ALIGN: u32 = 0x1000;
+        const TEXT_RVA: u32 = 0x1000;
+        const RDATA_RVA: u32 = 0x2000;
+        const PDATA_RVA: u32 = 0x3000;
+        const RELOC_RVA: u32 = 0x4000;
+        const SIZE_OF_IMAGE: u32 = 0x5000;
+
+        let mut pdata_raw = Vec::with_capacity(pdata_entries.len() * 12);
+        for &(b, e, u) in pdata_entries {
+            pdata_raw.extend_from_slice(&b.to_le_bytes());
+            pdata_raw.extend_from_slice(&e.to_le_bytes());
+            pdata_raw.extend_from_slice(&u.to_le_bytes());
+        }
+
+        // Group DIR64 relocations by 4 KiB page.
+        let mut by_page: std::collections::BTreeMap<u32, Vec<u16>> = std::collections::BTreeMap::new();
+        for &rva in dir64_reloc_rvas {
+            let page = rva & !0xFFF;
+            let entry = (10u16 << 12) | ((rva & 0xFFF) as u16);
+            by_page.entry(page).or_default().push(entry);
+        }
+        let mut reloc_raw = Vec::new();
+        for (page, mut entries) in by_page {
+            if (entries.len() & 1) == 1 {
+                entries.push(0); // padding IMAGE_REL_BASED_ABSOLUTE
+            }
+            let blk = (8 + entries.len() * 2) as u32;
+            reloc_raw.extend_from_slice(&page.to_le_bytes());
+            reloc_raw.extend_from_slice(&blk.to_le_bytes());
+            for e in entries {
+                reloc_raw.extend_from_slice(&e.to_le_bytes());
+            }
+        }
+
+        let mut pe = vec![0u8; 0x400 + FILE_ALIGN * 4];
+        // DOS header
+        pe[0..2].copy_from_slice(b"MZ");
+        let lfanew: u32 = 0x80;
+        pe[0x3C..0x40].copy_from_slice(&lfanew.to_le_bytes());
+        let fh = lfanew as usize + 4;
+        pe[lfanew as usize..fh].copy_from_slice(b"PE\0\0");
+        pe[fh..fh + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+        pe[fh + 2..fh + 4].copy_from_slice(&4u16.to_le_bytes()); // NumberOfSections
+        pe[fh + 16..fh + 18].copy_from_slice(&0xF0u16.to_le_bytes()); // SizeOfOptionalHeader
+        pe[fh + 18..fh + 20].copy_from_slice(&0x0022u16.to_le_bytes()); // EXECUTABLE | LARGE_ADDRESS_AWARE
+
+        // Optional header (PE32+)
+        let opt = fh + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes());
+        pe[opt + 16..opt + 20].copy_from_slice(&TEXT_RVA.to_le_bytes()); // AddressOfEntryPoint
+        pe[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        pe[opt + 32..opt + 36].copy_from_slice(&SEC_ALIGN.to_le_bytes());
+        pe[opt + 36..opt + 40].copy_from_slice(&(FILE_ALIGN as u32).to_le_bytes());
+        pe[opt + 56..opt + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        pe[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes()); // SizeOfHeaders
+        pe[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // CUI
+        pe[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[EXCEPTION] = 3
+        let exc = opt + 112 + 3 * 8;
+        pe[exc..exc + 4].copy_from_slice(&PDATA_RVA.to_le_bytes());
+        pe[exc + 4..exc + 8].copy_from_slice(&(pdata_raw.len() as u32).to_le_bytes());
+        // DataDirectory[BASERELOC] = 5
+        let rel = opt + 112 + 5 * 8;
+        pe[rel..rel + 4].copy_from_slice(&RELOC_RVA.to_le_bytes());
+        pe[rel + 4..rel + 8].copy_from_slice(&(reloc_raw.len() as u32).to_le_bytes());
+
+        let secs: [(&[u8], u32, &[u8], usize, u32); 4] = [
+            (b".text", TEXT_RVA, text, 0x400, 0x6000_0020),
+            (b".rdata", RDATA_RVA, rdata, 0x600, 0x4000_0040),
+            (b".pdata", PDATA_RVA, &pdata_raw, 0x800, 0x4000_0040),
+            (b".reloc", RELOC_RVA, &reloc_raw, 0xA00, 0x4200_0040),
+        ];
+        for (i, (name, rva, body, raw_off, chars)) in secs.iter().enumerate() {
+            let h = opt + 0xF0 + i * 40;
+            pe[h..h + name.len()].copy_from_slice(name);
+            let vsz = body.len().max(1) as u32;
+            pe[h + 8..h + 12].copy_from_slice(&vsz.to_le_bytes());
+            pe[h + 12..h + 16].copy_from_slice(&rva.to_le_bytes());
+            pe[h + 16..h + 20].copy_from_slice(&(FILE_ALIGN as u32).to_le_bytes());
+            pe[h + 20..h + 24].copy_from_slice(&(*raw_off as u32).to_le_bytes());
+            pe[h + 36..h + 40].copy_from_slice(&chars.to_le_bytes());
+            assert!(body.len() <= FILE_ALIGN);
+            pe[*raw_off..*raw_off + body.len()].copy_from_slice(body);
+        }
+        pe
+    }
+
+    #[test]
+    fn default_budget_is_6_mib_and_clamps_1_to_16_mib_and_available() {
+        assert_eq!(BoltOptions::default().budget_bytes, 6 << 20);
+        assert_eq!(clamp_hot_budget_bytes(0, 64 << 20), 1 << 20);
+        assert_eq!(clamp_hot_budget_bytes(1, 64 << 20), 1 << 20);
+        assert_eq!(clamp_hot_budget_bytes(6, 64 << 20), 6 << 20);
+        assert_eq!(clamp_hot_budget_bytes(16, 64 << 20), 16 << 20);
+        assert_eq!(clamp_hot_budget_bytes(99, 64 << 20), 16 << 20);
+        assert_eq!(clamp_hot_budget_bytes(6, 3 << 20), 3 << 20);
+        assert_eq!(clamp_hot_budget_bytes(16, 512 << 10), 512 << 10);
+    }
+
+    #[test]
+    fn hfsort_c3_clusters_hot_call_chain_and_falls_back_without_edges() {
+        let candidates = vec![(0, 100.0, 64), (1, 90.0, 64), (2, 85.0, 64)];
+        // Without edges: pure hotness density order `[0, 1, 2]`.
+        let empty = HashMap::new();
+        assert_eq!(hfsort_c3_order(&candidates, &empty, 4096), vec![0, 1, 2]);
+
+        // With strong LBR edge `0 -> 2`: cluster `[0, 2]` (density 185/128 = 1.445) beats `[1]` (90/64 = 1.406).
+        let mut edges = HashMap::new();
+        edges.insert((0, 2), 5000.0);
+        assert_eq!(hfsort_c3_order(&candidates, &edges, 4096), vec![0, 2, 1]);
+
+        // Budget caps packed output cleanly.
+        assert_eq!(hfsort_c3_order(&candidates, &edges, 128), vec![0, 2]);
+        assert_eq!(hfsort_c3_order(&candidates, &edges, 64), vec![0]);
+
+        // Heavy cold bloat is rejected by the density-ratio guard so it doesn't swallow hot `0`.
+        let bloat = vec![(0, 10_000.0, 64), (1, 500.0, 64), (2, 1.0, 16_384)];
+        let mut e2 = HashMap::new();
+        e2.insert((0, 2), 100.0);
+        assert_eq!(hfsort_c3_order(&bloat, &e2, 32_768), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn optimize_pe_retargets_rdata_vtable_and_skips_jump_tables_and_pinned() {
+        const BASE: u64 = 0x1_4000_0000;
+        let mut text = vec![0x90u8; 0x80];
+        // Func 0 at 0x1000..0x1010: entry point (auto-pinned).
+        text[0x0F] = 0xC3;
+        // Func 1 at 0x1010..0x1020: hot vtable method (movable).
+        text[0x1F] = 0xC3;
+        // Func 2 at 0x1020..0x1030: hot function explicitly pinned.
+        text[0x2F] = 0xC3;
+        // Func 3 at 0x1030..0x1040: switch function with `lea rax, [rip + ...]` pointing to jump table at 0x2030.
+        // 0x1030 + 7 + 0x0FF9 = 0x2030.
+        text[0x30..0x37].copy_from_slice(&[0x48, 0x8D, 0x05, 0xF9, 0x0F, 0x00, 0x00]);
+        text[0x37..0x39].copy_from_slice(&[0xFF, 0xE0]); // jmp rax
+        // Func 4 at 0x1040..0x1050: targeted by jump-table slot 0x2030 -> must stay pinned!
+        text[0x4F] = 0xC3;
+
+        let mut rdata = vec![0u8; 0x80];
+        // Simple UNWIND_INFO v1, flags=0, prolog=0, codes=0 at 0x2000.
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        // Vtable run at 0x2010..0x2020: slot0 -> Func 1 (0x1010), slot1 -> Func 2 (0x1020, pinned).
+        rdata[0x10..0x18].copy_from_slice(&(BASE + 0x1010).to_le_bytes());
+        rdata[0x18..0x20].copy_from_slice(&(BASE + 0x1020).to_le_bytes());
+        // Jump-table run at 0x2030..0x2040 (separated by gap from vtable):
+        // slot0 -> Func 4 (0x1040), slot1 -> Func 3 mid-body (0x1039).
+        rdata[0x30..0x38].copy_from_slice(&(BASE + 0x1040).to_le_bytes());
+        rdata[0x38..0x40].copy_from_slice(&(BASE + 0x1039).to_le_bytes());
+
+        let pdata = [
+            (0x1000, 0x1010, 0x2000),
+            (0x1010, 0x1020, 0x2000),
+            (0x1020, 0x1030, 0x2000),
+            (0x1030, 0x1040, 0x2000),
+            (0x1040, 0x1050, 0x2000),
+        ];
+        let relocs = [0x2010, 0x2018, 0x2030, 0x2038];
+        let orig = build_synthetic_pe(&text, &rdata, &pdata, &relocs);
+
+        let mut prof = profile::ProfileData::default();
+        let n = prof.parse_str(
+            "0x1000,100\n0x1010,100\n0x1020,100\n0x1030,100\n0x1040,100\n",
+            BASE,
+            0x1000,
+            0x1080,
+        );
+        assert_eq!(n, 5);
+
+        let opts = BoltOptions {
+            extra_pinned: vec![0x1020],
+            ..BoltOptions::default()
+        };
+        let (out, report) = optimize_pe(&orig, &prof, &opts).expect("optimize_pe");
+        // Only Func 1 (0x1010) is safe & unpinned to move!
+        assert_eq!(report.moved_funcs, 1);
+        assert_eq!(report.retargeted_rdata_slots, 1);
+        assert_eq!(report.verified_pdata_entries, 5);
+        assert_eq!(report.hot_section_va & ((2 << 20) - 1), 0);
+
+        let out_info = ImageInfo::parse(&out).unwrap();
+        let read_qword = |rva: u32| -> u64 {
+            let fo = out_info.rva_to_file_offset(rva).unwrap() as usize;
+            u64::from_le_bytes(out[fo..fo + 8].try_into().unwrap())
+        };
+        // Vtable slot 0x2010 now points straight into `.texthot`.
+        assert_eq!(read_qword(0x2010), BASE + u64::from(report.hot_section_va));
+        // Pinned vtable slot 0x2018 stayed at 0x1020.
+        assert_eq!(read_qword(0x2018), BASE + 0x1020);
+        // Jump-table slots 0x2030 and 0x2038 stayed untouched.
+        assert_eq!(read_qword(0x2030), BASE + 0x1040);
+        assert_eq!(read_qword(0x2038), BASE + 0x1039);
+
+        // Provenance and `.pdata2` verification succeed; tampering with `.pdata2` sort fails.
+        assert_eq!(verify_pe(&out, Some(report.source_hash.as_bytes())).unwrap(), 5);
+        let mut bad = out.clone();
+        let p2_off = out_info.rva_to_file_offset(report.pdata2_va).unwrap() as usize;
+        let first = bad[p2_off..p2_off + 12].to_vec();
+        let second = bad[p2_off + 12..p2_off + 24].to_vec();
+        bad[p2_off..p2_off + 12].copy_from_slice(&second);
+        bad[p2_off + 12..p2_off + 24].copy_from_slice(&first);
+        assert!(verify_pe(&bad, None).is_err(), "unsorted .pdata2 must fail verification");
+    }
 }
