@@ -6005,6 +6005,286 @@ fn uses_write_tag(wanted: u32) -> Option<usize> {
     }
 }
 
+/// Maximum `written_ranges` entries tracked per recording before falling back
+/// to list-wide `has_prior_indirect_hazard`.
+const WRITTEN_RANGES_CAP: usize = 16;
+/// Maximum idle [`RecordCache`] slabs kept in the global fallback pool (in addition
+/// to at most one L1/L2-hot slab per active recording thread in `TLS_RECORD_CACHE`).
+const RECORD_CACHE_POOL_MAX: usize = 32;
+
+/// Recording-only lock-free lookup caches moved off [`HostList`]'s inline body
+/// (~16.6 KiB saved per `HostList` — never held by idle or in-flight lists).
+///
+/// Acquired lazily on the first cache lookup while recording and returned on
+/// `close()` / `close_title()` / `clear_into()` / `release_owned_with_id()` / `Drop`.
+/// Recycling bumps `lately_gen` in O(1); all four `*_lately` arrays are zeroed
+/// only when `lately_gen` wraps from `u16::MAX` back to `0` -> `1`.
+#[repr(align(64))]
+struct RecordCache {
+    lately_gen: std::sync::atomic::AtomicU16,
+    written_ranges_len: std::sync::atomic::AtomicU8,
+    pipe_count: std::sync::atomic::AtomicU32,
+    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
+    pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
+    /// Scoped `(buf_raw, start_off, end_off)` byte ranges written on this list
+    /// (`copy_owned`, indirect clamp/rect expand) so unrelated indirect argument
+    /// buffers AND non-overlapping sub-ranges inside the fed-heap card buffer stay
+    /// prelude-hoist MDEI-eligible (`V3-4.2`).
+    written_ranges:
+        [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); WRITTEN_RANGES_CAP],
+}
+
+impl RecordCache {
+    #[cold]
+    #[inline(never)]
+    fn new_boxed() -> Box<Self> {
+        let layout = std::alloc::Layout::new::<Self>();
+        // SAFETY: every field of `RecordCache` is an `Atomic*` integer where
+        // all-zero bytes represent `0`, and `layout.size() > 0`.
+        let raw = unsafe { std::alloc::alloc_zeroed(layout).cast::<Self>() };
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        // SAFETY: freshly allocated, properly aligned, and uniquely owned.
+        let mut boxed = unsafe { Box::from_raw(raw) };
+        *boxed.lately_gen.get_mut() = 1;
+        boxed
+    }
+
+    #[inline(always)]
+    fn epoch(&self) -> u16 {
+        self.lately_gen.load(Ordering::Relaxed)
+    }
+
+    /// O(1) generation bump invalidating all four `*_lately` caches without
+    /// zeroing 16 KiB; zeroes only on `u16` wrap (every 65,535 reuses).
+    #[inline]
+    fn reset_for_reuse(&mut self) {
+        *self.written_ranges_len.get_mut() = 0;
+        *self.pipe_count.get_mut() = 0;
+        let next = self.lately_gen.get_mut().wrapping_add(1);
+        if next == 0 {
+            self.zero_lately_arrays();
+            *self.lately_gen.get_mut() = 1;
+        } else {
+            *self.lately_gen.get_mut() = next;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn zero_lately_arrays(&mut self) {
+        // SAFETY: `AtomicUsize` is `#[repr(transparent)]` over `usize` and all-zero is `0`.
+        unsafe {
+            std::ptr::write_bytes(self.held_lately.as_mut_ptr(), 0, HELD_LATELY);
+            std::ptr::write_bytes(self.kept_lately.as_mut_ptr(), 0, HELD_LATELY);
+            std::ptr::write_bytes(self.textures_lately.as_mut_ptr(), 0, HELD_LATELY);
+            std::ptr::write_bytes(self.uses_read_lately.as_mut_ptr(), 0, USES_LATELY);
+        }
+    }
+}
+
+struct RecordCachePool {
+    idle: Vec<Box<RecordCache>>,
+    cap: usize,
+}
+
+impl RecordCachePool {
+    const fn new(cap: usize) -> Self {
+        Self { idle: Vec::new(), cap }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Option<Box<RecordCache>> {
+        self.idle.pop()
+    }
+
+    #[inline]
+    fn give(&mut self, mut cache: Box<RecordCache>) {
+        if self.idle.len() < self.cap {
+            cache.reset_for_reuse();
+            self.idle.push(cache);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.idle.len()
+    }
+}
+
+static RECORD_CACHE_POOL: Mutex<RecordCachePool> = Mutex::new(RecordCachePool::new(RECORD_CACHE_POOL_MAX));
+
+thread_local! {
+    /// Single L1/L2-hot [`RecordCache`] slot per active recording thread so lists
+    /// opened and closed on the same title or `larp-encode-*` thread reuse one slab
+    /// with zero mutex locks and zero cross-core cache-line traffic.
+    static TLS_RECORD_CACHE: std::cell::Cell<Option<Box<RecordCache>>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn take_record_cache() -> Box<RecordCache> {
+    if let Ok(Some(cache)) = TLS_RECORD_CACHE.try_with(std::cell::Cell::take) {
+        return cache;
+    }
+    if let Some(cache) = RECORD_CACHE_POOL.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return cache;
+    }
+    RecordCache::new_boxed()
+}
+
+#[inline]
+fn return_record_cache(mut cache: Box<RecordCache>) {
+    let overflow = TLS_RECORD_CACHE.try_with(|cell| {
+        let prev = cell.take();
+        if prev.is_none() {
+            cache.reset_for_reuse();
+            cell.set(Some(cache));
+            None
+        } else {
+            cell.set(prev);
+            Some(cache)
+        }
+    });
+    if let Ok(Some(leftover)) = overflow {
+        RECORD_CACHE_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(leftover);
+    }
+}
+
+/// Owning atomic slot for a pooled [`RecordCache`] attached strictly while a
+/// [`HostList`] is open for recording. Idle and in-flight lists hold `null`.
+struct RecordCacheSlot {
+    ptr: std::sync::atomic::AtomicPtr<RecordCache>,
+    recording: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: `RecordCache` is `Send + Sync` (all fields are `Atomic*`) and
+// `RecordCacheSlot` uniquely owns any non-null `Box<RecordCache>` stored in `ptr`.
+// Per D3D12's contract, recording methods (`get`/`peek`) run on a single thread
+// while `recording` is `true`, and `take`/`release`/`release_owned`/`Drop` reclaim
+// `ptr` only after recording finishes.
+unsafe impl Send for RecordCacheSlot {}
+// SAFETY: as above.
+unsafe impl Sync for RecordCacheSlot {}
+
+impl RecordCacheSlot {
+    const fn new(recording: bool) -> Self {
+        Self {
+            ptr: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            recording: std::sync::atomic::AtomicBool::new(recording),
+        }
+    }
+
+    #[inline(always)]
+    fn begin_recording(&self) {
+        if !self.ptr.load(Ordering::Relaxed).is_null() {
+            self.release();
+        }
+        self.recording.store(true, Ordering::Release);
+    }
+
+    #[inline(always)]
+    fn peek(&self) -> Option<&RecordCache> {
+        let p = self.ptr.load(Ordering::Relaxed);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: valid until `take`/`release`/`release_owned`/`Drop` after recording ends.
+            Some(unsafe { &*p })
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self) -> Option<&RecordCache> {
+        let p = self.ptr.load(Ordering::Relaxed);
+        if !p.is_null() {
+            // SAFETY: valid until `take`/`release`/`release_owned`/`Drop` after recording ends.
+            return Some(unsafe { &*p });
+        }
+        self.get_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn get_slow(&self) -> Option<&RecordCache> {
+        if !self.recording.load(Ordering::Acquire) {
+            return None;
+        }
+        let raw = Box::into_raw(take_record_cache());
+        match self
+            .ptr
+            .compare_exchange(std::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                // SAFETY: `raw` is installed on `self` and lives until recording ends.
+                Some(unsafe { &*raw })
+            }
+            Err(existing) => {
+                // SAFETY: `raw` was never published to `self`.
+                return_record_cache(unsafe { Box::from_raw(raw) });
+                if existing.is_null() {
+                    None
+                } else {
+                    // SAFETY: `existing` is installed on `self` and lives until recording ends.
+                    Some(unsafe { &*existing })
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn take(&self) -> Option<Box<RecordCache>> {
+        self.recording.store(false, Ordering::Release);
+        if self.ptr.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        let p = self.ptr.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: `p` came from `Box::into_raw` and was atomically removed.
+            Some(unsafe { Box::from_raw(p) })
+        }
+    }
+
+    #[inline]
+    fn release(&self) {
+        if let Some(cache) = self.take() {
+            return_record_cache(cache);
+        }
+    }
+
+    #[inline(always)]
+    fn release_owned(&mut self) {
+        *self.recording.get_mut() = false;
+        let slot = self.ptr.get_mut();
+        if !slot.is_null() {
+            let p = std::mem::replace(slot, std::ptr::null_mut());
+            // SAFETY: `p` came from `Box::into_raw` and `&mut self` guarantees unique access.
+            return_record_cache(unsafe { Box::from_raw(p) });
+        }
+    }
+
+    #[cfg(test)]
+    fn is_attached(&self) -> bool {
+        !self.ptr.load(Ordering::Relaxed).is_null()
+    }
+
+    #[cfg(test)]
+    fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for RecordCacheSlot {
+    fn drop(&mut self) {
+        self.release_owned();
+    }
+}
+
 /// Lightweight non-poisoning mutex backed by an inline 3-state `AtomicU32` futex
 /// (`WaitOnAddress` / `WakeByAddressSingle`): uncontended lock/unlock avoids both
 /// `ntdll!AcquireSRWLockExclusive` DLL calls and `std::sync::poison::map_result`.
@@ -6461,6 +6741,7 @@ const COLD_CARD_DECLARED: u64 = 1 << 11;
 const COLD_CARD_CLOSED: u64 = 1 << 12;
 const COLD_CARD_FILLS: u64 = 1 << 13;
 const COLD_SCRATCH: u64 = 1 << 14;
+const COLD_INDIRECT_ARGS: u64 = 1 << 15;
 /// Sentinel stored in `HostList::bound_view_heap` when a foreign/internal pass
 /// clobbers the bound descriptor heap via `set_bound_view_heap(0)`. Keeps
 /// `ever_used_view_heap()` `true` without changing `HostList`'s struct layout.
@@ -6500,11 +6781,9 @@ pub(crate) struct HostList {
     has_queue_job: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order.
     deferred: FastMutex<Deferred>,
-    /// Generation stamped into upper 16 bits of `held_lately` / `kept_lately` /
-    /// `uses_read_lately` entries: bumped in O(1) on list reset (only zeroing
-    /// the arrays on `u16` wrap every 65,535 resets).
-    lately_gen: std::sync::atomic::AtomicU16,
-    pipe_count: std::sync::atomic::AtomicU32,
+    /// Pooled ~16.6 KiB recording-only cache (`*_lately`, `pipe_ids`, `written_ranges`),
+    /// acquired lazily while open and returned on close/release/drop.
+    record_cache: RecordCacheSlot,
     last_pipe: std::sync::atomic::AtomicU32,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
@@ -6730,20 +7009,6 @@ pub(crate) struct HostList {
     /// (compute dispatch, RT build, foreign pass, or a barrier/sync following a
     /// prior unscoped GPU UAV write) that could overwrite any indirect argument buffer.
     has_prior_indirect_hazard: std::sync::atomic::AtomicBool,
-    /// Large lock-free caches packed at the tail of `HostList` (~12.5 KiB) so
-    /// all scalar flags, atomics, and mutexes touched on `Host::submit` and
-    /// `HostList::release_owned` sit contiguously in the leading cache lines.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
-    uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
-    pipe_ids: [std::sync::atomic::AtomicU32; PIPE_RING],
-    /// Scoped `(buf_raw, start_off, end_off)` byte ranges written on this list
-    /// (`copy_owned`, indirect clamp/rect expand) so unrelated indirect argument
-    /// buffers AND non-overlapping sub-ranges inside the fed-heap card buffer stay
-    /// prelude-hoist MDEI-eligible (`V3-4.2`).
-    written_ranges: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 16],
-    written_ranges_len: std::sync::atomic::AtomicU8,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -6767,6 +7032,7 @@ pub(crate) struct HostList {
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        self.record_cache.release_owned();
         if *self.has_notes.get_mut() && DRED_ON_CACHE.load(Ordering::Relaxed) == 2 {
             remove_sent_notes(self.list.as_raw() as usize);
         }
@@ -6801,6 +7067,11 @@ impl<'a> PreBatch<'a> {
             lists: Vec::new(),
             sends_mask: 0,
         }
+    }
+
+    #[inline(always)]
+    fn has_open(&self) -> bool {
+        self.open.is_some()
     }
 
     fn open_cmd(&mut self) -> &SmallCmd {
@@ -8856,7 +9127,11 @@ struct Deferred {
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
-    kept: Vec<windows::core::IUnknown>,
+    kept: SendKept,
+    /// Snapshot of interned `u32` pipeline name IDs flushed from [`RecordCache`]
+    /// on close so post-close slow-submission / DRED reports remain intact after
+    /// the recording cache returns to the pool (reused across resets).
+    pipe_ids: Vec<u32>,
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: GenSet<usize>,
@@ -9097,6 +9372,7 @@ impl Deferred {
             uploads,
             upload_bytes,
             kept,
+            pipe_ids,
             kept_ids,
             copies_held,
             refresh_holds,
@@ -9144,10 +9420,11 @@ impl Deferred {
             held.reuse();
         }
         copies.reuse();
-        if !kept.is_empty() {
-            reap.kept.0.extend(kept.drain(..));
-            kept.reuse();
+        if !kept.0.is_empty() {
+            reap.kept.0.extend(kept.0.drain(..));
+            kept.0.reuse();
         }
+        pipe_ids.reuse();
         kept_ids.reuse();
         if !copies_held.is_empty() {
             for (_, shadow) in copies_held.drain() {
@@ -14531,14 +14808,8 @@ impl Host {
                 queue_job: Mutex::new(None),
                 has_queue_job: std::sync::atomic::AtomicBool::new(false),
                 deferred: FastMutex::default(),
-                lately_gen: std::sync::atomic::AtomicU16::new(1),
-                held_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
-                kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
-                textures_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; HELD_LATELY],
-                pipe_ids: [const { std::sync::atomic::AtomicU32::new(0) }; PIPE_RING],
-                pipe_count: std::sync::atomic::AtomicU32::new(0),
+                record_cache: RecordCacheSlot::new(lease.is_some()),
                 last_pipe: std::sync::atomic::AtomicU32::new(0),
-                uses_read_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; USES_LATELY],
                 scratch: Mutex::default(),
                 has_scratch: std::sync::atomic::AtomicBool::new(false),
                 named: FastMutex::default(),
@@ -14630,14 +14901,6 @@ impl Host {
                 has_prior_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_prior_unscoped_gpu_write: std::sync::atomic::AtomicBool::new(false),
                 has_prior_indirect_hazard: std::sync::atomic::AtomicBool::new(false),
-                written_ranges: [const {
-                    (
-                        std::sync::atomic::AtomicUsize::new(0),
-                        std::sync::atomic::AtomicU64::new(0),
-                        std::sync::atomic::AtomicU64::new(0),
-                    )
-                }; 16],
-                written_ranges_len: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -14973,14 +15236,24 @@ impl Host {
                     }
                 }
                 PreludeWork::MdeiGather(groups) => {
-                    for batches in &groups {
-                        crate::indirect::record_mdei_gather_batches(
+                    if crate::encode::coalesce_lists() {
+                        crate::indirect::record_mdei_gather_groups(
                             list,
                             list7,
                             cmd.list10.as_ref(),
                             false,
-                            batches,
+                            &groups,
                         );
+                    } else {
+                        for batches in &groups {
+                            crate::indirect::record_mdei_gather_batches(
+                                list,
+                                list7,
+                                cmd.list10.as_ref(),
+                                false,
+                                batches,
+                            );
+                        }
                     }
                 }
                 PreludeWork::Fills(fills) => {
@@ -22800,6 +23073,7 @@ impl Host {
         // `LARP_RT_BUILD_QUEUE=compute`: places in `lists` with RT build launches or waits.
         let mut rt_at: Vec<(usize, crate::rt::buildq::Boundary)> = Vec::new();
         let mut pending_solo: Option<&HostList> = None;
+        let mut leading_solo: Option<&HostList> = None;
         let materialize_solo = |pending_solo: &mut Option<&HostList>, prelude: &mut Vec<PreludeWork<CardFill>>| {
             if let Some(solo) = pending_solo.take() {
                 if let Some(batches) = solo.fold_barriers(true, unique) {
@@ -22908,7 +23182,13 @@ impl Host {
                     }
                     mdei_hoisted_through = end_idx;
                     if !collected.is_empty() {
-                        prelude.push(PreludeWork::MdeiGather(collected));
+                        if crate::encode::coalesce_lists()
+                            && let Some(PreludeWork::MdeiGather(existing)) = prelude.last_mut()
+                        {
+                            existing.extend(collected);
+                        } else {
+                            prelude.push(PreludeWork::MdeiGather(collected));
+                        }
                     }
                 }
                 let job = list.take_queue_job();
@@ -22983,6 +23263,13 @@ impl Host {
                     if prelude.is_empty()
                         && let Some(solo) = pending_solo.take()
                     {
+                        if lists.is_empty()
+                            && pre_lists.is_some()
+                            && fold_barriers
+                            && !crate::cardzones::active()
+                        {
+                            leading_solo = Some(solo);
+                        }
                         lists.push(Some(solo.list.clone().into()));
                         false
                     } else {
@@ -23080,7 +23367,13 @@ impl Host {
                 }
             }
         }
-        if !pending_preludes.is_empty() {
+        let defer_preludes_for_prebatch = late
+            && queue == crate::queues::GRAPHICS
+            && pre_lists.is_some()
+            && fold_barriers
+            && !crate::cardzones::active()
+            && crate::encode::coalesce_lists();
+        if !pending_preludes.is_empty() && !defer_preludes_for_prebatch {
             self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
         }
         let mut tail = if prelude.is_empty()
@@ -23235,6 +23528,64 @@ impl Host {
             Some(cb) => (Some(cb.plan), cb.pre_exec, cb.order_guard),
             None => (None, Vec::new(), None),
         };
+        static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut merged_slot0_into_pre = false;
+        if defer_preludes_for_prebatch
+            && let Some(pre) = pre_lists.as_mut()
+            && pre.has_open()
+        {
+            let last_c_now = LAST_COMPUTE_FRAME.load(Ordering::Relaxed);
+            let pre_compute_active_now = last_c_now != 0
+                && crate::frame::current().saturating_sub(last_c_now) <= 4;
+            if can_merge_leading_into_prebatch(
+                true,
+                fold_barriers,
+                true,
+                pre.sends_mask,
+                pre_compute_active_now,
+                card_pre_exec.is_empty(),
+                ends,
+                rt_at.iter().map(|&(p, _)| p),
+                jobs.iter().map(|&(p, _)| p),
+            ) {
+                if pending_preludes.first().is_some_and(|&(slot, _)| slot == 0)
+                    && lists.first().is_some_and(Option::is_none)
+                {
+                    let (_, mut work) = pending_preludes.remove(0);
+                    Self::record_prelude(pre.open_cmd(), &mut work);
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    merged_slot0_into_pre = true;
+                } else if let Some(solo) = leading_solo.take()
+                    && !lists.is_empty()
+                    && let Some(batches) = solo.fold_barriers(true, unique)
+                {
+                    let mut work = free_prelude_vecs.pop().unwrap_or_default();
+                    queue_barriers(&mut work, batches);
+                    if !work.is_empty() {
+                        Self::record_prelude(pre.open_cmd(), &mut work);
+                    }
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    crate::allocators::skipped();
+                    merged_slot0_into_pre = true;
+                } else if lists.is_empty()
+                    && let Some(SubmissionTail::SoloBarrier { solo, unique: solo_unique, .. }) = tail.as_ref()
+                    && let Some(batches) = solo.fold_barriers(true, *solo_unique)
+                {
+                    let mut work = free_prelude_vecs.pop().unwrap_or_default();
+                    queue_barriers(&mut work, batches);
+                    if !work.is_empty() {
+                        Self::record_prelude(pre.open_cmd(), &mut work);
+                    }
+                    recycle_prelude_vec(work, free_prelude_vecs);
+                    crate::allocators::skipped();
+                    tail = None;
+                }
+            }
+        }
+        if !pending_preludes.is_empty() {
+            crate::submitzones::to(crate::submitzones::Place::Preludes);
+            self.finish_parallel_preludes(this_submission, pending_preludes, free_prelude_vecs, lists);
+        }
         if let Some(tail) = tail {
             tail.close(this_submission, lists);
         }
@@ -23243,7 +23594,6 @@ impl Host {
         }
         self.sends_signal(&mut submitted, late);
         let prepared = std::time::Instant::now();
-        static LAST_COMPUTE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if late && queue == crate::queues::COMPUTE {
             LAST_COMPUTE_FRAME.store(crate::frame::current().max(1), Ordering::Relaxed);
         }
@@ -23273,6 +23623,12 @@ impl Host {
                 Some(batch) => batch.finish(),
                 None => (Vec::new(), 0),
             };
+            if merged_slot0_into_pre {
+                // `pre.has_open()` was true, so `finish()` flushed the merged
+                // upload+prelude list as the final entry of `pre_vec`.
+                lists[0] = pre_vec.pop().expect("merged PreBatch produced a closed list");
+                pre_sends_mask = sends_mask;
+            }
             if !card_pre_exec.is_empty() {
                 pre_vec.extend(card_pre_exec);
                 sends_mask |= ScopedSendTracker::effective_mask(crate::queues::SEND_COPIES, scoped_sends);
@@ -23300,7 +23656,7 @@ impl Host {
                 // needing those kinds wait only for the upload/card-sync prefix.
                 let pre_compute_active = last_c != 0
                     && crate::frame::current().saturating_sub(last_c) <= 4;
-                if pre_sends_mask != 0 && pre_count < lists.len() && pre_compute_active {
+                if !merged_slot0_into_pre && pre_sends_mask != 0 && pre_count < lists.len() && pre_compute_active {
                     ends.insert(0, pre_count);
                     for g in &mut groups_of {
                         *g += 1;
@@ -23496,7 +23852,7 @@ impl Host {
             for directory in staged_directories {
                 directory.read_by(queue, fence);
             }
-            if pre_count > 0 && pre_sends_mask != 0 {
+            if (pre_count > 0 || merged_slot0_into_pre) && pre_sends_mask != 0 {
                 let pre_fence = if pre_marked { marks.first().copied().unwrap_or(fence) } else { fence };
                 self.scoped_sends.publish_gfx_fence(pre_sends_mask, pre_fence);
             }
@@ -24221,6 +24577,34 @@ impl HostList {
             ));
         }
         self.closed_side(LEASE_LIST);
+        self.finish_record_cache();
+    }
+
+    /// Flushes recorded pipeline name IDs into `Deferred::pipe_ids` (preserving
+    /// post-close DRED / slow-submission diagnostics), marks any scoped
+    /// `written_ranges` as a fail-closed hazard, and returns the pooled
+    /// [`RecordCache`] immediately so closed/in-flight lists hold zero cache bytes.
+    #[inline]
+    fn finish_record_cache(&self) {
+        let Some(mut cache) = self.record_cache.take() else {
+            return;
+        };
+        let pipe_count = (*cache.pipe_count.get_mut() as usize).min(PIPE_RING);
+        if pipe_count > 0 {
+            let mut ids = [0u32; PIPE_RING];
+            for (dst, src) in ids[..pipe_count].iter_mut().zip(&mut cache.pipe_ids[..pipe_count]) {
+                *dst = *src.get_mut();
+            }
+            let mut deferred = self.deferred();
+            deferred.pipe_ids.clear();
+            deferred.pipe_ids.extend_from_slice(&ids[..pipe_count]);
+            drop(deferred);
+            self.has_deferred_any.store(true, Ordering::Release);
+        }
+        if *cache.written_ranges_len.get_mut() > 0 {
+            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+        }
+        return_record_cache(cache);
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -24249,6 +24633,7 @@ impl HostList {
         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        self.record_cache.begin_recording();
     }
 
     /// Once the list's last submission finished, with the list closed: what
@@ -24288,25 +24673,9 @@ impl HostList {
         self._alive.used_owned();
         *self.id.get_mut() = new_id;
         {
-            // O(1) generation bump invalidates all 3 `*_lately` caches without
-            // zeroing 12 KiB of slots; only zero on u16 wrap (every 65,535 resets).
-            let g = self.lately_gen.get_mut();
-            *g = g.wrapping_add(1);
-            if *g == 0 {
-                *g = 1;
-                for held in &mut self.held_lately {
-                    *held.get_mut() = 0;
-                }
-                for kept in &mut self.kept_lately {
-                    *kept.get_mut() = 0;
-                }
-                for tex in &mut self.textures_lately {
-                    *tex.get_mut() = 0;
-                }
-                for read in &mut self.uses_read_lately {
-                    *read.get_mut() = 0;
-                }
-            }
+            // Return any still-attached recording cache (normal closed lists already
+            // returned theirs in `close_native`, making this a single null check).
+            self.record_cache.release_owned();
             let has_direct_held = std::mem::replace(self.has_direct_held.get_mut(), false);
             *self.has_tracked_held.get_mut() = false;
             let has_fills_writes = std::mem::replace(self.has_fills_writes.get_mut(), false);
@@ -24350,10 +24719,8 @@ impl HostList {
         *self.has_prior_gpu_write.get_mut() = false;
         *self.has_prior_unscoped_gpu_write.get_mut() = false;
         *self.has_prior_indirect_hazard.get_mut() = false;
-        *self.written_ranges_len.get_mut() = 0;
         *self.pass_state.get_mut() = PASS_STATE_NONE;
         *self.bound_view_heap.get_mut() = 0;
-        *self.pipe_count.get_mut() = 0;
         *self.last_pipe.get_mut() = 0;
         *self.rt_read.get_mut() = false;
         *self.rt_write.get_mut() = false;
@@ -24459,6 +24826,11 @@ impl HostList {
                 (scratch.current, scratch.used) = (0, 0);
                 reap.chunks.extend(scratch.chunks.drain(..));
             }
+            if (cold & COLD_INDIRECT_ARGS) != 0
+                && let Some((buf, cap)) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                return_indirect_spare(buf, cap);
+            }
         }
         *self.has_open_uses.get_mut() = false;
         *self.has_writes.get_mut() = false;
@@ -24471,9 +24843,6 @@ impl HostList {
         *self.budget_zeroed_at_close.get_mut() = std::mem::replace(self.budget_close_pending.get_mut(), false);
         if std::mem::replace(self.has_twin_kept.get_mut(), false) {
             self.twin_kept.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        if let Some((buf, cap)) = self.indirect_args.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
-            return_indirect_spare(buf, cap);
         }
         *self.has_at_close.get_mut() = false;
         *self.has_gpu_write.get_mut() = false;
@@ -24663,24 +25032,7 @@ impl HostList {
             }
             self.has_heap_pass_unsubmitted.store(false, Ordering::Relaxed);
             self.has_rt_built.store(false, Ordering::Relaxed);
-            let next_g = self.lately_gen.load(Ordering::Relaxed).wrapping_add(1);
-            if next_g == 0 {
-                for held in &self.held_lately {
-                    held.store(0, Ordering::Relaxed);
-                }
-                for kept in &self.kept_lately {
-                    kept.store(0, Ordering::Relaxed);
-                }
-                for tex in &self.textures_lately {
-                    tex.store(0, Ordering::Relaxed);
-                }
-                for read in &self.uses_read_lately {
-                    read.store(0, Ordering::Relaxed);
-                }
-                self.lately_gen.store(1, Ordering::Relaxed);
-            } else {
-                self.lately_gen.store(next_g, Ordering::Relaxed);
-            }
+            self.record_cache.release();
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -24712,7 +25064,6 @@ impl HostList {
         self.indirect_epoch.store(0, Ordering::Relaxed);
         self.pass_state.store(PASS_STATE_NONE, Ordering::Relaxed);
         self.bound_view_heap.store(0, Ordering::Relaxed);
-        self.pipe_count.store(0, Ordering::Relaxed);
         self.last_pipe.store(0, Ordering::Relaxed);
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -24723,9 +25074,6 @@ impl HostList {
         self.budget_zeroed_at_close.store(false, Ordering::Relaxed);
         if self.has_twin_kept.swap(false, Ordering::Relaxed) {
             self.twin_kept.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
-        if let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return_indirect_spare(buf, cap);
         }
         let cold = self.cold_dirty.swap(0, Ordering::Relaxed);
         if cold != 0 {
@@ -24807,6 +25155,11 @@ impl HostList {
                 // scratch memory any more, and the next list to ask takes it.
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
+            if (cold & COLD_INDIRECT_ARGS) != 0
+                && let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                return_indirect_spare(buf, cap);
+            }
         }
         self.has_open_uses.store(false, Ordering::Relaxed);
         self.has_writes.store(false, Ordering::Relaxed);
@@ -24825,7 +25178,6 @@ impl HostList {
         self.has_prior_gpu_write.store(false, Ordering::Relaxed);
         self.has_prior_unscoped_gpu_write.store(false, Ordering::Relaxed);
         self.has_prior_indirect_hazard.store(false, Ordering::Relaxed);
-        self.written_ranges_len.store(0, Ordering::Relaxed);
         self.has_staged_dirs.store(false, Ordering::Relaxed);
         self.has_copies.store(false, Ordering::Relaxed);
         self.has_watched_refreshes.store(false, Ordering::Relaxed);
@@ -24926,14 +25278,16 @@ impl HostList {
         // and DEPTH_WRITE (3), eliminating tens of millions of `self.named.lock()` calls in `targets_used`.
         #[cfg(not(feature = "diagnostics"))]
         if no_rest {
-            if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
-                if !write && lately_has(&self.uses_read_lately, slot, tagged) {
+            if let Some(cache) = self.record_cache.get()
+                && let Some(tagged) = lately_tag(key, cache.epoch())
+            {
+                if !write && lately_has(&cache.uses_read_lately, slot, tagged) {
                     return false;
                 }
                 if let Some(tag) = uses_write_tag(wanted)
                     && uav_uses_fast()
                     && !copy.copyback_tracked()
-                    && lately_has(&self.uses_read_lately, slot, tagged | tag)
+                    && lately_has(&cache.uses_read_lately, slot, tagged | tag)
                 {
                     return false;
                 }
@@ -24974,9 +25328,11 @@ impl HostList {
                     std::mem::replace(&mut n.last, TEXTURE_READ)
                 }
             };
-            if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
-                lately_evict_any(&self.uses_read_lately, slot, tagged);
-                lately_put(&self.uses_read_lately, slot, tagged);
+            if let Some(cache) = self.record_cache.get()
+                && let Some(tagged) = lately_tag(key, cache.epoch())
+            {
+                lately_evict_any(&cache.uses_read_lately, slot, tagged);
+                lately_put(&cache.uses_read_lately, slot, tagged);
             }
             if before == TEXTURE_READ {
                 return false;
@@ -25018,16 +25374,18 @@ impl HostList {
             (before, new)
         };
         self.has_named.store(true, Ordering::Relaxed);
-        if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
-            lately_evict_any(&self.uses_read_lately, slot, tagged);
+        if let Some(cache) = self.record_cache.get()
+            && let Some(tagged) = lately_tag(key, cache.epoch())
+        {
+            lately_evict_any(&cache.uses_read_lately, slot, tagged);
             if read_only {
-                lately_put(&self.uses_read_lately, slot, tagged);
+                lately_put(&cache.uses_read_lately, slot, tagged);
             } else if let Some(tag) = uses_write_tag(wanted)
                 && no_rest
                 && uav_fast
                 && !copy.copyback_tracked()
             {
-                lately_put(&self.uses_read_lately, slot, tagged | tag);
+                lately_put(&cache.uses_read_lately, slot, tagged | tag);
             }
         }
         // Diagnostics: what the title's barriers say of the texture where
@@ -25101,14 +25459,18 @@ impl HostList {
             out.reserve(textures.len());
         }
         let mut named_guard = None;
-        let epoch = self.lately_gen.load(Ordering::Relaxed);
+        let cache = self.record_cache.peek();
+        let epoch = cache.map_or(0, RecordCache::epoch);
         for &(at, written) in says {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            let slot = lately_slot_for::<USES_LATELY>(key);
-            if let Some(tagged) = lately_tag(key, epoch)
-                && ((!written && lately_has_any(&self.uses_read_lately, slot, tagged))
-                    || (written && lately_has_write(&self.uses_read_lately, slot, tagged)))
+            if let Some(cache) = cache
+                && let Some(tagged) = lately_tag(key, epoch)
+                && {
+                    let slot = lately_slot_for::<USES_LATELY>(key);
+                    (!written && lately_has_any(&cache.uses_read_lately, slot, tagged))
+                        || (written && lately_has_write(&cache.uses_read_lately, slot, tagged))
+                }
             {
                 continue;
             }
@@ -25227,14 +25589,18 @@ impl HostList {
             return;
         }
         let mut named_guard = None;
-        let epoch = self.lately_gen.load(Ordering::Relaxed);
+        let cache = self.record_cache.peek();
+        let epoch = cache.map_or(0, RecordCache::epoch);
         for &(at, written) in says {
             let copy = &copies[at];
             let key = std::sync::Arc::as_ptr(copy) as usize;
-            let slot = lately_slot_for::<USES_LATELY>(key);
-            if let Some(tagged) = lately_tag(key, epoch)
-                && ((!written && lately_has_any(&self.uses_read_lately, slot, tagged))
-                    || (written && lately_has_write(&self.uses_read_lately, slot, tagged)))
+            if let Some(cache) = cache
+                && let Some(tagged) = lately_tag(key, epoch)
+                && {
+                    let slot = lately_slot_for::<USES_LATELY>(key);
+                    (!written && lately_has_any(&cache.uses_read_lately, slot, tagged))
+                        || (written && lately_has_write(&cache.uses_read_lately, slot, tagged))
+                }
             {
                 continue;
             }
@@ -25532,8 +25898,10 @@ impl HostList {
             let mut named = self.named.lock();
             named.get_or_insert_with(key, || Named::of(depth)).0.write = true;
             self.has_named.store(true, Ordering::Relaxed);
-            if let Some(tagged) = lately_tag(key, self.lately_gen.load(Ordering::Relaxed)) {
-                lately_evict_any(&self.uses_read_lately, lately_slot_for::<USES_LATELY>(key), tagged);
+            if let Some(cache) = self.record_cache.peek()
+                && let Some(tagged) = lately_tag(key, cache.epoch())
+            {
+                lately_evict_any(&cache.uses_read_lately, lately_slot_for::<USES_LATELY>(key), tagged);
             }
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
@@ -26347,10 +26715,14 @@ impl HostList {
         if self.has_prior_indirect_hazard.load(Ordering::Relaxed) || buf_raw == 0 || len == 0 {
             return;
         }
+        let Some(cache) = self.record_cache.get() else {
+            self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
+            return;
+        };
         let end = start.saturating_add(len);
-        let count = usize::from(self.written_ranges_len.load(Ordering::Relaxed));
+        let count = usize::from(cache.written_ranges_len.load(Ordering::Relaxed));
         for i in 0..count {
-            let (b, s, e) = &self.written_ranges[i];
+            let (b, s, e) = &cache.written_ranges[i];
             if b.load(Ordering::Relaxed) == buf_raw {
                 let cur_s = s.load(Ordering::Relaxed);
                 let cur_e = e.load(Ordering::Relaxed);
@@ -26366,12 +26738,12 @@ impl HostList {
                 }
             }
         }
-        if count < self.written_ranges.len() {
-            let (b, s, e) = &self.written_ranges[count];
+        if count < cache.written_ranges.len() {
+            let (b, s, e) = &cache.written_ranges[count];
             b.store(buf_raw, Ordering::Relaxed);
             s.store(start, Ordering::Relaxed);
             e.store(end, Ordering::Relaxed);
-            self.written_ranges_len.store((count + 1) as u8, Ordering::Relaxed);
+            cache.written_ranges_len.store((count + 1) as u8, Ordering::Relaxed);
         } else {
             // Overflowed 16 distinct written ranges: fall back to list-wide hazard.
             self.has_prior_indirect_hazard.store(true, Ordering::Relaxed);
@@ -26385,10 +26757,16 @@ impl HostList {
         if self.has_prior_indirect_hazard.load(Ordering::Relaxed) {
             return true;
         }
+        let Some(cache) = self.record_cache.peek() else {
+            return false;
+        };
+        let count = usize::from(cache.written_ranges_len.load(Ordering::Relaxed));
+        if count == 0 {
+            return false;
+        }
         let end = off.saturating_add(len.max(1));
-        let count = usize::from(self.written_ranges_len.load(Ordering::Relaxed));
         for i in 0..count {
-            let (b, s, e) = &self.written_ranges[i];
+            let (b, s, e) = &cache.written_ranges[i];
             if b.load(Ordering::Relaxed) == buf_raw {
                 let ws = s.load(Ordering::Relaxed);
                 let we = e.load(Ordering::Relaxed);
@@ -26586,7 +26964,7 @@ impl HostList {
             let deferred = self.deferred_ro();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
+                && deferred.kept.0.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.refresh_holds.is_empty()
                 && deferred.held_spans.is_empty()
@@ -26613,19 +26991,38 @@ impl HostList {
             return;
         }
         self.last_pipe.store(name_id, Ordering::Relaxed);
-        let idx = self.pipe_count.fetch_add(1, Ordering::Relaxed) as usize;
-        self.pipe_ids[idx & (PIPE_RING - 1)].store(name_id, Ordering::Relaxed);
+        if let Some(cache) = self.record_cache.get() {
+            let idx = cache.pipe_count.fetch_add(1, Ordering::Relaxed) as usize;
+            cache.pipe_ids[idx & (PIPE_RING - 1)].store(name_id, Ordering::Relaxed);
+        } else {
+            let mut deferred = self.deferred();
+            if deferred.pipe_ids.len() < PIPE_RING {
+                deferred.pipe_ids.push(name_id);
+            }
+            drop(deferred);
+            self.has_deferred_any.store(true, Ordering::Release);
+        }
     }
 
     /// Cold-path sorted set of pipeline names bound by this list (for slow-submission / DRED reports).
     fn pipeline_names(&self) -> std::collections::BTreeSet<String> {
-        let count = (self.pipe_count.load(Ordering::Relaxed) as usize).min(PIPE_RING);
+        let mut ids = [0u32; PIPE_RING];
+        let mut count = 0usize;
+        if self.has_deferred_any.load(Ordering::Acquire) {
+            let deferred = self.deferred_ro();
+            count = deferred.pipe_ids.len().min(PIPE_RING);
+            ids[..count].copy_from_slice(&deferred.pipe_ids[..count]);
+        }
+        if count == 0
+            && let Some(cache) = self.record_cache.peek()
+        {
+            count = (cache.pipe_count.load(Ordering::Relaxed) as usize).min(PIPE_RING);
+            for (dst, src) in ids[..count].iter_mut().zip(&cache.pipe_ids[..count]) {
+                *dst = src.load(Ordering::Relaxed);
+            }
+        }
         if count == 0 {
             return std::collections::BTreeSet::new();
-        }
-        let mut ids = [0u32; PIPE_RING];
-        for (dst, src) in ids[..count].iter_mut().zip(&self.pipe_ids[..count]) {
-            *dst = src.load(Ordering::Relaxed);
         }
         resolve_pipe_names(&ids[..count])
     }
@@ -27715,6 +28112,7 @@ impl HostList {
         {
             let old = slot.replace((buffer.clone(), cap));
             drop(slot);
+            self.mark_cold(COLD_INDIRECT_ARGS);
             if let Some((old_buf, _)) = old {
                 self.keep(&old_buf);
             }
@@ -27735,6 +28133,7 @@ impl HostList {
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
+        self.mark_cold(COLD_INDIRECT_ARGS);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
         }
@@ -27849,8 +28248,9 @@ impl HostList {
             return first;
         }
         let slot = lately_slot(copy);
-        if let Some(tagged) = lately_tag(copy, self.lately_gen.load(Ordering::Relaxed))
-            && lately_has(&self.held_lately, slot, tagged)
+        if let Some(cache) = self.record_cache.get()
+            && let Some(tagged) = lately_tag(copy, cache.epoch())
+            && lately_has(&cache.held_lately, slot, tagged)
         {
             #[cfg(feature = "diagnostics")]
             crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
@@ -27864,7 +28264,8 @@ impl HostList {
     /// once across all misses in the batch.
     pub(crate) fn hold_copies(&self, shadows: &[std::sync::Arc<crate::shadow::Shadow>]) {
         let mut deferred_guard = None;
-        let epoch = self.lately_gen.load(Ordering::Relaxed);
+        let cache = self.record_cache.get();
+        let epoch = cache.map_or(0, RecordCache::epoch);
         for shadow in shadows {
             let copy = std::sync::Arc::as_ptr(shadow) as usize;
             if shadow.fed() {
@@ -27879,9 +28280,9 @@ impl HostList {
                 continue;
             }
             let slot = lately_slot(copy);
-            let tagged = lately_tag(copy, epoch);
-            if let Some(t) = tagged
-                && lately_has(&self.held_lately, slot, t)
+            let tagged = cache.and_then(|_| lately_tag(copy, epoch));
+            if let (Some(cache), Some(t)) = (cache, tagged)
+                && lately_has(&cache.held_lately, slot, t)
             {
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
@@ -27899,8 +28300,8 @@ impl HostList {
                 }
                 shadow.clone()
             });
-            if let Some(t) = tagged {
-                lately_put(&self.held_lately, slot, t);
+            if let (Some(cache), Some(t)) = (cache, tagged) {
+                lately_put(&cache.held_lately, slot, t);
             }
             #[cfg(feature = "diagnostics")]
             {
@@ -27947,8 +28348,10 @@ impl HostList {
                     }
                     shadow.clone()
                 });
-                if let Some(t) = lately_tag(copy, self.lately_gen.load(Ordering::Relaxed)) {
-                    lately_put(&self.held_lately, slot, t);
+                if let Some(cache) = self.record_cache.get()
+                    && let Some(t) = lately_tag(copy, cache.epoch())
+                {
+                    lately_put(&cache.held_lately, slot, t);
                 }
                 first
             };
@@ -28036,8 +28439,9 @@ impl HostList {
         let raw = object.as_raw();
         let id = raw as usize;
         let slot = lately_slot(id);
-        if let Some(t) = lately_tag(id, self.lately_gen.load(Ordering::Relaxed))
-            && lately_has(&self.kept_lately, slot, t)
+        if let Some(cache) = self.record_cache.get()
+            && let Some(t) = lately_tag(id, cache.epoch())
+            && lately_has(&cache.kept_lately, slot, t)
         {
             return;
         }
@@ -28053,10 +28457,12 @@ impl HostList {
         if deferred.kept_ids.insert(id)
             && let Some(unknown) = unsafe { windows::core::IUnknown::from_raw_borrowed(&raw) }
         {
-            deferred.kept.push(unknown.clone());
+            deferred.kept.0.push(unknown.clone());
         }
-        if let Some(t) = lately_tag(id, self.lately_gen.load(Ordering::Relaxed)) {
-            lately_put(&self.kept_lately, slot, t);
+        if let Some(cache) = self.record_cache.get()
+            && let Some(t) = lately_tag(id, cache.epoch())
+        {
+            lately_put(&cache.kept_lately, slot, t);
         }
     }
 
@@ -28071,15 +28477,16 @@ impl HostList {
     #[inline]
     pub(crate) fn first(&self, id: usize) -> bool {
         let slot = lately_slot(id);
-        let tagged = lately_tag(id, self.lately_gen.load(Ordering::Relaxed));
-        if let Some(t) = tagged
-            && lately_has(&self.kept_lately, slot, t)
+        let cache = self.record_cache.get();
+        let tagged = cache.and_then(|c| lately_tag(id, c.epoch()));
+        if let (Some(cache), Some(t)) = (cache, tagged)
+            && lately_has(&cache.kept_lately, slot, t)
         {
             return false;
         }
         let inserted = self.deferred().kept_ids.insert(id);
-        if let Some(t) = tagged {
-            lately_put(&self.kept_lately, slot, t);
+        if let (Some(cache), Some(t)) = (cache, tagged) {
+            lately_put(&cache.kept_lately, slot, t);
         }
         inserted
     }
@@ -28095,9 +28502,10 @@ impl HostList {
     #[inline]
     pub(crate) fn hold_if_first(&self, id: usize, make: impl FnOnce() -> Box<dyn std::any::Any + Send>) {
         let slot = lately_slot(id);
-        let tagged = lately_tag(id, self.lately_gen.load(Ordering::Relaxed));
-        if let Some(t) = tagged
-            && lately_has(&self.kept_lately, slot, t)
+        let cache = self.record_cache.get();
+        let tagged = cache.and_then(|c| lately_tag(id, c.epoch()));
+        if let (Some(cache), Some(t)) = (cache, tagged)
+            && lately_has(&cache.kept_lately, slot, t)
         {
             return;
         }
@@ -28105,8 +28513,8 @@ impl HostList {
         if deferred.kept_ids.insert(id) {
             deferred.held.push(make());
         }
-        if let Some(t) = tagged {
-            lately_put(&self.kept_lately, slot, t);
+        if let (Some(cache), Some(t)) = (cache, tagged) {
+            lately_put(&cache.kept_lately, slot, t);
         }
     }
 
@@ -28150,21 +28558,23 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn first_use(&self, key: usize) -> bool {
         let slot = lately_slot(key);
-        let tagged = lately_tag(key, self.lately_gen.load(Ordering::Relaxed));
-        if let Some(t) = tagged
-            && lately_has(&self.textures_lately, slot, t)
+        if let Some(cache) = self.record_cache.get()
+            && let Some(t) = lately_tag(key, cache.epoch())
+            && lately_has(&cache.textures_lately, slot, t)
         {
             return false;
         }
-        self.first_use_miss(key, slot, tagged)
+        self.first_use_miss(key, slot)
     }
 
     #[cold]
     #[inline(never)]
-    fn first_use_miss(&self, key: usize, slot: usize, tagged: Option<usize>) -> bool {
+    fn first_use_miss(&self, key: usize, slot: usize) -> bool {
         let first = self.deferred().textures.insert(key);
-        if let Some(t) = tagged {
-            lately_put(&self.textures_lately, slot, t);
+        if let Some(cache) = self.record_cache.get()
+            && let Some(t) = lately_tag(key, cache.epoch())
+        {
+            lately_put(&cache.textures_lately, slot, t);
         }
         first
     }
@@ -28233,7 +28643,7 @@ impl HostList {
             let mut deferred = self.deferred_ro();
             let deferred_empty = deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
+                && deferred.kept.0.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.refresh_holds.is_empty()
                 && self.fed_held_ptr.load(Ordering::Relaxed) == 0
@@ -35028,6 +35438,33 @@ fn share_trailing_prelude(has_prelude: bool, enabled: bool) -> bool {
     enabled && has_prelude
 }
 
+/// True iff the submission's leading prelude (`lists[0]` or a solo trailing
+/// barrier when `lists` is empty) can be appended directly onto `PreBatch`'s
+/// already-open `SmallCmd` without crossing a fence mark (`ends`), RT boundary,
+/// queue job, `card_before` prefix, or active async-compute scoped-send split.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn can_merge_leading_into_prebatch(
+    coalesce: bool,
+    fold_barriers: bool,
+    pre_has_open: bool,
+    pre_sends_mask: u8,
+    pre_compute_active: bool,
+    card_pre_exec_empty: bool,
+    ends: &[usize],
+    rt_positions: impl IntoIterator<Item = usize>,
+    job_positions: impl IntoIterator<Item = usize>,
+) -> bool {
+    coalesce
+        && fold_barriers
+        && pre_has_open
+        && card_pre_exec_empty
+        && !(pre_sends_mask != 0 && pre_compute_active)
+        && !ends.contains(&0)
+        && rt_positions.into_iter().all(|p| p > 0)
+        && job_positions.into_iter().all(|p| p > 0)
+}
+
 #[inline(always)]
 fn work_after_command(work: u8, preserves_twin: impl FnOnce() -> bool) -> u8 {
     if work == GPU_TWIN_SYNCED && preserves_twin() { GPU_TWIN_SYNCED } else { GPU_COMMANDS }
@@ -35430,6 +35867,113 @@ mod lately_slot_tests {
         lately_evict_any(&cache, slot, key);
         assert!(!lately_has_any(&cache, slot, key));
         assert!(!lately_has_write(&cache, slot, key));
+    }
+
+    #[test]
+    fn hostlist_record_cache_shrinks_pools_wraps_and_is_send_sync() {
+        use std::sync::atomic::Ordering;
+        use super::{
+            HostList, RecordCache, RecordCachePool, RecordCacheSlot, TLS_RECORD_CACHE, lately_has, lately_put,
+            lately_slot, lately_tag, take_record_cache, return_record_cache,
+        };
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<HostList>();
+        assert_send_sync::<RecordCache>();
+        assert_send_sync::<RecordCacheSlot>();
+
+        let hl_size = std::mem::size_of::<HostList>();
+        let rc_size = std::mem::size_of::<RecordCache>();
+        eprintln!("AFTER_HOSTLIST_SIZE={hl_size} RECORD_CACHE_SIZE={rc_size}");
+        // Baseline `HostList` was 19,696 B with ~16.6 KiB of inline recording caches.
+        assert!(hl_size <= 4096, "HostList should be compact without inline RecordCache, got {hl_size}");
+        assert!(rc_size >= 16_384 + 256 + 384, "RecordCache should hold all moved arrays, got {rc_size}");
+
+        // Clear any leftover TLS slab so reuse pointer check is deterministic.
+        let _ = TLS_RECORD_CACHE.with(std::cell::Cell::take);
+
+        // Idle/closed slot never allocates a cache.
+        let slot = RecordCacheSlot::new(false);
+        assert!(!slot.is_recording());
+        assert!(!slot.is_attached());
+        assert!(slot.get().is_none());
+        assert!(!slot.is_attached());
+
+        // Opening is lazy until first lookup.
+        slot.begin_recording();
+        assert!(slot.is_recording());
+        assert!(!slot.is_attached());
+        assert!(slot.peek().is_none());
+        let (ptr1, gen1) = {
+            let c = slot.get().expect("recording slot acquires cache");
+            assert!(slot.is_attached());
+            let g = c.epoch();
+            assert_ne!(g, 0);
+            let k = 0x0000_7FF0_0000_1230usize;
+            let t = lately_tag(k, g).unwrap();
+            lately_put(&c.held_lately, lately_slot(k), t);
+            c.pipe_count.store(5, Ordering::Relaxed);
+            c.written_ranges_len.store(3, Ordering::Relaxed);
+            (std::ptr::from_ref(c) as usize, g)
+        };
+
+        // Releasing (close / clear / release_owned) returns the cache and detaches it.
+        slot.release();
+        assert!(!slot.is_attached());
+        assert!(!slot.is_recording());
+        assert!(slot.get().is_none());
+
+        // Re-opening reuses the exact pooled slab with bumped generation and reset counts.
+        slot.begin_recording();
+        {
+            let c2 = slot.get().expect("reused cache");
+            assert_eq!(std::ptr::from_ref(c2) as usize, ptr1);
+            assert_eq!(c2.epoch(), gen1.wrapping_add(1).max(1));
+            assert_eq!(c2.pipe_count.load(Ordering::Relaxed), 0);
+            assert_eq!(c2.written_ranges_len.load(Ordering::Relaxed), 0);
+            let k = 0x0000_7FF0_0000_1230usize;
+            let t2 = lately_tag(k, c2.epoch()).unwrap();
+            assert!(!lately_has(&c2.held_lately, lately_slot(k), t2));
+        }
+
+        // Dropping an attached slot also returns its cache to the pool.
+        let drop_ptr = {
+            let temp = RecordCacheSlot::new(true);
+            let c = temp.get().expect("second concurrent cache");
+            std::ptr::from_ref(c) as usize
+        };
+        let popped = take_record_cache();
+        assert_eq!(std::ptr::from_ref(popped.as_ref()) as usize, drop_ptr);
+        return_record_cache(popped);
+        drop(slot);
+
+        // Generation wrap (`u16::MAX -> 0 -> 1`) zeroes all four `*_lately` arrays.
+        let mut wrap_cache = RecordCache::new_boxed();
+        *wrap_cache.lately_gen.get_mut() = u16::MAX;
+        wrap_cache.held_lately[0].store(usize::MAX, Ordering::Relaxed);
+        wrap_cache.kept_lately[1].store(usize::MAX, Ordering::Relaxed);
+        wrap_cache.textures_lately[2].store(usize::MAX, Ordering::Relaxed);
+        wrap_cache.uses_read_lately[3].store(usize::MAX, Ordering::Relaxed);
+        wrap_cache.written_ranges_len.store(4, Ordering::Relaxed);
+        wrap_cache.pipe_count.store(9, Ordering::Relaxed);
+        wrap_cache.reset_for_reuse();
+        assert_eq!(wrap_cache.epoch(), 1);
+        assert_eq!(wrap_cache.held_lately[0].load(Ordering::Relaxed), 0);
+        assert_eq!(wrap_cache.kept_lately[1].load(Ordering::Relaxed), 0);
+        assert_eq!(wrap_cache.textures_lately[2].load(Ordering::Relaxed), 0);
+        assert_eq!(wrap_cache.uses_read_lately[3].load(Ordering::Relaxed), 0);
+        assert_eq!(wrap_cache.written_ranges_len.load(Ordering::Relaxed), 0);
+        assert_eq!(wrap_cache.pipe_count.load(Ordering::Relaxed), 0);
+
+        // Bounded global pool respects `cap` and returns caches LIFO.
+        let mut pool = RecordCachePool::new(2);
+        assert_eq!(pool.len(), 0);
+        pool.give(RecordCache::new_boxed());
+        pool.give(RecordCache::new_boxed());
+        pool.give(RecordCache::new_boxed());
+        assert_eq!(pool.len(), 2);
+        assert!(pool.take().is_some());
+        assert!(pool.take().is_some());
+        assert!(pool.take().is_none());
     }
 
     #[test]
@@ -36608,5 +37152,30 @@ mod pending_write_tests {
         // Out-of-range kind fails closed to SEND_MASK_ALL.
         assert_eq!(ScopedSendTracker::effective_mask(99, true), SEND_MASK_ALL);
         assert_eq!(t.required_compute_fence(99, true), (7, true));
+    }
+
+    #[test]
+    fn leading_prebatch_merge_respects_all_hard_cuts() {
+        let ok = can_merge_leading_into_prebatch(
+            true,
+            true,
+            true,
+            SEND_MASK_ALL,
+            false,
+            true,
+            &[1, 3],
+            [1usize, 4],
+            [2usize],
+        );
+        assert!(ok, "cuts strictly after slot 0 allow merging slot 0 into PreBatch");
+        assert!(can_merge_leading_into_prebatch(true, true, true, 0, true, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(false, true, true, 0, false, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, false, true, 0, false, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, false, 0, false, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, false, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 1, true, true, &[], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, true, &[0], [], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, true, &[], [0], []));
+        assert!(!can_merge_leading_into_prebatch(true, true, true, 0, false, true, &[], [], [0]));
     }
 }
