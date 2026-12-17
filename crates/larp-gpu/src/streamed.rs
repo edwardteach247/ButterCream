@@ -182,9 +182,17 @@ pub(crate) fn alias(at: usize) -> Option<usize> {
 #[cfg(feature = "diagnostics")]
 static TOLD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// Diagnostics (`V4-B4`): cumulative rejection-reason counters for [`give_up`] /
-/// `pager::enqueue_soft_decommit` so `streamed::report` shows why soft-decommit
-/// stays below expected bytes. Compiled out completely in release builds.
+/// Diagnostics (`V4-B4`): cumulative rejection-reason and placement-shape
+/// counters for [`placed`] / [`give_up`] / `pager::enqueue_soft_decommit` so
+/// `streamed::report` separates non-texture / partial placements from
+/// soft-decommit rejections. Compiled out completely in release builds.
+///
+/// Note: [`placed`] fires for *every* streamed resource (`xmem_pager_writeback_ranges_if_unaliased_q`),
+/// while `crate::mips::placed_pages` returns only whole 4 KiB pages covered by
+/// loaded textures (`tex_init_loaded_q`). Mip-streamed textures bypass the pager
+/// arena altogether, and non-texture physical chunks (e.g. streamed geometry
+/// `pieces`, RT BVHs, physics, audio) plus tiny-slab chunks (`< 0x801`) shared
+/// with unplaced external allocations must never be soft-decommitted here.
 #[cfg(any(feature = "diagnostics", test))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 #[derive(Default)]
@@ -192,6 +200,20 @@ struct GiveUpStats {
     placed_with_chunks: AtomicU64,
     placed_chunk_bytes: AtomicU64,
     placed_no_pages: AtomicU64,
+    placed_no_pages_bytes: AtomicU64,
+    no_pages_sub_4k_count: AtomicU64,
+    no_pages_sub_4k_bytes: AtomicU64,
+    no_pages_unaligned_4k_count: AtomicU64,
+    no_pages_unaligned_4k_bytes: AtomicU64,
+    no_pages_outside_arena_count: AtomicU64,
+    no_pages_outside_arena_bytes: AtomicU64,
+    no_pages_sub_64k_count: AtomicU64,
+    no_pages_sub_64k_bytes: AtomicU64,
+    no_pages_ge_64k_count: AtomicU64,
+    no_pages_ge_64k_bytes: AtomicU64,
+    mixed_chunk_count: AtomicU64,
+    mixed_chunk_bytes: AtomicU64,
+    mixed_chunk_given_bytes: AtomicU64,
     soft_ranges: AtomicU64,
     soft_candidate_bytes: AtomicU64,
     soft_queued_ranges: AtomicU64,
@@ -220,6 +242,20 @@ impl GiveUpStats {
             placed_with_chunks: AtomicU64::new(0),
             placed_chunk_bytes: AtomicU64::new(0),
             placed_no_pages: AtomicU64::new(0),
+            placed_no_pages_bytes: AtomicU64::new(0),
+            no_pages_sub_4k_count: AtomicU64::new(0),
+            no_pages_sub_4k_bytes: AtomicU64::new(0),
+            no_pages_unaligned_4k_count: AtomicU64::new(0),
+            no_pages_unaligned_4k_bytes: AtomicU64::new(0),
+            no_pages_outside_arena_count: AtomicU64::new(0),
+            no_pages_outside_arena_bytes: AtomicU64::new(0),
+            no_pages_sub_64k_count: AtomicU64::new(0),
+            no_pages_sub_64k_bytes: AtomicU64::new(0),
+            no_pages_ge_64k_count: AtomicU64::new(0),
+            no_pages_ge_64k_bytes: AtomicU64::new(0),
+            mixed_chunk_count: AtomicU64::new(0),
+            mixed_chunk_bytes: AtomicU64::new(0),
+            mixed_chunk_given_bytes: AtomicU64::new(0),
             soft_ranges: AtomicU64::new(0),
             soft_candidate_bytes: AtomicU64::new(0),
             soft_queued_ranges: AtomicU64::new(0),
@@ -239,6 +275,70 @@ impl GiveUpStats {
             fallback_discard_skipped_calls: AtomicU64::new(0),
             fallback_discard_skipped_bytes: AtomicU64::new(0),
             fallback_discard_refused_bytes: AtomicU64::new(0),
+        }
+    }
+
+    fn record_placement(&self, chunks: &[(usize, usize)], given: &[(usize, usize)], arena: (usize, usize)) {
+        const PAGE: usize = 4096;
+        const BLOCK: u64 = 64 << 10;
+        if chunks.is_empty() {
+            return;
+        }
+        let total_bytes: u64 = chunks.iter().fold(0u64, |acc, &(_, size)| acc.saturating_add(size as u64));
+        self.placed_with_chunks.fetch_add(1, Relaxed);
+        self.placed_chunk_bytes.fetch_add(total_bytes, Relaxed);
+        if !given.is_empty() {
+            let given_bytes: u64 =
+                given.iter().fold(0u64, |acc, &(a, b)| acc.saturating_add(b.saturating_sub(a) as u64));
+            if given_bytes < total_bytes {
+                self.mixed_chunk_count.fetch_add(1, Relaxed);
+                self.mixed_chunk_bytes.fetch_add(total_bytes, Relaxed);
+                self.mixed_chunk_given_bytes.fetch_add(given_bytes, Relaxed);
+            }
+            return;
+        }
+        self.placed_no_pages.fetch_add(1, Relaxed);
+        self.placed_no_pages_bytes.fetch_add(total_bytes, Relaxed);
+        let (arena_base, arena_len) = arena;
+        let arena_end = arena_base.saturating_add(arena_len);
+        let arena_s4 = arena_base.checked_next_multiple_of(PAGE).unwrap_or(usize::MAX);
+        let arena_e4 = arena_end & !(PAGE - 1);
+        let has_arena = arena_len > 0 && arena_s4 < arena_e4;
+        let mut any_ge_4k = false;
+        let mut any_whole_4k = false;
+        let mut any_in_arena = false;
+        for &(at, size) in chunks {
+            if size >= PAGE {
+                any_ge_4k = true;
+            }
+            if let Some(raw_end) = at.checked_add(size)
+                && let Some(s4) = at.checked_next_multiple_of(PAGE)
+            {
+                let e4 = raw_end & !(PAGE - 1);
+                if s4 < e4 {
+                    any_whole_4k = true;
+                    if has_arena && s4.max(arena_s4) < e4.min(arena_e4) {
+                        any_in_arena = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !any_ge_4k {
+            self.no_pages_sub_4k_count.fetch_add(1, Relaxed);
+            self.no_pages_sub_4k_bytes.fetch_add(total_bytes, Relaxed);
+        } else if !any_whole_4k {
+            self.no_pages_unaligned_4k_count.fetch_add(1, Relaxed);
+            self.no_pages_unaligned_4k_bytes.fetch_add(total_bytes, Relaxed);
+        } else if !any_in_arena {
+            self.no_pages_outside_arena_count.fetch_add(1, Relaxed);
+            self.no_pages_outside_arena_bytes.fetch_add(total_bytes, Relaxed);
+        } else if total_bytes < BLOCK {
+            self.no_pages_sub_64k_count.fetch_add(1, Relaxed);
+            self.no_pages_sub_64k_bytes.fetch_add(total_bytes, Relaxed);
+        } else {
+            self.no_pages_ge_64k_count.fetch_add(1, Relaxed);
+            self.no_pages_ge_64k_bytes.fetch_add(total_bytes, Relaxed);
         }
     }
 
@@ -335,12 +435,8 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     let given = crate::mips::placed_pages(&chunks);
     #[cfg(feature = "diagnostics")]
     if !chunks.is_empty() {
-        let total_bytes: u64 = chunks.iter().map(|&(_, size)| size as u64).sum();
-        GIVE_UP.placed_with_chunks.fetch_add(1, Relaxed);
-        GIVE_UP.placed_chunk_bytes.fetch_add(total_bytes, Relaxed);
-        if given.is_empty() {
-            GIVE_UP.placed_no_pages.fetch_add(1, Relaxed);
-        }
+        let arena = if given.is_empty() { crate::pager::arena_range() } else { (0, 0) };
+        GIVE_UP.record_placement(&chunks, &given, arena);
     }
     crate::mips::placed_arena_textures(&chunks);
     for &(title, size) in &chunks {
@@ -585,7 +681,9 @@ pub(crate) fn report(frames: f64) {
     let g_mib = |a: &AtomicU64| a.load(Relaxed) as f64 / (1 << 20) as f64;
     let g_n = |a: &AtomicU64| a.load(Relaxed);
     tracing::debug!(
-        "  streamed give_up since start (V4-B4): placements w/ chunks {} ({:.1} MiB), no whole tex pages {}; \
+        "  streamed give_up since start (V4-B4): placements w/ chunks {} ({:.1} MiB), no whole tex pages {} ({:.1} MiB; \
+         sub_4k {} / {:.2} MiB, unaligned_4k {} / {:.2} MiB, outside_arena {} / {:.2} MiB, sub_64k {} / {:.2} MiB, \
+         ge_64k {} / {:.2} MiB), mixed {} ({:.1}/{:.1} MiB given); \
          soft-decommit candidates {} ranges ({:.1} MiB), queued {} ranges ({:.1} MiB); \
          rejected: too_small {} ({:.2} MiB), unaligned {} ({:.2} MiB), no_arena {} ({:.2} MiB), \
          outside_arena {} ({:.2} MiB), already_soft_or_uninit {} ({:.2} MiB); \
@@ -594,6 +692,20 @@ pub(crate) fn report(frames: f64) {
         g_n(&g.placed_with_chunks),
         g_mib(&g.placed_chunk_bytes),
         g_n(&g.placed_no_pages),
+        g_mib(&g.placed_no_pages_bytes),
+        g_n(&g.no_pages_sub_4k_count),
+        g_mib(&g.no_pages_sub_4k_bytes),
+        g_n(&g.no_pages_unaligned_4k_count),
+        g_mib(&g.no_pages_unaligned_4k_bytes),
+        g_n(&g.no_pages_outside_arena_count),
+        g_mib(&g.no_pages_outside_arena_bytes),
+        g_n(&g.no_pages_sub_64k_count),
+        g_mib(&g.no_pages_sub_64k_bytes),
+        g_n(&g.no_pages_ge_64k_count),
+        g_mib(&g.no_pages_ge_64k_bytes),
+        g_n(&g.mixed_chunk_count),
+        g_mib(&g.mixed_chunk_given_bytes),
+        g_mib(&g.mixed_chunk_bytes),
         g_n(&g.soft_ranges),
         g_mib(&g.soft_candidate_bytes),
         g_n(&g.soft_queued_ranges),
@@ -737,5 +849,45 @@ mod tests {
         assert_eq!(s.rej_outside_arena_bytes.load(Relaxed), 4096);
         assert_eq!(s.rej_already_or_uninit_ranges.load(Relaxed), 1);
         assert_eq!(s.rej_already_or_uninit_bytes.load(Relaxed), 4096);
+    }
+
+    #[test]
+    fn give_up_stats_classifies_no_whole_tex_page_placements_and_mixed_chunks() {
+        let s = GiveUpStats::new();
+        let arena = (0x2_0000_0000usize, 0x100_0000usize);
+        // Empty chunks ignored.
+        s.record_placement(&[], &[], arena);
+        // All chunks < 4 KiB (tiny-slab / sub-page).
+        s.record_placement(&[(arena.0, 1024), (arena.0 + 2048, 512)], &[], arena);
+        // Chunk >= 4 KiB but unaligned edges leave zero whole interior 4 KiB pages.
+        s.record_placement(&[(arena.0 + 512, 4096)], &[], arena);
+        // Whole 4 KiB page, outside arena (and when arena is unpublished).
+        s.record_placement(&[(arena.0 + arena.1, 8192)], &[], arena);
+        s.record_placement(&[(arena.0, 8192)], &[], (0, 0));
+        // Whole 4 KiB page inside arena, total < 64 KiB (small-page slot chunk).
+        s.record_placement(&[(arena.0, 16_384)], &[], arena);
+        // Whole 4 KiB page inside arena, total >= 64 KiB (e.g. geometry piece / BVH buddy block).
+        s.record_placement(&[(arena.0, 128_000)], &[], arena);
+        // Mixed placement: 4 KiB given out of 12 KiB chunk (unaligned slack or non-texture data).
+        s.record_placement(&[(arena.0, 12_288)], &[(arena.0, arena.0 + 4096)], (0, 0));
+        // Fully covered placement: NOT counted as mixed.
+        s.record_placement(&[(arena.0, 8192)], &[(arena.0, arena.0 + 8192)], (0, 0));
+
+        assert_eq!(s.placed_with_chunks.load(Relaxed), 8);
+        assert_eq!(s.placed_no_pages.load(Relaxed), 6);
+        assert_eq!(s.placed_no_pages_bytes.load(Relaxed), 1536 + 4096 + 8192 + 8192 + 16_384 + 128_000);
+        assert_eq!(s.no_pages_sub_4k_count.load(Relaxed), 1);
+        assert_eq!(s.no_pages_sub_4k_bytes.load(Relaxed), 1536);
+        assert_eq!(s.no_pages_unaligned_4k_count.load(Relaxed), 1);
+        assert_eq!(s.no_pages_unaligned_4k_bytes.load(Relaxed), 4096);
+        assert_eq!(s.no_pages_outside_arena_count.load(Relaxed), 2);
+        assert_eq!(s.no_pages_outside_arena_bytes.load(Relaxed), 16_384);
+        assert_eq!(s.no_pages_sub_64k_count.load(Relaxed), 1);
+        assert_eq!(s.no_pages_sub_64k_bytes.load(Relaxed), 16_384);
+        assert_eq!(s.no_pages_ge_64k_count.load(Relaxed), 1);
+        assert_eq!(s.no_pages_ge_64k_bytes.load(Relaxed), 128_000);
+        assert_eq!(s.mixed_chunk_count.load(Relaxed), 1);
+        assert_eq!(s.mixed_chunk_bytes.load(Relaxed), 12_288);
+        assert_eq!(s.mixed_chunk_given_bytes.load(Relaxed), 4096);
     }
 }
