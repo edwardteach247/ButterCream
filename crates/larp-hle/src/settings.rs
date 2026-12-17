@@ -88,7 +88,10 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
-            When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
+            When::Reset
+                if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale | Target::FsrVersion)
+                    && !larp_gpu::dlss::live() =>
+            {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
             w => w,
@@ -178,10 +181,45 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// Full-resolution ray-traced reflections (`LARP_REFLECTION_RESOLUTION=full` or F10).
 static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+/// Opt-in GI High layer-0 (car paint) full-size reflections (`full_size_reflections`, default off).
+static FULL_SIZE_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+static FULL_SIZE_REFLECTIONS_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub mod full_size_reflections_state {
+    pub const NOT_ASKED: u8 = 0;
+    pub const ACTIVE: u8 = 1;
+    pub const OTHER_BUILD: u8 = 2;
+    pub const DIFFERS: u8 = 3;
+    pub const SUPERSEDED: u8 = 4;
+}
 
 /// Whether ray-traced reflections should be patched to full render resolution at start.
 pub fn full_reflections() -> bool {
     FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
+/// Whether opt-in full-size car paint reflections at GI High are enabled.
+pub fn full_size_reflections() -> bool {
+    FULL_SIZE_REFLECTIONS.load(Ordering::Relaxed)
+}
+
+/// Updates the runtime install status shown in the F10 menu for `full_size_reflections`.
+pub fn set_full_size_reflections_state(state: u8) {
+    FULL_SIZE_REFLECTIONS_STATE.store(state, Ordering::Relaxed);
+}
+
+fn full_size_reflections_status() -> String {
+    use full_size_reflections_state as s;
+    match (FULL_SIZE_REFLECTIONS_STATE.load(Ordering::Relaxed), full_size_reflections()) {
+        (s::ACTIVE, true) => "active at global illumination quality High",
+        (s::ACTIVE, false) => "off from the next start",
+        (s::SUPERSEDED, _) => "already covered by Reflection resolution = full",
+        (s::OTHER_BUILD, _) => "not for this game build (1.0.2.1 only)",
+        (s::DIFFERS, _) => "left out: the game's code is not as expected (see the log)",
+        (_, true) => "on from the next start",
+        _ => "",
+    }
+    .to_owned()
 }
 
 /// Parses a `settings.ini` `heat_haze` value (`default`, `on`/`1`, `off`/`0`).
@@ -253,6 +291,9 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
     }
+    if s.target == Target::FsrVersion && value.eq_ignore_ascii_case("cyboman") {
+        return s.choices.iter().position(|c| c.text == "cyboman_exact").map(Some);
+    }
     if let Some(i) = s
         .choices
         .iter()
@@ -317,6 +358,22 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(4.0),
             "5" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::FsrVersion => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(0.0),
+            "3" | "fsr3" => Some(3.0),
+            "4" | "fsr4" => Some(4.0),
+            "cyboman" | "cyboman_exact" => Some(5.0),
+            "cyboman_lite_exact" => Some(6.0),
+            other
+                if (other.starts_with("3.") || other.starts_with("4."))
+                    && other
+                        .split('.')
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                Some(0.0)
+            }
+            _ => None,
         },
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
@@ -399,7 +456,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DistantRtShadows | Target::Fsr4Int8 | Target::AntiLag2 | Target::ExitGame => {
+        Target::DistantRtShadows
+        | Target::Fsr4Int8
+        | Target::AntiLag2
+        | Target::ExitGame
+        | Target::FullSizeReflections => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -666,6 +727,13 @@ fn ours(target: Target, value: Option<f64>) {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::FsrVersion => larp_gpu::fsr::ask_version(match value.map(|v| v as u32) {
+            Some(3) => larp_gpu::fsr::VersionChoice::Fsr3,
+            Some(4) => larp_gpu::fsr::VersionChoice::Fsr4,
+            Some(5) => larp_gpu::fsr::VersionChoice::Cyboman(larp_gpu::ffx::CybomanVariant::Exact),
+            Some(6) => larp_gpu::fsr::VersionChoice::Cyboman(larp_gpu::ffx::CybomanVariant::LiteExact),
+            _ => larp_gpu::fsr::VersionChoice::Auto,
+        }),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
@@ -696,6 +764,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::DistantRtShadows => larp_gpu::pipeline::set_distant_rt_shadows(value != Some(0.0)),
         Target::ReflectionResolution => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::FullSizeReflections => FULL_SIZE_REFLECTIONS.store(value.is_some_and(|v| v >= 0.5), Ordering::Relaxed),
         Target::Fsr4Int8 => larp_gpu::ffx::set_fsr4_int8(value == Some(1.0)),
         Target::RayReconstruction => {
             let backend = value.map(|v| larp_gpu::rr::Backend::from_code(v.round() as u8));
@@ -768,6 +837,10 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "fsr3" => Some("menu.choice.fsr3"),
+        "fsr4" => Some("menu.choice.fsr4"),
+        "cyboman_exact" => Some("menu.choice.cyboman_exact"),
+        "cyboman_lite_exact" => Some("menu.choice.cyboman_lite_exact"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -781,6 +854,19 @@ fn ours_status(target: Target) -> String {
         Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::FsrVersion => {
+            let mut base = larp_gpu::dlss::status();
+            if let Some(problem) = larp_gpu::fsr::cyboman_status() {
+                let note = larp_core::i18n::format("status.fsr_cyboman_unavailable", &[&problem]);
+                if !base.contains(&note) {
+                    if !base.is_empty() {
+                        base.push(' ');
+                    }
+                    base.push_str(&note);
+                }
+            }
+            base
+        }
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::Hdr | Target::HdrPaperWhite | Target::HdrMinNits | Target::HdrMaxNits | Target::HdrFullFrameNits => {
@@ -796,6 +882,7 @@ fn ours_status(target: Target) -> String {
         Target::WrongGpuSr => larp_gpu::rr::wronggpu_sr::status(),
         Target::MfgUnlock => larp_gpu::mfg_unlock::status(),
         Target::MfgUnlocker => larp_gpu::mfg_unlocker::status(),
+        Target::FullSizeReflections => full_size_reflections_status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::Language
@@ -891,6 +978,32 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+/// Whether a Low graphics preset (`LARP_GRAPHICS=low`, `LARP_ULTRA_HIGH_FPS_TEST=1`,
+/// or `graphics_quality_preset = 0`) is active at startup.
+pub fn low_preset() -> bool {
+    if ultra_high_fps_test_enabled() {
+        return true;
+    }
+    if std::env::var("LARP_GRAPHICS")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("low"))
+    {
+        return true;
+    }
+    let guard = state();
+    let Some(s) = guard.as_ref() else {
+        return false;
+    };
+    s.opts.iter().any(|o| {
+        o.def.key == "graphics_quality_preset"
+            && o.env
+                .as_ref()
+                .map(|(_, v)| *v)
+                .or_else(|| o.running.map(|i| o.def.choices[i].value))
+                .is_some_and(|v| v < 0.5)
+    })
 }
 
 pub fn load(path: PathBuf) {
@@ -1258,6 +1371,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1275,6 +1389,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayTracing
             | Target::DistantRtShadows
             | Target::ReflectionResolution
+            | Target::FullSizeReflections
             | Target::Fsr4Int8
             | Target::RayReconstruction
             | Target::WrongGpuSr
@@ -1339,6 +1454,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::AntiLag2
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1356,6 +1472,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayTracing
             | Target::DistantRtShadows
             | Target::ReflectionResolution
+            | Target::FullSizeReflections
             | Target::Fsr4Int8
             | Target::RayReconstruction
             | Target::WrongGpuSr
@@ -2171,5 +2288,35 @@ mod floor_tests {
         assert!(hdr_refresh_due(HDR_REFRESH_RESTORE, false, None));
         assert_eq!(hdr_refresh_nudge(1000.0), 999.0);
         assert_eq!(hdr_refresh_nudge(400.0), 401.0);
+    }
+
+    #[test]
+    fn fsr_version_and_full_size_reflections_parsing() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::FsrVersion).unwrap();
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(parse(def, "fsr3"), Some(Some(0)));
+        assert_eq!(parse(def, "3"), Some(Some(0)));
+        assert_eq!(parse(def, "fsr4"), Some(Some(1)));
+        assert_eq!(parse(def, "4"), Some(Some(1)));
+        assert_eq!(parse(def, "cyboman"), Some(Some(2)));
+        assert_eq!(parse(def, "cyboman_exact"), Some(Some(2)));
+        assert_eq!(parse(def, "cyboman_lite_exact"), Some(Some(3)));
+        assert_eq!(parse(def, "cyboman_lossy"), None);
+
+        let refl = SETTINGS.iter().find(|s| s.target == Target::FullSizeReflections).unwrap();
+        assert_eq!(parse(refl, "default"), Some(None));
+        assert_eq!(parse(refl, "off"), Some(Some(0)));
+        assert_eq!(parse(refl, "on"), Some(Some(1)));
+        set_full_size_reflections_state(full_size_reflections_state::NOT_ASKED);
+        FULL_SIZE_REFLECTIONS.store(false, Ordering::Relaxed);
+        assert_eq!(full_size_reflections_status(), "");
+        FULL_SIZE_REFLECTIONS.store(true, Ordering::Relaxed);
+        assert_eq!(full_size_reflections_status(), "on from the next start");
+        set_full_size_reflections_state(full_size_reflections_state::ACTIVE);
+        assert_eq!(full_size_reflections_status(), "active at global illumination quality High");
+        set_full_size_reflections_state(full_size_reflections_state::SUPERSEDED);
+        assert!(full_size_reflections_status().contains("Reflection resolution"));
+        set_full_size_reflections_state(full_size_reflections_state::NOT_ASKED);
+        FULL_SIZE_REFLECTIONS.store(false, Ordering::Relaxed);
     }
 }

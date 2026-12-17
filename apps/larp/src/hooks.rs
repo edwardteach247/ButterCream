@@ -556,21 +556,65 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     Ok(())
 }
 
+/// Minimum UI pool size (`82 MiB`, stock Series S allocation) enforced when
+/// Series S or Low presets run on 4K output (`Panzanella/linux-native` `39ad84b`
+/// `UI_POOL` offset/budget reference; avoids allocator OOM on Series S target layout).
+const UI_POOL_FLOOR_SERIES_S_LOW: u32 = 0x0520_0000;
+
+/// Effective UI memory pool size for `(w, h)`, enforcing `>= 82 MiB` when
+/// Series S or Low presets run on 4K output.
+pub(crate) fn effective_ui_pool_bytes(series_s: bool, low_preset: bool, (w, h): (u32, u32)) -> u32 {
+    let base = ui_pool_bytes_for(w, h);
+    if (series_s || low_preset) && (w, h) == (3840, 2160) {
+        base.max(UI_POOL_FLOOR_SERIES_S_LOW)
+    } else {
+        base
+    }
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
+/// Also enforces `>= 0x0520_0000` (`82 MiB`) for Series S / Low presets at 4K.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
     const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
     const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+    const UI_POOL_CHECK: usize = 0x0247_AF2B; // jbe +1 over int3 (slack <= 2 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+    let low_preset = larp_hle::settings::low_preset();
+    let base_pool = ui_pool_bytes_for(w, h);
+    let pool = effective_ui_pool_bytes(series_s, low_preset, (w, h));
+    let floored = pool > base_pool;
+    // Stock Series X @ 3840x2160 (legacy flag 0, non-Low) and Stock Series S @ 1920x1080 need no patch.
+    if (!series_s && !floored && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
         larp_hle::dlss::render_pools_ready(w, h);
         return;
     }
-    let pool = ui_pool_bytes_for(w, h);
+    let relax_slack_check = || {
+        // When the pool is kept above `base_pool` (e.g. 82 MiB floor at 4K with
+        // legacy UI plane off), relax the <=2 MiB slack assert so the extra room
+        // does not trip `+0x247AF2D`.
+        if floored {
+            // SAFETY: verified retail build hash and exact 2-byte opcode (`jbe +1` -> `jmp +1`).
+            if let Err(e) = unsafe { larp_loader::patch(base + UI_POOL_CHECK, &[0x76, 0x01], &[0xeb, 0x01]) } {
+                tracing::warn!("hook: UI pool slack check at title+{UI_POOL_CHECK:#x} not patched: {e}");
+            }
+        }
+    };
+    if series_s && pool == UI_POOL_FLOOR_SERIES_S_LOW {
+        // Stock `UI_POOL_S` is already 0x0520_0000 (82 MiB); preserve it without shrinking to 64 MiB.
+        relax_slack_check();
+        larp_hle::dlss::render_pools_ready(w, h);
+        tracing::info!(
+            width = w,
+            height = h,
+            pool_mb = pool >> 20,
+            "hook: preserved stock 82 MiB Series S UI pool floor at {w}x{h}"
+        );
+        return;
+    }
     let bytes = pool.to_le_bytes();
     let (rva, expected, replacement) = if series_s {
         (
@@ -588,11 +632,13 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { larp_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
+            relax_slack_check();
             larp_hle::dlss::render_pools_ready(w, h);
             tracing::info!(
                 width = w,
                 height = h,
                 pool_mb = pool >> 20,
+                floored,
                 "hook: UI memory pool patched for custom resolution"
             );
             println!(
@@ -630,6 +676,12 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
+        assert_eq!(super::effective_ui_pool_bytes(false, false, (3840, 2160)), 0x0400_0000);
+        assert_eq!(super::effective_ui_pool_bytes(true, false, (3840, 2160)), 0x0520_0000);
+        assert_eq!(super::effective_ui_pool_bytes(false, true, (3840, 2160)), 0x0520_0000);
+        assert_eq!(super::effective_ui_pool_bytes(true, true, (3840, 2160)), 0x0520_0000);
+        assert_eq!(super::effective_ui_pool_bytes(true, false, (2560, 1440)), 0x05E0_0000);
+        assert_eq!(super::effective_ui_pool_bytes(true, false, (1280, 720)), 0x0480_0000);
     }
 }
 

@@ -74,6 +74,7 @@ mod thread_policy;
 #[cfg(windows)]
 mod tdr_cmd;
 mod tintfix;
+mod titlefixes;
 mod translate;
 mod vehfree;
 mod vehlock;
