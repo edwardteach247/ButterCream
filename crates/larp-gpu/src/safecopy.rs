@@ -140,8 +140,40 @@ std::arch::global_asm!(
     "22:",
     "test r8, r8",
     "jz 9f",
-    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 32]",
-    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm0",
+    // Strictly non-overlapping aligned tail inside `[rcx, rcx + r8)` so we never
+    // re-open an already-completed 64-byte Write-Combining line via `[rcx + r8 - 32]`.
+    "test r8, 16",
+    "jz 23f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "23:",
+    "test r8, 8",
+    "jz 24f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "24:",
+    "test r8, 4",
+    "jz 25f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "25:",
+    "test r8, 2",
+    "jz 26f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "26:",
+    "test r8, 1",
+    "jz 9f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
     "jmp 9f",
     // 32 <= len < 128
     "3:",
@@ -222,13 +254,15 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
 
-    // V3-2.8 / V4-E2: VEH-safe 256B/iter aligned-WC AVX2 copy (`dst=rcx, src=rdx, len=r8`).
+    // V3-2.8 / V4-E2 / C14-O3: VEH-safe 256B/iter aligned-WC AVX2 copy (`dst=rcx, src=rdx, len=r8`).
     // Replaces 64B `vmovdqu64 zmm0..3` (which suffered 1,457 PTI misaligned 64B cache-line
     // splits + Zen 4 256-bit ZMM double-pump + 112.9 PTI DRAM latency at 0.138 IPC) with
     // 64B-aligned WC store bursts using 256-bit `ymm0..ymm3` (Win64 volatile only!).
-    // Prefetches 2048 B ahead via `prefetchnta` ONLY while `r8 >= 2304` (`2048 + 256`) so
-    // prefetches stay strictly inside `[rdx, rdx + r8)` and never waste DTLB/MAB entries
-    // past the end of the source buffer.
+    // Warms `[rdx + 256 .. rdx + 512)` when `r8 >= 512`, then interleaves bounded 512B-ahead
+    // `prefetchnta` (2 lines per 128B half-iteration) while `r8 >= 768` (`512 + 256`) so
+    // `2-4 KiB` heapfeed WriteBacks are actually prefetched without exceeding Zen 4 MABs or
+    // touching past `[rdx, rdx + r8)`. Uses a strictly non-overlapping aligned tail so we
+    // never re-open an already-completed 64B WC line.
     ".p2align 4",
     ".globl larp_read_in_place_avx2_wide",
     ".def larp_read_in_place_avx2_wide; .scl 2; .type 32; .endef",
@@ -240,29 +274,44 @@ std::arch::global_asm!(
     ".globl larp_read_in_place_avx2_wide_start",
     "larp_read_in_place_avx2_wide_start:",
     // Align `dst` (`rcx`) to 64 bytes so every 256B loop iteration emits 4 aligned 64B WC bursts.
+    // When `r9 = 64 - (rcx & 63) <= 32`, write a single 32B `ymm` instead of 64B to avoid
+    // spilling an extra 32B into the next WC line (zero spill at `rcx & 63 == 32`).
     "mov rax, rcx",
     "and rax, 63",
     "jz 10f",
+    "mov r9, 64",
+    "sub r9, rax",
     "vmovdqu ymm0, ymmword ptr [rdx]",
+    "cmp r9, 32",
+    "jbe 102f",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymmword ptr [rcx], ymm0",
     "vmovdqu ymmword ptr [rcx + 32], ymm1",
-    "mov r9, 64",
-    "sub r9, rax",
+    "jmp 103f",
+    "102:",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "103:",
     "add rcx, r9",
     "add rdx, r9",
     "sub r8, r9",
     "10:",
-    // Guard `r8 >= 2048 + 256` before prefetching so all four `prefetchnta` lines
-    // (`[rdx + 2048 .. rdx + 2240]`) remain strictly within `[rdx, rdx + r8)`.
-    "cmp r8, 2304",
+    // Warm up `[rdx + 256 .. rdx + 512)` before entering the 256B loop when strictly in-bounds.
+    "cmp r8, 512",
     "jb 101f",
-    ".p2align 4",
+    "prefetchnta [rdx + 256]",
+    "prefetchnta [rdx + 320]",
+    "prefetchnta [rdx + 384]",
+    "prefetchnta [rdx + 448]",
+    // Guard `r8 >= 512 + 256` before prefetching so all four `prefetchnta` lines
+    // (`[rdx + 512 .. rdx + 704]`) remain strictly within `[rdx, rdx + r8)`.
+    // Bias `r8` down by 768 so `sub r8, 256; jae 100b` fuses into a single check.
+    "cmp r8, 768",
+    "jb 101f",
+    "sub r8, 768",
+    ".p2align 5",
     "100:",
-    "prefetchnta [rdx + 2048]",
-    "prefetchnta [rdx + 2112]",
-    "prefetchnta [rdx + 2176]",
-    "prefetchnta [rdx + 2240]",
+    "prefetchnta [rdx + 512]",
+    "prefetchnta [rdx + 576]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -271,6 +320,8 @@ std::arch::global_asm!(
     "vmovdqa ymmword ptr [rcx + 32], ymm1",
     "vmovdqa ymmword ptr [rcx + 64], ymm2",
     "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "prefetchnta [rdx + 640]",
+    "prefetchnta [rdx + 704]",
     "vmovdqu ymm0, ymmword ptr [rdx + 128]",
     "vmovdqu ymm1, ymmword ptr [rdx + 160]",
     "vmovdqu ymm2, ymmword ptr [rdx + 192]",
@@ -282,8 +333,8 @@ std::arch::global_asm!(
     "add rdx, 256",
     "add rcx, 256",
     "sub r8, 256",
-    "cmp r8, 2304",
     "jae 100b",
+    "add r8, 768",
     "101:",
     "cmp r8, 256",
     "jb 12f",
@@ -335,13 +386,50 @@ std::arch::global_asm!(
     "add rcx, 64",
     "sub r8, 64",
     "14:",
+    "cmp r8, 32",
+    "jb 140f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "140:",
     "test r8, r8",
     "jz 15f",
-    // Original `len >= 256`, so `[rdx + r8 - 64 .. rdx + r8)` is strictly in-bounds.
-    "vmovdqu ymm0, ymmword ptr [rdx + r8 - 64]",
-    "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
-    "vmovdqu ymmword ptr [rcx + r8 - 64], ymm0",
-    "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
+    // Strictly non-overlapping aligned tail inside `[rcx, rcx + r8)` so we never
+    // re-open an already-completed 64-byte Write-Combining line via `[rcx + r8 - 64]`.
+    "test r8, 16",
+    "jz 141f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqa xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "141:",
+    "test r8, 8",
+    "jz 142f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "142:",
+    "test r8, 4",
+    "jz 143f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "143:",
+    "test r8, 2",
+    "jz 144f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "144:",
+    "test r8, 1",
+    "jz 15f",
+    "movzx eax, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
     ".globl larp_read_in_place_avx2_wide_end",
     "larp_read_in_place_avx2_wide_end:",
     "15:",
@@ -376,12 +464,17 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_wide_fault: u8;
 }
 
+#[cfg(target_arch = "x86_64")]
+#[repr(align(64))]
+struct AlignedCopyMode(std::sync::atomic::AtomicU8);
+
 /// Combined VEH-installed + copy ISA mode: `0` = uninitialized, `1` = `rep movsb`,
 /// `2` = AVX2 128B/iter (`larp_read_in_place_avx2`), `3` = AVX2 256B/iter wide-WC
 /// (`larp_read_in_place_avx2_wide`). Write-once (`0 -> {1, 2, 3}`) after `install()`.
 /// Eliminates separate `Once::call_once` + `OnceLock::get_or_init` checks on `136M` calls.
+/// 64-byte aligned to avoid false sharing with mutable `NOT_IN_PLACE` counters.
 #[cfg(target_arch = "x86_64")]
-static COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static COPY_MODE: AlignedCopyMode = AlignedCopyMode(std::sync::atomic::AtomicU8::new(0));
 
 #[cfg(target_arch = "x86_64")]
 #[cold]
@@ -393,7 +486,7 @@ fn init_copy_mode() -> u8 {
     let wide_wc = avx2
         && !matches!(std::env::var("LARP_SAFECOPY_AVX512").ok().as_deref(), Some("0" | "false" | "off"));
     let mode = if wide_wc { 3 } else if avx2 { 2 } else { 1 };
-    COPY_MODE.store(mode, std::sync::atomic::Ordering::Release);
+    COPY_MODE.0.store(mode, std::sync::atomic::Ordering::Release);
     mode
 }
 
@@ -404,7 +497,7 @@ unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
     // locked handler list and publishes with `Release`; on x86_64 TSO, `Relaxed`
     // avoids pinning a compiler acquire barrier on the hot copy path while preserving
     // load-load order and `0 -> init_copy_mode()` once-initialization.
-    let mut mode = COPY_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    let mut mode = COPY_MODE.0.load(std::sync::atomic::Ordering::Relaxed);
     if mode == 0 {
         mode = init_copy_mode();
     }
@@ -861,6 +954,148 @@ mod tests {
                     // Crossing 1 byte into the uncommitted guard page must cleanly return 1.
                     let rc = read_in_place_raw(dst.as_mut_ptr(), page0.add(start), len + 1);
                     assert_eq!(rc, 1, "expected guard fault len={}", len + 1);
+                }
+            }
+            VirtualFree(region as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn copy_variants_cover_all_alignments_sizes_and_veh_ranges() {
+        install();
+        assert_eq!(std::mem::align_of::<AlignedCopyMode>(), 64);
+        assert_eq!(std::ptr::addr_of!(COPY_MODE) as usize & 63, 0);
+
+        // Verify VEH fault-handler IP ranges are strictly ordered and non-overlapping.
+        let rep_at = std::ptr::addr_of!(larp_read_in_place_at) as usize;
+        let rep_fault = std::ptr::addr_of!(larp_read_in_place_fault) as usize;
+        let avx_start = std::ptr::addr_of!(larp_read_in_place_avx2_start) as usize;
+        let avx_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
+        let avx_fault = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as usize;
+        let wide_start = std::ptr::addr_of!(larp_read_in_place_avx2_wide_start) as usize;
+        let wide_end = std::ptr::addr_of!(larp_read_in_place_avx2_wide_end) as usize;
+        let wide_fault = std::ptr::addr_of!(larp_read_in_place_avx2_wide_fault) as usize;
+        assert!(rep_at < rep_fault);
+        assert!(avx_start < avx_end && avx_end <= avx_fault);
+        assert!(wide_start < wide_end && wide_end <= wide_fault);
+        assert!(avx_end <= wide_start || wide_end <= avx_start);
+        assert!(rep_at < avx_start || rep_at >= avx_end);
+        assert!(rep_at < wide_start || rep_at >= wide_end);
+
+        let mut fns: Vec<(&str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> =
+            vec![("rep_movsb", larp_read_in_place)];
+        if std::is_x86_feature_detected!("avx2") {
+            fns.push(("avx2", larp_read_in_place_avx2));
+            fns.push(("avx2_wide", larp_read_in_place_avx2_wide));
+        }
+
+        let src: Vec<u8> = (0..10_000).map(|i| ((i * 173 + 41) & 0xFF) as u8).collect();
+        let mut dst = vec![0xA5u8; 10_000];
+        // Leave 64 bytes of leading guard space so we can always check `dst[base + dst_off - 1]`.
+        let base = 64usize;
+
+        // Every `dst_off` in `0..64` against key boundary sizes (including warmup 512,
+        // prefetch loop 768, 1024, and former 2304 thresholds).
+        let mut boundary_sizes: Vec<usize> = (0..=512).collect();
+        boundary_sizes.extend([
+            767, 768, 769, 831, 832, 1023, 1024, 1025, 1279, 1280, 1281, 2303, 2304, 2305, 4095, 4096, 4097, 8192,
+        ]);
+        for &len in &boundary_sizes {
+            for dst_off in 0..64usize {
+                let src_off = (dst_off.wrapping_mul(5) + 11) & 63;
+                let d0 = base + dst_off;
+                for &(name, copy_fn) in &fns {
+                    dst[d0 - 1..d0 + len + 1].fill(0x5A);
+                    let rc = unsafe { copy_fn(dst.as_mut_ptr().add(d0), src.as_ptr().add(src_off), len) };
+                    assert_eq!(rc, 0, "fn={name} len={len} dst_off={dst_off}");
+                    assert_eq!(dst[d0 - 1], 0x5A, "underrun fn={name} len={len} dst_off={dst_off}");
+                    assert_eq!(dst[d0 + len], 0x5A, "overrun fn={name} len={len} dst_off={dst_off}");
+                    assert_eq!(
+                        &dst[d0..d0 + len],
+                        &src[src_off..src_off + len],
+                        "mismatch fn={name} len={len} dst_off={dst_off}"
+                    );
+                }
+            }
+        }
+
+        // Full `64 x 64` `(dst_off, src_off)` matrix on representative sizes covering head/tail/loop paths.
+        for &len in &[0usize, 1, 15, 16, 31, 32, 33, 63, 64, 127, 128, 255, 256, 319, 512, 768, 769, 1024] {
+            for dst_off in 0..64usize {
+                let d0 = base + dst_off;
+                for src_off in 0..64usize {
+                    for &(name, copy_fn) in &fns {
+                        dst[d0 - 1] = 0xC3;
+                        dst[d0 + len] = 0x3C;
+                        let rc = unsafe { copy_fn(dst.as_mut_ptr().add(d0), src.as_ptr().add(src_off), len) };
+                        assert_eq!(rc, 0, "fn={name} len={len} dst={dst_off} src={src_off}");
+                        assert_eq!(dst[d0 - 1], 0xC3);
+                        assert_eq!(dst[d0 + len], 0x3C);
+                        assert_eq!(&dst[d0..d0 + len], &src[src_off..src_off + len]);
+                    }
+                }
+            }
+        }
+
+        // Every size `0..=8192` with rotating `(dst_off, src_off)` covering all `0..64`.
+        for len in 0..=8192usize {
+            let dst_off = len & 63;
+            let src_off = (len * 7 + 3) & 63;
+            let d0 = base + dst_off;
+            for &(name, copy_fn) in &fns {
+                dst[d0 - 1] = 0x69;
+                dst[d0 + len] = 0x96;
+                let rc = unsafe { copy_fn(dst.as_mut_ptr().add(d0), src.as_ptr().add(src_off), len) };
+                assert_eq!(rc, 0, "fn={name} len={len}");
+                assert_eq!(dst[d0 - 1], 0x69);
+                assert_eq!(dst[d0 + len], 0x96);
+                assert_eq!(&dst[d0..d0 + len], &src[src_off..src_off + len]);
+            }
+        }
+
+        // Direct per-variant VEH fault recovery on guard page and 1 byte past committed page.
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        unsafe {
+            let region = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_NOACCESS) as *mut u8;
+            assert!(!region.is_null());
+            let page0 = VirtualAlloc(region as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert_eq!(page0, region);
+            let committed = std::slice::from_raw_parts_mut(page0, 4096);
+            for (i, b) in committed.iter_mut().enumerate() {
+                *b = ((i * 59 + 13) & 0xFF) as u8;
+            }
+            let guard = page0.add(4096);
+            let fault_sizes = [
+                1usize, 3, 7, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 511, 512, 767, 768, 769, 1023, 1024, 2048,
+                2304, 4095, 4096,
+            ];
+            for &(name, copy_fn) in &fns {
+                for &len in &fault_sizes {
+                    assert_eq!(copy_fn(dst.as_mut_ptr(), guard, len), 1, "guard fault fn={name} len={len}");
+                    let start = 4096 - len;
+                    for &dst_off in &[0usize, 1, 16, 31, 32, 33, 63] {
+                        let d0 = base + dst_off;
+                        dst[d0 - 1] = 0xE1;
+                        dst[d0 + len] = 0x1E;
+                        assert_eq!(
+                            copy_fn(dst.as_mut_ptr().add(d0), page0.add(start), len),
+                            0,
+                            "exact tail fn={name} len={len} dst_off={dst_off}"
+                        );
+                        assert_eq!(dst[d0 - 1], 0xE1);
+                        assert_eq!(dst[d0 + len], 0x1E);
+                        assert_eq!(&dst[d0..d0 + len], &committed[start..4096]);
+                    }
+                    for &dst_off in &[0usize, 1, 31, 32, 63] {
+                        assert_eq!(
+                            copy_fn(dst.as_mut_ptr().add(base + dst_off), page0.add(start), len + 1),
+                            1,
+                            "cross-page fault fn={name} len={} dst_off={dst_off}",
+                            len + 1
+                        );
+                    }
                 }
             }
             VirtualFree(region as *mut _, 0, MEM_RELEASE);
