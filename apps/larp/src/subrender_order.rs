@@ -219,72 +219,185 @@ fn lf_ring_enabled() -> bool {
 ///
 /// Replaces RAGE's 128-slot `RING` (`0x09C3_BA30`) + `RING_LOCK` (`0x09C3_BE30`)
 /// completely:
-/// - **Wait-free push:** Single producer (render thread) writes `meta[i]` +
-///   tagged `(gen << 48) | task` into `entries[i]` and publishes `occ_mask[i >> 6]`.
-/// - **Lock-free LPT pop:** Recording workers scan only set bits in the 4-word
-///   `occ_mask` (~15 ns), select the heaviest ready task within `REACH = 60` of
-///   `min_num`, claim it with a single `entries[i].compare_exchange(raw, 0)`,
-///   and then clear `occ_mask` bit `i` (strictly releasing slot `i` back to the
-///   producer with zero ABA or reuse races).
+/// - **Wait-free push:** Single producer (render thread) writes `task` + `meta`
+///   into `slots[i]`, publishes `seq` from even to odd (`Release`), sets
+///   `occ_mask[i >> 6]`, and wakes a parked consumer only when `pop_waiters != 0`.
+/// - **Lock-free LPT pop:** Recording workers scan only set bits in the 4
+///   cache-line-padded `occ_mask` words (~15 ns), snapshot `(task, meta)` under
+///   `slots[i].seq` to prevent snapshot tears, select the heaviest ready task
+///   within `REACH = 60` of `min_num` using an uninitialized stack buffer, claim
+///   it with a single `slots[i].seq.compare_exchange(seq, seq + 1)`, and then
+///   clear `occ_mask` bit `i` (strictly releasing slot `i` back to the producer
+///   with zero 64-bit ABA or reuse races).
 /// - **Null sentinels (`task == 0`):** Counted separately in `null_sentinels`
 ///   and only dispensed once all real tasks (`occ_mask == [0; 4]`) have been
-///   claimed, guaranteeing every real task runs before workers exit the row.
+///   claimed (re-checked after reading `null_sentinels`), guaranteeing every real
+///   task runs before workers exit the row.
 const LF_RING_CAP: usize = 256;
-const LF_PTR_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const LF_SPIN_LIMIT: u32 = 32;
+const LF_YIELD_LIMIT: u32 = 64;
+const LF_WAIT_TIMEOUT_MS: u32 = 5;
 
 #[repr(align(64))]
 struct AlignedAtomicU32(AtomicU32);
 
 #[repr(align(64))]
-struct AlignedOccMask([AtomicU64; 4]);
+struct AlignedAtomicU64(AtomicU64);
+
+#[repr(C, align(32))]
+struct LfSlot {
+    /// Even = unoccupied/being written/claimed; odd = live and claimable.
+    /// Consumers claim via `CAS(seq, seq + 1)` so `task` and `meta` are never torn.
+    seq: AtomicU64,
+    task: AtomicU64,
+    meta: AtomicU64,
+}
+
+impl LfSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            task: AtomicU64::new(0),
+            meta: AtomicU64::new(0),
+        }
+    }
+}
+
+#[inline]
+fn wait_on_u32(addr: &AtomicU32, expected: u32, timeout_ms: u32) {
+    // SAFETY: `addr` and `expected` are aligned 4-byte integers live for the call.
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::WaitOnAddress(
+            (addr as *const AtomicU32).cast::<std::ffi::c_void>(),
+            (&expected as *const u32).cast::<std::ffi::c_void>(),
+            size_of::<u32>(),
+            timeout_ms,
+        );
+    }
+}
+
+#[inline(always)]
+fn yield_thread() {
+    // SAFETY: standard Win32 scheduler yield.
+    unsafe {
+        let _ = windows_sys::Win32::System::Threading::SwitchToThread();
+    }
+}
 
 struct LfTaskRing {
-    occ_mask: AlignedOccMask,
+    occ_mask: [AlignedAtomicU64; 4],
     write_cursor: AlignedAtomicU32,
-    gen_counter: AlignedAtomicU32,
     null_sentinels: AlignedAtomicU32,
-    entries: [AtomicU64; LF_RING_CAP],
-    meta: [AtomicU64; LF_RING_CAP],
+    pop_waiters: AlignedAtomicU32,
+    pop_epoch: AlignedAtomicU32,
+    push_waiters: AlignedAtomicU32,
+    push_epoch: AlignedAtomicU32,
+    slots: [LfSlot; LF_RING_CAP],
 }
 
 impl LfTaskRing {
     const fn new() -> Self {
         Self {
-            occ_mask: AlignedOccMask([
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-                AtomicU64::new(0),
-            ]),
+            occ_mask: [const { AlignedAtomicU64(AtomicU64::new(0)) }; 4],
             write_cursor: AlignedAtomicU32(AtomicU32::new(0)),
-            gen_counter: AlignedAtomicU32(AtomicU32::new(1)),
             null_sentinels: AlignedAtomicU32(AtomicU32::new(0)),
-            entries: [const { AtomicU64::new(0) }; LF_RING_CAP],
-            meta: [const { AtomicU64::new(0) }; LF_RING_CAP],
+            pop_waiters: AlignedAtomicU32(AtomicU32::new(0)),
+            pop_epoch: AlignedAtomicU32(AtomicU32::new(0)),
+            push_waiters: AlignedAtomicU32(AtomicU32::new(0)),
+            push_epoch: AlignedAtomicU32(AtomicU32::new(0)),
+            slots: [const { LfSlot::new() }; LF_RING_CAP],
         }
+    }
+
+    #[inline(always)]
+    fn any_occupied(&self) -> bool {
+        (self.occ_mask[0].0.load(Ordering::Acquire)
+            | self.occ_mask[1].0.load(Ordering::Acquire)
+            | self.occ_mask[2].0.load(Ordering::Acquire)
+            | self.occ_mask[3].0.load(Ordering::Acquire))
+            != 0
+    }
+
+    #[inline(always)]
+    fn all_occupied(&self) -> bool {
+        (self.occ_mask[0].0.load(Ordering::Acquire)
+            & self.occ_mask[1].0.load(Ordering::Acquire)
+            & self.occ_mask[2].0.load(Ordering::Acquire)
+            & self.occ_mask[3].0.load(Ordering::Acquire))
+            == u64::MAX
+    }
+
+    #[inline(always)]
+    fn wake_consumer_one(&self) {
+        // Paired with `SeqCst` publication before this call and `SeqCst` `pop_waiters` bump.
+        if self.pop_waiters.0.load(Ordering::SeqCst) != 0 {
+            self.pop_epoch.0.fetch_add(1, Ordering::Release);
+            // SAFETY: `pop_epoch` is a valid live `AtomicU32` address.
+            unsafe {
+                windows_sys::Win32::System::Threading::WakeByAddressSingle(
+                    (&raw const self.pop_epoch.0).cast::<std::ffi::c_void>(),
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn wake_producer(&self) {
+        // Paired with `SeqCst` `occ_mask.fetch_and` before this call and `SeqCst` `push_waiters` bump.
+        if self.push_waiters.0.load(Ordering::SeqCst) != 0 {
+            self.push_epoch.0.fetch_add(1, Ordering::Release);
+            // SAFETY: `push_epoch` is a valid live `AtomicU32` address.
+            unsafe {
+                windows_sys::Win32::System::Threading::WakeByAddressAll(
+                    (&raw const self.push_epoch.0).cast::<std::ffi::c_void>(),
+                );
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_for_work(&self) {
+        let epoch = self.pop_epoch.0.load(Ordering::Acquire);
+        self.pop_waiters.0.fetch_add(1, Ordering::SeqCst);
+        if !self.any_occupied() && self.null_sentinels.0.load(Ordering::Acquire) == 0 {
+            wait_on_u32(&self.pop_epoch.0, epoch, LF_WAIT_TIMEOUT_MS);
+        }
+        self.pop_waiters.0.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wait_while_full(&self) {
+        let epoch = self.push_epoch.0.load(Ordering::Acquire);
+        self.push_waiters.0.fetch_add(1, Ordering::SeqCst);
+        if self.all_occupied() {
+            wait_on_u32(&self.push_epoch.0, epoch, LF_WAIT_TIMEOUT_MS);
+        }
+        self.push_waiters.0.fetch_sub(1, Ordering::Relaxed);
     }
 
     #[inline]
     fn push(&self, task: u64, weight: u32, number: u32) {
         if task == 0 {
-            self.null_sentinels.0.fetch_add(1, Ordering::Release);
+            self.null_sentinels.0.fetch_add(1, Ordering::SeqCst);
+            self.wake_consumer_one();
             return;
         }
-        let ptr_bits = task & LF_PTR_MASK;
-        debug_assert_ne!(ptr_bits, 0);
         // Find an unoccupied slot (bit == 0 means no consumer owns or is reclaiming it).
+        let mut full_spins = 0u32;
         let slot = loop {
-            let start = self.write_cursor.0.fetch_add(1, Ordering::Relaxed) as usize & (LF_RING_CAP - 1);
+            let start = self.write_cursor.0.load(Relaxed) as usize & (LF_RING_CAP - 1);
             let word_idx = start >> 6;
             let bit = 1u64 << (start & 63);
-            if (self.occ_mask.0[word_idx].load(Ordering::Acquire) & bit) == 0 {
+            if (self.occ_mask[word_idx].0.load(Ordering::Acquire) & bit) == 0 {
                 break start;
             }
             // Fallback linear probe if cursor wrapped onto a still-occupied slot.
             let mut found = None;
             for off in 1..LF_RING_CAP {
                 let s = (start + off) & (LF_RING_CAP - 1);
-                if (self.occ_mask.0[s >> 6].load(Ordering::Acquire) & (1u64 << (s & 63))) == 0 {
+                if (self.occ_mask[s >> 6].0.load(Ordering::Acquire) & (1u64 << (s & 63))) == 0 {
                     found = Some(s);
                     break;
                 }
@@ -292,16 +405,27 @@ impl LfTaskRing {
             if let Some(s) = found {
                 break s;
             }
-            std::hint::spin_loop();
+            if full_spins < LF_SPIN_LIMIT {
+                std::hint::spin_loop();
+                full_spins += 1;
+            } else if full_spins < LF_YIELD_LIMIT {
+                yield_thread();
+                full_spins += 1;
+            } else {
+                self.wait_while_full();
+                full_spins = 0;
+            }
         };
-        let mut epoch_tag = (self.gen_counter.0.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u64;
-        if epoch_tag == 0 {
-            epoch_tag = 1;
-        }
+        self.write_cursor.0.store(slot.wrapping_add(1) as u32, Relaxed);
+        let entry = &self.slots[slot];
+        let cur_seq = entry.seq.load(Relaxed);
+        debug_assert_eq!(cur_seq & 1, 0, "lf_ring: reclaimed slot must have even sequence");
         let packed_meta = (u64::from(weight) << 32) | u64::from(number);
-        self.meta[slot].store(packed_meta, Ordering::Relaxed);
-        self.entries[slot].store((epoch_tag << 48) | ptr_bits, Ordering::Release);
-        self.occ_mask.0[slot >> 6].fetch_or(1u64 << (slot & 63), Ordering::Release);
+        entry.task.store(task, Relaxed);
+        entry.meta.store(packed_meta, Relaxed);
+        entry.seq.store(cur_seq.wrapping_add(1), Ordering::Release);
+        self.occ_mask[slot >> 6].0.fetch_or(1u64 << (slot & 63), Ordering::SeqCst);
+        self.wake_consumer_one();
     }
 
     #[inline]
@@ -312,20 +436,27 @@ impl LfTaskRing {
         #[derive(Clone, Copy)]
         struct Cand {
             slot: u8,
-            raw: u64,
+            seq: u64,
             task: u64,
             num: u32,
             weight: u32,
         }
-        let mut cands = [Cand { slot: 0, raw: 0, task: 0, num: 0, weight: 0 }; LF_RING_CAP];
-        loop {
-            let m0 = self.occ_mask.0[0].load(Ordering::Acquire);
-            let m1 = self.occ_mask.0[1].load(Ordering::Acquire);
-            let m2 = self.occ_mask.0[2].load(Ordering::Acquire);
-            let m3 = self.occ_mask.0[3].load(Ordering::Acquire);
+        let mut cands = [const { std::mem::MaybeUninit::<Cand>::uninit() }; LF_RING_CAP];
+        let mut idle_spins = 0u32;
+        let mut inflight_spins = 0u32;
+        'outer: loop {
+            let m0 = self.occ_mask[0].0.load(Ordering::Acquire);
+            let m1 = self.occ_mask[1].0.load(Ordering::Acquire);
+            let m2 = self.occ_mask[2].0.load(Ordering::Acquire);
+            let m3 = self.occ_mask[3].0.load(Ordering::Acquire);
             if (m0 | m1 | m2 | m3) == 0 {
                 let mut ns = self.null_sentinels.0.load(Ordering::Acquire);
                 while ns > 0 {
+                    // Re-check `occ_mask` after seeing `ns > 0` so a task pushed immediately
+                    // before the sentinel is never bypassed by an early sentinel return.
+                    if self.any_occupied() {
+                        continue 'outer;
+                    }
                     match self.null_sentinels.0.compare_exchange_weak(
                         ns,
                         ns - 1,
@@ -336,9 +467,19 @@ impl LfTaskRing {
                         Err(actual) => ns = actual,
                     }
                 }
-                std::hint::spin_loop();
+                if idle_spins < LF_SPIN_LIMIT {
+                    std::hint::spin_loop();
+                    idle_spins += 1;
+                } else if idle_spins < LF_YIELD_LIMIT {
+                    yield_thread();
+                    idle_spins += 1;
+                } else {
+                    self.wait_for_work();
+                    idle_spins = 0;
+                }
                 continue;
             }
+            idle_spins = 0;
 
             let masks = [m0, m1, m2, m3];
             let mut n = 0usize;
@@ -350,41 +491,55 @@ impl LfTaskRing {
                     let tz = w.trailing_zeros() as usize;
                     w &= w - 1;
                     let slot = base_slot + tz;
-                    let raw = self.entries[slot].load(Ordering::Acquire);
-                    if raw == 0 {
+                    let entry = &self.slots[slot];
+                    let s1 = entry.seq.load(Ordering::Acquire);
+                    if (s1 & 1) == 0 {
                         // Already claimed by another consumer whose occ_mask clear is in flight.
                         continue;
                     }
-                    let task = raw & LF_PTR_MASK;
-                    let md = self.meta[slot].load(Ordering::Relaxed);
+                    let task = entry.task.load(Relaxed);
+                    let md = entry.meta.load(Relaxed);
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    if entry.seq.load(Relaxed) != s1 {
+                        // Slot was claimed (and possibly reused) mid-snapshot; skip torn pair.
+                        continue;
+                    }
                     let num = md as u32;
                     let weight = (md >> 32) as u32;
                     if num < min_num {
                         min_num = num;
                     }
-                    cands[n] = Cand {
+                    cands[n].write(Cand {
                         slot: slot as u8,
-                        raw,
+                        seq: s1,
                         task,
                         num,
                         weight,
-                    };
+                    });
                     n += 1;
                 }
             }
 
             if n == 0 {
-                std::hint::spin_loop();
+                if inflight_spins < LF_SPIN_LIMIT {
+                    std::hint::spin_loop();
+                    inflight_spins += 1;
+                } else {
+                    yield_thread();
+                }
                 continue;
             }
+            inflight_spins = 0;
 
+            // SAFETY: `cands[0..n]` were all initialized above, and `n <= LF_RING_CAP`.
+            let active = unsafe { std::slice::from_raw_parts(cands.as_ptr().cast::<Cand>(), n) };
             let mut best_ready_idx: Option<usize> = None;
             let mut best_ready_w: u32 = 0;
             let mut best_ready_num: u32 = u32::MAX;
             let mut lowest_idx: usize = 0;
             let mut lowest_num: u32 = u32::MAX;
 
-            for (idx, c) in cands[..n].iter().enumerate() {
+            for (idx, c) in active.iter().enumerate() {
                 if c.num < lowest_num {
                     lowest_num = c.num;
                     lowest_idx = idx;
@@ -405,13 +560,15 @@ impl LfTaskRing {
                 }
             }
 
-            let chosen = cands[best_ready_idx.unwrap_or(lowest_idx)];
+            let chosen = active[best_ready_idx.unwrap_or(lowest_idx)];
             let slot = chosen.slot as usize;
-            if self.entries[slot]
-                .compare_exchange(chosen.raw, 0, Ordering::AcqRel, Ordering::Relaxed)
+            if self.slots[slot]
+                .seq
+                .compare_exchange(chosen.seq, chosen.seq.wrapping_add(1), Ordering::AcqRel, Relaxed)
                 .is_ok()
             {
-                self.occ_mask.0[slot >> 6].fetch_and(!(1u64 << (slot & 63)), Ordering::Release);
+                self.occ_mask[slot >> 6].0.fetch_and(!(1u64 << (slot & 63)), Ordering::SeqCst);
+                self.wake_producer();
                 return chosen.task;
             }
             // Contended steal on that exact slot: loop immediately and pick next best.
@@ -1251,6 +1408,61 @@ mod tests {
             for (i, c) in seen.iter().enumerate() {
                 assert_eq!(c.load(Ordering::Relaxed), 1, "task {i} seen count mismatch");
             }
+        }
+    }
+
+    #[test]
+    fn lf_ring_pads_occ_mask_wakes_parked_worker_and_handles_backpressure() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(size_of::<AlignedAtomicU64>(), 64);
+        assert_eq!(size_of::<LfSlot>(), 32);
+
+        // Parked single worker must wake and drain a task followed immediately by a sentinel.
+        let ring = Arc::new(LfTaskRing::new());
+        let r = Arc::clone(&ring);
+        let worker = std::thread::spawn(move || {
+            let first = r.pop_with(60, |_| true);
+            let end = r.pop_with(60, |_| true);
+            (first, end)
+        });
+        while ring.pop_waiters.0.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        ring.push(0x4000, 50, 0);
+        ring.push(0, 0, 0);
+        assert_eq!(worker.join().unwrap(), (0x4000, 0));
+
+        // Full-ring backpressure (> 256 tasks) across 4 concurrent consumers.
+        let total = LF_RING_CAP * 4;
+        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..total).map(|_| AtomicUsize::new(0)).collect());
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let r = Arc::clone(&ring);
+            let s = Arc::clone(&seen);
+            workers.push(std::thread::spawn(move || {
+                loop {
+                    let t = r.pop_with(60, |_| true);
+                    if t == 0 {
+                        break;
+                    }
+                    let idx = ((t - 0x10_000) / 48) as usize;
+                    s[idx].fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        }
+        for n in 0..total {
+            ring.push(0x10_000 + (n as u64) * 48, ((n * 17) % 1000) as u32, n as u32);
+        }
+        for _ in 0..4 {
+            ring.push(0, 0, 0);
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        for (i, c) in seen.iter().enumerate() {
+            assert_eq!(c.load(Ordering::Relaxed), 1, "backpressure task {i} seen mismatch");
         }
     }
 }

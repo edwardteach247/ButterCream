@@ -137,8 +137,14 @@ pub unsafe fn restore_after_patch(addr: usize, len: usize, old: u32) {
         (addr, len)
     };
     let mut ignored = 0u32;
-    unsafe {
-        let _ = VirtualProtect(p_addr as *const c_void, p_len, old, &mut ignored);
+    if unsafe { VirtualProtect(p_addr as *const c_void, p_len, old, &mut ignored) } == 0 {
+        tracing::warn!(
+            addr = format_args!("{p_addr:#x}"),
+            len = format_args!("{p_len:#x}"),
+            old = format_args!("{old:#x}"),
+            error = %std::io::Error::last_os_error(),
+            "restore_after_patch: VirtualProtect failed"
+        );
     }
 }
 
@@ -736,7 +742,7 @@ impl LoadedImage {
         let base = self.base();
         let g = m.granularity;
         let n_chunks = m.image_alloc_size / g;
-        let (mut rx, mut ro, mut rw, mut rwx) = (0usize, 0usize, 0usize, 0usize);
+        let (mut rx, mut ro, mut rw, mut rwx, mut failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
         let mut i = 0usize;
         while i < n_chunks {
             let start_rva = (i * g) as u32;
@@ -751,22 +757,49 @@ impl LoadedImage {
                 run_end += 1;
             }
             let count = run_end - i;
-            match prot {
-                PAGE_EXECUTE_READ => rx += count,
-                PAGE_READONLY => ro += count,
-                PAGE_READWRITE => rw += count,
-                _ => rwx += count,
-            }
+            let span_addr = base + i * g;
+            let span_len = count * g;
             let mut old = 0u32;
-            unsafe {
-                let _ = VirtualProtect((base + i * g) as *const c_void, count * g, prot, &mut old);
+            if unsafe { VirtualProtect(span_addr as *const c_void, span_len, prot, &mut old) } == 0 {
+                failed += 1;
+                rwx += count;
+                tracing::warn!(
+                    large_pages = m.large_pages,
+                    addr = format_args!("{span_addr:#x}"),
+                    rva = format_args!("{start_rva:#x}"),
+                    len = format_args!("{span_len:#x}"),
+                    prot = format_args!("{prot:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "V3-2.4 finalize_large_page_protections: VirtualProtect failed; span remains RWX"
+                );
+            } else {
+                match prot {
+                    PAGE_EXECUTE_READ => rx += count,
+                    PAGE_READONLY => ro += count,
+                    PAGE_READWRITE => rw += count,
+                    _ => rwx += count,
+                }
             }
             i = run_end;
         }
+        let mut stub_sealed = false;
         if m.stub_slab_base != 0 && m.stub_slab_len > 0 {
             let mut old = 0u32;
-            unsafe {
-                let _ = VirtualProtect(m.stub_slab_base as *const c_void, m.stub_slab_len, PAGE_EXECUTE_READ, &mut old);
+            if unsafe {
+                VirtualProtect(m.stub_slab_base as *const c_void, m.stub_slab_len, PAGE_EXECUTE_READ, &mut old)
+            } == 0
+            {
+                failed += 1;
+                tracing::warn!(
+                    large_pages = m.large_pages,
+                    addr = format_args!("{:#x}", m.stub_slab_base),
+                    len = format_args!("{:#x}", m.stub_slab_len),
+                    prot = format_args!("{PAGE_EXECUTE_READ:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "V3-2.4 finalize_large_page_protections: VirtualProtect failed for stub slab; slab remains RWX"
+                );
+            } else {
+                stub_sealed = true;
             }
         }
         MANUAL_FINALIZED.store(true, Ordering::Release);
@@ -780,6 +813,8 @@ impl LoadedImage {
             ro,
             rw,
             rwx,
+            stub_sealed,
+            failed,
             "V3-2.4 finalized manual image page protections"
         );
     }
