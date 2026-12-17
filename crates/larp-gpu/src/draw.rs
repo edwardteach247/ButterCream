@@ -3944,6 +3944,12 @@ impl Seen {
         (self.slot(n).live_gen & LIVE_EPOCH_MASK) == self.live_epoch
     }
 
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline(always)]
+    fn is_named_fast(&self, n: usize) -> bool {
+        (self.slot(n).live_gen & LIVE_EPOCH_MASK) == self.live_epoch
+    }
+
     /// Single-load combined check of `named`, `is_texture`, and `ready_fast`.
     #[inline(always)]
     fn named_and_ready(&self, n: usize, kind: ResourceType) -> (bool, Option<Lasts>) {
@@ -15588,7 +15594,7 @@ impl State {
         let bytes_word = if may_be_bytes
             && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
         {
-            let placed_active = get_stage_ctx(&mut s.stage_ctx_local, stage_ctx_cache, s.now.moved).placed_active;
+            let placed_active = cached_placed_active(&s.stage_ctx_local, stage_ctx_cache);
             let hv_range = get_hv_range(&mut s.hv_range, ctx.host);
             bytes_word_from_range_ctx(
                 ctx.list,
@@ -15856,7 +15862,7 @@ impl State {
             let bytes_word = if may_be_bytes
                 && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
             {
-                let placed_active = get_stage_ctx(&mut stage_ctx_local, req.stage_ctx_cache, req.now.moved).placed_active;
+                let placed_active = cached_placed_active(&stage_ctx_local, req.stage_ctx_cache);
                 bytes_word_from_range_ctx(
                     ctx.list,
                     req.list_id,
@@ -15988,6 +15994,28 @@ impl State {
                             pair
                         } else {
                             let stage_ctx = get_stage_ctx(&mut stage_ctx_local, req.stage_ctx_cache, req.now.moved);
+                            #[cfg(not(feature = "diagnostics"))]
+                            if ctx.staged_here && is_transient && all_in_heap && i + 1 < n_entries {
+                                // SAFETY: `i + 1 < n_entries == built.entries.len()`.
+                                let next_k = unsafe { (*entries_ptr.add(i + 1)) & tablefill::INDEX };
+                                if req.reads.has_fast(reads_single, reads_bits0, next_k) {
+                                    let next_ptr = (req.table + u64::from(next_k) * 32) as *const u64;
+                                    // SAFETY: thread-private immutable transient table; `all_in_heap`
+                                    // guarantees 32 readable bytes (already prefetched at `i + 4`).
+                                    let (w0, w1, w3_lo) = unsafe {
+                                        (
+                                            next_ptr.read_unaligned(),
+                                            next_ptr.add(1).read_unaligned(),
+                                            next_ptr.add(3).read_unaligned() as u32,
+                                        )
+                                    };
+                                    if let Some((next_n, next_kept)) = stage_ctx.tls_peek_kept_for_raw(w0, w1, w3_lo)
+                                        && !self.seen.is_named_fast(next_n)
+                                    {
+                                        crate::descriptor::stage::prefetch_kept(next_kept);
+                                    }
+                                }
+                            }
                             let entry = self.list_entry(
                                 ctx,
                                 in_range,
@@ -17816,6 +17844,16 @@ impl State {
                                 });
                             }
                         }
+                        // Overlap `Kept` CL0 fetch with the 2-level `Seen::pages` probe on
+                        // `STAGE_TLS` misses (`entry.view` shares `entry.key`'s cache line).
+                        if read
+                            && matches!(
+                                hint,
+                                stage::QuickHint::TableEntry { .. } | stage::QuickHint::PlacedEntry { .. }
+                            )
+                        {
+                            stage::prefetch_quick_hint(&hint);
+                        }
                         if let Some(n) = stage_ctx_val.numbered(q.index) {
                             let (named, ready) = self.seen.named_and_ready(n, kind);
                             if !named {
@@ -17858,7 +17896,9 @@ impl State {
                     }
                     stage::QuickLookup::Miss => stage::QuickHint::None,
                 };
-                stage::prefetch_quick_hint(&kept_hint);
+                if !read || matches!(kept_hint, stage::QuickHint::Kept(_)) {
+                    stage::prefetch_quick_hint(&kept_hint);
+                }
                 return self.list_entry_finish_take(
                     ctx,
                     &r,
@@ -17903,7 +17943,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let &ListEntryCtx { list, stores, .. } = ctx;
-        let cold_view = match stage::finish_take_ctx(r, &self.live, *stage_ctx, *kept_hint) {
+        let cold_view = match stage::finish_take_ctx_ref(r, &self.live, stage_ctx, *kept_hint) {
             Got::Staged(taken) => {
                 if let Some(t) = touched_counts.as_deref_mut() {
                     *t = true;
@@ -22121,7 +22161,21 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
 #[inline(always)]
-fn stage_ctx_for(
+fn cached_placed_active(
+    local: &Option<crate::descriptor::stage::StageLookupCtx>,
+    cache: &Option<crate::descriptor::stage::StageLookupCtx>,
+) -> bool {
+    if let Some(c) = local {
+        c.placed_active
+    } else if let Some(c) = cache {
+        c.placed_active
+    } else {
+        crate::descriptor::stage::placed_active()
+    }
+}
+
+#[inline(never)]
+fn stage_ctx_miss(
     cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
     moved: [u64; 3],
 ) -> crate::descriptor::stage::StageLookupCtx {
@@ -22133,6 +22187,19 @@ fn stage_ctx_for(
         *cache = Some(c);
         c
     }
+}
+
+#[inline(always)]
+fn stage_ctx_for(
+    cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+    moved: [u64; 3],
+) -> crate::descriptor::stage::StageLookupCtx {
+    if let Some(c) = cache.as_ref()
+        && c.moved == moved
+    {
+        return *c;
+    }
+    stage_ctx_miss(cache, moved)
 }
 
 #[cold]
@@ -22573,20 +22640,23 @@ fn readable_unstaged(
 /// safe without holding extra `Arc`s because `HostList` pins every accepted
 /// resource until reset.
 #[cfg(not(feature = "diagnostics"))]
+const READABLE_L1_LEN: usize = 32;
+
+#[cfg(not(feature = "diagnostics"))]
 #[derive(Default)]
 struct ReadableL1Cache {
     shadow_list: u64,
-    shadows: [usize; 16],
+    shadows: [usize; READABLE_L1_LEN],
     tex_list: u64,
     tex_writes: u64,
-    textures: [usize; 16],
+    textures: [usize; READABLE_L1_LEN],
 }
 
 #[cfg(not(feature = "diagnostics"))]
 impl ReadableL1Cache {
     #[inline(always)]
     fn slot(ptr: usize) -> usize {
-        ((ptr >> 6) ^ (ptr >> 12)) & 15
+        ((ptr >> 6) ^ (ptr >> 12)) & (READABLE_L1_LEN - 1)
     }
 
     #[inline(always)]
@@ -22602,7 +22672,7 @@ impl ReadableL1Cache {
     fn insert_shadow(&mut self, list_id: u64, ptr: usize, writes: bool) {
         if self.shadow_list != list_id {
             self.shadow_list = list_id;
-            self.shadows = [0; 16];
+            self.shadows = [0; READABLE_L1_LEN];
         }
         self.shadows[Self::slot(ptr)] = ptr | usize::from(writes);
     }
@@ -22617,10 +22687,37 @@ impl ReadableL1Cache {
         if self.tex_list != list_id || self.tex_writes != tex_writes {
             self.tex_list = list_id;
             self.tex_writes = tex_writes;
-            self.textures = [0; 16];
+            self.textures = [0; READABLE_L1_LEN];
         }
         self.textures[Self::slot(ptr)] = ptr;
     }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline(never)]
+fn readable_texture_side_staged_slow(
+    list: &HostList,
+    kind: ResourceType,
+    tview: &View,
+    kept: &crate::descriptor::host::TextureUse,
+    cast_dirty: &mut bool,
+    cast_use: &mut CastUse,
+) -> Option<Steady> {
+    let placed_is_some = kept.placed.is_some();
+    let resolved_view = kept.placed.as_ref().unwrap_or(tview);
+    readable_texture_side(
+        list,
+        kind,
+        resolved_view,
+        kept.side.cast,
+        kept.side.copy.as_ref(),
+        kept.side.twin.as_ref(),
+        kept.side.alias,
+        placed_is_some,
+        true,
+        cast_dirty,
+        cast_use,
+    )
 }
 
 /// Specialized staged-entry path of [`readable`]: avoids passing an unused
@@ -22650,21 +22747,24 @@ fn readable_staged(
         }
         match taken.resolve_fast(kind == ResourceType::Srv) {
             crate::descriptor::stage::StagedFast::Buffer { shadow, address, len } => {
-                if kind != ResourceType::Uav {
+                let cache_key = if kind != ResourceType::Uav {
                     let list_id = list.id();
                     let ptr = std::sync::Arc::as_ptr(shadow) as usize;
                     if let Some(writes) = readable_cache.lookup_shadow(list_id, ptr) {
                         return Some(Steady::Held { writes });
                     }
-                    shadow.used_again();
-                    let res = readable_buffer(list, kind, shadow, address, len, stores, fed_held_list);
-                    if let Some(Steady::Held { writes }) = res {
-                        readable_cache.insert_shadow(list_id, ptr, writes);
-                    }
-                    return res;
-                }
+                    Some((list_id, ptr))
+                } else {
+                    None
+                };
                 shadow.used_again();
-                readable_buffer(list, kind, shadow, address, len, stores, fed_held_list)
+                let res = readable_buffer(list, kind, shadow, address, len, stores, fed_held_list);
+                if let Some((list_id, ptr)) = cache_key
+                    && let Some(Steady::Held { writes }) = res
+                {
+                    readable_cache.insert_shadow(list_id, ptr, writes);
+                }
+                res
             }
             crate::descriptor::stage::StagedFast::ShaderTexture { resource, copy, placed } => {
                 let list_id = list.id();
@@ -22687,21 +22787,7 @@ fn readable_staged(
                 None
             }
             crate::descriptor::stage::StagedFast::Texture { view: tview, texture: Some(kept) } => {
-                let placed_is_some = kept.placed.is_some();
-                let resolved_view = kept.placed.as_ref().unwrap_or(tview);
-                readable_texture_side(
-                    list,
-                    kind,
-                    resolved_view,
-                    kept.side.cast,
-                    kept.side.copy.as_ref(),
-                    kept.side.twin.as_ref(),
-                    kept.side.alias,
-                    placed_is_some,
-                    true,
-                    cast_dirty,
-                    cast_use,
-                )
+                readable_texture_side_staged_slow(list, kind, tview, kept, cast_dirty, cast_use)
             }
             crate::descriptor::stage::StagedFast::Texture { view: uview, texture: None }
             | crate::descriptor::stage::StagedFast::Other { view: uview } => {
