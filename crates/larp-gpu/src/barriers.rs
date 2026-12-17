@@ -3015,6 +3015,10 @@ pub(crate) struct Read {
     /// Folded during [`Read::texture`]: whether any emitted texture barrier
     /// discards contents (`DISCARD` flag or `LAYOUT_UNDEFINED`).
     invalidates_twin: bool,
+    /// Folded during [`Read::texture_with`]: whether any emitted texture barrier
+    /// belongs to a depth-twin texture or triggers aliased-discard zeroing.
+    any_tex_twin: bool,
+    any_tex_aliased_zero: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -3106,6 +3110,8 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
     read.direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
     read.refused = 0;
     read.invalidates_twin = false;
+    read.any_tex_twin = false;
+    read.any_tex_aliased_zero = false;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -3819,6 +3825,8 @@ impl Read {
         let discards = tex.discards_contents();
         let aliased_zero = is_aliased_clear | is_aliased_copy;
         self.invalidates_twin |= discards;
+        self.any_tex_twin |= has_twin;
+        self.any_tex_aliased_zero |= aliased_zero;
         self.textures.push(tex);
         self.tex_no_elide.push(has_twin | aliased_zero | discards);
         self.says.push((at, aliased_zero | written_layout(r.layout[1])));
@@ -5642,10 +5650,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
             }
         }
-        // Narrow concrete single-purpose texture barriers BEFORE `tracker.process_textures`
-        // and `deep::refine_textures` while `read.tex_no_elide` indices strictly match `read.textures`.
+        // Narrow concrete single-purpose (and explicit-access `*GENERIC_READ`) texture barriers
+        // BEFORE `tracker.process_textures` and `deep::refine_textures` while `read.tex_no_elide`
+        // indices strictly match `read.textures`.
         if !read.textures.is_empty() && graph::on() {
-            graph::narrow_textures(&mut read.textures, &read.tex_no_elide, true, is_compute);
+            let allow_discard_after = !(read.any_tex_twin | read.any_tex_aliased_zero);
+            let allow_before_rt_dsv = !read.any_tex_aliased_zero && read.twins.is_empty();
+            graph::narrow_textures_with(
+                &mut read.textures,
+                &read.tex_no_elide,
+                true,
+                allow_discard_after,
+                allow_before_rt_dsv,
+                is_compute,
+            );
         }
         if !is_compute
             && (bflags & BF_EXACT_BARRIER_SYNC) != 0
@@ -5773,10 +5791,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, has_side_effects) {
                 if !has_side_effects && graph::on() {
-                    graph::optimize_batch_for(
+                    graph::optimize_batch_for_opts(
                         &mut read.kept,
                         &mut read.buffers,
                         &mut read.textures,
+                        false,
                         false,
                         is_compute,
                     );

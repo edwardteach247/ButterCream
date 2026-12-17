@@ -359,8 +359,32 @@ pub(super) fn buffer_dominated_by_global(b: Buffer, g: Global) -> bool {
         && sync_copy_common_safe_for_global(g, b.sync[1])
 }
 
+/// True when two non-`SYNC_SPLIT` sync masks denote the same concrete stage set.
+#[inline(always)]
+fn sync_equiv(a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_all = (a & SYNC_ALL) != 0;
+    if a_all || (b & SYNC_ALL) != 0 {
+        return a_all && (b & SYNC_ALL) != 0;
+    }
+    (expand_sync(a) & !SYNC_UMBRELLAS) == (expand_sync(b) & !SYNC_UMBRELLAS)
+}
+
+#[inline(always)]
+fn pick_sync(a: u32, b: u32) -> u32 {
+    if ((a | b) & SYNC_ALL) != 0 {
+        SYNC_ALL
+    } else if (a & SYNC_UMBRELLAS) != 0 {
+        a
+    } else {
+        b
+    }
+}
+
 /// Attempts to combine two global barriers in the same zero-work batch with zero
-/// false execution dependencies (subsumption, identical syncs, shared producer, or
+/// false execution dependencies (subsumption, equivalent syncs, shared producer, or
 /// shared consumer) whenever D3D12 accepts the combined access pair.
 #[inline]
 pub(super) fn try_merge_global_pair(a: Global, b: Global) -> Option<Global> {
@@ -379,20 +403,24 @@ pub(super) fn try_merge_global_pair(a: Global, b: Global) -> Option<Global> {
     {
         return None;
     }
-    let cand = if a.sync == b.sync {
+    let eq0 = sync_equiv(a.sync[0], b.sync[0]);
+    let eq1 = sync_equiv(a.sync[1], b.sync[1]);
+    let cand = if eq0 && eq1 {
         Global {
-            sync: a.sync,
+            sync: [pick_sync(a.sync[0], b.sync[0]), pick_sync(a.sync[1], b.sync[1])],
             access: [merge_access(a.access[0], b.access[0]), merge_access(a.access[1], b.access[1])],
         }
-    } else if a.sync[0] == b.sync[0] && a.access[0] == b.access[0] {
+    } else if eq0 && (access_covers(a.access[0], b.access[0]) || access_covers(b.access[0], a.access[0])) {
+        let a0 = if access_covers(a.access[0], b.access[0]) { a.access[0] } else { b.access[0] };
         Global {
-            sync: [a.sync[0], merge_sync(a.sync[1], b.sync[1])],
-            access: [a.access[0], merge_access(a.access[1], b.access[1])],
+            sync: [pick_sync(a.sync[0], b.sync[0]), merge_sync(a.sync[1], b.sync[1])],
+            access: [a0, merge_access(a.access[1], b.access[1])],
         }
-    } else if a.sync[1] == b.sync[1] && a.access[1] == b.access[1] {
+    } else if eq1 && (access_covers(a.access[1], b.access[1]) || access_covers(b.access[1], a.access[1])) {
+        let a1 = if access_covers(a.access[1], b.access[1]) { a.access[1] } else { b.access[1] };
         Global {
-            sync: [merge_sync(a.sync[0], b.sync[0]), a.sync[1]],
-            access: [merge_access(a.access[0], b.access[0]), a.access[1]],
+            sync: [merge_sync(a.sync[0], b.sync[0]), pick_sync(a.sync[1], b.sync[1])],
+            access: [merge_access(a.access[0], b.access[0]), a1],
         }
     } else {
         return None;
@@ -435,17 +463,24 @@ fn try_merge_buffer_pair(a: Buffer, b: Buffer) -> Option<Buffer> {
     {
         return None;
     }
-    let (sync, access) = if a.sync == b.sync {
-        (a.sync, [merge_access(a.access[0], b.access[0]), merge_access(a.access[1], b.access[1])])
-    } else if a.sync[0] == b.sync[0] && a.access[0] == b.access[0] {
+    let eq0 = sync_equiv(a.sync[0], b.sync[0]);
+    let eq1 = sync_equiv(a.sync[1], b.sync[1]);
+    let (sync, access) = if eq0 && eq1 {
         (
-            [a.sync[0], merge_sync(a.sync[1], b.sync[1])],
-            [a.access[0], merge_access(a.access[1], b.access[1])],
+            [pick_sync(a.sync[0], b.sync[0]), pick_sync(a.sync[1], b.sync[1])],
+            [merge_access(a.access[0], b.access[0]), merge_access(a.access[1], b.access[1])],
         )
-    } else if a.sync[1] == b.sync[1] && a.access[1] == b.access[1] {
+    } else if eq0 && (access_covers(a.access[0], b.access[0]) || access_covers(b.access[0], a.access[0])) {
+        let a0 = if access_covers(a.access[0], b.access[0]) { a.access[0] } else { b.access[0] };
         (
-            [merge_sync(a.sync[0], b.sync[0]), a.sync[1]],
-            [merge_access(a.access[0], b.access[0]), a.access[1]],
+            [pick_sync(a.sync[0], b.sync[0]), merge_sync(a.sync[1], b.sync[1])],
+            [a0, merge_access(a.access[1], b.access[1])],
+        )
+    } else if eq1 && (access_covers(a.access[1], b.access[1]) || access_covers(b.access[1], a.access[1])) {
+        let a1 = if access_covers(a.access[1], b.access[1]) { a.access[1] } else { b.access[1] };
+        (
+            [merge_sync(a.sync[0], b.sync[0]), pick_sync(a.sync[1], b.sync[1])],
+            [merge_access(a.access[0], b.access[0]), a1],
         )
     } else {
         return None;
@@ -592,6 +627,9 @@ const SYNC_DRAW_BITS: u32 = expand_sync(SYNC_DRAW) & !SYNC_UMBRELLAS;
 /// to `sync` unchanged when the expanded stage sets are disjoint).
 #[inline]
 fn intersect_sync(sync: u32, exact_sync: u32) -> u32 {
+    if sync == exact_sync {
+        return sync;
+    }
     if (sync & SYNC_ALL) != 0 {
         return exact_sync;
     }
@@ -630,14 +668,55 @@ fn narrow_texture_side(
     allow_common: bool,
     is_compute: bool,
 ) -> (u32, u32, bool) {
-    if sync == SYNC_NONE
-        || sync == SYNC_SPLIT
-        || access == ACCESS_NO_ACCESS
-        || is_multi_access_layout(layout)
-    {
+    if sync == SYNC_NONE || sync == SYNC_SPLIT || access == ACCESS_NO_ACCESS {
         return (sync, access, false);
     }
     let rt_keep = if (sync & SYNC_ALL) == 0 { sync & SYNC_RAYTRACING } else { 0 };
+    if is_multi_access_layout(layout) {
+        // Never speculate on `LAYOUT_UNDEFINED`, `*COMMON`, or `ACCESS_COMMON`.
+        // For `*GENERIC_READ` with an explicit access mask, tighten only to the union
+        // of compatible read stages while preserving `SYNC_COPY` coherency and
+        // `SYNC_RAYTRACING` (for inline `RayQuery`).
+        if access != ACCESS_COMMON
+            && matches!(
+                layout,
+                LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ
+            )
+        {
+            const GEN_READ_ALLOWED: u32 = ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE;
+            const DIRECT_GEN_READ_ALLOWED: u32 = GEN_READ_ALLOWED | ACCESS_DEPTH_STENCIL_READ;
+            let allowed = if layout == LAYOUT_DIRECT_GENERIC_READ && !is_compute {
+                DIRECT_GEN_READ_ALLOWED
+            } else {
+                GEN_READ_ALLOWED
+            };
+            if (access & !allowed) != 0 {
+                return (sync, access, false);
+            }
+            let mut exact_sync = 0u32;
+            if (access & ACCESS_SHADER_RESOURCE) != 0 {
+                exact_sync |= if is_compute || layout == LAYOUT_COMPUTE_GENERIC_READ {
+                    SYNC_COMPUTE_SHADING | rt_keep
+                } else {
+                    SYNC_ALL_SHADING
+                };
+            }
+            if (access & ACCESS_COPY_SOURCE) != 0 {
+                exact_sync |= SYNC_COPY;
+            }
+            if (access & ACCESS_DEPTH_STENCIL_READ) != 0 {
+                exact_sync |= SYNC_DEPTH_STENCIL;
+            }
+            if (sync & (SYNC_COPY | SYNC_ALL)) != 0 {
+                exact_sync |= SYNC_COPY;
+            }
+            let new_sync = intersect_sync(sync, exact_sync);
+            if !sync_equiv(new_sync, sync) {
+                return (new_sync, access, true);
+            }
+        }
+        return (sync, access, false);
+    }
     let (exact_sync, exact_access, common_ok) = match layout {
         LAYOUT_RENDER_TARGET if !is_compute => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET, true),
         LAYOUT_DEPTH_STENCIL_WRITE if !is_compute => (
@@ -689,9 +768,39 @@ fn narrow_texture_side(
     };
     // Strictly tighten via stage-set intersection (e.g. `PIXEL_SHADING | COPY` -> `PIXEL_SHADING`,
     // `DRAW` -> `VERTEX_SHADING | PIXEL_SHADING`, `ALL_SHADING | COPY` -> `ALL_SHADING`).
+    // Ignore umbrella re-encodings that denote the exact same expanded stage set.
     let new_sync = intersect_sync(sync, exact_sync);
-    let changed = (new_sync != sync) | (new_access != access);
-    (new_sync, new_access, changed)
+    let sync_changed = !sync_equiv(new_sync, sync);
+    let final_sync = if sync_changed { new_sync } else { sync };
+    let changed = sync_changed | (new_access != access);
+    (final_sync, new_access, changed)
+}
+
+/// Matches `deep::refine_textures` `SyncBefore` narrowing on transitions leaving
+/// `RENDER_TARGET` or `DEPTH_STENCIL_WRITE` (including `SYNC_ALL_SHADING`, whose
+/// intersection with `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL` would otherwise be empty).
+#[inline]
+fn narrow_before_rt_dsv(t: &mut Texture) -> bool {
+    let s0 = t.sync[0];
+    if s0 == SYNC_NONE || s0 == SYNC_SPLIT {
+        return false;
+    }
+    let wide = |own: u32| s0 != own && (s0 & (SYNC_ALL | SYNC_ALL_SHADING | own)) != 0;
+    if t.layout[0] == LAYOUT_RENDER_TARGET
+        && t.access[0] == ACCESS_RENDER_TARGET
+        && wide(SYNC_RENDER_TARGET)
+    {
+        t.sync[0] = SYNC_RENDER_TARGET;
+        true
+    } else if t.layout[0] == LAYOUT_DEPTH_STENCIL_WRITE
+        && t.access[0] == ACCESS_DEPTH_STENCIL_WRITE
+        && wide(SYNC_DEPTH_STENCIL)
+    {
+        t.sync[0] = SYNC_DEPTH_STENCIL;
+        true
+    } else {
+        false
+    }
 }
 
 #[inline]
@@ -712,21 +821,53 @@ fn narrow_texture_in_place(t: &mut Texture, allow_common: bool, is_compute: bool
     c0 | c1
 }
 
-/// Narrows `SYNC_ALL` / umbrella / partially-overlapping masks on unprotected, non-discard,
-/// non-RAR, concrete single-purpose texture barriers in place (runs before
-/// `tracker.process_textures` and `deep::refine_textures` while `no_elide` indices align).
-pub(super) fn narrow_textures(
+/// Narrows `SYNC_ALL` / umbrella / partially-overlapping masks on concrete (and explicit-access
+/// `*GENERIC_READ`) texture barriers in place before `tracker.process_textures` and
+/// `deep::refine_textures` while `no_elide` indices align.
+///
+/// When `allow_discard_after` is true (caller proved no depth-twin or aliased-zero entry is in
+/// the batch), the concrete `side 1` of `LAYOUT_UNDEFINED -> <concrete>` and `DISCARD`
+/// (`flags == 1`) transitions is narrowed while keeping `side 0` untouched.
+/// When `allow_before_rt_dsv` is true, `side 0` `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` matches
+/// `deep::refine_textures` narrowing (including `SYNC_ALL_SHADING` -> `SYNC_RENDER_TARGET`).
+pub(super) fn narrow_textures_with(
     textures: &mut [Texture],
     no_elide: &[bool],
     allow_common: bool,
+    allow_discard_after: bool,
+    allow_before_rt_dsv: bool,
     is_compute: bool,
 ) -> u32 {
     let mut narrowed = 0u32;
     for (i, t) in textures.iter_mut().enumerate() {
-        if no_elide.get(i).copied().unwrap_or(false) || is_tex_readonly_noop(t) {
+        if has_split(t.sync) || (t.flags & !1) != 0 {
             continue;
         }
-        if narrow_texture_in_place(t, allow_common, is_compute) {
+        let protected = no_elide.get(i).copied().unwrap_or(false);
+        if !protected && is_tex_readonly_noop(t) {
+            continue;
+        }
+        let discards = t.discards_contents() || t.flags != 0;
+        let mut changed = false;
+        if !discards && !protected {
+            changed |= narrow_texture_in_place(t, allow_common, is_compute);
+            if allow_before_rt_dsv && !is_compute {
+                changed |= narrow_before_rt_dsv(t);
+            }
+        } else {
+            if allow_before_rt_dsv && !is_compute {
+                changed |= narrow_before_rt_dsv(t);
+            }
+            if discards && allow_discard_after && t.layout[1] != LAYOUT_UNDEFINED {
+                let (s1, a1, c1) = narrow_texture_side(t.layout[1], t.sync[1], t.access[1], allow_common, is_compute);
+                if c1 {
+                    t.sync[1] = s1;
+                    t.access[1] = a1;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
             narrowed += 1;
         }
     }
@@ -734,11 +875,31 @@ pub(super) fn narrow_textures(
     narrowed
 }
 
+/// Conservative wrapper leaving discard/`no_elide` transitions untouched (used by callers/tests
+/// without batch-level twin/aliased-zero metadata).
+#[cfg(test)]
+pub(super) fn narrow_textures(
+    textures: &mut [Texture],
+    no_elide: &[bool],
+    allow_common: bool,
+    is_compute: bool,
+) -> u32 {
+    narrow_textures_with(textures, no_elide, allow_common, false, false, is_compute)
+}
+
 // ---- In-place zero-allocation batch optimizer -------------------------------
 
 fn optimize_globals_inner(globals: &mut Vec<Global>) -> u32 {
     let g_before = globals.len();
     if g_before == 0 {
+        return 0;
+    }
+    if g_before == 1 {
+        let g = globals[0];
+        if g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE {
+            globals.clear();
+            return 1;
+        }
         return 0;
     }
     if globals.contains(&FULL) {
@@ -812,11 +973,26 @@ pub(super) fn optimize_batch(
 
 /// Optimizes a single zero-work `(globals, buffers, textures)` barrier batch completely
 /// in place (zero heap allocations), keeping narrowed texture syncs valid on compute lists.
+#[inline]
 pub(super) fn optimize_batch_for(
     globals: &mut Vec<Global>,
     buffers: &mut Vec<Buffer>,
     textures: &mut Vec<Texture>,
     allow_common_layout_narrow: bool,
+    is_compute: bool,
+) -> OptStats {
+    optimize_batch_for_opts(globals, buffers, textures, allow_common_layout_narrow, true, is_compute)
+}
+
+/// Variant of [`optimize_batch_for`] allowing callers whose textures were already narrowed
+/// in `barriers::title_groups` (without subsequent cross-call merging) to skip redundant
+/// `narrow_texture_side` scans.
+pub(super) fn optimize_batch_for_opts(
+    globals: &mut Vec<Global>,
+    buffers: &mut Vec<Buffer>,
+    textures: &mut Vec<Texture>,
+    allow_common_layout_narrow: bool,
+    narrow_tex: bool,
     is_compute: bool,
 ) -> OptStats {
     let mut stats = OptStats::default();
@@ -834,6 +1010,10 @@ pub(super) fn optimize_batch_for(
         let mut run_start = 0usize;
         for i in 0..b_before {
             let b = buffers[i];
+            // Note: `barriers::read_into` already elides pure RAR `GROUP_BUFFER` entries upstream
+            // via `classify_buffer_barrier` (tracked in `stats::BUFFER_RAR_ELIDED`), so title calls
+            // report `buffers_rar=0` here without double-counting; keep this check active for
+            // non-`read_into` callers (e.g. merged copy-bracket/arena batches).
             if !has_split(b.sync)
                 && is_buffer_readonly_access(b.access[0])
                 && is_buffer_readonly_access(b.access[1])
@@ -877,7 +1057,7 @@ pub(super) fn optimize_batch_for(
                 stats.textures_rar += 1;
                 continue;
             }
-            if narrow_texture_in_place(&mut t, allow_common_layout_narrow, is_compute) {
+            if narrow_tex && narrow_texture_in_place(&mut t, allow_common_layout_narrow, is_compute) {
                 stats.textures_narrowed += 1;
             }
             let mut merged = false;
@@ -1845,5 +2025,87 @@ mod tests {
         assert!(!parse_env_default_on(Some("0")));
         assert!(!parse_env_default_on(Some("off")));
         assert!(!parse_env_default_on(Some("FALSE")));
+    }
+
+    #[test]
+    fn narrow_textures_with_handles_discard_after_rt_dsv_and_generic_read() {
+        let mut t = vec![
+            // UNDEFINED -> RENDER_TARGET: side 0 stays untouched, concrete side 1 narrows.
+            tex([SYNC_ALL, SYNC_ALL], [ACCESS_NO_ACCESS, ACCESS_COMMON], [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], 0x1),
+            // DISCARD (flags == 1) -> COPY_DEST: side 1 narrows to SYNC_COPY.
+            Texture {
+                flags: 1,
+                ..tex([SYNC_ALL, SYNC_ALL], [ACCESS_NO_ACCESS, ACCESS_COPY_DEST], [LAYOUT_COMMON, LAYOUT_COPY_DEST], 0x2)
+            },
+            // Protected twin/depth leaving DSV_WRITE with SYNC_ALL_SHADING: side 0 narrows like deep::refine_textures.
+            tex(
+                [SYNC_ALL_SHADING, SYNC_ALL],
+                [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE],
+                0x3,
+            ),
+            // Explicit-access GENERIC_READ drops non-shader/copy stages while preserving SYNC_COPY & SYNC_RAYTRACING.
+            tex(
+                [SYNC_ALL, SYNC_ALL],
+                [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_DEPTH_STENCIL_READ],
+                [LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ],
+                0x4,
+            ),
+            // GENERIC_READ with ACCESS_COMMON and LAYOUT_COMMON must stay untouched.
+            tex([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON], [LAYOUT_GENERIC_READ, LAYOUT_COMMON], 0x5),
+            // Umbrella-equivalent mask (`VS|PS|CS|RT`) must NOT count as narrowed.
+            tex(
+                [SYNC_ALL_SHADING, SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING],
+                [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+                [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+                0x6,
+            ),
+        ];
+        let no_elide = [true, true, true, false, false, false];
+        let n = narrow_textures_with(&mut t, &no_elide, true, true, true, false);
+        assert_eq!(n, 4);
+        assert_eq!(t[0].sync, [SYNC_ALL, SYNC_RENDER_TARGET]);
+        assert_eq!(t[0].access, [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET]);
+        assert_eq!(t[1].sync, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(t[2].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(t[3].sync, [SYNC_ALL_SHADING | SYNC_COPY, SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY]);
+        assert_eq!(t[4].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(t[5].sync[0], SYNC_ALL_SHADING);
+    }
+
+    #[test]
+    fn merge_global_and_buffer_pairs_accept_asymmetric_covered_access_and_equiv_sync() {
+        let all_stages = SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        let a = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        let b = Global {
+            sync: [all_stages, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+        };
+        let merged = try_merge_global_pair(a, b).expect("equivalent producer sync + covered access merges");
+        assert_eq!(merged.sync, [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING]);
+        assert_eq!(merged.access, [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS]);
+
+        // NVIDIA SYNC_COPY + ACCESS_COMMON guard still rejects mixing COMMON with explicit COPY.
+        let c_common = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] };
+        let c_copy = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE] };
+        assert!(try_merge_global_pair(c_common, c_copy).is_none());
+
+        // Single-entry `optimize_globals_inner` drops SYNC_NONE and fast-exits valid globals.
+        let mut g_none = vec![Global { sync: [SYNC_NONE, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST] }];
+        assert_eq!(optimize_globals_inner(&mut g_none), 1);
+        assert!(g_none.is_empty());
+        let mut g_one = vec![a];
+        assert_eq!(optimize_globals_inner(&mut g_one), 0);
+        assert_eq!(g_one.len(), 1);
+
+        // Equivalent buffer merge with covered consumer access.
+        let ba = buf([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS], 0x42);
+        let bb = buf([SYNC_COPY, all_stages], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE], 0x42);
+        let bm = try_merge_buffer_pair(ba, bb).expect("buffer shared equivalent consumer merges");
+        assert_eq!(bm.sync, [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING]);
+        assert_eq!(bm.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS]);
     }
 }
