@@ -499,45 +499,49 @@ const FRAME_HEAP_SLOTS: usize = 3;
 /// 2-frame history (`prev_rings[0]` = Frame `N`, `prev_rings[1]` = Frame `N-1`)
 /// so direct ReBAR during `ahead::is_outstanding()` only accepts ranges strictly
 /// inside `current[h]` and strictly disjoint from both GPU in-flight frames.
+///
+/// CL0 (`0..64 B`) packs every field touched on steady-state disjoint
+/// `is_safe_ahead_range_seq` queries (`seq`, `ready`, `disjoint_mask`, `current`).
+#[repr(C, align(64))]
 struct FrameHeapWindow {
     /// Even = stable, odd = writer updating in `publish`.
     seq: AtomicU64,
-    /// Serializes per-frame-flip publishers.
-    write_lock: Mutex<()>,
-    /// Number of valid frame transitions shifted into `prev_rings` (`>= 2`
-    /// guarantees both `prev_rings[0]` and `prev_rings[1]` are populated).
-    flips: AtomicU64,
-    /// Whether `current` holds at least one verified `count >= 3` slice.
-    has_current: AtomicBool,
+    /// `true` once `flips >= 2` (both `prev_rings[0]` and `prev_rings[1]` are populated).
+    ready: AtomicBool,
+    /// Bit `h` is set when `current[h]` is strictly disjoint from every non-zero
+    /// slot in `prev_rings`, skipping the 6-slot `prev_rings` scan on CL1+.
+    disjoint_mask: AtomicU8,
+    _pad_cl0: [u8; 6],
     /// Verified `count >= 3` active `(from, to)` slices for Frame Heaps 1–3.
     current: [[AtomicUsize; 2]; FRAME_HEAP_SLOTS],
     /// Previous 2 frames' active `(from, to)` slices (`[0]` = N, `[1]` = N-1).
     prev_rings: [[[AtomicUsize; 2]; FRAME_HEAP_SLOTS]; 2],
-    /// Envelope `[env_min, env_max)` over all non-zero `current` slices for O(1)
-    /// rejection of ranges outside Frame Heaps 1–3.
-    env_min: AtomicUsize,
-    env_max: AtomicUsize,
+    /// Number of valid frame transitions shifted into `prev_rings`.
+    flips: AtomicU64,
+    /// Whether `current` holds at least one verified `count >= 3` slice.
+    has_current: AtomicBool,
+    /// Serializes per-frame-flip publishers.
+    write_lock: Mutex<()>,
 }
 
 impl FrameHeapWindow {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
-            write_lock: Mutex::new(()),
-            flips: AtomicU64::new(0),
-            has_current: AtomicBool::new(false),
+            ready: AtomicBool::new(false),
+            disjoint_mask: AtomicU8::new(0),
+            _pad_cl0: [0; 6],
             current: [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; FRAME_HEAP_SLOTS],
             prev_rings: [const { [const { [AtomicUsize::new(0), AtomicUsize::new(0)] }; FRAME_HEAP_SLOTS] }; 2],
-            env_min: AtomicUsize::new(usize::MAX),
-            env_max: AtomicUsize::new(0),
+            flips: AtomicU64::new(0),
+            has_current: AtomicBool::new(false),
+            write_lock: Mutex::new(()),
         }
     }
 
     fn publish(&self, slots: &[(usize, usize, usize)]) {
         let mut next = [(0usize, 0usize); FRAME_HEAP_SLOTS];
         let mut any_valid = false;
-        let mut env_min = usize::MAX;
-        let mut env_max = 0usize;
         for (dst, &(base, size, count)) in next.iter_mut().zip(slots.iter()) {
             if count >= 3
                 && base != 0
@@ -546,8 +550,6 @@ impl FrameHeapWindow {
             {
                 *dst = (base, end);
                 any_valid = true;
-                env_min = env_min.min(base);
-                env_max = env_max.max(end);
             }
         }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -571,6 +573,17 @@ impl FrameHeapWindow {
         } else {
             0
         };
+        let mut disjoint_mask = 0u8;
+        for (h, &(cf, ct)) in next.iter().enumerate() {
+            if cf != 0
+                && !old_current
+                    .iter()
+                    .chain(old_prev0.iter())
+                    .any(|&(pf, pt)| pf != 0 && cf < pt && ct > pf)
+            {
+                disjoint_mask |= 1u8 << h;
+            }
+        }
 
         let s = self.seq.fetch_add(1, Ordering::AcqRel);
         for h in 0..FRAME_HEAP_SLOTS {
@@ -581,17 +594,17 @@ impl FrameHeapWindow {
             self.current[h][0].store(next[h].0, Ordering::Relaxed);
             self.current[h][1].store(next[h].1, Ordering::Relaxed);
         }
-        self.env_min.store(env_min, Ordering::Relaxed);
-        self.env_max.store(env_max, Ordering::Relaxed);
+        self.disjoint_mask.store(disjoint_mask, Ordering::Relaxed);
+        self.ready.store(next_flips >= 2, Ordering::Relaxed);
         self.flips.store(next_flips, Ordering::Relaxed);
         self.has_current.store(any_valid, Ordering::Relaxed);
         self.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 
-    #[inline]
-    fn is_safe_ahead_range(&self, from: usize, to: usize, event: Event) -> bool {
+    #[inline(always)]
+    fn is_safe_ahead_range_seq(&self, from: usize, to: usize, event: Event) -> Option<u64> {
         if !matches!(event, Event::WriteBack | Event::Flip) || from >= to {
-            return false;
+            return None;
         }
         for _ in 0..2 {
             let s1 = self.seq.load(Ordering::Acquire);
@@ -599,50 +612,52 @@ impl FrameHeapWindow {
                 std::hint::spin_loop();
                 continue;
             }
-            if self.flips.load(Ordering::Relaxed) < 2 {
+            if !self.ready.load(Ordering::Relaxed) {
                 std::sync::atomic::fence(Ordering::Acquire);
                 if self.seq.load(Ordering::Acquire) == s1 {
-                    return false;
+                    return None;
                 }
                 continue;
             }
-            let env_min = self.env_min.load(Ordering::Relaxed);
-            let env_max = self.env_max.load(Ordering::Relaxed);
-            if from < env_min || to > env_max {
-                std::sync::atomic::fence(Ordering::Acquire);
-                if self.seq.load(Ordering::Acquire) == s1 {
-                    return false;
-                }
-                continue;
-            }
-            let mut in_current = false;
-            for slot in &self.current {
+            let disjoint_mask = self.disjoint_mask.load(Ordering::Relaxed);
+            let mut matched = None;
+            for (h, slot) in self.current.iter().enumerate() {
                 let cf = slot[0].load(Ordering::Relaxed);
                 let ct = slot[1].load(Ordering::Relaxed);
                 if cf != 0 && from >= cf && to <= ct {
-                    in_current = true;
+                    matched = Some(h);
                     break;
                 }
             }
-            let mut overlaps_prev = false;
-            if in_current {
-                'prev: for ring in &self.prev_rings {
-                    for slot in ring {
-                        let pf = slot[0].load(Ordering::Relaxed);
-                        let pt = slot[1].load(Ordering::Relaxed);
-                        if pf != 0 && from < pt && to > pf {
-                            overlaps_prev = true;
-                            break 'prev;
+            let safe = match matched {
+                Some(h) if (disjoint_mask & (1u8 << h)) != 0 => true,
+                Some(_) => {
+                    let mut overlaps_prev = false;
+                    'prev: for ring in &self.prev_rings {
+                        for slot in ring {
+                            let pf = slot[0].load(Ordering::Relaxed);
+                            let pt = slot[1].load(Ordering::Relaxed);
+                            if pf != 0 && from < pt && to > pf {
+                                overlaps_prev = true;
+                                break 'prev;
+                            }
                         }
                     }
+                    !overlaps_prev
                 }
-            }
+                None => false,
+            };
             std::sync::atomic::fence(Ordering::Acquire);
             if self.seq.load(Ordering::Acquire) == s1 {
-                return in_current && !overlaps_prev;
+                return safe.then_some(s1);
             }
         }
-        false
+        None
+    }
+
+    #[inline]
+    fn is_safe_ahead_range(&self, from: usize, to: usize, event: Event) -> bool {
+        self.is_safe_ahead_range_seq(from, to, event).is_some()
     }
 
     /// Classifies which copy-fence domain(s) (`COPY_MASK_FH` and/or
@@ -1004,8 +1019,13 @@ fn frame_heap_copy_dma_idle() -> bool {
     fence_idle(&COPY_FENCES.frame_heap_fence)
 }
 
-#[inline]
+#[inline(always)]
 fn copy_dma_idle() -> bool {
+    let fh = COPY_FENCES.frame_heap_fence.load(Ordering::Acquire);
+    let other = COPY_FENCES.other_fence.load(Ordering::Acquire);
+    if (fh | other) == 0 {
+        return true;
+    }
     fence_idle(&COPY_FENCES.frame_heap_fence) && fence_idle(&COPY_FENCES.other_fence)
 }
 
@@ -1328,16 +1348,19 @@ fn copy_chunked(start: usize, direct: usize, a: usize, b: usize) {
     let mut cur = a;
     while cur < b {
         let (start_idx, count, locked_end) = lock_stripe_run(cur, b);
-        #[cfg(target_arch = "x86_64")]
         if locked_end < b {
-            let next_lock_idx = (locked_end >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
-            // SAFETY: non-faulting read prefetch of the next static stripe lock.
-            unsafe {
-                std::arch::x86_64::_mm_prefetch(
-                    (&DIRECT_LOCKS[next_lock_idx] as *const StripeLock).cast::<i8>(),
-                    std::arch::x86_64::_MM_HINT_T0,
-                );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let next_lock_idx = (locked_end >> DIRECT_STRIPE_SHIFT) & (DIRECT_STRIPES - 1);
+                // SAFETY: non-faulting read prefetch of the next static stripe lock.
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        (&DIRECT_LOCKS[next_lock_idx] as *const StripeLock).cast::<i8>(),
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
             }
+            crate::safecopy::prefetch_read_nta(locked_end as *const u8, b - locked_end);
         }
         let dst = (direct + (cur - start)) as *mut u8;
         take(cur, dst, locked_end - cur);
@@ -1915,7 +1938,10 @@ fn direct_write_against(
     }
     let pieces = outside(from, to, own);
     let mut kept = 0usize;
-    for (a, b) in pieces {
+    for (i, &(a, b)) in pieces.iter().enumerate() {
+        if let Some(&(na, nb)) = pieces.get(i + 1) {
+            crate::safecopy::prefetch_read_nta(na as *const u8, nb - na);
+        }
         if use_locks {
             copy_chunked(start, direct, a, b);
         } else {
@@ -1999,25 +2025,22 @@ pub fn written(address: usize, len: usize, event: Event) {
     //   fall through to `copy_queue` + `ahead::copy_barrier` (0% HUD/Map risk).
     let from = address.max(start);
     let to = end.min(stop);
-    #[cfg(target_arch = "x86_64")]
-    if to > from {
-        let p = from as *const i8;
-        // SAFETY: `prefetchnta` is a non-faulting hint; warms `[0..256)` during
-        // the Dekker check while `avx2_wide` warms `[256..512)` on entry.
-        unsafe {
-            std::arch::x86_64::_mm_prefetch(p, std::arch::x86_64::_MM_HINT_NTA);
-            if to - from >= 256 {
-                std::arch::x86_64::_mm_prefetch(p.add(64), std::arch::x86_64::_MM_HINT_NTA);
-                std::arch::x86_64::_mm_prefetch(p.add(128), std::arch::x86_64::_MM_HINT_NTA);
-                std::arch::x86_64::_mm_prefetch(p.add(192), std::arch::x86_64::_MM_HINT_NTA);
-            }
-        }
+    let copy_len = to.saturating_sub(from);
+    if copy_len == 0 {
+        return;
     }
+    crate::safecopy::prefetch_read_nta(from as *const u8, copy_len);
     let general_pre_ok = !crate::queue::ahead::is_outstanding() && copy_dma_idle();
-    let fh_pre_ok = !general_pre_ok
+    let fh_seq = if !general_pre_ok
+        && matches!(event, Event::WriteBack | Event::Flip)
         && selective_rebar_enabled()
         && frame_heap_copy_dma_idle()
-        && is_safe_frame_heap_ahead_range(from, to, event);
+    {
+        FRAME_HEAPS.is_safe_ahead_range_seq(from, to, event)
+    } else {
+        None
+    };
+    let fh_pre_ok = fh_seq.is_some();
     if general_pre_ok || fh_pre_ok {
         let lockless = lockless_direct_enabled();
         let (flight, fh_target, other_target, fh_only) = if !fh_pre_ok
@@ -2072,25 +2095,29 @@ pub fn written(address: usize, len: usize, event: Event) {
                 false,
             )
         };
-        // Re-verify `ahead::is_outstanding()`, selective Frame Heap range,
+        // Re-verify `ahead::is_outstanding()`, selective Frame Heap window `seq`,
         // and domain copy fence(s) AFTER entering `DirectFlight` (Dekker!).
-        let can_direct = (!fh_only
-            && (fh_target | other_target) == 0
-            && !crate::queue::ahead::is_outstanding())
-            || can_direct_slow(from, to, event, fh_target, other_target, fh_only);
+        // When `fh_only` succeeded and `FRAME_HEAPS.seq` matches the validated even
+        // `fh_seq`, the window has not rotated so we skip calling `can_direct_slow`
+        // and re-scanning `current`/`prev_rings`.
+        let can_direct = if !fh_only {
+            ((fh_target | other_target) == 0 && !crate::queue::ahead::is_outstanding())
+                || can_direct_slow(from, to, event, fh_target, other_target, false)
+        } else {
+            (fh_target == 0 && FRAME_HEAPS.seq.load(Ordering::Acquire) == fh_seq.unwrap_or(1))
+                || can_direct_slow(from, to, event, fh_target, other_target, true)
+        };
         if can_direct {
             #[cfg(feature = "diagnostics")]
-            if fh_only && from < to {
+            if fh_only {
                 DIAG_FH_AHEAD_WRITES.fetch_add(1, Ordering::Relaxed);
-                DIAG_FH_AHEAD_BYTES.fetch_add((to - from) as u64, Ordering::Relaxed);
+                DIAG_FH_AHEAD_BYTES.fetch_add(copy_len as u64, Ordering::Relaxed);
             }
-            if from < to {
-                let use_locks = needs_stripe_lock_with(event, to - from, lockless);
-                if outside_cards_own_envelope(from, to) {
-                    direct_write_whole(start, direct, from, to, event, use_locks);
-                } else {
-                    direct_write_checked(start, direct, from, to, event, use_locks);
-                }
+            let use_locks = needs_stripe_lock_with(event, copy_len, lockless);
+            if outside_cards_own_envelope(from, to) {
+                direct_write_whole(start, direct, from, to, event, use_locks);
+            } else {
+                direct_write_checked(start, direct, from, to, event, use_locks);
             }
             exit_direct_flight(flight);
             return;
@@ -2287,9 +2314,15 @@ fn written_fallback(address: usize, end: usize, len: usize, start: usize, stop: 
         if deferred_count != 0 {
             let _flight = StagingFlightGuard { epoch: staging_epoch, count: deferred_count };
             if let Some((src, dst, n)) = single_deferred {
+                if let Some(&(nsrc, _, nn)) = extra_deferred.first() {
+                    crate::safecopy::prefetch_read_nta(nsrc as *const u8, nn);
+                }
                 take(src, dst, n);
             }
-            for (src, dst, n) in extra_deferred {
+            for (i, &(src, dst, n)) in extra_deferred.iter().enumerate() {
+                if let Some(&(nsrc, _, nn)) = extra_deferred.get(i + 1) {
+                    crate::safecopy::prefetch_read_nta(nsrc as *const u8, nn);
+                }
                 take(src, dst, n);
             }
         }
@@ -4177,5 +4210,43 @@ mod tests {
         copy_chunked(a, dst.as_mut_ptr() as usize, a + 17, a + len - 11);
         assert_eq!(&dst[17..len - 11], &src[17..len - 11]);
         assert_eq!(dst[len - 11], 0xCC);
+    }
+
+    #[test]
+    fn frame_heap_window_hot_line_layout_and_disjoint_seq() {
+        assert_eq!(std::mem::align_of::<FrameHeapWindow>(), 64);
+        assert!(std::mem::offset_of!(FrameHeapWindow, seq) < 64);
+        assert!(std::mem::offset_of!(FrameHeapWindow, ready) < 64);
+        assert!(std::mem::offset_of!(FrameHeapWindow, disjoint_mask) < 64);
+        assert!(
+            std::mem::offset_of!(FrameHeapWindow, current)
+                + std::mem::size_of::<[[AtomicUsize; 2]; FRAME_HEAP_SLOTS]>()
+                <= 64
+        );
+        assert!(std::mem::offset_of!(FrameHeapWindow, prev_rings) >= 64);
+
+        let win = FrameHeapWindow::new();
+        // Publish 3 disjoint rotations (flips -> 2 => ready).
+        win.publish(&[(0x1000_0000, 0x10000, 3)]);
+        assert_eq!(win.is_safe_ahead_range_seq(0x1000_0000, 0x1000_0100, Event::WriteBack), None);
+        win.publish(&[(0x1001_0000, 0x10000, 3)]);
+        assert_eq!(win.is_safe_ahead_range_seq(0x1001_0000, 0x1001_0100, Event::WriteBack), None);
+        win.publish(&[(0x1002_0000, 0x10000, 3)]);
+        assert_eq!(win.disjoint_mask.load(Ordering::Relaxed), 1);
+        let s = win
+            .is_safe_ahead_range_seq(0x1002_0000, 0x1002_0100, Event::WriteBack)
+            .expect("disjoint WriteBack accepted");
+        assert_eq!(s & 1, 0);
+        assert_eq!(win.is_safe_ahead_range_seq(0x1002_0000, 0x1002_0100, Event::TransientRelease), None);
+
+        // Partial overlap with previous ring clears `disjoint_mask` bit 0, rejects the
+        // overlapping slice, and still allows the strictly disjoint tail slice via fallback.
+        win.publish(&[(0x1002_8000, 0x10000, 3)]);
+        assert_eq!(win.disjoint_mask.load(Ordering::Relaxed), 0);
+        assert_eq!(win.is_safe_ahead_range_seq(0x1002_8000, 0x1002_9000, Event::WriteBack), None);
+        let s2 = win
+            .is_safe_ahead_range_seq(0x1003_0000, 0x1003_1000, Event::WriteBack)
+            .expect("disjoint tail accepted");
+        assert_ne!(s2, s);
     }
 }
