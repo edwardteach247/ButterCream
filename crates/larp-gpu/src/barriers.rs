@@ -1,5 +1,12 @@
 //! The title's barrier groups and the layer's own waits on host lists.
 //!
+//! GNU GPL v3 §7(b) attribution notices (GPL-3.0-or-later):
+//! - Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later
+//! - Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+//! - Incorporates barrier decoding/narrowing and ordering exclusions adapted from
+//!   `VIBox/VIBox` (`c5f0031a`, `8f73d29e`, `bcb2acbd`, `7748fa50`, `b493b51d`, `38e7a8a8`,
+//!   GPL-3.0-or-later) and `Delusion Native Trial` (9.6).
+//!
 //! The title records its orderings as barrier groups only (`BarrierX`,
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
@@ -184,21 +191,22 @@ const DRAINED_GFX_READ_TO_CS: u8 = 1 << 4;
 const DRAINED_GFX_UAV_TO_CS: u8 = 1 << 5;
 const DRAINED_CLEAR_TO_CS: u8 = 1 << 6;
 
-/// Packed relaxed cache of hot barrier env switches (bit 7 = initialized).
-static BARRIER_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-const BF_DEDUP_GLOBAL: u8 = 1 << 0;
-const BF_NARROW: u8 = 1 << 1;
-const BF_SCOPED_INDIRECT_WIDEN: u8 = 1 << 2;
-const BF_SCOPED_TWIN: u8 = 1 << 3;
-const BF_SCOPED_BUFFER: u8 = 1 << 4;
-const BF_SCOPED_MULTI: u8 = 1 << 5;
-const BF_EXACT_BARRIER_SYNC: u8 = 1 << 6;
-const BF_INIT: u8 = 1 << 7;
+/// Packed relaxed cache of hot barrier env switches (bit 15 = initialized).
+static BARRIER_FLAGS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+const BF_DEDUP_GLOBAL: u16 = 1 << 0;
+const BF_NARROW: u16 = 1 << 1;
+const BF_SCOPED_INDIRECT_WIDEN: u16 = 1 << 2;
+const BF_SCOPED_TWIN: u16 = 1 << 3;
+const BF_SCOPED_BUFFER: u16 = 1 << 4;
+const BF_SCOPED_MULTI: u16 = 1 << 5;
+const BF_EXACT_BARRIER_SYNC: u16 = 1 << 6;
+const BF_SYNC_DECODE: u16 = 1 << 7;
+const BF_INIT: u16 = 1 << 15;
 
 #[cold]
 #[inline(never)]
-fn init_barrier_flags() -> u8 {
-    static INIT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+fn init_barrier_flags() -> u16 {
+    static INIT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
     *INIT.get_or_init(|| {
         let env_default_on = |name: &str| {
             !std::env::var(name).is_ok_and(|v| {
@@ -221,6 +229,8 @@ fn init_barrier_flags() -> u8 {
         tracing::info!(on = scoped_multi, "barriers: multi-copy scoped buffer barriers & non-UAV depth-twin elision (LARP_SCOPED_MULTI_BARRIER)");
         let exact_sync = env_default_on("LARP_EXACT_BARRIER_SYNC");
         tracing::info!(on = exact_sync, "barriers: per-resource exact SyncBefore narrowing & UAV elision (LARP_EXACT_BARRIER_SYNC)");
+        let sync_decode = env_default_on("LARP_SYNC_DECODE");
+        tracing::info!(on = sync_decode, "barriers: Scarlett D3D12XBOX_SYNC_FLAGS decode, metadata-only & legacy RAR buffer skip (LARP_SYNC_DECODE)");
         let mut bits = BF_INIT;
         if dedup { bits |= BF_DEDUP_GLOBAL; }
         if narrow { bits |= BF_NARROW; }
@@ -229,15 +239,25 @@ fn init_barrier_flags() -> u8 {
         if scoped_buf { bits |= BF_SCOPED_BUFFER; }
         if scoped_multi { bits |= BF_SCOPED_MULTI; }
         if exact_sync { bits |= BF_EXACT_BARRIER_SYNC; }
+        if sync_decode { bits |= BF_SYNC_DECODE; }
         BARRIER_FLAGS.store(bits, std::sync::atomic::Ordering::Release);
         bits
     })
 }
 
 #[inline(always)]
-fn barrier_flags() -> u8 {
+fn barrier_flags() -> u16 {
     let f = BARRIER_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
     if f != 0 { f } else { init_barrier_flags() }
+}
+
+/// W10A-1 (`LARP_SYNC_DECODE`, default ON; `0`/`off`/`false`/`no` disables):
+/// decodes Scarlett `D3D12XBOX_SYNC_FLAGS` on pipeline sync 0x420, honors
+/// `PREVENT_PIPELINE_FLUSH` on metadata-only legacy transitions, and skips
+/// legacy global UAV fallbacks on pure read-to-read buffer transitions.
+#[inline(always)]
+pub(crate) fn sync_decode_enabled() -> bool {
+    (barrier_flags() & BF_SYNC_DECODE) != 0
 }
 
 /// True when global barrier `g` adds no new sync/access ordering over an
@@ -1536,6 +1556,7 @@ pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const ACCESS_STREAM_OUTPUT: u32 = 0x100;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
@@ -2824,7 +2845,7 @@ fn read_buffer_single_copy(
 }
 
 #[inline(never)]
-fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u8) {
+fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u16) {
     // `V3-4.5`: Batch all nested `ShadowDir` lookups across a barrier batch into ONE `XCHG`.
     let _dir_pin = crate::shadow::dir_pin();
     if !read.kept.is_empty() {
@@ -6441,18 +6462,149 @@ pub(crate) fn cull_chain_wait(list: &HostList, after: bool) {
     recorded(list, stats::SITE_SYNC);
 }
 
-/// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
-/// global barrier ALL / COMMON to ALL / COMMON.
-pub(crate) fn sync_wait(list: &HostList) {
+/// Decodes Scarlett `D3D12XBOX_SYNC_FLAGS` (`flags`) and
+/// `D3D12XBOX_SYNC_CONTROL_FLAGS` (`control`) into `None` (pure read-only
+/// I$/K$ invalidate requiring no host barrier) or `Some(Global)` (scoped stage
+/// flush when safe, `FULL` for `IDLE`, `PFP_SYNC_ME`, `SYNC_CPDMA`, PFP engine
+/// selection, pure GL cache coherency without an explicit stage flush, or
+/// unknown bits).
+///
+/// Adapted from `VIBox/VIBox` (`c5f0031a`, `8f73d29e`, `bcb2acbd`, `7748fa50`,
+/// GPL-3.0-or-later); includes `SYNC_RAYTRACING` with `CS_PARTIAL_FLUSH`
+/// (`7748fa50`).
+fn decode_sync_wait_flags(flags: u32, control: u32) -> Option<Global> {
+    // D3D12XBOX_SYNC_FLAGS (Scarlett d3d12_xs.h):
+    const ICACHE_BITS: u32 = 0x0000_0003; // ICACHE_INVALIDATE | ICACHE_RANGE | ICACHE_MARGIN
+    const KCACHE_INVALIDATE: u32 = 0x0000_0080;
+    const RO_CACHE_ONLY: u32 = ICACHE_BITS | KCACHE_INVALIDATE;
+    const PFP_SYNC_ME: u32 = 0x0000_0040;
+    const SYNC_CPDMA: u32 = 0x0002_0000;
+    const IDLE: u32 = 0x8000_0000;
+    const FULL_FORCE_MASK: u32 = PFP_SYNC_ME | SYNC_CPDMA | IDLE;
+
+    const COLOR_DATA_FLUSH: u32 = 0x0004_0000;
+    const DEPTH_DATA_FLUSH: u32 = 0x0008_0000;
+    const CS_PARTIAL_FLUSH: u32 = 0x0010_0000;
+    const VS_PARTIAL_FLUSH: u32 = 0x0020_0000;
+    const PS_PARTIAL_FLUSH: u32 = 0x0040_0000;
+    const STREAMOUT_FLUSH: u32 = 0x0080_0000;
+    const COLOR_INVALIDATE: u32 = 0x0200_0000;
+    const DEPTH_INVALIDATE: u32 = 0x0400_0000;
+    const COLOR_META_FLUSH: u32 = 0x0800_0000;
+    const DEPTH_META_FLUSH: u32 = 0x1000_0000;
+    const DEPTH_COHERENCY: u32 = 0x2000_0000;
+    const COLOR_COHERENCY: u32 = 0x4000_0000;
+    const GL_CACHE_BITS: u32 = 0x0100_DF3C; // GL0/GL1/GL2/MCACHE/BASE_COHERENCY
+
+    const COLOR_MASK: u32 = COLOR_DATA_FLUSH | COLOR_META_FLUSH | COLOR_COHERENCY | COLOR_INVALIDATE;
+    const DEPTH_MASK: u32 = DEPTH_DATA_FLUSH | DEPTH_META_FLUSH | DEPTH_COHERENCY | DEPTH_INVALIDATE;
+    const KNOWN_SCOPED_MASK: u32 = RO_CACHE_ONLY
+        | GL_CACHE_BITS
+        | CS_PARTIAL_FLUSH
+        | VS_PARTIAL_FLUSH
+        | PS_PARTIAL_FLUSH
+        | STREAMOUT_FLUSH
+        | COLOR_MASK
+        | DEPTH_MASK;
+
+    const TOP_SELECT_ENGINE_PFP: u32 = 0x8000_0000;
+
+    let pfp = (control & TOP_SELECT_ENGINE_PFP) != 0;
+    // Pure read-only I$/K$ invalidates without any pipeline flush or PFP sync
+    // need no host barrier (host barriers already manage cache coherency).
+    if flags != 0 && (flags & !RO_CACHE_ONLY) == 0 && !pfp {
+        return None;
+    }
+
+    if pfp || flags == 0 || (flags & FULL_FORCE_MASK) != 0 || (flags & !KNOWN_SCOPED_MASK) != 0 {
+        return Some(FULL);
+    }
+
+    let mut before_sync = 0u32;
+    let mut before_access = 0u32;
+    if (flags & CS_PARTIAL_FLUSH) != 0 {
+        before_sync |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        before_access |= ACCESS_UNORDERED_ACCESS;
+    }
+    if (flags & VS_PARTIAL_FLUSH) != 0 {
+        before_sync |= SYNC_VERTEX_SHADING;
+        before_access |= ACCESS_UNORDERED_ACCESS;
+    }
+    if (flags & PS_PARTIAL_FLUSH) != 0 {
+        before_sync |= SYNC_PIXEL_SHADING | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL;
+        before_access |= ACCESS_RENDER_TARGET | ACCESS_DEPTH_STENCIL_WRITE | ACCESS_UNORDERED_ACCESS;
+    }
+    if (flags & COLOR_MASK) != 0 {
+        before_sync |= SYNC_RENDER_TARGET;
+        before_access |= ACCESS_RENDER_TARGET;
+    }
+    if (flags & DEPTH_MASK) != 0 {
+        before_sync |= SYNC_DEPTH_STENCIL;
+        before_access |= ACCESS_DEPTH_STENCIL_WRITE;
+    }
+    if (flags & STREAMOUT_FLUSH) != 0 {
+        before_sync |= SYNC_VERTEX_SHADING;
+        before_access |= ACCESS_STREAM_OUTPUT;
+    }
+    if before_sync == 0 {
+        // Pure GL0/GL1/GL2/MCACHE coherency without an explicit stage flush:
+        // keep FULL so any prior writer is safely flushed.
+        return Some(FULL);
+    }
+
+    let mut g = Global {
+        sync: [before_sync, SYNC_ALL],
+        access: [before_access, ACCESS_COMMON],
+    };
+    if !g.global_takes() {
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    Some(g)
+}
+
+fn sync_wait_barrier(list: &HostList, barrier: Global) {
     list.leave_mesh_pipeline();
     loom::work(list);
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
-    list.note_barriers(&[FULL], &[], &[]);
-    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), FULL));
-    record(&list.list7, &[FULL], &[], &[]);
+    list.note_barriers(&[barrier], &[], &[]);
+    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), barrier));
+    record(&list.list7, &[barrier], &[], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
+}
+
+/// The title's wait for earlier work (pipeline sync 0x420) on `list`: an
+/// unconditional global barrier ALL / COMMON to ALL / COMMON.
+pub(crate) fn sync_wait(list: &HostList) {
+    sync_wait_barrier(list, FULL);
+}
+
+/// The title's wait for earlier work (pipeline sync 0x420) on `list`, decoded
+/// from Scarlett `D3D12XBOX_SYNC_FLAGS` (`flags`) and
+/// `D3D12XBOX_SYNC_CONTROL_FLAGS` (`control`) unless `LARP_SYNC_DECODE=0`.
+/// Returns the global barrier recorded, or `None` when skipped as pure
+/// `RO_CACHE_ONLY`.
+pub(crate) fn sync_wait_flags(list: &HostList, flags: u32, control: u32) -> Option<Global> {
+    let barrier = if sync_decode_enabled() {
+        let Some(mut g) = decode_sync_wait_flags(flags, control) else {
+            #[cfg(feature = "diagnostics")]
+            stats::add(stats::SYNC_DECODED_SKIPPED, 1);
+            return None;
+        };
+        if !crate::rt::active() && (g.sync[0] & !SYNC_RAYTRACING) != 0 {
+            g.sync[0] &= !SYNC_RAYTRACING;
+        }
+        #[cfg(feature = "diagnostics")]
+        if g != FULL {
+            stats::add(stats::SYNC_DECODED_NARROWED, 1);
+        }
+        g
+    } else {
+        FULL
+    };
+    sync_wait_barrier(list, barrier);
+    Some(barrier)
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it.
@@ -6776,7 +6928,9 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SYNC_DECODED_SKIPPED: usize = 34;
+    pub(crate) const SYNC_DECODED_NARROWED: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -6862,11 +7016,13 @@ pub(crate) mod stats {
              a submission (uploads, the copy back, the capture, the present); at the title's barriers of depth \
              textures with a colour twin, {:.1} twins given what the depth texture holds (entering UNORDERED_ACCESS) \
              and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
-             with a stencil plane; must be 0)",
+             with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed",
             c[BRACKETS],
             c[TWINS_IN],
             c[TWINS_OUT],
             c[TWINS_NOT],
+            c[SYNC_DECODED_SKIPPED],
+            c[SYNC_DECODED_NARROWED],
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -7983,6 +8139,60 @@ mod scoped_copy_tests {
         );
         assert_eq!(n_cmp, 1);
         assert_eq!(b_cmp[0].sync[0] & SYNC_RAYTRACING, 0);
+    }
+
+    #[test]
+    fn decode_sync_wait_flags_scopes_known_flushes_and_keeps_pfp_full() {
+        // Pure I$/K$ invalidates are no-ops without PFP.
+        for ro in [0x1, 0x2, 0x3, 0x80, 0x83] {
+            assert!(decode_sync_wait_flags(ro, 0).is_none(), "ro={ro:#x}");
+            // With TOP_SELECT_ENGINE_PFP set, even RO_CACHE_ONLY must stay FULL.
+            assert_eq!(decode_sync_wait_flags(ro, 0x8000_0000), Some(FULL));
+        }
+        // CS partial flush + GL2 cache bit narrows to (COMPUTE | RAYTRACING) UAV -> ALL (7748fa50).
+        let cs = decode_sync_wait_flags(0x0010_0000 | 0x0000_4000, 0).expect("cs barrier");
+        assert_eq!(cs.sync, [SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, SYNC_ALL]);
+        assert_eq!(cs.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(cs.global_takes());
+        // VS partial flush narrows to VERTEX_SHADING UAV -> ALL.
+        let vs = decode_sync_wait_flags(0x0020_0000, 0).expect("vs barrier");
+        assert_eq!(vs.sync, [SYNC_VERTEX_SHADING, SYNC_ALL]);
+        assert_eq!(vs.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(vs.global_takes());
+        // STREAMOUT flush narrows to VERTEX_SHADING STREAM_OUTPUT -> ALL.
+        let so = decode_sync_wait_flags(0x0080_0000, 0).expect("so barrier");
+        assert_eq!(so.sync, [SYNC_VERTEX_SHADING, SYNC_ALL]);
+        assert_eq!(so.access, [ACCESS_STREAM_OUTPUT, ACCESS_COMMON]);
+        assert!(so.global_takes());
+        // PS partial flush narrows sync to PS|RT|DS and keeps global_takes()-valid access.
+        let ps = decode_sync_wait_flags(0x0040_0000, 0).expect("ps barrier");
+        assert_eq!(ps.sync, [SYNC_PIXEL_SHADING | SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(ps.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(ps.global_takes());
+        // Color + depth flush narrows sync to RT|DS without draining compute.
+        let cbdb = decode_sync_wait_flags(0x0004_0000 | 0x0008_0000, 0).expect("cbdb barrier");
+        assert_eq!(cbdb.sync, [SYNC_RENDER_TARGET | SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        assert_eq!(cbdb.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(cbdb.global_takes());
+        // Metadata/coherency/invalidate color & depth bits also map cleanly.
+        let meta = decode_sync_wait_flags(0x4A00_0000, 0).expect("color meta");
+        assert_eq!(meta.sync, [SYNC_RENDER_TARGET, SYNC_ALL]);
+        let dmeta = decode_sync_wait_flags(0x3400_0000, 0).expect("depth meta");
+        assert_eq!(dmeta.sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+        // Zero flags, pure GL cache bits without a stage flush, PFP_SYNC_ME, SYNC_CPDMA, IDLE,
+        // TOP_SELECT_ENGINE_PFP, and unknown bits must all remain FULL.
+        for (flags, control) in [
+            (0, 0),
+            (0x0100_DF3C, 0),
+            (0x0010_0000 | 0x0000_0040, 0), // PFP_SYNC_ME
+            (0x0010_0000 | 0x0002_0000, 0), // SYNC_CPDMA
+            (0x8000_0000, 0),               // IDLE
+            (0x0010_0000, 0x8000_0000),     // TOP_SELECT_ENGINE_PFP
+            (0x0010_0000 | 0x0001_0000, 0), // unknown bit 16
+            (0x0010_0000 | 0x0000_2000, 0), // unknown bit 13
+        ] {
+            assert_eq!(decode_sync_wait_flags(flags, control), Some(FULL), "flags={flags:#x} control={control:#x}");
+        }
     }
 }
 
