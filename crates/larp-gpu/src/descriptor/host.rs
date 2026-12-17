@@ -4472,6 +4472,60 @@ impl HostHeap {
         self.mirror_written_buffer_srv_slow(index, handle, i, generation, words24, address, precomputed_stride, in_fed_heap);
     }
 
+    /// Like [`HostHeap::mirror_written_buffer_srv_fast`], accepting the 12 `u64`
+    /// normalized buffer-SRV lanes directly so `create_placed_srv` avoids
+    /// materializing a 32-byte-aligned `[u32; 24]` on the hot fed-heap path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mirror_written_buffer_srv_lanes(
+        &self,
+        index: u32,
+        handle: u64,
+        i: u32,
+        generation: u32,
+        lanes: &[u64; 12],
+        address: u64,
+        precomputed_stride: Option<u32>,
+        in_fed_heap: bool,
+    ) {
+        let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            DEVICE_WRITES[0].fetch_max(u64::from(index) + 1, Relaxed);
+            if index >= self.count {
+                DEVICE_WRITES[1].fetch_add(1, Relaxed);
+            }
+        }
+        if !self.sampler && index >= self.count {
+            return;
+        }
+        if !self.sampler
+            && let Some(s) = precomputed_stride
+            && self.try_fast_fed_buf_mirror(index, i, generation, Some(s), in_fed_heap, false)
+        {
+            return;
+        }
+        self.mirror_written_buffer_srv_slow_lanes(index, handle, i, generation, lanes, address, precomputed_stride, in_fed_heap);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_written_buffer_srv_slow_lanes(
+        &self,
+        index: u32,
+        handle: u64,
+        i: u32,
+        generation: u32,
+        lanes: &[u64; 12],
+        address: u64,
+        precomputed_stride: Option<u32>,
+        in_fed_heap: bool,
+    ) {
+        let words24 = super::lanes_to_words24(lanes);
+        self.mirror_written_buffer_srv_slow(index, handle, i, generation, &words24, address, precomputed_stride, in_fed_heap);
+    }
+
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -4587,7 +4641,14 @@ impl HostHeap {
     /// null-to-null, or already holds the exact matching buffer null descriptor
     /// (`CBV` / placed buffer `SRV`/`UAV`).
     #[inline(always)]
-    fn try_mirror_discard_fast(&self, index: u32, handle: u64, mark_changed: bool, known_head: Option<[u32; 3]>) -> bool {
+    fn try_mirror_discard_fast(
+        &self,
+        index: u32,
+        handle: u64,
+        mark_changed: bool,
+        known_head: Option<[u32; 3]>,
+        fast_on: bool,
+    ) -> bool {
         if index >= self.count {
             return false;
         }
@@ -4608,12 +4669,12 @@ impl HostHeap {
             if key != 0
                 && prev == key
                 && (super::key_never_expires(i, generation)
-                    || (Self::copy_run_fast_enabled()
+                    || (fast_on
                         && kind == 0
                         && super::stage::table_entry_live(i, generation)))
             {
                 true
-            } else if prev == 0 && !self.sampler && Self::copy_run_fast_enabled() {
+            } else if prev == 0 && !self.sampler && fast_on {
                 if kind == super::CONSTANT
                     && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Acquire) == NULL_KIND_CBV
                     && self
@@ -4662,7 +4723,7 @@ impl HostHeap {
                 false
             }
         } else {
-            prev == 0 && Self::copy_run_fast_enabled()
+            prev == 0 && fast_on
         };
         if hit {
             #[cfg(feature = "diagnostics")]
@@ -4675,7 +4736,7 @@ impl HostHeap {
     /// returned `Option<View>`: skips `view_at` reconstruction completely when
     /// `!again && prev_made == key` on a permanent inline key.
     pub(crate) fn mirror_by_discard(&self, index: u32, handle: u64, by: By) {
-        if by != By::Draw && self.try_mirror_discard_fast(index, handle, true, None) {
+        if by != By::Draw && self.try_mirror_discard_fast(index, handle, true, None, Self::copy_run_fast_enabled()) {
             return;
         }
         let _ = self.make_from_with(index, handle, by, Again::No, true, None, None, false);
@@ -4685,10 +4746,33 @@ impl HostHeap {
     /// holds `[tag, i, generation]` in registers right after copying the slot:
     /// skips `super::read_record::<3>(handle)` seqlock reads on the lock-free fast return.
     pub(crate) fn mirror_by_discard_known(&self, index: u32, handle: u64, head: [u32; 3], by: By) {
-        if by != By::Draw && self.try_mirror_discard_fast(index, handle, true, Some(head)) {
+        if by != By::Draw
+            && self.try_mirror_discard_fast(index, handle, true, Some(head), Self::copy_run_fast_enabled())
+        {
             return;
         }
         let _ = self.make_from_with(index, handle, by, Again::No, true, None, None, false);
+    }
+
+    /// Mirrors `count` freshly copied shader-visible descriptor slots starting at
+    /// `(base, dst)` for `By::Write`, hoisting `copy_run_fast_enabled()` out of the
+    /// loop and prefetching 4 slots ahead.
+    pub(super) fn mirror_copied_run_discard(&self, base: u32, dst: u64, step: u64, count: u32) {
+        let fast_on = Self::copy_run_fast_enabled();
+        for i in 0..count {
+            if i + 4 < count {
+                self.prefetch_mirror_slot(base + i + 4);
+            }
+            let handle = dst + u64::from(i) * step;
+            // Read matching 64-bit lanes (same store width as `[u64; 4]` in `copy_run`)
+            // so Zen 4 forwards cleanly without narrow-load stall.
+            // SAFETY: `handle` was just written by `copy_run` (`step >= 16` for view/sampler heaps).
+            let [w0, w1] = unsafe { (handle as *const [u64; 2]).read_unaligned() };
+            let head = [w0 as u32, (w0 >> 32) as u32, w1 as u32];
+            if !self.try_mirror_discard_fast(base + i, handle, true, Some(head), fast_on) {
+                let _ = self.make_from_with(base + i, handle, By::Write, Again::No, true, None, None, false);
+            }
+        }
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -4961,77 +5045,82 @@ impl HostHeap {
             return None;
         }
         let mut view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
-        let placed_pass = matches!(again_mode, Again::Placed(..));
-        if let Again::Placed(heaps, _) = &again_mode {
-            let phys = self.phys_slot(index)?;
-            self.lets_go(phys, prev_made == key, view.as_ref(), heaps)?;
-            view = view.filter(|view| !names_title_texture(view));
-        }
-        let force = matches!(again_mode, Again::Yes | Again::Placed(..));
-        let mut selected: Option<Option<Arc<Shadow>>> = None;
         #[cfg(feature = "diagnostics")]
         let pending_rebind = matches!(again_mode, Again::Rebind(..));
-        if let Again::Rebind(pending, _) = &again_mode {
-            if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
-                return None;
+        let (placed_pass, force, mut selected, mut pick, fresh, drain_watch, replacement) = if again {
+            let placed_pass = matches!(again_mode, Again::Placed(..));
+            if let Again::Placed(heaps, _) = &again_mode {
+                let phys = self.phys_slot(index)?;
+                self.lets_go(phys, prev_made == key, view.as_ref(), heaps)?;
+                view = view.filter(|view| !names_title_texture(view));
             }
-            view = Some(pending.for_submit(view?)?);
-        }
-        let (mut pick, fresh) = match again_mode {
-            Again::Pick(out) => (Some(out), None),
-            other => (None, other.batch(by)),
-        };
-        let drain_watch = if fresh.is_some() {
-            view.as_ref().and_then(buffer_watch)
-        } else {
-            None
-        };
-        if let Some(watch) = drain_watch
-            && watch.extent.is_some()
-        {
-            let wanted = watch.find_wanted();
-            if !placed_pass && installed.current(index, key, wanted.as_ref()) {
-                return if need_view { view } else { None };
+            let force = matches!(again_mode, Again::Yes | Again::Placed(..));
+            let mut selected: Option<Option<Arc<Shadow>>> = None;
+            if let Again::Rebind(pending, _) = &again_mode {
+                if key != pending.key || prev_made != key || self.buffer_slot_held(index) {
+                    return None;
+                }
+                view = Some(pending.for_submit(view?)?);
             }
-            selected = Some(wanted);
-        }
-        let mut replacement = None;
-        // A placed create forces a remake even for the same record (`#6873`).
-        // Keep the live slot while lists read this heap and hand off to submit drain.
-        if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
-            match self.write_rebind_check_cold(&mut installed, index, key, view.as_ref().unwrap()) {
-                Some(permit) => replacement = Some(permit),
-                None => return if need_view { view } else { None },
-            }
-        }
-        if let Some(out) = pick.as_deref_mut() {
-            if self.buffer_slot_held(index) {
-                out.held = true;
-                return None;
-            }
-            out.entry = super::entry_of([tag, i, generation]);
-            out.watch = view.as_ref().and_then(buffer_watch);
-            if prev_made == key
-                && let Some(watch) = out.watch
+            let (mut pick, fresh) = match again_mode {
+                Again::Pick(out) => (Some(out), None),
+                other => (None, other.batch(by)),
+            };
+            let drain_watch = if fresh.is_some() {
+                view.as_ref().and_then(buffer_watch)
+            } else {
+                None
+            };
+            if let Some(watch) = drain_watch
                 && watch.extent.is_some()
             {
                 let wanted = watch.find_wanted();
-                match self
-                    .buffer_users
-                    .pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS)
+                if !placed_pass && installed.current(index, key, wanted.as_ref()) {
+                    return if need_view { view } else { None };
+                }
+                selected = Some(wanted);
+            }
+            let mut replacement = None;
+            // A placed create forces a remake even for the same record (`#6873`).
+            // Keep the live slot while lists read this heap and hand off to submit drain.
+            if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
+                match self.write_rebind_check_cold(&mut installed, index, key, view.as_ref().unwrap()) {
+                    Some(permit) => replacement = Some(permit),
+                    None => return if need_view { view } else { None },
+                }
+            }
+            if let Some(out) = pick.as_deref_mut() {
+                if self.buffer_slot_held(index) {
+                    out.held = true;
+                    return None;
+                }
+                out.entry = super::entry_of([tag, i, generation]);
+                out.watch = view.as_ref().and_then(buffer_watch);
+                if prev_made == key
+                    && let Some(watch) = out.watch
+                    && watch.extent.is_some()
                 {
-                    Selection::Keep { shadow, retry } => {
-                        out.shadow = shadow;
-                        out.retry = retry;
-                        return if need_view { view } else { None };
-                    }
-                    Selection::Replace(permit, wanted) => {
-                        replacement = Some(permit);
-                        selected = Some(wanted);
+                    let wanted = watch.find_wanted();
+                    match self
+                        .buffer_users
+                        .pick(&mut installed, index, Pending { key, watch }, wanted, &HAS_PENDING_REBINDS)
+                    {
+                        Selection::Keep { shadow, retry } => {
+                            out.shadow = shadow;
+                            out.retry = retry;
+                            return if need_view { view } else { None };
+                        }
+                        Selection::Replace(permit, wanted) => {
+                            replacement = Some(permit);
+                            selected = Some(wanted);
+                        }
                     }
                 }
             }
-        }
+            (placed_pass, force, selected, pick, fresh, drain_watch, replacement)
+        } else {
+            (false, false, None, None, None, None, None)
+        };
         let backing = selected.is_some() && !placed_pass;
         let again = force || backing;
         // Keep admission closed through every return path, including nulls.
@@ -5165,9 +5254,18 @@ impl HostHeap {
             if let Some(texture) = waiting {
                 Self::make_from_waiting_cold(texture, handle, by, stated_by_drain);
             }
-            let later = !for_draw && drain_watch.is_none() && (view.is_buffer() || waiting.is_some());
-            if later
-                && view.is_buffer()
+            let (later, later_is_buf) = if !for_draw && drain_watch.is_none() {
+                if waiting.is_some() {
+                    (true, false)
+                } else if view.is_buffer() {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+            if later_is_buf
                 && crate::bufahead::on()
                 && let Some((address, len)) = ahead_range(&view)
                 && !self.in_heap_view(address, len)
@@ -6634,7 +6732,7 @@ pub(super) enum NotFed {
 /// table's fill; its
 /// address binders' are raw, structured or typed as their caller says.
 #[inline(always)]
-fn fed_bytes_with_stride_inner(
+pub(super) fn fed_bytes_with_stride_inner(
     format: u32,
     stride: u32,
     flags: i32,

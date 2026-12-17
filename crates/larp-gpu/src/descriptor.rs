@@ -1988,6 +1988,13 @@ impl AlignedShapeWords {
     }
 }
 
+/// Converts 12 normalized little-endian-packed `u64` shape lanes into 24 `u32` words
+/// (`resource[0..14]` followed by `desc[0..10]`) on cold descriptor fallback paths.
+#[inline(always)]
+pub(super) fn lanes_to_words24(lanes: &[u64; 12]) -> [u32; 24] {
+    AlignedShapeWords::from_u64s(*lanes).0
+}
+
 /// Reconstructs `View::Placed(false, resource, desc)` from normalized 24 shape words
 /// (`resource[0..14]` + `desc[0..10]`) and 64-bit `address` on cold fallback paths.
 #[inline]
@@ -2234,76 +2241,76 @@ thread_local! {
     static REFUSED_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Returns the thread's `HOT_SHAPES` array base via a 1-instruction closure so
+/// `LocalKey::with` always inlines straight into `create_placed_srv` instead of
+/// compiling out-of-line and spilling all 12 `u64` shape lanes (96 B) to the stack.
+#[inline(always)]
+fn hot_shapes_ptr() -> *mut HotShapeSlot {
+    HOT_SHAPES.with(std::cell::UnsafeCell::get).cast::<HotShapeSlot>()
+}
+
 #[inline(always)]
 fn hot_shape_lookup_u64s(h: u64, unordered: bool, lanes: &[u64; 12]) -> Option<u32> {
-    HOT_SHAPES.with(|cell| {
-        // SAFETY: leaf TLS access, no re-entrancy; `slot.words` is 32-byte aligned (12 `u64`s).
-        let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
-        if slot.stored != 0 && slot.hash == h && slot.unordered == unordered {
-            let sp = slot.words.0.as_ptr().cast::<u64>();
-            // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
-            let diff = unsafe {
-                let a = (*sp ^ lanes[0])
-                    | (*sp.add(1) ^ lanes[1])
-                    | (*sp.add(2) ^ lanes[2])
-                    | (*sp.add(3) ^ lanes[3]);
-                let b = (*sp.add(4) ^ lanes[4])
-                    | (*sp.add(5) ^ lanes[5])
-                    | (*sp.add(6) ^ lanes[6])
-                    | (*sp.add(7) ^ lanes[7]);
-                let c = (*sp.add(8) ^ lanes[8])
-                    | (*sp.add(9) ^ lanes[9])
-                    | (*sp.add(10) ^ lanes[10])
-                    | (*sp.add(11) ^ lanes[11]);
-                a | b | c
-            };
-            if diff == 0 {
-                return Some(slot.stored - 1);
-            }
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    if slot.stored != 0 && slot.hash == h && slot.unordered == unordered {
+        let sp = slot.words.0.as_ptr().cast::<u64>();
+        // SAFETY: `HotShapeSlot::words` is 32-byte aligned and 96 bytes = 12 `u64`s.
+        let diff = unsafe {
+            let a = (*sp ^ lanes[0])
+                | (*sp.add(1) ^ lanes[1])
+                | (*sp.add(2) ^ lanes[2])
+                | (*sp.add(3) ^ lanes[3]);
+            let b = (*sp.add(4) ^ lanes[4])
+                | (*sp.add(5) ^ lanes[5])
+                | (*sp.add(6) ^ lanes[6])
+                | (*sp.add(7) ^ lanes[7]);
+            let c = (*sp.add(8) ^ lanes[8])
+                | (*sp.add(9) ^ lanes[9])
+                | (*sp.add(10) ^ lanes[10])
+                | (*sp.add(11) ^ lanes[11]);
+            a | b | c
+        };
+        if diff == 0 {
+            return Some(slot.stored - 1);
         }
-        None
-    })
+    }
+    None
 }
 
 #[inline(always)]
 fn hot_shape_lookup_aligned(h: u64, unordered: bool, words: &AlignedShapeWords) -> Option<u32> {
-    HOT_SHAPES.with(|cell| {
-        // SAFETY: leaf TLS access, no re-entrancy.
-        let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
-        if slot.stored != 0 && slot.hash == h && slot.unordered == unordered && aligned_words_eq(&slot.words, words) {
-            Some(slot.stored - 1)
-        } else {
-            None
-        }
-    })
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    if slot.stored != 0 && slot.hash == h && slot.unordered == unordered && aligned_words_eq(&slot.words, words) {
+        Some(slot.stored - 1)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
 fn hot_shape_lookup(h: u64, shape: &Shape) -> Option<u32> {
-    HOT_SHAPES.with(|cell| {
-        // SAFETY: leaf TLS access, no re-entrancy.
-        let slot = unsafe { &(&*cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
-        if slot.stored != 0 && slot.hash == h && slot.unordered == shape.0 {
-            let sw = &slot.words.0;
-            if sw[..14] == shape.1 && sw[14..] == shape.2 {
-                return Some(slot.stored - 1);
-            }
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &*hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    if slot.stored != 0 && slot.hash == h && slot.unordered == shape.0 {
+        let sw = &slot.words.0;
+        if sw[..14] == shape.1 && sw[14..] == shape.2 {
+            return Some(slot.stored - 1);
         }
-        None
-    })
+    }
+    None
 }
 
 #[inline(always)]
 fn hot_shape_put(h: u64, shape: &Shape, number: u32) {
-    HOT_SHAPES.with(|cell| {
-        // SAFETY: leaf TLS access, no re-entrancy.
-        let slot = unsafe { &mut (&mut *cell.get())[(h as usize) & (HOT_SHAPES_LEN - 1)] };
-        slot.hash = h;
-        slot.stored = number + 1;
-        slot.unordered = shape.0;
-        slot.words.0[..14].copy_from_slice(&shape.1);
-        slot.words.0[14..].copy_from_slice(&shape.2);
-    });
+    // SAFETY: leaf TLS access, no re-entrancy; index is masked to `0..HOT_SHAPES_LEN`.
+    let slot = unsafe { &mut *hot_shapes_ptr().add((h as usize) & (HOT_SHAPES_LEN - 1)) };
+    slot.hash = h;
+    slot.stored = number + 1;
+    slot.unordered = shape.0;
+    slot.words.0[..14].copy_from_slice(&shape.1);
+    slot.words.0[14..].copy_from_slice(&shape.2);
 }
 
 /// A cached shape number, or a cached refusal when the bounded shape table
@@ -2984,6 +2991,13 @@ fn words_for_placed_buffer_srv_aligned(
         return placed_words(n, address);
     }
     words_for_placed_buffer_srv_miss(words24, h, address)
+}
+
+#[cold]
+#[inline(never)]
+fn words_for_placed_buffer_srv_miss_lanes(lanes: &[u64; 12], h: u64, address: u64) -> [u32; 2] {
+    let words24 = AlignedShapeWords::from_u64s(*lanes);
+    words_for_placed_buffer_srv_miss(&words24, h, address)
 }
 
 #[cold]
@@ -3858,21 +3872,31 @@ pub(crate) fn parse_raw_record(raw: [u64; 4]) -> ParsedRecord {
     ParsedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// Reads the raw 32-byte record at `handle` ONCE under its stripe seqlock.
+#[inline(always)]
+pub(crate) fn read_raw_record(handle: u64) -> [u64; 4] {
+    let words = read_record::<8>(handle);
+    #[cfg(target_endian = "little")]
+    // SAFETY: on little-endian targets `[u32; 8]` has identical layout to `[u64; 4]`.
+    {
+        unsafe { std::mem::transmute(words) }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        [
+            u64::from(words[0]) | (u64::from(words[1]) << 32),
+            u64::from(words[2]) | (u64::from(words[3]) << 32),
+            u64::from(words[4]) | (u64::from(words[5]) << 32),
+            u64::from(words[6]) | (u64::from(words[7]) << 32),
+        ]
+    }
+}
+
 /// Reads the 32-byte record at `handle` ONCE under its stripe seqlock and
 /// returns both raw words and parsed form.
 #[inline(always)]
 pub(crate) fn read_parsed_record(handle: u64) -> ([u64; 4], ParsedRecord) {
-    let words = read_record::<8>(handle);
-    #[cfg(target_endian = "little")]
-    // SAFETY: on little-endian targets `[u32; 8]` has identical layout to `[u64; 4]`.
-    let raw: [u64; 4] = unsafe { std::mem::transmute(words) };
-    #[cfg(not(target_endian = "little"))]
-    let raw = [
-        u64::from(words[0]) | (u64::from(words[1]) << 32),
-        u64::from(words[2]) | (u64::from(words[3]) << 32),
-        u64::from(words[4]) | (u64::from(words[5]) << 32),
-        u64::from(words[6]) | (u64::from(words[7]) << 32),
-    ];
+    let raw = read_raw_record(handle);
     (raw, parse_raw_record(raw))
 }
 
@@ -4076,19 +4100,19 @@ fn finish_placed_srv_shader_slot(
     handle: u64,
     i: u32,
     generation: u32,
-    words24: &AlignedShapeWords,
+    lanes: &[u64; 12],
     address: u64,
     carried: [u32; 5],
     precomputed_stride: Option<u32>,
 ) {
     write_words(handle, i, generation, Some(carried));
     if let Some(Some(host)) = heap.host.get() {
-        host.mirror_written_buffer_srv_fast(
+        host.mirror_written_buffer_srv_lanes(
             index,
             handle,
             i,
             generation,
-            &words24.0,
+            lanes,
             address,
             precomputed_stride,
             stage::is_carried_bytes(&carried),
@@ -4137,13 +4161,11 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             placed_words(n, address)
         } else {
-            let words24 = AlignedShapeWords::from_u64s(lanes);
-            words_for_placed_buffer_srv_miss(&words24, h, address)
+            words_for_placed_buffer_srv_miss_lanes(&lanes, h, address)
         };
-        let words24 = AlignedShapeWords::from_u64s(lanes);
-        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv(&words24.0, address, i, generation);
+        let (carried, precomputed_stride) = stage::carry_placed_buffer_srv_lanes(&lanes, address, i, generation);
         if let Some((heap, index)) = shader_slot(handle) {
-            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &words24, address, carried, precomputed_stride);
+            finish_placed_srv_shader_slot(heap, index, handle, i, generation, &lanes, address, carried, precomputed_stride);
         } else {
             write_words_unstriped(handle, i, generation, Some(carried));
         }
@@ -4288,6 +4310,34 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
     }
 }
 
+/// Overlap-safe inline copy of `count` (`1..=8`) 32-byte descriptor slots on
+/// non-shader CPU heaps, avoiding CRT `memmove` / `MoveSmall4` calls.
+///
+/// # Safety
+/// Both `[src, src + count*32)` and `[dst, dst + count*32)` must be valid readable/writable memory.
+#[inline(always)]
+unsafe fn copy_slots_32_inline(src: u64, dst: u64, count: u32) {
+    let n = u64::from(count);
+    let len = n * 32;
+    // SAFETY: caller guarantees both 32*count-byte ranges are valid; overlapping
+    // forward-shifted destinations (`dst > src && dst < src + len`) copy from the back.
+    unsafe {
+        if !(dst > src && dst < src + len) {
+            for k in 0..n {
+                let at = k * 32;
+                let raw = ((src + at) as *const [u64; 4]).read_unaligned();
+                ((dst + at) as *mut [u64; 4]).write_unaligned(raw);
+            }
+        } else {
+            for k in (0..n).rev() {
+                let at = k * 32;
+                let raw = ((src + at) as *const [u64; 4]).read_unaligned();
+                ((dst + at) as *mut [u64; 4]).write_unaligned(raw);
+            }
+        }
+    }
+}
+
 /// Copies one contiguous descriptor run `[src, src + count*step) -> [dst, dst + count*step)`,
 /// reusing a cached shader-visible heap `(start, end, heap)` across ranges of `CopyDescriptors`.
 #[inline]
@@ -4320,11 +4370,14 @@ fn copy_run<'a>(
     if resolved.is_none() && !shader_range_overlaps(dst, len) {
         // Destination is outside all shader-visible heaps (non-shader CPU heap):
         // skip striped seqlock atomics, host mirroring, and persistent-table tracking.
-        if step == 32 && count == 1 {
-            // SAFETY: both pointers are 32-byte descriptor slots the title owns.
+        if step == 32 && count <= 8 {
+            // SAFETY: both ranges are `count * 32` bytes of descriptor slots the title owns.
+            unsafe { copy_slots_32_inline(src, dst, count) };
+        } else if step == 16 && count == 1 {
+            // SAFETY: both pointers are 16-byte sampler descriptor slots the title owns.
             unsafe {
-                let raw = (src as *const [u64; 4]).read_unaligned();
-                (dst as *mut [u64; 4]).write_unaligned(raw);
+                let raw = (src as *const [u64; 2]).read_unaligned();
+                (dst as *mut [u64; 2]).write_unaligned(raw);
             }
         } else {
             // SAFETY: both ranges are `len` bytes of descriptor slots the title owns;
@@ -4336,24 +4389,38 @@ fn copy_run<'a>(
     // Slot by slot, each write counted in its stripe ([`writing`]); from
     // the last slot back where the destination overlaps the source past
     // its start, as a copy of the whole range would.
-    let back = dst > src && dst < src + len;
     // Fast 32-byte register copy for `VIEWS_KIND` (`step == 32`): avoids Zen 4
     // 256-bit `vmovdqu` -> 32-bit narrow store-to-load forwarding stalls when
     // mirroring the copied slot immediately below, and keeps `count == 1`
     // `[tag, i, generation]` directly in registers with zero reload from `dst`.
     let mut single_head: Option<[u32; 3]> = None;
     if step == 32 {
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * 32;
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are 32-byte descriptor slots the title owns.
-            let raw = unsafe { ((src + at) as *const [u64; 4]).read_unaligned() };
-            unsafe { ((dst + at) as *mut [u64; 4]).write_unaligned(raw) };
-            if count == 1 {
-                single_head = Some([raw[0] as u32, (raw[0] >> 32) as u32, raw[1] as u32]);
+        if count == 1 {
+            let _writing = writing(dst);
+            // SAFETY: both ranges are 32-byte descriptor slots the title owns; full load
+            // completes before store so intra-slot overlap is handled cleanly.
+            let raw = unsafe { (src as *const [u64; 4]).read_unaligned() };
+            unsafe { (dst as *mut [u64; 4]).write_unaligned(raw) };
+            single_head = Some([raw[0] as u32, (raw[0] >> 32) as u32, raw[1] as u32]);
+        } else if !(dst > src && dst < src + len) {
+            for k in 0..u64::from(count) {
+                let at = k * 32;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are 32-byte descriptor slots the title owns.
+                let raw = unsafe { ((src + at) as *const [u64; 4]).read_unaligned() };
+                unsafe { ((dst + at) as *mut [u64; 4]).write_unaligned(raw) };
+            }
+        } else {
+            for k in (0..u64::from(count)).rev() {
+                let at = k * 32;
+                let _writing = writing(dst + at);
+                // SAFETY: both ranges are 32-byte descriptor slots the title owns.
+                let raw = unsafe { ((src + at) as *const [u64; 4]).read_unaligned() };
+                unsafe { ((dst + at) as *mut [u64; 4]).write_unaligned(raw) };
             }
         }
     } else {
+        let back = dst > src && dst < src + len;
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);
@@ -4369,18 +4436,7 @@ fn copy_run<'a>(
                 if let Some(head) = single_head {
                     host.mirror_by_discard_known(base, dst, head, host::By::Write);
                 } else {
-                    for i in 0..count {
-                        if i + 4 < count {
-                            host.prefetch_mirror_slot(base + i + 4);
-                        }
-                        let handle = dst + u64::from(i) * step;
-                        // Read matching 64-bit lanes (same store width as `[u64; 4]` above)
-                        // so Zen 4 forwards cleanly without narrow-load stall.
-                        // SAFETY: `handle` was just written above (`step >= 16` for view/sampler heaps).
-                        let [w0, w1] = unsafe { (handle as *const [u64; 2]).read_unaligned() };
-                        let head = [w0 as u32, (w0 >> 32) as u32, w1 as u32];
-                        host.mirror_by_discard_known(base + i, handle, head, host::By::Write);
-                    }
+                    host.mirror_copied_run_discard(base, dst, step, count);
                 }
             }
         } else {
@@ -4793,6 +4849,34 @@ mod null_view_tests {
         hot_shape_put(bh, &(false, norm_res, norm_rest), 77);
         assert_eq!(hot_shape_lookup_u64s(bh, false, &lanes), Some(77));
         assert_eq!(hot_shape_lookup_u64s(bh, true, &lanes), None);
+        assert_eq!(lanes_to_words24(&lanes), expected.0);
+    }
+
+    #[test]
+    fn copy_slots_32_inline_handles_disjoint_and_overlapping() {
+        for count in 1u32..=8 {
+            for (src_off, dst_off) in [(0usize, 8), (8, 0), (4, 2), (2, 4), (3, 3)] {
+                let mut init = [[0u64; 4]; 16];
+                for (i, slot) in init.iter_mut().enumerate() {
+                    let b = (i as u64 + 1) * 0x0101_0101_0000_0000;
+                    *slot = [b | 1, b | 2, b | 3, b | 4];
+                }
+                let mut got = init;
+                let mut want = init;
+                let src = got.as_ptr().cast::<u8>() as u64 + (src_off as u64) * 32;
+                let dst = got.as_mut_ptr().cast::<u8>() as u64 + (dst_off as u64) * 32;
+                // SAFETY: `src_off + count <= 16` and `dst_off + count <= 16`.
+                unsafe {
+                    copy_slots_32_inline(src, dst, count);
+                    std::ptr::copy(
+                        want.as_ptr().add(src_off),
+                        want.as_mut_ptr().add(dst_off),
+                        count as usize,
+                    );
+                }
+                assert_eq!(got, want, "count={count} src={src_off} dst={dst_off}");
+            }
+        }
     }
 
     #[test]
