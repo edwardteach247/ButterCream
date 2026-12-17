@@ -233,6 +233,7 @@ impl Drop for Context {
         if result != OK {
             tracing::warn!(result, generator = self.library.name(), "frame generation: the context could not be destroyed");
         }
+        crate::host::drain_for_context_reset();
     }
 }
 
