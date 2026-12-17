@@ -29321,6 +29321,10 @@ fn enqueue_present_flip(job: PresentFlipJob) {
 
 /// Waits only until every previously enqueued `swap_chain.Present()` has returned
 /// (does NOT block on `meter_frame` / `pacing::sample` / post-present hooks).
+/// Must remain ahead of `GetCurrentBackBufferIndex()` (see `V4-A13` note in
+/// `present_inner`); on normal frames `Present()` has already returned so this
+/// compiles to a single `Acquire` load.
+#[inline]
 pub(crate) fn drain_present_flip() {
     if !PRESENT_FLIP_INFLIGHT.load(Ordering::Acquire) {
         return;
@@ -30340,9 +30344,18 @@ impl Host {
         // touching the next swap-chain back buffer or FG inputs.
         presentq::behind(self);
         // SAFETY: our swap chain, list and a live source texture.
-        // Wait for any previous frame's off-thread `Present()` only right before
-        // `GetCurrentBackBufferIndex()` (required by D3D12 FLIP_DISCARD spec),
-        // letting CPU plane/overlay prep overlap with `larp-present`.
+        // Wait for any previous frame's off-thread `Present()` right before
+        // `GetCurrentBackBufferIndex()`. `V4-A13` audit: this gate CANNOT be
+        // removed safely without violating the D3D12 `FLIP_DISCARD` spec —
+        // until Frame N's `Present()` returns on the CPU, DXGI still returns
+        // Frame N's back-buffer index (overwriting it in flight), does not
+        // rotate away from DWM/scanout buffers, and `execute_present_copy` on
+        // `GRAPHICS` can overtake `larp-present`'s `Present()` (inverting frame
+        // order, breaking `Hardware: Independent Flip`, waitable swapchain
+        // latency pairing, and Reflex presentation markers). Resize/recreate
+        // use `drain_present_flip_all()`. `PresentFlipLane` already clears
+        // `PRESENT_FLIP_INFLIGHT` before post-present bookkeeping, so the
+        // steady-state cost here is a single `Acquire` atomic load.
         drain_present_flip();
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();

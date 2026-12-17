@@ -25,7 +25,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     last_qpc: 0,
 });
 
-/// Counters since process start: `[samples, glitches (refresh_delta > 1 && present_delta == 1), failed_queries]`.
+/// Counters since process start: `[samples, glitches (late/coalesced flip), failed_queries]`.
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Closed-loop display feedback (V3-3.7): lock-free EMA of hardware sync interval (us),
 /// decaying recent glitch counter (`0..=8`), and consecutive clean 1:1 flip streak.
@@ -70,16 +70,57 @@ pub(crate) fn headroom_backoff_us() -> u32 {
     RECENT_GLITCHES.load(Relaxed).min(5) * 100
 }
 
-fn apply_feedback_sample(d_present: u32, d_refresh: u32, d_qpc: i64, freq: i64) {
-    if d_present == 1 && d_qpc > 0 && freq > 0 {
-        let inst_us = ((d_qpc as u128).saturating_mul(1_000_000) / (freq as u128)) as u64;
-        if (1_000..=250_000).contains(&inst_us) {
-            let prev = SYNC_INTERVAL_US.load(Relaxed);
-            let ema = if prev == 0 { inst_us } else { (prev * 7 + inst_us) / 8 };
+#[inline]
+fn target_interval_us() -> u64 {
+    let cap = crate::framecap::effective_cap_fps();
+    if cap > 0.0 && cap < crate::framecap::UNCAPPED_FPS {
+        (1_000_000.0 / cap).round() as u64
+    } else {
+        0
+    }
+}
+
+/// Classifies a `DXGI_FRAME_STATISTICS` sample as a pacing glitch when either
+/// multiple presents coalesced (`d_present > 1`) or the observed QPC interval
+/// exceeds the target interval plus jitter tolerance (`+12.5%`, min `1,500 us`;
+/// when uncapped, compares against the prior rolling EMA with `+25%`, min
+/// `2,000 us`). Avoids `d_refresh > 1`, which triggers falsely on every smooth
+/// sub-refresh frame (e.g. `100` or `144` FPS on a `165`/`240` Hz panel).
+#[inline]
+fn is_pacing_glitch(d_present: u32, inst_us: Option<u64>, target_us: u64, prev_ema_us: u64) -> bool {
+    if d_present > 1 {
+        return true;
+    }
+    let Some(frame_us) = inst_us else {
+        return false;
+    };
+    let (reference, tolerance) = if target_us > 0 {
+        (target_us, (target_us / 8).max(1_500))
+    } else if prev_ema_us > 0 {
+        (prev_ema_us, (prev_ema_us / 4).max(2_000))
+    } else {
+        return false;
+    };
+    frame_us > reference.saturating_add(tolerance)
+}
+
+fn apply_feedback_sample(d_present: u32, _d_refresh: u32, d_qpc: i64, freq: i64) -> bool {
+    apply_feedback_sample_with_target(d_present, d_qpc, freq, target_interval_us())
+}
+
+fn apply_feedback_sample_with_target(d_present: u32, d_qpc: i64, freq: i64, target_us: u64) -> bool {
+    let prev_ema = SYNC_INTERVAL_US.load(Relaxed);
+    let inst_us = if d_present == 1 && d_qpc > 0 && freq > 0 {
+        let us = ((d_qpc as u128).saturating_mul(1_000_000) / (freq as u128)) as u64;
+        if (1_000..=250_000).contains(&us) {
+            let ema = if prev_ema == 0 { us } else { (prev_ema * 7 + us) / 8 };
             SYNC_INTERVAL_US.store(ema, Relaxed);
         }
-    }
-    let glitch = (d_present == 1 && d_refresh > 1) || d_present > 1;
+        Some(us)
+    } else {
+        None
+    };
+    let glitch = is_pacing_glitch(d_present, inst_us, target_us, prev_ema);
     if glitch {
         CLEAN_STREAK.store(0, Relaxed);
         let cur = RECENT_GLITCHES.load(Relaxed);
@@ -95,6 +136,7 @@ fn apply_feedback_sample(d_present: u32, d_refresh: u32, d_qpc: i64, freq: i64) 
             }
         }
     }
+    glitch
 }
 
 fn log_enabled() -> bool {
@@ -137,9 +179,8 @@ pub(crate) fn sample(swap_chain: &IDXGISwapChain3) {
     s.last_qpc = stats.SyncQPCTime;
     drop(s);
 
-    apply_feedback_sample(d_present, d_refresh, d_qpc, qpc_freq());
+    let glitch = apply_feedback_sample(d_present, d_refresh, d_qpc, qpc_freq());
     let samples = COUNTS[0].fetch_add(1, Relaxed) + 1;
-    let glitch = d_present == 1 && d_refresh > 1;
     if glitch {
         COUNTS[1].fetch_add(1, Relaxed);
     }
@@ -172,18 +213,44 @@ mod tests {
     }
 
     #[test]
+    fn glitch_criterion_ignores_sub_refresh_cadence_and_flags_late_frames() {
+        // Steady 144 / 100 / 60 FPS pacing is NOT a glitch even when `d_refresh > 1`.
+        assert!(!is_pacing_glitch(1, Some(6_944), 6_944, 0));
+        assert!(!is_pacing_glitch(1, Some(7_800), 6_944, 0));
+        assert!(!is_pacing_glitch(1, Some(8_444), 6_944, 0)); // exact tolerance edge (+1,500 us)
+        assert!(is_pacing_glitch(1, Some(8_445), 6_944, 0));
+        assert!(!is_pacing_glitch(1, Some(10_000), 10_000, 0));
+        assert!(!is_pacing_glitch(1, Some(16_667), 16_667, 0));
+        assert!(!is_pacing_glitch(1, Some(18_750), 16_667, 0)); // +12.5% edge
+        assert!(is_pacing_glitch(1, Some(20_000), 16_667, 0));
+        // Coalesced presents still count as glitches.
+        assert!(is_pacing_glitch(2, Some(7_000), 6_944, 0));
+        // Uncapped falls back to prior EMA (+25%, min 2,000 us); first sample is clean.
+        assert!(!is_pacing_glitch(1, Some(16_667), 0, 0));
+        assert!(!is_pacing_glitch(1, Some(12_500), 0, 10_000));
+        assert!(is_pacing_glitch(1, Some(12_501), 0, 10_000));
+        assert!(!is_pacing_glitch(1, None, 6_944, 0));
+    }
+
+    #[test]
     fn closed_loop_feedback_backs_off_and_decays_after_clean_frames() {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         SYNC_INTERVAL_US.store(0, Relaxed);
         RECENT_GLITCHES.store(0, Relaxed);
         CLEAN_STREAK.store(0, Relaxed);
-        apply_feedback_sample(1, 2, 70_000, 10_000_000);
-        assert_eq!(headroom_backoff_us(), 100);
+        // Smooth 7.0 ms frame under a 144 FPS (6,944 us) target stays clean even if d_refresh > 1.
+        assert!(!apply_feedback_sample_with_target(1, 70_000, 10_000_000, 6_944));
+        assert_eq!(headroom_backoff_us(), 0);
         assert_eq!(feedback().sync_us, 7_000);
+        // A 12.0 ms late flip (> 6,944 + 1,500 us) increments backoff to +100 us.
+        assert!(apply_feedback_sample_with_target(1, 120_000, 10_000_000, 6_944));
+        assert_eq!(headroom_backoff_us(), 100);
         for _ in 0..59 {
-            apply_feedback_sample(1, 1, 70_000, 10_000_000);
+            assert!(!apply_feedback_sample_with_target(1, 70_000, 10_000_000, 6_944));
         }
         assert_eq!(headroom_backoff_us(), 100);
-        apply_feedback_sample(1, 1, 70_000, 10_000_000);
+        assert!(!apply_feedback_sample_with_target(1, 70_000, 10_000_000, 6_944));
         assert_eq!(headroom_backoff_us(), 0);
         SYNC_INTERVAL_US.store(0, Relaxed);
         RECENT_GLITCHES.store(0, Relaxed);
