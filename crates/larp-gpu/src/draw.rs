@@ -697,13 +697,16 @@ impl RootConstants {
             }
             if self.len < end {
                 if start > self.len {
-                    self.inline[self.len..start].fill(0);
+                    // SAFETY: `self.len < start <= end <= 16`.
+                    unsafe { zero_u32_inline(self.inline.as_mut_ptr().add(self.len), start - self.len) };
                 }
-                self.inline[start..end].copy_from_slice(values);
+                // SAFETY: `end <= 16`; `values` cannot alias `self.inline`.
+                unsafe { copy_u32_inline(values.as_ptr(), self.inline.as_mut_ptr().add(start), values.len()) };
                 self.len = end;
                 true
             } else if fresh || self.inline[start..end] != *values {
-                self.inline[start..end].copy_from_slice(values);
+                // SAFETY: `end <= 16`; `values` cannot alias `self.inline`.
+                unsafe { copy_u32_inline(values.as_ptr(), self.inline.as_mut_ptr().add(start), values.len()) };
                 true
             } else {
                 false
@@ -723,11 +726,13 @@ impl RootConstants {
         }
         if self.spill.len() < end {
             self.spill.resize(end, 0);
-            self.spill[start..end].copy_from_slice(values);
+            // SAFETY: `end == self.spill.len()`; `values` cannot alias `self.spill`.
+            unsafe { copy_u32_inline(values.as_ptr(), self.spill.as_mut_ptr().add(start), values.len()) };
             self.len = self.spill.len();
             true
         } else if fresh || self.spill[start..end] != *values {
-            self.spill[start..end].copy_from_slice(values);
+            // SAFETY: `end <= self.spill.len()`; `values` cannot alias `self.spill`.
+            unsafe { copy_u32_inline(values.as_ptr(), self.spill.as_mut_ptr().add(start), values.len()) };
             true
         } else {
             false
@@ -2043,6 +2048,7 @@ struct StageListsPackReq<'a> {
 
 struct CarryLoopState<'a> {
     built: &'a mut Built,
+    shifts: &'a [std::sync::atomic::AtomicU8],
     stage_ctx_cache: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
     stage_ctx_local: Option<crate::descriptor::stage::StageLookupCtx>,
     table: u64,
@@ -2064,6 +2070,7 @@ struct CarryLoopState<'a> {
     emptied: bool,
     opened: bool,
     pack_t252: bool,
+    unbuilt: bool,
     has_packed_shift: bool,
     changed: bool,
     bytes_dirty: bool,
@@ -2071,6 +2078,7 @@ struct CarryLoopState<'a> {
 }
 
 struct StandBuildReq<'a> {
+    shifts: &'a [std::sync::atomic::AtomicU8],
     stage_ctx_cache: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
     table: u64,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2088,6 +2096,7 @@ struct StandBuildReq<'a> {
 }
 
 struct StandRetakeReq<'a> {
+    shifts: &'a [std::sync::atomic::AtomicU8],
     stage_ctx_cache: &'a mut Option<crate::descriptor::stage::StageLookupCtx>,
     table: u64,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2432,11 +2441,11 @@ fn packed_t252_fast() -> bool {
 }
 
 #[inline(always)]
-fn pack_table_word(host: &crate::descriptor::host::HostHeap, word: u32, pack_t252: bool) -> u32 {
+fn pack_table_word_from(shifts: &[std::sync::atomic::AtomicU8], word: u32, pack_t252: bool) -> u32 {
     if !pack_t252 || (word as i32) < 0 {
         return word;
     }
-    let sh = host.shift_of(word);
+    let sh = shifts.get(word as usize).map_or(0, |h| u32::from(h.load(Ordering::Acquire)));
     if sh == 0 {
         return word;
     }
@@ -2445,6 +2454,15 @@ fn pack_table_word(host: &crate::descriptor::host::HostHeap, word: u32, pack_t25
     } else {
         word | (((sh >> 2) & 3) << larp_shader::emit::TABLE_SHIFT_SHIFT)
     }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn pack_table_word(host: &crate::descriptor::host::HostHeap, word: u32, pack_t252: bool) -> u32 {
+    if !pack_t252 || (word as i32) < 0 {
+        return word;
+    }
+    pack_table_word_from(host.shift_slice(), word, true)
 }
 
 #[inline(always)]
@@ -2526,7 +2544,10 @@ fn sync_built_packed_shifts(
     built: &mut Built,
     now_shift_epoch: u64,
 ) -> bool {
-    sync_packed_shifts_with(built, now_shift_epoch, |slot| host.shift_of(slot))
+    let shifts = host.shift_slice();
+    sync_packed_shifts_with(built, now_shift_epoch, |slot| {
+        shifts.get(slot as usize).map_or(0, |h| u32::from(h.load(Ordering::Acquire)))
+    })
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -2901,16 +2922,16 @@ impl Built {
             let dirty = self.dirty_word_len.min(n);
             if dirty > 0 {
                 let wl = dirty.max(self.word_len.min(n));
-                self.words[..wl].fill(null);
+                fill_u32_inline(&mut self.words[..wl], null);
                 // SAFETY: `wl <= self.at.len()` and `u16` is valid as all-zero bytes.
-                unsafe { std::ptr::write_bytes(self.at.as_mut_ptr(), 0, wl) };
+                unsafe { zero_u16_inline(self.at.as_mut_ptr(), wl) };
                 self.dirty_word_len = 0;
             } else if !self.entries.is_empty() {
                 let wl = self.word_len.min(n);
                 if wl <= 8 || self.entries.len().saturating_mul(2) >= wl {
-                    self.words[..wl].fill(null);
+                    fill_u32_inline(&mut self.words[..wl], null);
                     // SAFETY: `wl <= self.at.len()` and `u16` is valid as all-zero bytes.
-                    unsafe { std::ptr::write_bytes(self.at.as_mut_ptr(), 0, wl) };
+                    unsafe { zero_u16_inline(self.at.as_mut_ptr(), wl) };
                 } else {
                     for &e in &self.entries {
                         let k = (e & crate::tablefill::INDEX) as usize;
@@ -2947,7 +2968,7 @@ impl Built {
         if self.owed > 0 {
             let hi = self.owing_hi.min(self.owing.len());
             let lo = self.owing_lo.min(hi);
-            self.owing[lo..hi].fill(0);
+            zero_u64_inline(&mut self.owing[lo..hi]);
         }
         self.owed = 0;
         self.owing_lo = 0;
@@ -3975,9 +3996,10 @@ fn constants_or_fill<T>(
     len: u64,
     from: crate::host::StepFrom,
     card: Option<T>,
+    is_piece: Option<bool>,
     scratch: impl FnOnce() -> Option<(T, *mut u8)>,
 ) -> Option<T> {
-    if card.is_some() || crate::pieces::holds(address, len) {
+    if card.is_some() || is_piece.unwrap_or_else(|| crate::pieces::holds(address, len)) {
         return card;
     }
     let (view, to) = scratch()?;
@@ -4273,7 +4295,8 @@ fn table_constants(
     }
     let len = u64::from(size);
     let (is_owned, touches_owned) = crate::regions::ownership(address as usize, size as usize);
-    let card = if (is_owned || crate::pieces::holds(address, len))
+    let is_piece = (!is_owned).then(|| crate::pieces::holds(address, len));
+    let card = if (is_owned || is_piece == Some(true))
         && let Some(shadow) = memo.find_ref(address, len, Asker::Constants)
         && shadow.owned()
     {
@@ -4289,7 +4312,7 @@ fn table_constants(
     } else {
         None
     };
-    constants_or_fill(list, address, len, crate::host::StepFrom::FillTable, card, || {
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillTable, card, is_piece, || {
         if touches_owned {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
         }
@@ -4587,7 +4610,7 @@ fn mirror_heap_slot(
     let Some(handle) = heap.handle(index) else {
         return SlotMirror::Replace { picked: None, retry: false };
     };
-    let (_view, installed) = host.pick_buffer_slot(index, handle);
+    let installed = host.pick_buffer_slot_no_view(index, handle);
     if installed.held {
         return SlotMirror::KeepHeld;
     }
@@ -5345,7 +5368,12 @@ fn run_heap_pass_core(
             }
             let (view, now) = match handle {
                 Some(h) => {
+                    #[cfg(feature = "diagnostics")]
                     let (view, installed) = host.pick_buffer_slot(index, h);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let installed = host.pick_buffer_slot_no_view(index, h);
+                    #[cfg(not(feature = "diagnostics"))]
+                    let view: Option<()> = None;
                     if installed.held {
                         continue;
                     }
@@ -6643,7 +6671,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     } else {
         None
     };
-    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, || list.scratch(len))
+    constants_or_fill(list, address, len, crate::host::StepFrom::FillRoot, card, None, || list.scratch(len))
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
@@ -7048,6 +7076,234 @@ unsafe fn copy_u32_inline(src: *const u32, dst: *mut u32, n: usize) {
             }
         }
         std::ptr::copy_nonoverlapping(src, dst, n);
+    }
+}
+
+/// Strictly ascending, non-overlapping inline copy for `u32` spans (`n < 32`),
+/// safe and write-combining friendly for ReBAR / upload-heap destinations
+/// (`State::put`, `stage_lists_pack_chunks`), avoiding IAT calls into
+/// `vcruntime140.dll!MoveSmall4`.
+///
+/// # Safety
+/// `src` and `dst` must be valid for `n` `u32` elements and must not overlap.
+#[allow(unused_mut)]
+#[inline(always)]
+unsafe fn copy_u32_seq_inline(mut src: *const u32, mut dst: *mut u32, n: usize) {
+    // SAFETY: caller guarantees valid non-overlapping `n`-element ranges; every
+    // store covers a strictly ascending, disjoint sub-range of `0..n`.
+    unsafe {
+        if n >= 32 {
+            std::ptr::copy_nonoverlapping(src, dst, n);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            if (n & 16) != 0 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                src = src.add(16);
+                dst = dst.add(16);
+            }
+            if (n & 8) != 0 {
+                _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
+                src = src.add(8);
+                dst = dst.add(8);
+            }
+            if (n & 4) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_loadu_si128(src.cast()));
+                src = src.add(4);
+                dst = dst.add(4);
+            }
+            if (n & 2) != 0 {
+                dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+                src = src.add(2);
+                dst = dst.add(2);
+            }
+            if (n & 1) != 0 {
+                dst.write(src.read());
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut i = 0;
+            while i + 2 <= n {
+                dst.add(i).cast::<u64>().write_unaligned(src.add(i).cast::<u64>().read_unaligned());
+                i += 2;
+            }
+            if i < n {
+                dst.add(i).write(src.add(i).read());
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn zero_u64_inline(slice: &mut [u64]) {
+    let n = slice.len();
+    let p = slice.as_mut_ptr();
+    // SAFETY: `p` is valid for `n` `u64`s.
+    unsafe {
+        if n <= 4 {
+            if n >= 1 { p.write(0); }
+            if n >= 2 { p.add(1).write(0); }
+            if n >= 3 { p.add(2).write(0); }
+            if n == 4 { p.add(3).write(0); }
+        } else {
+            std::ptr::write_bytes(p, 0, n);
+        }
+    }
+}
+
+/// # Safety
+/// `dst` must be valid for `n` `u32` elements.
+#[allow(unused_mut)]
+#[inline(always)]
+unsafe fn zero_u32_inline(mut dst: *mut u32, n: usize) {
+    // SAFETY: caller guarantees `dst` is valid for `n` `u32`s.
+    unsafe {
+        if n >= 32 {
+            std::ptr::write_bytes(dst, 0, n);
+            return;
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            let z256 = _mm256_setzero_si256();
+            if (n & 16) != 0 {
+                _mm256_storeu_si256(dst.cast(), z256);
+                _mm256_storeu_si256(dst.add(8).cast(), z256);
+                dst = dst.add(16);
+            }
+            if (n & 8) != 0 {
+                _mm256_storeu_si256(dst.cast(), z256);
+                dst = dst.add(8);
+            }
+            if (n & 4) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm_setzero_si128());
+                dst = dst.add(4);
+            }
+            if (n & 2) != 0 {
+                dst.cast::<u64>().write_unaligned(0);
+                dst = dst.add(2);
+            }
+            if (n & 1) != 0 {
+                dst.write(0);
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            for i in 0..n {
+                dst.add(i).write(0);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// `dst` must be valid for `n` `u16` elements.
+#[inline(always)]
+unsafe fn zero_u16_inline(mut dst: *mut u16, n: usize) {
+    // SAFETY: caller guarantees `dst` is valid for `n` `u16`s.
+    unsafe {
+        if n >= 32 {
+            std::ptr::write_bytes(dst, 0, n);
+            return;
+        }
+        if (n & 16) != 0 {
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            std::arch::x86_64::_mm256_storeu_si256(dst.cast(), std::arch::x86_64::_mm256_setzero_si256());
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            for i in 0..4 {
+                dst.cast::<u64>().add(i).write_unaligned(0);
+            }
+            dst = dst.add(16);
+        }
+        if (n & 8) != 0 {
+            dst.cast::<u64>().write_unaligned(0);
+            dst.cast::<u64>().add(1).write_unaligned(0);
+            dst = dst.add(8);
+        }
+        if (n & 4) != 0 {
+            dst.cast::<u64>().write_unaligned(0);
+            dst = dst.add(4);
+        }
+        if (n & 2) != 0 {
+            dst.cast::<u32>().write_unaligned(0);
+            dst = dst.add(2);
+        }
+        if (n & 1) != 0 {
+            dst.write(0);
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_u32_inline(slice: &mut [u32], val: u32) {
+    let n = slice.len();
+    let mut dst = slice.as_mut_ptr();
+    // SAFETY: `dst` is valid for `n` `u32`s.
+    unsafe {
+        if n >= 32 {
+            slice.fill(val);
+            return;
+        }
+        let pair = (u64::from(val) << 32) | u64::from(val);
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        {
+            use std::arch::x86_64::*;
+            let v256 = _mm256_set1_epi32(val as i32);
+            if (n & 16) != 0 {
+                _mm256_storeu_si256(dst.cast(), v256);
+                _mm256_storeu_si256(dst.add(8).cast(), v256);
+                dst = dst.add(16);
+            }
+            if (n & 8) != 0 {
+                _mm256_storeu_si256(dst.cast(), v256);
+                dst = dst.add(8);
+            }
+            if (n & 4) != 0 {
+                _mm_storeu_si128(dst.cast(), _mm256_castsi256_si128(v256));
+                dst = dst.add(4);
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            let mut i = 0;
+            while i + 4 <= n {
+                dst.add(i).cast::<u64>().write_unaligned(pair);
+                dst.add(i + 2).cast::<u64>().write_unaligned(pair);
+                i += 4;
+            }
+            dst = dst.add(i);
+        }
+        if (n & 2) != 0 {
+            dst.cast::<u64>().write_unaligned(pair);
+            dst = dst.add(2);
+        }
+        if (n & 1) != 0 {
+            dst.write(val);
+        }
+    }
+}
+
+#[inline(always)]
+fn copy_vbvs_inline(dst: &mut [D3D12_VERTEX_BUFFER_VIEW], src: &[D3D12_VERTEX_BUFFER_VIEW], n: usize) {
+    debug_assert!(n <= dst.len() && n <= src.len());
+    if n <= 4 {
+        // SAFETY: `n <= dst.len()` and `n <= src.len()`; non-overlapping slices.
+        unsafe {
+            let d = dst.as_mut_ptr();
+            let s = src.as_ptr();
+            if n >= 1 { d.write(s.read()); }
+            if n >= 2 { d.add(1).write(s.add(1).read()); }
+            if n >= 3 { d.add(2).write(s.add(2).read()); }
+            if n == 4 { d.add(3).write(s.add(3).read()); }
+        }
+    } else {
+        dst[..n].copy_from_slice(&src[..n]);
     }
 }
 
@@ -7526,14 +7782,16 @@ impl Sent {
                         add(N::RootConstantsSame, 1);
                         return None;
                     };
-                    had_words[s..e].copy_from_slice(&values[s..e]);
+                    // SAFETY: `s <= e <= had_words.len() == values.len()`; disjoint slices.
+                    unsafe { copy_u32_inline(values.as_ptr().add(s), had_words.as_mut_ptr().add(s), e - s) };
                     Some((s, e))
                 } else {
                     if had_words.as_slice() == values {
                         add(N::RootConstantsSame, 1);
                         return None;
                     }
-                    had_words.copy_from_slice(values);
+                    // SAFETY: equal lengths; disjoint slices.
+                    unsafe { copy_u32_inline(values.as_ptr(), had_words.as_mut_ptr(), values.len()) };
                     Some((0, values.len()))
                 }
             } else if range_enabled {
@@ -7543,13 +7801,15 @@ impl Sent {
                         add(N::RootConstantsSame, 1);
                         return None;
                     };
-                    had_words[s..e].copy_from_slice(&values[s..e]);
+                    // SAFETY: `s <= e <= values.len() <= had_words.len()`; disjoint slices.
+                    unsafe { copy_u32_inline(values.as_ptr().add(s), had_words.as_mut_ptr().add(s), e - s) };
                     Some((s, e))
                 } else {
                     let s = constant_diff_span(&had_words[..common], &values[..common])
                         .map_or(common, |(s, _)| s);
                     had_words.resize(values.len(), 0);
-                    had_words[s..values.len()].copy_from_slice(&values[s..]);
+                    // SAFETY: `s <= values.len() == had_words.len()`; disjoint slices.
+                    unsafe { copy_u32_inline(values.as_ptr().add(s), had_words.as_mut_ptr().add(s), values.len() - s) };
                     Some((s, values.len()))
                 }
             } else {
@@ -10014,7 +10274,7 @@ impl State {
                     let slice = std::slice::from_raw_parts(views.as_ptr().cast::<D3D12_VERTEX_BUFFER_VIEW>(), count);
                     l.IASetVertexBuffers(0, Some(slice));
                     let track = count.min(MDEI_VBV_SLOTS_TRACKED);
-                    self.mdei_run.last_bound_vbvs[..track].copy_from_slice(&slice[..track]);
+                    copy_vbvs_inline(&mut self.mdei_run.last_bound_vbvs, slice, track);
                 }
             }
             if whole {
@@ -10386,7 +10646,11 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         let cache_hit: Option<(Arg, u64)> = None;
                         #[cfg(not(feature = "diagnostics"))]
-                        let shift_epoch = if packed_t252_fast() { bl.host.table_shift_epoch() } else { 0 };
+                        let shift_epoch = if cache_ways > 0 && packed_t252_fast() {
+                            bl.host.table_shift_epoch()
+                        } else {
+                            0
+                        };
                         #[cfg(not(feature = "diagnostics"))]
                         if cache_ways > 0
                             && let Some(cache) = self.stage_bind_cache.as_deref_mut()
@@ -10818,7 +11082,10 @@ impl State {
     ) {
         let _zu = larp_tracy::zone_fine!("bind: user_data");
         if dwords_usize <= 64 {
-            let mut stack_buf = [0u32; 64];
+            let mut stack_buf = std::mem::MaybeUninit::<[u32; 64]>::uninit();
+            let buf_ptr = stack_buf.as_mut_ptr().cast::<u32>();
+            // SAFETY: `dwords_usize <= 64`; zero only the active prefix.
+            unsafe { zero_u32_inline(buf_ptr, dwords_usize) };
             let roots = if compute { &self.compute } else { &self.graphics };
             let rc = &self.root_constants[idx];
             for u in user_data {
@@ -10851,9 +11118,14 @@ impl State {
                     RootType::Other(kind) => self.host_word(compute, kind, u.slot, u.dword, memory),
                     _ => self.user_value(compute, u.slot, u.root, u.dword),
                 };
-                stack_buf[u.index as usize] = val;
+                let dst_idx = u.index as usize;
+                if dst_idx < dwords_usize {
+                    // SAFETY: `dst_idx < dwords_usize <= 64`.
+                    unsafe { buf_ptr.add(dst_idx).write(val) };
+                }
             }
-            let values = &stack_buf[..dwords_usize];
+            // SAFETY: `buf_ptr[..dwords_usize]` was zero-initialized and updated in-bounds.
+            let values = unsafe { std::slice::from_raw_parts(buf_ptr, dwords_usize) };
             // SAFETY: an open list; `values` covers the parameter.
             unsafe { self.sent.constants(list, compute, param, values) };
         } else {
@@ -13846,7 +14118,7 @@ impl State {
                     // SAFETY: room for `away` words at `to`, of the list's
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
-                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), to.add(at), p.len) };
+                    unsafe { copy_u32_seq_inline(from.as_ptr(), to.add(at), p.len) };
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 match p.source {
@@ -13964,7 +14236,8 @@ impl State {
         let mut first_chunk: usize = 0;
         let mut all_same_chunk = true;
         let pack_t252 = packed_t252_fast();
-        let now_shift_epoch = if pack_t252 { host.table_shift_epoch() } else { 0 };
+        let mut now_shift_epoch = if pack_t252 { host.table_shift_epoch() } else { 0 };
+        let mut shift_epoch_dirty = false;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -13979,6 +14252,10 @@ impl State {
                 self.stage_lists_sampler_fallback(list, table_plan, compute, stores);
                 continue;
             };
+            if shift_epoch_dirty {
+                now_shift_epoch = host.table_shift_epoch();
+                shift_epoch_dirty = false;
+            }
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::LIST_TABLES, 1);
             let slot_idx = usize::from(slot);
@@ -14107,7 +14384,7 @@ impl State {
                 } else {
                     (reads, stores)
                 };
-                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, stand_reads, stand_stores, &mut built, stage_ctx_cache);
+                let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described, writes), now, (pack_t252, now_shift_epoch), stand_reads, stand_stores, &mut built, stage_ctx_cache);
                 let stood_placed = if stood.is_some()
                     && probe_target.is_none()
                     && !(strip_packed && built.has_packed_shift)
@@ -14128,7 +14405,11 @@ impl State {
                     None
                 };
                 self.lent = Some(std::mem::replace(self.built_existing_mut(compute, at), built));
-                if stood? {
+                let touched = stood?;
+                if pack_t252 {
+                    shift_epoch_dirty = true;
+                }
+                if touched {
                     *stage_counts = None;
                 }
                 if let Some(placed) = stood_placed {
@@ -14297,8 +14578,9 @@ impl State {
         }
     }
 
+    #[cold]
     #[inline(never)]
-    fn stand_carry_entry_slow(
+    fn stand_carry_entry_unclean(
         &mut self,
         ctx: &ListEntryCtx<'_>,
         s: &mut CarryLoopState<'_>,
@@ -14308,10 +14590,7 @@ impl State {
         let old = built.entries[i];
         let k = old & crate::tablefill::INDEX;
         let handle_k = s.table + u64::from(k) * 32;
-        let (in_range, record) = if s.all_in_heap {
-            // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-            (true, unsafe { (handle_k as *const [u64; 4]).read_unaligned() })
-        } else if k < s.in_heap {
+        let (in_range, record) = if s.all_in_heap || k < s.in_heap {
             // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
             (true, unsafe { (handle_k as *const [u64; 4]).read_unaligned() })
         } else {
@@ -14323,8 +14602,8 @@ impl State {
             if s.pack_t252 && !s.shifts_clean && (old & ENTRY_BYTES) == 0 {
                 let cur_word = built.words[k as usize];
                 if (cur_word as i32) >= 0 {
-                    let repacked = pack_table_word(
-                        ctx.host,
+                    let repacked = pack_table_word_from(
+                        s.shifts,
                         cur_word & larp_shader::emit::TABLE_SLOT_MASK,
                         true,
                     );
@@ -14399,15 +14678,45 @@ impl State {
             s.carried_slow += 1;
             return Some(());
         }
+        self.stand_carry_entry_miss(ctx, s, i, old, in_range, record, same_record)
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn stand_carry_entry_miss(
+        &mut self,
+        ctx: &ListEntryCtx<'_>,
+        s: &mut CarryLoopState<'_>,
+        i: usize,
+        old: u32,
+        in_range: bool,
+        record: [u64; 4],
+        same_record: bool,
+    ) -> Option<()> {
+        let built = &mut *s.built;
+        let k = old & crate::tablefill::INDEX;
+        let handle_k = s.table + u64::from(k) * 32;
         let own = Own::of(old);
         let kept = (same_record && (old & UNBUILT) == 0 && own != Own::Place)
             .then(|| (own, unpack_table_slot(built.words[k as usize])));
+        let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(record);
+        if !may_be_bytes && kept.is_none() && s.unbuilt && !s.reads.has(k) {
+            s.bytes_dirty |= (old & ENTRY_BYTES) != 0;
+            let w = (k as usize) >> 6;
+            built.owing[w] |= 1u64 << (k & 63);
+            built.owed += 1;
+            s.owing_lo = s.owing_lo.min(w);
+            s.owing_hi = s.owing_hi.max(w + 1);
+            built.records[i] = record;
+            built.entries[i] = mark_unbuilt(old);
+            return Some(());
+        }
         let parsed = if in_range {
             crate::descriptor::parse_raw_record(record)
         } else {
             crate::descriptor::ParsedRecord::Empty
         };
-        let bytes_word = if crate::descriptor::stage::is_carried_bytes_raw(record)
+        let bytes_word = if may_be_bytes
             && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
         {
             let stage_ctx = *s.stage_ctx_local.get_or_insert_with(|| stage_ctx_for(s.stage_ctx_cache, s.now.moved));
@@ -14430,9 +14739,9 @@ impl State {
         if was_bytes != is_bytes {
             s.bytes_dirty = true;
         }
-        if !is_bytes && kept.is_none() && !read_k && unbuilt_on() {
-            let w = k as usize / 64;
-            built.owing[w] |= 1 << (k % 64);
+        if !is_bytes && kept.is_none() && !read_k && s.unbuilt {
+            let w = (k as usize) >> 6;
+            built.owing[w] |= 1u64 << (k & 63);
             built.owed += 1;
             s.owing_lo = s.owing_lo.min(w);
             s.owing_hi = s.owing_hi.max(w + 1);
@@ -14524,7 +14833,7 @@ impl State {
         } else {
             s.lasts_mask |= entry.lasts.mask_bit();
         }
-        let packed = pack_table_word(ctx.host, entry.word, s.pack_t252);
+        let packed = pack_table_word_from(s.shifts, entry.word, s.pack_t252);
         let entry_packed_shift = s.pack_t252 && word_has_packed_shift(packed);
         s.has_packed_shift |= entry_packed_shift;
         s.changed |= packed != built.words[k as usize];
@@ -14575,7 +14884,7 @@ impl State {
             if built.owed > 0 {
                 let hi = built.owing_hi.min(owing_words);
                 let lo = built.owing_lo.min(hi);
-                built.owing[lo..hi].fill(0);
+                zero_u64_inline(&mut built.owing[lo..hi]);
             }
         } else {
             built.owing.clear();
@@ -14584,6 +14893,8 @@ impl State {
         built.owed = 0;
         let mut lasts_mask = 0u8;
         let mut has_packed_shift = false;
+        let mut has_list_owned = false;
+        let mut words_or = 0u32;
         let mut owing_lo = usize::MAX;
         let mut owing_hi = 0usize;
         let all_in_heap = count <= req.in_heap;
@@ -14620,7 +14931,8 @@ impl State {
                     owing_lo = owing_lo.min(w);
                     owing_hi = owing_hi.max(w + 1);
                     built.at[k as usize] = i as u16 + 1;
-                    built.records.push(NO_RECORD);
+                    // SAFETY: `built.records` reserved `n_entries` and `i < n_entries`.
+                    unsafe { built.records.as_mut_ptr().add(i).write(NO_RECORD) };
                     built.entries[i] = mark_unbuilt(e);
                     continue;
                 }
@@ -14635,7 +14947,8 @@ impl State {
                     owing_lo = owing_lo.min(w);
                     owing_hi = owing_hi.max(w + 1);
                     built.at[k as usize] = i as u16 + 1;
-                    built.records.push(raw);
+                    // SAFETY: `built.records` reserved `n_entries` and `i < n_entries`.
+                    unsafe { built.records.as_mut_ptr().add(i).write(raw) };
                     built.entries[i] = mark_unbuilt(e);
                     continue;
                 }
@@ -14668,7 +14981,8 @@ impl State {
                 owing_lo = owing_lo.min(w);
                 owing_hi = owing_hi.max(w + 1);
                 built.at[k as usize] = i as u16 + 1;
-                built.records.push(record);
+                // SAFETY: `built.records` reserved `n_entries` and `i < n_entries`.
+                unsafe { built.records.as_mut_ptr().add(i).write(record) };
                 built.entries[i] = mark_unbuilt(e);
                 continue;
             }
@@ -14748,19 +15062,25 @@ impl State {
             } else {
                 lasts_mask |= entry.lasts.mask_bit();
             }
-            let packed = pack_table_word(ctx.host, entry.word, req.pack_t252);
+            let packed = pack_table_word_from(req.shifts, entry.word, req.pack_t252);
             let entry_packed_shift = req.pack_t252 && word_has_packed_shift(packed);
             has_packed_shift |= entry_packed_shift;
+            words_or |= packed;
             built.words[k as usize] = packed;
             built.at[k as usize] = i as u16 + 1;
-            built.records.push(record);
-            built.entries[i] = walked(e, &entry, is_bytes, entry_packed_shift);
+            // SAFETY: `built.records` reserved `n_entries` and `i < n_entries`.
+            unsafe { built.records.as_mut_ptr().add(i).write(record) };
+            let next_e = walked(e, &entry, is_bytes, entry_packed_shift);
+            has_list_owned |= entry_is_list_owned(next_e);
+            built.entries[i] = next_e;
         }
+        // SAFETY: every index in `0..n_entries` was written above before completing the loop.
+        unsafe { built.records.set_len(n_entries) };
         built.has_packed_shift = has_packed_shift;
         built.shift_epoch = req.now_shift_epoch;
-        built.has_list_owned = built.entries.iter().any(|&e| entry_is_list_owned(e));
+        built.has_list_owned = has_list_owned;
         built.has_fed_heap_ref = !built.bytes.is_empty()
-            || built.word_slice().iter().any(|&w| (w & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
+            || (words_or & larp_shader::emit::CONSTANTS_IN_HEAP) != 0;
         built.lasts_mask = lasts_mask;
         if built.owed == 0 {
             built.owing_lo = 0;
@@ -14806,7 +15126,7 @@ impl State {
         } else if built.owed > 0 {
             let hi = built.owing_hi.min(owing_words);
             let lo = built.owing_lo.min(hi);
-            built.owing[lo..hi].fill(0);
+            zero_u64_inline(&mut built.owing[lo..hi]);
         }
         built.owed = 0;
         built.found.clear();
@@ -14873,7 +15193,7 @@ impl State {
                 return None;
             };
             new_domains |= entry.domain;
-            let packed = pack_table_word(ctx.host, entry.word, req.pack_t252);
+            let packed = pack_table_word_from(req.shifts, entry.word, req.pack_t252);
             let entry_packed_shift = req.pack_t252 && word_has_packed_shift(packed);
             has_packed_shift |= entry_packed_shift;
             changed |= packed != *word;
@@ -14998,6 +15318,8 @@ impl State {
     /// the new `HostList` calls `read_entry -> readable()` (`hold_copy` / `shadow.refresh` /
     /// `list.uses`) on every entry its stages actually read while skipping `list_entry`
     /// and ReBAR upload completely (`V3-4.1`).
+    #[cold]
+    #[inline(never)]
     fn stand_reowe_all(built: &mut Built, now: Counts) {
         let owing_words = built.word_len.div_ceil(64);
         if built.owing.len() != owing_words {
@@ -15006,7 +15328,7 @@ impl State {
         } else if built.owed > 0 {
             let hi = built.owing_hi.min(owing_words);
             let lo = built.owing_lo.min(hi);
-            built.owing[lo..hi].fill(0);
+            zero_u64_inline(&mut built.owing[lo..hi]);
         }
         let mut owed = 0u32;
         let mut lo = usize::MAX;
@@ -15047,6 +15369,186 @@ impl State {
     /// is read. None (and the list not made) if the description gives no
     /// layout, an entry needs a single slot and none is free, or there is no
     /// scratch memory.
+    #[cfg(not(feature = "diagnostics"))]
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn stand_try_reuse_persistent(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        list_id: u64,
+        writes: u64,
+        now: Counts,
+        pack_t252: bool,
+        now_shift_epoch: u64,
+        built: &mut Built,
+    ) -> bool {
+        use crate::tablefill::{self, N};
+        if (built.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) != 0
+            || built.heap != heap_key
+            || built.writes != writes
+            || built.ring_quad_abs == 0
+            || built.chunk == 0
+            || built.chunk != crate::descriptor::indirection::slot_table_ring_chunk()
+            || built.moved_stale(now.moved)
+            || !sized_for(built.count, built.word_len, built.word_len)
+            || built.word_len > built.words.len()
+            || built.word_len > built.at.len()
+        {
+            return false;
+        }
+        let fed_ok = if !built.has_fed_heap_ref || self.fed_held_list == list_id {
+            true
+        } else if let Some((start, _)) = host.heap_view_range()
+            && let Some(copy) = crate::heapfeed::copy_holding(start, 16)
+        {
+            hold_fed_list(list, &mut self.fed_held_list, copy, start, 16, Who::TableCbv);
+            true
+        } else {
+            false
+        };
+        if !fed_ok {
+            return false;
+        }
+        let shifts_changed = pack_t252
+            && built.shift_epoch != now_shift_epoch
+            && sync_built_packed_shifts(host, built, now_shift_epoch);
+        let quad_ok = if !shifts_changed
+            && crate::descriptor::indirection::slot_table_ring_touch_quad(built.ring_quad_abs - 1)
+        {
+            true
+        } else if let Some(place) = self.put(list, heap_key, host, built.word_slice()) {
+            (built.chunk, built.offset, built.ring_quad_abs) = place;
+            true
+        } else {
+            false
+        };
+        if !quad_ok {
+            return false;
+        }
+        built.slot_chunk = 0;
+        built.slot_mask = 0;
+        built.found.clear();
+        Self::stand_reowe_all(built, now);
+        (built.part, built.list, built.live) = (self.part, list_id, self.live.serial());
+        tablefill::add(N::Found, 1);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stand_sync_shifts_cold(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        built: &mut Built,
+        now_shift_epoch: u64,
+    ) -> Option<()> {
+        if sync_built_packed_shifts(host, built, now_shift_epoch) {
+            let Some(place) = self.put(list, heap_key, host, built.word_slice()) else {
+                built.made = false;
+                return None;
+            };
+            (built.chunk, built.offset, built.ring_quad_abs) = place;
+        }
+        Some(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn stand_work_picks_cold(
+        &mut self,
+        ctx: &ListEntryCtx<'_>,
+        shifts: &[std::sync::atomic::AtomicU8],
+        table: u64,
+        first: u32,
+        in_heap: u32,
+        now: Counts,
+        pack_t252: bool,
+        reads: Reads<'_>,
+        has_found: bool,
+        built: &mut Built,
+        stage_ctx_cache: &mut Option<crate::descriptor::stage::StageLookupCtx>,
+        worked: &mut u64,
+        rebuilt: &mut bool,
+        touched_counts: &mut bool,
+    ) -> Option<()> {
+        for &k in reads.picks {
+            if !reads.names(k)
+                && built.owes(k)
+                && (!has_found || !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0))
+            {
+                let stage_ctx = stage_ctx_for(stage_ctx_cache, now.moved);
+                let i = usize::from(built.at[k as usize]) - 1;
+                let e = built.entries[i];
+                let handle_k = table + u64::from(k) * 32;
+                *worked += 1;
+                let cached_raw = built.records.get(i);
+                if (e & UNBUILT) != 0 {
+                    let pre_parsed = cached_raw
+                        .copied()
+                        .filter(|&r| r != NO_RECORD)
+                        .map(crate::descriptor::parse_raw_record);
+                    let mut entry_touched = false;
+                    let Some(entry) = self.list_entry(
+                        ctx,
+                        k < in_heap,
+                        handle_k,
+                        entry_kind(e),
+                        true,
+                        None,
+                        pre_parsed,
+                        &stage_ctx,
+                        Some(&mut entry_touched),
+                    ) else {
+                        built.made = false;
+                        return None;
+                    };
+                    *touched_counts |= entry_touched;
+                    let packed = pack_table_word_from(shifts, entry.word, pack_t252);
+                    let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
+                    *rebuilt |= packed != built.words[k as usize];
+                    built.words[k as usize] = packed;
+                    built.has_packed_shift |= entry_packed_shift;
+                    built.stage_domains |= entry.domain;
+                    let next_e = walked(e, &entry, false, entry_packed_shift);
+                    built.entries[i] = next_e;
+                    if entry_is_list_owned(next_e) {
+                        built.has_list_owned = true;
+                    }
+                    if (packed & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
+                        built.has_fed_heap_ref = true;
+                    }
+                    if (next_e & OWED) == 0 {
+                        built.lasts_mask |= Lasts::mask_bit_of(next_e);
+                        built.owed -= 1;
+                        built.owing[k as usize / 64] &= !(1 << (k % 64));
+                    }
+                } else if let Some(lasts) = self.read_entry(
+                    ctx.list,
+                    (k < in_heap).then_some(first + k),
+                    built.words[k as usize],
+                    handle_k,
+                    entry_kind(e),
+                    ctx.stores,
+                    cached_raw,
+                    stage_ctx,
+                ) {
+                    built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                    built.lasts_mask |= lasts.mask_bit();
+                    built.owed -= 1;
+                    built.owing[k as usize / 64] &= !(1 << (k % 64));
+                }
+            }
+        }
+        Some(())
+    }
+
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn stand(
         &mut self,
@@ -15057,6 +15559,7 @@ impl State {
         staged_here: bool,
         (table, first, described, writes): (u64, u32, Described, u64),
         now: Counts,
+        (pack_t252, now_shift_epoch): (bool, u64),
         reads: Reads<'_>,
         stores: bool,
         built: &mut Built,
@@ -15065,11 +15568,10 @@ impl State {
         use crate::tablefill::{self, N};
         let mut touched_counts = false;
         let list_id = list.id();
-        let pack_t252 = packed_t252_fast();
-        // Capture `table_shift_epoch` (Acquire) BEFORE reading any `host.shift_of`
-        // so any concurrent `write_shift` either appears in `shift_of` now or leaves
-        // a newer epoch that forces `sync_built_packed_shifts` on the next bind (`#6436`).
-        let now_shift_epoch = if pack_t252 { host.table_shift_epoch() } else { 0 };
+        // `now_shift_epoch` was captured (Acquire) by `stage_lists` BEFORE reading any
+        // `shift_of` / `shift_slice` entry, so any concurrent `write_shift` either appears
+        // now or leaves a newer epoch that forces `sync_built_packed_shifts` next (`#6436`).
+        let shifts = if pack_t252 { host.shift_slice() } else { &[] };
         let ctx = ListEntryCtx { list, host, heap_key, staged_here, stores };
         let stands = built.made
             && built.part == self.part
@@ -15087,69 +15589,23 @@ impl State {
         let title = |k: u32| (k < in_heap).then_some(first + k);
         let handle = |k: u32| table + u64::from(k) * 32;
         if !stands {
-            // `V3-4.1`: epoch-keyed cross-list persistent `Built` reuse in the unified
-            // 32 MiB ReBAR `SlotTableRing`. Skips 100% of `list_entry` / `read_record`
-            // and (when within 1 quadrant with Dekker retire-frame touch) skips ReBAR
-            // upload too, while re-owing `readable()` on the new `HostList`.
-            let reused_persistent = if !cfg!(feature = "diagnostics")
-                && matches!(described, Described::Persistent(_))
+            #[cfg(not(feature = "diagnostics"))]
+            let reused_persistent = matches!(described, Described::Persistent(_))
                 && built.made
                 && !built.has_list_owned
-                && (built.stage_domains & crate::descriptor::stage::DOMAIN_SHARED_FRAMED) == 0
-                && built.heap == heap_key
-                && built.writes == writes
-                && built.ring_quad_abs != 0
-                && built.chunk != 0
-                && built.chunk == crate::descriptor::indirection::slot_table_ring_chunk()
-                && !built.moved_stale(now.moved)
-                && sized_for(built.count, built.word_len, built.word_len)
-                && built.word_len <= built.words.len()
-                && built.word_len <= built.at.len()
-            {
-                let fed_ok = if !built.has_fed_heap_ref || self.fed_held_list == list_id {
-                    true
-                } else if let Some((start, _)) = host.heap_view_range()
-                    && let Some(copy) = crate::heapfeed::copy_holding(start, 16)
-                {
-                    hold_fed_list(list, &mut self.fed_held_list, copy, start, 16, Who::TableCbv);
-                    true
-                } else {
-                    false
-                };
-                if fed_ok {
-                    let shifts_changed = pack_t252
-                        && built.shift_epoch != now_shift_epoch
-                        && sync_built_packed_shifts(host, built, now_shift_epoch);
-                    let quad_ok = if !shifts_changed
-                        && crate::descriptor::indirection::slot_table_ring_touch_quad(
-                            built.ring_quad_abs - 1,
-                        )
-                    {
-                        true
-                    } else if let Some(place) = self.put(list, heap_key, host, built.word_slice()) {
-                        (built.chunk, built.offset, built.ring_quad_abs) = place;
-                        true
-                    } else {
-                        false
-                    };
-                    if quad_ok {
-                        built.slot_chunk = 0;
-                        built.slot_mask = 0;
-                        built.found.clear();
-                        Self::stand_reowe_all(built, now);
-                        (built.part, built.list, built.live) =
-                            (self.part, list_id, self.live.serial());
-                        tablefill::add(N::Found, 1);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+                && self.stand_try_reuse_persistent(
+                    list,
+                    host,
+                    heap_key,
+                    list_id,
+                    writes,
+                    now,
+                    pack_t252,
+                    now_shift_epoch,
+                    built,
+                );
+            #[cfg(feature = "diagnostics")]
+            let reused_persistent = false;
             if !reused_persistent {
             // Built from the list of the fill before at this root slot
             // ([`Built`]), where that list would stand now but for the new
@@ -15197,16 +15653,18 @@ impl State {
                     built.owing.clear();
                     built.owing.resize(owing_words, 0);
                 } else if built.owed > 0 {
-                    built.owing[built.owing_lo..built.owing_hi].fill(0);
+                    zero_u64_inline(&mut built.owing[built.owing_lo..built.owing_hi]);
                 }
                 built.owed = 0;
                 let n_entries = built.entries.len().min(built.records.len());
                 debug_assert_eq!(built.records.len(), built.entries.len());
                 let hv_range = host.heap_view_range();
+                let unbuilt = unbuilt_on();
                 let fast_carry_ok =
                     all_in_heap && counts_clean && shifts_clean && !cfg!(feature = "diagnostics");
                 let mut carry = CarryLoopState {
                     built,
+                    shifts,
                     stage_ctx_cache,
                     stage_ctx_local: None,
                     table,
@@ -15227,15 +15685,17 @@ impl State {
                     emptied,
                     opened,
                     pack_t252,
+                    unbuilt,
                     has_packed_shift: false,
                     changed: false,
                     bytes_dirty: false,
                     touched_counts: false,
                 };
                 let carried = if fast_carry_ok {
-                    // Tight Zen 4 Op-Cache fast carry loop: zero bounds checks, zero inner
-                    // `pack_t252` branch, zero per-entry `carried += 1`, indirect prefetch of
-                    // RAGE's transient descriptor heap only, out-of-line slow entry rebuild.
+                    // Tight Zen 4 Op-Cache fast carry loop: read each 32-byte record and
+                    // compare against `built.records[i]` once, defer changed unread entries
+                    // inline without re-loading or calling `parse_raw_record`, and pass the
+                    // pre-loaded `(old, raw, same_record)` directly to `stand_carry_entry_miss`.
                     let mut fast_lasts_mask = 0u8;
                     let mut carried_or = 0u32;
                     let mut non_fast = 0u64;
@@ -15253,16 +15713,13 @@ impl State {
                         // SAFETY: `i < n_entries <= entries.len() == records.len()`.
                         let old = unsafe { *carry.built.entries.get_unchecked(i) };
                         let k = old & tablefill::INDEX;
+                        // SAFETY: `all_in_heap` holds; entry `k` of the transient table is 32 bytes.
+                        let raw = unsafe { ((table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() };
+                        // SAFETY: `i < n_entries <= records.len()`.
+                        let same_record = unsafe { record_eq_32(carry.built.records.get_unchecked(i), &raw) };
                         let carriable = (old & ENTRY_CARRIABLE) != 0;
                         let fast_unbuilt = !carriable && (old & UNBUILT) != 0 && !carry.reads.has(k);
-                        if (carriable || fast_unbuilt)
-                            && unsafe {
-                                record_eq_32_ptr(
-                                    carry.built.records.as_ptr().add(i),
-                                    (table + u64::from(k) * 32) as *const [u64; 4],
-                                )
-                            }
-                        {
+                        if same_record && (carriable || fast_unbuilt) {
                             if carriable {
                                 carried_or |= old;
                                 if (old & OWED) == 0 {
@@ -15278,7 +15735,25 @@ impl State {
                             continue;
                         }
                         non_fast += 1;
-                        self.stand_carry_entry_slow(&ctx, &mut carry, i)?;
+                        if !same_record
+                            && unbuilt
+                            && !crate::descriptor::stage::is_carried_bytes_raw(raw)
+                            && !carry.reads.has(k)
+                        {
+                            carry.bytes_dirty |= (old & ENTRY_BYTES) != 0;
+                            let w = (k as usize) >> 6;
+                            carry.built.owing[w] |= 1u64 << (k & 63);
+                            carry.built.owed += 1;
+                            carry.owing_lo = carry.owing_lo.min(w);
+                            carry.owing_hi = carry.owing_hi.max(w + 1);
+                            // SAFETY: `i < n_entries <= records.len() == entries.len()`.
+                            unsafe {
+                                *carry.built.records.get_unchecked_mut(i) = raw;
+                                *carry.built.entries.get_unchecked_mut(i) = mark_unbuilt(old);
+                            }
+                            continue;
+                        }
+                        self.stand_carry_entry_miss(&ctx, &mut carry, i, old, true, raw, same_record)?;
                     }
                     carry.lasts_mask |= fast_lasts_mask;
                     if pack_t252 && (carried_or & ENTRY_PACKED_SHIFT) != 0 {
@@ -15287,7 +15762,7 @@ impl State {
                     (n_entries as u64 - non_fast) + carry.carried_slow
                 } else {
                     for i in 0..n_entries {
-                        self.stand_carry_entry_slow(&ctx, &mut carry, i)?;
+                        self.stand_carry_entry_unclean(&ctx, &mut carry, i)?;
                     }
                     carry.carried_slow
                 };
@@ -15346,6 +15821,7 @@ impl State {
                 // whose work this build did.)
             } else {
                 let mut req = StandBuildReq {
+                    shifts,
                     stage_ctx_cache,
                     table,
                     first,
@@ -15366,6 +15842,7 @@ impl State {
         }
         if built.moved_stale(now.moved) {
             let mut req = StandRetakeReq {
+                shifts,
                 stage_ctx_cache,
                 table,
                 first,
@@ -15378,13 +15855,7 @@ impl State {
             return self.stand_retake_moved(&ctx, &mut req, built);
         }
         if pack_t252 && built.shift_epoch != now_shift_epoch {
-            if sync_built_packed_shifts(host, built, now_shift_epoch) {
-                let Some(place) = self.put(list, heap_key, host, built.word_slice()) else {
-                    built.made = false;
-                    return None;
-                };
-                (built.chunk, built.offset, built.ring_quad_abs) = place;
-            }
+            self.stand_sync_shifts_cold(list, heap_key, host, built, now_shift_epoch)?;
         }
         if built.counts != now {
             Self::stand_reowe_counts(built, now);
@@ -15446,7 +15917,7 @@ impl State {
                         return None;
                     };
                     touched_counts |= entry_touched;
-                    let packed = pack_table_word(host, entry.word, pack_t252);
+                    let packed = pack_table_word_from(shifts, entry.word, pack_t252);
                     let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
                     rebuilt |= packed != built.words[k as usize];
                     built.words[k as usize] = packed;
@@ -15476,63 +15947,23 @@ impl State {
                 built.owing[at] &= !cleared;
             }
         }
-        for &k in reads.picks {
-            if !reads.names(k)
-                && built.owes(k)
-                && (!has_found || !built.found.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0))
-            {
-                let stage_ctx = stage_ctx_for(stage_ctx_cache, now.moved);
-                let i = usize::from(built.at[k as usize]) - 1;
-                let e = built.entries[i];
-                worked += 1;
-                let cached_raw = built.records.get(i);
-                if (e & UNBUILT) != 0 {
-                    let pre_parsed = cached_raw
-                        .copied()
-                        .filter(|&r| r != NO_RECORD)
-                        .map(crate::descriptor::parse_raw_record);
-                    let mut entry_touched = false;
-                    let Some(entry) = self.list_entry(
-                        &ctx,
-                        k < in_heap,
-                        handle(k),
-                        entry_kind(e),
-                        true,
-                        None,
-                        pre_parsed,
-                        &stage_ctx,
-                        Some(&mut entry_touched),
-                    ) else {
-                        built.made = false;
-                        return None;
-                    };
-                    touched_counts |= entry_touched;
-                    let packed = pack_table_word(host, entry.word, pack_t252);
-                    let entry_packed_shift = pack_t252 && word_has_packed_shift(packed);
-                    rebuilt |= packed != built.words[k as usize];
-                    built.words[k as usize] = packed;
-                    built.has_packed_shift |= entry_packed_shift;
-                    built.stage_domains |= entry.domain;
-                    let next_e = walked(e, &entry, false, entry_packed_shift);
-                    built.entries[i] = next_e;
-                    if entry_is_list_owned(next_e) {
-                        built.has_list_owned = true;
-                    }
-                    if (packed & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
-                        built.has_fed_heap_ref = true;
-                    }
-                    if (next_e & OWED) == 0 {
-                        built.lasts_mask |= Lasts::mask_bit_of(next_e);
-                        built.owed -= 1;
-                        built.owing[k as usize / 64] &= !(1 << (k % 64));
-                    }
-                } else if let Some(lasts) = self.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e), stores, cached_raw, stage_ctx) {
-                    built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
-                    built.lasts_mask |= lasts.mask_bit();
-                    built.owed -= 1;
-                    built.owing[k as usize / 64] &= !(1 << (k % 64));
-                }
-            }
+        if !reads.picks.is_empty() && built.owed > 0 {
+            self.stand_work_picks_cold(
+                &ctx,
+                shifts,
+                table,
+                first,
+                in_heap,
+                now,
+                pack_t252,
+                reads,
+                has_found,
+                built,
+                stage_ctx_cache,
+                &mut worked,
+                &mut rebuilt,
+                &mut touched_counts,
+            )?;
         }
         if rebuilt {
             built.slot_chunk = 0;
@@ -15915,7 +16346,7 @@ impl State {
 
     /// `words` written into the unified ReBAR ring or `list`'s scratch memory ([`State::place`]):
     /// their chunk, byte offset, and `ring_quad_abs` tag.
-    #[inline(always)]
+    #[inline(never)]
     fn put(
         &mut self,
         list: &HostList,
@@ -15925,8 +16356,8 @@ impl State {
     ) -> Option<(usize, u64, u64)> {
         let (chunk, offset, to, ring_quad) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the ring/scratch memory, which
-        // nothing else writes.
-        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        // nothing else writes; strictly ascending stores keep WC combining intact.
+        unsafe { copy_u32_seq_inline(words.as_ptr(), to, words.len()) };
         Some((chunk, offset, ring_quad))
     }
 
@@ -18062,7 +18493,7 @@ impl State {
                 if !is_compute && matches!(exec_kind, DRAW | INDEXED) {
                     if p.slots != 0 && (p.slots & !MDEI_VBV_TRACKED_MASK) == 0 {
                         let cnt = (32 - p.slots.leading_zeros()) as usize;
-                        self.mdei_run.base_vbvs[..cnt].copy_from_slice(&self.mdei_run.last_bound_vbvs[..cnt]);
+                        copy_vbvs_inline(&mut self.mdei_run.base_vbvs, &self.mdei_run.last_bound_vbvs, cnt);
                     }
                     if exec_kind == INDEXED {
                         self.mdei_run.base_ibv = self.mdei_run.last_bound_ibv;
@@ -18984,7 +19415,7 @@ impl State {
         self.mdei_run.view_gen = self.view_gen[0];
         if p.slots != 0 && (p.slots & !MDEI_VBV_TRACKED_MASK) == 0 {
             let cnt = (32 - p.slots.leading_zeros()) as usize;
-            self.mdei_run.base_vbvs[..cnt].copy_from_slice(&self.mdei_run.last_bound_vbvs[..cnt]);
+            copy_vbvs_inline(&mut self.mdei_run.base_vbvs, &self.mdei_run.last_bound_vbvs, cnt);
         }
         if need_ibv {
             self.mdei_run.base_ibv = self.mdei_run.last_bound_ibv;
@@ -19148,7 +19579,8 @@ impl State {
         for &param in &union_const_params[..usize::from(union_const_len)] {
             if let Some(base) = self.sent.baseline_const_words(compute, param) {
                 let mut arr = [0u32; SENT_WORDS_INLINE];
-                arr[..base.len()].copy_from_slice(base);
+                // SAFETY: `base.len() <= SENT_WORDS_INLINE`; `arr` is freshly stack-allocated.
+                unsafe { copy_u32_inline(base.as_ptr(), arr.as_mut_ptr(), base.len()) };
                 touched_consts[touched_const_n] = (param, base.len(), arr);
                 touched_const_n += 1;
             }
@@ -19360,7 +19792,8 @@ impl State {
             if usize::from(const_max_e[ci]) > base.len() {
                 return false;
             }
-            base_consts[ci][..base.len()].copy_from_slice(base);
+            // SAFETY: `base.len() <= SENT_WORDS_INLINE`; `base_consts` is local.
+            unsafe { copy_u32_inline(base.as_ptr(), base_consts[ci].as_mut_ptr(), base.len()) };
             const_base_lens[ci] = base.len() as u8;
             const_offsets[ci] = const_min_s[ci];
             const_lens[ci] = const_max_e[ci] - const_min_s[ci];
@@ -19514,7 +19947,7 @@ impl State {
                                 &self.mdei_run.const_words[woff..woff + len]
                             });
                         unsafe {
-                            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len);
+                            copy_u32_inline(src.as_ptr(), dst, len);
                             dst = dst.add(len);
                         }
                     }
@@ -19522,7 +19955,7 @@ impl State {
             }
             if direct {
                 unsafe {
-                    std::ptr::copy_nonoverlapping(d.direct_args.as_ptr(), dst, adw);
+                    copy_u32_inline(d.direct_args.as_ptr(), dst, adw);
                     dst = dst.add(adw);
                     if pad_dw != 0 {
                         dst.write(0);
@@ -22644,5 +23077,44 @@ mod r2_integration_tests {
             false,
         );
         assert!(!entry_is_list_owned(staged_e), "staged entry remains cross-list reusable");
+    }
+
+    #[test]
+    fn small_inline_copy_and_zero_helpers_match_std() {
+        const SENTINEL32: u32 = 0xDEAD_BEEF;
+        const SENTINEL16: u16 = 0xBEEF;
+        const SENTINEL64: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        for n in 0..=40usize {
+            let src: Vec<u32> = (0..n).map(|i| 0x1000_0000 ^ (i as u32).wrapping_mul(0x9E37_79B1)).collect();
+            let mut dst = vec![SENTINEL32; n + 2];
+            unsafe { copy_u32_seq_inline(src.as_ptr(), dst.as_mut_ptr().add(1), n) };
+            assert_eq!(dst[0], SENTINEL32);
+            assert_eq!(&dst[1..=n], src.as_slice(), "copy_u32_seq_inline n={n}");
+            assert_eq!(dst[n + 1], SENTINEL32);
+
+            let mut z32 = vec![SENTINEL32; n + 2];
+            unsafe { zero_u32_inline(z32.as_mut_ptr().add(1), n) };
+            assert_eq!(z32[0], SENTINEL32);
+            assert!(z32[1..=n].iter().all(|&v| v == 0), "zero_u32_inline n={n}");
+            assert_eq!(z32[n + 1], SENTINEL32);
+
+            let mut f32v = vec![SENTINEL32; n + 2];
+            fill_u32_inline(&mut f32v[1..=n], 0x1234_5678);
+            assert_eq!(f32v[0], SENTINEL32);
+            assert!(f32v[1..=n].iter().all(|&v| v == 0x1234_5678), "fill_u32_inline n={n}");
+            assert_eq!(f32v[n + 1], SENTINEL32);
+
+            let mut z16 = vec![SENTINEL16; n + 2];
+            unsafe { zero_u16_inline(z16.as_mut_ptr().add(1), n) };
+            assert_eq!(z16[0], SENTINEL16);
+            assert!(z16[1..=n].iter().all(|&v| v == 0), "zero_u16_inline n={n}");
+            assert_eq!(z16[n + 1], SENTINEL16);
+
+            let mut z64 = vec![SENTINEL64; n + 2];
+            zero_u64_inline(&mut z64[1..=n]);
+            assert_eq!(z64[0], SENTINEL64);
+            assert!(z64[1..=n].iter().all(|&v| v == 0), "zero_u64_inline n={n}");
+            assert_eq!(z64[n + 1], SENTINEL64);
+        }
     }
 }
