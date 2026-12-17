@@ -1516,6 +1516,42 @@ fn default_uav_buffer(
     initial_state: D3D12_RESOURCE_STATES,
 ) -> Option<ID3D12Resource> {
     let width = size.max(ARRAY_ALIGNMENT).next_multiple_of(ARRAY_ALIGNMENT);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let (use_enhanced_rtas, rtas_flags) = super::rtas_buffer_flags(initial_state, super::enhanced_barriers());
+    if use_enhanced_rtas
+        && let Ok(device10) = device.cast::<ID3D12Device10>()
+    {
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: rtas_flags,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain enhanced-barrier RTAS buffer creation (`V4-A14b`); fails closed to legacy below.
+        let r = unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc1,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                None,
+                &mut made,
+            )
+        };
+        if let Some(buf) = r.ok().and(made) {
+            return Some(buf);
+        }
+    }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Alignment: 0,
@@ -1533,7 +1569,7 @@ fn default_uav_buffer(
     unsafe {
         device
             .CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &desc,
                 initial_state,
@@ -3286,5 +3322,28 @@ mod tests {
         assert_eq!(validate_texture2d_srv_desc(&uint_desc), None);
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         assert_eq!(validate_texture2d_srv_desc(&desc), Some(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB));
+    }
+
+    #[test]
+    fn omm_rtas_buffer_flags_match_rt_helper() {
+        assert_eq!(
+            crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true),
+            (
+                true,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+        );
+        assert_eq!(
+            crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            crate::rt::rtas_buffer_flags(D3D12_RESOURCE_STATE_COMMON, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
     }
 }
