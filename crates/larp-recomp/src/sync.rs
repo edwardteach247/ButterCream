@@ -151,41 +151,380 @@ static WAIT_SEM_INDEX_LUT: [std::sync::atomic::AtomicU8; 128] = {
     arr
 };
 
-/// Concurrent `SRWLOCK` upgrading `MURMUR3_PTR_CS` (`base + 0x098C_1878`, verified 10/10
-/// xrefs go exclusively through `recomp_critical_section_lock`/`unlock`): pure read-only
-/// probes in `recomp_murmur3_locked_lookup_ptr` acquire shared; writers acquire exclusive
-/// transparently inside `recomp_critical_section_lock`/`unlock` (`V3-2.6`).
+/// Distributed 128-slot per-thread reader-slot RWLock upgrading `MURMUR3_PTR_CS`
+/// (`base + 0x098C_1878`, verified 10/10 xrefs go exclusively through
+/// `recomp_critical_section_lock`/`unlock`): pure read-only probes in
+/// `recomp_murmur3_locked_lookup_ptr` stamp only the calling thread's own
+/// 64-byte-padded [`MurmurReaderSlot`] (`SeqCst` Dekker check against
+/// `MURMUR3_WRITER.active`) — zero `SRWLOCK`, zero `Once::call_once`, and zero
+/// cross-core RFOs on the hot read path (`V4-E3`). Rare writers acquire the
+/// `WaitOnAddress`-backed 3-state writer futex, publish `active = 1` (`SeqCst`),
+/// and drain active reader slots (plus the overflow counter beyond 128 live
+/// threads) with exponential `spin_loop` backoff (`1..=64`) + `WaitOnAddress`.
 const MURMUR3_PTR_CS_RVA: usize = 0x098C_1878;
 static MURMUR3_CS_ADDR: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(windows)]
-#[repr(align(64))]
-struct MurmurSrw(std::cell::UnsafeCell<windows_sys::Win32::System::Threading::SRWLOCK>);
+const MURMUR3_READER_SLOTS: usize = 128;
+#[cfg(windows)]
+const MURMUR3_SLOT_UNCLAIMED: u16 = u16::MAX;
+#[cfg(windows)]
+const MURMUR3_SLOT_OVERFLOW: u16 = u16::MAX - 1;
+#[cfg(windows)]
+const MURMUR3_MAX_BACKOFF_PAUSES: u32 = 64;
+#[cfg(windows)]
+const MURMUR3_WAIT_TIMEOUT_MS: u32 = 1;
 
 #[cfg(windows)]
-unsafe impl Send for MurmurSrw {}
-#[cfg(windows)]
-unsafe impl Sync for MurmurSrw {}
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const core::ffi::c_void,
+        compare_address: *const core::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const core::ffi::c_void);
+    fn WakeByAddressAll(address: *const core::ffi::c_void);
+}
 
 #[cfg(windows)]
-static MURMUR3_SRW: MurmurSrw =
-    MurmurSrw(std::cell::UnsafeCell::new(unsafe { std::mem::zeroed() }));
+#[repr(C, align(64))]
+struct MurmurReaderSlot {
+    /// `0` = idle, `1` = active reader, `2` = writer parked in `WaitOnAddress` on this slot.
+    active: AtomicU32,
+    /// `true` while owned by a live thread's TLS slot releaser.
+    claimed: std::sync::atomic::AtomicBool,
+}
+
 #[cfg(windows)]
-static MURMUR3_SRW_INIT: std::sync::Once = std::sync::Once::new();
+const _: () = assert!(std::mem::size_of::<MurmurReaderSlot>() == 64);
+
+#[cfg(windows)]
+const fn empty_murmur3_slot() -> MurmurReaderSlot {
+    MurmurReaderSlot {
+        active: AtomicU32::new(0),
+        claimed: std::sync::atomic::AtomicBool::new(false),
+    }
+}
+
+#[cfg(windows)]
+#[repr(C, align(64))]
+struct MurmurWriterControl {
+    /// 3-state exclusive writer futex: `0` = unlocked, `1` = locked, `2` = locked with waiters.
+    lock: AtomicU32,
+    /// `1` while an exclusive writer is draining or holding the lock; `0` otherwise.
+    active: AtomicU32,
+    /// Exclusive upper bound of ever-claimed `MURMUR3_SLOTS` indices (`0..=128`).
+    high_water: AtomicUsize,
+    /// Currently claimed reader slot count (`0..=128`).
+    claimed_count: AtomicU32,
+    /// Active readers using the overflow counter when all 128 slots are occupied.
+    overflow_readers: AtomicU32,
+    /// Readers currently parked in `WaitOnAddress` waiting on `active` to clear.
+    waiters: AtomicU32,
+}
+
+#[cfg(windows)]
+const _: () = assert!(std::mem::size_of::<MurmurWriterControl>() == 64);
+
+#[cfg(windows)]
+static MURMUR3_SLOTS: [MurmurReaderSlot; MURMUR3_READER_SLOTS] =
+    [const { empty_murmur3_slot() }; MURMUR3_READER_SLOTS];
+
+#[cfg(windows)]
+static MURMUR3_WRITER: MurmurWriterControl = MurmurWriterControl {
+    lock: AtomicU32::new(0),
+    active: AtomicU32::new(0),
+    high_water: AtomicUsize::new(0),
+    claimed_count: AtomicU32::new(0),
+    overflow_readers: AtomicU32::new(0),
+    waiters: AtomicU32::new(0),
+};
+
+#[cfg(windows)]
+struct MurmurSlotReleaser(std::cell::Cell<u16>);
+
+#[cfg(windows)]
+impl Drop for MurmurSlotReleaser {
+    fn drop(&mut self) {
+        let idx = self.0.get() as usize;
+        if idx < MURMUR3_READER_SLOTS {
+            let slot = &MURMUR3_SLOTS[idx];
+            if slot.active.swap(0, std::sync::atomic::Ordering::SeqCst) == 2 {
+                murmur3_wake_slot_cold(&slot.active);
+            }
+            MURMUR3_WRITER.claimed_count.fetch_sub(1, Release);
+            slot.claimed.store(false, Release);
+            let _ = TLS_MURMUR3_SLOT.try_with(|c| c.set(MURMUR3_SLOT_UNCLAIMED));
+        }
+    }
+}
 
 #[cfg(windows)]
 thread_local! {
-    /// `0` = not held, `>0` = shared depth, `<0` = exclusive depth (re-entrant safety).
+    /// `0` = not held, `>0` = shared depth, `<0` = exclusive depth (re-entrant safety,
+    /// including shared -> exclusive upgrade where `+d` transitions to `-d - 1`).
     static TLS_MURMUR3_DEPTH: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Claimed `MURMUR3_SLOTS` index, `MURMUR3_SLOT_UNCLAIMED`, or `MURMUR3_SLOT_OVERFLOW`.
+    static TLS_MURMUR3_SLOT: std::cell::Cell<u16> = const { std::cell::Cell::new(MURMUR3_SLOT_UNCLAIMED) };
+    /// `true` while the thread's outermost shared hold is recorded in `MURMUR3_SLOTS`.
+    static TLS_MURMUR3_FAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Releases the claimed slot on thread exit; touched only on the cold claim path.
+    static TLS_MURMUR3_RELEASER: MurmurSlotReleaser = MurmurSlotReleaser(std::cell::Cell::new(MURMUR3_SLOT_UNCLAIMED));
+}
+
+#[cfg(windows)]
+#[inline]
+fn murmur3_wait_on_address(atom: &AtomicU32, expected: u32, timeout_ms: u32) {
+    // SAFETY: `atom` and `expected` are aligned 4-byte values live for the duration of the call.
+    unsafe {
+        let _ = WaitOnAddress(
+            (atom as *const AtomicU32).cast::<core::ffi::c_void>(),
+            (&expected as *const u32).cast::<core::ffi::c_void>(),
+            std::mem::size_of::<u32>(),
+            timeout_ms,
+        );
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_wake_slot_cold(atom: &AtomicU32) {
+    // SAFETY: `atom` is a live static `AtomicU32`.
+    unsafe { WakeByAddressSingle((atom as *const AtomicU32).cast::<core::ffi::c_void>()) };
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_wake_all_cold(atom: &AtomicU32) {
+    // SAFETY: `atom` is a live static `AtomicU32`.
+    unsafe { WakeByAddressAll((atom as *const AtomicU32).cast::<core::ffi::c_void>()) };
 }
 
 #[cfg(windows)]
 #[inline(always)]
-fn init_murmur3_srw() {
-    MURMUR3_SRW_INIT.call_once(|| {
-        // SAFETY: fixed static address initialized once before use.
-        unsafe { windows_sys::Win32::System::Threading::InitializeSRWLock(MURMUR3_SRW.0.get()) };
-    });
+fn murmur3_spin_pauses(count: u32) {
+    for _ in 0..count {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_claim_slot() -> u16 {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (i, slot) in MURMUR3_SLOTS.iter().enumerate() {
+        if !slot.claimed.load(Relaxed)
+            && slot.claimed.compare_exchange(false, true, AcqRel, Relaxed).is_ok()
+        {
+            MURMUR3_WRITER.claimed_count.fetch_add(1, Relaxed);
+            // Publish `high_water >= i + 1` before this slot can ever be stamped `active = 1`
+            // so every concurrent writer either drains this slot or published `active = 1` first.
+            MURMUR3_WRITER.high_water.fetch_max(i + 1, SeqCst);
+            let idx = i as u16;
+            if TLS_MURMUR3_RELEASER.try_with(|r| r.0.set(idx)).is_err() {
+                MURMUR3_WRITER.claimed_count.fetch_sub(1, Release);
+                slot.claimed.store(false, Release);
+                return MURMUR3_SLOT_OVERFLOW;
+            }
+            let _ = TLS_MURMUR3_SLOT.try_with(|c| c.set(idx));
+            return idx;
+        }
+    }
+    let _ = TLS_MURMUR3_SLOT.try_with(|c| c.set(MURMUR3_SLOT_OVERFLOW));
+    MURMUR3_SLOT_OVERFLOW
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_abort_fast_read_cold(slot: &MurmurReaderSlot) {
+    if slot.active.swap(0, std::sync::atomic::Ordering::SeqCst) == 2 {
+        murmur3_wake_slot_cold(&slot.active);
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_release_overflow_cold() {
+    use std::sync::atomic::Ordering::SeqCst;
+    if MURMUR3_WRITER.overflow_readers.fetch_sub(1, SeqCst) == 1
+        && MURMUR3_WRITER.active.load(SeqCst) != 0
+    {
+        murmur3_wake_all_cold(&MURMUR3_WRITER.overflow_readers);
+    }
+}
+
+#[cfg(windows)]
+#[inline(always)]
+fn murmur3_try_acquire_fast_read() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    let idx = TLS_MURMUR3_SLOT.with(std::cell::Cell::get);
+    if idx >= MURMUR3_READER_SLOTS as u16 {
+        return false;
+    }
+    if MURMUR3_WRITER.active.load(Acquire) != 0 {
+        return false;
+    }
+    let slot = &MURMUR3_SLOTS[idx as usize];
+    // Dekker step 1: publish `slot.active = 1` on this thread's private 64B cache line.
+    let prev = slot.active.swap(1, SeqCst);
+    debug_assert_eq!(prev, 0, "murmur3: fast reader slot already active on same thread");
+    // Dekker step 2: confirm no writer became active before our slot write became visible.
+    if MURMUR3_WRITER.active.load(SeqCst) != 0 {
+        murmur3_abort_fast_read_cold(slot);
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_read_lock_slow() {
+    use std::sync::atomic::Ordering::SeqCst;
+    loop {
+        let mut pauses = 1u32;
+        while MURMUR3_WRITER.active.load(Acquire) != 0 {
+            if pauses <= MURMUR3_MAX_BACKOFF_PAUSES {
+                murmur3_spin_pauses(pauses);
+                pauses <<= 1;
+            } else {
+                MURMUR3_WRITER.waiters.fetch_add(1, SeqCst);
+                if MURMUR3_WRITER.active.load(SeqCst) != 0 {
+                    murmur3_wait_on_address(&MURMUR3_WRITER.active, 1, MURMUR3_WAIT_TIMEOUT_MS);
+                }
+                MURMUR3_WRITER.waiters.fetch_sub(1, Release);
+            }
+        }
+
+        let mut idx = TLS_MURMUR3_SLOT.try_with(std::cell::Cell::get).unwrap_or(MURMUR3_SLOT_OVERFLOW);
+        if idx == MURMUR3_SLOT_UNCLAIMED
+            || (idx == MURMUR3_SLOT_OVERFLOW
+                && MURMUR3_WRITER.claimed_count.load(Relaxed) < MURMUR3_READER_SLOTS as u32)
+        {
+            idx = murmur3_claim_slot();
+        }
+
+        if (idx as usize) < MURMUR3_READER_SLOTS {
+            let slot = &MURMUR3_SLOTS[idx as usize];
+            let prev = slot.active.swap(1, SeqCst);
+            debug_assert_eq!(prev, 0, "murmur3: fast reader slot already active on slow path");
+            if MURMUR3_WRITER.active.load(SeqCst) == 0 {
+                let _ = TLS_MURMUR3_FAST.try_with(|c| c.set(true));
+                let _ = TLS_MURMUR3_DEPTH.try_with(|c| c.set(1));
+                return;
+            }
+            murmur3_abort_fast_read_cold(slot);
+        } else {
+            MURMUR3_WRITER.overflow_readers.fetch_add(1, SeqCst);
+            if MURMUR3_WRITER.active.load(SeqCst) == 0 {
+                let _ = TLS_MURMUR3_FAST.try_with(|c| c.set(false));
+                let _ = TLS_MURMUR3_DEPTH.try_with(|c| c.set(1));
+                return;
+            }
+            murmur3_release_overflow_cold();
+        }
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_writer_mutex_lock() {
+    let lock = &MURMUR3_WRITER.lock;
+    if lock.compare_exchange(0, 1, Acquire, Relaxed).is_ok() {
+        return;
+    }
+    let mut pauses = 1u32;
+    loop {
+        let state = lock.load(Relaxed);
+        if state == 0 {
+            if lock.compare_exchange_weak(0, 2, Acquire, Relaxed).is_ok() {
+                return;
+            }
+            continue;
+        }
+        if pauses <= MURMUR3_MAX_BACKOFF_PAUSES {
+            murmur3_spin_pauses(pauses);
+            pauses <<= 1;
+            continue;
+        }
+        if state == 2 || lock.compare_exchange(1, 2, Acquire, Relaxed).is_ok() {
+            murmur3_wait_on_address(lock, 2, MURMUR3_WAIT_TIMEOUT_MS);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_writer_mutex_unlock() {
+    let lock = &MURMUR3_WRITER.lock;
+    if lock.swap(0, Release) == 2 {
+        murmur3_wake_slot_cold(lock);
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_enter_exclusive_cold() {
+    use std::sync::atomic::Ordering::SeqCst;
+    murmur3_writer_mutex_lock();
+    // Dekker step 1 (writer): block new readers before scanning `high_water` and all slots.
+    MURMUR3_WRITER.active.store(1, SeqCst);
+    let n = MURMUR3_WRITER.high_water.load(SeqCst).min(MURMUR3_READER_SLOTS);
+    for slot in &MURMUR3_SLOTS[..n] {
+        if slot.active.load(SeqCst) == 0 {
+            continue;
+        }
+        let mut pauses = 1u32;
+        loop {
+            let state = slot.active.load(SeqCst);
+            if state == 0 {
+                break;
+            }
+            if pauses <= MURMUR3_MAX_BACKOFF_PAUSES {
+                murmur3_spin_pauses(pauses);
+                pauses <<= 1;
+            } else if state == 2
+                || slot.active.compare_exchange(1, 2, SeqCst, SeqCst).is_ok()
+            {
+                murmur3_wait_on_address(&slot.active, 2, MURMUR3_WAIT_TIMEOUT_MS);
+            }
+        }
+    }
+    let mut pauses = 1u32;
+    loop {
+        let count = MURMUR3_WRITER.overflow_readers.load(SeqCst);
+        if count == 0 {
+            break;
+        }
+        if pauses <= MURMUR3_MAX_BACKOFF_PAUSES {
+            murmur3_spin_pauses(pauses);
+            pauses <<= 1;
+        } else {
+            murmur3_wait_on_address(&MURMUR3_WRITER.overflow_readers, count, MURMUR3_WAIT_TIMEOUT_MS);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[cold]
+#[inline(never)]
+fn murmur3_release_exclusive_cold() {
+    use std::sync::atomic::Ordering::SeqCst;
+    MURMUR3_WRITER.active.store(0, SeqCst);
+    if MURMUR3_WRITER.waiters.load(SeqCst) != 0 {
+        murmur3_wake_all_cold(&MURMUR3_WRITER.active);
+    }
+    murmur3_writer_mutex_unlock();
 }
 
 #[cfg(windows)]
@@ -202,10 +541,12 @@ pub(crate) fn murmur3_read_lock() {
         TLS_MURMUR3_DEPTH.with(|c| c.set(if cur > 0 { cur + 1 } else { cur - 1 }));
         return;
     }
-    init_murmur3_srw();
-    // SAFETY: initialized once above.
-    unsafe { windows_sys::Win32::System::Threading::AcquireSRWLockShared(MURMUR3_SRW.0.get()) };
-    TLS_MURMUR3_DEPTH.with(|c| c.set(1));
+    if murmur3_try_acquire_fast_read() {
+        TLS_MURMUR3_FAST.with(|c| c.set(true));
+        TLS_MURMUR3_DEPTH.with(|c| c.set(1));
+        return;
+    }
+    murmur3_read_lock_slow();
 }
 
 #[cfg(windows)]
@@ -216,10 +557,22 @@ pub(crate) fn murmur3_read_unlock() {
         TLS_MURMUR3_DEPTH.with(|c| c.set(cur - 1));
     } else if cur == 1 {
         TLS_MURMUR3_DEPTH.with(|c| c.set(0));
-        // SAFETY: matches `AcquireSRWLockShared`.
-        unsafe { windows_sys::Win32::System::Threading::ReleaseSRWLockShared(MURMUR3_SRW.0.get()) };
+        if TLS_MURMUR3_FAST.with(std::cell::Cell::get) {
+            let idx = TLS_MURMUR3_SLOT.with(std::cell::Cell::get) as usize;
+            debug_assert!(idx < MURMUR3_READER_SLOTS, "murmur3: fast read unlock without slot");
+            let slot = &MURMUR3_SLOTS[idx];
+            if slot.active.swap(0, std::sync::atomic::Ordering::SeqCst) == 2 {
+                murmur3_wake_slot_cold(&slot.active);
+            }
+        } else {
+            murmur3_release_overflow_cold();
+        }
     } else if cur < -1 {
         TLS_MURMUR3_DEPTH.with(|c| c.set(cur + 1));
+    } else if cur == -1 {
+        // Outermost shared hold was upgraded to exclusive by a nested `murmur3_write_lock_cold`.
+        TLS_MURMUR3_DEPTH.with(|c| c.set(0));
+        murmur3_release_exclusive_cold();
     }
 }
 
@@ -232,9 +585,26 @@ fn murmur3_write_lock_cold() {
         TLS_MURMUR3_DEPTH.with(|c| c.set(cur - 1));
         return;
     }
-    init_murmur3_srw();
-    // SAFETY: initialized once above.
-    unsafe { windows_sys::Win32::System::Threading::AcquireSRWLockExclusive(MURMUR3_SRW.0.get()) };
+    if cur > 0 {
+        // Safe re-entrant shared -> exclusive upgrade: drop our single shared hold
+        // before acquiring the writer mutex and draining slots (prevents deadlock).
+        if TLS_MURMUR3_FAST.with(|c| c.replace(false)) {
+            let idx = TLS_MURMUR3_SLOT.with(std::cell::Cell::get) as usize;
+            if idx < MURMUR3_READER_SLOTS {
+                let slot = &MURMUR3_SLOTS[idx];
+                if slot.active.swap(0, std::sync::atomic::Ordering::SeqCst) == 2 {
+                    murmur3_wake_slot_cold(&slot.active);
+                }
+            }
+        } else {
+            murmur3_release_overflow_cold();
+        }
+        murmur3_enter_exclusive_cold();
+        TLS_MURMUR3_DEPTH.with(|c| c.set(-cur - 1));
+        return;
+    }
+    murmur3_enter_exclusive_cold();
+    TLS_MURMUR3_FAST.with(|c| c.set(false));
     TLS_MURMUR3_DEPTH.with(|c| c.set(-1));
 }
 
@@ -247,8 +617,7 @@ fn murmur3_write_unlock_cold() {
         TLS_MURMUR3_DEPTH.with(|c| c.set(cur + 1));
     } else if cur == -1 {
         TLS_MURMUR3_DEPTH.with(|c| c.set(0));
-        // SAFETY: matches `AcquireSRWLockExclusive`.
-        unsafe { windows_sys::Win32::System::Threading::ReleaseSRWLockExclusive(MURMUR3_SRW.0.get()) };
+        murmur3_release_exclusive_cold();
     }
 }
 
@@ -1394,11 +1763,11 @@ pub(crate) unsafe fn apply(
         }
     }
     if cs_lock_ok && cs_unlock_ok {
-        init_murmur3_srw();
         MURMUR3_CS_ADDR.store(base + MURMUR3_PTR_CS_RVA, Release);
         tracing::info!(
             cs = format_args!("{:#x}", base + MURMUR3_PTR_CS_RVA),
-            "surgical recomp [sync]: MURMUR3_PTR_CS upgraded to concurrent SRWLock"
+            slots = MURMUR3_READER_SLOTS,
+            "surgical recomp [sync]: MURMUR3_PTR_CS upgraded to distributed reader-slot RWLock"
         );
     }
     let _ = &STATS;
@@ -1636,5 +2005,159 @@ mod tests {
             (pool.add(0x18) as *mut i32).write(-1);
             assert_eq!(recomp_mpmc_priority_pop(pool), 0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn murmur3_distributed_rwlock_stress_reentrancy_overflow_and_reclaim() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Prove concurrent readers actually enter simultaneously.
+        const CONCURRENT_READERS: usize = 4;
+        let rb = Arc::new(Barrier::new(CONCURRENT_READERS));
+        let in_read = Arc::new(AtomicU32::new(0));
+        let mut rhandles = Vec::with_capacity(CONCURRENT_READERS);
+        for _ in 0..CONCURRENT_READERS {
+            let (b, ir) = (Arc::clone(&rb), Arc::clone(&in_read));
+            rhandles.push(std::thread::spawn(move || {
+                murmur3_read_lock();
+                ir.fetch_add(1, AcqRel);
+                b.wait();
+                assert_eq!(ir.load(Acquire), CONCURRENT_READERS as u32);
+                assert!(TLS_MURMUR3_FAST.with(std::cell::Cell::get));
+                b.wait();
+                murmur3_read_unlock();
+            }));
+        }
+        for h in rhandles {
+            h.join().unwrap();
+        }
+
+        // 2. Multi-threaded mutual exclusion + re-entrancy + concurrent shared->exclusive upgrade.
+        const THREADS: usize = 8;
+        const ITERS: usize = 2000;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let active_readers = Arc::new(AtomicU32::new(0));
+        let active_writers = Arc::new(AtomicU32::new(0));
+        let pair_a = Arc::new(AtomicU32::new(0));
+        let pair_b = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let (b, r, w, a, pb) = (
+                Arc::clone(&barrier),
+                Arc::clone(&active_readers),
+                Arc::clone(&active_writers),
+                Arc::clone(&pair_a),
+                Arc::clone(&pair_b),
+            );
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..ITERS {
+                    if tid < 2 && (i & 31) == 0 {
+                        murmur3_write_lock_cold();
+                        // Nested write + nested read inside exclusive.
+                        murmur3_write_lock_cold();
+                        murmur3_read_lock();
+                        assert_eq!(w.fetch_add(1, AcqRel), 0, "concurrent writer");
+                        assert_eq!(r.load(Acquire), 0, "reader active during exclusive");
+                        let next = a.load(Relaxed) + 1;
+                        a.store(next, Relaxed);
+                        if (i & 127) == 0 {
+                            std::thread::yield_now();
+                        }
+                        pb.store(next, Relaxed);
+                        w.fetch_sub(1, Release);
+                        murmur3_read_unlock();
+                        murmur3_write_unlock_cold();
+                        murmur3_write_unlock_cold();
+                    } else if (tid == 2 || tid == 3) && (i & 63) == 0 {
+                        // Two threads concurrently exercising re-entrant shared -> exclusive upgrade.
+                        murmur3_read_lock();
+                        murmur3_read_lock();
+                        assert_eq!(w.load(Acquire), 0);
+                        murmur3_write_lock_cold();
+                        murmur3_read_lock();
+                        assert_eq!(w.fetch_add(1, AcqRel), 0, "concurrent writer on upgrade");
+                        assert_eq!(r.load(Acquire), 0, "reader active during upgrade");
+                        let next = a.load(Relaxed) + 1;
+                        a.store(next, Relaxed);
+                        pb.store(next, Relaxed);
+                        w.fetch_sub(1, Release);
+                        murmur3_read_unlock();
+                        murmur3_write_unlock_cold();
+                        assert_eq!(TLS_MURMUR3_DEPTH.with(std::cell::Cell::get), -2);
+                        murmur3_read_unlock();
+                        assert_eq!(TLS_MURMUR3_DEPTH.with(std::cell::Cell::get), -1);
+                        murmur3_read_unlock();
+                    } else {
+                        murmur3_read_lock();
+                        murmur3_read_lock();
+                        r.fetch_add(1, AcqRel);
+                        assert_eq!(w.load(Acquire), 0, "writer active during shared read");
+                        assert_eq!(a.load(Relaxed), pb.load(Relaxed), "torn read");
+                        r.fetch_sub(1, AcqRel);
+                        murmur3_read_unlock();
+                        murmur3_read_unlock();
+                    }
+                }
+                assert_eq!(TLS_MURMUR3_DEPTH.with(std::cell::Cell::get), 0);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(MURMUR3_WRITER.lock.load(Acquire), 0);
+        assert_eq!(MURMUR3_WRITER.active.load(Acquire), 0);
+        assert_eq!(MURMUR3_WRITER.overflow_readers.load(Acquire), 0);
+        assert_eq!(MURMUR3_WRITER.waiters.load(Acquire), 0);
+        assert_eq!(pair_a.load(Acquire), pair_b.load(Acquire));
+
+        // 3. Overflow fallback when all 128 slots are claimed + writer drain on overflow reader.
+        let mut locked = Vec::new();
+        for (i, slot) in MURMUR3_SLOTS.iter().enumerate() {
+            if slot.claimed.compare_exchange(false, true, AcqRel, Relaxed).is_ok() {
+                MURMUR3_WRITER.claimed_count.fetch_add(1, Relaxed);
+                locked.push(i);
+            }
+        }
+        let entered = Arc::new(Barrier::new(2));
+        let writer_done = Arc::new(AtomicU32::new(0));
+        let (e2, wd2) = (Arc::clone(&entered), Arc::clone(&writer_done));
+        let overflow_t = std::thread::spawn(move || {
+            murmur3_read_lock();
+            assert!(!TLS_MURMUR3_FAST.with(std::cell::Cell::get));
+            assert_eq!(TLS_MURMUR3_SLOT.with(std::cell::Cell::get), MURMUR3_SLOT_OVERFLOW);
+            assert_eq!(MURMUR3_WRITER.overflow_readers.load(Acquire), 1);
+            e2.wait();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert_eq!(wd2.load(Acquire), 0, "writer must drain overflow reader before entering");
+            murmur3_read_unlock();
+        });
+        entered.wait();
+        murmur3_write_lock_cold();
+        writer_done.store(1, Release);
+        murmur3_write_unlock_cold();
+        overflow_t.join().unwrap();
+        assert_eq!(MURMUR3_WRITER.overflow_readers.load(Acquire), 0);
+        for i in locked {
+            MURMUR3_WRITER.claimed_count.fetch_sub(1, Release);
+            MURMUR3_SLOTS[i].claimed.store(false, Release);
+        }
+
+        // 4. Slot reclamation across exited threads (no slot leaks).
+        let before = MURMUR3_SLOTS.iter().filter(|s| s.claimed.load(Acquire)).count();
+        for _ in 0..12 {
+            std::thread::spawn(|| {
+                murmur3_read_lock();
+                assert!(TLS_MURMUR3_FAST.with(std::cell::Cell::get));
+                murmur3_read_unlock();
+            })
+            .join()
+            .unwrap();
+        }
+        let after = MURMUR3_SLOTS.iter().filter(|s| s.claimed.load(Acquire)).count();
+        assert_eq!(before, after, "exited threads must release their reader slots");
+        assert_eq!(MURMUR3_WRITER.claimed_count.load(Acquire) as usize, after);
+        assert!(MURMUR3_SLOTS.iter().all(|s| s.active.load(Acquire) == 0));
     }
 }
