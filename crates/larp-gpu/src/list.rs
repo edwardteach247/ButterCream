@@ -2978,7 +2978,7 @@ fn host_barrier(
             let ptr = if asked_colour {
                 twin.colour.texture.as_raw().cast_const().cast()
             } else if asked_plane
-                && let Some(plane) = &twin.plane
+                && let Some(plane) = twin.plane()
             {
                 plane.texture.as_raw().cast_const().cast()
             } else if crate::perf_flags::opt_twin_elide() {

@@ -7587,13 +7587,13 @@ fn make_with_shadow_ext(
                 if let Some(view) = twin_uav(&twin.colour.texture, desc.as_ref()) {
                     twin.mark_colour_asked();
                     Some((&*twin.colour, view))
-                } else if let Some(plane) = &twin.plane
+                } else if let Some(plane) = twin.plane_or_init(host)
                     && let Some(view) = twin_uav(&plane.texture, desc.as_ref())
                 {
                     // A view of the depth plane of a texture with a stencil
-                    // plane: of that plane's own twin.
+                    // plane: of that plane's own twin (lazily allocated here).
                     twin.mark_plane_asked();
-                    Some((&**plane, view))
+                    Some((plane, view))
                 } else {
                     None
                 }
