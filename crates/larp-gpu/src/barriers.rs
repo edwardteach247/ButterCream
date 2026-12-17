@@ -2490,6 +2490,36 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Returns `(sync, access)` for transitioning out of and back into `layout` inside [`around`].
+/// Concrete single-purpose non-UAV layouts use [`layout_default_access_sync`] to avoid
+/// unnecessary `SYNC_ALL` / `go_idle` stalls; `UNDEFINED`, `*COMMON`, `*GENERIC_READ`, and
+/// `*UNORDERED_ACCESS` stay conservative.
+#[inline]
+fn around_layout_sync_access(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_UNDEFINED => (UNDEFINED_SYNC, ACCESS_NO_ACCESS),
+        LAYOUT_RENDER_TARGET
+        | LAYOUT_DEPTH_STENCIL_WRITE
+        | LAYOUT_DEPTH_STENCIL_READ
+        | LAYOUT_SHADER_RESOURCE
+        | LAYOUT_DIRECT_SHADER_RESOURCE
+        | LAYOUT_COMPUTE_SHADER_RESOURCE
+        | LAYOUT_COPY_SOURCE
+        | LAYOUT_DIRECT_COPY_SOURCE
+        | LAYOUT_COMPUTE_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | LAYOUT_DIRECT_COPY_DEST
+        | LAYOUT_COMPUTE_COPY_DEST
+        | LAYOUT_RESOLVE_SOURCE
+        | LAYOUT_RESOLVE_DEST
+        | LAYOUT_SHADING_RATE_SOURCE => {
+            let (access, sync) = layout_default_access_sync(layout);
+            (sync, access)
+        }
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -2501,11 +2531,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    let (sync, held) = if layout == LAYOUT_UNDEFINED {
-        (UNDEFINED_SYNC, ACCESS_NO_ACCESS)
-    } else {
-        (SYNC_ALL, ACCESS_COMMON)
-    };
+    let (sync, held) = around_layout_sync_access(layout);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -2789,9 +2815,10 @@ impl Global {
     fn known(&self) -> bool {
         let a0 = self.access[0];
         let a1 = self.access[1];
-        ((self.sync[0] | self.sync[1]) & !SYNC_IMAGE) == 0
-            && (a0 == ACCESS_NO_ACCESS || (a0 & !ACCESS_IMAGE) == 0)
-            && (a1 == ACCESS_NO_ACCESS || (a1 & !ACCESS_IMAGE) == 0)
+        let ok_sync = ((self.sync[0] | self.sync[1]) & !SYNC_IMAGE) == 0;
+        let ok0 = (a0 == ACCESS_NO_ACCESS) | ((a0 & !ACCESS_IMAGE) == 0);
+        let ok1 = (a1 == ACCESS_NO_ACCESS) | ((a1 & !ACCESS_IMAGE) == 0);
+        ok_sync & ok0 & ok1
     }
 
     #[cfg(feature = "diagnostics")]
@@ -2893,7 +2920,8 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
-struct CopyLut([(u32, usize, u16); 64]);
+/// Direct-mapped 64-slot `(arc_ptr, gen, copy_idx)` cache packed to 16 B/entry (1,024 B total).
+struct CopyLut([(usize, u32, u16); 64]);
 
 impl Default for CopyLut {
     fn default() -> Self {
@@ -2913,40 +2941,49 @@ struct RecentTexSlot {
     twin: Option<std::sync::Arc<crate::resource::Twin>>,
 }
 
-/// What a title call states, read.
+/// What a title call states, read. Laid out hot-to-cold (`#[repr(C)]`) so `read_into`
+/// entry/exit and pure-global/single-texture calls stay in the first few cache lines
+/// instead of straddling the 1 KiB `copy_lut` or cold twin/aliased-zero vectors.
+#[repr(C)]
 #[derive(Default)]
 pub(crate) struct Read {
+    // ---- Hot scalars (cache line 0) ----
     /// Generation counter for `copy_lut` (O(1) reset per `read_into`).
     copy_gen: u32,
-    /// Direct-mapped 64-slot `(gen, arc_ptr, copy_idx)` cache eliminating O(N^2)
-    /// linear scans over `self.copies` inside `Read::texture`.
-    copy_lut: CopyLut,
-    /// 4-slot ring cache of recently resolved title textures within this call.
-    recent_tex: [RecentTexSlot; 4],
-    recent_len: u8,
-    recent_cursor: u8,
-    recent_has_twin: bool,
-    /// Entries kept, as global barriers, in the title's order.
-    pub(crate) kept: Vec<Global>,
-    /// Resolvable buffer entries lowered to resource-scoped `D3D12_BUFFER_BARRIER`s,
-    /// their parallel title buffer resource pointers (for Phase 15B pre-coalesce
-    /// exact tracking), and the host `Shadow`s keeping their `ID3D12Resource`s alive.
-    buffers: Vec<Buffer>,
-    buf_title_keys: Vec<usize>,
-    buffer_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// Reusable scratch buffer for `shadow::existing_copies` (0 allocs per barrier call).
-    copy_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
-    /// Whether a kept entry orders execute-indirect after it
-    /// ([`Global::orders_indirect`]).
-    pub(crate) orders_indirect: bool,
-    /// Folded during [`Read::keep`]: whether `self.kept` contains [`FULL`].
-    has_full: bool,
     /// Kept entries given the clamp's read ([`Read::widen`]).
     widened: u32,
     /// Kept entries given any access ([`Read::host_access`]).
     any_access: u32,
+    /// Texture entries whose texture has no host texture (the host refused it): not passed.
+    refused: u32,
+    /// Whether a kept entry orders execute-indirect after it ([`Global::orders_indirect`]).
+    pub(crate) orders_indirect: bool,
+    /// Folded during [`Read::keep`]: whether `self.kept` contains [`FULL`].
+    has_full: bool,
+    /// Whether this call is on a direct command list.
+    direct: bool,
+    /// Folded during [`Read::texture`]: whether any emitted texture barrier
+    /// discards contents (`DISCARD` flag or `LAYOUT_UNDEFINED`).
+    invalidates_twin: bool,
+    /// Folded during [`Read::texture_with`]: whether any emitted texture barrier
+    /// belongs to a depth-twin texture or triggers aliased-discard zeroing.
+    any_tex_twin: bool,
+    any_tex_aliased_zero: bool,
+    /// True iff any cold side-effect vector (`buffer_copies`, `twins`, `forget`,
+    /// `aliased_*`, `twin_*`) was pushed during this call (collapses 7 empty checks into 1).
+    has_cold: bool,
+    recent_len: u8,
+    recent_cursor: u8,
+    recent_has_twin: bool,
+    // ---- Hot scratch vectors ----
+    /// Entries kept, as global barriers, in the title's order.
+    pub(crate) kept: Vec<Global>,
+    /// Resolvable buffer entries lowered to resource-scoped `D3D12_BUFFER_BARRIER`s and
+    /// their parallel title buffer resource pointers (for Phase 15B pre-coalesce exact tracking).
+    buffers: Vec<Buffer>,
+    buf_title_keys: Vec<usize>,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), parallel `no_elide` flags (depth-twin,
     /// aliased-clear, or discarding entries), and the host textures they borrow.
@@ -2957,6 +2994,14 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// Reusable scratch buffer for `shadow::existing_copies` (0 allocs per barrier call).
+    copy_scratch: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    // ---- Warm multi-texture ring cache ----
+    /// 4-slot ring cache of recently resolved title textures within this call.
+    recent_tex: [RecentTexSlot; 4],
+    // ---- Cold side-effect & diagnostics storage ----
+    /// Host `Shadow`s keeping scoped buffer `ID3D12Resource`s alive when `list` is `None`.
+    buffer_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -2982,8 +3027,6 @@ pub(crate) struct Read {
     aliased_copies: Vec<(usize, usize)>,
     /// Parallel poison flags for `aliased_copies` (`LARP_DISCARD_POISON`, W10B-3).
     aliased_copy_poison: Vec<bool>,
-    /// Whether this call is on a direct command list.
-    direct: bool,
     /// Depth twins placed in `crate::poolheap`'s sibling twin alias heap that
     /// are entering `UNORDERED_ACCESS` in this barrier call: emit a D3D12
     /// `ALIASING` barrier before `twin_in` / subsequent compute shaders.
@@ -3009,12 +3052,6 @@ pub(crate) struct Read {
     widened_sync: Vec<(usize, u32)>,
     /// Indices into `HostList::entries` pushed by `stated_batch` for the current call when `do_zeros`.
     stated_entry_indices: Vec<u32>,
-    /// Texture entries whose texture has no host texture (the host refused
-    /// it): not passed.
-    refused: u32,
-    /// Folded during [`Read::texture`]: whether any emitted texture barrier
-    /// discards contents (`DISCARD` flag or `LAYOUT_UNDEFINED`).
-    invalidates_twin: bool,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -3023,6 +3060,9 @@ pub(crate) struct Read {
     told: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     ranged_named: Vec<usize>,
+    /// Direct-mapped 64-slot `(arc_ptr, gen, copy_idx)` cache eliminating O(N^2)
+    /// linear scans over `self.copies` inside `Read::texture` (1 KiB, kept at tail).
+    copy_lut: CopyLut,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -3057,10 +3097,9 @@ fn read_buffer_single_copy(
         .any(|s| std::sync::Arc::ptr_eq(s, &shadow))
     {
         read.buffer_copies.push(shadow);
+        read.has_cold = true;
     }
-    if g.orders_indirect() {
-        read.orders_indirect = true;
-    }
+    read.orders_indirect |= g.orders_indirect();
     read.buffers.push(Buffer {
         sync: r.sync,
         access: buf_access,
@@ -3072,10 +3111,63 @@ fn read_buffer_single_copy(
     true
 }
 
+#[inline(always)]
+fn prefetch_t0(addr: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if addr >= 0x10000 {
+        // SAFETY: x86 `prefetcht0` is a non-faulting hint even on unmapped addresses.
+        unsafe { core::arch::x86_64::_mm_prefetch(addr as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = addr;
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn read_buffer_multi_nolist(
+    read: &mut Read,
+    r: &BufferRecord,
+    g: Global,
+    buf_access: [u32; 2],
+    ptr: u64,
+    len: u64,
+    last_held_raw: &mut usize,
+) -> bool {
+    match crate::shadow::existing_copies_with(ptr, len, &mut read.copy_scratch, |shadow| {
+        let raw = shadow.buffer.as_raw();
+        let raw_addr = raw as usize;
+        if raw_addr != *last_held_raw
+            && !read.buffer_copies.iter().any(|s| std::sync::Arc::ptr_eq(s, shadow))
+        {
+            read.buffer_copies.push(std::sync::Arc::clone(shadow));
+            read.has_cold = true;
+            *last_held_raw = raw_addr;
+        }
+        read.buffers.push(Buffer {
+            sync: r.sync,
+            access: buf_access,
+            resource: raw,
+            offset: 0,
+            size: u64::MAX,
+        });
+        read.buf_title_keys.push(r.resource);
+    }) {
+        crate::shadow::ExistingCopies::Scoped(_) => {
+            read.orders_indirect |= g.orders_indirect();
+            true
+        }
+        crate::shadow::ExistingCopies::NoneBacked => true,
+        crate::shadow::ExistingCopies::Fallback => false,
+    }
+}
+
 #[inline(never)]
 fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut Read, bflags: u16) {
-    // `V3-4.5`: Batch all nested `ShadowDir` lookups across a barrier batch into ONE `XCHG`.
-    let _dir_pin = crate::shadow::dir_pin();
+    // Lazily acquire the `ShadowDir` EBR pin only when `GROUP_BUFFER` has >= 2 remaining
+    // eligible records, skipping the TLS `try_with` + `SeqCst XCHG` on pure-texture,
+    // all-RAR, and 1-buffer barrier calls.
+    let mut dir_pin: Option<crate::shadow::DirPin> = None;
     // Unconditional `.clear()` on `Copy`-element scratch `Vec`s (1 store each, zero branches).
     read.kept.clear();
     read.buffers.clear();
@@ -3092,20 +3184,14 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
         read.copies.clear();
     }
     read.clear_recent_tex();
-    if (read.buffer_copies.len()
-        | read.twins.len()
-        | read.forget.len()
-        | read.aliased_clears.len()
-        | read.aliased_copies.len()
-        | read.twin_aliases.len()
-        | read.twin_uavs.len())
-        != 0
-    {
+    if read.has_cold {
         read.clear_cold();
     }
     read.direct = list.is_none_or(|l| l.alloc_kind() != crate::allocators::COMPUTE);
     read.refused = 0;
     read.invalidates_twin = false;
+    read.any_tex_twin = false;
+    read.any_tex_aliased_zero = false;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -3141,11 +3227,22 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    if scoped_buf {
+                        read.buffers.reserve(records.len());
+                        read.buf_title_keys.reserve(records.len());
+                    }
                     let mut last_key: (usize, [u32; 2], [u32; 2]) = (0, [0; 2], [0; 2]);
                     let mut last_res: usize = 0;
                     let mut last_bytes: Option<(*mut u8, u64)> = None;
                     let mut last_held_raw: usize = 0;
-                    for r in records {
+                    // 1-entry single-copy result cache for `list.is_some()` on consecutive records
+                    // sharing `r.resource` with distinct `(sync, access)`: `0` = uncached/multi,
+                    // `usize::MAX` = `NoneBacked`, else raw `ID3D12Resource` pointer already held.
+                    let mut last_scoped_raw: usize = 0;
+                    for (idx, r) in records.iter().enumerate() {
+                        if let Some(next) = records.get(idx + 2) {
+                            prefetch_t0(next.resource);
+                        }
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
                         {
@@ -3180,55 +3277,80 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                         {
                             if r.resource != last_res {
                                 last_res = r.resource;
+                                last_scoped_raw = 0;
                                 last_bytes = crate::resource::buffer_bytes(r.resource as crate::object::This);
+                            } else if list.is_some() && last_scoped_raw != 0 {
+                                if last_scoped_raw != usize::MAX {
+                                    read.orders_indirect |= g.orders_indirect();
+                                    read.buffers.push(Buffer {
+                                        sync: r.sync,
+                                        access: buf_access,
+                                        resource: last_scoped_raw as *mut core::ffi::c_void,
+                                        offset: 0,
+                                        size: u64::MAX,
+                                    });
+                                    read.buf_title_keys.push(r.resource);
+                                }
+                                continue;
                             }
                             last_bytes
                         } else {
                             None
                         };
                         if let Some((ptr, len)) = bytes {
+                            if dir_pin.is_none() && records.len() - idx > 1 {
+                                dir_pin = crate::shadow::dir_pin();
+                            }
                             if scoped_multi {
-                                match crate::shadow::existing_copies_with(
-                                    ptr as u64,
-                                    len,
-                                    &mut read.copy_scratch,
-                                    |shadow| {
-                                        let raw = shadow.buffer.as_raw();
-                                        let raw_addr = raw as usize;
-                                        if let Some(list) = list {
+                                if let Some(list) = list {
+                                    let mut single_raw = 0usize;
+                                    let mut count_seen = 0u32;
+                                    match crate::shadow::existing_copies_with(
+                                        ptr as u64,
+                                        len,
+                                        &mut read.copy_scratch,
+                                        |shadow| {
+                                            let raw = shadow.buffer.as_raw();
+                                            let raw_addr = raw as usize;
                                             if raw_addr != last_held_raw {
                                                 list.hold_copy(shadow);
                                                 last_held_raw = raw_addr;
                                             }
-                                        } else if raw_addr != last_held_raw
-                                            && !read
-                                                .buffer_copies
-                                                .iter()
-                                                .any(|s| std::sync::Arc::ptr_eq(s, shadow))
-                                        {
-                                            read.buffer_copies.push(std::sync::Arc::clone(shadow));
-                                            last_held_raw = raw_addr;
+                                            single_raw = raw_addr;
+                                            count_seen += 1;
+                                            read.buffers.push(Buffer {
+                                                sync: r.sync,
+                                                access: buf_access,
+                                                resource: raw,
+                                                offset: 0,
+                                                size: u64::MAX,
+                                            });
+                                            read.buf_title_keys.push(r.resource);
+                                        },
+                                    ) {
+                                        crate::shadow::ExistingCopies::Scoped(_) => {
+                                            if count_seen == 1 {
+                                                last_scoped_raw = single_raw;
+                                            }
+                                            read.orders_indirect |= g.orders_indirect();
+                                            continue;
                                         }
-                                        read.buffers.push(Buffer {
-                                            sync: r.sync,
-                                            access: buf_access,
-                                            resource: raw,
-                                            offset: 0,
-                                            size: u64::MAX,
-                                        });
-                                        read.buf_title_keys.push(r.resource);
-                                    },
+                                        crate::shadow::ExistingCopies::NoneBacked => {
+                                            last_scoped_raw = usize::MAX;
+                                            continue;
+                                        }
+                                        crate::shadow::ExistingCopies::Fallback => {}
+                                    }
+                                } else if read_buffer_multi_nolist(
+                                    read,
+                                    r,
+                                    g,
+                                    buf_access,
+                                    ptr as u64,
+                                    len,
+                                    &mut last_held_raw,
                                 ) {
-                                    crate::shadow::ExistingCopies::Scoped(_) => {
-                                        if g.orders_indirect() {
-                                            read.orders_indirect = true;
-                                        }
-                                        continue;
-                                    }
-                                    crate::shadow::ExistingCopies::NoneBacked => {
-                                        continue;
-                                    }
-                                    crate::shadow::ExistingCopies::Fallback => {}
+                                    continue;
                                 }
                             } else if read_buffer_single_copy(list, read, r, g, buf_access, ptr as u64, len) {
                                 continue;
@@ -3245,8 +3367,15 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
+                    read.textures.reserve(records.len());
+                    read.tex_no_elide.reserve(records.len());
+                    read.says.reserve(records.len());
                     let exact_srv = exact_srv_layout();
-                    for r in records {
+                    let multi_tex = (groups.len() > 1) | (records.len() > 1);
+                    for (idx, r) in records.iter().enumerate() {
+                        if let Some(next) = records.get(idx + 2) {
+                            prefetch_t0(next.resource);
+                        }
                         #[cfg(feature = "diagnostics")]
                         {
                             *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
@@ -3258,7 +3387,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
-                        read.texture_with(r, exact_srv);
+                        read.texture_with(r, exact_srv, multi_tex);
                     }
                 }
                 _ => {
@@ -3488,6 +3617,15 @@ impl Read {
         self.twin_aliases.clear();
         self.twin_uavs.clear();
         self.forget.clear();
+        self.post_clear_barriers.clear();
+        if !self.copy_zero_there.is_empty() {
+            self.copy_zero_there.clear();
+            self.copy_zero_back.clear();
+            self.copy_zero_copies.clear();
+            self.copy_zero_picked.clear();
+        }
+        self.prior_in_list.clear();
+        self.has_cold = false;
     }
 
     #[cold]
@@ -3501,6 +3639,7 @@ impl Read {
         if from == LAYOUT_UNDEFINED || to == LAYOUT_UNDEFINED || discard {
             if !self.forget.contains(&at) {
                 self.forget.push(at);
+                self.has_cold = true;
             }
         }
         // The shaders' unordered access is the twin's, a texture the
@@ -3519,6 +3658,7 @@ impl Read {
                 }
                 if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
                     self.twin_uavs.push(twin.clone());
+                    self.has_cold = true;
                 }
             } else {
                 self.take(Global { sync: r.sync, access: r.access });
@@ -3528,17 +3668,20 @@ impl Read {
         let asked = twin.uav_asked();
         if twin.aliased && to == LAYOUT_UNORDERED_ACCESS && from != LAYOUT_UNORDERED_ACCESS {
             self.twin_aliases.push(twin.clone());
+            self.has_cold = true;
         }
         if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
             let seen = twin.note_barrier();
             let unused = elide && (discard || (seen >= 2 && !asked.0 && !asked.1));
             if !unused {
                 self.twins.push((true, at, twin.clone(), r.sub));
+                self.has_cold = true;
             }
         } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
             let unused = elide && (discard || (!asked.0 && !asked.1));
             if !unused {
                 self.twins.push((false, at, twin.clone(), r.sub));
+                self.has_cold = true;
             }
         }
     }
@@ -3637,6 +3780,9 @@ impl Read {
                 }
             }
         }
+        if is_aliased_clear | is_aliased_copy {
+            self.has_cold = true;
+        }
         host_tex.clear_known_zero_at_birth();
         (is_aliased_clear, is_aliased_copy)
     }
@@ -3675,39 +3821,29 @@ impl Read {
         self.keep(FULL);
     }
 
-    #[cold]
-    #[inline(never)]
-    fn clear_exit_cold(&mut self) {
-        self.buffer_copies.clear();
-        self.forget.clear();
-        self.twins.clear();
-        self.twin_aliases.clear();
-        self.twin_uavs.clear();
-    }
-
     /// says to the list and to the texture's twin.
-    fn texture_with(&mut self, r: &TextureRecord, exact_srv: bool) {
+    fn texture_with(&mut self, r: &TextureRecord, exact_srv: bool, multi_tex: bool) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let has_any_twin = self.recent_has_twin;
         let mut cached_hit = None;
-        for slot in &self.recent_tex[..self.recent_len as usize] {
-            if slot.resource == r.resource {
-                cached_hit = Some((
-                    slot.at,
-                    slot.tex_raw as *mut core::ffi::c_void,
-                    slot.depth_unordered,
-                    if has_any_twin { slot.twin.clone() } else { None },
-                ));
-                break;
+        if self.recent_len != 0 {
+            let has_any_twin = self.recent_has_twin;
+            for slot in &self.recent_tex[..self.recent_len as usize] {
+                if slot.resource == r.resource {
+                    cached_hit = Some((
+                        slot.at,
+                        slot.tex_raw as *mut core::ffi::c_void,
+                        slot.depth_unordered,
+                        if has_any_twin { slot.twin.clone() } else { None },
+                    ));
+                    break;
+                }
             }
         }
         let (at, tex_raw, depth_unordered, twin_opt) = if let Some(hit) = cached_hit {
             hit
         } else {
-            let Some((copy, twin_ref)) =
-                (!resource.is_null()).then(|| crate::resource::host_side_ref(resource)).flatten()
-            else {
+            let Some((copy, twin_ref)) = crate::resource::host_side_ref(resource) else {
                 self.refused += 1;
                 return;
             };
@@ -3736,43 +3872,45 @@ impl Read {
                     }
                     let k0 = std::sync::Arc::as_ptr(&self.copies[0]) as usize;
                     let s0 = ((k0 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
-                    self.copy_lut.0[s0] = (self.copy_gen, k0, 0);
+                    self.copy_lut.0[s0] = (k0, self.copy_gen, 0);
                 }
                 let copy_key = copy_ptr as usize;
                 let lut_slot = ((copy_key >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize)) >> 58;
                 let epoch = self.copy_gen;
                 let entry = self.copy_lut.0[lut_slot];
-                if entry.0 == epoch && entry.1 == copy_key {
+                if entry.1 == epoch && entry.0 == copy_key {
                     entry.2 as usize
-                } else if entry.0 == epoch
+                } else if entry.1 == epoch
                     && let Some(at) = self.copies.iter().position(|c| std::sync::Arc::as_ptr(c) == copy_ptr)
                 {
                     if at <= u16::MAX as usize {
-                        self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
+                        self.copy_lut.0[lut_slot] = (copy_key, epoch, at as u16);
                     }
                     at
                 } else {
                     let at = self.copies.len();
                     self.copies.push(std::sync::Arc::clone(copy));
                     if at <= u16::MAX as usize {
-                        self.copy_lut.0[lut_slot] = (epoch, copy_key, at as u16);
+                        self.copy_lut.0[lut_slot] = (copy_key, epoch, at as u16);
                     }
                     at
                 }
             };
             let twin_owned = twin_ref.clone();
-            self.recent_has_twin |= twin_owned.is_some();
-            let slot_idx = self.recent_cursor as usize;
-            self.recent_tex[slot_idx] = RecentTexSlot {
-                resource: r.resource,
-                at,
-                tex_raw: tex_raw as usize,
-                depth_unordered,
-                twin: twin_owned.clone(),
-            };
-            self.recent_cursor = (self.recent_cursor + 1) & 3;
-            if self.recent_len < 4 {
-                self.recent_len += 1;
+            if multi_tex {
+                self.recent_has_twin |= twin_owned.is_some();
+                let slot_idx = self.recent_cursor as usize;
+                self.recent_tex[slot_idx] = RecentTexSlot {
+                    resource: r.resource,
+                    at,
+                    tex_raw: tex_raw as usize,
+                    depth_unordered,
+                    twin: twin_owned.clone(),
+                };
+                self.recent_cursor = (self.recent_cursor + 1) & 3;
+                if self.recent_len < 4 {
+                    self.recent_len += 1;
+                }
             }
             (at, tex_raw, depth_unordered, twin_owned)
         };
@@ -3819,6 +3957,8 @@ impl Read {
         let discards = tex.discards_contents();
         let aliased_zero = is_aliased_clear | is_aliased_copy;
         self.invalidates_twin |= discards;
+        self.any_tex_twin |= has_twin;
+        self.any_tex_aliased_zero |= aliased_zero;
         self.textures.push(tex);
         self.tex_no_elide.push(has_twin | aliased_zero | discards);
         self.says.push((at, aliased_zero | written_layout(r.layout[1])));
@@ -5483,20 +5623,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     READ.with_borrow_mut(|read| {
         let bflags = barrier_flags();
         read_into(Some(list), count, groups, read, bflags);
-        // Fast path for pure-global barrier calls: collapses ~14 empty-vec branches
-        // into one bitwise-OR check, slashing branch mispredicts (`BR_M = 16.3 PTI`
-        // in Zen 4 uProf) and avoiding cold `Read` cache lines.
+        // Fast path for pure-global barrier calls: collapses hot + cold empty checks
+        // into one bitwise-OR using `read.has_cold` (keeps all 7 cold `Vec`s untouched).
         let non_global_len = read.buffers.len()
             | read.textures.len()
-            | read.twins.len()
-            | read.forget.len()
-            | read.aliased_clears.len()
-            | read.aliased_copies.len()
-            | read.twin_aliases.len()
-            | read.twin_uavs.len()
-            | read.buffer_copies.len()
-            | read.copies.len();
-        if non_global_len == 0 && !read.invalidates_twin {
+            | read.copies.len()
+            | usize::from(read.has_cold | read.invalidates_twin);
+        if non_global_len == 0 {
             if !read.kept.is_empty() {
                 if (bflags & BF_SCOPED_INDIRECT_WIDEN) == 0 {
                     read.widen();
@@ -5600,18 +5733,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
         }
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
-        let do_clears = (!read.aliased_clears.is_empty()) & (!is_compute);
-        let do_copies = (!read.aliased_copies.is_empty()) & (!is_compute);
+        let (do_clears, do_copies) = if read.has_cold & (!is_compute) {
+            (!read.aliased_clears.is_empty(), !read.aliased_copies.is_empty())
+        } else {
+            (false, false)
+        };
         let do_zeros = do_clears | do_copies;
         let s3_l2_flush = do_clears & s3_l2_flush_enabled();
         if s3_l2_flush {
             list.prior_in_list_states(&read.copies, &read.textures, &read.aliased_clears, &mut read.prior_in_list);
-        } else {
+        } else if !read.prior_in_list.is_empty() {
             read.prior_in_list.clear();
         }
         if !read.textures.is_empty() {
             let _zst = larp_tracy::zone_fine!("barrier: stated_batch");
-            if ((read.twins.len() | read.forget.len()) == 0)
+            if ((!read.has_cold) || (read.twins.len() | read.forget.len()) == 0)
                 & (!do_zeros)
                 & (read.textures.len() == read.copies.len())
             {
@@ -5629,12 +5765,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
-        read.post_clear_barriers.clear();
-        if !read.copy_zero_there.is_empty() {
-            read.copy_zero_there.clear();
-            read.copy_zero_back.clear();
-            read.copy_zero_copies.clear();
-            read.copy_zero_picked.clear();
+        if read.has_cold {
+            read.post_clear_barriers.clear();
+            if !read.copy_zero_there.is_empty() {
+                read.copy_zero_there.clear();
+                read.copy_zero_back.clear();
+                read.copy_zero_copies.clear();
+                read.copy_zero_picked.clear();
+            }
         }
         if do_zeros {
             prepare_aliased_zeros(read, do_clears, do_copies, s3_l2_flush);
@@ -5642,10 +5780,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.widen_stated_entry_sync(&read.stated_entry_indices, &read.widened_sync);
             }
         }
-        // Narrow concrete single-purpose texture barriers BEFORE `tracker.process_textures`
-        // and `deep::refine_textures` while `read.tex_no_elide` indices strictly match `read.textures`.
+        // Narrow concrete single-purpose (and explicit-access `*GENERIC_READ`) texture barriers
+        // BEFORE `tracker.process_textures` and `deep::refine_textures` while `read.tex_no_elide`
+        // indices strictly match `read.textures`.
         if !read.textures.is_empty() && graph::on() {
-            graph::narrow_textures(&mut read.textures, &read.tex_no_elide, true, is_compute);
+            let allow_discard_after = !(read.any_tex_twin | read.any_tex_aliased_zero);
+            let allow_before_rt_dsv = !read.any_tex_aliased_zero && (!read.has_cold || read.twins.is_empty());
+            graph::narrow_textures_with(
+                &mut read.textures,
+                &read.tex_no_elide,
+                true,
+                allow_discard_after,
+                allow_before_rt_dsv,
+                is_compute,
+            );
         }
         if !is_compute
             && (bflags & BF_EXACT_BARRIER_SYNC) != 0
@@ -5681,10 +5829,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             });
         }
-        if !read.buffers.is_empty() {
+        if !read.buffers.is_empty() && (read.has_full || read.buffers.len() > 1) {
             read.coalesce_buffers();
         }
-        if (!is_compute) & (!do_zeros) & read.twins.is_empty() & (!read.textures.is_empty()) {
+        if (!is_compute) & (!do_zeros) & ((!read.has_cold) || read.twins.is_empty()) & (!read.textures.is_empty()) {
             if deep::on() {
                 deep::refine_textures(&mut read.textures, &read.tex_no_elide);
             }
@@ -5726,7 +5874,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             }
         }
-        if !read.buffer_copies.is_empty() {
+        if read.has_cold && !read.buffer_copies.is_empty() {
             list.hold_copies(&read.buffer_copies);
         }
         #[cfg(feature = "diagnostics")]
@@ -5747,13 +5895,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        if !read.forget.is_empty() {
+        if read.has_cold && !read.forget.is_empty() {
             for &at in &read.forget {
                 list.twin_forget(Some(&read.copies[at]));
             }
         }
         let has_side_effects =
-            do_zeros | ((read.twins.len() | read.twin_aliases.len() | read.twin_uavs.len()) != 0);
+            read.has_cold && (do_zeros | ((read.twins.len() | read.twin_aliases.len() | read.twin_uavs.len()) != 0));
         let pure_global = ((read.buffers.len() | read.textures.len()) == 0) & (!has_side_effects);
         if has_side_effects {
             apply_side_effects_before(list, read, is_compute);
@@ -5773,10 +5921,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, has_side_effects) {
                 if !has_side_effects && graph::on() {
-                    graph::optimize_batch_for(
+                    graph::optimize_batch_for_opts(
                         &mut read.kept,
                         &mut read.buffers,
                         &mut read.textures,
+                        false,
                         false,
                         is_compute,
                     );
@@ -5805,8 +5954,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.copies.clear();
         }
         read.clear_recent_tex();
-        if has_side_effects | ((read.buffer_copies.len() | read.forget.len()) != 0) {
-            read.clear_exit_cold();
+        if read.has_cold {
+            read.clear_cold();
         }
         read.orders_indirect
     })
@@ -9242,5 +9391,22 @@ mod device_copy_source_tests {
             side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_NONE, false, true),
             (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL)
         );
+        // Packed `CopyLut` stays at 1 KiB (16 B/entry * 64).
+        assert_eq!(std::mem::size_of::<super::CopyLut>(), 1024);
+        // `around_layout_sync_access` narrows concrete non-UAV layouts while keeping
+        // UNDEFINED, *COMMON, *GENERIC_READ, and *UNORDERED_ACCESS conservative.
+        assert_eq!(super::around_layout_sync_access(LAYOUT_UNDEFINED), (super::UNDEFINED_SYNC, ACCESS_NO_ACCESS));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_RENDER_TARGET), (super::SYNC_RENDER_TARGET, super::ACCESS_RENDER_TARGET));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_SHADER_RESOURCE), (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE));
+        assert_eq!(super::around_layout_sync_access(super::LAYOUT_COPY_SOURCE), (SYNC_COPY, super::ACCESS_COPY_SOURCE));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_COMMON), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_GENERIC_READ), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_DIRECT_GENERIC_READ), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_UNORDERED_ACCESS), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(super::around_layout_sync_access(LAYOUT_DIRECT_UNORDERED_ACCESS), (SYNC_ALL, ACCESS_COMMON));
+        // `Global::known` bitwise fast path accepts valid masks and `ACCESS_NO_ACCESS`, rejects unknown bits.
+        assert!(Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] }.known());
+        assert!(!Global { sync: [SYNC_ALL, 0x0800_0000], access: [ACCESS_COMMON, ACCESS_COMMON] }.known());
+        assert!(!Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, 0x0800_0000] }.known());
     }
 }
