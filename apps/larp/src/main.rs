@@ -174,6 +174,9 @@ enum Command {
         /// Skip precompilation if a matching stamp file already exists in the shader cache.
         #[arg(long)]
         if_needed: bool,
+        /// Check how many pipelines still need compiling without translating or compiling.
+        #[arg(long)]
+        check: bool,
         /// Print machine-readable progress lines (`progress <done>/<total> ...`).
         #[arg(long)]
         progress: bool,
@@ -406,6 +409,7 @@ fn main() -> Result<()> {
         Command::Precompile {
             used_only,
             if_needed,
+            check,
             progress,
             procs,
             threads,
@@ -432,6 +436,7 @@ fn main() -> Result<()> {
                 precompile::run(precompile::Options {
                     used_only,
                     if_needed,
+                    check,
                     progress,
                     procs,
                     threads,

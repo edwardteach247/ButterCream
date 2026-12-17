@@ -31,6 +31,7 @@ const DEFAULT_RECIPE_TIMEOUT_SECS: u64 = 180;
 pub(crate) struct Options {
     pub(crate) used_only: bool,
     pub(crate) if_needed: bool,
+    pub(crate) check: bool,
     pub(crate) progress: bool,
     pub(crate) procs: Option<usize>,
     pub(crate) threads: Option<usize>,
@@ -116,12 +117,19 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines_dir = crate::run::resolve_pipelines_dir(&cfg, &shaders_dir);
     let stamp = shaders_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
-    if opts.if_needed && stamp.is_file() {
+    if !opts.check && opts.if_needed && stamp.is_file() {
         if opts.progress {
-            println!("progress 1/1 up-to-date 0");
+            println!("progress 1/1 up-to-date 100");
+            let _ = std::io::stdout().flush();
         }
         println!("precompile: cache already warm for build {}", env!("BC_BUILD_ID"));
+        let _ = std::io::stdout().flush();
         return Ok(());
+    }
+
+    if !opts.check && opts.progress {
+        println!("progress 0/1 checking 0");
+        let _ = std::io::stdout().flush();
     }
 
     // Configure `pipelines` BEFORE `use_shader_cache` so `OnceLock` keeps `LARP_PIPELINE_CACHE_DIR`.
@@ -136,6 +144,13 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let hold = larp_hle::precompile::hold_scope(&scope).map_err(anyhow::Error::msg)?;
     let plan = larp_hle::precompile::plan(opts.used_only, opts.limit).map_err(anyhow::Error::msg)?;
     if plan.listed == 0 {
+        if opts.check {
+            println!(
+                "PRECOMPILE_CHECK listed=0 selected=0 cached=0 to_compile=0 unresolved=0 needs_rebuild=false"
+            );
+            let _ = std::io::stdout().flush();
+            return Ok(());
+        }
         bail!("no recorded pipeline catalog; launch the title once to collect its pipeline recipes");
     }
 
@@ -147,6 +162,16 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         .collect();
     let total = plan.records.len();
     let already = total.saturating_sub(todo_indices.len());
+    if opts.check {
+        let to_compile = todo_indices.len();
+        let needs_rebuild = to_compile > 0;
+        println!(
+            "PRECOMPILE_CHECK listed={} selected={} cached={} to_compile={} unresolved={} needs_rebuild={}",
+            plan.listed, total, already, to_compile, plan.unresolved, needs_rebuild
+        );
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
     println!(
         "precompile     {} listed, {} selected ({} cached, {} to compile, {} unresolved)",
         plan.listed,
@@ -155,26 +180,42 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         todo_indices.len(),
         plan.unresolved
     );
+    let _ = std::io::stdout().flush();
 
     let own_exe = std::env::current_exe().ok();
     if todo_indices.is_empty() {
+        if opts.progress {
+            println!("progress {total}/{total} merging 99");
+            let _ = std::io::stdout().flush();
+        }
         let merged = hold.merge().map_err(anyhow::Error::msg)?;
         verdict(&[], &[], merged.unmerged_shards)?;
         let _ = std::fs::write(&stamp, format!("{total}\n"));
         driver_blobs::record_outcome(&pipelines_dir, own_exe.as_deref(), opts.used_only, Ok(()));
         if opts.progress {
-            println!("progress {total}/{total} done 0");
+            println!("progress {total}/{total} done 100");
+            let _ = std::io::stdout().flush();
         }
         println!(
             "precompile: all {total} pipelines already cached ({:.1}s)",
             started.elapsed().as_secs_f64()
         );
+        let _ = std::io::stdout().flush();
         return Ok(());
     }
 
     let logical = std::thread::available_parallelism().map(usize::from).unwrap_or(4);
     let ram_gib = total_ram_gib();
     let t_threads = translate_threads(logical, ram_gib);
+    if opts.progress {
+        let pct = if total > 0 { (already * 100) / total } else { 0 };
+        println!("progress {already}/{total} translating {pct}");
+    }
+    println!(
+        "precompile     translating uncached shaders for {} pipeline(s) on {t_threads} threads...",
+        todo_indices.len()
+    );
+    let _ = std::io::stdout().flush();
     let tr = plan
         .translate(&todo_indices, t_threads)
         .map_err(anyhow::Error::msg)?;
@@ -186,6 +227,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         tr.failed,
         started.elapsed().as_secs_f64()
     );
+    let _ = std::io::stdout().flush();
 
     let (def_procs, def_threads) = default_split(logical, ram_gib);
     let procs = opts.procs.unwrap_or(def_procs).clamp(1, todo_indices.len().max(1));
@@ -213,6 +255,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         packed.len(),
         worker_threads
     );
+    let _ = std::io::stdout().flush();
 
     let exe = own_exe
         .as_deref()
@@ -223,17 +266,27 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let faulty_count = AtomicUsize::new(0);
     let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let abandoned: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-    let progress_lock: Mutex<()> = Mutex::new(());
+    let last_emit: Mutex<Instant> = Mutex::new(
+        Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    );
 
-    let emit_progress = |done: usize| {
+    let emit_progress = |done: usize, force: bool| {
         if !opts.progress {
             return;
         }
-        let _g = progress_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut prev = last_emit.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if !force && now.duration_since(*prev) < Duration::from_millis(200) {
+            return;
+        }
+        *prev = now;
         let pct = if total > 0 { (done * 100) / total } else { 100 };
         println!("progress {done}/{total} compiling {pct}");
+        let _ = std::io::stdout().flush();
     };
-    emit_progress(already);
+    emit_progress(already, true);
 
     std::thread::scope(|s| {
         for (bin, ordinals) in packed.iter().enumerate() {
@@ -317,8 +370,8 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                                                 made_count.fetch_add(1, Ordering::Relaxed);
                                             }
                                             let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
-                                            if opts.progress && (done % 16 == 0 || done == total) {
-                                                emit_progress(done);
+                                            if opts.progress {
+                                                emit_progress(done, done == total || done % 8 == 0);
                                             }
                                         }
                                         Some(Line::End) => saw_end = true,
@@ -405,6 +458,10 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         }
     });
 
+    if opts.progress {
+        println!("progress {total}/{total} merging 99");
+        let _ = std::io::stdout().flush();
+    }
     let merged = hold.merge().map_err(anyhow::Error::msg)?;
     let failures = failures.into_inner().unwrap_or_else(|e| e.into_inner());
     let abandoned = abandoned.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -421,13 +478,15 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let faulty = faulty_count.into_inner();
     let _ = std::fs::write(&stamp, format!("{total}\n"));
     if opts.progress {
-        println!("progress {total}/{total} done 0");
+        println!("progress {total}/{total} done 100");
+        let _ = std::io::stdout().flush();
     }
     println!(
         "precompile: {made} newly compiled, {already} cached, {faulty} faulty-skipped ({} markers merged) in {:.1}s",
         merged.entries,
         started.elapsed().as_secs_f64()
     );
+    let _ = std::io::stdout().flush();
     Ok(())
 }
 
