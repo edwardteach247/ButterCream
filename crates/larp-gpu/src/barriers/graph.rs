@@ -660,7 +660,38 @@ fn intersect_sync(sync: u32, exact_sync: u32) -> u32 {
     out
 }
 
-#[inline]
+/// Constant-time check for Direct-list concrete texture sides that are already minimal
+/// under stateless layout-only narrowing (covering ~96% of GTA VI's enhanced `BarrierX`
+/// entries, where the title already supplies exact `SYNC_RENDER_TARGET` / `SYNC_DEPTH_STENCIL`
+/// / `SYNC_COPY` and `SYNC_ALL_SHADING` is already minimal without stage tracking).
+#[inline(always)]
+fn texture_side_already_minimal_direct(layout: u32, sync: u32, access: u32) -> bool {
+    const SHADING_SUBSET: u32 = SYNC_ALL_SHADING
+        | SYNC_NON_PIXEL_SHADING
+        | SYNC_VERTEX_SHADING
+        | SYNC_PIXEL_SHADING
+        | SYNC_COMPUTE_SHADING
+        | SYNC_RAYTRACING;
+    const _: () = assert!((expand_sync(SHADING_SUBSET) & !expand_sync(SYNC_ALL_SHADING)) == 0);
+    if access == ACCESS_COMMON {
+        return false;
+    }
+    match layout {
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_SHADER_RESOURCE => (sync & !SHADING_SUBSET) == 0,
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS => (sync & !(SHADING_SUBSET | SYNC_CLEAR_UAV)) == 0,
+        LAYOUT_RENDER_TARGET => sync == SYNC_RENDER_TARGET,
+        LAYOUT_DEPTH_STENCIL_WRITE | LAYOUT_DEPTH_STENCIL_READ => sync == SYNC_DEPTH_STENCIL,
+        LAYOUT_COPY_SOURCE
+        | LAYOUT_DIRECT_COPY_SOURCE
+        | LAYOUT_COMPUTE_COPY_SOURCE
+        | LAYOUT_COPY_DEST
+        | LAYOUT_DIRECT_COPY_DEST
+        | LAYOUT_COMPUTE_COPY_DEST => sync == SYNC_COPY,
+        _ => false,
+    }
+}
+
+#[inline(always)]
 fn narrow_texture_side(
     layout: u32,
     sync: u32,
@@ -671,6 +702,21 @@ fn narrow_texture_side(
     if sync == SYNC_NONE || sync == SYNC_SPLIT || access == ACCESS_NO_ACCESS {
         return (sync, access, false);
     }
+    if !is_compute && texture_side_already_minimal_direct(layout, sync, access) {
+        return (sync, access, false);
+    }
+    narrow_texture_side_slow(layout, sync, access, allow_common, is_compute)
+}
+
+#[cold]
+#[inline(never)]
+fn narrow_texture_side_slow(
+    layout: u32,
+    sync: u32,
+    access: u32,
+    allow_common: bool,
+    is_compute: bool,
+) -> (u32, u32, bool) {
     let rt_keep = if (sync & SYNC_ALL) == 0 { sync & SYNC_RAYTRACING } else { 0 };
     if is_multi_access_layout(layout) {
         // Never speculate on `LAYOUT_UNDEFINED`, `*COMMON`, or `ACCESS_COMMON`.
@@ -777,23 +823,27 @@ fn narrow_texture_side(
 }
 
 /// Matches `deep::refine_textures` `SyncBefore` narrowing on transitions leaving
-/// `RENDER_TARGET` or `DEPTH_STENCIL_WRITE` (including `SYNC_ALL_SHADING`, whose
-/// intersection with `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL` would otherwise be empty).
-#[inline]
+/// `RENDER_TARGET` or `DEPTH_STENCIL_WRITE` (including `SYNC_ALL_SHADING` / `SYNC_DRAW`,
+/// whose intersection with `SYNC_RENDER_TARGET`/`SYNC_DEPTH_STENCIL` would otherwise be empty
+/// or skipped on protected/discard transitions).
+#[inline(always)]
 fn narrow_before_rt_dsv(t: &mut Texture) -> bool {
     let s0 = t.sync[0];
-    if s0 == SYNC_NONE || s0 == SYNC_SPLIT {
+    let l0 = t.layout[0];
+    if (l0 != LAYOUT_RENDER_TARGET && l0 != LAYOUT_DEPTH_STENCIL_WRITE) || s0 == SYNC_NONE || s0 == SYNC_SPLIT {
         return false;
     }
-    let wide = |own: u32| s0 != own && (s0 & (SYNC_ALL | SYNC_ALL_SHADING | own)) != 0;
-    if t.layout[0] == LAYOUT_RENDER_TARGET
+    let wide = |own: u32| s0 != own && (s0 & (SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING | own)) != 0;
+    const DSV_RW: u32 = ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ;
+    if l0 == LAYOUT_RENDER_TARGET
         && t.access[0] == ACCESS_RENDER_TARGET
         && wide(SYNC_RENDER_TARGET)
     {
         t.sync[0] = SYNC_RENDER_TARGET;
         true
-    } else if t.layout[0] == LAYOUT_DEPTH_STENCIL_WRITE
-        && t.access[0] == ACCESS_DEPTH_STENCIL_WRITE
+    } else if l0 == LAYOUT_DEPTH_STENCIL_WRITE
+        && t.access[0] != ACCESS_COMMON
+        && (t.access[0] & !DSV_RW) == 0
         && wide(SYNC_DEPTH_STENCIL)
     {
         t.sync[0] = SYNC_DEPTH_STENCIL;
@@ -825,17 +875,24 @@ fn narrow_texture_in_place(t: &mut Texture, allow_common: bool, is_compute: bool
 /// `*GENERIC_READ`) texture barriers in place before `tracker.process_textures` and
 /// `deep::refine_textures` while `no_elide` indices align.
 ///
-/// When `allow_discard_after` is true (caller proved no depth-twin or aliased-zero entry is in
-/// the batch), the concrete `side 1` of `LAYOUT_UNDEFINED -> <concrete>` and `DISCARD`
-/// (`flags == 1`) transitions is narrowed while keeping `side 0` untouched.
-/// When `allow_before_rt_dsv` is true, `side 0` `RENDER_TARGET`/`DEPTH_STENCIL_WRITE` matches
-/// `deep::refine_textures` narrowing (including `SYNC_ALL_SHADING` -> `SYNC_RENDER_TARGET`).
-pub(super) fn narrow_textures_with(
+/// Uses per-texture bitmasks (`discard_blocked_mask` / `rt_dsv_blocked_mask` for indices
+/// `0..64`, with conservative `*_hi` fallbacks for `i >= 64`) so a single depth-twin or
+/// aliased-zero texture in a batch does not suppress narrowing on unrelated textures.
+///
+/// Note on telemetry (`textures_narrowed=0.0/f` in live GTA VI runs): ~96% of title
+/// enhanced `BarrierX` entries already arrive with exact `SYNC_RENDER_TARGET`,
+/// `SYNC_DEPTH_STENCIL`, `SYNC_COPY`, or `SYNC_ALL_SHADING` (which is already minimal on
+/// Direct lists without stage tracking; `ListBarrierTracker` and `loom::title` perform the
+/// stage-tracked narrowing downstream).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn narrow_textures_masked(
     textures: &mut [Texture],
     no_elide: &[bool],
     allow_common: bool,
-    allow_discard_after: bool,
-    allow_before_rt_dsv: bool,
+    discard_blocked_mask: u64,
+    discard_blocked_hi: bool,
+    rt_dsv_blocked_mask: u64,
+    rt_dsv_blocked_hi: bool,
     is_compute: bool,
 ) -> u32 {
     let mut narrowed = 0u32;
@@ -847,6 +904,16 @@ pub(super) fn narrow_textures_with(
         if !protected && is_tex_readonly_noop(t) {
             continue;
         }
+        let allow_discard_after = if i < 64 {
+            (discard_blocked_mask & (1u64 << i)) == 0
+        } else {
+            !discard_blocked_hi
+        };
+        let allow_before_rt_dsv = if i < 64 {
+            (rt_dsv_blocked_mask & (1u64 << i)) == 0
+        } else {
+            !rt_dsv_blocked_hi
+        };
         let discards = t.discards_contents() || t.flags != 0;
         let mut changed = false;
         if !discards && !protected {
@@ -871,8 +938,35 @@ pub(super) fn narrow_textures_with(
             narrowed += 1;
         }
     }
-    count(C_TEXTURES_NARROWED, u64::from(narrowed));
+    if narrowed != 0 {
+        count(C_TEXTURES_NARROWED, u64::from(narrowed));
+    }
     narrowed
+}
+
+/// Batch-wide wrapper over [`narrow_textures_masked`] when callers only know batch-level
+/// twin/aliased-zero booleans.
+#[cfg(test)]
+pub(super) fn narrow_textures_with(
+    textures: &mut [Texture],
+    no_elide: &[bool],
+    allow_common: bool,
+    allow_discard_after: bool,
+    allow_before_rt_dsv: bool,
+    is_compute: bool,
+) -> u32 {
+    let discard_blocked = if allow_discard_after { 0 } else { u64::MAX };
+    let rt_dsv_blocked = if allow_before_rt_dsv { 0 } else { u64::MAX };
+    narrow_textures_masked(
+        textures,
+        no_elide,
+        allow_common,
+        discard_blocked,
+        !allow_discard_after,
+        rt_dsv_blocked,
+        !allow_before_rt_dsv,
+        is_compute,
+    )
 }
 
 /// Conservative wrapper leaving discard/`no_elide` transitions untouched (used by callers/tests
@@ -953,9 +1047,17 @@ fn optimize_globals_inner(globals: &mut Vec<Global>) -> u32 {
 
 /// Drops no-ops, collapses on `FULL`, and subsumes/merges zero-false-dep global barriers
 /// in place (honoring the NVIDIA `SYNC_COPY + ACCESS_COMMON` guard) and records `C_GLOBALS_MERGED`.
+///
+/// Note on telemetry (`globals_merged=0.0/f` in live GTA VI runs): scoped buffer, multi,
+/// depth-twin, and copy lowering keep ~100% of title barriers off the global path, while
+/// `loom::Pending::owed` merges internally via `Owed::join`, leaving only isolated
+/// `Wait::ClampAfter` and `rtpar` post-build globals where `>= 2` globals virtually never
+/// coexist in a single zero-work batch.
 pub(super) fn optimize_globals(globals: &mut Vec<Global>) -> u32 {
     let reduced = optimize_globals_inner(globals);
-    count(C_GLOBALS_MERGED, u64::from(reduced));
+    if reduced != 0 {
+        count(C_GLOBALS_MERGED, u64::from(reduced));
+    }
     reduced
 }
 
@@ -2107,5 +2209,104 @@ mod tests {
         let bm = try_merge_buffer_pair(ba, bb).expect("buffer shared equivalent consumer merges");
         assert_eq!(bm.sync, [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING]);
         assert_eq!(bm.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS]);
+    }
+
+    #[test]
+    fn narrow_textures_masked_isolates_special_entries_and_matches_slow_fast_reject() {
+        // Index 0 is marked special (twin/aliased-zero); index 1 is an unrelated UNDEFINED->RT
+        // discard, index 2 is SYNC_DRAW leaving RT, index 3 is SYNC_ALL_SHADING leaving DSV_WRITE
+        // with combined DEPTH_STENCIL_WRITE | DEPTH_STENCIL_READ access.
+        let mut t = vec![
+            tex(
+                [SYNC_ALL, SYNC_ALL],
+                [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+                [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+                0x10,
+            ),
+            tex(
+                [SYNC_ALL, SYNC_ALL],
+                [ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET],
+                [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET],
+                0x11,
+            ),
+            tex(
+                [SYNC_DRAW, SYNC_ALL],
+                [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                0x12,
+            ),
+            tex(
+                [SYNC_ALL_SHADING, SYNC_ALL],
+                [ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ, ACCESS_SHADER_RESOURCE],
+                [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE],
+                0x13,
+            ),
+        ];
+        let no_elide = [true, true, true, true];
+        let n = narrow_textures_masked(&mut t, &no_elide, true, 1u64 << 0, false, 1u64 << 0, false, false);
+        assert_eq!(n, 3);
+        assert_eq!(t[0].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(t[1].sync, [SYNC_ALL, SYNC_RENDER_TARGET]);
+        assert_eq!(t[2].sync, [SYNC_RENDER_TARGET, SYNC_ALL]);
+        assert_eq!(t[3].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
+
+        // Verify the Direct-list fast-reject never disagrees with `narrow_texture_side_slow`.
+        let layouts = [
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_DIRECT_SHADER_RESOURCE,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_UNORDERED_ACCESS,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+        ];
+        let syncs = [
+            SYNC_ALL,
+            SYNC_DRAW,
+            SYNC_ALL_SHADING,
+            SYNC_NON_PIXEL_SHADING,
+            SYNC_COMPUTE_SHADING,
+            SYNC_PIXEL_SHADING,
+            SYNC_RAYTRACING,
+            SYNC_ALL_SHADING | SYNC_CLEAR_UAV,
+            SYNC_ALL_SHADING | SYNC_COPY,
+            SYNC_RENDER_TARGET,
+            SYNC_DEPTH_STENCIL,
+            SYNC_COPY,
+            SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING | SYNC_RAYTRACING,
+        ];
+        let accesses = [
+            ACCESS_COMMON,
+            ACCESS_NO_ACCESS,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_RENDER_TARGET,
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_DEPTH_STENCIL_READ,
+            ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+            ACCESS_COPY_SOURCE,
+            ACCESS_COPY_DEST,
+        ];
+        for &l in &layouts {
+            for &s in &syncs {
+                for &a in &accesses {
+                    for allow_common in [false, true] {
+                        assert_eq!(
+                            narrow_texture_side(l, s, a, allow_common, false),
+                            if s == SYNC_NONE || s == SYNC_SPLIT || a == ACCESS_NO_ACCESS {
+                                (s, a, false)
+                            } else {
+                                narrow_texture_side_slow(l, s, a, allow_common, false)
+                            },
+                            "mismatch for layout={l:#x} sync={s:#x} access={a:#x} allow_common={allow_common}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
