@@ -976,6 +976,24 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     buffer_in(crate::heaps::Kind::CardTransient, size, state, what)
 }
 
+/// Returns `(use_enhanced_create, resource_flags)` for an RT device-local buffer (`V4-A14`).
+/// Under enhanced barriers, acceleration-structure buffers created via `ID3D12Device10`
+/// (`CreatePlacedResource2` / `CreateCommittedResource3` with `D3D12_BARRIER_LAYOUT_UNDEFINED`)
+/// carry `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`
+/// so enhanced `ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_*` barriers and RTAS build/copy ops
+/// satisfy D3D12 debug layer validation (`id=1332`).
+#[inline]
+fn rtas_buffer_flags(state: D3D12_RESOURCE_STATES, enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
+    if enhanced && state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+        (
+            true,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+        )
+    } else {
+        (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+}
+
 #[track_caller]
 fn buffer_in(
     kind: crate::heaps::Kind,
@@ -984,6 +1002,56 @@ fn buffer_in(
     what: &'static str,
 ) -> Option<ID3D12Resource> {
     let host = host()?;
+    let width = size.max(256).next_multiple_of(256);
+    let (use_enhanced_rtas, rtas_flags) = rtas_buffer_flags(state, enhanced_barriers());
+    if use_enhanced_rtas {
+        if let Some(made) = crate::heaps::buffer_enhanced(
+            &host.device,
+            kind,
+            crate::hostmem::Pool::RayTracing,
+            width,
+            rtas_flags,
+        ) {
+            crate::host::note_buffer(what, &made, size);
+            return Some(made);
+        }
+        if let Ok(device10) = host.device.cast::<ID3D12Device10>() {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc1 = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: rtas_flags,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain enhanced-barrier RTAS buffer creation; fails closed to legacy below.
+            let r = unsafe {
+                device10.CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc1,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut made,
+                )
+            };
+            if r.is_ok()
+                && let Some(b) = made
+            {
+                crate::made::at(what, size);
+                crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, &b);
+                crate::host::note_buffer(what, &b, size);
+                return Some(b);
+            }
+        }
+    }
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
     // instance arrays are written before the build reads them.
@@ -991,7 +1059,7 @@ fn buffer_in(
         &host.device,
         kind,
         crate::hostmem::Pool::RayTracing,
-        size.max(256).next_multiple_of(256),
+        width,
         state,
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     ) {
@@ -1002,7 +1070,7 @@ fn buffer_in(
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(256).next_multiple_of(256),
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -5193,14 +5261,25 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         }
         if let Some(mut job) = job_from_header(e.dest, e.hdr, Some(&mut shadow_cache), false) {
             job.flags &= !0x20;
+            let mut added_compact = false;
             if !job.top && job.flags & 0x1 == 0 {
                 promote_opaque_from_leaves(&mut job, e.source, cpu as u64, e.i);
-                if slim::compact_at_build(compact_rehydrates, job.top, job.flags) {
+                if (job.flags & ALLOW_COMPACTION == 0)
+                    && slim::compact_at_build(compact_rehydrates, job.top, job.flags)
+                {
                     job.flags |= ALLOW_COMPACTION;
+                    added_compact = true;
                 }
             }
             job.rehydrate_fp = fp;
             size_job(ready, &mut job);
+            // Tiny BLASes below `REHYDRATE_COMPACT_MIN_BYTES` skip `STAGING_SLABS` in
+            // `needs_rehydrate_staging`; strip our synthetic `ALLOW_COMPACTION` flag so
+            // `takes_size` does not emit an unread 8-byte `PostBuild` qword for them.
+            if added_compact && job.info.ResultDataMaxSizeInBytes < slim::REHYDRATE_COMPACT_MIN_BYTES {
+                job.flags &= !ALLOW_COMPACTION;
+                size_job(ready, &mut job);
+            }
             let result_bytes = job.info.ResultDataMaxSizeInBytes;
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, descs as u64 + e.i * 48, cpu as u64, e.i);
@@ -13058,5 +13137,43 @@ mod live_parts_tests {
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared]), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[cleared, cleared]), None, true).is_none());
         assert!(job_from_header(dest, mk_hdr(0x21, &[sibling, invalid]), None, true).is_none());
+    }
+
+    #[test]
+    fn rtas_buffer_flags_and_rehydrate_compact_min_bytes() {
+        use super::{ALLOW_COMPACTION, Job, needs_rehydrate_staging, rtas_buffer_flags, slim};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        };
+        assert_eq!(
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true),
+            (
+                true,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+        );
+        assert_eq!(
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            rtas_buffer_flags(D3D12_RESOURCE_STATE_COMMON, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+
+        let mut job = Job { flags: ALLOW_COMPACTION, ..Default::default() };
+        job.info.ResultDataMaxSizeInBytes = slim::REHYDRATE_COMPACT_MIN_BYTES - 1;
+        assert!(!needs_rehydrate_staging(true, true, &job));
+        job.info.ResultDataMaxSizeInBytes = slim::REHYDRATE_COMPACT_MIN_BYTES;
+        assert!(needs_rehydrate_staging(true, true, &job));
+        assert!(!needs_rehydrate_staging(false, true, &job));
+        assert!(!needs_rehydrate_staging(true, false, &job));
+        assert_eq!(slim::REHYDRATE_COMPACT_MIN_BYTES, 16 << 10);
     }
 }

@@ -115,8 +115,11 @@ pub(super) fn compact_active() -> bool {
     slim().compact || rehydrate_compact_enabled()
 }
 
-/// Minimum uncompacted size for two-pool staging compaction (`4 KiB`, `17-revive 8e77947`).
-pub(super) const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
+/// Minimum uncompacted size for two-pool staging compaction (`16 KiB`, raised from
+/// `4 KiB` in `V4-A14`): sub-16 KiB BLASes save `< 10 KiB` each while consuming a
+/// per-epoch `CopyRaytracingAccelerationStructure` slot and delaying larger BLASes
+/// (avg `191 KiB` in `3.6.0-after`) queued in `WAITING`.
+pub(super) const REHYDRATE_COMPACT_MIN_BYTES: u64 = 16 << 10;
 
 /// Per-submission compaction throttling (`17-revive 8e77947`): caps amortized
 /// rehydrated BLAS compaction copies at `<= 4 BLASes` and `<= 16 MiB` per
