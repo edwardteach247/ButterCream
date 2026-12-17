@@ -43,10 +43,12 @@ use crate::resource::HostTexture;
 
 /// Backing span `(space, start, end)` for parallel clear batching, or `None`
 /// when unknown (conservatively treated as overlapping every other span).
+#[allow(dead_code)]
 pub(crate) type Span = Option<(u64, u64, u64)>;
 
 /// Namespace bit separating dedicated committed `ID3D12Resource` pointers from
 /// shared `poolheap` `ID3D12Heap` pointers (user-mode Win64 pointers leave bit 63 clear).
+#[allow(dead_code)]
 const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
 
 /// Span for a dedicated committed texture (never aliased with another resource):
@@ -54,6 +56,7 @@ const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
 /// subresource ranges on the same resource get exact `[first, end)` subresource
 /// indices, while non-contiguous multi-slice partial mip ranges conservatively
 /// span `[0, total_subresources)`.
+#[allow(dead_code)]
 pub(crate) fn committed_span(res_raw: u64, total_mips: u32, total_slices: u32, sub: [u32; 6]) -> Span {
     if res_raw == 0 {
         return None;
@@ -72,16 +75,20 @@ pub(crate) fn committed_span(res_raw: u64, total_mips: u32, total_slices: u32, s
 }
 
 /// Span for a `poolheap`-placed texture. Textures on different `ID3D12Heap`s
-/// are guaranteed disjoint and batch in parallel. Because `poolheap` can map
-/// distinct guest VAs onto the same physical page (`by_page`) and does not yet
-/// expose per-resource `(heap, offset, size)` outside `poolheap.rs`, two placed
-/// textures sharing one `ID3D12Heap` conservatively overlap `[0, u64::MAX)`.
+/// are guaranteed disjoint, whereas two placed textures sharing one
+/// `ID3D12Heap` conservatively overlap `[0, u64::MAX)` because `poolheap.rs`
+/// does not yet expose exact per-resource `(heap, offset, size)` ranges.
+/// Retained (not wired into `apply_side_effects_after`) until `poolheap`
+/// exposes exact placement spans, because slab-wide `[0, u64::MAX)` falsely
+/// collides disjoint textures in the same 128 MiB slab.
+#[allow(dead_code)]
 pub(crate) fn pooled_span(heap_raw: Option<usize>) -> Span {
     heap_raw.filter(|&h| h != 0).map(|h| ((h as u64) & !COMMITTED_SPACE_BIT, 0, u64::MAX))
 }
 
 /// Computes the backing `(heap/resource, start, end)` span of `host_tex` for
 /// subresource range `sub`.
+#[allow(dead_code)]
 pub(crate) fn resource_span(host_tex: &HostTexture, sub: [u32; 6]) -> Span {
     if !host_tex.aliased() {
         let (_, _, _, _, mips, slices) = host_tex.desc_meta();
@@ -94,6 +101,7 @@ pub(crate) fn resource_span(host_tex: &HostTexture, sub: [u32; 6]) -> Span {
 /// Whether two spans may share backing bytes: unknown spans (`None`) always may;
 /// known spans meet iff they share `space` and their half-open ranges overlap.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn meet(a: Span, b: Span) -> bool {
     match (a, b) {
         (Some((sa, a0, a1)), Some((sb, b0, b1))) => sa == sb && a0 < b1 && b0 < a1,
@@ -104,6 +112,7 @@ pub(crate) fn meet(a: Span, b: Span) -> bool {
 /// Splits `0..n` into order-preserving contiguous runs whose members do not
 /// `meet` each other: a member opens a new run when it meets any earlier member
 /// of the current run. Reuses `out`'s allocation.
+#[allow(dead_code)]
 pub(crate) fn runs_apart_into(n: usize, meets: impl Fn(usize, usize) -> bool, out: &mut Vec<Range<usize>>) {
     out.clear();
     let mut start = 0;
@@ -738,6 +747,7 @@ pub(crate) fn classify_and_record(
 
 /// Notes one parallel clear/copy batch split (only records when [`active`]).
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn note_batch(items: usize, runs: usize) {
     if active() {
         CNT_BATCH_ITEMS.fetch_add(items as u64, Ordering::Relaxed);
