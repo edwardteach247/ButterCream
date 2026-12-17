@@ -49,10 +49,69 @@ static OFFLINE_PRECOMPILE: AtomicBool = AtomicBool::new(false);
 /// `NORMAL` priority until the user presses Play.
 static WORLD_ENTERED: AtomicBool = AtomicBool::new(false);
 
+const CURRENT_PIPELINE_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct CurrentPipelineName {
+    buf: [u8; CURRENT_PIPELINE_CAP],
+    len: u8,
+}
+
+impl CurrentPipelineName {
+    const EMPTY: Self = Self { buf: [0; CURRENT_PIPELINE_CAP], len: 0 };
+
+    fn from_str(name: &str) -> Self {
+        let bytes = name.as_bytes();
+        let mut n = bytes.len().min(CURRENT_PIPELINE_CAP);
+        while n > 0 && !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        let mut buf = [0; CURRENT_PIPELINE_CAP];
+        buf[..n].copy_from_slice(&bytes[..n]);
+        Self { buf, len: n as u8 }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        let n = usize::from(self.len);
+        (n > 0).then(|| std::str::from_utf8(&self.buf[..n]).ok()).flatten()
+    }
+}
+
 thread_local! {
     /// The host refused a pipeline on this thread for want of memory
     /// ([`note_graphics_error`]) since [`Pending::make`] last cleared it.
     static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Key/name of the pipeline currently being translated or built on this thread.
+    static CURRENT_PIPELINE_NAME: std::cell::Cell<CurrentPipelineName> =
+        const { std::cell::Cell::new(CurrentPipelineName::EMPTY) };
+}
+
+struct CurrentPipelineGuard(CurrentPipelineName);
+
+impl CurrentPipelineGuard {
+    fn enter(name: &str) -> Self {
+        let next = CurrentPipelineName::from_str(name);
+        let prev = CURRENT_PIPELINE_NAME
+            .try_with(|slot| slot.replace(next))
+            .unwrap_or(CurrentPipelineName::EMPTY);
+        Self(prev)
+    }
+}
+
+impl Drop for CurrentPipelineGuard {
+    fn drop(&mut self) {
+        let _ = CURRENT_PIPELINE_NAME.try_with(|slot| slot.set(self.0));
+    }
+}
+
+/// Returns the key/name of the pipeline currently being translated or built on
+/// this thread (for panic/crash-stack attribution), or `None` when idle.
+#[allow(dead_code)] // Re-export via `pipeline.rs` (`pub use make::making_on_this_thread;`) for cross-crate callers.
+pub fn making_on_this_thread() -> Option<String> {
+    CURRENT_PIPELINE_NAME
+        .try_with(|slot| slot.get().as_str().map(str::to_owned))
+        .ok()
+        .flatten()
 }
 
 /// Whether the host refused for want of memory: the system's commit
@@ -816,6 +875,7 @@ impl Pending {
             self.completion.notify();
             return;
         }
+        let _making = CurrentPipelineGuard::enter(self.key.as_str());
         let cached_on_disk = has_blob(self);
         let host = || {
             // Pre-translate shaders BEFORE entering `drivercomp::admit` so no thread
@@ -1378,52 +1438,6 @@ fn ready_slow(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
-}
-
-/// `LARP_QUAD_PREWARM=1|mesh` (default OFF, `20-tequila 856a875`): queues
-/// quad-mask screen-door fade variants in the background before the first fade
-/// draw needs them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuadPrewarmMode {
-    Off,
-    Masked,
-    Mesh,
-}
-
-fn parse_quad_prewarm(raw: Option<&str>) -> QuadPrewarmMode {
-    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarmMode::Masked,
-        Some("mesh") => QuadPrewarmMode::Mesh,
-        _ => QuadPrewarmMode::Off,
-    }
-}
-
-#[allow(dead_code)]
-pub(crate) fn quad_prewarm_mode() -> QuadPrewarmMode {
-    static MODE: OnceLock<QuadPrewarmMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
-        if mode != QuadPrewarmMode::Off {
-            tracing::info!(?mode, "pipelines: background quad-mask variant prewarm active (LARP_QUAD_PREWARM)");
-        }
-        mode
-    })
-}
-
-/// Queues quad-mask variant `q` in the background without waiting (`LARP_QUAD_PREWARM`).
-/// Returns `true` if `q` was newly queued.
-#[allow(dead_code)]
-pub(crate) fn prewarm_quad(q: &Arc<Pending>) -> bool {
-    if q.base.is_none()
-        || q.made.get().is_some()
-        || q.warmed.load(Ordering::Relaxed)
-        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-    {
-        return false;
-    }
-    q.keep_resident.store(true, Ordering::Relaxed);
-    queue(q, false);
-    true
 }
 
 /// Opt-in `CLANCY_MESH_WARM=1` (STRICTLY default OFF!): records a newly built
@@ -6359,12 +6373,7 @@ mod tests {
         assert!(!mesh_warm_wanted(true, true, false, false));
         assert!(!on_worker());
 
-        // LARP_QUAD_PREWARM defaults OFF; accepts 1/masked and mesh.
-        assert_eq!(parse_quad_prewarm(None), QuadPrewarmMode::Off);
-        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarmMode::Off);
-        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarmMode::Masked);
-        assert_eq!(parse_quad_prewarm(Some("masked")), QuadPrewarmMode::Masked);
-        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarmMode::Mesh);
+        // `LARP_QUAD_PREWARM` parsing lives in `pipeline.rs` (`quad_prewarm_parses_modes`).
 
         // Bounded in-world waits: startup & cull unbounded, graphics 4s, compute/lasting 10s.
         assert_eq!(worker_wait_limit_for(true, false, false), None);
@@ -6471,5 +6480,37 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(1, true).unwrap().0, &other));
         queue.done(0);
         assert!(Arc::ptr_eq(&queue.pop(0, true).unwrap().0, &b));
+    }
+
+    #[test]
+    fn making_on_this_thread_tracks_nested_unwound_and_truncated_names() {
+        assert_eq!(making_on_this_thread(), None);
+        let outer_key = "0123456789abcdef0123456789abcdef";
+        {
+            let _outer = CurrentPipelineGuard::enter(outer_key);
+            assert_eq!(making_on_this_thread().as_deref(), Some(outer_key));
+            assert_eq!(std::thread::spawn(making_on_this_thread).join().unwrap(), None);
+            {
+                let _inner = CurrentPipelineGuard::enter("inner-pso");
+                assert_eq!(making_on_this_thread().as_deref(), Some("inner-pso"));
+            }
+            assert_eq!(making_on_this_thread().as_deref(), Some(outer_key));
+            let _ = std::panic::catch_unwind(|| {
+                let _panic_guard = CurrentPipelineGuard::enter("panicking-pso");
+                assert_eq!(making_on_this_thread().as_deref(), Some("panicking-pso"));
+                panic!("boom");
+            });
+            assert_eq!(making_on_this_thread().as_deref(), Some(outer_key));
+        }
+        assert_eq!(making_on_this_thread(), None);
+
+        let long = format!("{}éé", "a".repeat(CURRENT_PIPELINE_CAP - 1));
+        {
+            let _g = CurrentPipelineGuard::enter(&long);
+            let got = making_on_this_thread().unwrap();
+            assert_eq!(got.len(), CURRENT_PIPELINE_CAP - 1);
+            assert!(got.bytes().all(|b| b == b'a'));
+        }
+        assert_eq!(making_on_this_thread(), None);
     }
 }

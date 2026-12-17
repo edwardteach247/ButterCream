@@ -131,6 +131,15 @@ fn parse_blob_key(name: &str) -> Option<[u8; 16]> {
     parse_hex_pair(&name[..2], &name[2..])
 }
 
+fn format_blob_key(key: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(32);
+    for b in key {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 struct Store {
     entries: Option<PathBuf>,
     /// Optional append-only memory-mapped packed blob vault (`blobs.pack` +
@@ -567,6 +576,42 @@ impl LibShardVault {
     #[inline]
     fn is_empty(&self) -> bool {
         self.sealed.read().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn sealed_count(&self) -> usize {
+        self.sealed.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Ensures sealed shard `shard_idx` is mapped and registered with D3D12 via
+    /// `ID3D12Device1::CreatePipelineLibrary` (re-opening lazily if evicted).
+    fn ensure_sealed_loaded(&self, shard_idx: usize) -> bool {
+        let slot = {
+            let sealed = self.sealed.read().unwrap_or_else(|e| e.into_inner());
+            let Some(slot) = sealed.get(shard_idx) else { return false };
+            Arc::clone(slot)
+        };
+        let frame = crate::frame::current();
+        if slot.loaded.read().unwrap_or_else(|e| e.into_inner()).is_some() {
+            slot.last_used_frame.store(frame, Relaxed);
+            return true;
+        }
+        let mut w = slot.loaded.write().unwrap_or_else(|e| e.into_inner());
+        if w.is_some() {
+            slot.last_used_frame.store(frame, Relaxed);
+            return true;
+        }
+        let Some(host) = crate::host::host() else { return false };
+        use windows::core::Interface;
+        let Ok(device1) = host.device.cast::<ID3D12Device1>() else { return false };
+        let Ok(mapping) = PackMapping::open(&slot.path, slot.len) else { return false };
+        let slice = mapping.as_slice();
+        // SAFETY: `lib` drops strictly before `_mapping` inside `SealedLibShard`.
+        let Ok(lib) = (unsafe { device1.CreatePipelineLibrary::<ID3D12PipelineLibrary1>(slice) }) else {
+            return false;
+        };
+        slot.last_used_frame.store(frame, Relaxed);
+        *w = Some(Arc::new(SealedLibShard { lib, _mapping: mapping }));
+        true
     }
 
     fn lookup_shard(&self, key: &[u8; 16]) -> Option<Arc<SealedLibShard>> {
@@ -1018,6 +1063,39 @@ impl PackVault {
         self.index.is_empty()
     }
 
+    fn sorted_keys(&self) -> Vec<[u8; 16]> {
+        let mut keys: Vec<[u8; 16]> = self.index.snapshot().into_iter().map(|(k, _)| k).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Touches the blob's backing pages inside the initial mmap prefix without
+    /// allocating or incrementing runtime `COUNTS.read`.
+    fn touch_key(&self, key: &[u8; 16]) -> bool {
+        let Some(entry) = self.index.get(key) else {
+            return false;
+        };
+        let (Ok(offset), Ok(len)) = (usize::try_from(entry.offset), usize::try_from(entry.len)) else {
+            return false;
+        };
+        if len == 0 {
+            return false;
+        }
+        if let Some(map) = &self.mapped
+            && offset.checked_add(len).is_some_and(|end| end <= map.len)
+        {
+            let slice = &map.as_slice()[offset..offset + len];
+            let mut acc = slice[slice.len() - 1];
+            let mut i = 0usize;
+            while i < slice.len() {
+                acc ^= slice[i];
+                i += 4096;
+            }
+            std::hint::black_box(acc);
+        }
+        true
+    }
+
     fn read(&self, key: &[u8; 16]) -> Found {
         let Some(entry) = self.index.get(key) else {
             return Found::Absent;
@@ -1344,6 +1422,9 @@ pub(crate) fn prewarm_disk_index() {
         let _ = std::thread::Builder::new().name("larp-blob-index".into()).spawn(|| {
             if let Some(s) = store() {
                 s.warm_disk_index();
+            }
+            if cfg!(not(test)) {
+                let _ = maybe_spawn_warm_driver_blobs();
             }
         });
     });
@@ -2894,6 +2975,7 @@ pub(crate) fn evict_sealed_shards(idle_frames: u64) {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    WARM_DRIVER_BLOBS_STOP.store(true, Release);
     if let Some(vault) = store().and_then(|s| s.lib_vault.get()).and_then(|v| v.as_ref()) {
         vault.flush_active(1);
         let hits = vault.lib_hits.load(Relaxed);
@@ -3152,18 +3234,67 @@ fn acquire_igc_gate() -> IgcGateGuard {
     IgcGateGuard { gated: true, background: true }
 }
 
+/// Default wall-clock budget for one resumable `LARP_WARM_DRIVER_BLOBS` pass.
+pub const WARM_DRIVER_BLOBS_BUDGET: Duration = Duration::from_secs(120);
+const WARM_DRIVER_BLOBS_MARK_FILE: &str = "warm-driver-blobs.txt";
+const WARM_DRIVER_BLOBS_CURSOR_FILE: &str = "warm-driver-blobs.cursor";
+const WARM_DRIVER_BLOBS_INTERRUPT: &str = "0xc000013a";
+const WARM_DRIVER_BLOBS_CHECKPOINT_STRIDE: usize = 64;
+
+static WARM_DRIVER_BLOBS_STOP: AtomicBool = AtomicBool::new(false);
+static WARM_DRIVER_BLOBS_RUNNING: AtomicBool = AtomicBool::new(false);
+static WARM_DRIVER_BLOBS_SPAWNED: AtomicBool = AtomicBool::new(false);
+static WARM_DRIVER_BLOBS_EXE: OnceLock<PathBuf> = OnceLock::new();
+
 /// `LARP_WARM_DRIVER_BLOBS` (`26-mandy 532e68d6c..073940bd8`): hands kept PSO
 /// blobs to the driver once per `(exe_identity, blobs_folder)` mark so a new
 /// executable never hits a cold NVIDIA driver cache on cached blobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum WarmDriverBlobsMode {
     Off,
     Early,
     All,
 }
 
-#[allow(dead_code)]
+/// Outcome of a bounded `LARP_WARM_DRIVER_BLOBS` pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarmDriverBlobsStatus {
+    Off,
+    AlreadyDone,
+    GaveUp,
+    Unavailable,
+    Completed,
+    BudgetReached,
+    Interrupted,
+}
+
+/// Summary of one bounded, resumable driver-blob warm pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmDriverBlobsReport {
+    pub mode: WarmDriverBlobsMode,
+    pub status: WarmDriverBlobsStatus,
+    pub mark: Option<String>,
+    pub total: usize,
+    pub warmed: usize,
+    pub skipped: usize,
+    pub resumed_from: usize,
+    pub cursor: usize,
+    pub elapsed: Duration,
+}
+
+impl WarmDriverBlobsReport {
+    fn empty(mode: WarmDriverBlobsMode, status: WarmDriverBlobsStatus, mark: Option<String>, elapsed: Duration) -> Self {
+        Self { mode, status, mark, total: 0, warmed: 0, skipped: 0, resumed_from: 0, cursor: 0, elapsed }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WarmDriverBlobsDue {
+    Due,
+    Done(&'static str),
+    GaveUp,
+}
+
 pub fn parse_warm_driver_blobs_mode(raw: Option<&str>) -> WarmDriverBlobsMode {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => WarmDriverBlobsMode::Off,
@@ -3172,7 +3303,6 @@ pub fn parse_warm_driver_blobs_mode(raw: Option<&str>) -> WarmDriverBlobsMode {
     }
 }
 
-#[allow(dead_code)]
 pub fn warm_driver_blobs_mode() -> WarmDriverBlobsMode {
     static MODE: OnceLock<WarmDriverBlobsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -3187,7 +3317,6 @@ pub fn warm_driver_blobs_mode() -> WarmDriverBlobsMode {
 
 /// Computes the deterministic per-(exe, blobs_dir) mark written to
 /// `warm-driver-blobs.txt` (`26-mandy 532e68d6c`).
-#[allow(dead_code)]
 pub fn warm_driver_blobs_mark(exe_path: &Path, exe_len: u64, exe_mtime_secs: u64, blobs_folder: &str) -> String {
     let mut h = blake3::Hasher::new();
     h.update(exe_path.to_string_lossy().as_bytes());
@@ -3196,6 +3325,396 @@ pub fn warm_driver_blobs_mark(exe_path: &Path, exe_len: u64, exe_mtime_secs: u64
     h.update(&exe_mtime_secs.to_le_bytes());
     h.update(blobs_folder.as_bytes());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+fn warm_scope_tag(mode: WarmDriverBlobsMode) -> Option<&'static str> {
+    match mode {
+        WarmDriverBlobsMode::Off => None,
+        WarmDriverBlobsMode::Early => Some("early"),
+        WarmDriverBlobsMode::All => Some("all"),
+    }
+}
+
+/// Matches `apps/larp/src/precompile.rs::driver_blobs::due`.
+fn warm_driver_blobs_due(text: &str, mark: &str, mode: WarmDriverBlobsMode) -> WarmDriverBlobsDue {
+    if mode == WarmDriverBlobsMode::Off {
+        return WarmDriverBlobsDue::Done("off");
+    }
+    let mut failures = 0u32;
+    let mut done: Option<&'static str> = None;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((line_mark, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if line_mark != mark {
+            continue;
+        }
+        let rest = rest.trim();
+        if rest == "all" {
+            done = Some("all");
+        } else if rest == "early" && done.is_none() {
+            done = Some("early");
+        } else if rest.starts_with("failed") && !rest.contains(WARM_DRIVER_BLOBS_INTERRUPT) {
+            failures = failures.saturating_add(1);
+        }
+    }
+    match (done, mode) {
+        (Some("all"), _) => WarmDriverBlobsDue::Done("all"),
+        (Some("early"), WarmDriverBlobsMode::Early) => WarmDriverBlobsDue::Done("early"),
+        _ if failures >= 2 => WarmDriverBlobsDue::GaveUp,
+        _ => WarmDriverBlobsDue::Due,
+    }
+}
+
+fn warm_exe_identity(exe: &Path) -> Option<(PathBuf, u64, u64)> {
+    let meta = std::fs::metadata(exe).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let norm = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    Some((PathBuf::from(norm.to_string_lossy().to_ascii_lowercase()), meta.len(), mtime))
+}
+
+fn read_warm_cursor(pipelines_dir: &Path, mark: &str, scope: &str) -> usize {
+    let Ok(text) = std::fs::read_to_string(pipelines_dir.join(WARM_DRIVER_BLOBS_CURSOR_FILE)) else {
+        return 0;
+    };
+    let mut parts = text.split_whitespace();
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(m), Some(s), Some(n)) if m == mark && s == scope => n.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn write_warm_cursor(pipelines_dir: &Path, mark: &str, scope: &str, next_idx: usize) {
+    if std::fs::create_dir_all(pipelines_dir).is_err() {
+        return;
+    }
+    let path = pipelines_dir.join(WARM_DRIVER_BLOBS_CURSOR_FILE);
+    let tmp = pipelines_dir.join(format!("{WARM_DRIVER_BLOBS_CURSOR_FILE}.{}.tmp", std::process::id()));
+    let body = format!("{mark} {scope} {next_idx}\n");
+    if std::fs::write(&tmp, body).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&path);
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn clear_warm_cursor(pipelines_dir: &Path) {
+    let _ = std::fs::remove_file(pipelines_dir.join(WARM_DRIVER_BLOBS_CURSOR_FILE));
+}
+
+fn append_warm_mark(pipelines_dir: &Path, mark: &str, scope: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(pipelines_dir)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(pipelines_dir.join(WARM_DRIVER_BLOBS_MARK_FILE))?;
+    writeln!(f, "{mark} {scope}")
+}
+
+fn warm_memory_pressure() -> bool {
+    const MIN_AVAIL_BYTES: u64 = 2 << 30;
+    let low_ram = crate::host::available_physical_ram().is_some_and(|avail| avail < MIN_AVAIL_BYTES);
+    let high_commit = crate::host::system_commit()
+        .is_some_and(|(used, limit)| limit > 0 && used.saturating_mul(100) / limit >= 88);
+    low_ram || high_commit
+}
+
+fn resolve_warm_target(exe: Option<&Path>) -> Option<(&'static Path, &'static Store, String)> {
+    let root = DIR.get()?;
+    if !crate::host::on_wine() && WINDOWS_IDENTITY.get().is_none() {
+        return None;
+    }
+    let s = store()?;
+    let entries = s.entries.as_deref()?;
+    let folder = entries.file_name()?.to_string_lossy();
+    let owned;
+    let exe_path = match exe.or_else(|| WARM_DRIVER_BLOBS_EXE.get().map(PathBuf::as_path)) {
+        Some(p) => p,
+        None => {
+            owned = std::env::current_exe().ok()?;
+            owned.as_path()
+        }
+    };
+    let (norm_exe, len, mtime) = warm_exe_identity(exe_path)?;
+    let mark = warm_driver_blobs_mark(&norm_exe, len, mtime, &folder);
+    Some((root.as_path(), s, mark))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_warm_driver_blobs_loop(
+    pipelines_dir: &Path,
+    mark: &str,
+    mode: WarmDriverBlobsMode,
+    total: usize,
+    budget: Duration,
+    mut elapsed_now: impl FnMut() -> Duration,
+    mut should_stop: impl FnMut() -> bool,
+    mut warm_one: impl FnMut(usize) -> bool,
+) -> WarmDriverBlobsReport {
+    let Some(scope) = warm_scope_tag(mode) else {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Off, None, elapsed_now());
+    };
+    let ledger = std::fs::read_to_string(pipelines_dir.join(WARM_DRIVER_BLOBS_MARK_FILE)).unwrap_or_default();
+    match warm_driver_blobs_due(&ledger, mark, mode) {
+        WarmDriverBlobsDue::Done(_) => {
+            clear_warm_cursor(pipelines_dir);
+            return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::AlreadyDone, Some(mark.to_owned()), elapsed_now());
+        }
+        WarmDriverBlobsDue::GaveUp => {
+            return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::GaveUp, Some(mark.to_owned()), elapsed_now());
+        }
+        WarmDriverBlobsDue::Due => {}
+    }
+
+    let resumed_from = read_warm_cursor(pipelines_dir, mark, scope).min(total);
+    let mut cursor = resumed_from;
+    let mut warmed = 0usize;
+    let mut skipped = 0usize;
+    let mut status = WarmDriverBlobsStatus::Completed;
+
+    for idx in resumed_from..total {
+        if elapsed_now() >= budget {
+            write_warm_cursor(pipelines_dir, mark, scope, idx);
+            status = WarmDriverBlobsStatus::BudgetReached;
+            cursor = idx;
+            break;
+        }
+        if should_stop() {
+            write_warm_cursor(pipelines_dir, mark, scope, idx);
+            status = WarmDriverBlobsStatus::Interrupted;
+            cursor = idx;
+            break;
+        }
+        if warm_one(idx) {
+            warmed += 1;
+        } else {
+            skipped += 1;
+        }
+        cursor = idx + 1;
+        if cursor < total && cursor.is_multiple_of(WARM_DRIVER_BLOBS_CHECKPOINT_STRIDE) {
+            write_warm_cursor(pipelines_dir, mark, scope, cursor);
+        }
+    }
+
+    if status == WarmDriverBlobsStatus::Completed {
+        if append_warm_mark(pipelines_dir, mark, scope).is_ok() {
+            clear_warm_cursor(pipelines_dir);
+        } else {
+            write_warm_cursor(pipelines_dir, mark, scope, cursor);
+        }
+    }
+
+    WarmDriverBlobsReport {
+        mode,
+        status,
+        mark: Some(mark.to_owned()),
+        total,
+        warmed,
+        skipped,
+        resumed_from,
+        cursor,
+        elapsed: elapsed_now(),
+    }
+}
+
+fn warm_driver_blobs_inner(exe: Option<&Path>, budget: Duration, background: bool) -> WarmDriverBlobsReport {
+    let started = Instant::now();
+    let mode = warm_driver_blobs_mode();
+    if mode == WarmDriverBlobsMode::Off {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Off, None, started.elapsed());
+    }
+    if OFFLINE.load(Relaxed) {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Unavailable, None, started.elapsed());
+    }
+    let Some((root, s, mark)) = resolve_warm_target(exe) else {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Unavailable, None, started.elapsed());
+    };
+    let ledger = std::fs::read_to_string(root.join(WARM_DRIVER_BLOBS_MARK_FILE)).unwrap_or_default();
+    match warm_driver_blobs_due(&ledger, &mark, mode) {
+        WarmDriverBlobsDue::Done(_) => {
+            clear_warm_cursor(root);
+            return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::AlreadyDone, Some(mark), started.elapsed());
+        }
+        WarmDriverBlobsDue::GaveUp => {
+            return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::GaveUp, Some(mark), started.elapsed());
+        }
+        WarmDriverBlobsDue::Due => {}
+    }
+
+    if WARM_DRIVER_BLOBS_RUNNING.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Interrupted, Some(mark), started.elapsed());
+    }
+    struct RunningGuard;
+    impl Drop for RunningGuard {
+        fn drop(&mut self) {
+            WARM_DRIVER_BLOBS_RUNNING.store(false, Release);
+        }
+    }
+    let _running = RunningGuard;
+
+    if WARM_DRIVER_BLOBS_STOP.load(Acquire) || warm_memory_pressure() {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Interrupted, Some(mark), started.elapsed());
+    }
+
+    // Avoid latching `s.lib_vault` to `None` if called before the host device is published.
+    let vault = if crate::host::host().is_some() { s.lib_vault().cloned() } else { None };
+    let sealed_shards = vault.as_ref().map_or(0, |v| v.sealed_count());
+
+    let mut blob_keys: Vec<[u8; 16]> = match mode {
+        WarmDriverBlobsMode::Off => Vec::new(),
+        WarmDriverBlobsMode::Early => {
+            let used = super::created::used();
+            let disk_idx = s.disk_index.get();
+            super::manifest::blob_keys_for(&used)
+                .into_iter()
+                .filter(|k| {
+                    !vault.as_ref().is_some_and(|v| v.contains(k))
+                        && (s.pack.as_ref().is_some_and(|p| p.contains(k))
+                            || disk_idx.is_some_and(|idx| idx.read().unwrap_or_else(|e| e.into_inner()).contains(k)))
+                })
+                .collect()
+        }
+        WarmDriverBlobsMode::All => {
+            if s.disk_index.get().is_none() && s.pack.as_ref().is_none_or(|p| p.is_empty()) {
+                s.warm_disk_index();
+            }
+            let mut keys = s.pack.as_ref().map_or_else(Vec::new, |p| p.sorted_keys());
+            if let Some(idx) = s.disk_index.get() {
+                let guard = idx.read().unwrap_or_else(|e| e.into_inner());
+                keys.reserve(guard.len());
+                keys.extend(guard.iter().copied());
+            }
+            keys.sort_unstable();
+            keys.dedup();
+            if let Some(v) = &vault {
+                keys.retain(|k| !v.contains(k));
+            }
+            keys
+        }
+    };
+    blob_keys.shrink_to_fit();
+
+    let total = sealed_shards + blob_keys.len();
+    if total == 0 {
+        return WarmDriverBlobsReport::empty(mode, WarmDriverBlobsStatus::Unavailable, Some(mark), started.elapsed());
+    }
+
+    let report = run_warm_driver_blobs_loop(
+        root,
+        &mark,
+        mode,
+        total,
+        budget,
+        || started.elapsed(),
+        || WARM_DRIVER_BLOBS_STOP.load(Acquire) || warm_memory_pressure(),
+        |idx| {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if idx < sealed_shards {
+                    vault.as_ref().is_some_and(|v| v.ensure_sealed_loaded(idx))
+                } else {
+                    let key = &blob_keys[idx - sealed_shards];
+                    if let Some(pack) = &s.pack
+                        && pack.contains(key)
+                    {
+                        pack.touch_key(key)
+                    } else {
+                        let name = format_blob_key(key);
+                        matches!(read(s, &name), Found::Blob(_))
+                    }
+                }
+            }))
+            .unwrap_or(false);
+            if background && crate::hitch::world_frames_drawn() > 0 && !super::make::bulk_building() {
+                if idx & 15 == 15 {
+                    std::thread::sleep(Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            ok
+        },
+    );
+
+    tracing::info!(
+        mode = ?report.mode,
+        status = ?report.status,
+        mark = %mark,
+        warmed = report.warmed,
+        skipped = report.skipped,
+        resumed_from = report.resumed_from,
+        cursor = report.cursor,
+        total = report.total,
+        elapsed_ms = report.elapsed.as_millis() as u64,
+        "driver blobs: resumable warm pass finished"
+    );
+    report
+}
+
+/// Runs one resumable, bounded-duration `LARP_WARM_DRIVER_BLOBS` pass (pass
+/// [`WARM_DRIVER_BLOBS_BUDGET`] for the default 120 s budget). Safe to invoke
+/// at any point: never panics, stops on shutdown or memory pressure, and saves
+/// its resume cursor in `warm-driver-blobs.cursor`.
+pub fn warm_driver_blobs(exe: Option<&Path>, budget: Duration) -> WarmDriverBlobsReport {
+    if let Some(path) = exe {
+        let _ = WARM_DRIVER_BLOBS_EXE.set(path.to_path_buf());
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        warm_driver_blobs_inner(exe, budget, false)
+    }))
+    .unwrap_or_else(|_| WarmDriverBlobsReport::empty(warm_driver_blobs_mode(), WarmDriverBlobsStatus::Interrupted, None, Duration::ZERO))
+}
+
+/// Records `exe` (if given) and launches the at-most-once lowest-priority
+/// 120 s background driver-blob warm thread when the blob store is ready and a
+/// mark is due. If called before the D3D12 device sets the store identity, the
+/// recorded executable path is picked up automatically by [`prewarm_disk_index`].
+pub fn spawn_warm_driver_blobs(exe: Option<PathBuf>) -> bool {
+    if let Some(path) = exe {
+        let _ = WARM_DRIVER_BLOBS_EXE.set(path);
+    }
+    maybe_spawn_warm_driver_blobs()
+}
+
+fn maybe_spawn_warm_driver_blobs() -> bool {
+    let mode = warm_driver_blobs_mode();
+    if mode == WarmDriverBlobsMode::Off || OFFLINE.load(Relaxed) || WARM_DRIVER_BLOBS_STOP.load(Acquire) {
+        return false;
+    }
+    let Some((root, _, mark)) = resolve_warm_target(None) else {
+        return false;
+    };
+    let ledger = std::fs::read_to_string(root.join(WARM_DRIVER_BLOBS_MARK_FILE)).unwrap_or_default();
+    if warm_driver_blobs_due(&ledger, &mark, mode) != WarmDriverBlobsDue::Due {
+        return false;
+    }
+    if WARM_DRIVER_BLOBS_SPAWNED.compare_exchange(false, true, Acquire, Relaxed).is_err() {
+        return false;
+    }
+    let spawned = std::thread::Builder::new().name("larp-blob-warm".into()).spawn(|| {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+        // SAFETY: pseudo-handle for the calling thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+        let _ = std::panic::catch_unwind(|| {
+            warm_driver_blobs_inner(None, WARM_DRIVER_BLOBS_BUDGET, true);
+        });
+    });
+    if let Err(error) = spawned {
+        WARM_DRIVER_BLOBS_SPAWNED.store(false, Release);
+        tracing::debug!(%error, "driver blobs: could not spawn background warm thread");
+        return false;
+    }
+    true
 }
 
 /// The diagnostics report's line (`copystat`).
@@ -3316,5 +3835,144 @@ mod w9_blobs_tests {
         let m2 = warm_driver_blobs_mark(Path::new("larp.exe"), 1024, 101, "blobs-a");
         assert_eq!(m1.len(), 16);
         assert_ne!(m1, m2);
+    }
+
+    #[test]
+    fn warm_driver_blobs_is_resumable_bounded_and_matches_mark_ledger() {
+        assert_eq!(WARM_DRIVER_BLOBS_BUDGET, Duration::from_secs(120));
+        let key_hex = "0123456789abcdef0123456789abcdef";
+        assert_eq!(format_blob_key(&parse_blob_key(key_hex).unwrap()), key_hex);
+
+        let dir = std::env::temp_dir().join(format!(
+            "larp-warm-driver-blobs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mark = warm_driver_blobs_mark(Path::new("larp.exe"), 2048, 42, "blobs-a");
+        let other = warm_driver_blobs_mark(Path::new("larp.exe"), 2048, 43, "blobs-a");
+
+        // Off mode returns immediately without touching disk.
+        let off = run_warm_driver_blobs_loop(
+            &dir,
+            &mark,
+            WarmDriverBlobsMode::Off,
+            5,
+            WARM_DRIVER_BLOBS_BUDGET,
+            || Duration::ZERO,
+            || false,
+            |_| panic!("off mode must not run"),
+        );
+        assert_eq!(off.status, WarmDriverBlobsStatus::Off);
+        assert!(!dir.exists());
+
+        // Ledger rules: early satisfies Early only, all satisfies both, 2 non-interrupt failures give up.
+        assert_eq!(warm_driver_blobs_due("", &mark, WarmDriverBlobsMode::Early), WarmDriverBlobsDue::Due);
+        assert_eq!(warm_driver_blobs_due(&format!("{mark} early # ok\n"), &mark, WarmDriverBlobsMode::Early), WarmDriverBlobsDue::Done("early"));
+        assert_eq!(warm_driver_blobs_due(&format!("{mark} early\n"), &mark, WarmDriverBlobsMode::All), WarmDriverBlobsDue::Due);
+        assert_eq!(warm_driver_blobs_due(&format!("{mark} all\n"), &mark, WarmDriverBlobsMode::All), WarmDriverBlobsDue::Done("all"));
+        let fail = format!("{mark} failed exit code: 0xc0000005\n");
+        let intr = format!("{mark} failed exit code: 0xc000013a\n");
+        assert_eq!(warm_driver_blobs_due(&format!("{fail}{intr}"), &mark, WarmDriverBlobsMode::Early), WarmDriverBlobsDue::Due);
+        assert_eq!(warm_driver_blobs_due(&format!("{fail}{fail}"), &mark, WarmDriverBlobsMode::Early), WarmDriverBlobsDue::GaveUp);
+
+        // Pass 1: hits 120 s budget after 2 items and writes cursor = 2.
+        let mut seen = Vec::new();
+        let fake_secs = std::cell::Cell::new(0u64);
+        let r1 = run_warm_driver_blobs_loop(
+            &dir,
+            &mark,
+            WarmDriverBlobsMode::Early,
+            5,
+            Duration::from_secs(120),
+            || Duration::from_secs(fake_secs.get()),
+            || false,
+            |i| {
+                seen.push(i);
+                if seen.len() == 2 {
+                    fake_secs.set(120);
+                }
+                true
+            },
+        );
+        assert_eq!(r1.status, WarmDriverBlobsStatus::BudgetReached);
+        assert_eq!((r1.resumed_from, r1.cursor, r1.warmed, r1.total), (0, 2, 2, 5));
+        assert!(dir.join(WARM_DRIVER_BLOBS_CURSOR_FILE).is_file());
+        assert!(!dir.join(WARM_DRIVER_BLOBS_MARK_FILE).exists());
+
+        // Pass 2: resumes at 2, stops on interruption before item 4.
+        let ran = std::cell::Cell::new(0usize);
+        let r2 = run_warm_driver_blobs_loop(
+            &dir,
+            &mark,
+            WarmDriverBlobsMode::Early,
+            5,
+            Duration::from_secs(120),
+            || Duration::ZERO,
+            || ran.get() == 2,
+            |i| {
+                seen.push(i);
+                ran.set(ran.get() + 1);
+                i.is_multiple_of(2)
+            },
+        );
+        assert_eq!(r2.status, WarmDriverBlobsStatus::Interrupted);
+        assert_eq!((r2.resumed_from, r2.cursor, r2.warmed, r2.skipped), (2, 4, 1, 1));
+
+        // Different mark ignores the stale cursor and starts from 0.
+        assert_eq!(read_warm_cursor(&dir, &other, "early"), 0);
+
+        // Pass 3: resumes at 4, finishes, appends mark, clears cursor.
+        let r3 = run_warm_driver_blobs_loop(
+            &dir,
+            &mark,
+            WarmDriverBlobsMode::Early,
+            5,
+            Duration::from_secs(120),
+            || Duration::ZERO,
+            || false,
+            |i| {
+                seen.push(i);
+                true
+            },
+        );
+        assert_eq!(r3.status, WarmDriverBlobsStatus::Completed);
+        assert_eq!((r3.resumed_from, r3.cursor, r3.warmed), (4, 5, 1));
+        assert_eq!(seen, [0, 1, 2, 3, 4]);
+        assert!(!dir.join(WARM_DRIVER_BLOBS_CURSOR_FILE).exists());
+        assert!(std::fs::read_to_string(dir.join(WARM_DRIVER_BLOBS_MARK_FILE)).unwrap().contains(&format!("{mark} early")));
+
+        // Pass 4: Early is already done, All still runs from 0 and writes `all`.
+        let r4 = run_warm_driver_blobs_loop(
+            &dir,
+            &mark,
+            WarmDriverBlobsMode::Early,
+            5,
+            Duration::from_secs(120),
+            || Duration::ZERO,
+            || false,
+            |_| panic!("already done"),
+        );
+        assert_eq!(r4.status, WarmDriverBlobsStatus::AlreadyDone);
+
+        let r5 = run_warm_driver_blobs_loop(
+            &dir,
+            &mark,
+            WarmDriverBlobsMode::All,
+            2,
+            Duration::from_secs(120),
+            || Duration::ZERO,
+            || false,
+            |_| true,
+        );
+        assert_eq!(r5.status, WarmDriverBlobsStatus::Completed);
+        assert_eq!(r5.warmed, 2);
+        assert!(std::fs::read_to_string(dir.join(WARM_DRIVER_BLOBS_MARK_FILE)).unwrap().contains(&format!("{mark} all")));
+
+        // Public wrapper never panics when store is uninitialized.
+        let probe = warm_driver_blobs(None, Duration::ZERO);
+        assert!(matches!(probe.status, WarmDriverBlobsStatus::Off | WarmDriverBlobsStatus::Unavailable));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

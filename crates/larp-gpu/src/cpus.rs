@@ -198,6 +198,18 @@ pub fn threads(pool: Pool) -> usize {
     }
 }
 
+/// Caps DirectStorage worker threads at 4 on `2048..=8704 MiB` (2–8 GiB class,
+/// including DXGI-reported `~8192`–`8704 MiB`) discrete GPUs so concurrent
+/// staging does not oversubscribe tight VRAM budgets (`26-mandy`). UMA/APU
+/// adapters and GPUs outside that range keep `base`.
+pub fn storage_threads_for_vram(base: usize, dedicated_vram_mib: u64, is_uma: bool) -> usize {
+    if !is_uma && (2048..=8704).contains(&dedicated_vram_mib) {
+        base.min(4)
+    } else {
+        base
+    }
+}
+
 fn line() -> String {
     let budget = Budget::of(this_pc());
     let pools = Pool::ALL
@@ -333,6 +345,20 @@ mod tests {
         );
         assert!(parse_cores(&buf[..40]).is_none());
         assert!(parse_cores(&[]).is_none());
+    }
+
+    #[test]
+    fn storage_threads_capped_only_for_small_discrete_vram() {
+        for mib in [0, 512, 2047, 8705, 12_288, 16_384, 24_576] {
+            assert_eq!(storage_threads_for_vram(8, mib, false), 8, "discrete {mib} MiB");
+        }
+        for mib in [2048, 3072, 4096, 6144, 8192, 8704] {
+            assert_eq!(storage_threads_for_vram(8, mib, false), 4, "discrete {mib} MiB");
+            assert_eq!(storage_threads_for_vram(4, mib, false), 4, "discrete {mib} MiB base 4");
+            assert_eq!(storage_threads_for_vram(3, mib, false), 3, "discrete {mib} MiB base 3");
+            assert_eq!(storage_threads_for_vram(0, mib, false), 0, "discrete {mib} MiB base 0");
+            assert_eq!(storage_threads_for_vram(8, mib, true), 8, "UMA {mib} MiB uncapped");
+        }
     }
 
     #[test]
