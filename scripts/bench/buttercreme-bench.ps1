@@ -243,6 +243,9 @@ $envMap = @{
     "LARP_FRAME_TIMES_FILE" = $frameCsv
     "LARP_HITCH_MS"         = "$HitchMs"
     "LARP_PERF_OVERLAY"     = "1"
+    # Prevent auto-armed 5-start DRED breadcrumbs/page-faults from a prior TDR/RenderDoc timeout
+    # silently costing ~8% GPU during clean benchmarks (override via -ExtraEnv if diagnosing a TDR).
+    "LARP_D3D12_DRED"       = "0"
 }
 # Unify default LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercreme-profile.ps1)
 # unless the caller already set LARP_CACHE_DIR (or overrides it via -ExtraEnv below).
