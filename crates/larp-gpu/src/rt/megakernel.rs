@@ -6,22 +6,16 @@
 //! into a single `Dispatch(total_groups, 1, 1)` per `(src_base, dst_base)` batch.
 //!
 //! Each threadgroup maps `SV_GroupID.x` to its work item in `O(log K)` wave-uniform
-//! steps (zero branch divergence across the 64-lane group). Compiles as SM 6.6 DXIL
-//! (`cs_6_6`) when `dxc.exe` is available, with automatic in-process `D3DCompile`
-//! `cs_5_1` fallback so every Windows and Wine system gets batched execution with
-//! zero external tool dependency.
+//! steps (zero branch divergence across the 64-lane group). Precompiled at build time
+//! as SM 6.6 DXIL (`cs_6_6`) with zero runtime shader compiler or temp-file dependency.
 //!
 //! Controlled by `LARP_RT_MEGAKERNEL` (default ON; `0`/`off`/`false`/`no` disables).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{PCSTR, s};
 
 use super::{Pass, RootShape};
 use crate::host::HostList;
@@ -57,16 +51,6 @@ pub(super) fn enabled() -> bool {
             tracing::info!("LARP_RT_MEGAKERNEL=0: using legacy per-geometry RT decode/positions/triangles dispatches");
         }
         on
-    })
-}
-
-/// `LARP_RT_MEGAKERNEL_SM66` (default ON when `dxc.exe` is present; `0`/`off` forces in-process FXC `cs_5_1`).
-#[inline]
-fn try_sm66_dxc() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_RT_MEGAKERNEL_SM66").ok();
-        parse_enabled(raw.as_deref())
     })
 }
 
@@ -373,7 +357,6 @@ pub(super) struct Megakernels {
     decode: Pass,
     positions: Pass,
     triangles: Pass,
-    sm66: bool,
 }
 
 const MEGA_DECODE_ROOT: RootShape = RootShape { constants: 4, srvs: 2, uavs: 1 };
@@ -384,21 +367,19 @@ impl Megakernels {
         if !enabled() {
             return None;
         }
-        let dxc_path = if try_sm66_dxc() { find_dxc() } else { None };
-        let (decode, d_sm66) = compile_pass(device, "megakernel packed indices", DECODE_MEGA, &MEGA_DECODE_ROOT, dxc_path.as_deref())?;
-        let (positions, p_sm66) = compile_pass(device, "megakernel quantised positions", POSITIONS_MEGA, &MEGA_DECODE_ROOT, dxc_path.as_deref())?;
-        let (triangles, t_sm66) = compile_pass(device, "megakernel triangle positions", TRIANGLES_MEGA, &MEGA_TRIANGLES_ROOT, dxc_path.as_deref())?;
-        let sm66 = d_sm66 && p_sm66 && t_sm66;
+        let decode = make_pass(device, "megakernel packed indices", DECODE_MEGA_DXIL, &MEGA_DECODE_ROOT)?;
+        let positions = make_pass(device, "megakernel quantised positions", POSITIONS_MEGA_DXIL, &MEGA_DECODE_ROOT)?;
+        let triangles = make_pass(device, "megakernel triangle positions", TRIANGLES_MEGA_DXIL, &MEGA_TRIANGLES_ROOT)?;
         tracing::info!(
-            profile = if sm66 { "cs_6_6 (DXC)" } else { "cs_5_1 (FXC fallback)" },
+            profile = "cs_6_6 (precompiled DXIL)",
             "rt megakernel: batched DECODE/POSITIONS/TRIANGLES passes active (LARP_RT_MEGAKERNEL=0 disables)"
         );
-        Some(Self { decode, positions, triangles, sm66 })
+        Some(Self { decode, positions, triangles })
     }
 
     #[allow(dead_code)]
     pub(super) fn is_sm66(&self) -> bool {
-        self.sm66
+        true
     }
 
     /// Dispatches all `specs` using `DECODE_MEGA` for multi-item `(src_base, dst_base)` groups
@@ -739,385 +720,39 @@ impl Megakernels {
     }
 }
 
-/// Locates `dxc.exe` from env (`LARP_PC_DXC` / `CLANCY_PC_DXC` / `DXC`) or Windows SDK bin dir.
-fn find_dxc() -> Option<PathBuf> {
-    for var in ["LARP_PC_DXC", "CLANCY_PC_DXC", "DXC"] {
-        if let Some(p) = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_file()) {
-            return Some(p);
-        }
-    }
-    let root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
-    let mut vers: Vec<PathBuf> = std::fs::read_dir(&root)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
-    vers.sort();
-    for p in vers.into_iter().rev() {
-        let cand = p.join("x64").join("dxc.exe");
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
-}
+include!(concat!(env!("OUT_DIR"), "/rt_megakernels.rs"));
 
-fn compile_dxc_cs66(dxc: &std::path::Path, what: &str, source: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join("larp-rt-mega");
-    std::fs::create_dir_all(&dir).ok()?;
-    let pid = std::process::id();
-    let tag: String = what.bytes().map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect();
-    let hlsl = dir.join(format!("{tag}_{pid}.hlsl"));
-    let dxil = dir.join(format!("{tag}_{pid}.dxil"));
-    std::fs::write(&hlsl, source).ok()?;
-    let status = std::process::Command::new(dxc)
-        .args(["-nologo", "-T", "cs_6_6", "-E", "main", "-O3", "-Fo"])
-        .arg(&dxil)
-        .arg(&hlsl)
-        .output()
-        .ok()?;
-    let _ = std::fs::remove_file(&hlsl);
-    if !status.status.success() {
-        let _ = std::fs::remove_file(&dxil);
-        tracing::debug!(
-            what,
-            stderr = %String::from_utf8_lossy(&status.stderr),
-            "rt megakernel: cs_6_6 DXC compile failed; falling back to cs_5_1"
-        );
+fn make_pass(device: &ID3D12Device, what: &str, bytes: &[u8], shape: &RootShape) -> Option<Pass> {
+    if bytes.is_empty() {
+        tracing::warn!(what, "rt megakernel: missing precompiled cs_6_6 DXIL");
         return None;
     }
-    let bytes = std::fs::read(&dxil).ok();
-    let _ = std::fs::remove_file(&dxil);
-    bytes.filter(|b| !b.is_empty())
-}
-
-fn compile_fxc_cs51(what: &str, source: &str) -> Option<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: `source` lives through the call; out pointers belong to us.
-    let res = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            PCSTR::null(),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if res.is_err() {
-        let text = errors.map(|e| {
-            // SAFETY: valid error blob returned by D3DCompile.
-            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(b).into_owned()
-        });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "rt megakernel: cs_5_1 compile failed");
-        return None;
-    }
-    code
-}
-
-fn make_pso(device: &ID3D12Device, root: &ID3D12RootSignature, bytes: &[u8]) -> Option<ID3D12PipelineState> {
-    // SAFETY: valid root signature and shader bytecode slice live through the call.
-    unsafe {
-        device
-            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-                ..Default::default()
-            })
-            .ok()
-    }
-}
-
-fn compile_pass(
-    device: &ID3D12Device,
-    what: &str,
-    source: &str,
-    shape: &RootShape,
-    dxc: Option<&std::path::Path>,
-) -> Option<(Pass, bool)> {
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
-    let root = crate::host::root_signature_from_params(device, &params).ok()?;
-    if let Some(dxc_path) = dxc
-        && let Some(dxil) = compile_dxc_cs66(dxc_path, what, source)
-        && let Some(pso) = make_pso(device, &root, &dxil)
-    {
-        return Some((Pass { root, pso }, true));
-    }
-    let blob = compile_fxc_cs51(what, source)?;
-    // SAFETY: valid DXBC blob returned by `D3DCompile`.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-    let pso = make_pso(device, &root, bytes)?;
-    Some((Pass { root, pso }, false))
-}
-
-/// Batched megakernel for packed console index format 53 -> R16_UINT (`V3-6.2`).
-/// Compatible with both DXC `cs_6_6` and FXC `cs_5_1`.
-const DECODE_MEGA: &str = r"
-cbuffer C : register(b0) { uint item_count; uint pad0; uint pad1; uint pad2; };
-ByteAddressBuffer items : register(t0);
-ByteAddressBuffer ib : register(t1);
-RWByteAddressBuffer outb : register(u0);
-
-uint u16at(uint o, uint bias, uint src_bytes) {
-    if (o + 2u > src_bytes) return 0u;
-    uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
-    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
-}
-
-uint3 corners(uint t, uint triangles, uint bias, uint limit, uint first, uint words, uint blocks, uint swap, uint src_bytes) {
-    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    if (first + 4u * t + 4u > src_bytes) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
-    uint mid = tri >> 21;
-    if (mid >= blocks || 12u + 16u * mid + 8u > src_bytes) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * mid);
-    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
-    if (at > src_bytes) return uint3(0u, 0u, 0u);
-    uint c0 = tri & 0x7Fu;
-    uint c1 = (tri >> 7) & 0x7Fu;
-    uint c2 = (tri >> 14) & 0x7Fu;
-    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    uint3 v = uint3(
-        u16at(at + 2u * (base + c0), bias, src_bytes),
-        u16at(at + 2u * (base + c1), bias, src_bytes),
-        u16at(at + 2u * (base + c2), bias, src_bytes)
-    );
-    if (limit != 0u && (v.x >= limit || v.y >= limit || v.z >= limit)) return uint3(0u, 0u, 0u);
-    return v;
-}
-
-[numthreads(64, 1, 1)]
-void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
-    if (item_count == 0u) return;
-    uint g = gid.x;
-    uint lo = 0u;
-    uint hi = item_count - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        uint end_g = items.Load(32u * mid + 24u);
-        if (g < end_g) hi = mid; else lo = mid + 1u;
-    }
-    uint4 w0 = items.Load4(32u * lo);
-    uint4 w1 = items.Load4(32u * lo + 16u);
-    if (g >= w1.z) return;
-    uint triangles = w0.x;
-    uint mode = w0.y;
-    uint bias = w0.z;
-    uint limit = w0.w;
-    uint dst_offset = w1.x;
-    uint p = (g - w1.y) * 64u + tid.x;
-    if (2u * p >= triangles) return;
-    uint swap = mode >> 31;
-    uint src_bytes = mode & 0x7FFFFFFCu;
-    if (src_bytes < 12u) {
-        outb.Store3(dst_offset + 12u * p, uint3(0u, 0u, 0u));
-        return;
-    }
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
-    if (blocks == 0u || words > 0x1FFFFFFFu) {
-        outb.Store3(dst_offset + 12u * p, uint3(0u, 0u, 0u));
-        return;
-    }
-    uint first = 12u + 16u * blocks;
-    if (first > src_bytes) {
-        outb.Store3(dst_offset + 12u * p, uint3(0u, 0u, 0u));
-        return;
-    }
-    uint3 a = corners(2u * p, triangles, bias, limit, first, words, blocks, swap, src_bytes);
-    uint3 b = corners(2u * p + 1u, triangles, bias, limit, first, words, blocks, swap, src_bytes);
-    outb.Store3(dst_offset + 12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
-}
-";
-
-/// Batched megakernel for console quantised vertex format 16 -> R32G32B32_FLOAT (`V3-6.2`).
-const POSITIONS_MEGA: &str = r"
-cbuffer C : register(b0) { uint item_count; uint pad0; uint pad1; uint pad2; };
-ByteAddressBuffer items : register(t0);
-ByteAddressBuffer vb : register(t1);
-RWByteAddressBuffer outb : register(u0);
-
-[numthreads(64, 1, 1)]
-void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
-    if (item_count == 0u) return;
-    uint g = gid.x;
-    uint lo = 0u;
-    uint hi = item_count - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        uint end_g = items.Load(32u * mid + 24u);
-        if (g < end_g) hi = mid; else lo = mid + 1u;
-    }
-    uint4 w0 = items.Load4(32u * lo);
-    uint4 w1 = items.Load4(32u * lo + 16u);
-    if (g >= w1.z) return;
-    uint vertices = w0.x;
-    uint stride = w0.y;
-    uint bias = w0.z;
-    uint sanitize = w0.w;
-    uint dst_offset = w1.x;
-    uint v = (g - w1.y) * 64u + tid.x;
-    if (v >= vertices) return;
-    uint4 head = vb.Load4(bias);
-    float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
-    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
-    float3 p = q * scale + offset;
-    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    uint3 u = asuint(o);
-    if (any((u & 0x7F800000u) == 0x7F800000u)) {
-        u = uint3(0x7FC00000u, 0u, 0u);
-    } else if (sanitize != 0u) {
-        uint3 m = u & 0x7FFFFFFFu;
-        if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-            u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    let root = match crate::host::root_signature_from_params(device, &params) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(what, ?err, "rt megakernel: root signature creation failed");
+            return None;
         }
-    }
-    outb.Store3(dst_offset + 12u * v, u);
+    };
+    // SAFETY: valid root signature and precompiled DXIL slice live through the call.
+    let pso = match unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+            ..Default::default()
+        })
+    } {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(what, ?err, "rt megakernel: CreateComputePipelineState failed for precompiled cs_6_6 DXIL");
+            return None;
+        }
+    };
+    Some(Pass { root, pso })
 }
-";
-
-/// Batched megakernel for BLAS triangle position pool copies (`V3-6.2`, vectorized
-/// `Load2`/`Load3`, constant reciprocals, loop-hoisted 3x4 transform).
-const TRIANGLES_MEGA: &str = r"
-cbuffer C : register(b0) { uint item_count; uint pad0; uint pad1; uint pad2; };
-ByteAddressBuffer items : register(t0);
-ByteAddressBuffer vb : register(t1);
-ByteAddressBuffer ib : register(t2);
-ByteAddressBuffer tf : register(t3);
-RWByteAddressBuffer outb : register(u0);
-
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint3 halves3(uint a) {
-    uint2 w = vb.Load2(a & ~3u);
-    if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
-    return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
-}
-uint2 halves2(uint a) {
-    if ((a & 2u) == 0u) { uint w = vb.Load(a); return uint2(w & 0xFFFFu, w >> 16u); }
-    uint2 w = vb.Load2(a & ~3u);
-    return uint2(w.x >> 16u, w.y & 0xFFFFu);
-}
-uint3 bytes3(uint a) {
-    uint r = a & 3u;
-    if (r <= 1u) {
-        uint w = vb.Load(a & ~3u) >> (r * 8u);
-        return uint3(w & 0xFFu, (w >> 8u) & 0xFFu, (w >> 16u) & 0xFFu);
-    }
-    return uint3(byte_at(a), byte_at(a + 1u), byte_at(a + 2u));
-}
-float unorm16(uint h) { return float(h) * (1.0 / 65535.0); }
-float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) * (1.0 / 32767.0), -1.0); }
-float unorm8(uint b) { return float(b) * (1.0 / 255.0); }
-float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) * (1.0 / 127.0), -1.0); }
-
-float3 vertex_at(uint v, uint format, uint stride, uint vertices, uint vbias) {
-    uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(halves3(a));
-    if (format == 34u) return float3(f16tof32(halves2(a)), 0.0);
-    if (format == 13u) { uint3 h = halves3(a); return float3(snorm16(h.x), snorm16(h.y), snorm16(h.z)); }
-    if (format == 37u) { uint2 h = halves2(a); return float3(snorm16(h.x), snorm16(h.y), 0.0); }
-    if (format == 11u) { uint3 h = halves3(a); return float3(unorm16(h.x), unorm16(h.y), unorm16(h.z)); }
-    if (format == 35u) { uint2 h = halves2(a); return float3(unorm16(h.x), unorm16(h.y), 0.0); }
-    if (format == 24u) {
-        uint w = vb.Load(a);
-        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) * (1.0 / 1023.0);
-    }
-    if (format == 28u) { uint3 b = bytes3(a); return float3(unorm8(b.x), unorm8(b.y), unorm8(b.z)); }
-    if (format == 31u) { uint3 b = bytes3(a); return float3(snorm8(b.x), snorm8(b.y), snorm8(b.z)); }
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
-    return float3(0.0, 0.0, 0.0);
-}
-
-uint3 tri_indices(uint t, uint index_size, uint ibias) {
-    uint k = 3u * t;
-    if (index_size == 0u) return uint3(k, k + 1u, k + 2u);
-    if (index_size == 2u) {
-        uint a = ibias + 2u * k;
-        uint2 w = ib.Load2(a & ~3u);
-        if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
-        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
-    }
-    return ib.Load3(ibias + 4u * k);
-}
-
-float3 placed(float3 p, uint transform, float4 r0, float4 r1, float4 r2) {
-    if (transform == 0u) return p;
-    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
-}
-
-[numthreads(64, 1, 1)]
-void main(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID) {
-    if (item_count == 0u) return;
-    uint g = gid.x;
-    uint lo = 0u;
-    uint hi = item_count - 1u;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1u;
-        uint end_g = items.Load(64u * mid + 56u);
-        if (g < end_g) hi = mid; else lo = mid + 1u;
-    }
-    uint4 w0 = items.Load4(64u * lo);
-    uint4 w1 = items.Load4(64u * lo + 16u);
-    uint4 w2 = items.Load4(64u * lo + 32u);
-    uint4 w3 = items.Load4(64u * lo + 48u);
-    if (g >= w3.z) return;
-    uint triangles = w0.x;
-    uint first = w0.y;
-    uint geometry = w0.z;
-    uint geometries = w0.w;
-    uint format = w1.x;
-    uint stride = w1.y;
-    uint vertices = w1.z;
-    uint vbias = w1.w;
-    uint index_size = w2.x;
-    uint ibias = w2.y;
-    uint transform = w2.z;
-    uint tbias = w2.w;
-    uint uav_offset = w3.x;
-    uint local_tid = (g - w3.y) * 64u + tid.x;
-    uint threads = w3.w;
-
-    if (local_tid == 0u) {
-        if (geometry == 0u) outb.Store(uav_offset, geometries);
-        outb.Store(uav_offset + 4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(uav_offset + 8u + 4u * geometry, first + triangles);
-    }
-    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
-    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
-    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
-    if (transform != 0u) {
-        r0 = asfloat(tf.Load4(tbias));
-        r1 = asfloat(tf.Load4(tbias + 16u));
-        r2 = asfloat(tf.Load4(tbias + 32u));
-    }
-    uint area = uav_offset + 4u * (geometries + 2u);
-    for (uint t = local_tid; t < triangles; t += threads) {
-        uint3 idx = tri_indices(t, index_size, ibias);
-        float3 p0 = placed(vertex_at(idx.x, format, stride, vertices, vbias), transform, r0, r1, r2);
-        float3 p1 = placed(vertex_at(idx.y, format, stride, vertices, vbias), transform, r0, r1, r2);
-        float3 p2 = placed(vertex_at(idx.z, format, stride, vertices, vbias), transform, r0, r1, r2);
-        uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
-    }
-}
-";
 
 #[cfg(test)]
 mod tests {
@@ -1271,14 +906,24 @@ mod tests {
     }
 
     #[test]
-    fn all_three_megakernel_shaders_compile_fxc_and_optional_dxc() {
-        assert!(compile_fxc_cs51("test decode", DECODE_MEGA).is_some());
-        assert!(compile_fxc_cs51("test positions", POSITIONS_MEGA).is_some());
-        assert!(compile_fxc_cs51("test triangles", TRIANGLES_MEGA).is_some());
-        if let Some(dxc) = find_dxc() {
-            assert!(compile_dxc_cs66(&dxc, "test_decode_66", DECODE_MEGA).is_some());
-            assert!(compile_dxc_cs66(&dxc, "test_positions_66", POSITIONS_MEGA).is_some());
-            assert!(compile_dxc_cs66(&dxc, "test_triangles_66", TRIANGLES_MEGA).is_some());
+    fn embedded_megakernel_dxil_is_valid_dxbc() {
+        for (name, bytes) in [
+            ("decode", DECODE_MEGA_DXIL),
+            ("positions", POSITIONS_MEGA_DXIL),
+            ("triangles", TRIANGLES_MEGA_DXIL),
+        ] {
+            #[cfg(windows)]
+            {
+                assert!(!bytes.is_empty(), "{name}: embedded megakernel DXIL is empty");
+                assert!(bytes.starts_with(b"DXBC"), "{name}: embedded megakernel DXIL missing DXBC header");
+                assert!(bytes.len() >= 28, "{name}: embedded megakernel DXIL truncated ({} bytes)", bytes.len());
+                assert!(
+                    !bytes[4..20].iter().all(|&b| b == 0),
+                    "{name}: embedded megakernel DXIL is unsigned (zero checksum)"
+                );
+            }
+            #[cfg(not(windows))]
+            assert!(bytes.is_empty(), "{name}: expected empty slice on non-Windows");
         }
     }
 }
