@@ -21467,7 +21467,6 @@ mod pr3145_tests {
     #[test]
     fn smem_range_and_track_b_integer_folds_and_multientry_licm() {
         assert!(crate::SWITCHES.contains(&"LARP_SMEM_RANGE"));
-        assert!(crate::SWITCHES.contains(&"LARP_SMEM_PACK"));
         assert!(crate::SWITCHES.contains(&"LARP_FMF_ARCP"));
 
         // 1. smem_range proof (`03-gimzzy 99e4ec61`)

@@ -1485,18 +1485,18 @@ pub(crate) fn wave_whole_for(h: u64) -> Option<WaveWhole> {
         .find_map(|&(k, mode)| (k == h).then_some(mode))
 }
 
-/// `LARP_VIEW_BASES`: `off` (default), `bases`, `1`/`joins` (bases + LDG.128 coalescing on NVIDIA).
+/// `LARP_VIEW_BASES`: `1`/`joins` (default since Wave C: bases + LDG.128 coalescing on NVIDIA), `bases`, `0`/`off`.
 pub(crate) fn view_bases_for(_h: u64) -> (bool, bool) {
     static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let Ok(raw) = std::env::var("LARP_VIEW_BASES") else {
-            return (false, false);
+            return (true, !super::lower::host_amd());
         };
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "0" | "off" | "false" => (false, false),
+            "0" | "off" | "false" => (false, false),
             "bases" => (true, false),
-            "1" | "on" | "true" | "joins" => (true, !super::lower::host_amd()),
-            _ => (false, false),
+            "" | "1" | "on" | "true" | "joins" => (true, !super::lower::host_amd()),
+            _ => (true, !super::lower::host_amd()),
         }
     })
 }

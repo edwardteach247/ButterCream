@@ -247,7 +247,6 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SINK",
     "LARP_SKIPPED_SCALARS",
     "LARP_SKIP_GATES",
-    "LARP_SMEM_PACK",
     "LARP_SMEM_RANGE",
     "LARP_SMEM_VEC",
     "LARP_STRUCTURED_EXITS",

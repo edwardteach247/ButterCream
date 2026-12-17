@@ -191,7 +191,6 @@ mod nullviews;
 mod skinstat;
 pub mod signature;
 pub mod texevents;
-mod viewhold;
 #[cfg(feature = "diagnostics")]
 mod pickwatch;
 #[cfg(feature = "diagnostics")]

@@ -343,35 +343,18 @@ fn f32_class_test(s: &mut Shader, block: usize, x: V, mask: u32) -> Option<V> {
     })
 }
 
-/// Opt-in `LARP_SMEM_PACK=1` (`03-gimzzy 99e4ec61`, GPL-3.0): pack contiguous,
-/// naturally-aligned read-only scalar table SRV dwords when `LARP_SMEM_VEC=0`.
-fn smem_pack_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_SMEM_PACK").is_some_and(|v| v == "1"))
-}
-
-fn smem_pack_width(stage: HwStage, src: &Source, fixed: Option<i32>, count: u32) -> u32 {
-    let Some(base) = fixed else { return 1 };
-    if !matches!(stage, HwStage::Ms | HwStage::Cs)
-        || !matches!(src, Source::Loaded { .. })
-        || base < 0
-    {
-        return 1;
-    }
-    match count {
-        2 if base & 7 == 0 => 2,
-        4 | 8 | 16 if base & 15 == 0 => 4,
-        _ => 1,
-    }
-}
-
-/// Opt-in `LARP_SMEM_RANGE=1` (`03-gimzzy 99e4ec61`, GPL-3.0): when a direct
-/// table SRV offset is provably dword-aligned and `< 1 GiB`, fold `addr + bias`
-/// once before chunked loads (eliminating per-chunk `UMax` wrap guards even with
+/// `LARP_SMEM_RANGE` (default ON since Wave C `V4-C4`; `0`/`off` disables; `03-gimzzy 99e4ec61`,
+/// GPL-3.0): when a direct table SRV offset is provably dword-aligned and `< 1 GiB`, fold
+/// `addr + bias` once before chunked loads (eliminating per-chunk `UMax` wrap guards even with
 /// `LARP_SMEM_VEC=1`) and pack up to 4 dwords per read.
 fn smem_range_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_SMEM_RANGE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SMEM_RANGE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
+        )
+    })
 }
 
 /// How an interpolation evaluates an input channel.
@@ -15932,25 +15915,14 @@ impl<'a> Lower<'a> {
                     self.write(inst, Reg::S(code + k as u8), x, None);
                 }
             } else {
-                let width = if smem_pack_enabled()
-                    && !super::by_hash::current_lowering().bounded_scalar_reads
-                    && super::by_hash::opt_passes_of(super::by_hash::current_hash()).is_none()
-                {
-                    let fixed = (extra.is_none()
-                        && matches!(soffset, Operand::Scalar { code: NULL, .. }))
-                    .then_some(*offset);
-                    smem_pack_width(self.x.native.stage, src, fixed, count)
-                } else {
-                    1
-                };
-                for k in (0..count).step_by(width as usize) {
+                for k in 0..count {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
                     let a = match shift {
                         Some(shift) => self.shifted(a, shift),
                         None => a,
                     };
-                    let mask = self.s.m.i8((1u8 << width) - 1);
+                    let mask = self.s.m.i8(1);
                     let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                     let r = self.s.op(
                         c,
@@ -15960,11 +15932,9 @@ impl<'a> Lower<'a> {
                         139,
                         &[h, a, u, mask, al],
                     );
-                    for j in 0..width {
-                        let x = self.s.m.extract(c, r, j);
-                        let x = self.as_int(x);
-                        self.write(inst, Reg::S(code + (k + j) as u8), x, None);
-                    }
+                    let x = self.s.m.extract(c, r, 0);
+                    let x = self.as_int(x);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
                 }
             }
             return Ok(());
@@ -27351,10 +27321,15 @@ mod w9d_phase1_tests {
     fn a_heap_handle_at_an_address_helper_lanes_have_their_own_of_is_nonuniform() {
         let readfirstlane_s2 = vop1(0x002, 2, 256 + 4);
         let handles = heap_handles_of_ps(readfirstlane_s2, true);
-        assert!(
-            !handles.is_empty() && handles.iter().all(|&(_, n)| n),
-            "{handles:?}"
-        );
+        if super::super::shader::indirection_table_enabled() {
+            // Handle 0 is the uniform `indirection_view_slot` SRV; handle 1 is the non-uniform view.
+            assert_eq!(handles, vec![(false, false), (false, true)], "{handles:?}");
+        } else {
+            assert!(
+                !handles.is_empty() && handles.iter().all(|&(_, n)| n),
+                "{handles:?}"
+            );
+        }
         let handles = heap_handles_of_ps(readfirstlane_s2, false);
         assert!(
             !handles.is_empty() && handles.iter().all(|&(_, n)| !n),
