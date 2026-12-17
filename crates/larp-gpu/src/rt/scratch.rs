@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{BatchWrites, CachedDecodes, DecodeKey, Holds, Lease, Range, RecycledRtIo, Structure};
+use super::{BatchWrites, CachedDecodes, DecodeKey, Holds, Lease, PostBuild, Range, RecycledRtIo, Structure};
 use super::megakernel::{DecodeSpec, PositionSpec, TriangleSpec};
 use crate::sparse::Span;
 
@@ -54,6 +54,8 @@ pub(super) struct Lists {
     pub(super) tri_specs: Vec<TriangleSpec>,
     pub(super) copy_lens: Vec<(u64, u64)>,
     pub(super) prealloc_ranges: Vec<Option<Arc<Range>>>,
+    pub(super) prealloc_leases: Vec<Option<Arc<Lease>>>,
+    pub(super) slim_waits: Vec<(u64, Arc<Lease>, (Arc<PostBuild>, u32))>,
     pub(super) ranges: Vec<(u64, u64)>,
     pub(super) active_scratch: BatchWrites,
     pub(super) active_dest: BatchWrites,
@@ -86,6 +88,8 @@ impl Drop for Guard {
         lists.active_dest.clear();
         lists.active_scratch.clear();
         lists.ranges.clear();
+        lists.slim_waits.clear();
+        lists.prealloc_leases.clear();
         lists.prealloc_ranges.clear();
         lists.copy_lens.clear();
         lists.tri_specs.clear();

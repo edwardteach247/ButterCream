@@ -931,12 +931,31 @@ pub(crate) fn trim_pools() -> u64 {
         let bytes: u64 = pool.iter().map(|s| s.cap).sum();
         (std::mem::take(&mut *pool), bytes)
     };
+    let (staging_items, staging_bytes) = {
+        let mut s = staging_slabs();
+        let empty_ids: Vec<u64> = s.by_id.iter().filter(|(_, b)| b.used == 0).map(|(&id, _)| id).collect();
+        let mut items = Vec::with_capacity(empty_ids.len());
+        let mut bytes = 0u64;
+        for id in empty_ids {
+            if let Some(b) = s.by_id.remove(&id) {
+                bytes += b.len;
+                items.push(b.resource);
+            }
+        }
+        (items, bytes)
+    };
     drop(uav_items);
     drop(io_items);
     for slab in live_items {
         crate::host::retire(slab.resource);
     }
-    uav_bytes + io_bytes + live_bytes
+    if !staging_items.is_empty() {
+        C[C_SLABS_RELEASED].fetch_add(staging_items.len() as u64, Ordering::Relaxed);
+        for res in staging_items {
+            crate::host::retire(res);
+        }
+    }
+    uav_bytes + io_bytes + live_bytes + staging_bytes
 }
 
 /// Relieves RT transient pools (and inactive BLAS struct cache if still over
@@ -1325,28 +1344,53 @@ impl RehydrateFingerprint {
         self.header_hash == other.header_hash && self.ranges == other.ranges
     }
 
-    fn capture(d: u64) -> Option<Self> {
-        let h = header(d + 8).ok()?;
+    fn capture_from_header(hdr_words: [u32; 6]) -> Option<Self> {
+        let h = header_words(hdr_words).ok()?;
         if h.top || (h.flags & 0x1 != 0) {
             return None;
         }
         let mut hh = 0xcbf2_9ce4_8422_2325u64;
         hh = fnv_word(hh, u64::from(h.flags));
         hh = fnv_word(hh, u64::from(h.count));
-        let n = committed_array_cap(h.descs, h.count, 56) as u64;
-        if n < u64::from(h.count) {
+        let n = committed_array_cap(h.descs, h.count, 56);
+        if n < h.count as usize {
             return None;
         }
-        let mut ranges = Vec::with_capacity(n as usize * 2);
-        for i in 0..n {
-            let g = h.descs + i * 56;
-            let raw = read::<[u64; 7]>(g)?;
-            let desc = describe(g, 0).ok()?;
-            for (idx, w) in raw.into_iter().enumerate() {
-                // `raw[1]` is `desc.transform` — a transient ring-buffer GPU VA whose
+        const STACK_GEOMS: usize = 8;
+        let mut stack_buf = [[0u32; 14]; STACK_GEOMS];
+        let mut heap_buf: Vec<[u32; 14]> = Vec::new();
+        let raw_geoms: &[[u32; 14]] = if n == 0 {
+            &[]
+        } else {
+            let slice = if n <= STACK_GEOMS {
+                &mut stack_buf[..n]
+            } else {
+                heap_buf.resize(n, [0u32; 14]);
+                &mut heap_buf[..n]
+            };
+            // SAFETY: plain `[u32; 14]` slice of `n * 56` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), n * 56) };
+            if h.descs == 0 || !crate::host::read_title_known(h.descs as *const u8, bytes) {
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    let g = h.descs + (i as u64) * 56;
+                    *slot = read::<[u32; 14]>(g)?;
+                }
+            }
+            slice
+        };
+        let mut ranges = Vec::with_capacity(n * 2);
+        for &gw in raw_geoms {
+            let desc = describe_words(gw, 0).ok()?;
+            for idx in 0..7usize {
+                // Word 1 is `desc.transform` — a transient ring-buffer GPU VA whose
                 // address changes between rehydrates even when the 3x4 matrix contents
                 // are identical (hashed verbatim below). Hash presence only (`10-revictory` `88e5e597`).
-                hh = fnv_word(hh, if idx == 1 { u64::from(desc.transform != 0) } else { w });
+                let w = if idx == 1 {
+                    u64::from(desc.transform != 0)
+                } else {
+                    u64::from(gw[2 * idx]) | (u64::from(gw[2 * idx + 1]) << 32)
+                };
+                hh = fnv_word(hh, w);
             }
             if desc.transform != 0 {
                 let t = read::<[u64; 6]>(desc.transform)?;
@@ -2981,6 +3025,39 @@ struct Lease {
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Lease {}
 
+/// Whether a newly emptied slab should stay cached inside its pool instead of being retired.
+/// Retains at most one idle standard-size (`slab_sz`) staging slab to avoid per-frame D3D12
+/// create/retire churn on transient rehydrate batches; `trim_pools()` releases it under pressure.
+#[inline]
+fn retain_empty_staging_slab(staging: bool, slab_len: u64, slab_sz: u64, other_empty_standard: bool) -> bool {
+    staging && slab_len == slab_sz && !other_empty_standard
+}
+
+#[inline]
+fn needs_rehydrate_staging(rehydrate: bool, compact_rehydrates: bool, job: &Job) -> bool {
+    rehydrate
+        && compact_rehydrates
+        && !job.refused
+        && job.block.is_none()
+        && !job.top
+        && (job.flags & ALLOW_COMPACTION != 0)
+        && (job.flags & 0x1 == 0)
+        && job.info.ResultDataMaxSizeInBytes >= slim::REHYDRATE_COMPACT_MIN_BYTES
+}
+
+fn try_take_existing_slab(s: &mut Slabs, len: u64, slab_own: u64, staging: bool) -> Option<Lease> {
+    if len > slab_own {
+        return None;
+    }
+    let (id, at) = s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?;
+    let b = s.by_id.get_mut(&id)?;
+    b.used += len;
+    let (resource, gpu) = (b.resource.clone(), b.gpu + at);
+    s.leases += 1;
+    s.leased += len;
+    Some(Lease { slab: id, at, len, resource, gpu, staging, cached: AtomicBool::new(false) })
+}
+
 impl Lease {
     /// A range for a structure of `size` bytes in persistent [`SLABS`], relieving the BLAS cache on OOM.
     #[allow(dead_code)]
@@ -2994,6 +3071,68 @@ impl Lease {
         Lease::take_once(size, staging).or_else(|| cache::relieve().then(|| Lease::take_once(size, staging)).flatten())
     }
 
+    /// Pre-allocates staging leases for every eligible rehydrate job in `jobs` under a single
+    /// `STAGING_SLABS` lock in steady state (dropping the lock only when a new D3D12 slab must be
+    /// created) so `record_jobs` can keep `MAP.write()` held across the entire batch.
+    fn take_staging_batch_into(jobs: &[Job], out: &mut Vec<Option<Arc<Lease>>>) {
+        out.clear();
+        if !jobs.iter().any(|j| needs_rehydrate_staging(true, true, j)) {
+            return;
+        }
+        out.resize(jobs.len(), None);
+        let slab_sz = slab_size();
+        let slab_own = slab_sz / 2;
+        let mut remaining = 0usize;
+        {
+            let mut s = staging_slabs();
+            for (k, job) in jobs.iter().enumerate() {
+                if !needs_rehydrate_staging(true, true, job) {
+                    continue;
+                }
+                let len = job.info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
+                if let Some(lease) = try_take_existing_slab(&mut s, len, slab_own, true) {
+                    out[k] = Some(Arc::new(lease));
+                } else {
+                    remaining += 1;
+                }
+            }
+        }
+        if remaining == 0 {
+            return;
+        }
+        for k in 0..jobs.len() {
+            if out[k].is_some() || !needs_rehydrate_staging(true, true, &jobs[k]) {
+                continue;
+            }
+            let size = jobs[k].info.ResultDataMaxSizeInBytes;
+            let len = size.max(1).next_multiple_of(256);
+            let Some(lease) = Lease::take_in(size, true) else {
+                continue;
+            };
+            out[k] = Some(Arc::new(lease));
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+            if len <= slab_own {
+                let mut s = staging_slabs();
+                for j in (k + 1)..jobs.len() {
+                    if out[j].is_some() || !needs_rehydrate_staging(true, true, &jobs[j]) {
+                        continue;
+                    }
+                    let jlen = jobs[j].info.ResultDataMaxSizeInBytes.max(1).next_multiple_of(256);
+                    if let Some(next_lease) = try_take_existing_slab(&mut s, jlen, slab_own, true) {
+                        out[j] = Some(Arc::new(next_lease));
+                        remaining -= 1;
+                    }
+                }
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
     /// over half a slab bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take_once(size: u64, staging: bool) -> Option<Lease> {
@@ -3001,20 +3140,7 @@ impl Lease {
         let slab_sz = slab_size();
         let slab_own = slab_sz / 2;
         let lock_pool = || if staging { staging_slabs() } else { slabs() };
-        let try_existing = |s: &mut Slabs| -> Option<Lease> {
-            let (id, at) = if len > slab_own {
-                return None;
-            } else {
-                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))?
-            };
-            let b = s.by_id.get_mut(&id)?;
-            b.used += len;
-            let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-            s.leases += 1;
-            s.leased += len;
-            Some(Lease { slab: id, at, len, resource, gpu, staging, cached: AtomicBool::new(false) })
-        };
-        if let Some(lease) = try_existing(&mut lock_pool()) {
+        if let Some(lease) = try_take_existing_slab(&mut lock_pool(), len, slab_own, staging) {
             return Some(lease);
         }
         // Allocate the new D3D12 slab buffer outside the pool lock so other recording
@@ -3055,11 +3181,22 @@ impl Drop for Lease {
             let mut s = if self.staging { staging_slabs() } else { slabs() };
             s.leases -= 1;
             s.leased -= self.len;
-            match s.by_id.get_mut(&self.slab) {
-                Some(b) => {
-                    b.free.give(self.at, self.len);
-                    b.used -= self.len;
-                    if b.used == 0 { s.by_id.remove(&self.slab) } else { None }
+            let empty_len = s.by_id.get_mut(&self.slab).and_then(|b| {
+                b.free.give(self.at, self.len);
+                b.used -= self.len;
+                (b.used == 0).then_some(b.len)
+            });
+            match empty_len {
+                Some(slab_len) => {
+                    let slab_sz = slab_size();
+                    let other_empty = self.staging
+                        && slab_len == slab_sz
+                        && s.by_id.iter().any(|(&id, o)| id != self.slab && o.used == 0 && o.len == slab_sz);
+                    if retain_empty_staging_slab(self.staging, slab_len, slab_sz, other_empty) {
+                        None
+                    } else {
+                        s.by_id.remove(&self.slab)
+                    }
                 }
                 None => None,
             }
@@ -3071,13 +3208,23 @@ impl Drop for Lease {
     }
 }
 
-/// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
 #[cfg(feature = "diagnostics")]
-fn slab_counts() -> (u64, u64, usize, u64, usize) {
-    let s = slabs();
+fn slab_counts_in(s: &Slabs) -> (u64, u64, usize, u64, usize) {
     let slab_sz = slab_size();
     let own = s.by_id.values().filter(|b| b.len != slab_sz).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+}
+
+/// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
+#[cfg(feature = "diagnostics")]
+fn slab_counts() -> (u64, u64, usize, u64, usize) {
+    slab_counts_in(&slabs())
+}
+
+/// The staging slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
+#[cfg(feature = "diagnostics")]
+fn staging_slab_counts() -> (u64, u64, usize, u64, usize) {
+    slab_counts_in(&staging_slabs())
 }
 
 // ---- cached decoded packed index buffers for updatable BLASes ----
@@ -4790,6 +4937,11 @@ static LEAF_OPAQUE_PROMOTED: AtomicU64 = AtomicU64::new(0);
 static LEAF_OPAQUE_LOGGED: std::sync::Once = std::sync::Once::new();
 const LEAF_OPAQUE_MAX_LEAVES: u32 = 1 << 22;
 
+const LEAF_SEEN: u8 = 0x1;
+const LEAF_NON_OPAQUE: u8 = 0x2;
+const LEAF_SKIP: u8 = 0x4;
+
+#[cfg(test)]
 fn apply_leaf_opaque_flags(
     geometries: &mut [D3D12_RAYTRACING_GEOMETRY_DESC],
     seen: &[u32],
@@ -4810,21 +4962,60 @@ fn apply_leaf_opaque_flags(
     promoted
 }
 
-fn promote_opaque_from_leaves(job: &mut Job, desc: u64, cpu: u64, i: u64) {
-    if !leaf_opaque_enabled() || job.top || job.geometries.is_empty() {
+/// Scans `n` packed dehydrated leaf entries (`3 * n` 24-bit geometry indices followed by `n` flag
+/// bytes). Returns `true` as soon as every promotable geometry (`states[g] & LEAF_SKIP == 0`) has
+/// seen a non-opaque leaf (`*remaining == 0`), allowing the caller to skip remaining leaf chunks.
+#[inline]
+fn scan_leaf_chunk(bytes: &[u8], n: usize, states: &mut [u8], remaining: &mut usize) -> bool {
+    let num_geoms = states.len();
+    for l in 0..n {
+        let gi = u32::from_le_bytes([bytes[3 * l], bytes[3 * l + 1], bytes[3 * l + 2], 0]) as usize;
+        if gi < num_geoms {
+            let st = &mut states[gi];
+            if *st & (LEAF_SKIP | LEAF_NON_OPAQUE) == 0 {
+                if (bytes[3 * n + l] & 1) == 0 {
+                    *st |= LEAF_NON_OPAQUE;
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        return true;
+                    }
+                } else {
+                    *st |= LEAF_SEEN;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64) {
+    if !leaf_opaque_enabled() || job.top || job.geometries.is_empty() || source == 0 {
         return;
     }
-    if job
-        .geometries
-        .iter()
-        .all(|g| (g.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) != 0)
-    {
+    const STACK_GEOMS: usize = 64;
+    let num_geoms = job.geometries.len();
+    let mut stack_states = [0u8; STACK_GEOMS];
+    let mut heap_states: Vec<u8> = Vec::new();
+    let states: &mut [u8] = if num_geoms <= STACK_GEOMS {
+        &mut stack_states[..num_geoms]
+    } else {
+        heap_states.resize(num_geoms, 0);
+        &mut heap_states[..num_geoms]
+    };
+    let mut remaining = 0usize;
+    for (g, desc) in job.geometries.iter().enumerate() {
+        if (desc.Flags.0 & D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0) != 0 {
+            states[g] = LEAF_SKIP;
+        } else {
+            remaining += 1;
+        }
+    }
+    if remaining == 0 {
         return;
     }
     let taken = |at: u64, len: usize| crate::regions::touches_taken(at as usize, len);
-    let source = read::<u64>(desc + 0x20).unwrap_or(0);
     let header = if cpu != 0 { read::<u64>(cpu + 8 * i).unwrap_or(0) } else { source };
-    if header == 0 || source == 0 || taken(header, 0x38) {
+    if header == 0 || taken(header, 0x38) {
         return;
     }
     let Some(h) = read::<[u32; 14]>(header) else {
@@ -4834,9 +5025,6 @@ fn promote_opaque_from_leaves(job: &mut Job, desc: u64, cpu: u64, i: u64) {
     if leaves == 0 || leaves > LEAF_OPAQUE_MAX_LEAVES {
         return;
     }
-    let num_geoms = job.geometries.len();
-    let mut seen = vec![0u32; num_geoms];
-    let mut non_opaque = vec![false; num_geoms];
     thread_local! {
         static LEAF_BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -4851,14 +5039,8 @@ fn promote_opaque_from_leaves(job: &mut Job, desc: u64, cpu: u64, i: u64) {
             if !crate::host::read_title(at as *const u8, bytes) {
                 return false;
             }
-            for l in 0..n {
-                let gi = u32::from_le_bytes([bytes[3 * l], bytes[3 * l + 1], bytes[3 * l + 2], 0]) as usize;
-                if gi < num_geoms {
-                    seen[gi] = seen[gi].saturating_add(1);
-                    if (bytes[3 * n + l] & 1) == 0 {
-                        non_opaque[gi] = true;
-                    }
-                }
+            if scan_leaf_chunk(bytes, n, states, &mut remaining) {
+                return false;
             }
         }
         true
@@ -4866,7 +5048,15 @@ fn promote_opaque_from_leaves(job: &mut Job, desc: u64, cpu: u64, i: u64) {
     if !ok {
         return;
     }
-    let promoted = apply_leaf_opaque_flags(&mut job.geometries, &seen, &non_opaque);
+    let mut promoted = 0u64;
+    for (g, desc) in job.geometries.iter_mut().enumerate() {
+        if states[g] == LEAF_SEEN {
+            desc.Flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(
+                desc.Flags.0 | D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0,
+            );
+            promoted += 1;
+        }
+    }
     if promoted > 0 {
         let total = LEAF_OPAQUE_PROMOTED.fetch_add(promoted, Ordering::Relaxed) + promoted;
         LEAF_OPAQUE_LOGGED.call_once(|| {
@@ -4885,24 +5075,71 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let Some(ready) = ready() else { return };
     let p78_t0 = p78_prof_enabled().then(std::time::Instant::now);
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
-    let mut jobs = Vec::new();
-    // (the description's index, its address, its destination)
-    let safe_count = committed_array_cap(descs as u64, count, 48) as u64;
-    let dests: Vec<(u64, u64, u64)> = (0..safe_count)
-        .filter_map(|i| {
-            let d = descs as u64 + i * 48;
-            read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
+    let safe_count = committed_array_cap(descs as u64, count, 48);
+    if safe_count == 0 {
+        if let Some(t0) = p78_t0 {
+            P78_RT_PROF.rehyd_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            P78_RT_PROF.rehyd_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    // Batch-read all `safe_count * 48` bytes of `RehydrateDesc` once (stack buffer for `<= 8`).
+    const STACK_REHYD: usize = 8;
+    let mut stack_buf = [[0u32; 12]; STACK_REHYD];
+    let mut heap_buf: Vec<[u32; 12]> = Vec::new();
+    let raw_descs: &[[u32; 12]] = {
+        let slice = if safe_count <= STACK_REHYD {
+            &mut stack_buf[..safe_count]
+        } else {
+            heap_buf.resize(safe_count, [0u32; 12]);
+            &mut heap_buf[..safe_count]
+        };
+        // SAFETY: plain `[u32; 12]` slice of `safe_count * 48` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr().cast::<u8>(), safe_count * 48) };
+        if descs.is_null() || !crate::host::read_title_known(descs, bytes) {
+            for (i, slot) in slice.iter_mut().enumerate() {
+                let d = descs as u64 + (i as u64) * 48;
+                *slot = read::<[u32; 12]>(d).unwrap_or([0u32; 12]);
+            }
+        }
+        slice
+    };
+    let u64_w = |w: &[u32; 12], idx: usize| u64::from(w[idx]) | (u64::from(w[idx + 1]) << 32);
+    struct RehydEntry {
+        i: u64,
+        dest: u64,
+        hdr: [u32; 6],
+        source: u64,
+    }
+    let dests: Vec<RehydEntry> = raw_descs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let dest = u64_w(w, 0);
+            (dest != 0).then_some(RehydEntry {
+                i: i as u64,
+                dest,
+                hdr: [w[2], w[3], w[4], w[5], w[6], w[7]],
+                source: u64_w(w, 8),
+            })
         })
         .collect();
-    wait_if_any_inflight_dest(dests.iter().map(|&(_, _, dest)| dest), WAIT_REHYD);
+    if dests.is_empty() {
+        if let Some(t0) = p78_t0 {
+            P78_RT_PROF.rehyd_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            P78_RT_PROF.rehyd_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    wait_if_any_inflight_dest(dests.iter().map(|e| e.dest), WAIT_REHYD);
     let caching = cache::mode() != cache::OFF;
     let dedup_on = rehydrate_dedup_enabled();
-    // Pre-capture fingerprints & check `MAP` ONCE under a single shared `map_read()`
-    // instead of acquiring `map_read()` twice per item (`contains_key` + `get`).
+    // Pre-capture fingerprints from pre-read header words & check `MAP` ONCE under a single
+    // shared `map_read()` instead of acquiring `map_read()` twice per item (`contains_key` + `get`).
     let mut fps: Vec<Option<RehydrateFingerprint>> = Vec::with_capacity(dests.len());
     if dedup_on {
-        for &(_, d, _) in &dests {
-            fps.push(RehydrateFingerprint::capture(d));
+        for e in &dests {
+            fps.push(RehydrateFingerprint::capture_from_header(e.hdr));
         }
     } else {
         fps.resize_with(dests.len(), || None);
@@ -4911,8 +5148,8 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let mut over = 0usize;
     let mut dedup_skips = 0u64;
     if let Some(m) = map_read().as_ref() {
-        for (idx, &(_, _, dest)) in dests.iter().enumerate() {
-            if let Some(s) = m.get(&dest) {
+        for (idx, e) in dests.iter().enumerate() {
+            if let Some(s) = m.get(&e.dest) {
                 over += 1;
                 if let Some(ref cur_fp) = fps[idx]
                     && !s.top
@@ -4931,23 +5168,25 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     if dedup_skips != 0 {
         C[C_REHYDRATE_DEDUP_SKIP].fetch_add(dedup_skips, Ordering::Relaxed);
     }
+    let mut jobs = Vec::with_capacity(dests.len());
+    let mut shadow_cache = ShadowCache::default();
     let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let compact_rehydrates = slim::compact_active();
-    for ((i, d, dest), (fp, skip)) in dests.into_iter().zip(fps.into_iter().zip(skip_unchanged)) {
+    for (e, (fp, skip)) in dests.into_iter().zip(fps.into_iter().zip(skip_unchanged)) {
         if skip {
             continue;
         }
-        let key = if caching { cache::key(d) } else { None };
+        let key = if caching { cache::key_from_header(e.hdr) } else { None };
         if let Some(k) = &key
             && let Some(hit) = cache::look(k)
         {
-            reuse(dest, hit, fp);
+            reuse(e.dest, hit, fp);
             continue;
         }
-        if let Some(mut job) = job(dest, d + 8) {
+        if let Some(mut job) = job_from_header(e.dest, e.hdr, Some(&mut shadow_cache)) {
             job.flags &= !0x20;
             if !job.top && job.flags & 0x1 == 0 {
-                promote_opaque_from_leaves(&mut job, d, cpu as u64, i);
+                promote_opaque_from_leaves(&mut job, e.source, cpu as u64, e.i);
                 if slim::compact_at_build(compact_rehydrates, job.top, job.flags) {
                     job.flags |= ALLOW_COMPACTION;
                 }
@@ -4956,13 +5195,13 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             size_job(ready, &mut job);
             let result_bytes = job.info.ResultDataMaxSizeInBytes;
             #[cfg(feature = "diagnostics")]
-            leaf_flags(&job, d, cpu as u64, i);
+            leaf_flags(&job, descs as u64 + e.i * 48, cpu as u64, e.i);
             if let Some(k) = key {
-                keyed.push((dest, k, result_bytes));
+                keyed.push((e.dest, k, result_bytes));
             }
             jobs.push(job);
         } else {
-            refuse_build(&mut jobs, dest, clear_destination);
+            refuse_build(&mut jobs, e.dest, clear_destination);
         }
     }
     record_inner(list, jobs, true, keyed);
@@ -5457,16 +5696,8 @@ impl ShadowCache {
     }
 }
 
-/// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
-/// structure at `dest`; on refusal the caller clears the destination in batch order (`#6887`).
-fn job(dest: u64, inputs: u64) -> Option<Job> {
-    let Some(w) = read::<[u32; 6]>(inputs) else {
-        Refusal::Unreadable.count();
-        return None;
-    };
-    job_from_header(dest, w, None)
-}
-
+/// The host form of the 24-byte D3D12 inputs header `w` (type, flags, count, layout, pointer) for
+/// a structure at `dest`; on refusal the caller clears the destination in batch order (`#6887`).
 fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowCache>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
@@ -7340,10 +7571,11 @@ fn record_jobs(
         return false;
     }
     let compact_rehydrates = slim::compact_active();
-    if compact_rehydrates
-        && let Some(dl) = defer_list
-    {
-        slim::compact_waiting(l, dl, compute_pending);
+    // Prefer draining queued compactions on async streaming rehydrate batches (`larp-rt-record`,
+    // off `p78: build_b`; `record_inner` already noted `rt_write` on the title list), falling
+    // back to the sync `defer_list` call on frames without rehydrates.
+    if compact_rehydrates && ((rehydrate && compute_pending.is_some()) || defer_list.is_some()) {
+        slim::compact_waiting(l, defer_list, compute_pending);
     }
     l.mark_gpu_work();
     // `W9C+-3` (`LARP_RT_RECORD_SCRATCH`): reuse per-thread scratch vector heap
@@ -8053,6 +8285,12 @@ fn record_jobs(
             }
         }
     }
+    // Pre-allocate `STAGING_SLABS` leases once before `'jobs` so `MAP.write()` stays held
+    // across contiguous compactable rehydrate jobs instead of bouncing `MAP` + `STAGING_SLABS` per item.
+    sc.prealloc_leases.clear();
+    if rehydrate && compact_rehydrates {
+        Lease::take_staging_batch_into(jobs, &mut sc.prealloc_leases);
+    }
     // Keep `omm_pins` alive until after `BuildRaytracingAccelerationStructure` finishes!
     let mut omm_pins: Vec<OmmBuildPin> = Vec::new();
     {
@@ -8196,22 +8434,25 @@ fn record_jobs(
                 }
             }
             let info = job.info;
-            let do_rehydrate_staging = rehydrate
-                && compact_rehydrates
-                && !job.top
-                && (job.flags & ALLOW_COMPACTION != 0)
-                && (job.flags & 0x1 == 0)
-                && info.ResultDataMaxSizeInBytes >= slim::REHYDRATE_COMPACT_MIN_BYTES;
+            let do_rehydrate_staging = needs_rehydrate_staging(rehydrate, compact_rehydrates, job);
             let mut in_place_rehydrate = false;
             let destination = match &job.block {
                 Some(block) => Some((block.resource.clone(), job.dest, None)),
                 None if do_rehydrate_staging => {
                     // Two-pool `STAGING_SLABS` -> persistent `SLABS` (`W9C-5` / `17-revive`):
-                    // build compactable static rehydrated BLASes into transient staging slabs
-                    // so staging slabs drain completely to 0 once compacted.
-                    batch_map = None;
-                    Lease::take_in(info.ResultDataMaxSizeInBytes, true)
-                        .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l))))
+                    // consume the batch-preallocated staging lease without dropping `MAP.write()`,
+                    // falling back to an out-of-lock allocation only if OMM grew the required size.
+                    match sc.prealloc_leases.get_mut(k).and_then(Option::take) {
+                        Some(pre) if pre.len >= info.ResultDataMaxSizeInBytes => {
+                            Some((pre.resource.clone(), pre.gpu, Some(pre)))
+                        }
+                        too_small => {
+                            batch_map = None;
+                            drop(too_small);
+                            Lease::take_in(info.ResultDataMaxSizeInBytes, true)
+                                .map(|l| (l.resource.clone(), l.gpu, Some(Arc::new(l))))
+                        }
+                    }
                 }
                 None => {
                     // Non-compactable rehydrate, cached static BLAS, or `LARP_RT_REFIT_LEASE`
@@ -8555,8 +8796,8 @@ fn record_jobs(
             ) {
                 sc.dropped_structures.push(old);
             }
-            if let Some((ref lease_w, ref slot_w)) = slim_wait {
-                slim::wait(job.dest, lease_w, slot_w);
+            if let Some((lease_w, slot_w)) = slim_wait {
+                sc.slim_waits.push((job.dest, lease_w, slot_w));
             }
             sc.descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -8643,6 +8884,9 @@ fn record_jobs(
         };
         Some(scratch)
     };
+    if !sc.slim_waits.is_empty() {
+        slim::wait_batch(sc.slim_waits.drain(..));
+    }
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |(s, _)| unsafe { s.GetGPUVirtualAddress() });
     if let Some(p) = compute_pending {
@@ -11551,6 +11795,7 @@ pub(crate) fn report(frames: f64) {
     );
     {
         let (leases, leased, slabs, slab_bytes, own) = slab_counts();
+        let (st_leases, st_leased, st_slabs, st_slab_bytes, st_own) = staging_slab_counts();
         let (dec_entries, dec_used, dec_slabs, dec_cap) = decode_slab_counts();
         let mb = |b: u64| b as f64 / (1 << 20) as f64;
         let sub_hit = SUBSET_STATS[0].swap(0, Ordering::Relaxed);
@@ -11574,7 +11819,7 @@ pub(crate) fn report(frames: f64) {
              in {slabs} buffers of the layer's ({:.1} MB; of them {own} of one structure); per frame: buffers made \
              {:.2}, released {:.2}; structures ended with their memory {:.2} (of them in no such buffer {:.2}); \
              rehydrates at an address where a structure stands {:.2} (dedup_skip {:.2}); instances of top-level builds naming a \
-             structure ended with its memory {:.2} (must be 0); cached decode slices {dec_entries} ({:.2}/{:.2} MB in {dec_slabs} slabs); tlas_subset hit={sub_hit} fb_none={sub_none} fb_miss={sub_miss} avg_blas={:.1}; tops=[{}]",
+             structure ended with its memory {:.2} (must be 0); cached decode slices {dec_entries} ({:.2}/{:.2} MB in {dec_slabs} slabs); tlas_subset hit={sub_hit} fb_none={sub_none} fb_miss={sub_miss} avg_blas={:.1}; tops=[{}]; staging ranges {st_leases} ({:.1} MB) in {st_slabs} slabs ({:.1} MB; own {st_own})",
             mb(leased),
             mb(slab_bytes),
             per(C_SLABS_MADE),
@@ -11588,6 +11833,8 @@ pub(crate) fn report(frames: f64) {
             mb(dec_cap),
             if sub_hit > 0 { sub_ent as f64 / sub_hit as f64 } else { 0.0 },
             top_detail.join(", "),
+            mb(st_leased),
+            mb(st_slab_bytes),
         );
     }
     {
@@ -12379,6 +12626,46 @@ mod live_parts_tests {
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
         assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
         assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+    }
+
+    #[test]
+    fn scan_leaf_chunk_early_exits_and_tracks_bitflags() {
+        use super::{LEAF_NON_OPAQUE, LEAF_SEEN, LEAF_SKIP, scan_leaf_chunk};
+        let pack = |entries: &[(u32, u8)]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(entries.len() * 4);
+            for &(gi, _) in entries {
+                out.extend_from_slice(&gi.to_le_bytes()[..3]);
+            }
+            for &(_, fl) in entries {
+                out.push(fl);
+            }
+            out
+        };
+        // geom 0: candidate (all opaque); geom 1: candidate (mixed); geom 2: already opaque (skip); geom 3: unseen.
+        let mut states = [0u8, 0, LEAF_SKIP, 0];
+        let mut rem = 3usize;
+        let chunk = pack(&[(0, 1), (1, 1), (1, 0), (1, 0), (2, 0), (99, 0)]);
+        assert!(!scan_leaf_chunk(&chunk, 6, &mut states, &mut rem));
+        assert_eq!(rem, 2, "duplicate non-opaque leaves must not double-decrement");
+        assert_eq!(states[0], LEAF_SEEN);
+        assert_ne!(states[1] & LEAF_NON_OPAQUE, 0);
+        assert_eq!(states[2], LEAF_SKIP);
+        assert_eq!(states[3], 0);
+
+        // Once remaining candidates see a non-opaque leaf, scan returns `true` for immediate early exit.
+        let chunk2 = pack(&[(0, 0), (3, 0), (0, 1)]);
+        assert!(scan_leaf_chunk(&chunk2, 3, &mut states, &mut rem));
+        assert_eq!(rem, 0);
+    }
+
+    #[test]
+    fn retain_empty_staging_slab_keeps_at_most_one_standard_slab() {
+        use super::retain_empty_staging_slab;
+        let sz = 4 << 20;
+        assert!(!retain_empty_staging_slab(false, sz, sz, false)); // persistent SLABS always release
+        assert!(!retain_empty_staging_slab(true, 3 << 20, sz, false)); // own-slab always releases
+        assert!(retain_empty_staging_slab(true, sz, sz, false)); // keep first idle standard staging slab
+        assert!(!retain_empty_staging_slab(true, sz, sz, true)); // release second idle standard staging slab
     }
 
     #[test]

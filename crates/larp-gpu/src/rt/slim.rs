@@ -18,7 +18,7 @@
 //!   replacement shader reads them (`!crate::shader_replace::positions_read()`).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -123,7 +123,12 @@ pub(super) const REHYDRATE_COMPACT_MIN_BYTES: u64 = 4096;
 /// submission epoch while guaranteeing forward progress on single `> 16 MiB` BLASes.
 const COMPACT_SUBMISSION_MAX_COUNT: usize = 4;
 const COMPACT_SUBMISSION_MAX_BYTES: u64 = 16 << 20;
+/// Bounded per-frame dead-entry prune and live-entry scan limits inside `compact_waiting`
+/// so large `WAITING` queues never hold `WAITING` or `MAP.read()` across thousands of entries.
+const COMPACT_PRUNE_CAP: usize = 256;
+const COMPACT_SCAN_CAP: usize = 64;
 
+#[derive(Clone, Copy)]
 struct CompactSubmissionBudget {
     epoch: u64,
     count: usize,
@@ -133,6 +138,16 @@ struct CompactSubmissionBudget {
 impl CompactSubmissionBudget {
     const fn new() -> Self {
         Self { epoch: u64::MAX, count: 0, bytes: 0 }
+    }
+
+    #[inline]
+    fn snapshot(&self, epoch: u64) -> Self {
+        if self.epoch != epoch { Self { epoch, count: 0, bytes: 0 } } else { *self }
+    }
+
+    #[inline]
+    fn count_full(&self) -> bool {
+        self.count >= COMPACT_SUBMISSION_MAX_COUNT
     }
 
     fn try_admit(&mut self, epoch: u64, size: u64) -> bool {
@@ -211,6 +226,8 @@ struct Waiting {
 
 /// In build order (so in frame order). Lock order: always acquired AFTER `super::MAP`, never before.
 static WAITING: Mutex<VecDeque<Waiting>> = Mutex::new(VecDeque::new());
+/// Lock-free mirror of `WAITING.len()` updated under `WAITING` for fast empty skips and logging.
+static WAITING_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// The frame [`compact_waiting`] last looked at the waiting queue.
 static LOOKED: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -244,25 +261,72 @@ fn same(s: &Structure, lease: &Arc<Lease>, post: &Arc<PostBuild>, slot: u32) -> 
         && !lease.cached.load(Ordering::Relaxed)
 }
 
-/// Registers a rehydrated bottom-level structure built with `ALLOW_COMPACTION` to be compacted
-/// once its build finishes and it has aged [`MIN_AGE`] frames unchanged.
-/// (May be called under `super::MAP`'s lock: `WAITING` is always taken after `MAP`, never before.)
-pub(super) fn wait(name: u64, lease: &Arc<Lease>, post: &(Arc<PostBuild>, u32)) {
-    let w = Waiting {
-        name,
-        lease: Arc::downgrade(lease),
-        post: Arc::downgrade(&post.0),
-        slot: post.1,
-        at: crate::frame::current(),
-    };
-    let gone = {
-        let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        q.push_back(w);
-        (q.len() > MOST_WAITING).then(|| q.pop_front()).flatten()
-    };
-    if gone.is_some() {
-        add(S_OVERFLOW, 1);
+/// Registers a batch of rehydrated bottom-level structures built with `ALLOW_COMPACTION` to be
+/// compacted once their builds finish and they have aged [`MIN_AGE`] frames unchanged.
+/// Acquires `WAITING` once per batch (and drops any overflowed entries outside the lock).
+pub(super) fn wait_batch(items: impl IntoIterator<Item = (u64, Arc<Lease>, (Arc<PostBuild>, u32))>) {
+    let mut iter = items.into_iter().peekable();
+    if iter.peek().is_none() {
+        return;
     }
+    let at = crate::frame::current();
+    let mut overflow = 0u64;
+    let mut evicted = Vec::new();
+    {
+        let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, lease, post) in iter {
+            q.push_back(Waiting {
+                name,
+                lease: Arc::downgrade(&lease),
+                post: Arc::downgrade(&post.0),
+                slot: post.1,
+                at,
+            });
+            if q.len() > MOST_WAITING
+                && let Some(gone) = q.pop_front()
+            {
+                overflow += 1;
+                evicted.push(gone);
+            }
+        }
+        WAITING_LEN.store(q.len(), Ordering::Release);
+    }
+    drop(evicted);
+    if overflow > 0 {
+        add(S_OVERFLOW, overflow);
+    }
+}
+
+/// Pops at most `scan_cap` live aged entries and prunes at most `prune_cap` dead aged entries
+/// from the front of `q` (which is ordered by insertion frame).
+fn pop_aged_bounded<T>(
+    q: &mut VecDeque<T>,
+    now: u64,
+    min_age: u64,
+    prune_cap: usize,
+    scan_cap: usize,
+    frame_of: impl Fn(&T) -> u64,
+    is_dead: impl Fn(&T) -> bool,
+) -> (Vec<T>, Vec<T>) {
+    let mut taken = Vec::new();
+    let mut pruned = Vec::new();
+    while taken.len() < scan_cap {
+        let Some(front) = q.front() else { break };
+        if now.saturating_sub(frame_of(front)) < min_age {
+            break;
+        }
+        if is_dead(front) {
+            if pruned.len() >= prune_cap {
+                break;
+            }
+            if let Some(dead) = q.pop_front() {
+                pruned.push(dead);
+            }
+        } else if let Some(live) = q.pop_front() {
+            taken.push(live);
+        }
+    }
+    (taken, pruned)
 }
 
 struct Job {
@@ -270,64 +334,82 @@ struct Job {
     lease: Arc<Lease>,
     post: Arc<PostBuild>,
     slot: u32,
+    at: u64,
     from_gpu: u64,
     from_size: u64,
     written: u64,
+    compacted_len: u64,
 }
 
-/// Once per frame at RT build recording: compacts up to [`MOST_A_FRAME`] waiting rehydrated
-/// structures whose compacted size is already available (checked non-blockingly via
-/// `Structure::qword_nowait`). Records directly onto `l` (either `buildq`'s async-compute
-/// `HostList` when `compute_pending` is `Some`, or the inline graphics `HostList` otherwise).
+/// Once per frame at RT build recording: compacts up to `COMPACT_SUBMISSION_MAX_COUNT` (capped at
+/// [`MOST_A_FRAME`]) waiting rehydrated structures whose compacted size is already available
+/// (checked non-blockingly via `Structure::qword_nowait`). Records directly onto `l` (either
+/// `buildq`'s async-compute `HostList` when `compute_pending` is `Some`, or the inline graphics
+/// `HostList` otherwise). `defer_list` may be `None` when the caller already noted `rt_write` on
+/// the title list (e.g. `larp-rt-record` async batches).
 pub(super) fn compact_waiting(
     l: &HostList,
-    defer_list: &HostList,
+    defer_list: Option<&HostList>,
     compute_pending: Option<&Arc<buildq::Pending>>,
 ) {
+    if WAITING_LEN.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let now = crate::frame::current();
     if LOOKED.swap(now, Ordering::Relaxed) == now {
         return;
     }
-    let taken: Vec<Waiting> = {
+    let epoch = crate::host::submissions().0;
+    let mut local = SUBMISSION_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).snapshot(epoch);
+    if local.count_full() {
+        return;
+    }
+    let (taken, pruned) = {
         let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        let n = q.iter().take_while(|w| now.saturating_sub(w.at) >= MIN_AGE).count();
-        q.drain(..n).collect()
+        let res = pop_aged_bounded(
+            &mut q,
+            now,
+            MIN_AGE,
+            COMPACT_PRUNE_CAP,
+            COMPACT_SCAN_CAP,
+            |w| w.at,
+            |w| w.lease.strong_count() == 0 || w.post.strong_count() == 0,
+        );
+        WAITING_LEN.store(q.len(), Ordering::Release);
+        res
     };
+    if !pruned.is_empty() {
+        add(S_ENDED, pruned.len() as u64);
+        drop(pruned);
+    }
     if taken.is_empty() {
         return;
     }
     let mut back = Vec::new();
     let mut jobs = Vec::new();
     let mut held = Vec::new();
+    let (mut ended, mut unread, mut not_worth) = (0u64, 0u64, 0u64);
+    let mut iter = taken.into_iter();
     {
         let m = super::map_read();
-        for w in taken {
+        for w in iter.by_ref() {
             let (Some(lease), Some(post)) = (w.lease.upgrade(), w.post.upgrade()) else {
-                add(S_ENDED, 1);
+                ended += 1;
                 continue;
             };
             let Some(s) = m.as_ref().and_then(|m| m.get(&w.name)).filter(|s| same(s, &lease, &post, w.slot)) else {
-                add(S_ENDED, 1);
+                ended += 1;
                 held.push(lease);
                 continue;
             };
-            if jobs.len() >= MOST_A_FRAME {
-                back.push(w);
-                continue;
-            }
             // Non-blocking read: never stall under `MAP.read()` waiting for an in-flight compute build.
             let written = s.compacted.as_ref().map_or(0, Structure::qword_nowait);
             match verdict(now.saturating_sub(w.at), s.size, written) {
                 Verdict::Young | Verdict::Unread => back.push(w),
-                Verdict::GiveUp => add(S_UNREAD, 1),
-                Verdict::NotWorth => add(S_NOT_WORTH, 1),
+                Verdict::GiveUp => unread += 1,
+                Verdict::NotWorth => not_worth += 1,
                 Verdict::Compact(compacted_len) => {
-                    let epoch = crate::host::submissions().0;
-                    let admitted = SUBMISSION_BUDGET
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .try_admit(epoch, compacted_len);
-                    if !admitted {
+                    if !local.try_admit(epoch, compacted_len) {
                         back.push(w);
                         continue;
                     }
@@ -336,20 +418,57 @@ pub(super) fn compact_waiting(
                         lease,
                         post,
                         slot: w.slot,
+                        at: w.at,
                         from_gpu: s.gpu,
                         from_size: s.size,
                         written,
+                        compacted_len,
                     });
+                    if local.count_full() || jobs.len() >= MOST_A_FRAME {
+                        break;
+                    }
                 }
             }
         }
     }
     drop(held);
-    if !back.is_empty() {
+    if ended > 0 {
+        add(S_ENDED, ended);
+    }
+    if unread > 0 {
+        add(S_UNREAD, unread);
+    }
+    if not_worth > 0 {
+        add(S_NOT_WORTH, not_worth);
+    }
+    if !jobs.is_empty() {
+        let mut admitted = Vec::with_capacity(jobs.len());
+        let mut b = SUBMISSION_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        for j in jobs {
+            if b.try_admit(epoch, j.compacted_len) {
+                admitted.push(j);
+            } else {
+                back.push(Waiting {
+                    name: j.name,
+                    lease: Arc::downgrade(&j.lease),
+                    post: Arc::downgrade(&j.post),
+                    slot: j.slot,
+                    at: j.at,
+                });
+            }
+        }
+        drop(b);
+        jobs = admitted;
+    }
+    if !back.is_empty() || iter.len() > 0 {
         let mut q = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for w in iter.rev() {
+            q.push_front(w);
+        }
         for w in back.into_iter().rev() {
             q.push_front(w);
         }
+        WAITING_LEN.store(q.len(), Ordering::Release);
     }
     if jobs.is_empty() {
         return;
@@ -373,8 +492,10 @@ pub(super) fn compact_waiting(
     crate::barriers::rt_settle(l);
     l.mark_gpu_work();
     l.note_rt_write();
-    if compute_pending.is_some() {
-        defer_list.note_rt_write();
+    if compute_pending.is_some()
+        && let Some(dl) = defer_list
+    {
+        dl.note_rt_write();
     }
     crate::cardzones::own(l, "layer: ray-tracing rehydrate compactions (LARP_RT_REHYDRATE_SLIM)");
     // Scoped per-resource AS buffer barriers on only the deduplicated source/destination
@@ -594,10 +715,15 @@ fn named(slim: Slim) -> &'static str {
     }
 }
 
-/// Called from `host.rs`'s 1-second timer; logs every 5 seconds only when `LARP_RT_REHYDRATE_SLIM` is enabled.
+/// Called from `host.rs`'s 1-second timer; logs every 5 seconds once RT is initialized and
+/// either `LARP_RT_REHYDRATE_SLIM` or `LARP_RT_REHYDRATE_COMPACT` is active.
 pub(super) fn second() {
+    if super::made().is_none() {
+        return;
+    }
     let slim = slim();
-    if slim == Slim::default() {
+    let compact = compact_active();
+    if !compact && !slim.positions {
         return;
     }
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
@@ -615,14 +741,15 @@ pub(super) fn second() {
     if !due {
         return;
     }
+    let effective = Slim { compact, positions: slim.positions };
     let c = S.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
-    let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let waiting = WAITING_LEN.load(Ordering::Relaxed);
     let total = |i: usize| T[i].load(Ordering::Relaxed);
     tracing::debug!(
         "LARP_RT_REHYDRATE_SLIM={} in the last 5 s: {}; waiting {waiting}, copies in flight {}; so far {:.1} MB of \
          structures and {:.1} MB of copies of positions saved",
-        named(slim),
-        text(&c, slim, crate::shader_replace::positions_read()),
+        named(effective),
+        text(&c, effective, crate::shader_replace::positions_read()),
         IN_FLIGHT.load(Ordering::Relaxed),
         mb(total(S_FROM).saturating_sub(total(S_TO))),
         mb(total(S_POSITION_BYTES)),
@@ -716,5 +843,43 @@ mod tests {
         // Single oversized BLAS (> 16 MiB) still makes forward progress when count == 0.
         assert!(b.try_admit(12, 24 << 20));
         assert!(!b.try_admit(12, 4 << 10));
+        // Snapshot resets on new epoch and does not mutate the source budget.
+        let mut snap = b.snapshot(13);
+        assert!(!snap.count_full());
+        for _ in 0..COMPACT_SUBMISSION_MAX_COUNT {
+            assert!(snap.try_admit(13, 1 << 20));
+        }
+        assert!(snap.count_full());
+        assert_eq!(b.epoch, 12);
+    }
+
+    #[test]
+    fn pop_aged_bounded_respects_age_prune_cap_scan_cap_and_fifo() {
+        // (id, frame, dead)
+        let mut q = VecDeque::from([
+            (1u32, 0u64, true),
+            (2, 1, false),
+            (3, 2, true),
+            (4, 3, false),
+            (5, 4, false),
+            (6, 90, false), // young at now=100, min_age=30
+        ]);
+        let (taken, pruned) = pop_aged_bounded(&mut q, 100, 30, 2, 2, |e| e.1, |e| e.2);
+        assert_eq!(taken.iter().map(|e| e.0).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(pruned.iter().map(|e| e.0).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(q.iter().map(|e| e.0).collect::<Vec<_>>(), vec![5, 6]);
+
+        // Second call hits young cutoff and stops before id=6.
+        let (taken2, pruned2) = pop_aged_bounded(&mut q, 100, 30, 2, 4, |e| e.1, |e| e.2);
+        assert_eq!(taken2.iter().map(|e| e.0).collect::<Vec<_>>(), vec![5]);
+        assert!(pruned2.is_empty());
+        assert_eq!(q.iter().map(|e| e.0).collect::<Vec<_>>(), vec![6]);
+
+        // Prune cap stops cleanly when the front is packed with dead entries.
+        let mut dead_q: VecDeque<(u32, u64, bool)> = (0..10).map(|i| (i, 0, true)).collect();
+        let (t3, p3) = pop_aged_bounded(&mut dead_q, 100, 30, 3, 4, |e| e.1, |e| e.2);
+        assert!(t3.is_empty());
+        assert_eq!(p3.len(), 3);
+        assert_eq!(dead_q.len(), 7);
     }
 }
