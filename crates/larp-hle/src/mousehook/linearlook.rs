@@ -7,15 +7,13 @@
 //! with `(dt * m_x, dt * m_y)` — i.e., ramp at full 1.0 so turn rate follows
 //! input linearly. Controllers keep the title's original stick ramp.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::{self, mouse};
 
 /// `call 0x140a05220` in the turn node's update (`0x140a05140`).
 const TURN_SCALE_CALL: usize = 0x00a0_51d7;
+const TURN_SCALE_CALL_OLD: [u8; 5] = [0xE8, 0x44, 0x00, 0x00, 0x00];
 /// The turn scales `(a, b)` (`0x140a05220`).
 const TURN_SCALE: usize = 0x00a0_5220;
 /// Its start up to the mode test (`cmp byte [r14 + 0x1d], 1; jne`).
@@ -42,12 +40,6 @@ const OTHER_TIMER: usize = 0x0a95_8358;
 
 /// The image, once the redirect is in (0: not).
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static AFTER: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    /// Calls of the turn scales under way on this thread: `(real_ret, node, a, b)`.
-    static CALLS: RefCell<Vec<(u64, u64, u64, u64)>> = const { RefCell::new(Vec::new()) };
-}
 
 fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
@@ -66,26 +58,22 @@ fn linear_scales(dt: f32, m: [f32; 2]) -> Option<[f32; 2]> {
     (dt.is_finite() && dt > 0.0 && dt <= 0.25 && sane(m[0]) && sane(m[1])).then(|| [dt * m[0], dt * m[1]])
 }
 
-unsafe extern "C" fn scale_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers and stack return slot.
-    let regs = unsafe { &mut *regs };
-    if !applies(mouse::linear_look_now(), mouse::mouse_captured(), gameinput::last_input()) {
+/// Direct Win64 call-site wrapper for `TURN_SCALE_CALL`
+/// (`0x140A051D7 -> 0x140A05220`): verified ABI `(rcx = node, rdx = a, r8 = b, xmm3 = dt: f32) -> void`
+/// with no `r9`/`xmm0..xmm2`/stack args; keeps balanced `CALL`/`RET` (zero RSB poisoning).
+unsafe extern "win64" fn turn_scale_wrapper(node: u64, a: u64, b: u64, dt: f32) {
+    let should_override = applies(mouse::linear_look_now(), mouse::mouse_captured(), gameinput::last_input())
+        && ptr_ok(node)
+        && a != 0
+        && b != 0;
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: verified target `0x140A05220` with matching `(rcx, rdx, r8, xmm3)` Win64 ABI.
+    let orig: unsafe extern "win64" fn(u64, u64, u64, f32) =
+        unsafe { std::mem::transmute(base + TURN_SCALE) };
+    unsafe { orig(node, a, b, dt) };
+    if !should_override {
         return;
     }
-    if !ptr_ok(regs.rcx) || regs.rdx == 0 || regs.r8 == 0 {
-        return;
-    }
-    CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx, regs.rdx, regs.r8)));
-    regs.ret = AFTER.load(Ordering::Relaxed) as u64;
-}
-
-unsafe extern "C" fn scale_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, node, a, b)) = CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: `after_code`'s return-address slot on the stack.
-    unsafe { *slot = ret };
-    let base = BASE.load(Ordering::Relaxed);
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: `node` is the turn node `0x140a05220` just read through the same fields;
         // every pointer is range-checked before dereferencing.
@@ -138,17 +126,15 @@ pub unsafe fn install(base: usize, image_size: usize) {
         tracing::warn!("linear mouse look: the title's turn code differs (another build?): left as it is");
         return;
     }
-    let stub = match callhook::after_stub(scale_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!(error = %e, "linear mouse look: not placed (after_stub failed)");
-            return;
-        }
-    };
-    AFTER.store(stub, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
-    // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
-    match unsafe { callhook::redirect_call(base + TURN_SCALE_CALL, base + TURN_SCALE, scale_entered) } {
+    // SAFETY: the caller's promise; `call_site` checks the exact 5-byte call encoding.
+    match unsafe {
+        larp_loader::call_site(
+            base + TURN_SCALE_CALL,
+            &TURN_SCALE_CALL_OLD,
+            turn_scale_wrapper as *const () as usize,
+        )
+    } {
         Ok(()) => tracing::info!(
             on = mouse::linear_look(),
             "linear mouse look: turn ramp hook placed (no stick acceleration while mouse is in use)"

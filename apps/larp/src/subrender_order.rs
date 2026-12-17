@@ -69,7 +69,6 @@
 
 mod ready;
 
-use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
@@ -185,11 +184,20 @@ const CODE: [(usize, usize, u64); 5] = [
     (0x043c_42a9, 0x38, 0x4ed9_06d0_ed4b_735f),
 ];
 
-/// The calls hooked: the site, the function it calls, what runs before it.
-/// (The row's call first: without it no row's reserve is raised.)
-const CALLS: [(usize, usize, callhook::Before); 4] = [
-    (ROW_CALL, ROW, row as callhook::Before),
-    (RUN_CALL, RUN, running as callhook::Before),
+/// Expected 5-byte `call rel32` encoding for `site -> target` (`larp_loader::call_site`).
+const ROW_CALL_OLD: [u8; 5] = [0xE8, 0x06, 0xDB, 0x40, 0xFC];
+const RUN_CALL_OLD: [u8; 5] = [0xE8, 0x5C, 0x00, 0x00, 0x00];
+
+/// The calls verified in [`check`]: `(site_rva, target_rva)`.
+const CHECKED_CALLS: [(usize, usize); 4] = [
+    (ROW_CALL, ROW),
+    (RUN_CALL, RUN),
+    (MADE_CALL, MADE),
+    (AWAITED_CALL, AWAITED),
+];
+
+/// Before-only calls hooked with [`callhook::redirect_call_int`].
+const BEFORE_CALLS: [(usize, usize, callhook::Before); 2] = [
     (MADE_CALL, MADE, made as callhook::Before),
     (AWAITED_CALL, AWAITED, awaited as callhook::Before),
 ];
@@ -767,26 +775,12 @@ pub(crate) fn ring_is_clean_sorted() -> bool {
     RING_FLAGS.0.load(Relaxed) == 0
 }
 
-/// The stub a task's run returns to.
-static AFTER: AtomicUsize = AtomicUsize::new(0);
-/// The stub the dealing out of a row's shares returns to.
-static DEALT: AtomicUsize = AtomicUsize::new(0);
-
 /// How long each list took, by its key: microseconds, smoothed over the rows.
 /// Sized to 2048 slots (<10% load factor) so linear probing averages ~1.05 steps
 /// instead of ~5.0 under `RING_LOCK`.
 const KEY_TABLE_LEN: usize = 2048;
 static KEYS: [AtomicU64; KEY_TABLE_LEN] = [const { AtomicU64::new(0) }; KEY_TABLE_LEN];
 static MICROS: [AtomicU32; KEY_TABLE_LEN] = [const { AtomicU32::new(0) }; KEY_TABLE_LEN];
-
-thread_local! {
-    /// The task a thread is running: where its run returns to, its key,
-    /// the raw `_rdtsc()` timestamp when it began (zero `Instant::now()` / QPC!),
-    /// its task number in the row, and optional saved priority (`LARP_RECORD_BOOST`).
-    static RUNNING: Cell<Option<(u64, u64, u64, usize, Option<i32>)>> = const { Cell::new(None) };
-    /// Where the dealing out of a row's shares returns to.
-    static DEALING: Cell<u64> = const { Cell::new(0) };
-}
 
 /// Where `key` is kept, taking a free place for it if it has none (`take`).
 #[inline]
@@ -1140,65 +1134,57 @@ unsafe extern "C" fn awaited(regs: *mut Regs) {
     unsafe { order() };
 }
 
-/// (Before a thread runs a task.) Its run returns to [`ran`].
-unsafe extern "C" fn running(regs: *mut Regs) {
-    // SAFETY: the thunk's saved registers; `ret` is the return address,
-    // which the stub takes.
-    let regs = unsafe { &mut *regs };
+/// Direct Win64 call-site wrapper for `RUN_CALL` (`0x1443C430F -> 0x1443C4370`):
+/// keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning) and holds per-call
+/// timing/priority state on the stack instead of rewriting `regs.ret`.
+///
+/// Verified ABI (`0x1443C4370..0x1443C4683`): `(rcx = task, rdx = gctx, r8 = async_ctx)`
+/// with no `r9`/`xmm0..xmm5`/stack args; returns `u64` to preserve `rax`.
+unsafe extern "win64" fn run_wrapper(task: u64, gctx: u64, async_ctx: u64) -> u64 {
     let base = BASE.load(Relaxed);
     // SAFETY: the task the thread took from the ring.
-    let key = unsafe { key_of(base, regs.rcx) };
-    let number = (regs.rcx as usize).wrapping_sub(base + TASKS) / TASK;
-    crate::subrender_lpt::on_exec_enter(regs.rcx as usize);
+    let key = unsafe { key_of(base, task) };
+    let number = (task as usize).wrapping_sub(base + TASKS) / TASK;
+    crate::subrender_lpt::on_exec_enter(task as usize);
     // SAFETY: live task pointer.
     let was = unsafe {
-        ready::begins(regs.rcx, number);
-        ready::raise(regs.rcx)
+        ready::begins(task, number);
+        ready::raise(task)
     };
     let _ = ready::waited();
-    RUNNING.set(Some((regs.ret, key, rdtsc_now(), number, was)));
-    regs.ret = AFTER.load(Relaxed) as u64;
-}
-
-/// (A task's run returned.) How long its list took.
-unsafe extern "C" fn ran(_rax: u64, slot: *mut u64) {
-    let Some((ret, key, began_tsc, number, was)) = RUNNING.take() else {
-        // Nowhere to return to: cannot happen (each run that returns here
-        // was noted).
-        std::process::abort();
-    };
-    // SAFETY: the stub's slot for the return address.
-    unsafe { *slot = ret };
+    let began_tsc = rdtsc_now();
+    // SAFETY: verified target `sub_1443C4370` with matching 3-GPR Win64 ABI.
+    let orig: unsafe extern "win64" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(base + RUN) };
+    let ret = unsafe { orig(task, gctx, async_ctx) };
     ready::ended(number);
     ready::lower(was);
     let raw_us = tsc_delta_us(rdtsc_now().saturating_sub(began_tsc));
     let dt_us = raw_us.saturating_sub(ready::waited());
     crate::subrender_lpt::on_exec_exit(u64::from(dt_us));
     learn(key, dt_us);
+    ret
 }
 
-/// (A row begins: before its shares of the chunks are dealt out.) The
-/// dealing returns to [`dealt`].
-unsafe extern "C" fn row(regs: *mut Regs) {
-    // SAFETY: the thunk's saved registers; `ret` is the return address,
-    // which the stub takes.
-    let regs = unsafe { &mut *regs };
+/// Direct Win64 call-site wrapper for `ROW_CALL` (`0x1443C3A45 -> 0x1407D1550`):
+/// keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning) instead of rewriting
+/// `regs.ret`.
+///
+/// Verified ABI (`0x1407D1550..0x1407D1723`): `(ecx, edx)` with no `r8`/`r9`/
+/// `xmm0..xmm5`/stack args; returns `u64` to preserve `rax`.
+unsafe extern "win64" fn row_wrapper(a1: u64, a2: u64) -> u64 {
     ready::row();
-    DEALING.set(regs.ret);
-    regs.ret = DEALT.load(Relaxed) as u64;
-}
-
-/// (A row's shares are dealt out; no task of it is made yet.) The reserve
-/// that goes with tasks put in order.
-unsafe extern "C" fn dealt(_rax: u64, slot: *mut u64) {
-    // SAFETY: the stub's slot for the return address.
-    unsafe { *slot = DEALING.get() };
     let base = BASE.load(Relaxed);
+    // SAFETY: verified target `sub_1407D1550` with matching 2-GPR Win64 ABI.
+    let orig: unsafe extern "win64" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(base + ROW) };
+    let ret = unsafe { orig(a1, a2) };
     // SAFETY: the title's reserve word, which its own code changes with
     // interlocked steps.
     unsafe { &*((base + RESERVE) as *const AtomicU32) }.store(MOST_RESERVE, Relaxed);
     RING_FLAGS.0.store(0, Relaxed);
     crate::subrender_lpt::on_row_begin();
+    ret
 }
 
 fn bytes(base: usize, rva: usize, n: usize) -> &'static [u8] {
@@ -1215,7 +1201,9 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// at `base` as the build has it: before `subrender.rs` changes it.
 pub fn check(base: usize) {
     let code_ok = CODE.iter().all(|&(rva, len, fnv)| fnv1a64(bytes(base, rva, len)) == fnv);
-    let calls_ok = CALLS.iter().all(|&(site, target, _)| callhook::is_call_to(bytes(base, site, 5), base + site, base + target));
+    let calls_ok = CHECKED_CALLS
+        .iter()
+        .all(|&(site, target)| callhook::is_call_to(bytes(base, site, 5), base + site, base + target));
     if !code_ok || !calls_ok {
         tracing::warn!(
             code_ok,
@@ -1241,47 +1229,51 @@ pub unsafe fn install(base: usize) -> bool {
         return false;
     }
     tracing::info!("recording tasks longest first (LARP_RECORD_ORDER=0 turns it off)");
-    let (stub, stub_dealt) = match (callhook::after_stub_int(ran), callhook::after_stub_int(dealt)) {
-        (Ok(ran), Ok(dealt)) => (ran, dealt),
-        (Err(e), _) | (_, Err(e)) => {
-            tracing::warn!(error = %e, "no stub for a recording task's return: the title's threads take the tasks as queued");
-            return false;
-        }
-    };
     let _ = calibrate_tsc();
     BASE.store(base, Relaxed);
-    AFTER.store(stub, Relaxed);
-    DEALT.store(stub_dealt, Relaxed);
     let lf_active = lf_ring_enabled() && unsafe { install_lf_ring(base) };
     // SAFETY: the caller's promise; installs `LARP_RECORD_READY` / `WAITS_APART` / `BOOST`.
     unsafe { ready::install(base, lf_active) };
+    // Hook `ROW_CALL` first (without it no row's reserve is raised), then `RUN_CALL`,
+    // via direct Win64 `call_site` wrappers (balanced CALL/RET, zero RSB poisoning).
+    // SAFETY: verified 5-byte `call rel32` sites on build 1.0.2.1; no title thread runs yet.
+    if let Err(e) = unsafe { larp_loader::call_site(base + ROW_CALL, &ROW_CALL_OLD, row_wrapper as *const () as usize) } {
+        tracing::warn!(
+            error = %e,
+            at = format_args!("{:#x}", PREFERRED + ROW_CALL),
+            "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
+        );
+        return false;
+    }
+    // SAFETY: verified 5-byte `call rel32` site on build 1.0.2.1; no title thread runs yet.
+    if let Err(e) = unsafe { larp_loader::call_site(base + RUN_CALL, &RUN_CALL_OLD, run_wrapper as *const () as usize) } {
+        tracing::warn!(
+            error = %e,
+            at = format_args!("{:#x}", PREFERRED + RUN_CALL),
+            "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
+        );
+        return false;
+    }
     let need_made_awaited = !lf_active || ready::checking();
-    let mut run_hooked = false;
-    for (site, target, before) in CALLS {
-        // When the 256-slot lock-free ring is active and `LARP_RECORD_READY` checking is off,
-        // workers pick the heaviest ready task directly in `lf_ring_pop_hook` — no `MADE`/`AWAITED` hooks needed!
-        if !need_made_awaited && (site == MADE_CALL || site == AWAITED_CALL) {
-            continue;
-        }
-        // SAFETY: all 4 hooked call sites (`ROW`, `RUN`, `MADE`, `AWAITED`) are
-        // verified integer-ABI function calls; thin `redirect_call_int` skips YMM spills.
-        if let Err(e) = unsafe { callhook::redirect_call_int(base + site, base + target, before) } {
-            tracing::warn!(
-                error = %e,
-                at = format_args!("{:#x}", PREFERRED + site),
-                "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
-            );
-            return run_hooked;
-        }
-        if site == RUN_CALL {
-            run_hooked = true;
+    if need_made_awaited {
+        for (site, target, before) in BEFORE_CALLS {
+            // SAFETY: `MADE` and `AWAITED` are verified integer-ABI function calls;
+            // thin `redirect_call_int` skips YMM spills and does not mutate return addresses.
+            if let Err(e) = unsafe { callhook::redirect_call_int(base + site, base + target, before) } {
+                tracing::warn!(
+                    error = %e,
+                    at = format_args!("{:#x}", PREFERRED + site),
+                    "a call of the title's row of recording tasks not hooked: its threads take the tasks as queued"
+                );
+                return true;
+            }
         }
     }
     tracing::info!(
         lf_ring = lf_active,
         "the title's recording threads take a row's recording tasks longest first"
     );
-    run_hooked
+    true
 }
 
 #[cfg(test)]

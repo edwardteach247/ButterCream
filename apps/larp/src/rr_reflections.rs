@@ -6,8 +6,7 @@
 //! the table so a reset supplies fresh fallback values, and clears identical
 //! aliased handles before the retail reflection destructor tears down both pairs.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use larp_hle::settings::full_size_reflections_state as fsr_refl;
@@ -96,7 +95,6 @@ struct Controls {
     // can alias reflection tiles before Auto has a single frame of history.
     armed: AtomicBool,
     base: usize,
-    after_reset: usize,
     state: Mutex<State>,
 }
 
@@ -108,6 +106,9 @@ struct State {
 }
 
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
+/// Trampoline to the original `RESET` (`0x141EEA9E0`) placed via `larp_loader::detour`
+/// (balanced `CALL`/`RET`, zero Zen 4 RSB poisoning).
+static RESET_ORIG: AtomicUsize = AtomicUsize::new(0);
 
 fn env_disables_rt() -> bool {
     let is_off = |name: &str| {
@@ -224,29 +225,32 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
     }
     // Publish controls only after both hooks succeed. A partially installed
     // callback is inert. The loader verifies each whole prologue again.
-    let hooks = || -> anyhow::Result<usize> {
-        let stub = callhook::after_stub(reset_finished)?;
+    let hooks = || -> anyhow::Result<()> {
         // SAFETY: checked retail functions with position-independent entries,
         // mapped before title execution. No branch enters either prologue.
+        // `RESET_ENTRY` is 9 pure push bytes with zero RIP-relative operands.
         unsafe {
             callhook::hook_entry(base + DESTROY, DESTROY_ENTRY, destroy)?;
-            callhook::hook_entry(base + RESET, RESET_ENTRY, reset_started)?;
+            larp_loader::detour(
+                base + RESET,
+                RESET_ENTRY,
+                &[],
+                reset_detour as *const () as usize,
+                &RESET_ORIG,
+            )?;
         }
-        Ok(stub)
+        Ok(())
     };
-    let after_reset = match hooks() {
-        Ok(stub) => stub,
-        Err(error) => {
-            if want_car_paint {
-                tracing::warn!(%error, "full-size reflections: left out (reflection hooks failed)");
-                larp_hle::settings::set_full_size_reflections_state(fsr_refl::DIFFERS);
-            }
-            if effective_mode != Mode::Off {
-                tracing::warn!(%error, "RR reflection hooks unavailable, bypass disabled");
-            }
-            return;
+    if let Err(error) = hooks() {
+        if want_car_paint {
+            tracing::warn!(%error, "full-size reflections: left out (reflection hooks failed)");
+            larp_hle::settings::set_full_size_reflections_state(fsr_refl::DIFFERS);
         }
-    };
+        if effective_mode != Mode::Off {
+            tracing::warn!(%error, "RR reflection hooks unavailable, bypass disabled");
+        }
+        return;
+    }
     if want_car_paint {
         // SAFETY: `.data` is writable before title threads start; exact stock shifts verified above.
         unsafe { *((high + PRESET_SHIFTS) as *mut [u32; 3]) = HIGH_SHIFTS_CAR_PAINT };
@@ -261,7 +265,6 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
         upscale_off: AtomicBool::new(false),
         armed: AtomicBool::new(effective_mode == Mode::On),
         base,
-        after_reset,
         state: Mutex::default(),
     };
     if effective_mode == Mode::On {
@@ -271,36 +274,29 @@ pub unsafe fn install(hash: &str, base: usize, size: usize, settings_hooked: boo
     tracing::info!(mode = ?effective_mode, car_paint_full = want_car_paint, "reflection reset and teardown hooks installed");
 }
 
-thread_local! {
-    static RETURNS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-}
-
-unsafe extern "C" fn reset_started(regs: *mut Regs) {
+/// Direct Win64 wrapper detour for `RESET` (`0x141EEA9E0..0x141EED8E1`):
+/// verified to take `(rcx = settings_block)` with no `xmm0..xmm5` or incoming
+/// stack arguments and a single `void` `ret` at `0x141EEAA37`. Forwards `rcx..r9`
+/// and preserves `rax` with balanced `CALL`/`RET` (safe for nested re-entry).
+unsafe extern "win64" fn reset_detour(rcx: u64, rdx: u64, r8: u64, r9: u64) -> u64 {
+    // SAFETY: `RESET_ORIG` is published with `Release` by `larp_loader::detour` before entry is patched.
+    let orig: unsafe extern "win64" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(RESET_ORIG.load(Ordering::Acquire)) };
     let Some(controls) = CONTROLS.get() else {
-        return;
+        return unsafe { orig(rcx, rdx, r8, r9) };
     };
-    // SAFETY: loader supplies the saved registers at function entry.
-    let regs = unsafe { &mut *regs };
     if controls.car_paint_full {
-        controls.sync_car_paint_upscale(regs.rcx as usize);
+        controls.sync_car_paint_upscale(rcx as usize);
     }
-    if !controls.armed.load(Ordering::Relaxed) {
-        return;
+    let armed = controls.armed.load(Ordering::Relaxed);
+    if armed {
+        controls.begin_reset();
     }
-    RETURNS.with(|stack| stack.borrow_mut().push(regs.ret));
-    regs.ret = controls.after_reset as u64;
-    controls.begin_reset();
-}
-
-unsafe extern "C" fn reset_finished(_: u64, slot: *mut u64) {
-    let Some(address) = RETURNS.with(|stack| stack.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: after_stub supplies the return slot for this invocation.
-    unsafe { slot.write(address) };
-    if let Some(controls) = CONTROLS.get() {
+    let ret = unsafe { orig(rcx, rdx, r8, r9) };
+    if armed {
         controls.finish_reset(controls.mode.active());
     }
+    ret
 }
 
 unsafe extern "C" fn destroy(_: *mut Regs) {
@@ -528,7 +524,6 @@ mod tests {
             upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(false),
             base: memory.as_mut_ptr() as usize - TILE_PAIRS[0].0,
-            after_reset: 0,
             state: Mutex::default(),
         };
         memory.copy_from_slice(&[1, 2, 3, 9, 4, 5, 6, 9, 1, 0, 2, 9, 0, 5, 6, 9]);
@@ -547,7 +542,6 @@ mod tests {
             upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(true),
             base,
-            after_reset: 0,
             state: Mutex::default(),
         };
         let at = |offset: usize| base + offset;
@@ -656,7 +650,6 @@ mod tests {
             upscale_off: AtomicBool::new(false),
             armed: AtomicBool::new(true),
             base,
-            after_reset: 0,
             state: Mutex::default(),
         };
         let mut setup_cfg = [0i32; 32];
