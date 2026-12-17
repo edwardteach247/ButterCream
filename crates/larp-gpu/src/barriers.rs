@@ -98,6 +98,7 @@ use crate::host::HostList;
 mod copybatch;
 mod deep;
 mod discard_zero;
+mod graph;
 mod loom;
 mod rtpar;
 #[cfg(test)]
@@ -1972,24 +1973,43 @@ impl BarrierArena {
     }
 
     pub(crate) fn to_batches(&mut self, take: bool) -> Vec<Batch> {
-        let mut out = Vec::with_capacity(self.counts.len());
-        let (mut gi, mut bi, mut ti) = (0usize, 0usize, 0usize);
-        for &(gn, bn, tn) in &self.counts {
-            let (gn, bn, tn) = (gn as usize, bn as usize, tn as usize);
-            out.push(Batch::new(
-                &self.globals[gi..gi + gn],
-                &self.buffers[bi..bi + bn],
-                &self.textures[ti..ti + tn],
-            ));
-            gi += gn;
-            bi += bn;
-            ti += tn;
-        }
+        let out = if graph::on()
+            && !self.counts.is_empty()
+            && (self.counts.len() > 1
+                || self.globals.len() > 1
+                || self.buffers.len() > 1
+                || self.textures.len() > 1)
+        {
+            graph::coalesce_arena(&self.globals, &self.buffers, &self.textures, &self.counts)
+        } else {
+            let mut out = Vec::with_capacity(self.counts.len());
+            let (mut gi, mut bi, mut ti) = (0usize, 0usize, 0usize);
+            for &(gn, bn, tn) in &self.counts {
+                let (gn, bn, tn) = (gn as usize, bn as usize, tn as usize);
+                out.push(Batch::new(
+                    &self.globals[gi..gi + gn],
+                    &self.buffers[bi..bi + bn],
+                    &self.textures[ti..ti + tn],
+                ));
+                gi += gn;
+                bi += bn;
+                ti += tn;
+            }
+            out
+        };
         if take {
             self.clear();
         }
         out
     }
+}
+
+/// Coalesces and records consecutive folded barrier [`Batch`]es (e.g. `host.rs`
+/// `PreludeWork::TitleBarriers`) via TLS scratch with zero per-frame allocations
+/// when `LARP_BARRIER_GRAPH` is enabled (`V4-E4`).
+#[allow(dead_code)]
+pub(crate) fn record_batches(list7: &ID3D12GraphicsCommandList7, batches: &[Batch]) {
+    graph::record_batches(list7, batches);
 }
 
 /// The title layouts in which the title writes a texture (target,
@@ -5494,12 +5514,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_barriers(&read.kept, &read.buffers, &read.textures);
                 let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
                 if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, false) {
-                    {
-                        let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
-                        record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
+                    if graph::on() && read.kept.len() > 1 {
+                        graph::optimize_batch(&mut read.kept, &mut read.buffers, &mut read.textures, false);
                     }
-                    if read.kept.len() == 1 {
-                        list.set_last_global_barrier(read.kept[0]);
+                    if !read.kept.is_empty() {
+                        {
+                            let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
+                            record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
+                        }
+                        if read.kept.len() == 1 {
+                            list.set_last_global_barrier(read.kept[0]);
+                        }
                     }
                 }
                 #[cfg(feature = "diagnostics")]
@@ -5602,10 +5627,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !is_compute
             && !do_zeros
             && read.twins.is_empty()
-            && deep::on()
             && !read.textures.is_empty()
         {
-            deep::refine_textures(&mut read.textures, &read.tex_no_elide);
+            if deep::on() {
+                deep::refine_textures(&mut read.textures, &read.tex_no_elide);
+            }
+            if graph::on() {
+                graph::narrow_textures(&mut read.textures, &read.tex_no_elide, true);
+            }
         }
         if (bflags & BF_NARROW) != 0
             && (!read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty())
@@ -5698,12 +5727,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.mark_gpu_barrier_work();
             }
             if !loom::title(list, &mut read.kept, &mut read.buffers, &mut read.textures, has_side_effects) {
-                {
-                    let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
-                    record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
+                if !has_side_effects && graph::on() {
+                    graph::optimize_batch(&mut read.kept, &mut read.buffers, &mut read.textures, false);
                 }
-                if pure_global && read.kept.len() == 1 {
-                    list.set_last_global_barrier(read.kept[0]);
+                if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
+                    {
+                        let _zr = larp_tracy::zone_fine!("barrier: d3d12_record");
+                        record_in_place(&list.list7, is_compute, &mut read.kept, &mut read.buffers, &mut read.textures);
+                    }
+                    if pure_global && read.kept.len() == 1 {
+                        list.set_last_global_barrier(read.kept[0]);
+                    }
                 }
             }
             #[cfg(feature = "diagnostics")]

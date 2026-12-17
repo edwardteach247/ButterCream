@@ -15,7 +15,8 @@
 mod spill;
 pub(crate) use spill::{Code, Kind, Slot, Spillable};
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const MB: u64 = 1 << 20;
@@ -41,6 +42,270 @@ const COLD_S: u32 = 60;
 /// periodic 100-270 ms process-heap lock stalls during gameplay.
 const EMERGENCY_HEAP_FREE: u64 = 768 * MB;
 const SLOW_HEAP_OPT_US: u64 = 10_000;
+
+// ---- Unified Soft-LRU VM Budgeter (`LARP_VM_BUDGET_MB`, `V4-E4`) ------------
+// Default `0` (or unset / `"auto"`): `min(total_ram * 0.55, total_ram - max(6 GiB, floor))`
+// consistent with `LARP_HOST_RAM_FLOOR_MB` (default `768 MiB`). Under soft pressure or
+// sustained idle high-water excess (`> 15 s`), trims ONLY provably idle/recycled slabs
+// in `staging` and `wcdemand` while preserving a warm `~128 MiB` combined headroom floor
+// (`64 MiB` `wcdemand` + `64 MiB` `staging` idle spares). `streamed` is tracked for
+// telemetry only and NEVER blind-decommitted (`C9-1`).
+
+pub(crate) const BUDGET_CALM: u8 = 0;
+pub(crate) const BUDGET_IDLE_EXCESS: u8 = 1;
+pub(crate) const BUDGET_SOFT: u8 = 2;
+
+const BUDGET_TICK_INTERVAL_MS: u64 = 1_500;
+const BUDGET_TRIM_COOLDOWN_MS: u64 = 5_000;
+const BUDGET_MAX_COOLDOWN_MS: u64 = 30_000;
+const BUDGET_IDLE_HIGH_WATER: u64 = 160 * MB;
+const BUDGET_IDLE_LOW_WATER: u64 = 128 * MB;
+const BUDGET_IDLE_SUSTAIN_MS: u64 = 15_000;
+const BUDGET_WC_WARM_FLOOR: u64 = 64 * MB;
+const BUDGET_WC_TRIM_CAP: u64 = 32 * MB;
+const BUDGET_WC_TIME_MS: u64 = 3;
+const BUDGET_SOFT_AGE_S: u32 = 10;
+const BUDGET_IDLE_AGE_S: u32 = 15;
+const BUDGET_FALLBACK_BYTES: u64 = 8 * GB;
+
+static BUDGET_HINT: AtomicU8 = AtomicU8::new(BUDGET_CALM);
+
+/// Current unified VM budgeter band (`BUDGET_CALM`, `BUDGET_IDLE_EXCESS`, or
+/// `BUDGET_SOFT`), read lock-free by `staging` and `streamed`.
+#[inline(always)]
+pub(crate) fn budget_hint() -> u8 {
+    BUDGET_HINT.load(Relaxed)
+}
+
+fn budget_band_name(band: u8) -> &'static str {
+    match band {
+        BUDGET_SOFT => "Soft",
+        BUDGET_IDLE_EXCESS => "IdleExcess",
+        _ => "Calm",
+    }
+}
+
+fn host_ram_floor_mb() -> u64 {
+    std::env::var("LARP_HOST_RAM_FLOOR_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(768)
+        .min(1 << 26)
+}
+
+fn auto_budget_bytes(total_ram: Option<u64>, floor_mb: u64) -> u64 {
+    let Some(total) = total_ram else {
+        return BUDGET_FALLBACK_BYTES;
+    };
+    let pct = ((u128::from(total) * 55) / 100) as u64;
+    let reserve = (6 * GB).max(floor_mb.saturating_mul(MB));
+    let minus_reserve = total.saturating_sub(reserve);
+    pct.min(minus_reserve).max((total / 4).min(2 * GB))
+}
+
+fn parse_vm_budget(raw: Option<&str>, total_ram: Option<u64>, floor_mb: u64) -> Option<u64> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(auto_budget_bytes(total_ram, floor_mb));
+    };
+    let lower = text.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "auto" => Some(auto_budget_bytes(total_ram, floor_mb)),
+        "off" | "false" | "no" | "none" | "disable" => None,
+        _ => match text.parse::<u64>() {
+            Ok(0) => Some(auto_budget_bytes(total_ram, floor_mb)),
+            Ok(mb) => Some(mb.min(1 << 26).saturating_mul(MB)),
+            Err(_) => {
+                tracing::warn!(value = text, "LARP_VM_BUDGET_MB: expected MiB, 0/auto, or off; using auto");
+                Some(auto_budget_bytes(total_ram, floor_mb))
+            }
+        },
+    }
+}
+
+fn vm_budget_config() -> (Option<u64>, u64) {
+    static CFG: OnceLock<(Option<u64>, u64)> = OnceLock::new();
+    *CFG.get_or_init(|| {
+        let floor_mb = host_ram_floor_mb();
+        let total_ram = crate::host::total_physical_ram();
+        let budget = parse_vm_budget(std::env::var("LARP_VM_BUDGET_MB").ok().as_deref(), total_ram, floor_mb);
+        tracing::info!(
+            budget_mb = budget.map(|b| b / MB),
+            total_ram_mb = total_ram.map(|t| t / MB),
+            floor_mb,
+            wc_warm_floor_mb = BUDGET_WC_WARM_FLOOR / MB,
+            "LARP_VM_BUDGET_MB: unified soft-LRU VM budgeter configured"
+        );
+        (budget, floor_mb.saturating_mul(MB))
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BudgetDecision {
+    band: u8,
+    should_trim: bool,
+    age_s: u32,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    band: u8,
+    excess_since_ms: Option<u64>,
+    last_trim_ms: Option<u64>,
+    empty_streak: u32,
+}
+
+impl BudgetState {
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate(
+        &mut self,
+        now_ms: u64,
+        budget: u64,
+        floor_bytes: u64,
+        proc_bytes: u64,
+        avail_ram: Option<u64>,
+        commit_tight: bool,
+        reclaimable_bytes: u64,
+    ) -> BudgetDecision {
+        let leave_bytes = ((u128::from(budget) * 88) / 100) as u64;
+        let below_floor = floor_bytes > 0 && avail_ram.is_some_and(|a| a < floor_bytes);
+        let clear_of_floor =
+            floor_bytes == 0 || avail_ram.is_none_or(|a| a >= floor_bytes.saturating_add(GB));
+        let enter_soft = proc_bytes >= budget || commit_tight || below_floor;
+        let leave_soft = proc_bytes <= leave_bytes && !commit_tight && clear_of_floor;
+
+        if self.band == BUDGET_SOFT {
+            if leave_soft {
+                self.band = BUDGET_CALM;
+                self.empty_streak = 0;
+            }
+        } else if enter_soft {
+            self.band = BUDGET_SOFT;
+            self.empty_streak = 0;
+            self.excess_since_ms = None;
+        } else if reclaimable_bytes > BUDGET_IDLE_HIGH_WATER {
+            let since = *self.excess_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since) >= BUDGET_IDLE_SUSTAIN_MS {
+                self.band = BUDGET_IDLE_EXCESS;
+            }
+        } else if reclaimable_bytes <= BUDGET_IDLE_LOW_WATER {
+            self.excess_since_ms = None;
+            if self.band == BUDGET_IDLE_EXCESS {
+                self.band = BUDGET_CALM;
+                self.empty_streak = 0;
+            }
+        }
+
+        let cooldown = (BUDGET_TRIM_COOLDOWN_MS << self.empty_streak.min(3)).min(BUDGET_MAX_COOLDOWN_MS);
+        let should_trim =
+            self.band != BUDGET_CALM && self.last_trim_ms.is_none_or(|t| now_ms.saturating_sub(t) >= cooldown);
+        let age_s = if self.band == BUDGET_SOFT { BUDGET_SOFT_AGE_S } else { BUDGET_IDLE_AGE_S };
+        BudgetDecision { band: self.band, should_trim, age_s }
+    }
+
+    fn note_trim_result(&mut self, now_ms: u64, saved_bytes: u64) {
+        self.last_trim_ms = Some(now_ms);
+        if saved_bytes > 0 {
+            self.empty_streak = 0;
+        } else {
+            self.empty_streak = self.empty_streak.saturating_add(1);
+        }
+    }
+}
+
+/// Periodic unified soft-LRU VM budget tick (`V4-E4`).
+///
+/// Internally throttled to at most once every `1.5 s` via a single relaxed atomic
+/// load/CAS (safe to invoke from `memman::run`, `host::sweep`, or once per frame).
+/// Never queries OS memory APIs on skipped ticks, never blocks on contention, never
+/// trims below the warm headroom floor, and never decommits live `streamed` geometry.
+pub(crate) fn budget_tick() {
+    let now_ms = crate::host::now_ms();
+    static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+    let prev = LAST_TICK_MS.load(Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < BUDGET_TICK_INTERVAL_MS {
+        return;
+    }
+    if LAST_TICK_MS
+        .compare_exchange(prev, now_ms.max(1), Relaxed, Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let (Some(budget), floor_bytes) = vm_budget_config() else {
+        if BUDGET_HINT.load(Relaxed) != BUDGET_CALM {
+            BUDGET_HINT.store(BUDGET_CALM, Relaxed);
+        }
+        return;
+    };
+    static STATE: Mutex<BudgetState> = Mutex::new(BudgetState {
+        band: BUDGET_CALM,
+        excess_since_ms: None,
+        last_trim_ms: None,
+        empty_streak: 0,
+    });
+    let Ok(mut state) = STATE.try_lock() else {
+        return;
+    };
+    let avail_ram = crate::host::available_physical_ram();
+    let proc_bytes = crate::host::private_resident();
+    let commit_tight = crate::commit_pressure::current() != crate::commit_pressure::CommitPressure::Normal;
+    let (staging_live, staging_idle) = crate::staging::pool_bytes();
+    let (wc_committed, wc_kept) = crate::wcdemand::live_bytes();
+    let reclaimable = staging_idle.saturating_add(wc_kept);
+    let prev_band = state.band;
+    let decision = state.evaluate(now_ms, budget, floor_bytes, proc_bytes, avail_ram, commit_tight, reclaimable);
+    BUDGET_HINT.store(decision.band, Relaxed);
+    if decision.band != prev_band {
+        tracing::info!(
+            was = budget_band_name(prev_band),
+            now = budget_band_name(decision.band),
+            proc_mb = proc_bytes / MB,
+            budget_mb = budget / MB,
+            staging_live_mb = staging_live / MB,
+            staging_idle_mb = staging_idle / MB,
+            wc_kept_mb = wc_kept / MB,
+            "LARP_VM_BUDGET_MB: soft-LRU band changed"
+        );
+    }
+    if !decision.should_trim {
+        return;
+    }
+    let t0 = Instant::now();
+    let wc_saved = crate::wcdemand::ram_trim_keep_aged(
+        BUDGET_WC_WARM_FLOOR as usize,
+        decision.age_s,
+        BUDGET_WC_TRIM_CAP,
+        Duration::from_millis(BUDGET_WC_TIME_MS),
+    );
+    let finished = crate::host::finished();
+    crate::shadow::trim_uploads(finished, now_ms);
+    crate::heapfeed::trim_uploads(finished, now_ms);
+    let staging_saved = crate::staging::take_budget_released_bytes();
+    let total_saved = wc_saved.saturating_add(staging_saved);
+    state.note_trim_result(now_ms, total_saved);
+    if total_saved > 0 {
+        let (staging_live_after, staging_idle_after) = crate::staging::pool_bytes();
+        let (wc_committed_after, wc_kept_after) = crate::wcdemand::live_bytes();
+        let streamed_mb = crate::streamed::telemetry_bytes() / MB;
+        tracing::info!(
+            saved_mb = total_saved / MB,
+            staging_saved_mb = staging_saved / MB,
+            wcdemand_saved_mb = wc_saved / MB,
+            staging_live_mb = staging_live_after / MB,
+            staging_idle_mb = staging_idle_after / MB,
+            wc_committed_mb = wc_committed_after / MB,
+            wc_kept_mb = wc_kept_after / MB,
+            wc_committed_before_mb = wc_committed / MB,
+            streamed_mb,
+            proc_mb = proc_bytes / MB,
+            budget_mb = budget / MB,
+            band = budget_band_name(decision.band),
+            age_s = decision.age_s,
+            ms = t0.elapsed().as_millis(),
+            "LARP_VM_BUDGET_MB: soft-LRU trimmed idle pools"
+        );
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
@@ -304,8 +569,16 @@ fn run(mode: Mode, [enter, leave, red]: [u64; 3]) {
                 spill_cooldowns = [None; 2];
             }
         }
-        if band == Band::Normal || mode == Mode::Report {
+        if mode == Mode::Report {
             continue;
+        }
+        if band == Band::Normal {
+            budget_tick();
+            continue;
+        }
+        if band == Band::Red {
+            // Defer to strict OOM `TrimPolicy::PRESSURE` (min_idle = 0) under Red band.
+            BUDGET_HINT.store(BUDGET_CALM, Relaxed);
         }
         if last_pass.is_some_and(|p| p.elapsed() < backoff_gap(low_gain_streak)) {
             continue;
@@ -501,5 +774,80 @@ mod tests {
         assert!(!spill_ready(cd, t0 + Duration::from_secs(35), normal_red));
         assert!(spill_ready(cd, t0 + Duration::from_secs(35), emergency));
         assert!(spill_ready(cd, t0 + SPILL_UNPRODUCTIVE_COOLDOWN, normal_red));
+    }
+
+    #[test]
+    fn vm_auto_budget_scales_with_ram_and_respects_floor_and_overrides() {
+        assert_eq!(auto_budget_bytes(None, 768), 8 * GB);
+        assert_eq!(auto_budget_bytes(Some(16 * GB), 768), ((16 * GB as u128 * 55) / 100) as u64);
+        assert_eq!(auto_budget_bytes(Some(32 * GB), 768), ((32 * GB as u128 * 55) / 100) as u64);
+        assert_eq!(auto_budget_bytes(Some(64 * GB), 768), ((64 * GB as u128 * 55) / 100) as u64);
+        // 12 GiB: min(6.6 GiB, 12 - 6 GiB) = 6 GiB.
+        assert_eq!(auto_budget_bytes(Some(12 * GB), 768), 6 * GB);
+        // 8 GiB: min(4.4 GiB, 8 - 6 GiB) = 2 GiB.
+        assert_eq!(auto_budget_bytes(Some(8 * GB), 768), 2 * GB);
+        // Tiny 4 GiB host clamps to `total / 4 = 1 GiB` instead of 0.
+        assert_eq!(auto_budget_bytes(Some(4 * GB), 768), GB);
+        // Large `LARP_HOST_RAM_FLOOR_MB` (10 GiB on 16 GiB) reduces budget to 6 GiB.
+        assert_eq!(auto_budget_bytes(Some(16 * GB), 10 * 1024), 6 * GB);
+
+        let auto32 = auto_budget_bytes(Some(32 * GB), 768);
+        assert_eq!(parse_vm_budget(None, Some(32 * GB), 768), Some(auto32));
+        assert_eq!(parse_vm_budget(Some("0"), Some(32 * GB), 768), Some(auto32));
+        assert_eq!(parse_vm_budget(Some("auto"), Some(32 * GB), 768), Some(auto32));
+        assert_eq!(parse_vm_budget(Some("12288"), Some(32 * GB), 768), Some(12_288 * MB));
+        assert_eq!(parse_vm_budget(Some("off"), Some(32 * GB), 768), None);
+        assert_eq!(parse_vm_budget(Some("invalid"), Some(32 * GB), 768), Some(auto32));
+    }
+
+    #[test]
+    fn vm_budget_state_enforces_hysteresis_idle_sustain_and_cooldown_backoff() {
+        let budget = 10 * GB;
+        let floor = 768 * MB;
+        let mut s = BudgetState::default();
+
+        // Calm below budget and below idle high-water.
+        let d = s.evaluate(1_000, budget, floor, 8 * GB, Some(8 * GB), false, 100 * MB);
+        assert_eq!(d, BudgetDecision { band: BUDGET_CALM, should_trim: false, age_s: BUDGET_IDLE_AGE_S });
+
+        // Sustained idle excess > 160 MiB must persist for 15 s before trimming.
+        let d = s.evaluate(2_000, budget, floor, 8 * GB, Some(8 * GB), false, 200 * MB);
+        assert_eq!(d.band, BUDGET_CALM);
+        assert!(!d.should_trim);
+        let d = s.evaluate(16_999, budget, floor, 8 * GB, Some(8 * GB), false, 200 * MB);
+        assert_eq!(d.band, BUDGET_CALM);
+        let d = s.evaluate(17_000, budget, floor, 8 * GB, Some(8 * GB), false, 200 * MB);
+        assert_eq!(d.band, BUDGET_IDLE_EXCESS);
+        assert!(d.should_trim);
+        assert_eq!(d.age_s, BUDGET_IDLE_AGE_S);
+        // Dropping to 140 MiB (between 128 MiB low-water and 160 MiB high-water) stays IdleExcess.
+        let d = s.evaluate(18_000, budget, floor, 8 * GB, Some(8 * GB), false, 140 * MB);
+        assert_eq!(d.band, BUDGET_IDLE_EXCESS);
+        // Dropping to <= 128 MiB returns to Calm.
+        let d = s.evaluate(19_000, budget, floor, 8 * GB, Some(8 * GB), false, 128 * MB);
+        assert_eq!(d.band, BUDGET_CALM);
+
+        // Exceeding budget enters Soft; 89% stays Soft; 88% returns to Calm.
+        let d = s.evaluate(20_000, budget, floor, 10 * GB, Some(8 * GB), false, 64 * MB);
+        assert_eq!(d, BudgetDecision { band: BUDGET_SOFT, should_trim: true, age_s: BUDGET_SOFT_AGE_S });
+        s.note_trim_result(20_000, 0);
+        // Empty streak 1 -> 10 s cooldown.
+        assert!(!s.evaluate(29_999, budget, floor, 9 * GB, Some(8 * GB), false, 64 * MB).should_trim);
+        let d = s.evaluate(30_000, budget, floor, 9 * GB, Some(8 * GB), false, 64 * MB);
+        assert_eq!(d.band, BUDGET_SOFT);
+        assert!(d.should_trim);
+        // Productive trim resets cooldown to 5 s (`9_100 MiB` stays above `88% = 9_011 MiB` leave line).
+        s.note_trim_result(30_000, 32 * MB);
+        assert!(!s.evaluate(34_999, budget, floor, 9_100 * MB, Some(8 * GB), false, 64 * MB).should_trim);
+        assert!(s.evaluate(35_000, budget, floor, 9_100 * MB, Some(8 * GB), false, 64 * MB).should_trim);
+        // At 88% (leave_bytes = 8.8 GiB) exits Soft back to Calm.
+        let leave = ((u128::from(budget) * 88) / 100) as u64;
+        let d = s.evaluate(36_000, budget, floor, leave, Some(8 * GB), false, 64 * MB);
+        assert_eq!(d.band, BUDGET_CALM);
+
+        // Below host RAM floor enters Soft; requires floor + 1 GiB to leave.
+        assert_eq!(s.evaluate(40_000, budget, floor, 4 * GB, Some(floor - 1), false, 64 * MB).band, BUDGET_SOFT);
+        assert_eq!(s.evaluate(41_000, budget, floor, 4 * GB, Some(floor + 512 * MB), false, 64 * MB).band, BUDGET_SOFT);
+        assert_eq!(s.evaluate(42_000, budget, floor, 4 * GB, Some(floor + GB), false, 64 * MB).band, BUDGET_CALM);
     }
 }

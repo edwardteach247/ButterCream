@@ -302,6 +302,62 @@ struct Pending {
     res_chain_bloom: u64,
     /// True when the buffer holds only a held `Wait::BufferCopyAfter`/`TextureCopyAfter`.
     copy_after: bool,
+    /// Reusable RenderGraph merge-plan scratch (`LARP_BARRIER_GRAPH`, zero allocs/frame).
+    merge_plan: super::graph::MergePlan,
+    /// Reusable scratch for selective `SYNC_SPLIT` End-half flushes.
+    split_scratch: super::graph::SplitScratch,
+}
+
+/// Partitions open `SYNC_SPLIT` End halves in place, moving only those matching
+/// `buffers` or overlapping `textures` (by `(resource, sub)`) into `scratch` and
+/// rebuilding the remaining bloom masks. Zero steady-state heap allocations.
+fn partition_conflicting_splits(
+    split_bufs: &mut Vec<Buffer>,
+    split_texs: &mut Vec<Texture>,
+    split_buf_bloom: &mut u64,
+    split_tex_bloom: &mut u64,
+    scratch: &mut super::graph::SplitScratch,
+    buffers: &[Buffer],
+    textures: &[Texture],
+) -> (usize, usize) {
+    scratch.bufs.clear();
+    scratch.texs.clear();
+    if *split_buf_bloom != 0 && !buffers.is_empty() {
+        let mut keep = 0usize;
+        let mut new_bloom = 0u64;
+        for i in 0..split_bufs.len() {
+            let sb = split_bufs[i];
+            if buffers.iter().any(|b| b.resource == sb.resource) {
+                scratch.bufs.push(sb);
+            } else {
+                new_bloom |= ptr_bloom_bits(sb.resource);
+                split_bufs[keep] = sb;
+                keep += 1;
+            }
+        }
+        split_bufs.truncate(keep);
+        *split_buf_bloom = new_bloom;
+    }
+    if *split_tex_bloom != 0 && !textures.is_empty() {
+        let mut keep = 0usize;
+        let mut new_bloom = 0u64;
+        for i in 0..split_texs.len() {
+            let st = split_texs[i];
+            if textures
+                .iter()
+                .any(|t| t.resource == st.resource && super::sub_ranges_overlap(t.sub, st.sub))
+            {
+                scratch.texs.push(st);
+            } else {
+                new_bloom |= ptr_bloom_bits(st.resource);
+                split_texs[keep] = st;
+                keep += 1;
+            }
+        }
+        split_texs.truncate(keep);
+        *split_tex_bloom = new_bloom;
+    }
+    (scratch.bufs.len(), scratch.texs.len())
 }
 
 // SAFETY: `Texture.resource` and `Buffer.resource` are retained by `HostList::stated` /
@@ -374,6 +430,90 @@ impl Pending {
             &mut self.split_texs,
         );
         self.clear_splits();
+    }
+
+    /// Closes only the open `SYNC_SPLIT` End halves that conflict with `(buffers, textures)`
+    /// (falling back to flushing all open splits on any discard/`LAYOUT_UNDEFINED` barrier for
+    /// alias-pool safety), keeping unrelated split pairs hoisted across compute dispatches.
+    fn record_conflicting_splits(&mut self, list: &HostList, buffers: &[Buffer], textures: &[Texture]) {
+        if !self.has_splits() {
+            return;
+        }
+        if !super::graph::on() {
+            if self.split_conflicts(buffers, textures) {
+                self.record_splits(list);
+            }
+            return;
+        }
+        if textures.iter().any(|t| t.discards_contents() || t.flags != 0) {
+            self.record_splits(list);
+            return;
+        }
+        let (moved_b, moved_t) = partition_conflicting_splits(
+            &mut self.split_bufs,
+            &mut self.split_texs,
+            &mut self.split_buf_bloom,
+            &mut self.split_tex_bloom,
+            &mut self.split_scratch,
+            buffers,
+            textures,
+        );
+        if moved_b == 0 && moved_t == 0 {
+            return;
+        }
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let mut empty_g = Vec::new();
+        super::record_in_place(
+            &list.list7,
+            is_compute,
+            &mut empty_g,
+            &mut self.split_scratch.bufs,
+            &mut self.split_scratch.texs,
+        );
+        self.split_scratch.bufs.clear();
+        self.split_scratch.texs.clear();
+        super::graph::count(
+            super::graph::C_SPLITS_KEPT,
+            (self.split_bufs.len() + self.split_texs.len()) as u64,
+        );
+    }
+
+    /// Moves open `SYNC_SPLIT` End halves directly into `Pending` when they are disjoint
+    /// from all currently buffered resources (and no buffered texture discards contents),
+    /// so `flush_slow` emits ONE `Barrier()` call instead of two.
+    fn try_absorb_splits_into_pending(&mut self) -> bool {
+        if !self.has_splits() || self.textures.iter().any(|t| t.discards_contents() || t.flags != 0) {
+            return false;
+        }
+        for sb in &self.split_bufs {
+            let bits = ptr_bloom_bits(sb.resource);
+            if (self.buf_bloom & bits) == bits && self.buffers.iter().any(|b| b.resource == sb.resource) {
+                return false;
+            }
+        }
+        for st in &self.split_texs {
+            let bits = ptr_bloom_bits(st.resource);
+            if (self.tex_bloom & bits) == bits
+                && self
+                    .textures
+                    .iter()
+                    .any(|t| t.resource == st.resource && super::sub_ranges_overlap(t.sub, st.sub))
+            {
+                return false;
+            }
+        }
+        for b in self.split_bufs.drain(..) {
+            self.buf_bloom |= ptr_bloom_bits(b.resource);
+            self.buffers.push(b);
+        }
+        for t in self.split_texs.drain(..) {
+            self.tex_bloom |= ptr_bloom_bits(t.resource);
+            self.textures.push(t);
+        }
+        self.split_buf_bloom = 0;
+        self.split_tex_bloom = 0;
+        super::graph::count(super::graph::C_SPLITS_MERGED_FLUSH, 1);
+        true
     }
 
     #[inline]
@@ -469,7 +609,9 @@ impl Pending {
     }
 
     fn record(&mut self, list: &HostList) {
-        if super::deep::on() {
+        if super::graph::on() {
+            super::graph::optimize_batch(&mut self.globals, &mut self.buffers, &mut self.textures, false);
+        } else if super::deep::on() {
             super::deep::subsume(&mut self.globals);
         }
         if !self.is_empty() {
@@ -679,7 +821,9 @@ fn flush_slow(list: &HostList, clear_res_chains: bool) {
     s.has_pending.store(false, Release);
     s.has_deferred_gfx.store(false, Release);
     if p.has_splits() {
-        p.record_splits(list);
+        if !(super::graph::on() && (!p.is_empty() || p.owed.is_some()) && p.try_absorb_splits_into_pending()) {
+            p.record_splits(list);
+        }
     }
     if let Some(owed) = p.owed.take() {
         let wait = owed.global();
@@ -711,6 +855,11 @@ fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool) -> bool {
     let mut rt_global_covered = false;
     if !p.is_empty() {
         let pb = &mut *p;
+        if super::graph::on()
+            && (pb.calls > 1 || pb.globals.len() > 1 || pb.buffers.len() > 1 || pb.textures.len() > 1)
+        {
+            super::graph::optimize_batch(&mut pb.globals, &mut pb.buffers, &mut pb.textures, false);
+        }
         if sync_after_compute() {
             let (n, owed) = narrow_sync_after_for_dispatch_target(
                 &mut pb.globals,
@@ -843,11 +992,9 @@ pub(crate) fn title(
     let mut p = s.pending.lock();
     // Close any open `SYNC_SPLIT` end-half touching an incoming resource BEFORE
     // pushing or recording the new barrier on that resource.
-    if p.split_conflicts(buffers, textures) {
-        p.record_splits(list);
-        if p.owed.is_none() {
-            s.has_deferred_gfx.store(false, Release);
-        }
+    p.record_conflicting_splits(list, buffers, textures);
+    if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
+        s.has_deferred_gfx.store(false, Release);
     }
     // `V3-4.4`: per-resource scoped compute chain revival (`read.buffers` & `read.textures`).
     // Tracks per-resource `Chain` across compute-only intervals (cleared by `loom::work`)
@@ -918,10 +1065,35 @@ pub(crate) fn title(
         }
         s.sync_res_chains_flag(&p);
     }
-    if p.copy_after || p.conflicts(buffers, textures) {
-        p.record(list);
+    if super::graph::on() && !p.copy_after && !p.is_empty() {
+        let pb = &mut *p;
+        if super::graph::try_merge_slices(
+            &mut pb.globals,
+            &mut pb.buffers,
+            &mut pb.textures,
+            &mut pb.merge_plan,
+            kept,
+            buffers,
+            textures,
+        ) {
+            for b in buffers.iter() {
+                pb.buf_bloom |= ptr_bloom_bits(b.resource);
+            }
+            for t in textures.iter() {
+                pb.tex_bloom |= ptr_bloom_bits(t.resource);
+            }
+            pb.calls += 1;
+            super::graph::count(super::graph::C_PENDING_MERGES, 1);
+        } else {
+            pb.record(list);
+            pb.push(kept, buffers, textures);
+        }
+    } else {
+        if p.copy_after || p.conflicts(buffers, textures) {
+            p.record(list);
+        }
+        p.push(kept, buffers, textures);
     }
-    p.push(kept, buffers, textures);
     s.has_pending.store(true, Release);
     true
 }
@@ -1177,13 +1349,22 @@ fn split_gfx_only_for_dispatch(
             continue;
         }
         let res = t.resource;
-        // Never split if another entry in the same pending batch also references
-        // this resource (same-batch `[Begin(R), Normal(R)]` violates D3D12 id=533).
-        if textures.iter().enumerate().any(|(j, other)| j != i && other.resource == res) {
+        let sub = t.sub;
+        let sub_exact = super::graph::on();
+        // Never split if another entry in the same pending batch references an
+        // overlapping subresource of this texture (same-batch `[Begin(R), Normal(R)]`
+        // violates D3D12 id=533). Disjoint subresources may both be split.
+        if textures.iter().enumerate().any(|(j, other)| {
+            j != i && other.resource == res && (!sub_exact || super::sub_ranges_overlap(other.sub, sub))
+        }) {
             continue;
         }
         let bits = ptr_bloom_bits(res);
-        if (*split_tex_bloom & bits) == bits && split_texs.iter().any(|p| p.resource == res) {
+        if (*split_tex_bloom & bits) == bits
+            && split_texs
+                .iter()
+                .any(|p| p.resource == res && (!sub_exact || super::sub_ranges_overlap(p.sub, sub)))
+        {
             continue;
         }
         let t = &mut textures[i];
@@ -1227,6 +1408,7 @@ pub(crate) fn second(frames: f64) {
     *FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
     super::rtpar::report(total);
     super::copybatch::report(total);
+    super::graph::report(total);
     let per = |i: usize| C[i].swap(0, Relaxed) as f64 / total.max(1.0);
     let [calls, chain_calls, chain_entries, coalesced, sync_after, deferred, split_pairs] = [
         C_TITLE_CALLS,
@@ -1593,5 +1775,94 @@ mod tests {
         assert_eq!(narrow_to_compute_target(&mut chain_g, c1, CS_RT), 1);
         assert_eq!(chain_g[0].sync[0], CS_RT);
         assert_eq!(narrow_to_compute_target(&mut chain_g, c1, CS_RT), 0);
+    }
+
+    #[test]
+    fn selective_split_partition_and_disjoint_pending_absorb_keep_unrelated_splits() {
+        let mut split_bufs = Vec::new();
+        let mut split_texs = vec![
+            Texture {
+                sync: [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+                access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                resource: 0x100 as *mut _,
+                sub: [0, 1, 0, 1, 0, 1],
+                flags: 0,
+            },
+            Texture {
+                sync: [SYNC_SPLIT, SYNC_PIXEL_SHADING],
+                access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                resource: 0x100 as *mut _,
+                sub: [1, 1, 0, 1, 0, 1],
+                flags: 0,
+            },
+        ];
+        let mut bb = 0u64;
+        let mut tb = ptr_bloom_bits(0x100 as *mut _);
+        let mut scratch = super::super::graph::SplitScratch::default();
+        let incoming = [Texture {
+            sync: [SYNC_PIXEL_SHADING, SYNC_COPY],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+            layout: [LAYOUT_SHADER_RESOURCE, super::super::LAYOUT_COPY_SOURCE],
+            resource: 0x100 as *mut _,
+            sub: [0, 1, 0, 1, 0, 1],
+            flags: 0,
+        }];
+        let (mb, mt) = partition_conflicting_splits(
+            &mut split_bufs,
+            &mut split_texs,
+            &mut bb,
+            &mut tb,
+            &mut scratch,
+            &[],
+            &incoming,
+        );
+        assert_eq!((mb, mt), (0, 1));
+        assert_eq!(scratch.texs.len(), 1);
+        assert_eq!(scratch.texs[0].sub[0], 0);
+        // Mip 1 stayed split-open!
+        assert_eq!(split_texs.len(), 1);
+        assert_eq!(split_texs[0].sub[0], 1);
+
+        // Absorbing disjoint split into pending succeeds; overlapping fails.
+        let mut p = Pending::default();
+        p.push(&[], &[], &[tex([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2], [LAYOUT_UNORDERED_ACCESS; 2], 0x200)]);
+        p.split_texs.push(split_texs[0]);
+        p.split_tex_bloom = ptr_bloom_bits(0x100 as *mut _);
+        assert!(p.try_absorb_splits_into_pending());
+        assert!(!p.has_splits());
+        assert_eq!(p.textures.len(), 2);
+
+        p.split_texs.push(split_texs[0]);
+        p.split_tex_bloom = ptr_bloom_bits(0x100 as *mut _);
+        assert!(!p.try_absorb_splits_into_pending());
+        assert!(p.has_splits());
+
+        // Disjoint mips of the same texture both split; overlapping subresources stay atomic.
+        if super::super::graph::on() {
+            let mut disjoint = [
+                Texture {
+                    sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                    access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                    layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                    resource: 0x300 as *mut _,
+                    sub: [0, 1, 0, 1, 0, 1],
+                    flags: 0,
+                },
+                Texture {
+                    sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+                    access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+                    layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+                    resource: 0x300 as *mut _,
+                    sub: [1, 1, 0, 1, 0, 1],
+                    flags: 0,
+                },
+            ];
+            let (mut sb, mut st) = (Vec::new(), Vec::new());
+            let (mut bbl, mut tbl) = (0u64, 0u64);
+            assert_eq!(split_gfx_only_for_dispatch(&mut [], &mut disjoint, &mut sb, &mut st, &mut bbl, &mut tbl), 2);
+            assert_eq!(st.len(), 2);
+        }
     }
 }
