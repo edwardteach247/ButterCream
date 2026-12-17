@@ -175,6 +175,11 @@ impl ListState {
         self.has_raytracing.load(Acquire)
     }
 
+    #[inline(always)]
+    pub(super) fn has_pending_or_owed_or_rt(&self) -> bool {
+        self.has_pending.load(Acquire) || self.has_deferred_gfx.load(Acquire) || self.rt.has_held()
+    }
+
     #[inline]
     fn sync_res_chains_flag(&self, p: &Pending) {
         let non_empty = !p.res_chains.is_empty();
@@ -594,13 +599,35 @@ impl Pending {
     }
 
     fn push(&mut self, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
-        let deep = super::deep::on();
+        let graph = super::graph::on();
+        let deep = !graph && super::deep::on();
+        let mut g_merged = 0u64;
         for &g in globals {
-            if deep {
+            if graph {
+                if g.sync[0] == SYNC_NONE || g.sync[1] == SYNC_NONE {
+                    g_merged += 1;
+                    continue;
+                }
+                let mut merged = false;
+                for dst in &mut self.globals {
+                    if let Some(m) = super::graph::try_merge_global_pair(*dst, g) {
+                        *dst = m;
+                        g_merged += 1;
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    self.globals.push(g);
+                }
+            } else if deep {
                 super::deep::push(&mut self.globals, g);
             } else if !self.globals.iter().any(|p| p.sync == g.sync && p.access == g.access) {
                 self.globals.push(g);
             }
+        }
+        if g_merged != 0 {
+            super::graph::count(super::graph::C_GLOBALS_MERGED, g_merged);
         }
         for b in buffers {
             self.buf_bloom |= ptr_bloom_bits(b.resource);
@@ -613,14 +640,63 @@ impl Pending {
         self.calls += 1;
     }
 
+    /// Appends or merges `(globals, buffers, textures)` into `self` when `graph::on()`,
+    /// returning `true` when merged into an existing non-empty batch (clearing `copy_after`).
+    /// Leaves `self` unmodified and returns `false` on conflict so caller can flush first.
+    fn try_merge_incoming(
+        &mut self,
+        globals: &[Global],
+        buffers: &[Buffer],
+        textures: &[Texture],
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        if super::graph::try_merge_slices(
+            &mut self.globals,
+            &mut self.buffers,
+            &mut self.textures,
+            &mut self.merge_plan,
+            globals,
+            buffers,
+            textures,
+        ) {
+            for b in buffers {
+                self.buf_bloom |= ptr_bloom_bits(b.resource);
+            }
+            for t in textures {
+                self.tex_bloom |= ptr_bloom_bits(t.resource);
+            }
+            self.copy_after = false;
+            self.calls += 1;
+            super::graph::count(super::graph::C_PENDING_MERGES, 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn record(&mut self, list: &HostList) {
+        self.record_opt(list, true);
+    }
+
+    fn record_opt(&mut self, list: &HostList, run_graph_opt: bool) {
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
         if super::graph::on() {
-            super::graph::optimize_batch(&mut self.globals, &mut self.buffers, &mut self.textures, false);
+            if run_graph_opt {
+                super::graph::optimize_batch_for(
+                    &mut self.globals,
+                    &mut self.buffers,
+                    &mut self.textures,
+                    false,
+                    is_compute,
+                );
+            }
         } else if super::deep::on() {
             super::deep::subsume(&mut self.globals);
         }
         if !self.is_empty() {
-            let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
             super::record_in_place(
                 &list.list7,
                 is_compute,
@@ -728,7 +804,7 @@ pub(crate) fn work(list: &HostList) {
         None
     };
     if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-        flush_slow_with(list, true, held_rt);
+        flush_slow_with(list, true, held_rt, &[], &[]);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -754,7 +830,7 @@ pub(crate) fn layer(list: &HostList) {
             super::rtpar::settle(list);
             None
         };
-        flush_slow_with(list, true, held_rt);
+        flush_slow_with(list, true, held_rt, &[], &[]);
     } else if s.has_res_chains.load(Acquire) {
         s.clear_res_chains_slow();
     }
@@ -777,7 +853,7 @@ pub(crate) fn flush(list: &HostList) {
     if held_rt.is_none() && !s.has_pending.load(Acquire) && !s.has_deferred_gfx.load(Acquire) {
         return;
     }
-    flush_slow_with(list, false, held_rt);
+    flush_slow_with(list, false, held_rt, &[], &[]);
 }
 
 /// Compute dispatch about to be recorded: settles any held RT barrier and flushes
@@ -797,7 +873,7 @@ pub(crate) fn dispatch(list: &HostList) {
     if held_rt.is_none() && !s.has_pending.load(Acquire) {
         return;
     }
-    let _ = flush_dispatch_slow_for(list, false, held_rt);
+    let _ = flush_dispatch_slow_for(list, false, held_rt, &[]);
 }
 
 /// `V4-D4`: DXR 1.2 SER `DispatchRays` about to be recorded: settles any held RT
@@ -820,7 +896,131 @@ pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
     if held_rt.is_none() && !list.loom.has_pending.load(Acquire) {
         return false;
     }
-    flush_dispatch_slow_for(list, true, held_rt)
+    flush_dispatch_slow_for(list, true, held_rt, &[])
+}
+
+/// Buffers a top-level title global barrier (e.g. `sync_wait_flags`) into `Pending`
+/// when `LARP_BARRIER_GRAPH` is active so adjacent zero-work barriers coalesce.
+pub(super) fn push_global(list: &HostList, g: Global) -> bool {
+    if !on() || !super::graph::on() || !(barrier_coalesce() || sync_after_compute() || sync_split()) {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    let mut p = s.pending.lock();
+    s.clear_res_chains_locked(&mut p);
+    if let Some(rt_g) = held_rt {
+        p.copy_after = false;
+        p.push(&[rt_g], &[], &[]);
+    }
+    let gs = [g];
+    if !p.try_merge_incoming(&gs, &[], &[]) {
+        p.copy_after = false;
+        p.push(&gs, &[], &[]);
+    }
+    s.has_pending.store(true, Release);
+    true
+}
+
+/// Immediately flushes any pending/owed/RT barriers together with `g` in one `Barrier()` call
+/// when `LARP_BARRIER_GRAPH` is active and pending state exists; returns `false` if caller
+/// should record `g` directly (with compute chain cleared).
+#[inline]
+pub(super) fn flush_with_global(list: &HostList, g: Global) -> bool {
+    if !on() || !super::graph::on() {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    if !s.has_pending_or_owed_or_rt() {
+        if s.has_res_chains.load(Acquire) {
+            s.clear_res_chains_slow();
+        }
+        return false;
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    flush_slow_with(list, true, held_rt, &[g], &[]);
+    true
+}
+
+/// Buffers post-copy scoped buffer barriers (`buffer_copy_after`) into `Pending` when
+/// `LARP_BARRIER_GRAPH` is active. Caller must ensure all buffer resources are kept alive
+/// on `list` until reset.
+pub(super) fn push_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    if buffers.is_empty()
+        || !on()
+        || !super::graph::on()
+        || !(barrier_coalesce() || sync_after_compute() || sync_split())
+    {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    let mut p = s.pending.lock();
+    s.clear_res_chains_locked(&mut p);
+    p.record_conflicting_splits(list, buffers, &[]);
+    if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
+        s.has_deferred_gfx.store(false, Release);
+    }
+    if let Some(rt_g) = held_rt {
+        p.copy_after = false;
+        p.push(&[rt_g], &[], &[]);
+    }
+    if !p.try_merge_incoming(&[], buffers, &[]) {
+        if !p.is_empty() {
+            p.record(list);
+        }
+        p.copy_after = false;
+        p.push(&[], buffers, &[]);
+    }
+    s.has_pending.store(true, Release);
+    true
+}
+
+/// Immediately flushes any pending/owed/RT barriers merged with `buffers` (e.g. `buffer_copy_before`).
+/// Returns `false` when idle or graph is off so caller can emit directly.
+#[inline]
+pub(super) fn flush_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    if buffers.is_empty() || !on() || !super::graph::on() {
+        return false;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    if !s.has_pending_or_owed_or_rt() {
+        if s.has_res_chains.load(Acquire) {
+            s.clear_res_chains_slow();
+        }
+        return false;
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    flush_slow_with(list, true, held_rt, &[], buffers);
+    true
+}
+
+/// Dispatch-flushes any pending/RT barriers merged with trailing `buffers` (e.g. `clamp_before`).
+/// Returns `false` when idle or graph is off so caller can emit directly.
+#[inline]
+pub(super) fn flush_dispatch_with_buffers(list: &HostList, buffers: &[Buffer]) -> bool {
+    if buffers.is_empty() || !on() || !super::graph::on() {
+        return false;
+    }
+    let s = &list.loom;
+    if !s.has_pending.load(Acquire) && !s.rt.has_held() {
+        return false;
+    }
+    let held_rt = super::rtpar::take_held(list, s.has_raytracing());
+    let _ = flush_dispatch_slow_for(list, false, held_rt, buffers);
+    true
 }
 
 /// `V4-D4`: Marks that `DispatchRays` executed on `list`: ends any pure-compute
@@ -843,7 +1043,13 @@ pub(super) fn note_raytracing(list: &HostList) {
 }
 
 #[cold]
-fn flush_slow_with(list: &HostList, clear_res_chains: bool, extra_global: Option<Global>) {
+fn flush_slow_with(
+    list: &HostList,
+    clear_res_chains: bool,
+    extra_global: Option<Global>,
+    tail_globals: &[Global],
+    tail_buffers: &[Buffer],
+) {
     let s = &list.loom;
     let mut p = s.pending.lock();
     if clear_res_chains {
@@ -851,9 +1057,13 @@ fn flush_slow_with(list: &HostList, clear_res_chains: bool, extra_global: Option
     }
     s.has_pending.store(false, Release);
     s.has_deferred_gfx.store(false, Release);
+    let has_tail = !tail_globals.is_empty() || !tail_buffers.is_empty();
+    if !tail_buffers.is_empty() && p.has_splits() {
+        p.record_conflicting_splits(list, tail_buffers, &[]);
+    }
     if p.has_splits() {
         if !(super::graph::on()
-            && (!p.is_empty() || p.owed.is_some() || extra_global.is_some())
+            && (!p.is_empty() || p.owed.is_some() || extra_global.is_some() || has_tail)
             && p.try_absorb_splits_into_pending())
         {
             p.record_splits(list);
@@ -862,6 +1072,27 @@ fn flush_slow_with(list: &HostList, clear_res_chains: bool, extra_global: Option
     if let Some(g) = extra_global {
         p.copy_after = false;
         p.push(&[g], &[], &[]);
+    }
+    if has_tail {
+        if super::graph::on() {
+            if !p.try_merge_incoming(tail_globals, tail_buffers, &[]) {
+                if !p.is_empty() || p.owed.is_some() {
+                    if let Some(owed) = p.owed.take() {
+                        let wait = owed.global();
+                        if !p.globals.iter().any(|e| super::deep::subsumes(e, &wait)) {
+                            p.globals.push(wait);
+                            count(C_DEFERRED, 1);
+                        }
+                    }
+                    p.record(list);
+                }
+                p.copy_after = false;
+                p.push(tail_globals, tail_buffers, &[]);
+            }
+        } else {
+            p.copy_after = false;
+            p.push(tail_globals, tail_buffers, &[]);
+        }
     }
     if let Some(owed) = p.owed.take() {
         let wait = owed.global();
@@ -875,7 +1106,12 @@ fn flush_slow_with(list: &HostList, clear_res_chains: bool, extra_global: Option
 }
 
 #[cold]
-fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool, extra_global: Option<Global>) -> bool {
+fn flush_dispatch_slow_for(
+    list: &HostList,
+    for_raytracing: bool,
+    extra_global: Option<Global>,
+    tail_buffers: &[Buffer],
+) -> bool {
     let s = &list.loom;
     let mut p = s.pending.lock();
     s.has_pending.store(false, Release);
@@ -890,13 +1126,23 @@ fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool, extra_global: 
         SYNC_COMPUTE_SHADING
     };
     let mut rt_global_covered = false;
+    let mut did_opt = false;
+    let graph_on = super::graph::on();
     if !p.is_empty() {
         let pb = &mut *p;
-        if super::graph::on()
+        if graph_on
             && (pb.calls > 1 || pb.globals.len() > 1 || pb.buffers.len() > 1 || pb.textures.len() > 1)
         {
-            super::graph::optimize_batch(&mut pb.globals, &mut pb.buffers, &mut pb.textures, false);
+            super::graph::optimize_batch_for(
+                &mut pb.globals,
+                &mut pb.buffers,
+                &mut pb.textures,
+                false,
+                is_compute_list,
+            );
+            did_opt = true;
         }
+        let mut narrowed = 0u32;
         if sync_after_compute() {
             let (n, owed) = narrow_sync_after_for_dispatch_target(
                 &mut pb.globals,
@@ -905,6 +1151,7 @@ fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool, extra_global: 
                 sync_after_copy(),
                 target_sync,
             );
+            narrowed = n;
             if n > 0 {
                 count(C_SYNC_AFTER, u64::from(n));
                 if !is_compute_list {
@@ -940,8 +1187,25 @@ fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool, extra_global: 
                 s.has_deferred_gfx.store(true, Release);
             }
         }
+        did_opt = did_opt && narrowed == 0 && !for_raytracing;
     }
-    p.record(list);
+    if !tail_buffers.is_empty() {
+        p.record_conflicting_splits(list, tail_buffers, &[]);
+        if s.has_deferred_gfx.load(Relaxed) && p.owed.is_none() && !p.has_splits() {
+            s.has_deferred_gfx.store(false, Release);
+        }
+        if graph_on && p.try_merge_incoming(&[], tail_buffers, &[]) {
+            did_opt = false;
+        } else {
+            if !p.is_empty() {
+                p.record_opt(list, !did_opt);
+            }
+            p.copy_after = false;
+            p.push(&[], tail_buffers, &[]);
+            did_opt = false;
+        }
+    }
+    p.record_opt(list, !did_opt);
     rt_global_covered
 }
 
@@ -972,7 +1236,7 @@ pub(crate) fn title(
             s.chain.store(0, Relaxed);
         }
         if held_rt.is_some() || s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
-            flush_slow_with(list, true, held_rt);
+            flush_slow_with(list, true, held_rt, &[], &[]);
         } else if s.has_res_chains.load(Acquire) {
             s.clear_res_chains_slow();
         }
@@ -1120,38 +1384,23 @@ pub(crate) fn title(
         }
         s.sync_res_chains_flag(&p);
     }
+    let has_incoming = !kept.is_empty() || !buffers.is_empty() || !textures.is_empty();
     if let Some(g) = held_rt {
         p.copy_after = false;
         p.push(&[g], &[], &[]);
     }
-    if super::graph::on() && !p.copy_after && !p.is_empty() {
-        let pb = &mut *p;
-        if super::graph::try_merge_slices(
-            &mut pb.globals,
-            &mut pb.buffers,
-            &mut pb.textures,
-            &mut pb.merge_plan,
-            kept,
-            buffers,
-            textures,
-        ) {
-            for b in buffers.iter() {
-                pb.buf_bloom |= ptr_bloom_bits(b.resource);
+    if has_incoming {
+        if super::graph::on() && !p.is_empty() {
+            if !p.try_merge_incoming(kept, buffers, textures) {
+                p.record(list);
+                p.push(kept, buffers, textures);
             }
-            for t in textures.iter() {
-                pb.tex_bloom |= ptr_bloom_bits(t.resource);
-            }
-            pb.calls += 1;
-            super::graph::count(super::graph::C_PENDING_MERGES, 1);
         } else {
-            pb.record(list);
-            pb.push(kept, buffers, textures);
+            if p.copy_after || p.conflicts(buffers, textures) {
+                p.record(list);
+            }
+            p.push(kept, buffers, textures);
         }
-    } else {
-        if p.copy_after || p.conflicts(buffers, textures) {
-            p.record(list);
-        }
-        p.push(kept, buffers, textures);
     }
     s.has_pending.store(true, Release);
     true
@@ -1922,6 +2171,43 @@ mod tests {
             let (mut bbl, mut tbl) = (0u64, 0u64);
             assert_eq!(split_gfx_only_for_dispatch(&mut [], &mut disjoint, &mut sb, &mut st, &mut bbl, &mut tbl), 2);
             assert_eq!(st.len(), 2);
+
+            let mut p = Pending::default();
+            let copy_g = Global {
+                sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                access: [super::super::ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            };
+            p.push(&[copy_g], &[], &[]);
+            p.copy_after = true;
+            // Incoming title barrier merges into a held `copy_after` and clears `copy_after`.
+            let title_g = Global {
+                sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [super::super::ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            };
+            assert!(p.try_merge_incoming(&[title_g], &[], &[]));
+            assert!(!p.copy_after);
+            assert_eq!(p.calls, 2);
+            assert_eq!(p.globals.len(), 1);
+            // Disjoint post-copy buffer barriers merge cleanly; conflicting same-buffer barrier rejects.
+            let b1 = Buffer {
+                sync: [SYNC_COPY, SYNC_ALL_SHADING],
+                access: [super::super::ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+                resource: 0x900 as *mut _,
+                offset: 0,
+                size: u64::MAX,
+            };
+            let b2 = Buffer { resource: 0xA00 as *mut _, ..b1 };
+            let b1_conflict = Buffer {
+                sync: [SYNC_ALL_SHADING, SYNC_COPY],
+                access: [ACCESS_SHADER_RESOURCE, super::super::ACCESS_COPY_SOURCE],
+                resource: 0x900 as *mut _,
+                offset: 0,
+                size: u64::MAX,
+            };
+            assert!(p.try_merge_incoming(&[], &[b1], &[]));
+            assert!(p.try_merge_incoming(&[], &[b2], &[]));
+            assert!(!p.try_merge_incoming(&[], &[b1_conflict], &[]));
+            assert_eq!(p.buffers.len(), 2);
         }
     }
 }

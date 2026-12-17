@@ -57,6 +57,13 @@ pub(crate) struct RtState {
     inner: Mutex<Held>,
 }
 
+impl RtState {
+    #[inline(always)]
+    pub(super) fn has_held(&self) -> bool {
+        self.held.load(Acquire)
+    }
+}
+
 #[derive(Default)]
 struct Held {
     /// True when the held builds are TLASes, false for BLASes.
