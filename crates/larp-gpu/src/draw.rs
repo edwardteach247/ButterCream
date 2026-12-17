@@ -347,6 +347,56 @@ fn w4_stats_on_fast() -> bool {
     init()
 }
 
+const BIND_FLAG_PACKED_T252: u8 = 1 << 0;
+const BIND_FLAG_W4_STATS: u8 = 1 << 1;
+#[cfg(not(feature = "diagnostics"))]
+const BIND_FLAG_SHARED_READS: u8 = 1 << 2;
+const BIND_FLAG_UNBUILT: u8 = 1 << 3;
+#[cfg(not(feature = "diagnostics"))]
+const BIND_FLAG_WAYS_SHIFT: u8 = 4;
+#[cfg(not(feature = "diagnostics"))]
+const BIND_FLAG_WAYS_MASK: u8 = 0x7 << BIND_FLAG_WAYS_SHIFT;
+const BIND_FLAG_INIT: u8 = 1 << 7;
+const _: () = assert!(STAGE_BIND_WAYS <= 7);
+
+/// Single-byte coalesced snapshot of immutable process-lifetime draw/bind flags,
+/// replacing 5 separate `AtomicU8` loads and init branches across `bind_inner`,
+/// `stand`, and `stand_build_fresh`.
+#[inline(always)]
+fn bind_flags() -> u8 {
+    use std::sync::atomic::AtomicU8;
+    static FLAGS: AtomicU8 = AtomicU8::new(0);
+    let f = FLAGS.load(Ordering::Relaxed);
+    if f != 0 {
+        return f;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> u8 {
+        let mut f = BIND_FLAG_INIT;
+        if packed_t252_fast() {
+            f |= BIND_FLAG_PACKED_T252;
+        }
+        if w4_stats_on_fast() {
+            f |= BIND_FLAG_W4_STATS;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        if shared_table_reads_enabled() {
+            f |= BIND_FLAG_SHARED_READS;
+        }
+        if unbuilt_on() {
+            f |= BIND_FLAG_UNBUILT;
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            f |= ((stage_cache_ways() as u8) & 0x7) << BIND_FLAG_WAYS_SHIFT;
+        }
+        FLAGS.store(f, Ordering::Relaxed);
+        f
+    }
+    init()
+}
+
 #[inline(always)]
 fn mesh_rest_on_fast() -> bool {
     static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -2284,19 +2334,25 @@ struct Scratch {
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     /// Boxed [`State::table_lists`] scratch vectors.
     lists: Option<Box<ListScratch>>,
+    /// True only when `lists` was checked out via `ensure_ls` since the last
+    /// `Scratch::clear()`, avoiding cold cross-core `Box<ListScratch>` chases on `larp-land`.
+    lists_dirty: bool,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, lists } = self;
+        let Scratch { values, made, addresses, constants, rtvs, lists, lists_dirty } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
-        if let Some(l) = lists.as_mut() {
-            l.clear();
+        if *lists_dirty {
+            *lists_dirty = false;
+            if let Some(l) = lists.as_mut() {
+                l.clear();
+            }
         }
     }
 }
@@ -3096,6 +3152,22 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
     }
 }
 
+#[inline(always)]
+fn push_byte_slot_parts(
+    bytes: &mut Vec<TableSlot>,
+    bytes_bits: &mut [u64; 4],
+    bytes_overflow: &mut bool,
+    slot: TableSlot,
+) {
+    bytes.push(slot);
+    let k = slot as usize;
+    if k < 256 {
+        bytes_bits[k >> 6] |= 1u64 << (k & 63);
+    } else {
+        *bytes_overflow = true;
+    }
+}
+
 impl Built {
     #[inline(always)]
     fn word_slice(&self) -> &[u32] {
@@ -3122,13 +3194,7 @@ impl Built {
 
     #[inline(always)]
     fn push_byte_slot(&mut self, slot: TableSlot) {
-        self.bytes.push(slot);
-        let k = slot as usize;
-        if k < 256 {
-            self.bytes_bits[k >> 6] |= 1u64 << (k & 63);
-        } else {
-            self.bytes_overflow = true;
-        }
+        push_byte_slot_parts(&mut self.bytes, &mut self.bytes_bits, &mut self.bytes_overflow, slot);
     }
 
     /// Lazily resets dirty slots in `words`/`at` back to `filled_null`/`0` once
@@ -3777,28 +3843,33 @@ impl Seen {
 
     #[inline(always)]
     fn ready_of_slot(&self, s: SeenSlot, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        const {
+            assert!(LIST_EPOCH_MASK & (LIST_TEX_PERM | LIST_OWNED_WRITE | LIST_OWNED_READ) == 0);
+            assert!(BUF_EPOCH_MASK & (BUF_WRITE | BUF_READ) == 0);
+        }
+        debug_assert!(self.list_epoch <= LIST_EPOCH_MASK && self.buf_epoch <= BUF_EPOCH_MASK);
         if texture {
             if kind != ResourceType::Srv {
                 return None;
             }
-            if (s.list_gen & LIST_EPOCH_MASK) == self.list_epoch && (s.list_gen & LIST_TEX_PERM) != 0 {
+            if (s.list_gen & (LIST_EPOCH_MASK | LIST_TEX_PERM)) == (self.list_epoch | LIST_TEX_PERM) {
                 return Some(Lasts::List);
             }
             (s.aux_gen == self.tex_epoch).then_some(Lasts::Counts)
         } else if kind == ResourceType::Uav {
-            if (s.list_gen & LIST_EPOCH_MASK) == self.list_epoch && (s.list_gen & LIST_OWNED_WRITE) != 0 {
+            if (s.list_gen & (LIST_EPOCH_MASK | LIST_OWNED_WRITE)) == (self.list_epoch | LIST_OWNED_WRITE) {
                 return Some(Lasts::List);
             }
-            ((s.buf_gen & BUF_EPOCH_MASK) == self.buf_epoch && (s.buf_gen & BUF_WRITE) != 0)
+            ((s.buf_gen & (BUF_EPOCH_MASK | BUF_WRITE)) == (self.buf_epoch | BUF_WRITE))
                 .then_some(Lasts::Counts)
         } else {
-            if (s.list_gen & LIST_EPOCH_MASK) == self.list_epoch && (s.list_gen & LIST_OWNED_READ) != 0 {
+            if (s.list_gen & (LIST_EPOCH_MASK | LIST_OWNED_READ)) == (self.list_epoch | LIST_OWNED_READ) {
                 return Some(Lasts::List);
             }
             if s.aux_gen == self.obj_epoch {
                 return Some(Lasts::Opening);
             }
-            ((s.buf_gen & BUF_EPOCH_MASK) == self.buf_epoch && (s.buf_gen & BUF_READ) != 0)
+            ((s.buf_gen & (BUF_EPOCH_MASK | BUF_READ)) == (self.buf_epoch | BUF_READ))
                 .then_some(Lasts::Counts)
         }
     }
@@ -7125,6 +7196,125 @@ fn root_arg_range_enabled() -> bool {
     })
 }
 
+const _: () = {
+    assert!(std::mem::align_of::<InlineConst>() == 32);
+    assert!(std::mem::offset_of!(InlineConst, words) == 0);
+};
+
+/// Fused diff-and-update for a 32-byte-aligned [`InlineConst`] (`src.len() <= SENT_WORDS_INLINE`):
+/// loads `src` once, returns the minimal changed `[start, end)` span matching
+/// [`constant_diff_span`], and writes the already-loaded registers back into `ic.words[..len]`
+/// without re-loading `src` or branching on `end - start`.
+#[inline(always)]
+fn diff_and_update_inline_const(ic: &mut InlineConst, src: &[u32]) -> Option<(usize, usize)> {
+    let len = src.len();
+    debug_assert!(len <= SENT_WORDS_INLINE);
+    if len == 0 {
+        return None;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        use std::arch::x86_64::*;
+        let dp = ic.words.as_mut_ptr();
+        let sp = src.as_ptr();
+        if len >= 8 {
+            // SAFETY: `InlineConst` is 32-byte aligned with `words` at offset 0 (`24` `u32`s),
+            // and `8 <= len <= 24` keeps every load/store strictly within `[0, len)`.
+            let mask: u32 = unsafe {
+                let a0 = _mm256_load_si256(dp.cast());
+                let b0 = _mm256_loadu_si256(sp.cast());
+                let d0 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a0, b0))) as u32)) & 0xFF;
+                if len == 8 {
+                    if d0 == 0 {
+                        return None;
+                    }
+                    _mm256_store_si256(dp.cast(), b0);
+                    d0
+                } else if len <= 16 {
+                    let tail = len - 8;
+                    let a1 = _mm256_loadu_si256(dp.add(tail).cast());
+                    let b1 = _mm256_loadu_si256(sp.add(tail).cast());
+                    let d1 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a1, b1))) as u32)) & 0xFF;
+                    let m = d0 | (d1 << tail);
+                    if m == 0 {
+                        return None;
+                    }
+                    _mm256_store_si256(dp.cast(), b0);
+                    _mm256_storeu_si256(dp.add(tail).cast(), b1);
+                    m
+                } else {
+                    let tail = len - 8;
+                    let a1 = _mm256_load_si256(dp.add(8).cast());
+                    let b1 = _mm256_loadu_si256(sp.add(8).cast());
+                    let d1 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a1, b1))) as u32)) & 0xFF;
+                    let a2 = _mm256_loadu_si256(dp.add(tail).cast());
+                    let b2 = _mm256_loadu_si256(sp.add(tail).cast());
+                    let d2 = (!(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a2, b2))) as u32)) & 0xFF;
+                    let m = d0 | (d1 << 8) | (d2 << tail);
+                    if m == 0 {
+                        return None;
+                    }
+                    _mm256_store_si256(dp.cast(), b0);
+                    _mm256_store_si256(dp.add(8).cast(), b1);
+                    _mm256_storeu_si256(dp.add(tail).cast(), b2);
+                    m
+                }
+            };
+            return Some((mask.trailing_zeros() as usize, 32 - mask.leading_zeros() as usize));
+        }
+        if len >= 4 {
+            // SAFETY: `dp` is 32-byte aligned and `4 <= len < 8` keeps both 16B ops inside `[0, len)`.
+            let mask: u32 = unsafe {
+                let a0 = _mm_load_si128(dp.cast());
+                let b0 = _mm_loadu_si128(sp.cast());
+                let d0 = (!(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a0, b0))) as u32)) & 0xF;
+                if len == 4 {
+                    if d0 == 0 {
+                        return None;
+                    }
+                    _mm_store_si128(dp.cast(), b0);
+                    d0
+                } else {
+                    let tail = len - 4;
+                    let a1 = _mm_loadu_si128(dp.add(tail).cast());
+                    let b1 = _mm_loadu_si128(sp.add(tail).cast());
+                    let d1 = (!(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(a1, b1))) as u32)) & 0xF;
+                    let m = d0 | (d1 << tail);
+                    if m == 0 {
+                        return None;
+                    }
+                    _mm_store_si128(dp.cast(), b0);
+                    _mm_storeu_si128(dp.add(tail).cast(), b1);
+                    m
+                }
+            };
+            return Some((mask.trailing_zeros() as usize, 32 - mask.leading_zeros() as usize));
+        }
+        let mut mask = 0u32;
+        for i in 0..len {
+            // SAFETY: `i < len <= SENT_WORDS_INLINE`.
+            unsafe {
+                let v = *sp.add(i);
+                if *dp.add(i) != v {
+                    *dp.add(i) = v;
+                    mask |= 1u32 << i;
+                }
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+        return Some((mask.trailing_zeros() as usize, 32 - mask.leading_zeros() as usize));
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        let (start, end) = constant_diff_span(&ic.words[..len], src)?;
+        // SAFETY: `start < end <= len <= SENT_WORDS_INLINE`, non-overlapping.
+        unsafe { copy_u32_inline(src.as_ptr().add(start), ic.words.as_mut_ptr().add(start), end - start) };
+        Some((start, end))
+    }
+}
+
 /// Returns `Some((start, end))` for the minimal differing slice `old[start..end]`
 /// vs `new[start..end]` when lengths match, or `None` when identical.
 /// For inline lengths (`len <= 24`, covering ~100% of root constants), uses
@@ -7352,10 +7542,10 @@ unsafe fn copy_u32_inline(src: *const u32, dst: *mut u32, n: usize) {
     }
 }
 
-/// Strictly ascending, non-overlapping inline copy for `u32` spans (`n < 32`),
-/// safe and write-combining friendly for ReBAR / upload-heap destinations
-/// (`State::put`, `stage_lists_pack_chunks`), avoiding IAT calls into
-/// `vcruntime140.dll!MoveSmall4`.
+/// Strictly ascending, non-overlapping inline copy for `u32` spans (`n <= 128`
+/// on AVX2, `n < 32` otherwise), safe and write-combining friendly for ReBAR /
+/// upload-heap destinations (`State::put`, `stage_lists_pack_chunks`), avoiding
+/// CRT `memcpy` / `MoveSmall4` calls.
 ///
 /// # Safety
 /// `src` and `dst` must be valid for `n` `u32` elements and must not overlap.
@@ -7365,14 +7555,28 @@ unsafe fn copy_u32_seq_inline(mut src: *const u32, mut dst: *mut u32, n: usize) 
     // SAFETY: caller guarantees valid non-overlapping `n`-element ranges; every
     // store covers a strictly ascending, disjoint sub-range of `0..n`.
     unsafe {
-        if n >= 32 {
-            std::ptr::copy_nonoverlapping(src, dst, n);
-            return;
-        }
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         {
             use std::arch::x86_64::*;
-            if (n & 16) != 0 {
+            if n > 128 {
+                std::ptr::copy_nonoverlapping(src, dst, n);
+                return;
+            }
+            let mut rem = n;
+            while rem >= 32 {
+                let a = _mm256_loadu_si256(src.cast());
+                let b = _mm256_loadu_si256(src.add(8).cast());
+                let c = _mm256_loadu_si256(src.add(16).cast());
+                let d = _mm256_loadu_si256(src.add(24).cast());
+                _mm256_storeu_si256(dst.cast(), a);
+                _mm256_storeu_si256(dst.add(8).cast(), b);
+                _mm256_storeu_si256(dst.add(16).cast(), c);
+                _mm256_storeu_si256(dst.add(24).cast(), d);
+                src = src.add(32);
+                dst = dst.add(32);
+                rem -= 32;
+            }
+            if (rem & 16) != 0 {
                 let a = _mm256_loadu_si256(src.cast());
                 let b = _mm256_loadu_si256(src.add(8).cast());
                 _mm256_storeu_si256(dst.cast(), a);
@@ -7380,27 +7584,31 @@ unsafe fn copy_u32_seq_inline(mut src: *const u32, mut dst: *mut u32, n: usize) 
                 src = src.add(16);
                 dst = dst.add(16);
             }
-            if (n & 8) != 0 {
+            if (rem & 8) != 0 {
                 _mm256_storeu_si256(dst.cast(), _mm256_loadu_si256(src.cast()));
                 src = src.add(8);
                 dst = dst.add(8);
             }
-            if (n & 4) != 0 {
+            if (rem & 4) != 0 {
                 _mm_storeu_si128(dst.cast(), _mm_loadu_si128(src.cast()));
                 src = src.add(4);
                 dst = dst.add(4);
             }
-            if (n & 2) != 0 {
+            if (rem & 2) != 0 {
                 dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
                 src = src.add(2);
                 dst = dst.add(2);
             }
-            if (n & 1) != 0 {
+            if (rem & 1) != 0 {
                 dst.write(src.read());
             }
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         {
+            if n >= 32 {
+                std::ptr::copy_nonoverlapping(src, dst, n);
+                return;
+            }
             let mut i = 0;
             while i + 2 <= n {
                 dst.add(i).cast::<u64>().write_unaligned(src.add(i).cast::<u64>().read_unaligned());
@@ -8114,23 +8322,15 @@ impl Sent {
             && self.root_arg_range
             && self.kinds[c][p] == k
         {
-            let s = self.const_slot[c][p];
-            if s != u8::MAX {
-                let ic = &mut self.inline_consts[c][s as usize];
+            let s = self.const_slot[c][p] as usize;
+            if s < SENT_CONST_SLOTS {
+                let ic = &mut self.inline_consts[c][s];
                 let len = values.len();
                 if ic.len as usize == len {
-                    let Some((start, end)) = constant_diff_span(&ic.words[..len], values) else {
+                    let Some((start, end)) = diff_and_update_inline_const(ic, values) else {
                         add(N::RootConstantsSame, 1);
                         return;
                     };
-                    // SAFETY: `start < end <= len <= SENT_WORDS_INLINE`, non-overlapping.
-                    unsafe {
-                        copy_u32_inline(
-                            values.as_ptr().add(start),
-                            ic.words.as_mut_ptr().add(start),
-                            end - start,
-                        );
-                    }
                     add(N::RootConstants, 1);
                     let (l, count) = (&list.list, (end - start) as u32);
                     // SAFETY: the caller's; D3D12 preserves untouched words outside [start, end).
@@ -8557,7 +8757,6 @@ impl State {
         *ff_dirty = 0;
         *ff_host_set = 0;
         *host_topology = 0;
-        let _had_tables = *table_gen != [0; 2];
         *table_gen = [0; 2];
         *constants_gen = [0; 2];
         *view_gen = [0; 2];
@@ -8656,8 +8855,11 @@ impl State {
         // to `IDLE_RESETS` unused resets, avoiding per-list drain + rehash
         // churn while still recycling stale entries and oversized scratch vecs.
         persistent.retain_on_clear(built_pool, built_pool_bytes);
-        if let Some(b) = lent.as_mut() {
-            b.reuse();
+        // `lent` is only ever a default placeholder `Box<Built>` temporarily parked
+        // inside a table slot across `State::stand()` (never read or mutated there),
+        // so skip dereferencing its cold heap cache lines on every list reset.
+        if let Some(b) = lent.as_ref() {
+            debug_assert!(!b.made && !b.prior && b.word_len == 0 && b.dirty_word_len == 0 && b.owed == 0);
         }
         singles.0 = 0;
         singles.1.reuse();
@@ -9466,13 +9668,16 @@ impl State {
                 self.table_slots_dirty_hi = true;
             }
             let live_built = at.built.made || at.built.prior;
-            if live_built && layout != 0 && at.built.layout != 0 && at.built.layout != layout {
-                Self::swap_table_alt_layout(at, &mut self.built_pool, &mut self.built_pool_bytes, layout);
+            if live_built {
+                if layout != 0 && at.built.layout != 0 && at.built.layout != layout {
+                    Self::swap_table_alt_layout(at, &mut self.built_pool, &mut self.built_pool_bytes, layout);
+                }
+                // Preserve `prior` across consecutive fills of the same slot before a draw
+                // so double-fills still hit incremental carry builds instead of cold rebuilds.
+                at.built.prior = at.built.made || at.built.prior;
+                at.built.made = false;
             }
-            // Preserve `prior` across consecutive fills of the same slot before a draw
-            // so double-fills still hit incremental carry builds instead of cold rebuilds.
-            at.built.prior = at.built.made || at.built.prior;
-            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            (at.table, at.described) = (handle, Described::Transient(layout));
         } else if at.table != handle || at.described == Described::None {
             mutated = true;
             at.dirty = true;
@@ -9519,6 +9724,9 @@ impl State {
     /// `layout == 0` denotes an unfilled/persistent table (`None`), non-zero
     /// denotes a freshly filled transient table with that layout.
     pub(crate) fn set_tables_batch(&mut self, compute: bool, entries: &[crate::list::DirectTableEntry]) {
+        if entries.is_empty() {
+            return;
+        }
         let c = usize::from(compute);
         let slot_gen = self.slot_table_gen;
         let mut dirty_mask = 0u64;
@@ -10891,11 +11099,15 @@ impl State {
         let mut bound_lists: Option<Option<BoundLists<'_>>> = None;
         let mut stage_counts: Option<Counts> = None;
         let mut stage_ctx_cache: Option<crate::descriptor::stage::StageLookupCtx> = None;
-        let pack_t252 = packed_t252_fast();
+        let bflags = bind_flags();
+        let pack_t252 = (bflags & BIND_FLAG_PACKED_T252) != 0;
+        let w4_stats = (bflags & BIND_FLAG_W4_STATS) != 0;
         let fast_heap_tables = Self::fast_heap_tables();
         let mut cached_shift_epoch: Option<u64> = None;
         #[cfg(not(feature = "diagnostics"))]
-        let cache_ways_cfg = stage_cache_ways();
+        let cache_ways_cfg = usize::from((bflags & BIND_FLAG_WAYS_MASK) >> BIND_FLAG_WAYS_SHIFT);
+        #[cfg(not(feature = "diagnostics"))]
+        let shared_reads_on = (bflags & BIND_FLAG_SHARED_READS) != 0;
         let list_id = list.id();
         for (_stage_idx, stage) in p.stages.iter().enumerate() {
             if let Some(next) = p.stages.get(_stage_idx + 1) {
@@ -10920,7 +11132,7 @@ impl State {
             }
             // W4 (`crate::w4::stand_idle_elide`): skip all per-stage binding work when the
             // stage has no user data, root views, or descriptor tables.
-            if ((!plan.lists && stage.user_data.is_none_or(|(_, d)| d == 0)) || w4_stats_on_fast())
+            if ((!plan.lists && stage.user_data.is_none_or(|(_, d)| d == 0)) || w4_stats)
                 && stage_is_idle_elided_cold(stage, plan)
             {
                 continue;
@@ -10987,7 +11199,7 @@ impl State {
                             }
                             #[cfg(not(feature = "diagnostics"))]
                             let shared_reads: &[crate::pipeline::host::SharedTableRead] =
-                                if !compute && _stage_idx == 0 && shared_table_reads_enabled() {
+                                if !compute && _stage_idx == 0 && shared_reads_on {
                                     &p.shared_table_reads
                                 } else {
                                     &[]
@@ -11335,22 +11547,56 @@ impl State {
             struct AlignedU32x64([std::mem::MaybeUninit<u32>; 64]);
             let mut stack_buf = AlignedU32x64([const { std::mem::MaybeUninit::uninit() }; 64]);
             let buf_ptr = stack_buf.0.as_mut_ptr().cast::<u32>();
-            // SAFETY: `dwords_usize <= 64`; zero only the active prefix.
-            unsafe { zero_u32_inline(buf_ptr, dwords_usize) };
+            // SAFETY: `stack_buf` is 32-byte aligned and holds 64 `u32`s (`256 B`);
+            // rounding the zeroing up to 16/32/64 dwords stays strictly in bounds and
+            // replaces `zero_u32_inline`'s 6 variable-bit branches with 1–2 branches.
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+            unsafe {
+                use std::arch::x86_64::*;
+                let z = _mm256_setzero_si256();
+                let p = buf_ptr.cast::<__m256i>();
+                _mm256_store_si256(p, z);
+                _mm256_store_si256(p.add(1), z);
+                if dwords_usize > 16 {
+                    _mm256_store_si256(p.add(2), z);
+                    _mm256_store_si256(p.add(3), z);
+                    if dwords_usize > 32 {
+                        _mm256_store_si256(p.add(4), z);
+                        _mm256_store_si256(p.add(5), z);
+                        _mm256_store_si256(p.add(6), z);
+                        _mm256_store_si256(p.add(7), z);
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+            unsafe {
+                zero_u32_inline(buf_ptr, dwords_usize);
+            }
             let roots = if compute { &self.compute } else { &self.graphics };
             let rc = &self.root_constants[idx];
+            let mut last_const_slot = u32::MAX;
+            let mut last_const: &[u32] = &[];
             for u in user_data {
                 let val = match u.root {
-                    RootType::Constants => match roots.get(usize::from(u.slot)) {
-                        Some(Root::Constants) => rc
-                            .get(usize::from(u.slot))
-                            .and_then(|c| c.get(u.dword as usize))
-                            .unwrap_or(0),
-                        _ => {
-                            warn_unset_root_arg_cold(u.slot, u.root);
-                            0
+                    RootType::Constants => {
+                        let slot_id = u32::from(u.slot);
+                        if slot_id == last_const_slot {
+                            last_const.get(u.dword as usize).copied().unwrap_or(0)
+                        } else {
+                            match roots.get(usize::from(u.slot)) {
+                                Some(Root::Constants) => {
+                                    let slice = rc.get(usize::from(u.slot)).map_or(&[][..], RootConstants::as_slice);
+                                    last_const_slot = slot_id;
+                                    last_const = slice;
+                                    slice.get(u.dword as usize).copied().unwrap_or(0)
+                                }
+                                _ => {
+                                    warn_unset_root_arg_cold(u.slot, u.root);
+                                    0
+                                }
+                            }
                         }
-                    },
+                    }
                     RootType::Table => {
                         let s = u.slot as usize;
                         if s < MADE_INLINE_SLOTS && (made_mask & (1u64 << s)) != 0 {
@@ -14241,6 +14487,7 @@ impl State {
         );
         if let Some(ls) = ls_opt {
             self.scratch.lists = Some(ls);
+            self.scratch.lists_dirty = true;
         }
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
@@ -14739,8 +14986,11 @@ impl State {
                     if let Some(s) = slot_entry {
                         let bp = (&*s.built as *const Built).cast::<u8>();
                         prefetch_t0(bp);
-                        // SAFETY: `Built` is >= 128 bytes; `prefetcht0` never faults.
-                        unsafe { prefetch_t0(bp.add(64)) };
+                        // SAFETY: `Built` is >= 192 bytes (CL2 holds `counts`/`owing_lo`/`owing_hi`); `prefetcht0` never faults.
+                        unsafe {
+                            prefetch_t0(bp.add(64));
+                            prefetch_t0(bp.add(128));
+                        }
                     }
                     At::Slot(slot)
                 }
@@ -15217,14 +15467,17 @@ impl State {
         let bytes_word = if may_be_bytes
             && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
         {
-            let stage_ctx = *s.stage_ctx_local.get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, s.now.moved));
+            let placed_active = s
+                .stage_ctx_local
+                .get_or_insert_with(|| stage_ctx_for(stage_ctx_cache, s.now.moved))
+                .placed_active;
             let hv_range = *s.hv_range.get_or_insert_with(|| ctx.host.heap_view_range());
             bytes_word_from_range_ctx(
                 ctx.list,
                 s.list_id,
                 ctx.host,
                 hv_range,
-                stage_ctx.placed_active,
+                placed_active,
                 &mut self.fed_held_list,
                 r,
                 entry_kind(old),
@@ -15248,18 +15501,21 @@ impl State {
             built.entries[i] = mark_unbuilt(old);
             return Some(());
         }
-        let entry = match bytes_word {
-            Some(word) => Entry {
-                word,
-                owed: false,
-                lasts: Lasts::List,
-                own: Own::Place,
-                domain: 0,
-                list_dynamic: false,
-            },
-            None => {
-                #[cfg(not(feature = "diagnostics"))]
-                let inline_const = match parsed {
+        if let Some(word) = bytes_word {
+            const {
+                assert!((larp_shader::emit::BYTES_IN_HEAP as i32) < 0);
+                assert!((larp_shader::emit::BYTES_IN_HEAP & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
+            }
+            let slot_word = &mut built.words[k as usize];
+            s.changed |= word != *slot_word;
+            *slot_word = word;
+            built.records[i] = *record;
+            built.entries[i] = walked_bytes(old);
+            return Some(());
+        }
+        let entry = {
+            #[cfg(not(feature = "diagnostics"))]
+            let inline_const = match parsed {
                     crate::descriptor::ParsedRecord::Empty => {
                         if in_range {
                             warn_empty_table_entry_cold();
@@ -15326,7 +15582,6 @@ impl State {
                     s.touched_counts |= entry_touched;
                     e
                 }
-            }
         };
         built.stage_domains |= entry.domain;
         if entry.owed {
@@ -15350,8 +15605,9 @@ impl State {
         let entry_packed_shift = s.pack_t252 && word_has_packed_shift(packed);
         s.has_packed_shift |= entry_packed_shift;
         s.has_dynamic_slots |= !is_bytes && word_is_dynamic_slot(packed, s.title_null);
-        s.changed |= packed != built.words[k as usize];
-        built.words[k as usize] = packed;
+        let slot_word = &mut built.words[k as usize];
+        s.changed |= packed != *slot_word;
+        *slot_word = packed;
         built.records[i] = *record;
         built.entries[i] = walked(old, &entry, is_bytes, entry_packed_shift);
         Some(())
@@ -15416,7 +15672,7 @@ impl State {
         let mut owing_hi = 0usize;
         let all_in_heap = count <= req.in_heap;
         let hv_range = ctx.host.heap_view_range();
-        let unbuilt = unbuilt_on();
+        let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
         let is_transient = req.is_transient;
         let (reads_single, reads_bits0) = req.reads.fast_keys();
         #[cfg(not(feature = "diagnostics"))]
@@ -15430,11 +15686,11 @@ impl State {
                 && built.owing.len() == owing_words
                 && built.records.capacity() >= n_entries
         );
-        let mut entries_ptr = built.entries.as_mut_ptr();
-        let mut records_ptr = built.records.as_mut_ptr();
-        let mut words_ptr = built.words.as_mut_ptr();
-        let mut at_ptr = built.at.as_mut_ptr();
-        let mut owing_ptr = built.owing.as_mut_ptr();
+        let entries_ptr = built.entries.as_mut_ptr();
+        let records_ptr = built.records.as_mut_ptr();
+        let words_ptr = built.words.as_mut_ptr();
+        let at_ptr = built.at.as_mut_ptr();
+        let owing_ptr = built.owing.as_mut_ptr();
         for i in 0..n_entries {
             if i + 4 < n_entries {
                 // SAFETY: `i + 4 < n_entries == built.entries.len()`.
@@ -15451,62 +15707,16 @@ impl State {
             let in_range = all_in_heap || k < req.in_heap;
             let is_read = req.reads.has_fast(reads_single, reads_bits0, k);
             let handle_k = req.table + u64::from(k) * 32;
-            let (record, parsed) = if !in_range {
-                if !is_read && unbuilt {
-                    let w = (k as usize) >> 6;
-                    // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
-                    unsafe {
-                        *owing_ptr.add(w) |= 1u64 << (k & 63);
-                        *at_ptr.add(k as usize) = i as u16 + 1;
-                        records_ptr.add(i).write(NO_RECORD);
-                        *entries_ptr.add(i) = mark_unbuilt(e);
-                    }
-                    owed += 1;
-                    owing_lo = owing_lo.min(w);
-                    owing_hi = owing_hi.max(w + 1);
-                    continue;
-                }
-                (NO_RECORD, crate::descriptor::ParsedRecord::Empty)
+            let record = if !in_range {
+                NO_RECORD
             } else if is_transient {
                 // SAFETY: an entry of the thread-private transient table in the view heap, 32 bytes.
-                let raw = unsafe { (handle_k as *const [u64; 4]).read_unaligned() };
-                if !is_read && unbuilt && !crate::descriptor::stage::is_carried_bytes_raw(raw) {
-                    let w = (k as usize) >> 6;
-                    // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
-                    unsafe {
-                        *owing_ptr.add(w) |= 1u64 << (k & 63);
-                        *at_ptr.add(k as usize) = i as u16 + 1;
-                        records_ptr.add(i).write(raw);
-                        *entries_ptr.add(i) = mark_unbuilt(e);
-                    }
-                    owed += 1;
-                    owing_lo = owing_lo.min(w);
-                    owing_hi = owing_hi.max(w + 1);
-                    continue;
-                }
-                (raw, crate::descriptor::parse_raw_record(raw))
+                unsafe { (handle_k as *const [u64; 4]).read_unaligned() }
             } else {
-                crate::descriptor::read_parsed_record(handle_k)
+                crate::descriptor::read_raw_record(handle_k)
             };
-            let bytes_word = if crate::descriptor::stage::is_carried_bytes_raw(record)
-                && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
-            {
-                let stage_ctx = *stage_ctx_local.get_or_insert_with(|| stage_ctx_for(req.stage_ctx_cache, req.now.moved));
-                bytes_word_from_range_ctx(
-                    ctx.list,
-                    req.list_id,
-                    ctx.host,
-                    hv_range,
-                    stage_ctx.placed_active,
-                    &mut self.fed_held_list,
-                    r,
-                    entry_kind(e),
-                )
-            } else {
-                None
-            };
-            let is_bytes = bytes_word.is_some();
-            if !is_bytes && !is_read && unbuilt {
+            let may_be_bytes = in_range && crate::descriptor::stage::is_carried_bytes_raw(record);
+            if !may_be_bytes && !is_read && unbuilt {
                 let w = (k as usize) >> 6;
                 // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
                 unsafe {
@@ -15520,32 +15730,66 @@ impl State {
                 owing_hi = owing_hi.max(w + 1);
                 continue;
             }
-            let (entry, packed_opt) = match bytes_word {
-                Some(word) => {
-                    built.push_byte_slot(slot);
-                    // Re-derive pointers after mutating `built` (`bytes`/`bytes_bits`).
-                    entries_ptr = built.entries.as_mut_ptr();
-                    records_ptr = built.records.as_mut_ptr();
-                    words_ptr = built.words.as_mut_ptr();
-                    at_ptr = built.at.as_mut_ptr();
-                    owing_ptr = built.owing.as_mut_ptr();
-                    #[cfg(not(feature = "diagnostics"))]
-                    {
-                        prev_rec = None;
-                    }
-                    (
-                        Entry {
-                            word,
-                            owed: false,
-                            lasts: Lasts::List,
-                            own: Own::Place,
-                            domain: 0,
-                            list_dynamic: false,
-                        },
-                        None,
-                    )
+            let parsed = if in_range {
+                crate::descriptor::parse_raw_record(record)
+            } else {
+                crate::descriptor::ParsedRecord::Empty
+            };
+            let bytes_word = if may_be_bytes
+                && let crate::descriptor::ParsedRecord::Staged(r) = &parsed
+            {
+                let placed_active = stage_ctx_local
+                    .get_or_insert_with(|| stage_ctx_for(req.stage_ctx_cache, req.now.moved))
+                    .placed_active;
+                bytes_word_from_range_ctx(
+                    ctx.list,
+                    req.list_id,
+                    ctx.host,
+                    hv_range,
+                    placed_active,
+                    &mut self.fed_held_list,
+                    r,
+                    entry_kind(e),
+                )
+            } else {
+                None
+            };
+            if let Some(word) = bytes_word {
+                const {
+                    assert!((larp_shader::emit::BYTES_IN_HEAP as i32) < 0);
+                    assert!((larp_shader::emit::BYTES_IN_HEAP & larp_shader::emit::CONSTANTS_IN_HEAP) != 0);
                 }
-                None => {
+                // Mutate only disjoint `bytes` fields so `entries_ptr`..`owing_ptr` remain valid without reloading.
+                push_byte_slot_parts(&mut built.bytes, &mut built.bytes_bits, &mut built.bytes_overflow, slot);
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    prev_rec = None;
+                }
+                // SAFETY: `k < count <= n_words` and `i < n_entries`; all backing buffers checked before loop.
+                unsafe {
+                    *words_ptr.add(k as usize) = word;
+                    *at_ptr.add(k as usize) = i as u16 + 1;
+                    records_ptr.add(i).write(record);
+                    *entries_ptr.add(i) = walked_bytes(e);
+                }
+                continue;
+            }
+            let is_bytes = false;
+            if !is_read && unbuilt {
+                let w = (k as usize) >> 6;
+                // SAFETY: `tablefill::entries` guarantees `k < count <= n_words`; checked before loop.
+                unsafe {
+                    *owing_ptr.add(w) |= 1u64 << (k & 63);
+                    *at_ptr.add(k as usize) = i as u16 + 1;
+                    records_ptr.add(i).write(record);
+                    *entries_ptr.add(i) = mark_unbuilt(e);
+                }
+                owed += 1;
+                owing_lo = owing_lo.min(w);
+                owing_hi = owing_hi.max(w + 1);
+                continue;
+            }
+            let (entry, packed_opt) = {
                     #[cfg(not(feature = "diagnostics"))]
                     let inline_entry: Option<(Entry, Option<u32>)> = match parsed {
                         crate::descriptor::ParsedRecord::Empty => {
@@ -15587,16 +15831,18 @@ impl State {
                                     && address.saturating_add(u64::from(size)) <= end
                                     && (address - start).is_multiple_of(16))
                                 .then(|| {
+                                    const { assert!((larp_shader::emit::CONSTANTS_IN_HEAP as i32) < 0); }
+                                    let word = larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32);
                                     (
                                         Entry {
-                                            word: larp_shader::emit::CONSTANTS_IN_HEAP | (((address - start) / 16) as u32),
+                                            word,
                                             owed: false,
                                             lasts: Lasts::List,
                                             own: Own::Place,
                                             domain: 0,
                                             list_dynamic: false,
                                         },
-                                        None,
+                                        Some(word),
                                     )
                                 })
                             })
@@ -15658,7 +15904,6 @@ impl State {
                             (entry, packed_for_cache)
                         }
                     }
-                }
             };
             stage_domains |= entry.domain;
             if entry.owed {
@@ -16261,17 +16506,19 @@ impl State {
                 && built.heap == heap_key
                 && !built.moved_stale(now.moved)
                 && tablefill::matches_transient_fast(layout, built.layout_hdr, built.count, &built.entries);
-            let shape_ok = built.records.len() == built.entries.len()
-                && sized_for(built.count, built.word_len, built.word_len)
-                && built.word_len <= built.words.len()
-                && built.word_len <= built.at.len();
-            if prior_ok && !shape_ok {
-                once!(
-                    built.count,
-                    "descriptor tables: carried transient table shape mismatched its backing vectors; rebuilding"
-                );
-            }
-            let from_before = prior_ok && shape_ok;
+            let from_before = prior_ok && {
+                let shape_ok = built.records.len() == built.entries.len()
+                    && sized_for(built.count, built.word_len, built.word_len)
+                    && built.word_len <= built.words.len()
+                    && built.word_len <= built.at.len();
+                if !shape_ok {
+                    once!(
+                        built.count,
+                        "descriptor tables: carried transient table shape mismatched its backing vectors; rebuilding"
+                    );
+                }
+                shape_ok
+            };
             built.made = false;
             built.found.clear();
             if from_before {
@@ -16293,7 +16540,7 @@ impl State {
                 built.owed = 0;
                 let n_entries = built.entries.len().min(built.records.len());
                 debug_assert_eq!(built.records.len(), built.entries.len());
-                let unbuilt = unbuilt_on();
+                let unbuilt = (bind_flags() & BIND_FLAG_UNBUILT) != 0;
                 let fast_carry_ok =
                     all_in_heap && counts_clean && shifts_clean && !cfg!(feature = "diagnostics");
                 let (reads_single, reads_bits0) = reads.fast_keys();
@@ -16369,23 +16616,25 @@ impl State {
                         let rec_ptr = unsafe { records_ptr.add(i) };
                         // SAFETY: `rec_ptr` is in-bounds and `all_in_heap` guarantees 32 readable bytes at `src_ptr`.
                         let same_record = unsafe { record_eq_32_ptr(rec_ptr, src_ptr) };
-                        let carriable = (old & ENTRY_CARRIABLE) != 0;
-                        let fast_unbuilt = !carriable && (old & UNBUILT) != 0 && !reads.has_fast(reads_single, reads_bits0, k);
-                        if same_record && (carriable || fast_unbuilt) {
-                            if carriable {
+                        if same_record {
+                            if (old & (ENTRY_CARRIABLE | OWED)) == ENTRY_CARRIABLE {
                                 carried_or |= old;
-                                if (old & OWED) == 0 {
-                                    fast_lasts_mask |= Lasts::mask_bit_of(old);
-                                    continue;
-                                }
+                                fast_lasts_mask |= Lasts::mask_bit_of(old);
+                                continue;
                             }
-                            let w = (k as usize) >> 6;
-                            // SAFETY: `matches_transient_fast` guarantees `k < count <= word_len`; `owing.len() == owing_words`.
-                            unsafe { *owing_ptr.add(w) |= 1u64 << (k & 63) };
-                            owed += 1;
-                            owing_lo = owing_lo.min(w);
-                            owing_hi = owing_hi.max(w + 1);
-                            continue;
+                            let carriable = (old & ENTRY_CARRIABLE) != 0;
+                            if carriable || ((old & UNBUILT) != 0 && !reads.has_fast(reads_single, reads_bits0, k)) {
+                                if carriable {
+                                    carried_or |= old;
+                                }
+                                let w = (k as usize) >> 6;
+                                // SAFETY: `matches_transient_fast` guarantees `k < count <= word_len`; `owing.len() == owing_words`.
+                                unsafe { *owing_ptr.add(w) |= 1u64 << (k & 63) };
+                                owed += 1;
+                                owing_lo = owing_lo.min(w);
+                                owing_hi = owing_hi.max(w + 1);
+                                continue;
+                            }
                         }
                         non_fast += 1;
                         // SAFETY: `rec_ptr` and `src_ptr` are valid 32-byte reads as above.
@@ -19342,13 +19591,13 @@ impl State {
             && count.is_none()
             && parts.is_none()
             && !ran_compute
+            && crate::indirect::mdei_enabled()
             && at.is_multiple_of(4)
             && at.saturating_add(u64::from(exec_stride)) <= u64::from(u32::MAX)
             && self.quad_mask.is_none()
             && self.upload_blocks.is_empty()
             && !diag_capture
             && (is_compute || !fsr_reactive_active())
-            && crate::indirect::mdei_enabled()
             && (!is_compute
                 || (crate::indirect::mdei_compute_enabled()
                     && !crate::native::is_candidate_enabled(p)
@@ -19358,7 +19607,7 @@ impl State {
         } else {
             false
         };
-        let prior_indirect_hazard = if mdei_base_eligible {
+        let prior_indirect_hazard = if mdei_base_eligible && (!allow_inline || cfg!(feature = "diagnostics")) {
             list.has_indirect_hazard_for(bounded_raw as usize, at, u64::from(exec_stride))
         } else {
             #[cfg(feature = "diagnostics")]
@@ -21652,6 +21901,25 @@ fn walked(entry: u32, found: &Entry, is_bytes: bool, packed_shift: bool) -> u32 
         | if found.list_dynamic { ENTRY_LIST_DYNAMIC } else { 0 }
 }
 
+/// Specialized [`walked`] for `BYTES_IN_HEAP` entries (`Own::Place`, `owed = false`,
+/// `Lasts::List`, `is_bytes = true`, `packed_shift = false`, `list_dynamic = false`).
+#[inline(always)]
+const fn walked_bytes(entry: u32) -> u32 {
+    entry
+        & !(3 << OWN_SHIFT
+            | OWED
+            | 3 << LASTS_SHIFT
+            | ENTRY_CARRIABLE
+            | ENTRY_BYTES
+            | UNBUILT
+            | ENTRY_PACKED_SHIFT
+            | ENTRY_LIST_DYNAMIC)
+        | (Own::Place as u32) << OWN_SHIFT
+        | (Lasts::List as u32) << LASTS_SHIFT
+        | ENTRY_CARRIABLE
+        | ENTRY_BYTES
+}
+
 impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
@@ -23028,6 +23296,101 @@ mod retained_capacity_tests {
         let cap2 = sent.take_mdei_capture();
         assert!(cap2.table_changed);
         assert_eq!(sent.values[0][0], 0xAA00);
+    }
+
+    #[test]
+    fn diff_and_update_inline_const_matches_constant_diff_span() {
+        for len in 0..=SENT_WORDS_INLINE {
+            let mut base = [0u32; SENT_WORDS_INLINE];
+            for (i, w) in base.iter_mut().enumerate() {
+                *w = (i as u32).wrapping_mul(0x1020_3041).wrapping_add(0x55);
+            }
+            let mut ic = InlineConst::default();
+            ic.words = base;
+            // Identical slice returns None and leaves words untouched.
+            assert_eq!(diff_and_update_inline_const(&mut ic, &base[..len]), None);
+            assert_eq!(ic.words, base);
+
+            // Every single-word mutation matches `constant_diff_span` and leaves tail untouched.
+            for pos in 0..len {
+                ic.words = base;
+                let mut next = base[..len].to_vec();
+                next[pos] ^= 0x8000_0001;
+                let want = constant_diff_span(&base[..len], &next);
+                let got = diff_and_update_inline_const(&mut ic, &next);
+                assert_eq!(got, want, "len={len} pos={pos}");
+                assert_eq!(&ic.words[..len], &next[..]);
+                assert_eq!(&ic.words[len..], &base[len..]);
+            }
+
+            // Multi-word mutation (first + last) and interior span.
+            if len >= 2 {
+                ic.words = base;
+                let mut next = base[..len].to_vec();
+                next[0] ^= 1;
+                next[len - 1] ^= 2;
+                assert_eq!(diff_and_update_inline_const(&mut ic, &next), Some((0, len)));
+                assert_eq!(&ic.words[..len], &next[..]);
+                assert_eq!(&ic.words[len..], &base[len..]);
+            }
+            if len >= 4 {
+                ic.words = base;
+                let mut next = base[..len].to_vec();
+                next[1] ^= 0xFF;
+                next[len - 2] ^= 0xAA00;
+                assert_eq!(diff_and_update_inline_const(&mut ic, &next), Some((1, len - 1)));
+                assert_eq!(&ic.words[..len], &next[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_u32_seq_inline_all_lengths() {
+        const SENTINEL: u32 = 0xCAFE_BABE;
+        let src: Vec<u32> = (0..180u32).map(|i| i.wrapping_mul(0x9E37_79B9) ^ 0x1357_2468).collect();
+        for n in 0..=160 {
+            let mut dst = vec![SENTINEL; n + 4];
+            // SAFETY: disjoint slices; `dst` has room for `n` plus 4 guard words.
+            unsafe { copy_u32_seq_inline(src.as_ptr(), dst.as_mut_ptr(), n) };
+            assert_eq!(&dst[..n], &src[..n], "n={n}");
+            assert_eq!(&dst[n..], &[SENTINEL; 4], "n={n}");
+        }
+    }
+
+    #[test]
+    fn walked_bytes_matches_walked_and_bind_flags_init() {
+        let entry = Entry {
+            word: larp_shader::emit::BYTES_IN_HEAP | 42,
+            owed: false,
+            lasts: Lasts::List,
+            own: Own::Place,
+            domain: 0,
+            list_dynamic: false,
+        };
+        assert!(!word_has_packed_shift(entry.word));
+        for base in [0u32, 7, 123 | OWED | UNBUILT | ENTRY_PACKED_SHIFT | ENTRY_LIST_DYNAMIC] {
+            assert_eq!(walked_bytes(base), walked(base, &entry, true, false));
+        }
+        let f = bind_flags();
+        assert_ne!(f & BIND_FLAG_INIT, 0);
+        assert_eq!((f & BIND_FLAG_PACKED_T252) != 0, packed_t252_fast());
+        assert_eq!((f & BIND_FLAG_W4_STATS) != 0, w4_stats_on_fast());
+        assert_eq!((f & BIND_FLAG_UNBUILT) != 0, unbuilt_on());
+    }
+
+    #[test]
+    fn scratch_lists_dirty_clears_only_when_marked() {
+        let mut s = Box::<State>::default();
+        let mut ls = Box::<ListScratch>::default();
+        ls.words.push(1);
+        s.scratch.lists = Some(ls);
+        s.scratch.lists_dirty = true;
+        s.lent = Some(Box::default());
+        let mut reap = crate::host::DeferredReap::default();
+        s.clear_into(&mut reap);
+        assert!(!s.scratch.lists_dirty);
+        assert!(s.scratch.lists.as_ref().unwrap().words.is_empty());
+        assert!(s.lent.is_some());
     }
 
     #[test]
