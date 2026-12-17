@@ -1639,6 +1639,7 @@ pub(crate) fn card_owned_snapshot_into(out: &mut Vec<(u64, u64)>) {
 
 /// Sorted, non-overlapping title ranges in the fed heap that only the GPU writes
 /// (`cards_own`), snapped lock-free when `<= CARDS_OWN_INLINE_CAP` (`W9A-5`).
+#[cfg(test)]
 pub(crate) fn card_owned_snapshot() -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     card_owned_snapshot_into(&mut out);

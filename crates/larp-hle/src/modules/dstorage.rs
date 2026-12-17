@@ -953,17 +953,8 @@ unsafe impl Send for Job {}
 /// Caps the default DirectStorage worker count to 4 on discrete `2048..=8704 MiB`
 /// (`<= 8.5 GiB`) GPUs (`!is_uma`) to curb concurrent staging/VRAM spikes without
 /// throttling UMA APUs or `> 8.5 GiB` cards (`26-mandy`, V4-B1).
-///
-/// Post-merge note: `larp_gpu` does not yet export `is_uma` (`host::is_uma_if_ready`
-/// is `pub(crate)`, and `cardmem::uma_mode()` is gated on `!has_explicit_budget()`
-/// and `LARP_UMA_MODE`). Once `C9-2` exports `is_uma` / `storage_threads_for_vram`,
-/// wire `default_workers` in `scheduler()` directly through this cap (or `C9-2`).
 pub fn cap_workers_for_discrete_vram(n: usize, vram_mib: u64, is_uma: bool) -> usize {
-    if !is_uma && (2048..=8704).contains(&vram_mib) {
-        n.min(4)
-    } else {
-        n
-    }
+    larp_gpu::storage_threads_for_vram(n, vram_mib, is_uma)
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -995,7 +986,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage).clamp(2, 8);
+        let base_workers = larp_gpu::cpus::threads(larp_gpu::cpus::Pool::Storage).clamp(2, 8);
+        let default_workers = cap_workers_for_discrete_vram(
+            base_workers,
+            larp_gpu::probe_max_vram_bytes().unwrap_or(0) >> 20,
+            larp_gpu::is_uma_if_ready(),
+        );
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()

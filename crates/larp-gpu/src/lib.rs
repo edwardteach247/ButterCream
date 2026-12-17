@@ -317,6 +317,12 @@ pub mod w4;
 pub use draw::set_defer_heap_pass;
 
 pub use cpus::storage_threads_for_vram;
+
+/// Whether the active D3D12 adapter is unified-memory (APU) once `Host` is ready.
+#[inline]
+pub fn is_uma_if_ready() -> bool {
+    host::is_uma_if_ready() || host::uma_opt()
+}
 /// Records asymmetric dual-CCD L3 physical-core masks for NVIDIA preload workers (`02-larpcity #6307`).
 pub use affinity::set_preload_cores;
 /// Resumable, bounded-duration `LARP_WARM_DRIVER_BLOBS` helpers (`pipeline::blobs`).
