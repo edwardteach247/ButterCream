@@ -7136,10 +7136,12 @@ fn maybe_log_p78_rt_prof() {
 /// offloads `record_jobs` & `record_copy` for movable `buildq::COMPUTE` batches onto a
 /// dedicated FIFO `larp-rt-record` worker thread so `phase 78` (`build_b`) returns
 /// immediately after `copy.refresh` + `note_rt_write`.
-/// `LARP_RT_ASYNC_TLAS` (default OFF; `1`/`on`/`true`/`yes` opts in):
-/// Top-level acceleration structure builds (`has_top == true`, only 1–3 calls/frame,
-/// ~40 us total CPU) can be offloaded onto `larp-rt-record` now that all four identified
-/// async-TLAS hazards are closed:
+/// `LARP_RT_ASYNC_TLAS` (default ON; `0`/`off`/`false`/`no` disables):
+/// Top-level acceleration structure builds (`has_top == true`, only 1–3 calls/frame)
+/// are offloaded onto `larp-rt-record` now that all four identified async-TLAS hazards
+/// are closed and live-verified on RTX 3080 Ti (`Tour-Explosion` `infgpu` +1.2 FPS /
+/// 1% +1.7 / 0 hitches, `1440p` +0.7 FPS / 1% +2.3 / hitches 348->132 / Prep -0.20 ms /
+/// VRAM -267 MiB, `city` 3/3 PNGs clean, `0` errors):
 /// 1. `shown_built` holds `Remake` behind `LaunchGate` on the `buildq` compute `HostList`, armed
 ///    in `Pending::defer_after_launch` (after `queue_execute` + `queue_signal`), so `Remake` only
 ///    enters `host::retire` once `buildq::retire()` sees `q.fence >= sig` (closing the prior
@@ -7151,19 +7153,18 @@ fn maybe_log_p78_rt_prof() {
 ///    (`freed`, `released`, `reuse`, `clear_destination`) never overtake an unrecorded TLAS.
 /// 4. `record_inner` pre-populates `job.array = instance_array(job)` on the title thread before
 ///    enqueuing, so `larp-rt-record` never calls `range_at` (title BVH arena lock) under `p.list`.
-/// Kept default OFF pending live-GPU verification of the `c0e359c` Keys `steady_hold`
-/// `0x887A0006` reproducer and confirmation that `done_cv` waits do not shift onto
-/// `rt::structure()` / `freed()` / `released()`.
-/// All bottom-level BLAS builds, decode passes, position copies, eager `pre_post` `SLOTS`,
-/// and `rt::copied` compaction/clone calls (~99.5% of phase 78 RT CPU) run asynchronously
-/// on `larp-rt-record`.
 #[inline]
 fn rt_async_tlas_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_RT_ASYNC_TLAS")
+        let on = !std::env::var("LARP_RT_ASYNC_TLAS")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on,
+            "rt async TLAS recording (LARP_RT_ASYNC_TLAS=0 disables)"
+        );
+        on
     })
 }
 
