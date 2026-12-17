@@ -67,7 +67,8 @@ use super::discard_zero::{Span, meet};
 use super::{
     ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_READ,
     ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS, ACCESS_RENDER_TARGET, ACCESS_RESOLVE_DEST,
-    ACCESS_RESOLVE_SOURCE, ACCESS_SHADER_RESOURCE, ACCESS_SHADING_RATE_SOURCE,
+    ACCESS_RESOLVE_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
+    ACCESS_SHADING_RATE_SOURCE,
     ACCESS_UNORDERED_ACCESS, Batch, Buffer, FULL, Global, LAYOUT_COMMON, LAYOUT_COMPUTE_COMMON,
     LAYOUT_COMPUTE_COPY_DEST, LAYOUT_COMPUTE_COPY_SOURCE, LAYOUT_COMPUTE_GENERIC_READ,
     LAYOUT_COMPUTE_SHADER_RESOURCE, LAYOUT_COMPUTE_UNORDERED_ACCESS, LAYOUT_COPY_DEST,
@@ -1168,7 +1169,6 @@ pub(super) fn hoist_split_pair(tex: Texture) -> (Texture, Texture) {
 /// consumer on the same list is a TLAS build or compaction copy, narrowing `SyncAfter` to
 /// `SYNC_BUILD_RTAS | SYNC_COPY_RTAS` (preserving `SYNC_RAYTRACING` / shading once a TLAS
 /// or `DispatchRays` / `RayQuery` follows) avoids stalling unrelated graphics shaders.
-#[allow(dead_code)]
 pub(super) fn narrow_rtas_sync(
     mut g: Global,
     is_blas_only: bool,
@@ -1177,16 +1177,32 @@ pub(super) fn narrow_rtas_sync(
     has_dispatch_rays: bool,
 ) -> Global {
     const RTAS_BUILD_STAGE: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+    const RTAS_BUILD_ACCESS: u32 =
+        ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS;
     if has_split(g.sync) || (g.sync[0] & RTAS_BUILD_STAGE) == 0 {
         return g;
     }
     if is_blas_only && next_is_tlas_build_only && (g.sync[1] & SYNC_ALL) == 0 {
         g.sync[1] = RTAS_BUILD_STAGE;
+        // Strip consumer accesses incompatible with `SYNC_BUILD_RTAS | SYNC_COPY_RTAS`
+        // (e.g. `ACCESS_COPY_SOURCE` requires `SYNC_COPY`) and never collapse to `0` (`ACCESS_COMMON`).
+        if g.access[1] != ACCESS_COMMON && g.access[1] != ACCESS_NO_ACCESS {
+            let mut a = g.access[1] & RTAS_BUILD_ACCESS;
+            if (a & ACCESS_RTAS_READ) != 0 {
+                a |= ACCESS_RTAS_WRITE;
+            }
+            if a == 0 {
+                a = RTAS_BUILD_ACCESS;
+            }
+            g.access[1] = a;
+        }
         return g;
     }
     if is_compute_list {
-        g.sync[1] &= !SYNC_ALL_SHADING;
-        g.sync[1] |= SYNC_COMPUTE_SHADING | RTAS_BUILD_STAGE;
+        if (g.sync[1] & SYNC_ALL) == 0 {
+            g.sync[1] &= !SYNC_ALL_SHADING;
+            g.sync[1] |= SYNC_COMPUTE_SHADING | RTAS_BUILD_STAGE;
+        }
     } else if has_dispatch_rays && (g.sync[1] & SYNC_ALL) == 0 {
         g.sync[1] |= SYNC_RAYTRACING | RTAS_BUILD_STAGE;
     }
@@ -1653,14 +1669,34 @@ mod tests {
     fn rtas_sync_helper_narrows_blas_to_tlas_and_preserves_raytracing() {
         let base = Global {
             sync: [SYNC_BUILD_RTAS, SYNC_ALL_SHADING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COPY],
-            access: [ACCESS_COMMON, ACCESS_COMMON],
+            access: [
+                ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS,
+                ACCESS_RTAS_READ | ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_SOURCE,
+            ],
         };
+        // BLAS -> TLAS narrows sync to BUILD_RTAS | COPY_RTAS and strips COPY_SOURCE / SRV.
         let blas = narrow_rtas_sync(base, true, false, true, false);
         assert_eq!(blas.sync[1], SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        assert_eq!(blas.access[1], ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+        // Never collapses an incompatible explicit access mask (e.g. COPY_SOURCE only) to ACCESS_COMMON (0).
+        let copy_only = Global { access: [ACCESS_RTAS_WRITE, ACCESS_COPY_SOURCE], ..base };
+        let narrowed_copy = narrow_rtas_sync(copy_only, true, false, true, false);
+        assert_ne!(narrowed_copy.access[1], ACCESS_COMMON);
+        assert_eq!(narrowed_copy.access[1], ACCESS_RTAS_READ | ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS);
+        // TLAS -> anything and BLAS -> non-TLAS MUST retain SYNC_ALL_SHADING for inline RayQuery (VS/PS/CS).
+        let tlas = narrow_rtas_sync(base, false, false, true, false);
+        assert_ne!(tlas.sync[1] & SYNC_ALL_SHADING, 0);
+        let blas_shader = narrow_rtas_sync(base, true, false, false, false);
+        assert_ne!(blas_shader.sync[1] & SYNC_ALL_SHADING, 0);
+        // Compute list replaces ALL_SHADING with COMPUTE_SHADING, never OR-ing onto SYNC_ALL.
         let compute = narrow_rtas_sync(base, false, true, false, false);
         assert_eq!(compute.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(compute.sync[1] & SYNC_COMPUTE_SHADING, 0);
+        let compute_all = Global { sync: [SYNC_BUILD_RTAS, SYNC_ALL], ..base };
+        assert_eq!(narrow_rtas_sync(compute_all, false, true, false, false).sync[1], SYNC_ALL);
+        // Direct list with DispatchRays preserves ALL_SHADING and adds SYNC_RAYTRACING.
         let ser = narrow_rtas_sync(base, false, false, false, true);
+        assert_ne!(ser.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(ser.sync[1] & SYNC_RAYTRACING, 0);
     }
 

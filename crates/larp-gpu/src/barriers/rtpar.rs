@@ -16,7 +16,7 @@
 //! enhanced global barrier.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 use super::{
     ACCESS_COPY_SOURCE, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE,
@@ -318,16 +318,40 @@ fn decide(held: Option<(bool, &[(u64, u64)])>, top: bool, ranges: &[(u64, u64)],
     }
 }
 
+#[inline]
+fn settled_global(
+    syncs: [u32; 2],
+    held_top: bool,
+    is_compute: bool,
+    next_is_tlas_build_only: bool,
+    has_dispatch_rays: bool,
+    graph_on: bool,
+) -> Global {
+    let g = post_global(syncs, is_compute);
+    if graph_on {
+        super::graph::narrow_rtas_sync(
+            g,
+            !held_top,
+            is_compute,
+            next_is_tlas_build_only,
+            has_dispatch_rays,
+        )
+    } else {
+        g
+    }
+}
+
 /// Called right before recording an RT build call's builds (after its input passes).
 /// On [`Prep::Overlap`], its VA ranges are merged into the held set and the caller
-/// omits its pre-build barrier; otherwise any held post-build barrier is settled now.
+/// omits its pre-build barrier; otherwise any held post-build barrier is settled now
+/// under the same lock acquisition (narrowing `BLAS -> TLAS` when `graph::on()`).
 pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep {
     let s = &list.loom.rt;
     let use_sorted = sorted_rt();
-    let prep = if s.held.load(Relaxed) {
+    let (prep, settle_info) = if s.held.load(Acquire) {
         let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !s.held.load(Relaxed) {
-            Prep::First
+            (Prep::First, None)
         } else {
             let prep = decide(Some((h.top, &h.ranges)), top, ranges, use_sorted);
             if prep == Prep::Overlap {
@@ -336,11 +360,16 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
                 } else {
                     h.ranges.extend_from_slice(ranges);
                 }
+                (prep, None)
+            } else {
+                let info = (h.top, h.syncs);
+                h.ranges.clear();
+                s.held.store(false, Release);
+                (prep, Some(info))
             }
-            prep
         }
     } else {
-        Prep::First
+        (Prep::First, None)
     };
     let i = match prep {
         Prep::Overlap if top => C_OVERLAP_TOP,
@@ -350,8 +379,19 @@ pub(crate) fn prepare(list: &HostList, ranges: &[(u64, u64)], top: bool) -> Prep
         Prep::Ranges => C_RANGES,
     };
     C[i].fetch_add(1, Relaxed);
-    if prep != Prep::Overlap {
-        settle(list);
+    if let Some((held_top, syncs)) = settle_info {
+        let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+        let next_is_tlas_build_only = prep == Prep::Level && !held_top && top;
+        let g = settled_global(
+            syncs,
+            held_top,
+            is_compute,
+            next_is_tlas_build_only,
+            list.loom.has_raytracing(),
+            super::graph::on(),
+        );
+        super::record_plain(&list.list7, &[g], &[], &[]);
+        C[C_SETTLED].fetch_add(1, Relaxed);
     }
     prep
 }
@@ -373,14 +413,41 @@ pub(crate) fn defer(list: &HostList, ranges: &[(u64, u64)], top: bool, syncs: [u
             h.ranges.extend_from_slice(ranges);
         }
         h.syncs = syncs;
-        s.held.store(true, Relaxed);
+        s.held.store(true, Release);
     }
+}
+
+/// Consumes any held post-build RT barrier on `list` for absorption into `loom::Pending`.
+/// Always call BEFORE locking `list.loom.pending` so locks never nest.
+#[inline]
+pub(super) fn take_held(list: &HostList, has_dispatch_rays: bool) -> Option<Global> {
+    if list.loom.rt.held.load(Acquire) {
+        take_held_slow(list, has_dispatch_rays)
+    } else {
+        None
+    }
+}
+
+#[cold]
+fn take_held_slow(list: &HostList, has_dispatch_rays: bool) -> Option<Global> {
+    let s = &list.loom.rt;
+    let (held_top, syncs) = {
+        let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.held.swap(false, AcqRel) {
+            return None;
+        }
+        h.ranges.clear();
+        (h.top, h.syncs)
+    };
+    let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
+    C[C_SETTLED].fetch_add(1, Relaxed);
+    Some(settled_global(syncs, held_top, is_compute, false, has_dispatch_rays, super::graph::on()))
 }
 
 /// Emits any held post-build RT barrier on `list`. Returns `true` if a barrier was recorded.
 #[inline]
 pub(crate) fn settle(list: &HostList) -> bool {
-    if list.loom.rt.held.load(Relaxed) {
+    if list.loom.rt.held.load(Acquire) {
         settle_slow(list)
     } else {
         false
@@ -389,23 +456,17 @@ pub(crate) fn settle(list: &HostList) -> bool {
 
 #[cold]
 fn settle_slow(list: &HostList) -> bool {
-    let s = &list.loom.rt;
-    let mut h = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if !s.held.swap(false, Relaxed) {
+    let Some(g) = take_held_slow(list, list.loom.has_raytracing()) else {
         return false;
-    }
-    h.ranges.clear();
-    let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
-    let g = post_global(h.syncs, is_compute);
+    };
     super::record_plain(&list.list7, &[g], &[], &[]);
-    C[C_SETTLED].fetch_add(1, Relaxed);
     true
 }
 
 /// Resets held RT barrier state when `list` is opened/reset.
 pub(crate) fn opened(list: &HostList) {
     let s = &list.loom.rt;
-    if s.held.swap(false, Relaxed) {
+    if s.held.swap(false, AcqRel) {
         s.inner.lock().unwrap_or_else(|e| e.into_inner()).ranges.clear();
     }
 }
@@ -484,6 +545,33 @@ mod tests {
         let compute = post_global([SYNC_BUILD_RTAS, SYNC_ALL_SHADING], true);
         assert_eq!(compute.sync[1] & SYNC_ALL_SHADING, 0);
         assert_ne!(compute.sync[1] & SYNC_COMPUTE_SHADING, 0);
+    }
+
+    #[test]
+    fn settled_global_narrows_only_blas_to_tlas_and_preserves_inline_rayquery() {
+        let syncs = [SYNC_BUILD_RTAS, SYNC_COMPUTE_SHADING];
+        // BLAS -> TLAS on Direct list narrows to BUILD_RTAS | COPY_RTAS and drops COPY_SOURCE.
+        let blas_to_tlas = settled_global(syncs, false, false, true, false, true);
+        assert_eq!(blas_to_tlas.sync[1], SYNC_BUILD_RTAS | SYNC_COPY_RTAS);
+        assert_eq!(blas_to_tlas.access[1] & ACCESS_COPY_SOURCE, 0);
+        assert_ne!(blas_to_tlas.access[1] & ACCESS_RTAS_READ, 0);
+        assert_ne!(blas_to_tlas.access[1] & ACCESS_RTAS_WRITE, 0);
+        assert_ne!(blas_to_tlas.access[1] & ACCESS_UNORDERED_ACCESS, 0);
+        // With graph off, BLAS -> TLAS keeps full post_global.
+        let blas_no_graph = settled_global(syncs, false, false, true, false, false);
+        assert_ne!(blas_no_graph.sync[1] & SYNC_ALL_SHADING, 0);
+        // TLAS -> anything keeps SYNC_ALL_SHADING so inline RayQuery in PS/VS/CS is covered.
+        let tlas_settled = settled_global(syncs, true, false, false, false, true);
+        assert_ne!(tlas_settled.sync[1] & SYNC_ALL_SHADING, 0);
+        let tlas_next_blas = settled_global(syncs, true, false, true, false, true);
+        assert_ne!(tlas_next_blas.sync[1] & SYNC_ALL_SHADING, 0);
+        // BLAS -> non-TLAS keeps SYNC_ALL_SHADING (never assumes no shader/copy reads it).
+        let blas_general = settled_global(syncs, false, false, false, false, true);
+        assert_ne!(blas_general.sync[1] & SYNC_ALL_SHADING, 0);
+        // DispatchRays on Direct list also sets SYNC_RAYTRACING alongside SYNC_ALL_SHADING.
+        let tlas_dr = settled_global(syncs, true, false, false, true, true);
+        assert_ne!(tlas_dr.sync[1] & SYNC_ALL_SHADING, 0);
+        assert_ne!(tlas_dr.sync[1] & super::super::SYNC_RAYTRACING, 0);
     }
 
     #[test]
