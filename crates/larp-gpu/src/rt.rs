@@ -4254,6 +4254,12 @@ struct Job {
     /// `LARP_RT_REFIT_LEASE` (`55-larp-lite`): an update routed into a layer
     /// persistent `Lease` mapped at the title's destination.
     leased: bool,
+    /// `W10A-4`: a multi-geometry `PERFORM_UPDATE` BLAS replaced one or more
+    /// cleared/unmapped/unbound packed meshlet IBs with empty (0-triangle)
+    /// sub-geometries. Forces a full rebuild (`flags & !0x20`) in `plan()`
+    /// while preserving `flags & 0x20` so `LARP_RT_REFIT_LEASE` and
+    /// layer-scratch fallback still cover the larger rebuild.
+    force_rebuild: bool,
     /// Top level: the title's instance descriptions as read at the call, for the report.
     #[cfg(feature = "diagnostics")]
     described: Vec<[u32; 16]>,
@@ -4281,7 +4287,7 @@ impl Job {
         prior: Option<&Job>,
         mapped: impl FnOnce() -> Option<BuildSource>,
     ) -> BuildPlan {
-        let current = if self.flags & 0x20 == 0 {
+        let current = if self.flags & 0x20 == 0 || self.force_rebuild {
             None
         } else if let Some(prior) = prior {
             (!prior.refused).then_some(BuildSource {
@@ -4302,6 +4308,7 @@ impl Job {
     }
 
     fn plan(&self, current: Option<BuildSource>, gpu: u64) -> BuildPlan {
+        let current = if self.force_rebuild { None } else { current };
         plan_build(current, self.top, self.flags, self.geom_sig, gpu, self.info.ResultDataMaxSizeInBytes)
     }
 }
@@ -4493,9 +4500,10 @@ fn refit_route(
 ) -> (Refit, Option<Option<BlockRange>>) {
     if let Some(st) = standing {
         if st.refit_lease {
-            let in_place = st
-                .ready_source
-                .is_some_and(|src| src.can_update(job.top, job.flags, job.geom_sig, src.gpu));
+            let in_place = !job.force_rebuild
+                && st
+                    .ready_source
+                    .is_some_and(|src| src.can_update(job.top, job.flags, job.geom_sig, src.gpu));
             REFIT[if in_place { R_LEASE_UPDATES } else { R_LEASE_REBUILDS }].fetch_add(1, Ordering::Relaxed);
             return (Refit::Lease, None);
         }
@@ -4698,7 +4706,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         } else {
             None
         };
-        if let Some(mut job) = job_from_header(dest, hdr_words, Some(&mut shadow_cache)) {
+        if let Some(mut job) = job_from_header(dest, hdr_words, Some(&mut shadow_cache), true) {
             job.posts = posts;
             size_job(ready, &mut job);
             let has_prior_same_dest = prior_idx.is_some();
@@ -5183,7 +5191,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             reuse(e.dest, hit, fp);
             continue;
         }
-        if let Some(mut job) = job_from_header(e.dest, e.hdr, Some(&mut shadow_cache)) {
+        if let Some(mut job) = job_from_header(e.dest, e.hdr, Some(&mut shadow_cache), false) {
             job.flags &= !0x20;
             if !job.top && job.flags & 0x1 == 0 {
                 promote_opaque_from_leaves(&mut job, e.source, cpu as u64, e.i);
@@ -5698,7 +5706,12 @@ impl ShadowCache {
 
 /// The host form of the 24-byte D3D12 inputs header `w` (type, flags, count, layout, pointer) for
 /// a structure at `dest`; on refusal the caller clears the destination in batch order (`#6887`).
-fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowCache>) -> Option<Job> {
+fn job_from_header(
+    dest: u64,
+    w: [u32; 6],
+    mut shadow_cache: Option<&mut ShadowCache>,
+    allow_empty_refit: bool,
+) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         None
@@ -5788,14 +5801,31 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
         let bytes = unsafe { std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56) };
         let bulk_ok = at != 0 && crate::host::read_title_known(at as *const u8, bytes);
         let omm_bake = omm::bake_enabled();
+        let allow_empty_meshlet = allow_empty_refit && !top && (flags & 0x20 != 0) && n > 1;
+        let mut empty_count = 0usize;
+        let mut first_empty_refusal: Option<Refusal> = None;
         for i in 0..n {
             let res = if bulk_ok {
-                geometry_from_words(raw_geoms[i], &mut copies, shadow_cache.as_deref_mut())
+                geometry_from_words(raw_geoms[i], &mut copies, shadow_cache.as_deref_mut(), allow_empty_meshlet)
             } else {
-                geometry(at + i as u64 * 56, &mut copies, shadow_cache.as_deref_mut())
+                geometry(at + i as u64 * 56, &mut copies, shadow_cache.as_deref_mut(), allow_empty_meshlet)
             };
             match res {
-                Ok((g, decode, positions, transform, omm_geom, buf_base, seen)) => {
+                Ok((g, decode, positions, transform, omm_geom, buf_base, seen, empty_why)) => {
+                    if let Some(why) = empty_why {
+                        empty_count += 1;
+                        first_empty_refusal.get_or_insert(why);
+                        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                            tracing::warn!(
+                                dest = format_args!("{dest:#x}"),
+                                geom = i,
+                                geometries = n,
+                                reason = ?why,
+                                "host ray tracing: cleared/unbound meshlet IB during PERFORM_UPDATE; substituting empty sub-geometry and forcing full BLAS rebuild"
+                            );
+                        }
+                    }
                     if let Some((source, triangles, swap, src_bytes)) = decode {
                         job.decodes.push((job.geometries.len(), source, triangles, swap, src_bytes));
                     }
@@ -5819,6 +5849,12 @@ fn job_from_header(dest: u64, w: [u32; 6], mut shadow_cache: Option<&mut ShadowC
                 }
                 Err(r) => return Err(r),
             }
+        }
+        if empty_count > 0 {
+            if empty_count >= n {
+                return Err(first_empty_refusal.unwrap_or(Refusal::Unreadable));
+            }
+            job.force_rebuild = true;
         }
         Ok(())
     });
@@ -6508,11 +6544,38 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// Returns a valid empty (0-triangle) D3D12 triangle geometry descriptor matching
+/// `desc`'s host vertex format, stride, and geometry flags, with null GPU addresses
+/// and `DXGI_FORMAT_UNKNOWN` index format (`W10A-4`).
+fn empty_triangle_desc(desc: D3D12_RAYTRACING_GEOMETRY_DESC) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+    // SAFETY: triangle descriptions (`describe_words` makes only those).
+    let t = unsafe { desc.Anonymous.Triangles };
+    D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: desc.Flags,
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT_UNKNOWN,
+                VertexFormat: t.VertexFormat,
+                IndexCount: 0,
+                VertexCount: 0,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: 0,
+                    StrideInBytes: t.VertexBuffer.StrideInBytes,
+                },
+            },
+        },
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     shadow_cache: Option<&mut ShadowCache>,
+    allow_empty_meshlet: bool,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -6522,10 +6585,16 @@ fn geometry(
         (u64, bool, u32),
         (u64, u64),
         Seen,
+        Option<Refusal>,
     ),
     Refusal,
 > {
-    geometry_from_words(read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?, copies, shadow_cache)
+    geometry_from_words(
+        read::<[u32; 14]>(g).ok_or(Refusal::Unreadable)?,
+        copies,
+        shadow_cache,
+        allow_empty_meshlet,
+    )
 }
 
 #[allow(clippy::type_complexity)]
@@ -6533,6 +6602,7 @@ fn geometry_from_words(
     w: [u32; 14],
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
     mut shadow_cache: Option<&mut ShadowCache>,
+    allow_empty_meshlet: bool,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -6542,22 +6612,68 @@ fn geometry_from_words(
         (u64, bool, u32),
         (u64, u64),
         Seen,
+        Option<Refusal>,
+    ),
+    Refusal,
+> {
+    geometry_from_words_with(
+        w,
+        copies,
+        allow_empty_meshlet,
+        |at, len| {
+            if let Some(cache) = shadow_cache.as_deref_mut() {
+                cache.find(at, len).ok_or(Refusal::NoCopy)
+            } else {
+                let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+                if c.left(at) < len {
+                    return Err(Refusal::NoCopy);
+                }
+                Ok(c)
+            }
+        },
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn geometry_from_words_with(
+    w: [u32; 14],
+    copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    allow_empty_meshlet: bool,
+    mut find_shadow: impl FnMut(u64, u64) -> Result<Arc<crate::shadow::Shadow>, Refusal>,
+) -> Result<
+    (
+        D3D12_RAYTRACING_GEOMETRY_DESC,
+        Option<((u64, u64), u32, bool, u32)>,
+        Option<((u64, u64), u32)>,
+        Option<(u64, [u32; 12])>,
+        (u64, bool, u32),
+        (u64, u64),
+        Seen,
+        Option<Refusal>,
     ),
     Refusal,
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
         describe_words(w, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    let mut find_shadow = |at: u64, len: u64| -> Result<Arc<crate::shadow::Shadow>, Refusal> {
-        if let Some(cache) = shadow_cache.as_deref_mut() {
-            cache.find(at, len).ok_or(Refusal::NoCopy)
-        } else {
-            let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
-            if c.left(at) < len {
-                return Err(Refusal::NoCopy);
-            }
-            Ok(c)
-        }
+    let copies_mark = copies.len();
+    let make_empty = |copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>, why: Refusal| {
+        copies.truncate(copies_mark);
+        #[cfg(feature = "diagnostics")]
+        let seen = Source {
+            vertices_at: 0,
+            indices_at: 0,
+            transform_at: 0,
+            stride,
+            vertex_format,
+            index_format: 0,
+            swap: false,
+            vertices: 0,
+            indices: 0,
+        };
+        #[cfg(not(feature = "diagnostics"))]
+        let seen = ();
+        (empty_triangle_desc(desc), None, None, None, (0, false, 0), (0, 0), seen, Some(why))
     };
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
@@ -6573,33 +6689,50 @@ fn geometry_from_words(
     let mut vb_base = 0u64;
     let vertex_gpu = if vertices > 0 {
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
-        let gpu = if quantised {
-            let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
-            // Readable title memory: a page that is not reads as zeros in a
-            // copy. A piece's address is not memory: its system copy is
-            // read (`crate::pieces`), and a header outside the vertex
-            // buffer's piece is counted.
-            #[cfg(feature = "diagnostics")]
-            crate::pieces::header(header, vb);
-            match crate::pieces::header_readable(header, HEADER) {
-                Some(true) => {}
-                Some(false) => return Err(Refusal::Header),
-                None => {
-                    read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header))
-                        .ok_or(Refusal::Header)?;
+        let gpu_res: Result<u64, Refusal> = (|| {
+            if quantised {
+                let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
+                // Readable title memory: a page that is not reads as zeros in a
+                // copy. A piece's address is not memory: its system copy is
+                // read (`crate::pieces`), and a header outside the vertex
+                // buffer's piece is counted.
+                #[cfg(feature = "diagnostics")]
+                crate::pieces::header(header, vb);
+                match crate::pieces::header_readable(header, HEADER) {
+                    Some(true) => {}
+                    Some(false) => return Err(Refusal::Header),
+                    None => {
+                        read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header))
+                            .ok_or(Refusal::Header)?;
+                    }
+                }
+                let c = find_shadow(header, HEADER + len)?;
+                vb_base = c.buffer_gpu();
+                let g = c.gpu(header);
+                copies.push((c, header, HEADER + len));
+                Ok(g + HEADER)
+            } else {
+                let c = find_shadow(vb, len)?;
+                vb_base = c.buffer_gpu();
+                let g = c.gpu(vb);
+                copies.push((c, vb, len));
+                Ok(g)
+            }
+        })();
+        let gpu = match gpu_res {
+            Ok(g) => g,
+            Err(r @ (Refusal::NoCopy | Refusal::Header)) if allow_empty_meshlet && index_format == 53 => {
+                match crate::bvh::inspect_packed_indices(ib) {
+                    crate::bvh::PackedIndices::Cleared | crate::bvh::PackedIndices::Unreadable => {
+                        return Ok(make_empty(copies, Refusal::Unreadable));
+                    }
+                    crate::bvh::PackedIndices::Bytes(ilen) if find_shadow(ib, ilen).is_err() => {
+                        return Ok(make_empty(copies, Refusal::NoCopy));
+                    }
+                    _ => return Err(r),
                 }
             }
-            let c = find_shadow(header, HEADER + len)?;
-            vb_base = c.buffer_gpu();
-            let g = c.gpu(header);
-            copies.push((c, header, HEADER + len));
-            g + HEADER
-        } else {
-            let c = find_shadow(vb, len)?;
-            vb_base = c.buffer_gpu();
-            let g = c.gpu(vb);
-            copies.push((c, vb, len));
-            g
+            Err(r) => return Err(r),
         };
         if gpu % comp != 0 {
             return Err(Refusal::Alignment);
@@ -6633,11 +6766,23 @@ fn geometry_from_words(
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = crate::bvh::packed_indices(ib);
-            if len == 0 {
-                return Err(Refusal::Unreadable);
-            }
-            let c = find_shadow(ib, len)?;
+            let len = match crate::bvh::inspect_packed_indices(ib) {
+                crate::bvh::PackedIndices::Bytes(len) => len,
+                crate::bvh::PackedIndices::Cleared | crate::bvh::PackedIndices::Unreadable => {
+                    if allow_empty_meshlet {
+                        return Ok(make_empty(copies, Refusal::Unreadable));
+                    }
+                    return Err(Refusal::Unreadable);
+                }
+                crate::bvh::PackedIndices::Invalid => return Err(Refusal::Unreadable),
+            };
+            let c = match find_shadow(ib, len) {
+                Ok(c) => c,
+                Err(Refusal::NoCopy) if allow_empty_meshlet => {
+                    return Ok(make_empty(copies, Refusal::NoCopy));
+                }
+                Err(r) => return Err(r),
+            };
             ib_base = c.buffer_gpu();
             let left = c.left(ib);
             let gpu = c.gpu(ib);
@@ -6672,7 +6817,7 @@ fn geometry_from_words(
     };
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
-    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32), (vb_base, ib_base), seen))
+    Ok((desc, decode, positions, transform_bytes, (vb, quantised, stride as u32), (vb_base, ib_base), seen, None))
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -7596,7 +7741,12 @@ fn record_jobs(
             if let Some(m) = m.as_ref() {
                 for k in 0..jobs.len() {
                     let job = &jobs[k];
-                    if job.refused || job.top || job.decodes.is_empty() || job.flags & 0x20 == 0 {
+                    if job.refused
+                        || job.top
+                        || job.decodes.is_empty()
+                        || job.flags & 0x20 == 0
+                        || job.force_rebuild
+                    {
                         continue;
                     }
                     let cached = m
@@ -9557,7 +9707,9 @@ fn build_ranges_into(
 /// this destination supersedes the snapshot. The GPU address must equal the title destination:
 /// a slab lease can map that same title address to different host storage (`#6887`).
 fn standing(job: &Job, earlier: &[Job], source: BuildSource) -> bool {
-    source.can_update(job.top, job.flags, job.geom_sig, job.dest) && !earlier.iter().any(|j| j.dest == job.dest)
+    !job.force_rebuild
+        && source.can_update(job.top, job.flags, job.geom_sig, job.dest)
+        && !earlier.iter().any(|j| j.dest == job.dest)
 }
 
 /// Whether a build writes its compacted size into the call's `PostBuild` buffer (`02-larpcity #6364`):
@@ -12805,5 +12957,106 @@ mod live_parts_tests {
         assert_eq!(wg_tri[0].items_va, 0xDEAD_0000);
         assert_eq!(wg_tri[0].item_count, 1);
         assert_eq!(wg_tri[0].total_groups, 2);
+    }
+
+    #[test]
+    fn empty_meshlet_ib_fallback_forces_full_rebuild_in_multi_geom_update() {
+        use super::{
+            BuildSource, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN, Refusal, geom_signature, geometry_from_words_with,
+            job_from_header, standing,
+        };
+        let split = |v: u64| (v as u32, (v >> 32) as u32);
+        let mk_geom = |flags: u32, ifmt: u32, vfmt: u32, indices: u32, vertices: u32, ib: u64, vb: u64, stride: u64| {
+            let (ib_lo, ib_hi) = split(ib);
+            let (vb_lo, vb_hi) = split(vb);
+            let (st_lo, st_hi) = split(stride);
+            [0, flags, 0, 0, ifmt, vfmt, indices, vertices, ib_lo, ib_hi, vb_lo, vb_hi, st_lo, st_hi]
+        };
+        let mk_hdr = |flags: u32, descs: &[[u32; 14]]| {
+            let (lo, hi) = split(descs.as_ptr() as u64);
+            [1, flags, descs.len() as u32, 0, lo, hi]
+        };
+        let cleared_ib = [0x0002_0000u32, 0, 0, 0]; // blocks == 0 (low 17 bits)
+        let valid_ib = [1u32, 1, 0, 0, 0, 0, 0, 0]; // valid header for deterministic NoCopy check
+        let invalid_ib = [1u32, 0x2000_0000, 0, 0]; // d1 > 0x1FFF_FFFF
+
+        let sibling = mk_geom(1, 0, 6, 0, 0, 0, 0, 12);
+        let cleared = mk_geom(1, 53, 16, 36, 0, cleared_ib.as_ptr() as u64, 0, 8);
+        let cleared_with_unmapped_vb = mk_geom(1, 53, 16, 36, 12, cleared_ib.as_ptr() as u64, 0x2000, 8);
+        let null_ib = mk_geom(1, 53, 6, 18, 0, 0, 0, 12);
+        let unmapped_ib = mk_geom(1, 53, 16, 12, 0, 0x2000, 0, 8);
+        let invalid = mk_geom(1, 53, 16, 36, 0, invalid_ib.as_ptr() as u64, 0, 8);
+
+        let dest = 0x4000_0000u64;
+        for (label, bad) in [
+            ("cleared", cleared),
+            ("cleared_with_unmapped_vb", cleared_with_unmapped_vb),
+            ("null_ib", null_ib),
+            ("unmapped_ib", unmapped_ib),
+        ] {
+            let descs = [sibling, bad];
+            let mut job = job_from_header(dest, mk_hdr(0x21, &descs), None, true)
+                .unwrap_or_else(|| panic!("{label}: multi-geom PERFORM_UPDATE must keep surviving sibling"));
+            assert_eq!(job.geometries.len(), 2, "{label}");
+            assert!(job.force_rebuild, "{label}");
+            assert_eq!(job.flags, 0x21, "{label}: keep 0x20 so refit-lease & layer scratch still apply");
+            assert!(job.decodes.is_empty(), "{label}");
+            assert!(job.positions.is_empty(), "{label}");
+            let g1 = job.geometries[1];
+            assert_eq!(g1.Type, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, "{label}");
+            assert_eq!(g1.Flags, D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, "{label}");
+            // SAFETY: triangle descriptor verified above.
+            let t1 = unsafe { g1.Anonymous.Triangles };
+            assert_eq!(t1.Transform3x4, 0, "{label}");
+            assert_eq!(t1.IndexFormat, DXGI_FORMAT_UNKNOWN, "{label}");
+            assert_eq!(t1.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT, "{label}");
+            assert_eq!(t1.IndexCount, 0, "{label}");
+            assert_eq!(t1.VertexCount, 0, "{label}");
+            assert_eq!(t1.IndexBuffer, 0, "{label}");
+            assert_eq!(t1.VertexBuffer.StartAddress, 0, "{label}");
+            assert_eq!(t1.VertexBuffer.StrideInBytes, 12, "{label}");
+            assert_eq!(job.buf_bases[1], (0, 0), "{label}");
+
+            job.geom_sig = geom_signature(false, 2, &job.geometries);
+            job.info.ResultDataMaxSizeInBytes = 8192;
+            let same_sig_standing = BuildSource { layout: (false, true, 0x01, job.geom_sig), bytes: 4096, gpu: dest };
+            let plan = job.plan(Some(same_sig_standing), dest);
+            assert!(!plan.updating(), "{label}: force_rebuild must strip PERFORM_UPDATE even on matching geom_sig");
+            assert_eq!(plan.flags, 0x01, "{label}");
+            assert_eq!(plan.source, 0, "{label}");
+            assert_eq!(plan.bytes, 8192, "{label}");
+            assert!(!standing(&job, &[], same_sig_standing), "{label}");
+        }
+
+        // Valid meshlet IB header whose payload has no shadow copy (`Refusal::NoCopy`) yields
+        // an empty geometry when `allow_empty_meshlet` is true, and refuses when false.
+        let mut copies = Vec::new();
+        for unbound in [
+            mk_geom(1, 53, 16, 3, 0, valid_ib.as_ptr() as u64, 0, 8),
+            mk_geom(1, 53, 6, 3, 12, valid_ib.as_ptr() as u64, 0x2000, 12),
+        ] {
+            let (desc, decode, pos, _, _, _, _, why) =
+                geometry_from_words_with(unbound, &mut copies, true, |_, _| Err(Refusal::NoCopy))
+                    .expect("unbound meshlet IB must fall back to empty during PERFORM_UPDATE");
+            assert_eq!(why, Some(Refusal::NoCopy));
+            assert!(decode.is_none() && pos.is_none() && copies.is_empty());
+            // SAFETY: triangle descriptor.
+            let t = unsafe { desc.Anonymous.Triangles };
+            assert_eq!((t.IndexFormat, t.IndexCount, t.VertexCount), (DXGI_FORMAT_UNKNOWN, 0, 0));
+            assert_eq!(
+                geometry_from_words_with(unbound, &mut copies, false, |_, _| Err(Refusal::NoCopy)).err(),
+                Some(Refusal::NoCopy),
+            );
+        }
+
+        // Non-PERFORM_UPDATE build, rehydrate (`allow_empty_refit = false`), single-geometry BLAS,
+        // all-cleared BLAS, and implausible triangle-count headers must still refuse.
+        let pair = [sibling, cleared];
+        assert!(job_from_header(dest, mk_hdr(0x01, &pair), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &pair), None, false).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[cleared]), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[cleared, cleared]), None, true).is_none());
+        assert!(job_from_header(dest, mk_hdr(0x21, &[sibling, invalid]), None, true).is_none());
     }
 }
