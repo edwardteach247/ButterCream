@@ -4669,6 +4669,7 @@ fn refit_route(
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
+    let _zone = larp_tracy::zone!("rt::built");
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let p78_t0 = p78_prof_enabled().then(std::time::Instant::now);
     let count = committed_array_cap(descs as u64, count, 80) as u64;
@@ -4798,9 +4799,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let mut seen_dests: Option<crate::host::FastMap<u64, usize>> =
         (n > 8).then(|| crate::host::FastMap::with_capacity_and_hasher(n, Default::default()));
     let built_caching = cache::built_cache_enabled();
+    let omm_bake = omm::bake_enabled();
     let mut built_keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let mut any_instances = false;
     for (i, w) in raw_descs.iter().enumerate() {
+        if let Some(next) = raw_descs.get(i + 4)
+            && u64_w(next, 0) != 0
+        {
+            if next[4] > 0 {
+                prefetch_t0(u64_w(next, 6));
+            }
+            if next[12] > 0 {
+                prefetch_t0(u64_w(next, 14));
+            }
+        }
         let dest = u64_w(w, 0);
         if dest == 0 {
             continue;
@@ -4838,7 +4850,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         } else {
             None
         };
-        if let Some(mut job) = job_from_header(dest, hdr_words, Some(&mut shadow_cache), true) {
+        if let Some(mut job) = job_from_header_with_omm(dest, hdr_words, Some(&mut shadow_cache), true, omm_bake) {
             job.posts = posts;
             size_job(ready, &mut job);
             let has_prior_same_dest = prior_idx.is_some();
@@ -4854,7 +4866,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 match decision {
                     Refit::Lease => {
                         job.leased = true;
-                        let scratch = match title_scratch(u64_w(w, 10), sorted_scratches, &mut last_scratch) {
+                        let scratch = match title_scratch(u64_w(w, 10), sorted_scratches, &mut last_scratch, &mut shadow_cache) {
                             Some(s) => Some(s),
                             None => {
                                 REFIT[R_LAYER_SCRATCH].fetch_add(1, Ordering::Relaxed);
@@ -4911,7 +4923,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 };
                 (Some(blk), sp, need)
             };
-            let scratch = match title_scratch(u64_w(w, 10), sorted_scratches, &mut last_scratch) {
+            let scratch = match title_scratch(u64_w(w, 10), sorted_scratches, &mut last_scratch, &mut shadow_cache) {
                 Some(s) => Some(s),
                 None if keep_update => {
                     REFIT[R_LAYER_SCRATCH].fetch_add(1, Ordering::Relaxed);
@@ -4978,6 +4990,7 @@ fn title_scratch(
     at: u64,
     sorted_all: &[u64],
     last_scratch: &mut Option<Arc<crate::shadow::Shadow>>,
+    shadow_cache: &mut ShadowCache,
 ) -> Option<(u64, u64)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
@@ -4989,7 +5002,7 @@ fn title_scratch(
     let copy = if let Some(cached) = last_scratch.as_ref().filter(|c| c.offset_in(at).is_some()) {
         cached.clone()
     } else {
-        let Some(found) = crate::shadow::find(at, 1).filter(|c| c.owned()) else {
+        let Some(found) = shadow_cache.find(at, 1).filter(|c| c.owned()) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
                 tracing::warn!(
@@ -5213,6 +5226,7 @@ fn promote_opaque_from_leaves(job: &mut Job, source: u64, cpu: u64, i: u64) {
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
+    let _zone = larp_tracy::zone!("rt::rehydrated");
     let p78_t0 = p78_prof_enabled().then(std::time::Instant::now);
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     let safe_count = committed_array_cap(descs as u64, count, 48);
@@ -5245,6 +5259,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         slice
     };
     let u64_w = |w: &[u32; 12], idx: usize| u64::from(w[idx]) | (u64::from(w[idx + 1]) << 32);
+    #[derive(Clone, Copy)]
     struct RehydEntry {
         i: u64,
         dest: u64,
@@ -5312,7 +5327,14 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let mut shadow_cache = ShadowCache::default();
     let mut keyed: Vec<(u64, cache::Keyed, u64)> = Vec::new();
     let compact_rehydrates = slim::compact_active();
-    for (e, (fp, skip)) in dests.into_iter().zip(fps.into_iter().zip(skip_unchanged)) {
+    let omm_bake = omm::bake_enabled();
+    for (idx, (fp, skip)) in fps.into_iter().zip(skip_unchanged).enumerate() {
+        if let Some(next) = dests.get(idx + 4)
+            && next.hdr[2] > 0
+        {
+            prefetch_t0(u64::from(next.hdr[4]) | (u64::from(next.hdr[5]) << 32));
+        }
+        let e = dests[idx];
         if skip {
             continue;
         }
@@ -5323,7 +5345,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
             reuse(e.dest, hit, fp);
             continue;
         }
-        if let Some(mut job) = job_from_header(e.dest, e.hdr, Some(&mut shadow_cache), false) {
+        if let Some(mut job) = job_from_header_with_omm(e.dest, e.hdr, Some(&mut shadow_cache), false, omm_bake) {
             job.flags &= !0x20;
             let mut added_compact = false;
             if !job.top && job.flags & 0x1 == 0 {
@@ -5818,140 +5840,228 @@ fn record_copy(
     compute_bound
 }
 
-/// 8-entry stack-local `Shadow` cache scoped to a single [`built`] batch:
-/// avoids ~1,000+ global `shadow::find` lookups per frame across multi-buffer BLAS batches.
-#[derive(Default)]
+#[inline(always)]
+fn prefetch_t0(addr: u64) {
+    #[cfg(target_arch = "x86_64")]
+    if addr >= 0x10000 {
+        // SAFETY: x86 `prefetcht0` is a non-faulting hint even on unmapped addresses.
+        unsafe { core::arch::x86_64::_mm_prefetch(addr as *const i8, core::arch::x86_64::_MM_HINT_T0) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = addr;
+}
+
+const SHADOW_CACHE_LEN: usize = 16;
+
+struct ShadowCacheSlot {
+    start: u64,
+    end: u64,
+    shadow: Option<Arc<crate::shadow::Shadow>>,
+}
+
+#[inline(always)]
+fn shadow_span_contains(start: u64, end: u64, at: u64, len: u64) -> bool {
+    at >= start && at < end && end - at >= len
+}
+
+/// 16-entry stack-local `Shadow` cache with inline `[start, end)` bounds scoped
+/// to a single [`built`] / [`rehydrated`] batch: avoids global `shadow::find`
+/// lookups and skips `Arc<Shadow>` pointer chases on slot misses.
 struct ShadowCache {
-    slots: [Option<Arc<crate::shadow::Shadow>>; 8],
+    slots: [ShadowCacheSlot; SHADOW_CACHE_LEN],
     next: usize,
+}
+
+impl Default for ShadowCache {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            slots: [const { ShadowCacheSlot { start: 0, end: 0, shadow: None } }; SHADOW_CACHE_LEN],
+            next: 0,
+        }
+    }
 }
 
 impl ShadowCache {
     #[inline]
     fn find(&mut self, at: u64, len: u64) -> Option<Arc<crate::shadow::Shadow>> {
         for slot in &self.slots {
-            if let Some(c) = slot
-                && c.offset_in(at).is_some()
-                && c.left(at) >= len
+            if shadow_span_contains(slot.start, slot.end, at, len)
+                && let Some(c) = &slot.shadow
             {
                 return Some(c.clone());
             }
         }
         let found = crate::shadow::find(at, len)?;
-        if found.left(at) < len {
+        let left = found.left(at);
+        if left < len {
             return None;
         }
-        self.slots[self.next] = Some(found.clone());
-        self.next = (self.next + 1) & 7;
+        if let Some(off) = found.offset_in(at) {
+            self.slots[self.next] = ShadowCacheSlot {
+                start: at - off,
+                end: at.saturating_add(left),
+                shadow: Some(found.clone()),
+            };
+            self.next = (self.next + 1) & (SHADOW_CACHE_LEN - 1);
+        }
         Some(found)
     }
 }
 
 /// The host form of the 24-byte D3D12 inputs header `w` (type, flags, count, layout, pointer) for
 /// a structure at `dest`; on refusal the caller clears the destination in batch order (`#6887`).
+#[cfg(test)]
 fn job_from_header(
+    dest: u64,
+    w: [u32; 6],
+    shadow_cache: Option<&mut ShadowCache>,
+    allow_empty_refit: bool,
+) -> Option<Job> {
+    job_from_header_with_omm(dest, w, shadow_cache, allow_empty_refit, omm::bake_enabled())
+}
+
+fn job_from_header_with_omm(
+    dest: u64,
+    w: [u32; 6],
+    shadow_cache: Option<&mut ShadowCache>,
+    allow_empty_refit: bool,
+    omm_bake: bool,
+) -> Option<Job> {
+    thread_local! {
+        static GEOM_SCRATCH: std::cell::RefCell<Vec<[u32; 14]>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    COPIES.with_borrow_mut(|copies_out| {
+        GEOM_SCRATCH.with_borrow_mut(|raw_geoms| {
+            job_from_header_into(dest, w, shadow_cache, allow_empty_refit, omm_bake, copies_out, raw_geoms)
+        })
+    })
+}
+
+fn job_from_header_into(
     dest: u64,
     w: [u32; 6],
     mut shadow_cache: Option<&mut ShadowCache>,
     allow_empty_refit: bool,
+    omm_bake: bool,
+    copies_out: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    raw_geoms: &mut Vec<[u32; 14]>,
 ) -> Option<Job> {
-    let refuse = |r: Refusal| -> Option<Job> {
-        r.count();
-        None
-    };
-    let Header { top, flags, count, descs: at } = match header_words(w) {
-        Ok(h) => h,
-        Err(r) => return refuse(r),
-    };
-    let mut job = Job { dest, top, flags, count, ..Default::default() };
-    if count == 0 {
-        return Some(job);
-    }
-    if top {
-        // 64-byte instance descriptions in title memory.
-        let len = u64::from(count) * 64;
-        let Some(copy) = crate::shadow::find(at, len).filter(|c| c.left(at) >= len) else {
-            return refuse(Refusal::NoCopy);
+    let _zone = larp_tracy::zone!("rt::job_from_header");
+    let prof_t0 = p78_prof_enabled().then(std::time::Instant::now);
+    let out = (|| -> Option<Job> {
+        let refuse = |r: Refusal| -> Option<Job> {
+            r.count();
+            None
         };
-        let gpu = copy.gpu(at);
-        if gpu % 4 != 0 {
-            return refuse(Refusal::Alignment);
+        let Header { top, flags, count, descs: at } = match header_words(w) {
+            Ok(h) => h,
+            Err(r) => return refuse(r),
+        };
+        let mut job = Job { dest, top, flags, count, ..Default::default() };
+        if count == 0 {
+            return Some(job);
         }
-        job.instances = Some((gpu, (gpu & 15) as u32));
-        // Title memory holds the descriptions as the CPU wrote them, which is
-        // what the build reads, also when the ring member is a buffer the GPU
-        // owns (its shader writes come after the build): not a stale read.
-        // Extract sorted unique non-zero BLAS addresses so each TLAS holds only
-        // the bottom levels it actually references (falling back to full holds
-        // if unreadable, oversized, or all-zero).
-        const MAX_SCAN: u32 = 1 << 16;
-        // For large world TLASes (>256 instances) in release builds, skip the
-        // up-to-4 MiB CPU copy + sort/dedup + ~2,000 Arc clones in `holds_for`:
-        // `live.full_holds()` shares one cached `Arc<Holds>` in 2 atomic ops.
-        const SUBSET_MAX: u32 = if cfg!(feature = "diagnostics") { MAX_SCAN } else { 256 };
-        if count <= SUBSET_MAX {
-            let n = count as usize;
-            let extracted = TLAS_DESC_SCRATCH.with(|cell| {
-                let mut d = cell.borrow_mut();
-                d.resize(n, [0u32; 16]);
-                // SAFETY: plain `[u32; 16]` data of `n * 64` bytes.
-                let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), n * 64) };
-                if !crate::host::read_title_known(at as *const u8, bytes) {
-                    return None;
-                }
-                let mut addrs = Vec::with_capacity(n.min(2048));
-                for inst in &d[..n] {
-                    let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
-                    if bottom != 0 {
-                        addrs.push(bottom);
+        if top {
+            // 64-byte instance descriptions in title memory.
+            let len = u64::from(count) * 64;
+            let copy = if let Some(cache) = shadow_cache.as_deref_mut() {
+                cache.find(at, len)
+            } else {
+                crate::shadow::find(at, len).filter(|c| c.left(at) >= len)
+            };
+            let Some(copy) = copy else {
+                return refuse(Refusal::NoCopy);
+            };
+            let gpu = copy.gpu(at);
+            if gpu % 4 != 0 {
+                return refuse(Refusal::Alignment);
+            }
+            job.instances = Some((gpu, (gpu & 15) as u32));
+            // Title memory holds the descriptions as the CPU wrote them, which is
+            // what the build reads, also when the ring member is a buffer the GPU
+            // owns (its shader writes come after the build): not a stale read.
+            // Extract sorted unique non-zero BLAS addresses so each TLAS holds only
+            // the bottom levels it actually references (falling back to full holds
+            // if unreadable, oversized, or all-zero).
+            const MAX_SCAN: u32 = 1 << 16;
+            // For large world TLASes (>256 instances) in release builds, skip the
+            // up-to-4 MiB CPU copy + sort/dedup + ~2,000 Arc clones in `holds_for`:
+            // `live.full_holds()` shares one cached `Arc<Holds>` in 2 atomic ops.
+            const SUBSET_MAX: u32 = if cfg!(feature = "diagnostics") { MAX_SCAN } else { 256 };
+            if count <= SUBSET_MAX {
+                let n = count as usize;
+                let extracted = TLAS_DESC_SCRATCH.with(|cell| {
+                    let mut d = cell.borrow_mut();
+                    d.resize(n, [0u32; 16]);
+                    // SAFETY: plain `[u32; 16]` data of `n * 64` bytes.
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), n * 64) };
+                    if !crate::host::read_title_known(at as *const u8, bytes) {
+                        return None;
                     }
-                }
+                    let mut addrs = Vec::with_capacity(n.min(2048));
+                    for inst in &d[..n] {
+                        let bottom = u64::from(inst[14]) | (u64::from(inst[15]) << 32);
+                        if bottom != 0 {
+                            addrs.push(bottom);
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        job.described = d[..n].to_vec();
+                    }
+                    if addrs.is_empty() {
+                        return None;
+                    }
+                    addrs.sort_unstable();
+                    addrs.dedup();
+                    Some(addrs)
+                });
+                job.referenced_blas = extracted;
+            } else {
                 #[cfg(feature = "diagnostics")]
                 {
-                    job.described = d[..n].to_vec();
-                }
-                if addrs.is_empty() {
-                    return None;
-                }
-                addrs.sort_unstable();
-                addrs.dedup();
-                Some(addrs)
-            });
-            job.referenced_blas = extracted;
-        } else {
-            #[cfg(feature = "diagnostics")]
-            {
-                let mut d = vec![[0u32; 16]; MAX_SCAN as usize];
-                // SAFETY: plain data of that many bytes.
-                let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
-                if crate::host::read_title(at as *const u8, bytes) {
-                    job.described = d;
+                    let mut d = vec![[0u32; 16]; MAX_SCAN as usize];
+                    // SAFETY: plain data of that many bytes.
+                    let bytes = unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), d.len() * 64) };
+                    if crate::host::read_title(at as *const u8, bytes) {
+                        job.described = d;
+                    }
                 }
             }
+            copies_out.push((copy, at, len));
+            return Some(job);
         }
-        COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
-        return Some(job);
-    }
-    let n = committed_array_cap(at, count, 56);
-    let mut copies = Vec::with_capacity(n * 2);
-    // Batch-read all `n * 56` geometry descriptor bytes in one VEH-protected copy.
-    thread_local! {
-        static GEOM_SCRATCH: std::cell::RefCell<Vec<[u32; 14]>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let batch_res = GEOM_SCRATCH.with_borrow_mut(|raw_geoms| {
+        let n = committed_array_cap(at, count, 56);
+        job.geometries = Vec::with_capacity(n);
+        job.buf_bases = Vec::with_capacity(n);
+        #[cfg(feature = "diagnostics")]
+        {
+            job.sources = Vec::with_capacity(n);
+        }
+        let copies_mark = copies_out.len();
+        // Batch-read all `n * 56` geometry descriptor bytes in one VEH-protected copy.
         raw_geoms.resize(n, [0u32; 14]);
         // SAFETY: plain `[u32; 14]` array of `n * 56` bytes.
         let bytes = unsafe { std::slice::from_raw_parts_mut(raw_geoms.as_mut_ptr().cast::<u8>(), n * 56) };
         let bulk_ok = at != 0 && crate::host::read_title_known(at as *const u8, bytes);
-        let omm_bake = omm::bake_enabled();
         let allow_empty_meshlet = allow_empty_refit && !top && (flags & 0x20 != 0) && n > 1;
         let mut empty_count = 0usize;
         let mut first_empty_refusal: Option<Refusal> = None;
         for i in 0..n {
+            if bulk_ok && let Some(next) = raw_geoms.get(i + 4) {
+                let xform = u64::from(next[2]) | (u64::from(next[3]) << 32);
+                if xform != 0 {
+                    prefetch_t0(xform);
+                }
+                if next[4] == 53 {
+                    prefetch_t0(u64::from(next[8]) | (u64::from(next[9]) << 32));
+                }
+            }
             let res = if bulk_ok {
-                geometry_from_words(raw_geoms[i], &mut copies, shadow_cache.as_deref_mut(), allow_empty_meshlet)
+                geometry_from_words(raw_geoms[i], copies_out, shadow_cache.as_deref_mut(), allow_empty_meshlet)
             } else {
-                geometry(at + i as u64 * 56, &mut copies, shadow_cache.as_deref_mut(), allow_empty_meshlet)
+                geometry(at + i as u64 * 56, copies_out, shadow_cache.as_deref_mut(), allow_empty_meshlet)
             };
             match res {
                 Ok((g, decode, positions, transform, omm_geom, buf_base, seen, empty_why)) => {
@@ -5990,22 +6100,26 @@ fn job_from_header(
                     #[cfg(not(feature = "diagnostics"))]
                     let () = seen;
                 }
-                Err(r) => return Err(r),
+                Err(r) => {
+                    copies_out.truncate(copies_mark);
+                    return refuse(r);
+                }
             }
         }
         if empty_count > 0 {
             if empty_count >= n {
-                return Err(first_empty_refusal.unwrap_or(Refusal::Unreadable));
+                copies_out.truncate(copies_mark);
+                return refuse(first_empty_refusal.unwrap_or(Refusal::Unreadable));
             }
             job.force_rebuild = true;
         }
-        Ok(())
-    });
-    if let Err(r) = batch_res {
-        return refuse(r);
+        Some(job)
+    })();
+    if let Some(t0) = prof_t0 {
+        P78_RT_PROF.job_hdr_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        P78_RT_PROF.job_hdr_calls.fetch_add(1, Ordering::Relaxed);
     }
-    COPIES.with(|c| c.borrow_mut().extend(copies));
-    Some(job)
+    out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -7064,6 +7178,13 @@ const WAIT_KINDS: usize = 10;
 struct P78RtProf {
     built_calls: AtomicU64,
     built_prep_ns: AtomicU64,
+    job_hdr_calls: AtomicU64,
+    job_hdr_ns: AtomicU64,
+    inst_arr_calls: AtomicU64,
+    inst_arr_ns: AtomicU64,
+    enq_rec_calls: AtomicU64,
+    enq_rec_ns: AtomicU64,
+    wait_rec_fast: AtomicU64,
     async_enq_calls: AtomicU64,
     async_enq_ns: AtomicU64,
     sync_rec_calls: AtomicU64,
@@ -7079,6 +7200,13 @@ struct P78RtProf {
 static P78_RT_PROF: P78RtProf = P78RtProf {
     built_calls: AtomicU64::new(0),
     built_prep_ns: AtomicU64::new(0),
+    job_hdr_calls: AtomicU64::new(0),
+    job_hdr_ns: AtomicU64::new(0),
+    inst_arr_calls: AtomicU64::new(0),
+    inst_arr_ns: AtomicU64::new(0),
+    enq_rec_calls: AtomicU64::new(0),
+    enq_rec_ns: AtomicU64::new(0),
+    wait_rec_fast: AtomicU64::new(0),
     async_enq_calls: AtomicU64::new(0),
     async_enq_ns: AtomicU64::new(0),
     sync_rec_calls: AtomicU64::new(0),
@@ -7100,6 +7228,13 @@ fn maybe_log_p78_rt_prof() {
         return;
     }
     let prep = P78_RT_PROF.built_prep_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let jfh = P78_RT_PROF.job_hdr_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let jfhc = P78_RT_PROF.job_hdr_calls.load(Ordering::Relaxed);
+    let iarr = P78_RT_PROF.inst_arr_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let iarrc = P78_RT_PROF.inst_arr_calls.load(Ordering::Relaxed);
+    let erec = P78_RT_PROF.enq_rec_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let erecc = P78_RT_PROF.enq_rec_calls.load(Ordering::Relaxed);
+    let wfast = P78_RT_PROF.wait_rec_fast.load(Ordering::Relaxed);
     let aenq = P78_RT_PROF.async_enq_ns.load(Ordering::Relaxed) as f64 / 1e6;
     let ac = P78_RT_PROF.async_enq_calls.load(Ordering::Relaxed);
     let srec = P78_RT_PROF.sync_rec_ns.load(Ordering::Relaxed) as f64 / 1e6;
@@ -7113,6 +7248,10 @@ fn maybe_log_p78_rt_prof() {
     tracing::info!(
         built_calls = bc,
         built_prep_ms = format_args!("{prep:.1}"),
+        job_hdr = format_args!("{jfhc}/{jfh:.1}ms"),
+        inst_arr = format_args!("{iarrc}/{iarr:.1}ms"),
+        enq_rec = format_args!("{erecc}/{erec:.1}ms"),
+        w_rec_fast = wfast,
         async_enq_calls = ac,
         async_enq_ms = format_args!("{aenq:.1}"),
         sync_rec_calls = sc,
@@ -7126,7 +7265,10 @@ fn maybe_log_p78_rt_prof() {
         w_freed = format_args!("{}/{:.1}ms", w_c(WAIT_FREED), w_ms(WAIT_FREED)),
         w_rel = format_args!("{}/{:.1}ms", w_c(WAIT_RELEASED), w_ms(WAIT_RELEASED)),
         w_struct = format_args!("{}/{:.1}ms", w_c(WAIT_STRUCTURE), w_ms(WAIT_STRUCTURE)),
+        w_show = format_args!("{}/{:.1}ms", w_c(WAIT_SHOW), w_ms(WAIT_SHOW)),
         w_built = format_args!("{}/{:.1}ms", w_c(WAIT_BUILT), w_ms(WAIT_BUILT)),
+        w_rehyd = format_args!("{}/{:.1}ms", w_c(WAIT_REHYD), w_ms(WAIT_REHYD)),
+        w_copy = format_args!("{}/{:.1}ms", w_c(WAIT_COPY), w_ms(WAIT_COPY)),
         w_other = format_args!("{}/{:.1}ms", w_c(WAIT_OTHER), w_ms(WAIT_OTHER)),
         "p78 rt breakdown (LARP_P78_PROFILE=1)"
     );
@@ -7458,21 +7600,26 @@ fn enqueue_async_record(
     rehydrate: bool,
     cache_after: Option<(Vec<(u64, cache::Keyed, u64)>, Arc<AtomicBool>)>,
 ) {
+    let _zone = larp_tracy::zone!("rt::enqueue_async_record");
+    let prof_t0 = p78_prof_enabled().then(std::time::Instant::now);
     let w = async_record_worker();
-    let has_top = jobs.iter().any(|j| j.top);
-    let dests: Vec<u64> = jobs.iter().map(|j| j.dest).collect();
+    let mut has_top = false;
+    let mut total_compactable = 0u64;
+    let mut has_asked_posts = false;
+    let mut dests: Vec<u64> = Vec::with_capacity(jobs.len());
+    for j in &jobs {
+        has_top |= j.top;
+        dests.push(j.dest);
+        if !j.refused && (j.flags & ALLOW_COMPACTION) != 0 {
+            total_compactable += 1;
+            has_asked_posts |= !j.posts.is_empty();
+        }
+    }
     // Pre-allocate `PostBuild` & populate `SLOTS` eagerly at enqueue time for any batch
     // asking for compacted sizes so `CopyBufferRegion` -> `size_copied()` 10us later hits
     // `SLOTS` immediately with ZERO wait on `larp-rt-record`!
     let mut post_dests: Vec<u64> = Vec::new();
     let mut pre_post: Option<(Arc<PostBuild>, u32)> = None;
-    let total_compactable = jobs
-        .iter()
-        .filter(|j| !j.refused && (j.flags & ALLOW_COMPACTION) != 0)
-        .count() as u64;
-    let has_asked_posts = jobs
-        .iter()
-        .any(|j| !j.refused && (j.flags & ALLOW_COMPACTION) != 0 && !j.posts.is_empty());
     if rt_async_prepost_enabled() && !has_top && has_asked_posts && total_compactable > 0 {
         if let Some(pb) = post_build(total_compactable, Some(Arc::clone(&pending))) {
             let mut next_slot = 0u32;
@@ -7532,6 +7679,10 @@ fn enqueue_async_record(
     if was_empty {
         w.work_cv.notify_one();
     }
+    if let Some(t0) = prof_t0 {
+        P78_RT_PROF.enq_rec_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        P78_RT_PROF.enq_rec_calls.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7575,6 +7726,9 @@ fn enqueue_async_copy(
 #[inline]
 pub(super) fn wait_async_record(target_seq: u64) {
     if target_seq == 0 || RT_RECORD_DONE.load(Ordering::Acquire) >= target_seq {
+        if p78_prof_enabled() {
+            P78_RT_PROF.wait_rec_fast.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     wait_async_record_slow(target_seq, WAIT_LAUNCH);
@@ -7584,6 +7738,7 @@ pub(super) fn wait_async_record(target_seq: u64) {
 #[inline(never)]
 fn wait_async_record_slow(target_seq: u64, kind: usize) {
     let Some(w) = RT_RECORD_WORKER.get() else { return };
+    let _zone = larp_tracy::zone!("rt::wait_async_record");
     let t0 = p78_prof_enabled().then(std::time::Instant::now);
     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
     if RT_RECORD_DONE.load(Ordering::Acquire) >= target_seq {
@@ -7734,11 +7889,8 @@ fn record_inner(
             {
                 // Resolve TLAS instance-array ranges on the title thread so `larp-rt-record`
                 // never calls `range_at` (title BVH arena lock) while holding `p.list`.
-                for job in pending_jobs.iter_mut() {
-                    if !job.refused && job.top && job.array.is_none() {
-                        job.array = instance_array(job);
-                    }
-                }
+                // Acquire `ARRAYS` once for the read-only fast path across the whole batch.
+                populate_instance_arrays(pending_jobs);
             }
             let moved = crate::list::rt_boundary(list as crate::object::This, |t, next_host| {
                 let Some(p) = buildq::pending_at(next_host) else { return false };
@@ -10074,19 +10226,62 @@ fn arrays_end(at: u64, len: u64) {
 /// one at another place (counted: must be 0; a list recorded before then reads the old one,
 /// which is short of the new structure's instances). `None` when the pool has no room
 /// (counted): the top level gets no host structure.
+fn populate_instance_arrays(jobs: &mut [Job]) {
+    let _zone = larp_tracy::zone!("rt::instance_array");
+    let prof_t0 = p78_prof_enabled().then(std::time::Instant::now);
+    let mut hits = 0u64;
+    let mut any_miss = false;
+    {
+        let map = arrays();
+        for job in jobs.iter_mut() {
+            if !job.refused && job.top && job.array.is_none() {
+                let len = u64::from(job.count) * 4;
+                if let Some(r) = map.get(&job.dest).filter(|r| r.len >= len) {
+                    job.array = Some(r.clone());
+                    hits += 1;
+                } else {
+                    any_miss = true;
+                }
+            }
+        }
+    }
+    if let Some(t0) = prof_t0
+        && hits > 0
+    {
+        P78_RT_PROF.inst_arr_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        P78_RT_PROF.inst_arr_calls.fetch_add(hits, Ordering::Relaxed);
+    }
+    if any_miss {
+        for job in jobs.iter_mut() {
+            if !job.refused && job.top && job.array.is_none() {
+                job.array = instance_array(job);
+            }
+        }
+    }
+}
+
 fn instance_array(job: &Job) -> Option<Arc<Range>> {
-    let len = u64::from(job.count) * 4;
-    if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
-        return Some(r.clone());
+    let _zone = larp_tracy::zone!("rt::instance_array");
+    let prof_t0 = p78_prof_enabled().then(std::time::Instant::now);
+    let out = (|| {
+        let len = u64::from(job.count) * 4;
+        if let Some(r) = arrays().get(&job.dest).filter(|r| r.len >= len) {
+            return Some(r.clone());
+        }
+        // (the title's arena entries take a lock of its own: with none of ours held)
+        let given = range_at(job.dest).map_or(0, |r| r.range);
+        let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
+        let made = allocate(u64::from(most.max(job.count)) * 4, 0, true)?;
+        if arrays().insert(job.dest, made.clone()).is_some() {
+            POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
+        }
+        Some(made)
+    })();
+    if let Some(t0) = prof_t0 {
+        P78_RT_PROF.inst_arr_ns.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        P78_RT_PROF.inst_arr_calls.fetch_add(1, Ordering::Relaxed);
     }
-    // (the title's arena entries take a lock of its own: with none of ours held)
-    let given = range_at(job.dest).map_or(0, |r| r.range);
-    let most = top_asks().range(..=given).map(|(_, &count)| count).max().unwrap_or(0);
-    let made = allocate(u64::from(most.max(job.count)) * 4, 0, true)?;
-    if arrays().insert(job.dest, made.clone()).is_some() {
-        POS[X_ARRAYS_MOVED].fetch_add(1, Ordering::Relaxed);
-    }
-    Some(made)
+    out
 }
 
 fn copy_view(address: u64) -> (u64, u32) {
@@ -13483,5 +13678,20 @@ mod live_parts_tests {
             D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0
                 | D3D12_RAYTRACING_GEOMETRY_FLAG_NO_DUPLICATE_ANYHIT_INVOCATION.0,
         )));
+    }
+
+    #[test]
+    fn shadow_span_contains_checks_half_open_bounds_without_overflow() {
+        use super::{SHADOW_CACHE_LEN, shadow_span_contains};
+        assert_eq!(SHADOW_CACHE_LEN, 16);
+        assert!(!shadow_span_contains(0, 0, 0, 0));
+        assert!(shadow_span_contains(0x1000, 0x2000, 0x1000, 0x1000));
+        assert!(shadow_span_contains(0x1000, 0x2000, 0x1fff, 1));
+        assert!(shadow_span_contains(0x1000, 0x2000, 0x1fff, 0));
+        assert!(!shadow_span_contains(0x1000, 0x2000, 0x2000, 0));
+        assert!(!shadow_span_contains(0x1000, 0x2000, 0x1fff, 2));
+        assert!(!shadow_span_contains(0x1000, 0x2000, 0x0fff, 1));
+        assert!(!shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, u64::MAX));
+        assert!(shadow_span_contains(u64::MAX - 16, u64::MAX, u64::MAX - 8, 8));
     }
 }
