@@ -26,6 +26,7 @@
 //! copy holds later bytes whichever threads make them.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -51,15 +52,69 @@ const KEEP_LOW_AMPLE_MS: u64 = 60_000;
 const KEEP_MID_AMPLE_MS: u64 = 180_000;
 const KEEP_HIGH_AMPLE_MS: u64 = 300_000;
 const MAX_OVERRIDE_KEEP_S: u64 = 3_600;
+/// Soft-LRU VM budgeter (`crate::memman`) retention windows and per-pool warm
+/// idle headroom floor (`2 × 16 MiB = 32 MiB` idle spares per `Staging`, i.e.
+/// `64 MiB` across `shadow` + `heapfeed`, plus `16 MiB` active `current` each)
+/// so soft trims never cause immediate `create_heap` spikes on teleport.
+const SOFT_BUDGET_KEEP_MS: u64 = 10_000;
+const IDLE_EXCESS_KEEP_MS: u64 = 15_000;
+const WARM_MIN_IDLE_ARENAS: usize = 2;
+
+/// Lock-free cross-pool staging byte counters read by `crate::memman::budget_tick`.
+static LIVE_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
+static IDLE_ARENA_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_PINNED_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUDGET_RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(total_live_bytes, idle_reusable_arena_bytes)` across all active
+/// [`Staging`] and [`PinnedStaging`] instances (lock-free relaxed snapshot).
+#[inline]
+pub(crate) fn pool_bytes() -> (u64, u64) {
+    let live = LIVE_ARENA_BYTES.load(Relaxed).saturating_add(LIVE_PINNED_BYTES.load(Relaxed));
+    (live, IDLE_ARENA_BYTES.load(Relaxed))
+}
+
+/// Takes cumulative arena bytes released under an active `memman` soft-LRU budget
+/// hint since the previous call (used for per-pool `tracing::info!` reporting).
+#[inline]
+pub(crate) fn take_budget_released_bytes() -> u64 {
+    BUDGET_RELEASED_BYTES.swap(0, Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TrimPolicy {
     keep_ms: u64,
     allow_watermark: bool,
+    /// Minimum number of newest reusable idle spares preserved even past `keep_ms`
+    /// (`0` under OS/VRAM OOM pressure and ample tiers; `WARM_MIN_IDLE_ARENAS` under
+    /// soft VM budget pressure to avoid post-trim `create_heap` spikes).
+    min_idle: usize,
 }
 
 impl TrimPolicy {
-    const PRESSURE: Self = Self { keep_ms: IDLE_MS, allow_watermark: false };
+    const PRESSURE: Self = Self { keep_ms: IDLE_MS, allow_watermark: false, min_idle: 0 };
+}
+
+/// Tightens an ample `TrimPolicy` when `crate::memman`'s soft-LRU VM budgeter
+/// signals `IdleExcess` (`1`) or `Soft` (`2`), while preserving a warm headroom
+/// floor and never overriding explicit `LARP_STAGING_KEEP_S` or OS/VRAM `PRESSURE`.
+fn apply_budget_hint(base: TrimPolicy, hint: u8, has_override: bool) -> TrimPolicy {
+    if has_override || base == TrimPolicy::PRESSURE {
+        return base;
+    }
+    match hint {
+        crate::memman::BUDGET_SOFT => TrimPolicy {
+            keep_ms: base.keep_ms.min(SOFT_BUDGET_KEEP_MS),
+            allow_watermark: false,
+            min_idle: WARM_MIN_IDLE_ARENAS,
+        },
+        crate::memman::BUDGET_IDLE_EXCESS => TrimPolicy {
+            keep_ms: base.keep_ms.min(IDLE_EXCESS_KEEP_MS),
+            allow_watermark: false,
+            min_idle: WARM_MIN_IDLE_ARENAS,
+        },
+        _ => base,
+    }
 }
 
 fn parse_keep_override_s(raw: Option<&str>) -> Option<u64> {
@@ -96,6 +151,7 @@ fn retention_policy_for(
         return TrimPolicy {
             keep_ms,
             allow_watermark: keep_ms > IDLE_MS && commit_pressure != CommitPressure::Critical,
+            min_idle: 0,
         };
     }
     const GIB: u64 = 1 << 30;
@@ -119,14 +175,14 @@ fn retention_policy_for(
     } else {
         KEEP_LOW_AMPLE_MS
     };
-    TrimPolicy { keep_ms, allow_watermark: true }
+    TrimPolicy { keep_ms, allow_watermark: true, min_idle: 0 }
 }
 
-fn current_trim_policy() -> TrimPolicy {
+fn current_trim_policy() -> (TrimPolicy, bool) {
     let commit_pressure = crate::commit_pressure::current();
     let override_s = keep_override_s();
     if override_s.is_some() {
-        return retention_policy_for(override_s, None, commit_pressure, None, None, false);
+        return (retention_policy_for(override_s, None, commit_pressure, None, None, false), false);
     }
     let commit_headroom = crate::commit_pressure::last_headroom_bytes();
     let avail_ram = crate::host::available_physical_ram();
@@ -134,7 +190,11 @@ fn current_trim_policy() -> TrimPolicy {
         .filter(|f| f.budget != 0)
         .map(|f| (f.used, f.target(), f.reserve()));
     let non_local_tight = crate::cardmem::non_local_tight();
-    retention_policy_for(None, avail_ram, commit_pressure, commit_headroom, vram, non_local_tight)
+    let base = retention_policy_for(None, avail_ram, commit_pressure, commit_headroom, vram, non_local_tight);
+    let hint = crate::memman::budget_hint();
+    let effective = apply_budget_hint(base, hint, false);
+    let budget_guided = hint != crate::memman::BUDGET_CALM && effective != base;
+    (effective, budget_guided)
 }
 
 /// Two-window sliding high-watermark of concurrently busy arenas (concept from
@@ -218,6 +278,7 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
+    #[cfg(test)]
     fn expired(&mut self, finished: u64, now: u64, keep_ms: u64) -> bool {
         self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= keep_ms
     }
@@ -235,6 +296,9 @@ pub(crate) struct Staging {
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
+    /// Per-instance arena counts mirrored into `LIVE_ARENA_BYTES` / `IDLE_ARENA_BYTES`.
+    tracked_live: u32,
+    tracked_idle: u32,
 }
 
 // SAFETY: the arenas' mappings are written only by the holder of the
@@ -242,11 +306,47 @@ pub(crate) struct Staging {
 // free-threaded.
 unsafe impl Send for Staging {}
 
+impl Drop for Staging {
+    fn drop(&mut self) {
+        self.sync_tracked(0, 0);
+    }
+}
+
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, most: Most::new(), name, made }
+        Staging { arenas: Vec::new(), current: None, most: Most::new(), name, made, tracked_live: 0, tracked_idle: 0 }
+    }
+
+    #[inline]
+    fn sync_tracked(&mut self, live: u32, idle: u32) {
+        if live > self.tracked_live {
+            LIVE_ARENA_BYTES.fetch_add(u64::from(live - self.tracked_live) * ARENA, Relaxed);
+        } else if live < self.tracked_live {
+            LIVE_ARENA_BYTES.fetch_sub(u64::from(self.tracked_live - live) * ARENA, Relaxed);
+        }
+        if idle > self.tracked_idle {
+            IDLE_ARENA_BYTES.fetch_add(u64::from(idle - self.tracked_idle) * ARENA, Relaxed);
+        } else if idle < self.tracked_idle {
+            IDLE_ARENA_BYTES.fetch_sub(u64::from(self.tracked_idle - idle) * ARENA, Relaxed);
+        }
+        self.tracked_live = live;
+        self.tracked_idle = idle;
+    }
+
+    #[inline]
+    fn note_arena_added(&mut self) {
+        self.tracked_live += 1;
+        LIVE_ARENA_BYTES.fetch_add(ARENA, Relaxed);
+    }
+
+    #[inline]
+    fn note_idle_reused(&mut self, was_idle: bool) {
+        if was_idle && self.tracked_idle > 0 {
+            self.tracked_idle -= 1;
+            IDLE_ARENA_BYTES.fetch_sub(ARENA, Relaxed);
+        }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -270,7 +370,10 @@ impl Staging {
             let Some(i) = free else {
                 return Err(want(false));
             };
-            self.arenas[i].as_mut().unwrap().used = 0;
+            let a = self.arenas[i].as_mut().unwrap();
+            let was_idle = a.usage.idle_since.is_some();
+            a.used = 0;
+            self.note_idle_reused(was_idle);
             self.current = Some(i);
             switched_finished = Some(finished);
         }
@@ -306,6 +409,7 @@ impl Staging {
         } else {
             self.arenas[i] = arena;
         }
+        self.note_arena_added();
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
             self.current = Some(i);
@@ -411,7 +515,10 @@ impl Staging {
                 .iter()
                 .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
             if let Some(i) = free {
-                self.arenas[i].as_mut().unwrap().used = 0;
+                let a = self.arenas[i].as_mut().unwrap();
+                let was_idle = a.usage.idle_since.is_some();
+                a.used = 0;
+                self.note_idle_reused(was_idle);
                 self.current = Some(i);
             } else {
                 let Some(m) = made.take() else {
@@ -428,6 +535,7 @@ impl Staging {
                 } else {
                     self.arenas[i] = arena;
                 }
+                self.note_arena_added();
                 self.current = Some(i);
             }
             switched_finished = Some(finished);
@@ -480,8 +588,14 @@ impl Staging {
     /// ready for the next cut and leaves all hot-path `cut()` calls free of
     /// deallocation. The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        let policy = current_trim_policy();
-        trim_idle_arenas_with_policy(&mut self.arenas, self.current, finished, now, &mut self.most, policy)
+        let (policy, budget_guided) = current_trim_policy();
+        let (released, live, idle) =
+            trim_idle_arenas_with_policy_counted(&mut self.arenas, self.current, finished, now, &mut self.most, policy);
+        self.sync_tracked(live as u32, idle as u32);
+        if budget_guided && !released.is_empty() {
+            BUDGET_RELEASED_BYTES.fetch_add((released.len() as u64) * ARENA, Relaxed);
+        }
+        released
     }
 
     #[cfg(test)]
@@ -511,6 +625,7 @@ fn trim_idle_arenas<B>(
     trim_idle_arenas_with_policy(arenas, current, finished, now, &mut most, TrimPolicy::PRESSURE)
 }
 
+#[cfg(test)]
 fn trim_idle_arenas_with_policy<B>(
     arenas: &mut Vec<Option<Arena<B>>>,
     current: Option<usize>,
@@ -519,6 +634,17 @@ fn trim_idle_arenas_with_policy<B>(
     most: &mut Most,
     policy: TrimPolicy,
 ) -> Vec<B> {
+    trim_idle_arenas_with_policy_counted(arenas, current, finished, now, most, policy).0
+}
+
+fn trim_idle_arenas_with_policy_counted<B>(
+    arenas: &mut Vec<Option<Arena<B>>>,
+    current: Option<usize>,
+    finished: u64,
+    now: u64,
+    most: &mut Most,
+    policy: TrimPolicy,
+) -> (Vec<B>, usize, usize) {
     let busy = count_busy(arenas, current, finished);
     most.note(busy, now, policy.keep_ms);
     let max_idle = if policy.allow_watermark {
@@ -528,24 +654,59 @@ fn trim_idle_arenas_with_policy<B>(
             .min(MAX_WATERMARK_IDLE_ARENAS)
     } else {
         MAX_IDLE_ARENAS
-    };
-    let mut idle = 0usize;
-    let mut released = Vec::new();
+    }
+    .max(policy.min_idle);
+    // Collect reusable non-current arenas and sort oldest-idle-first (soft-LRU)
+    // using a stack buffer on the common `<= 32` arena path (zero heap allocs).
+    const INLINE_CAP: usize = 32;
+    let mut inline = [(0u64, 0u64, 0usize); INLINE_CAP];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<(u64, u64, usize)> = Vec::new();
+    let mut live_total = 0usize;
     for (i, slot) in arenas.iter_mut().enumerate() {
-        if Some(i) == current {
-            continue;
-        }
         let Some(arena) = slot.as_mut() else {
             continue;
         };
-        if !arena.usage.reusable(finished) {
+        live_total += 1;
+        if Some(i) == current || !arena.usage.reusable(finished) {
             continue;
         }
-        let expired = arena.usage.expired(finished, now, policy.keep_ms);
-        if expired || idle >= max_idle {
-            released.push(slot.take().unwrap().buffer);
+        let idle_since = *arena.usage.idle_since.get_or_insert(now);
+        let entry = (idle_since, arena.usage.sent_in, i);
+        if overflow.is_empty() && inline_len < INLINE_CAP {
+            inline[inline_len] = entry;
+            inline_len += 1;
         } else {
-            idle += 1;
+            if overflow.is_empty() {
+                overflow.reserve(inline_len + 8);
+                overflow.extend_from_slice(&inline[..inline_len]);
+            }
+            overflow.push(entry);
+        }
+    }
+    let cands: &mut [(u64, u64, usize)] = if overflow.is_empty() {
+        &mut inline[..inline_len]
+    } else {
+        &mut overflow
+    };
+    if cands.len() > 1 {
+        cands.sort_unstable();
+    }
+    let mut remaining_idle = cands.len();
+    let mut released = Vec::new();
+    for &(idle_since, _, i) in cands.iter() {
+        if remaining_idle <= policy.min_idle {
+            break;
+        }
+        let expired = now.saturating_sub(idle_since) >= policy.keep_ms;
+        if expired || remaining_idle > max_idle {
+            released.push(arenas[i].take().unwrap().buffer);
+            remaining_idle -= 1;
+            live_total -= 1;
+        } else {
+            // Candidates are sorted ascending by `idle_since`: once one is fresh
+            // and we are at/below `max_idle`, every remaining candidate is newer.
+            break;
         }
     }
     while arenas.last().is_some_and(Option::is_none) {
@@ -554,7 +715,7 @@ fn trim_idle_arenas_with_policy<B>(
     if arenas.is_empty() && arenas.capacity() > MAX_IDLE_ARENAS {
         arenas.shrink_to_fit();
     }
-    released
+    (released, live_total, remaining_idle)
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -688,14 +849,25 @@ pub(crate) struct PinnedStaging {
     buffer: Option<(ID3D12Resource, *mut u8)>,
     ring: RingCore,
     name: &'static str,
+    tracked_bytes: u64,
+    idle_since: Option<u64>,
 }
 
 // SAFETY: guarded by caller's mutex; D3D12 upload resource is free-threaded.
 unsafe impl Send for PinnedStaging {}
 
+impl Drop for PinnedStaging {
+    fn drop(&mut self) {
+        if self.tracked_bytes != 0 {
+            LIVE_PINNED_BYTES.fetch_sub(self.tracked_bytes, Relaxed);
+            self.tracked_bytes = 0;
+        }
+    }
+}
+
 impl PinnedStaging {
     pub(crate) const fn new(cap: u64, name: &'static str) -> Self {
-        Self { buffer: None, ring: RingCore::new(cap), name }
+        Self { buffer: None, ring: RingCore::new(cap), name, tracked_bytes: 0, idle_since: None }
     }
 
     /// Attempts to cut `len` bytes (`align`-aligned) from the persistent ring,
@@ -716,7 +888,10 @@ impl PinnedStaging {
             let label = self.name;
             crate::host::name(&buffer, || label.into());
             self.buffer = Some((buffer, data));
+            self.tracked_bytes = self.ring.cap;
+            LIVE_PINNED_BYTES.fetch_add(self.ring.cap, Relaxed);
         }
+        self.idle_since = None;
         self.ring.reclaim(0);
         let (off, ticket) = self.ring.alloc(len, align)?;
         let (buf, base) = self.buffer.as_ref()?;
@@ -744,6 +919,27 @@ impl PinnedStaging {
             self.ring.mark_ticket(t, 0);
         }
         self.ring.reclaim(0);
+    }
+
+    /// Releases the lazily created backing ring buffer when every slice has been
+    /// retired (`ring.used == 0`) for at least `keep_ms`. Caller drops the returned
+    /// resource outside its lock.
+    #[allow(dead_code)]
+    pub(crate) fn trim_if_idle(&mut self, now_ms: u64, keep_ms: u64) -> Option<ID3D12Resource> {
+        if self.buffer.is_none() || self.ring.used != 0 {
+            self.idle_since = None;
+            return None;
+        }
+        let since = *self.idle_since.get_or_insert(now_ms);
+        if now_ms.saturating_sub(since) < keep_ms {
+            return None;
+        }
+        self.idle_since = None;
+        if self.tracked_bytes != 0 {
+            LIVE_PINNED_BYTES.fetch_sub(self.tracked_bytes, Relaxed);
+            self.tracked_bytes = 0;
+        }
+        self.buffer.take().map(|(buf, _)| buf)
     }
 }
 
@@ -893,19 +1089,19 @@ mod tests {
         // Ample tiers: 60 s / 180 s / 300 s.
         assert_eq!(
             retention_policy_for(None, Some(16 * GIB), CommitPressure::Normal, Some(12 * GIB), roomy_vram, false),
-            TrimPolicy { keep_ms: 300_000, allow_watermark: true }
+            TrimPolicy { keep_ms: 300_000, allow_watermark: true, min_idle: 0 }
         );
         assert_eq!(
             retention_policy_for(None, Some(16 * GIB), CommitPressure::Normal, Some(12 * GIB), mod_vram, false),
-            TrimPolicy { keep_ms: 180_000, allow_watermark: true }
+            TrimPolicy { keep_ms: 180_000, allow_watermark: true, min_idle: 0 }
         );
         assert_eq!(
             retention_policy_for(None, Some(10 * GIB), CommitPressure::Normal, Some(8 * GIB), roomy_vram, false),
-            TrimPolicy { keep_ms: 180_000, allow_watermark: true }
+            TrimPolicy { keep_ms: 180_000, allow_watermark: true, min_idle: 0 }
         );
         assert_eq!(
             retention_policy_for(None, Some(5 * GIB), CommitPressure::Normal, Some(8 * GIB), roomy_vram, false),
-            TrimPolicy { keep_ms: 60_000, allow_watermark: true }
+            TrimPolicy { keep_ms: 60_000, allow_watermark: true, min_idle: 0 }
         );
 
         // Any pressure signal (or unknown RAM) drops straight back to 15 s without watermark expansion.
@@ -933,19 +1129,19 @@ mod tests {
         // Explicit `LARP_STAGING_KEEP_S` overrides adaptive window; watermark disabled at Critical commit.
         assert_eq!(
             retention_policy_for(Some(300), Some(2 * GIB), CommitPressure::Normal, None, tight_vram, true),
-            TrimPolicy { keep_ms: 300_000, allow_watermark: true }
+            TrimPolicy { keep_ms: 300_000, allow_watermark: true, min_idle: 0 }
         );
         assert_eq!(
             retention_policy_for(Some(300), Some(2 * GIB), CommitPressure::Critical, None, tight_vram, true),
-            TrimPolicy { keep_ms: 300_000, allow_watermark: false }
+            TrimPolicy { keep_ms: 300_000, allow_watermark: false, min_idle: 0 }
         );
         assert_eq!(
             retention_policy_for(Some(15), Some(32 * GIB), CommitPressure::Normal, None, roomy_vram, false),
-            TrimPolicy { keep_ms: 15_000, allow_watermark: false }
+            TrimPolicy { keep_ms: 15_000, allow_watermark: false, min_idle: 0 }
         );
         assert_eq!(
             retention_policy_for(Some(0), Some(32 * GIB), CommitPressure::Normal, None, roomy_vram, false),
-            TrimPolicy { keep_ms: 0, allow_watermark: false }
+            TrimPolicy { keep_ms: 0, allow_watermark: false, min_idle: 0 }
         );
     }
 
@@ -959,7 +1155,7 @@ mod tests {
                 usage: Usage { waiting: 0, sent_in, idle_since: None },
             })
         };
-        let ample = TrimPolicy { keep_ms: 60_000, allow_watermark: true };
+        let ample = TrimPolicy { keep_ms: 60_000, allow_watermark: true, min_idle: 0 };
         let mut most = Most::new();
         // 6 busy arenas (current = 0 + 5 in-flight at sent_in = 10).
         let mut arenas: Vec<_> = (0..6).map(|id| make_arena(id, 10)).collect();
@@ -983,5 +1179,43 @@ mod tests {
         let freed = trim_idle_arenas_with_policy(&mut arenas, Some(0), 1, 500_000, &mut most, ample);
         assert_eq!(freed.len(), 3);
         assert_eq!(arenas.iter().flatten().count(), MAX_WATERMARK_IDLE_ARENAS + 1);
+    }
+
+    #[test]
+    fn soft_lru_evicts_oldest_idle_first_and_preserves_warm_headroom_floor() {
+        let make = |id: usize, idle_since: u64, sent_in: u64| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting: 0, sent_in, idle_since: Some(idle_since) },
+            })
+        };
+        let ample = TrimPolicy { keep_ms: 300_000, allow_watermark: true, min_idle: 0 };
+        let soft = apply_budget_hint(ample, crate::memman::BUDGET_SOFT, false);
+        assert_eq!(soft.keep_ms, SOFT_BUDGET_KEEP_MS);
+        assert!(!soft.allow_watermark);
+        assert_eq!(soft.min_idle, WARM_MIN_IDLE_ARENAS);
+        // OS/VRAM PRESSURE and explicit overrides are never loosened by budget hints.
+        assert_eq!(apply_budget_hint(TrimPolicy::PRESSURE, crate::memman::BUDGET_SOFT, false), TrimPolicy::PRESSURE);
+        assert_eq!(apply_budget_hint(ample, crate::memman::BUDGET_SOFT, true), ample);
+
+        // 5 idle arenas with mixed idle timestamps (all expired at now = 30_000):
+        // current = 0; oldest-idle order is id 3 (1s), id 1 (2s), id 4 (5s), id 2 (10s), id 5 (12s).
+        let mut arenas = vec![
+            make(0, 29_000, 10),
+            make(1, 2_000, 10),
+            make(2, 10_000, 10),
+            make(3, 1_000, 10),
+            make(4, 5_000, 10),
+            make(5, 12_000, 10),
+        ];
+        let mut most = Most::new();
+        let (freed, live, idle) =
+            trim_idle_arenas_with_policy_counted(&mut arenas, Some(0), 10, 30_000, &mut most, soft);
+        // Evicts 3 oldest (3, 1, 4), retaining the 2 newest warm spares (2, 5) + current (0)!
+        assert_eq!(freed, vec![3, 1, 4]);
+        assert_eq!(idle, WARM_MIN_IDLE_ARENAS);
+        assert_eq!(live, WARM_MIN_IDLE_ARENAS + 1);
     }
 }
