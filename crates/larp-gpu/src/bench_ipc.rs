@@ -129,11 +129,68 @@ pub struct PhaseEvent {
     pub waiting_pso: u64,
 }
 
+/// Minimum per-frame 3D draw count before firing a checkpoint screenshot
+/// (prevents solid-black mid-fade captures such as `scene-00` on fast boots).
+const CHECKPOINT_MIN_DRAWS: u64 = 200;
+/// Maximum subsequent frames to defer a pending checkpoint screenshot before
+/// capturing anyway so a PNG is still emitted if a scene stays below `CHECKPOINT_MIN_DRAWS`.
+const CHECKPOINT_MAX_DEFER_FRAMES: u32 = 240;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingCheckpoint {
+    path: PathBuf,
+    deferred_frames: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CheckpointGate {
+    pending: Option<PendingCheckpoint>,
+}
+
+impl CheckpointGate {
+    /// Requests a checkpoint screenshot at `path` for a frame with `draws` 3D draws.
+    /// Returns `Some(path)` immediately when `draws >= CHECKPOINT_MIN_DRAWS`;
+    /// otherwise stores it as pending and returns `None`.
+    fn request(&mut self, path: PathBuf, draws: u64) -> Option<PathBuf> {
+        if draws >= CHECKPOINT_MIN_DRAWS {
+            self.pending = None;
+            Some(path)
+        } else {
+            self.pending = Some(PendingCheckpoint { path, deferred_frames: 0 });
+            None
+        }
+    }
+
+    /// Advances a pending checkpoint by one presented frame.
+    /// Returns `Some((path, deferred_frames, timed_out))` when ready to capture.
+    fn on_frame(&mut self, draws: u64) -> Option<(PathBuf, u32, bool)> {
+        let p = self.pending.as_mut()?;
+        p.deferred_frames = p.deferred_frames.saturating_add(1);
+        if draws >= CHECKPOINT_MIN_DRAWS {
+            let done = self.pending.take()?;
+            Some((done.path, done.deferred_frames, false))
+        } else if p.deferred_frames >= CHECKPOINT_MAX_DEFER_FRAMES {
+            let done = self.pending.take()?;
+            Some((done.path, done.deferred_frames, true))
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any pending checkpoint immediately on a phase transition so the
+    /// outgoing scene still emits a PNG.
+    fn flush(&mut self) -> Option<PathBuf> {
+        self.pending.take().map(|p| p.path)
+    }
+}
+
 struct Recorder {
     tour_path: String,
     phases_out: PathBuf,
     auto_exit: bool,
     last_seq: u32,
+    last_drawn: u64,
+    pending_checkpoint: CheckpointGate,
     written: bool,
     profile_scene: Option<String>,
     profile_active: bool,
@@ -223,6 +280,8 @@ pub fn init(tour_path: &Path, phases_out: PathBuf, auto_exit: bool) -> Result<()
         phases_out: phases_out.clone(),
         auto_exit,
         last_seq: 0,
+        last_drawn: crate::draw::drawn(),
+        pending_checkpoint: CheckpointGate::default(),
         written: false,
         profile_scene,
         profile_active: false,
@@ -268,9 +327,30 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
         }
     }
 
+    let drawn = crate::draw::drawn();
     let seq = share.phase_seq.load(Ordering::Acquire);
     let mut rec = rec_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let draws = drawn.saturating_sub(rec.last_drawn);
+    rec.last_drawn = drawn;
     if seq == rec.last_seq {
+        if let Some((path, deferred_frames, timed_out)) = rec.pending_checkpoint.on_frame(draws) {
+            if timed_out {
+                tracing::info!(
+                    path = %path.display(),
+                    draws,
+                    deferred_frames,
+                    "bench_ipc: checkpoint screenshot deferral timed out — capturing anyway"
+                );
+            } else {
+                tracing::info!(
+                    path = %path.display(),
+                    draws,
+                    deferred_frames,
+                    "bench_ipc: firing deferred checkpoint screenshot"
+                );
+            }
+            crate::screenshot::ask_checkpoint(path);
+        }
         return;
     }
     rec.last_seq = seq;
@@ -295,7 +375,19 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
     );
     rec.events.push(ev);
 
-    // Zero-stall async checkpoint screenshot on entering SteadyHold (or CameraPan for pan-only scenes).
+    // Flush any pending deferred checkpoint from the previous phase before moving on.
+    if let Some(prev_path) = rec.pending_checkpoint.flush() {
+        tracing::info!(
+            path = %prev_path.display(),
+            draws,
+            next_phase = phase.as_str(),
+            "bench_ipc: flushing deferred checkpoint screenshot on phase transition"
+        );
+        crate::screenshot::ask_checkpoint(prev_path);
+    }
+
+    // Zero-stall async checkpoint screenshot on entering SteadyHold (deferred while
+    // `draws < CHECKPOINT_MIN_DRAWS` so mid-fade frames never produce solid-black PNGs).
     if matches!(phase, BenchPhase::SteadyHold)
         && crate::capture::checkpoint_mode()
         && let Some(dir) = crate::capture::output_folder()
@@ -305,7 +397,17 @@ fn on_frame_end_active(now_unix_ms: u64, world_frames: u64) {
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
         let path = dir.join(format!("scene-{scene_idx:02}-{safe_id}.png"));
-        crate::screenshot::ask_checkpoint(path);
+        if let Some(ready_path) = rec.pending_checkpoint.request(path.clone(), draws) {
+            crate::screenshot::ask_checkpoint(ready_path);
+        } else {
+            tracing::info!(
+                path = %path.display(),
+                draws,
+                min_draws = CHECKPOINT_MIN_DRAWS,
+                max_defer_frames = CHECKPOINT_MAX_DEFER_FRAMES,
+                "bench_ipc: deferring checkpoint screenshot during low-draw fade frame"
+            );
+        }
     }
 
     // Automated F11 profiler trigger for `LARP_BENCH_PROFILE_SCENE=<scene_id|*>`.
@@ -673,5 +775,43 @@ mod tests {
         assert!(json.contains("\"steady_hold_end_ms\": 32000"));
         assert!(json.contains("\"camera_pan_start_ms\": 32000"));
         assert!(json.contains("\"camera_pan_end_ms\": 47000"));
+    }
+
+    #[test]
+    fn checkpoint_gate_defers_low_draw_frames_until_ready_timeout_or_phase_flush() {
+        let mut gate = CheckpointGate::default();
+        let p0 = PathBuf::from("scene-00-spawn_clear_noon.png");
+
+        // Immediate capture when already at or above threshold.
+        assert_eq!(gate.request(p0.clone(), CHECKPOINT_MIN_DRAWS), Some(p0.clone()));
+        assert_eq!(gate.on_frame(1000), None);
+        assert_eq!(gate.flush(), None);
+
+        // Defer while draws < 200, then fire on the first frame reaching 200.
+        assert_eq!(gate.request(p0.clone(), 0), None);
+        assert_eq!(gate.on_frame(123), None);
+        assert_eq!(gate.on_frame(CHECKPOINT_MIN_DRAWS - 1), None);
+        assert_eq!(gate.on_frame(CHECKPOINT_MIN_DRAWS), Some((p0.clone(), 3, false)));
+        assert_eq!(gate.on_frame(500), None);
+
+        // Timeout fallback after CHECKPOINT_MAX_DEFER_FRAMES low-draw frames.
+        let p1 = PathBuf::from("scene-01-timeout.png");
+        assert_eq!(gate.request(p1.clone(), 12), None);
+        for _ in 1..CHECKPOINT_MAX_DEFER_FRAMES {
+            assert_eq!(gate.on_frame(50), None);
+        }
+        assert_eq!(
+            gate.on_frame(50),
+            Some((p1.clone(), CHECKPOINT_MAX_DEFER_FRAMES, true))
+        );
+        assert_eq!(gate.on_frame(500), None);
+
+        // Phase transition flush emits the pending screenshot immediately.
+        let p2 = PathBuf::from("scene-02-flush.png");
+        assert_eq!(gate.request(p2.clone(), 42), None);
+        assert_eq!(gate.on_frame(42), None);
+        assert_eq!(gate.flush(), Some(p2));
+        assert_eq!(gate.flush(), None);
+        assert_eq!(gate.on_frame(500), None);
     }
 }

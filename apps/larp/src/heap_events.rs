@@ -1261,11 +1261,28 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// after `original()` is guaranteed to observe `after != before` (or `active != 0`).
 /// Only when `saw_zero` or `after != before` or `(after as u32) != 0` do we
 /// execute `fence(SeqCst)` and synchronize with active setters.
+#[cfg(not(feature = "diagnostics"))]
+#[cold]
+#[inline(never)]
 unsafe fn announce_material_written(ptr: usize, bytes: usize) {
     heapfeed::written(ptr, bytes, Event::Material);
 }
 
-extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
+#[cold]
+#[inline(never)]
+fn material_binding_sync_cold(stripe_idx: usize) {
+    fence(Ordering::SeqCst);
+    if (SETTERS.stripes[stripe_idx].0.load(Ordering::Relaxed) as u32) != 0 {
+        setters_done(stripe_idx);
+    }
+}
+
+/// Outlined fallback for `material_binding` when `heapfeed` is off, `descriptor == 0`,
+/// `recomp` material bind is disabled, or `diagnostics` is enabled (so the fused hot
+/// path stays compact with zero `TABLE.get()` / `original()` / `MFENCE` bloat).
+#[cold]
+#[inline(never)]
+extern "system" fn material_binding_fallback_cold(material: usize, ctx: usize, descriptor: usize) -> u64 {
     let use_recomp = descriptor != 0 && larp_recomp::render::material_bind_enabled();
     if !heapfeed::on() || descriptor == 0 {
         if use_recomp {
@@ -1283,30 +1300,6 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     let stripe_idx = setter_stripe(material);
     let stripe = &SETTERS.stripes[stripe_idx].0;
     let before = stripe.load(Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    if use_recomp {
-        // V3-2.8 fused single-pass bind + unstamped material announcement (eliminates double
-        // walk of `mat -> shader -> handles` and `descriptor` bytecode stream).
-        let saw_zero = unsafe {
-            larp_recomp::render::recomp_bind_shader_material_params_fused(
-                material as *const u8,
-                ctx as *mut u8,
-                descriptor as *const u8,
-                announce_material_written,
-            )
-        };
-        if !saw_zero {
-            let after = stripe.load(Ordering::Acquire);
-            if after == before && (after as u32) == 0 {
-                return 0;
-            }
-        }
-        fence(Ordering::SeqCst);
-        if (stripe.load(Ordering::Relaxed) as u32) != 0 {
-            setters_done(stripe_idx);
-        }
-        return 0;
-    }
     let mut saw_zero = true;
     if let Some((t, _)) = TABLE.get() {
         let m = &t.materials;
@@ -1353,15 +1346,54 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
     };
     if !saw_zero {
         let after = stripe.load(Ordering::Acquire);
-        if after == before && (after as u32) == 0 {
+        if ((after ^ before) | (after & 0xffff_ffff)) == 0 {
             return result;
         }
     }
-    fence(Ordering::SeqCst);
-    if (stripe.load(Ordering::Relaxed) as u32) != 0 {
-        setters_done(stripe_idx);
-    }
+    material_binding_sync_cold(stripe_idx);
     result
+}
+
+extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
+    #[cfg(feature = "diagnostics")]
+    {
+        material_binding_fallback_cold(material, ctx, descriptor)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        if descriptor == 0 || !heapfeed::on() || !larp_recomp::render::material_bind_enabled() {
+            return material_binding_fallback_cold(material, ctx, descriptor);
+        }
+        // Overlap `material` and `descriptor` cache-line fetches with the stripe atomic load.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: x86-64 always guarantees SSE (`_mm_prefetch` is a non-faulting hint).
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            _mm_prefetch(material as *const i8, _MM_HINT_T0);
+            _mm_prefetch(descriptor as *const i8, _MM_HINT_T0);
+        }
+        let stripe_idx = setter_stripe(material);
+        let stripe = &SETTERS.stripes[stripe_idx].0;
+        let before = stripe.load(Ordering::Relaxed);
+        // Fused single-pass bind + unstamped material announcement (eliminates double
+        // walk of `mat -> shader -> handles` and `descriptor` bytecode stream).
+        let saw_zero = unsafe {
+            larp_recomp::render::recomp_bind_shader_material_params_fused(
+                material as *const u8,
+                ctx as *mut u8,
+                descriptor as *const u8,
+                announce_material_written,
+            )
+        };
+        if !saw_zero {
+            let after = stripe.load(Ordering::Acquire);
+            if ((after ^ before) | (after & 0xffff_ffff)) == 0 {
+                return 0;
+            }
+        }
+        material_binding_sync_cold(stripe_idx);
+        0
+    }
 }
 
 /// Diagnostics: the title names the texture-index table of `material` for
