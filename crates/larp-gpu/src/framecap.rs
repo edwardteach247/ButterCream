@@ -127,6 +127,9 @@ fn shown_each() -> u32 {
 static SMOOTH_US: AtomicU32 = AtomicU32::new(0);
 static WAITED_US: AtomicU64 = AtomicU64::new(0);
 
+/// Menu/CLI caps `>= 500` mean "uncapped" (e.g. `LARP_FRAME_RATE=1000`).
+pub(crate) const UNCAPPED_FPS: f64 = 500.0;
+
 /// Effective frame-rate cap in FPS, unifying `LARP_FRAME_CAP` (VRR auto / numeric)
 /// with the title/menu `frame_rate` (`frame::CAP_FPS`) so waitable-swapchain gating
 /// honors `frame_rate=144` / `LARP_FRAME_RATE=144` while keeping `uncapped` (`>=500`) off.
@@ -140,24 +143,46 @@ pub(crate) fn effective_cap_fps() -> f64 {
     if menu > 0 { f64::from(menu) } else { 0.0 }
 }
 
-/// True when `framecap` (`LARP_FRAME_CAP` or `LARP_FRAME_PACING=smooth`) is actively pacing.
 #[inline]
-pub(crate) fn is_pacing() -> bool {
-    cap_fps() > 0.0 || smooth_asked()
+fn active_cap_fps(effective: f64) -> f64 {
+    if effective > 0.0 && effective < UNCAPPED_FPS { effective } else { 0.0 }
 }
 
-fn frame_interval_us() -> u32 {
-    let cap = cap_fps();
+/// True when `framecap` (`LARP_FRAME_CAP`, `LARP_FRAME_PACING=smooth`, or a bounded
+/// `LARP_FRAME_RATE` `< 500` when `framecap::pace()` is the active owner) is pacing.
+/// When Reflex sleep runs without SLFG/XeFG, `reflex::tick_begin()` skips
+/// `framecap::pace()`, so `frame::wait()` retains enforcement of `LARP_FRAME_RATE`.
+#[inline]
+pub(crate) fn is_pacing() -> bool {
+    if cap_fps() > 0.0 || smooth_asked() {
+        return true;
+    }
+    active_cap_fps(effective_cap_fps()) > 0.0
+        && (!crate::reflex::is_sleep_pacing() || crate::slfg::live() || crate::xefg::presents())
+}
+
+#[inline]
+fn frame_interval_for(effective_cap: f64, shown: u32, backoff_us: u32, smooth_us: u32) -> u32 {
+    let cap = active_cap_fps(effective_cap);
     let base = if cap <= 0.0 {
         0
     } else {
-        let target = (1_000_000.0 * f64::from(shown_each()) / cap).round() as u32;
+        let target = (1_000_000.0 * f64::from(shown.max(1)) / cap).round() as u32;
         // Closed-loop DXGI_FRAME_STATISTICS VRR backoff (V3-3.7): nudge interval
-        // +100..=500 us when DWM reports coalesces/dropped refreshes, decaying cleanly
-        // back to 0 after 60 clean 1:1 flips per glitch.
-        target.saturating_add(crate::pacing::headroom_backoff_us()).min(33_333)
+        // +100..=500 us when DWM reports coalesces/late flips, decaying cleanly
+        // back to 0 after 60 clean flips per glitch.
+        target.saturating_add(backoff_us).min(33_333)
     };
-    base.max(SMOOTH_US.load(Relaxed))
+    base.max(smooth_us)
+}
+
+fn frame_interval_us() -> u32 {
+    frame_interval_for(
+        effective_cap_fps(),
+        shown_each(),
+        crate::pacing::headroom_backoff_us(),
+        SMOOTH_US.load(Relaxed),
+    )
 }
 
 /// Bounds a streaming/hitch p90 outlier so smooth pacing does not drop to
@@ -212,7 +237,7 @@ fn frame_took(gap: Duration) {
 }
 
 pub(crate) fn pace(all_pictures: bool, game_frame: bool) {
-    if cap_fps() <= 0.0 && !smooth_asked() {
+    if active_cap_fps(effective_cap_fps()) <= 0.0 && !smooth_asked() {
         return;
     }
     let _zone = larp_tracy::zone!("frame cap: wait");
@@ -362,5 +387,39 @@ mod tests {
         // Outlier p90 is capped relative to the median.
         assert_eq!(held_p90(45_000, 16_000), (16_000.0 * 1.2 / 1.03) as u32);
         assert_eq!(held_p90(17_000, 16_000), 17_000);
+    }
+
+    #[test]
+    fn frame_interval_uses_effective_cap_and_preserves_uncapped() {
+        // 0 and uncapped (>= 500) stay 0 regardless of VRR backoff.
+        assert_eq!(frame_interval_for(0.0, 1, 500, 0), 0);
+        assert_eq!(frame_interval_for(-60.0, 1, 500, 0), 0);
+        assert_eq!(frame_interval_for(500.0, 1, 500, 0), 0);
+        assert_eq!(frame_interval_for(1000.0, 1, 500, 0), 0);
+        // Smooth p90 floor still applies when uncapped.
+        assert_eq!(frame_interval_for(0.0, 1, 0, 8_500), 8_500);
+        // Bounded cap (e.g. LARP_FRAME_RATE=144) drives target interval + backoff (and FG scaling).
+        assert_eq!(frame_interval_for(144.0, 1, 0, 0), 6_944);
+        assert_eq!(frame_interval_for(144.0, 1, 300, 0), 7_244);
+        assert_eq!(frame_interval_for(144.0, 2, 200, 0), 14_089);
+        assert_eq!(frame_interval_for(30.0, 1, 500, 0), 33_333);
+
+        // Live wiring through `frame::set_cap_fps` when explicit `LARP_FRAME_CAP` is unset.
+        struct RestoreCap(u32);
+        impl Drop for RestoreCap {
+            fn drop(&mut self) {
+                crate::frame::set_cap_fps(self.0);
+            }
+        }
+        if cap_fps() <= 0.0 && SMOOTH_US.load(Relaxed) == 0 {
+            let _restore = RestoreCap(crate::frame::cap_fps());
+            crate::frame::set_cap_fps(0);
+            assert_eq!(frame_interval_us(), 0);
+            crate::frame::set_cap_fps(1000);
+            assert_eq!(frame_interval_us(), 0);
+            crate::frame::set_cap_fps(144);
+            let us = frame_interval_us();
+            assert!((6_944..=7_444).contains(&us), "expected 144 FPS interval (+0..=500 us backoff), got {us}");
+        }
     }
 }
