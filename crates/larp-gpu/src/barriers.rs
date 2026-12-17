@@ -5057,9 +5057,6 @@ fn prepare_aliased_zeros(read: &mut Read, do_clears: bool, do_copies: bool, s3_e
         }
     }
     if do_copies {
-        for &(tex_idx, _) in &read.aliased_copies {
-            wait_for_the_memory(&mut read.textures[tex_idx]);
-        }
         copied_batch_into(
             &mut read.textures,
             &read.aliased_copies,
@@ -5663,13 +5660,14 @@ fn note_taken(taken: Taken) {
     if ALL.fetch_add(1, Relaxed) + 1 == SAID_AT {
         let n = |t: Taken| SEEN[t as usize].load(Relaxed);
         tracing::info!(
-            "alias pool: of the first {SAID_AT} non-RT pooled discards, {} cleared, {} zero-copied, {} written, {} kept, {} multisampled, {} other (said once)",
+            "alias pool: of the first {SAID_AT} non-RT pooled discards, {} cleared, {} zero-copied, {} written, {} kept, {} multisampled, {} other; {} skipped as unorderable (said once)",
             n(Taken::Cleared),
             n(Taken::Copied),
             n(Taken::Written),
             n(Taken::Kept),
             n(Taken::Samples),
             n(Taken::Other),
+            unorderable_skipped(),
         );
     }
 }
@@ -5709,6 +5707,38 @@ fn chain_end(textures: &[Texture], i: usize) -> Option<usize> {
     }
     let last = textures.iter().rposition(|e| of(e) && e.sub == t.sub)?;
     (textures[last].layout[1] != LAYOUT_UNDEFINED).then_some(last)
+}
+
+/// Whether the zeros given to a picked entry (`first`) whose chain ends in
+/// `fin` can be ordered ahead of what uses the texture next (W10A-3, adapted
+/// from `VIBox/VIBox` `38e7a8a8`, GPL-3.0-or-later, matching `Delusion Native
+/// Trial` 9.6). The restore barrier carries the sync the title's last entry
+/// names after: with `SYNC_NONE` nothing the title records later waits for the
+/// zeros, and an entry that is one half of a `SYNC_SPLIT` barrier cannot be
+/// rewritten without its matching half. Those stand untouched and are counted
+/// by [`unorderable_skipped`].
+#[inline]
+fn orderable(first: &Texture, fin: &Texture) -> bool {
+    fin.sync[1] != SYNC_NONE
+        && ![first.sync[0], first.sync[1], fin.sync[0], fin.sync[1]].contains(&SYNC_SPLIT)
+}
+
+static UNORDERABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Picked copy-zero entries left as the title states them because the zeros
+/// could not be ordered ([`orderable`]), since start-up.
+#[allow(dead_code)]
+pub(crate) fn unorderable_skipped() -> u64 {
+    UNORDERABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn note_unorderable() {
+    if UNORDERABLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "alias pool: a texture the title discards into use is left holding what shares its memory, its entry has no \
+             sync after or is one half of a split barrier (said once, counted)"
+        );
+    }
 }
 
 fn copied_batch_into(
@@ -5767,6 +5797,11 @@ fn copied_batch_into(
             last
         };
         let t = textures[last];
+        if !orderable(&textures[i], &t) {
+            note_unorderable();
+            continue;
+        }
+        wait_for_the_memory(&mut textures[i]);
         let (after_sync, after_access) = post_zero_after(t.sync[1], t.access[1]);
         if after_sync != t.sync[1] {
             textures[last].sync[1] = after_sync;
@@ -7111,7 +7146,7 @@ pub(crate) mod stats {
              textures with a colour twin, {:.1} twins given what the depth texture holds (entering UNORDERED_ACCESS) \
              and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
              with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed; \
-             buffer barriers: {:.1} RAR elided, {:.1} WAR narrowed",
+             buffer barriers: {:.1} RAR elided, {:.1} WAR narrowed; copy-zero unorderable skipped (total): {}",
             c[BRACKETS],
             c[TWINS_IN],
             c[TWINS_OUT],
@@ -7120,6 +7155,7 @@ pub(crate) mod stats {
             c[SYNC_DECODED_NARROWED],
             c[BUFFER_RAR_ELIDED],
             c[BUFFER_WAR_NARROWED],
+            super::unorderable_skipped(),
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -8376,6 +8412,65 @@ mod scoped_copy_tests {
         assert_eq!(cmp_ok, Some(mk([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS; 2])));
         let cmp_drop = sanitize_compute_global(&mk([SYNC_INDEX_INPUT, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS; 2]));
         assert_eq!(cmp_drop, Some(mk([SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON; 2])));
+    }
+
+    #[test]
+    fn copied_batch_skips_unorderable_none_after_and_split_entries() {
+        let ok = Texture {
+            sync: [SYNC_NONE, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS],
+            resource: 0x1000 as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 1,
+        };
+        let none_after = Texture { sync: [SYNC_NONE, SYNC_NONE], ..ok };
+        let split_begin = Texture { sync: [SYNC_NONE, SYNC_SPLIT], ..ok };
+        let split_end = Texture { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..ok };
+        assert!(orderable(&ok, &ok));
+        assert!(!orderable(&none_after, &none_after));
+        assert!(!orderable(&split_begin, &split_begin));
+        assert!(!orderable(&split_end, &split_end));
+
+        let before = unorderable_skipped();
+        let (there, back) = copied_batch(&[ok], &[0]);
+        assert_eq!((there.len(), back.len()), (1, 1));
+        assert_eq!(unorderable_skipped(), before);
+
+        // Skipped entries stay untouched (even `sync[0] == SYNC_NONE` is not widened to `SYNC_ALL`).
+        for other in [none_after, split_begin, split_end] {
+            let mut tex = [other];
+            let (mut th, mut bk, mut idxs, mut widened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut seen = crate::host::FastMap::default();
+            copied_batch_into(&mut tex, &[(0, 0)], &mut th, &mut bk, &mut idxs, &mut seen, &mut widened);
+            assert!(th.is_empty() && bk.is_empty() && idxs.is_empty() && widened.is_empty());
+            assert_eq!(tex[0].sync, other.sync);
+        }
+
+        // Chain tail decides: a later waiting entry makes it orderable; a trailing SYNC_NONE skips.
+        let waits = Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            flags: 0,
+            ..ok
+        };
+        assert_eq!(copied_batch(&[none_after, waits], &[0]).0.len(), 1);
+        assert!(copied_batch(&[ok, Texture { sync: [SYNC_COMPUTE_SHADING, SYNC_NONE], ..waits }], &[0]).0.is_empty());
+        assert!(copied_batch(&[ok, Texture { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..waits }], &[0]).0.is_empty());
+
+        // Large-batch (`use_index`, `len > 4`) path matches the exact exclusion.
+        let large = [
+            Texture { resource: 0x1000 as *mut core::ffi::c_void, ..ok },
+            Texture { resource: 0x2000 as *mut core::ffi::c_void, ..none_after },
+            Texture { resource: 0x3000 as *mut core::ffi::c_void, ..split_begin },
+            Texture { resource: 0x4000 as *mut core::ffi::c_void, ..split_end },
+            Texture { resource: 0x5000 as *mut core::ffi::c_void, ..ok },
+        ];
+        let (th, bk) = copied_batch(&large, &[0, 1, 2, 3, 4]);
+        assert_eq!((th.len(), bk.len()), (2, 2));
+        assert_eq!(th[0].resource as usize, 0x1000);
+        assert_eq!(th[1].resource as usize, 0x5000);
+        assert!(unorderable_skipped() >= before + 8);
     }
 }
 
