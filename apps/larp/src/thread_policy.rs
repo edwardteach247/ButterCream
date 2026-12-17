@@ -3,7 +3,7 @@
 //! `LARP_SYSDEP_EXACT_WAKE`, `LARP_SYSDEP_LINKED_RECHECK`, `LARP_SYSDEP_RENDER_PARK`).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 const SYSDEP_SPIN_ITERS: u32 = 16;
 const UPDATE_SPIN_ITERS: u32 = 128;
@@ -27,6 +27,11 @@ fn parse_render_park(raw: Option<&str>) -> bool {
 fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
+
+/// Plain flags populated once in [`start`] (before any title thread spawns) so
+/// [`sysdep_spin_iters`] avoids repeated `OnceLock` state checks on the hot path.
+static PHASE_AWARE: AtomicBool = AtomicBool::new(true);
+static RENDER_PARK: AtomicBool = AtomicBool::new(false);
 
 fn render_park_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -206,13 +211,12 @@ fn current_spin_budget() -> SpinBudget {
 
 #[inline]
 pub(crate) fn sysdep_spin_iters() -> u32 {
-    let phase_aware = phase_aware_enabled();
-    let render_park = render_park_enabled();
-    let in_run_phases = (phase_aware || render_park) && larp_core::phase::in_run_phases();
-    if in_run_phases && (phase_aware || render_park) {
+    let phase_aware = PHASE_AWARE.load(Ordering::Relaxed);
+    let render_park = RENDER_PARK.load(Ordering::Relaxed);
+    if (phase_aware || render_park) && larp_core::phase::in_run_phases() {
         return 0;
     }
-    spin_iters(phase_aware, render_park, in_run_phases, current_spin_budget())
+    spin_iters(phase_aware, render_park, false, current_spin_budget())
 }
 
 pub(crate) fn wake_exact<'a>(
@@ -254,6 +258,8 @@ pub(crate) fn wake_exact<'a>(
 pub(crate) fn start() {
     let phase_aware = phase_aware_enabled();
     let render_park = render_park_enabled();
+    PHASE_AWARE.store(phase_aware, Ordering::Release);
+    RENDER_PARK.store(render_park, Ordering::Release);
     let policy = cached_spin_policy();
     if phase_aware || render_park {
         larp_core::phase::enable_run_phases_tracking();
