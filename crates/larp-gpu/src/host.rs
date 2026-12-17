@@ -4919,9 +4919,13 @@ fn create() -> windows::core::Result<Host> {
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         // The default card, or a discrete one where the default cannot run
         // the host or is integrated (`LARP_D3D12_ADAPTER` names another).
-        let device = host_device()?;
+        let candidate_device = host_device()?;
         // The card's maker, capabilities, and wave size, before any translation.
-        crate::vendor::at_device(&device);
+        crate::vendor::at_device(candidate_device.device());
+        // Verify enhanced barriers before committing any AGS session so a rejected
+        // device drops through `agsDriverExtensionsDX12_DestroyDevice` + `agsDeInitialize`.
+        let dynamic_depth_bias = enhanced_barriers(candidate_device.device())?;
+        let device = candidate_device.commit();
         larp_shader::emit::set_host_rdna2(
             crate::vendor::vendor() == crate::vendor::AMD
                 && !on_wine()
@@ -4950,7 +4954,6 @@ fn create() -> windows::core::Result<Host> {
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        let dynamic_depth_bias = enhanced_barriers(&device)?;
         tracing::info!(dynamic_depth_bias, "host shadow pipelines");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -5296,23 +5299,63 @@ fn record_chosen_adapter(name: String, luid: windows::Win32::Foundation::LUID) {
     let _ = CHOSEN_ADAPTER.set((name, luid));
 }
 
+enum CandidateDevice {
+    Plain(ID3D12Device),
+    Ags(crate::device::ags::PendingDevice),
+}
+
+impl CandidateDevice {
+    fn device(&self) -> &ID3D12Device {
+        match self {
+            Self::Plain(d) => d,
+            Self::Ags(p) => p.device(),
+        }
+    }
+
+    fn commit(self) -> ID3D12Device {
+        match self {
+            Self::Plain(d) => d,
+            Self::Ags(p) => p.commit(),
+        }
+    }
+}
+
 /// The card the host runs on: `LARP_D3D12_ADAPTER` (or alias `LARP_ADAPTER`)
 /// names one by index or substring; when unset, uses the system default unless
 /// it lacks SM 6.6 or is integrated (e.g. Intel iGPU on a hybrid laptop), in
 /// which case it selects the discrete SM 6.6 card with the most dedicated VRAM
 /// in DXGI high-performance order.
-fn host_device() -> windows::core::Result<ID3D12Device> {
+fn host_device() -> windows::core::Result<CandidateDevice> {
     // SAFETY: plain factory creation.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
-    let make = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
+    let make = |adapter: Option<&IDXGIAdapter1>, allow_ags: bool| -> windows::core::Result<CandidateDevice> {
+        let probed_default = if adapter.is_none() {
+            factory.as_ref().and_then(|f| unsafe { f.EnumAdapters1(0) }.ok())
+        } else {
+            None
+        };
+        let target_adapter = adapter.or(probed_default.as_ref());
         // W4A: load Intel igdext64 before D3D12CreateDevice so the driver sees
         // extension registration on the device it creates (no-op on non-Intel/Wine).
-        if let Some(adapter) = adapter {
-            crate::igdext::before_host_device(adapter);
-        } else if let Some(ref f) = factory
-            && let Ok(def_adapter) = unsafe { f.EnumAdapters1(0) }
-        {
-            crate::igdext::before_host_device(&def_adapter);
+        if let Some(a) = target_adapter {
+            crate::igdext::before_host_device(a);
+            // W10D-3: optional dynamic AMD AGS (`amd_ags_x64.dll`) device creation
+            // on native Windows AMD GPUs (`VendorId == 0x1002`), falling back
+            // transparently to standard `D3D12CreateDevice` when absent/refused.
+            if allow_ags
+                && let Ok(desc) = unsafe { a.GetDesc1() }
+                && !software(&desc)
+                && let Some(pending) = crate::device::ags::try_create_device(
+                    a,
+                    desc.VendorId,
+                    desc.DeviceId,
+                    desc.Revision,
+                    D3D_FEATURE_LEVEL_12_0,
+                )
+            {
+                return Ok(CandidateDevice::Ags(pending));
+            }
         }
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: plain device creation.
@@ -5322,9 +5365,10 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
                 None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
             }
         }
-        device.ok_or_else(windows::core::Error::empty)
+        device
+            .map(CandidateDevice::Plain)
+            .ok_or_else(windows::core::Error::empty)
     };
-    let software = |d: &DXGI_ADAPTER_DESC1| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0;
     let name_of = |d: &DXGI_ADAPTER_DESC1| {
         String::from_utf16_lossy(&d.Description)
             .trim_end_matches('\0')
@@ -5351,7 +5395,7 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
                     adapter = %name,
                     "host card: chosen by LARP_D3D12_ADAPTER / LARP_ADAPTER"
                 );
-                let device = make(Some(&adapter))?;
+                let device = make(Some(&adapter), true)?;
                 record_chosen_adapter(name, desc.AdapterLuid);
                 return Ok(device);
             }
@@ -5361,9 +5405,9 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
             "host card: LARP_D3D12_ADAPTER / LARP_ADAPTER names no card; the default one is used"
         );
     }
-    let default = make(None)?;
+    let default = make(None, true)?;
     // SAFETY: a plain query of a live device.
-    let taken = unsafe { default.GetAdapterLuid() };
+    let taken = unsafe { default.device().GetAdapterLuid() };
     let named = |luid: windows::Win32::Foundation::LUID| -> String {
         let Some(factory) = &factory else {
             return String::new();
@@ -5377,7 +5421,7 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
         .map(|d| name_of(&d))
         .unwrap_or_default()
     };
-    let Some((capable, integrated)) = device_traits(&default) else {
+    let Some((capable, integrated)) = device_traits(default.device()) else {
         record_chosen_adapter(named(taken), taken);
         return Ok(default);
     };
@@ -5388,7 +5432,7 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
         return Ok(default);
     }
     if let Some(factory) = &factory {
-        let mut best: Option<(usize, String, windows::Win32::Foundation::LUID, ID3D12Device)> = None;
+        let mut best: Option<(usize, String, windows::Win32::Foundation::LUID, IDXGIAdapter1, CandidateDevice)> = None;
         for index in 0.. {
             // SAFETY: plain adapter queries.
             let listed = unsafe {
@@ -5407,17 +5451,24 @@ fn host_device() -> windows::core::Result<ID3D12Device> {
             if software(&desc) || same {
                 continue;
             }
-            let Ok(device) = make(Some(&adapter)) else {
+            // Probe with plain `D3D12CreateDevice` so two `AGSContext` instances
+            // are never live simultaneously on hybrid AMD+AMD systems.
+            let Ok(device) = make(Some(&adapter), false) else {
                 continue;
             };
-            if device_traits(&device).is_some_and(|(capable, integrated)| capable && !integrated) {
+            if device_traits(device.device()).is_some_and(|(capable, integrated)| capable && !integrated) {
                 let vram = desc.DedicatedVideoMemory;
-                if best.as_ref().is_none_or(|(b, _, _, _)| vram > *b) {
-                    best = Some((vram, name_of(&desc), desc.AdapterLuid, device));
+                if best.as_ref().is_none_or(|(b, _, _, _, _)| vram > *b) {
+                    best = Some((vram, name_of(&desc), desc.AdapterLuid, adapter, device));
                 }
             }
         }
-        if let Some((_, name, luid, device)) = best {
+        if let Some((_, name, luid, best_adapter, _probe_device)) = best {
+            // Release any default AGS context and the plain probe before upgrading
+            // the winning discrete adapter via AGS (falls back to plain D3D12).
+            drop(_probe_device);
+            drop(default);
+            let device = make(Some(&best_adapter), true)?;
             tracing::info!(
                 adapter = %name,
                 default = %named(taken),
@@ -7398,7 +7449,10 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_on()
+            || aftermath_wanted()
+            || crate::device::ags::markers_wanted()
+            || std::env::var_os("LARP_NAME_OBJECTS").is_some()
     })
 }
 
