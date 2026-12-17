@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
-    Ordering::{Acquire, Relaxed},
+    Ordering::{AcqRel, Acquire, Relaxed},
 };
 
 use super::{FunctionTarget, RecompStatus};
@@ -370,20 +370,32 @@ pub fn arm_lcm_tls_slabs() {
 }
 
 /// Called immediately BEFORE `frameheap_flip` (`0x1426784B0`) rotates the 6 LCM pools.
+/// `AcqRel` orders subsequent flip writes after publishing the odd in-progress epoch.
 #[inline]
 pub fn on_frameheap_flip_begin() {
-    LCM_RESET_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    LCM_RESET_EPOCH.fetch_add(1, AcqRel);
 }
 
 /// Called immediately AFTER `frameheap_flip` (`0x1426784B0`) finishes rotating the 6 LCM pools.
+/// `AcqRel` publishes all rotated `POOL_BASE`/`POOL_STATE` updates to workers loading
+/// `LCM_RESET_EPOCH` with `Acquire`.
 #[inline]
 pub fn on_frameheap_flip_end() {
-    LCM_RESET_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    LCM_RESET_EPOCH.fetch_add(1, AcqRel);
 }
 
+/// Fast-path allocation from the current thread's 16 KiB bump slab.
+///
+/// Caller must have already verified `LCM_TLS_SLABS_ARMED` (`Acquire`) and loaded
+/// an even `epoch = LCM_RESET_EPOCH.load(Acquire)` **before** reading `pool_base`
+/// and `sub_base`. Within a single even epoch `state_atomic`'s bottom cursor only
+/// moves monotonically upward and the carved `[chunk_off, slab.end)` slice is
+/// exclusively owned by this thread until `frameheap_flip` advances `LCM_RESET_EPOCH`,
+/// so fast-path hits never load the shared `state_atomic` cache line.
 #[inline(always)]
 unsafe fn alloc_lcm_bump_tls_fast(
     idx: usize,
+    epoch: u64,
     size: u32,
     align1: u64,
     align2: u64,
@@ -392,16 +404,12 @@ unsafe fn alloc_lcm_bump_tls_fast(
     sub_base: u64,
     state_atomic: &AtomicU64,
 ) -> Option<u64> {
-    if !LCM_TLS_SLABS_ARMED.load(Relaxed)
-        || idx >= TLS_SLAB_POOLS
+    debug_assert_eq!(epoch & 1, 0);
+    if idx >= TLS_SLAB_POOLS
         || size > TLS_SLAB_MAX_ALLOC
         || !align1.is_power_of_two()
         || !align2.is_power_of_two()
     {
-        return None;
-    }
-    let epoch = LCM_RESET_EPOCH.load(Acquire);
-    if (epoch & 1) != 0 {
         return None;
     }
     let align = align1.max(align2);
@@ -413,13 +421,10 @@ unsafe fn alloc_lcm_bump_tls_fast(
     LCM_TLS_SLABS.with(|cell| {
         // SAFETY: thread-local cell never escapes or recurses inside `alloc_lcm_bump_tls_fast`.
         let slab = unsafe { &mut (*cell.get())[idx] };
-        let live_state = state_atomic.load(Relaxed);
-        let live_lo = live_state as u32;
         if slab.epoch == epoch
             && slab.pool_base == pool_base
             && slab.sub_base == sub_base
             && slab.end != 0
-            && live_lo >= slab.end
         {
             let bump = base_off32.wrapping_add(slab.cur).wrapping_neg() & mask;
             if let Some(aligned) = slab.cur.checked_add(bump)
@@ -430,9 +435,12 @@ unsafe fn alloc_lcm_bump_tls_fast(
                 return Some(pool_base.wrapping_add(u64::from(aligned)));
             }
         }
-        // Only carve a 16 KiB TLS slab from pools with >= 256 KiB headroom.
+        // Slab miss/exhausted: only now touch shared `state_atomic` to verify headroom
+        // (`>= 256 KiB` total pool bound and at least one 16 KiB slab remaining).
+        let live_state = state_atomic.load(Relaxed);
+        let live_lo = live_state as u32;
         let live_hi = (live_state >> 32) as u32;
-        if live_hi < TLS_SLAB_MIN_POOL_BYTES {
+        if live_hi < TLS_SLAB_MIN_POOL_BYTES || live_hi.saturating_sub(live_lo) < TLS_SLAB_BYTES {
             return None;
         }
         // Carve a fresh 16 KiB slab from the global pool via ONE atomic CAS.
@@ -464,6 +472,14 @@ pub extern "win64" fn recomp_alloc_lcm_bump(
 ) -> u64 {
     let base = IMAGE_BASE.load(Relaxed);
     let idx = pool_idx as usize;
+    let sz = size as u32;
+    // Load `LCM_RESET_EPOCH` (`Acquire`) before reading `pool_base`/`sub_base` so any
+    // observed `on_frameheap_flip_end` (`AcqRel`) happens-before those table reads.
+    let epoch = if from_top == 0 && LCM_TLS_SLABS_ARMED.load(Acquire) {
+        LCM_RESET_EPOCH.load(Acquire)
+    } else {
+        1
+    };
     // SAFETY: table/pool addresses verified against `+0x31e30` disassembly.
     unsafe {
         let align1 = *((base + TYPE_ALIGN_TABLE_RVA) as *const u64).add(type_idx as usize);
@@ -472,11 +488,11 @@ pub extern "win64" fn recomp_alloc_lcm_bump(
         let sub_base = *((base + POOL_SUB_BASE_RVA) as *const u64).add(idx * 3);
         let base_off = bias.wrapping_add(pool_base).wrapping_sub(sub_base);
         let state_atomic = &*((base + POOL_STATE_RVA) as *const AtomicU64).add(idx);
-        let sz = size as u32;
 
-        if from_top == 0
+        if (epoch & 1) == 0
             && let Some(ptr) = alloc_lcm_bump_tls_fast(
                 idx,
+                epoch,
                 sz,
                 align1,
                 align2,
@@ -930,5 +946,37 @@ mod tests {
         recomp_zero_buffer_1024_nt(audio.as_mut_ptr());
         assert!(audio[..1024].iter().all(|&b| b == 0));
         assert!(audio[1024..].iter().all(|&b| b == 0xaa));
+    }
+
+    #[test]
+    fn tls_slab_fast_path_skips_state_load_and_invalidates_on_flip() {
+        let pool_base = 0x2_0000_0000u64;
+        let sub_base = 0x2_0000_0000u64;
+        let state = AtomicU64::new(u64::from(512 * 1024u32) << 32);
+        let epoch0 = LCM_RESET_EPOCH.load(Acquire);
+        assert_eq!(epoch0 & 1, 0);
+
+        // First call carves one 16 KiB slab.
+        let p0 = unsafe { alloc_lcm_bump_tls_fast(7, epoch0, 0x40, 16, 16, 0, pool_base, sub_base, &state) };
+        assert_eq!(p0, Some(pool_base));
+        assert_eq!(state.load(Relaxed) as u32, TLS_SLAB_BYTES);
+
+        // Reset `state` without advancing `LCM_RESET_EPOCH` to prove hits skip `state_atomic`.
+        state.store(0, Relaxed);
+        let p1 = unsafe { alloc_lcm_bump_tls_fast(7, epoch0, 0x20, 32, 16, 0, pool_base, sub_base, &state) };
+        assert_eq!(p1, Some(pool_base + 0x40));
+
+        // Flip begin publishes odd epoch; flip end publishes a new even epoch.
+        on_frameheap_flip_begin();
+        assert_eq!(LCM_RESET_EPOCH.load(Acquire), epoch0 + 1);
+        state.store(u64::from(512 * 1024u32) << 32, Relaxed);
+        on_frameheap_flip_end();
+        let epoch1 = LCM_RESET_EPOCH.load(Acquire);
+        assert_eq!(epoch1, epoch0 + 2);
+
+        // Even with identical `pool_base`/`sub_base`, the new epoch invalidates the old slab.
+        let p2 = unsafe { alloc_lcm_bump_tls_fast(7, epoch1, 0x40, 16, 16, 0, pool_base, sub_base, &state) };
+        assert_eq!(p2, Some(pool_base));
+        assert_eq!(state.load(Relaxed) as u32, TLS_SLAB_BYTES);
     }
 }

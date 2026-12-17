@@ -16,7 +16,7 @@ use std::io;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 
 const IORING_VERSION_3: u32 = 300;
 const IORING_FEATURE_UM_EMULATION: u32 = 0x0000_0001;
@@ -129,11 +129,85 @@ static REG_READS_OK: AtomicU64 = AtomicU64::new(0);
 static REG_BUF_READS_OK: AtomicU64 = AtomicU64::new(0);
 static BYTES_OK: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
-static FILE_CLOSE_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Ring of recently closed raw Win32 file handles (`0` = wildcard full clear)
-/// so worker rings only re-register when one of THEIR registered handles closed
-/// instead of wiping all registered handles on every unrelated file close.
-static CLOSED_HANDLES: [AtomicUsize; CLOSED_RING_LEN] = [const { AtomicUsize::new(0) }; CLOSED_RING_LEN];
+struct ClosedSlot {
+    /// Stores `seq + 1` once `handle` is published for epoch `seq` (`0` while
+    /// empty or mid-write). Verified before and after reading `handle` so
+    /// readers never observe torn/in-flight slots or wrap-around overwrites.
+    generation: AtomicU64,
+    handle: AtomicUsize,
+}
+
+impl ClosedSlot {
+    const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            handle: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Lock-free bounded ring of recently closed raw Win32 file handles (`0` = wildcard
+/// full clear) so worker rings only re-register when one of THEIR registered handles
+/// closed instead of wiping all registered handles on every unrelated file close.
+struct ClosedHandleRing {
+    epoch: AtomicU64,
+    slots: [ClosedSlot; CLOSED_RING_LEN],
+}
+
+impl ClosedHandleRing {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            slots: [const { ClosedSlot::new() }; CLOSED_RING_LEN],
+        }
+    }
+
+    #[inline(always)]
+    fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn record(&self, raw_handle: usize) {
+        let seq = self.epoch.fetch_add(1, Ordering::AcqRel);
+        let slot = &self.slots[seq as usize & (CLOSED_RING_LEN - 1)];
+        slot.generation.store(0, Ordering::Relaxed);
+        fence(Ordering::Release);
+        slot.handle.store(raw_handle, Ordering::Relaxed);
+        slot.generation.store(seq.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Returns `true` if any close in `[since, now)` matches `registered`, was a
+    /// wildcard (`0`), overflowed the ring, or is still mid-write / overwritten.
+    fn needs_clear(&self, since: u64, now: u64, registered: &[*mut c_void]) -> bool {
+        if registered.is_empty() || since == now {
+            return false;
+        }
+        let delta = now.wrapping_sub(since);
+        if delta as usize > CLOSED_RING_LEN {
+            return true;
+        }
+        for step in 0..delta {
+            let e = since.wrapping_add(step);
+            let want_gen = e.wrapping_add(1);
+            let slot = &self.slots[e as usize & (CLOSED_RING_LEN - 1)];
+            let g1 = slot.generation.load(Ordering::Acquire);
+            let h = slot.handle.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let g2 = slot.generation.load(Ordering::Relaxed);
+            if want_gen == 0
+                || g1 != want_gen
+                || g2 != want_gen
+                || h == 0
+                || registered.contains(&(h as *mut c_void))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+static CLOSED_RING: ClosedHandleRing = ClosedHandleRing::new();
 
 /// Whether the Win11 kernel `IoRing` v3 backend is enabled
 /// (`LARP_DSTORAGE_IORING`, default ON unless `0`/`false`/`off`, or
@@ -161,9 +235,7 @@ pub(super) fn enabled() -> bool {
 /// Records a specific closing handle (called BEFORE closing the OS handle) so
 /// only worker rings holding that handle drop their registration table.
 pub(super) fn on_file_closed_handle(raw_handle: *mut c_void) {
-    let slot = FILE_CLOSE_EPOCH.load(Ordering::Relaxed) as usize & (CLOSED_RING_LEN - 1);
-    CLOSED_HANDLES[slot].store(raw_handle as usize, Ordering::Relaxed);
-    FILE_CLOSE_EPOCH.fetch_add(1, Ordering::Release);
+    CLOSED_RING.record(raw_handle as usize);
 }
 
 /// Wildcard invalidation forcing worker rings to clear cached registrations.
@@ -407,20 +479,9 @@ impl ThreadRing {
         let Some(reg_fn) = self.api.build_register_files else {
             return (raw, false);
         };
-        let epoch = FILE_CLOSE_EPOCH.load(Ordering::Acquire);
+        let epoch = CLOSED_RING.epoch();
         if self.reg_epoch != epoch {
-            let delta = epoch.wrapping_sub(self.reg_epoch);
-            let mut need_clear = delta as usize > CLOSED_RING_LEN;
-            if !need_clear && !self.registered_files.is_empty() {
-                for e in self.reg_epoch..epoch {
-                    let h = CLOSED_HANDLES[e as usize & (CLOSED_RING_LEN - 1)].load(Ordering::Relaxed);
-                    if h == 0 || self.registered_files.contains(&(h as *mut c_void)) {
-                        need_clear = true;
-                        break;
-                    }
-                }
-            }
-            if need_clear {
+            if CLOSED_RING.needs_clear(self.reg_epoch, epoch, &self.registered_files) {
                 self.clear_registered();
             }
             self.reg_epoch = epoch;
@@ -492,7 +553,7 @@ fn with_ring<R>(f: impl FnOnce(&mut ThreadRing) -> R) -> Option<R> {
                         handle,
                         api,
                         registered_files: Vec::new(),
-                        reg_epoch: FILE_CLOSE_EPOCH.load(Ordering::Acquire),
+                        reg_epoch: CLOSED_RING.epoch(),
                         reg_disabled: false,
                         reg_bounce: None,
                     };
@@ -1163,5 +1224,51 @@ mod tests {
         drop(f2);
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn closed_handle_ring_is_concurrent_slot_safe_and_fails_closed() {
+        use std::sync::Barrier;
+
+        let ring = Arc::new(ClosedHandleRing::new());
+        let threads = 8usize;
+        let per_thread = CLOSED_RING_LEN / threads; // exactly 64 unique handles
+        let start = Arc::new(Barrier::new(threads));
+        let mut joins = Vec::new();
+        for t in 0..threads {
+            let r = Arc::clone(&ring);
+            let b = Arc::clone(&start);
+            joins.push(std::thread::spawn(move || {
+                b.wait();
+                for i in 0..per_thread {
+                    r.record(0x1000 + t * 0x100 + i * 4);
+                }
+            }));
+        }
+        for j in joins {
+            j.join().unwrap();
+        }
+        let epoch = ring.epoch();
+        assert_eq!(epoch, CLOSED_RING_LEN as u64);
+        // Every single closed handle must trigger invalidation (zero overwritten slots).
+        for t in 0..threads {
+            for i in 0..per_thread {
+                let h = (0x1000 + t * 0x100 + i * 4) as *mut c_void;
+                assert!(ring.needs_clear(0, epoch, &[h]), "missed closed handle {h:p}");
+            }
+        }
+        // Unrelated handle must not trigger invalidation.
+        let unrelated = 0x9999_0000usize as *mut c_void;
+        assert!(!ring.needs_clear(0, epoch, &[unrelated]));
+        // Overflow (> CLOSED_RING_LEN) must fail closed.
+        ring.record(0x5555);
+        assert!(ring.needs_clear(0, ring.epoch(), &[unrelated]));
+        // In-flight uncommitted slot (epoch incremented before generation published) must fail closed.
+        let since = ring.epoch();
+        let inflight_seq = ring.epoch.fetch_add(1, Ordering::AcqRel);
+        ring.slots[inflight_seq as usize & (CLOSED_RING_LEN - 1)]
+            .generation
+            .store(0, Ordering::Release);
+        assert!(ring.needs_clear(since, ring.epoch(), &[unrelated]));
     }
 }
