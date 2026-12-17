@@ -1619,18 +1619,30 @@ pub(crate) fn fed_shadow() -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// Writes sorted, non-overlapping title ranges in the fed heap that only the GPU
+/// writes (`cards_own`) into `out`, clearing prior entries and reusing its
+/// allocation. Snaps lock-free when `<= CARDS_OWN_INLINE_CAP` (`W9A-5`).
+pub(crate) fn card_owned_snapshot_into(out: &mut Vec<(u64, u64)>) {
+    out.clear();
+    if let Some((len, buf)) = try_read_cards_own_inline() {
+        out.extend(buf[..len].iter().map(|&(a, b)| (a as u64, b as u64)));
+        return;
+    }
+    out.extend(
+        CARDS_OWN
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|&(a, b)| (a as u64, b as u64)),
+    );
+}
+
 /// Sorted, non-overlapping title ranges in the fed heap that only the GPU writes
 /// (`cards_own`), snapped lock-free when `<= CARDS_OWN_INLINE_CAP` (`W9A-5`).
 pub(crate) fn card_owned_snapshot() -> Vec<(u64, u64)> {
-    if let Some((len, buf)) = try_read_cards_own_inline() {
-        return buf[..len].iter().map(|&(a, b)| (a as u64, b as u64)).collect();
-    }
-    CARDS_OWN
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|&(a, b)| (a as u64, b as u64))
-        .collect()
+    let mut out = Vec::new();
+    card_owned_snapshot_into(&mut out);
+    out
 }
 
 /// The card buffer, with the title range it is of (start, bytes), once it
@@ -3845,5 +3857,39 @@ mod tests {
         assert!(copy_gen_needs_ahead_barrier(other_only));
         let both = pack_copy_gen(COPY_MASK_FH | COPY_MASK_OTHER, 13, 8);
         assert!(copy_gen_needs_ahead_barrier(both));
+    }
+
+    #[test]
+    fn card_owned_snapshot_into_reuses_capacity_inline_and_overflow() {
+        let mut buf = Vec::with_capacity(16);
+        buf.push((0xdead, 0xbeef));
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+
+        // Inline path (<= CARDS_OWN_INLINE_CAP): clears stale entries, merges/sorts, reuses buffer.
+        cards_own(&[(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x2500)]);
+        card_owned_snapshot_into(&mut buf);
+        assert_eq!(buf, vec![(0x1000, 0x2500), (0x3000, 0x4000)]);
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(card_owned_snapshot(), buf);
+
+        // Overflow path (> CARDS_OWN_INLINE_CAP): falls back to `CARDS_OWN` RwLock, still reuses buffer.
+        let many: Vec<(usize, usize)> = (0..CARDS_OWN_INLINE_CAP + 4)
+            .map(|i| (0x10_0000 + i * 0x2000, 0x10_0000 + i * 0x2000 + 0x1000))
+            .collect();
+        let expected: Vec<(u64, u64)> = many.iter().map(|&(a, b)| (a as u64, b as u64)).collect();
+        cards_own(&many);
+        card_owned_snapshot_into(&mut buf);
+        assert_eq!(buf, expected);
+        assert_eq!(buf.as_ptr(), ptr);
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(card_owned_snapshot(), expected);
+
+        // Empty restore.
+        cards_own(&[]);
+        card_owned_snapshot_into(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.as_ptr(), ptr);
     }
 }
