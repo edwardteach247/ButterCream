@@ -55,15 +55,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod bounded_loops;
+mod cbv_remat;
+pub(crate) mod foliage_mesh;
 mod fpclass;
 mod gfx_flow;
 mod guarded_facts;
 mod half_lanes;
 mod mesh_fold_v2;
 pub(super) mod pressure;
+pub(crate) mod scene;
 mod signs;
-mod cbv_remat;
 mod trial;
+
+pub use scene::scene_opt_enabled;
 
 /// Resolves effective pressure-budgeted loop hoisting with strict precedence:
 /// explicit `sm_120` cliff cap > per-hash `ShaderTuneVec::pressure_hoist` > global switch (unless `GuaranteedReads`).
@@ -8315,9 +8319,9 @@ impl Module {
         let mut numbers = vec![None::<usize>; self.insts.len()];
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
-                // Keep dedicated non-uniform `getDimensions` heap indices (`index_kinds == 2`)
+                // Keep non-uniform (`2`) and mixed uniform+non-uniform (`3`) heap indices
                 // separate from uniform load indices (`#1723` / `amdxc64 +0x861b9f`, `funk-larp` `f13bc22`).
-                if index_kinds.get(i as usize).copied().unwrap_or(0) == 2 {
+                if index_kinds.get(i as usize).copied().unwrap_or(0) & 2 != 0 {
                     continue;
                 }
                 let Some((target, unused)) = self.descriptor_op(i) else {
@@ -8662,7 +8666,7 @@ impl Module {
     }
 
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
-    /// take it (`1` = uniform, `2` = non-uniform, `0` = none).
+    /// take it (`1` = uniform, `2` = non-uniform, `3` = both, `0` = none).
     ///
     /// Keeps a `getDimensions` non-uniform handle's index separate from a uniform load handle's
     /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`,
@@ -16915,7 +16919,10 @@ mod tests {
             let varying = s.m.bin(b, Bin::Add, address, i);
             raw(&mut s, b, table, varying, true);
             s.heap_handle(b, i, false, false, (11, 0));
-            s.heap_handle(b, index, false, true, (11, 0));
+            // Use a dedicated non-uniform index (`index_kind == 2`) so `index` stays
+            // uniform-only (`1`); mixed `index_kind == 3` is tested separately (`W6B-4`).
+            let nu_index = s.m.bin(b, Bin::Add, index, one);
+            s.heap_handle(b, nu_index, false, true, (11, 0));
         }
 
         s.m.optimise(FIXED);
@@ -21688,5 +21695,122 @@ mod pr3145_tests {
             !pack_or_unpack_left,
             "native half2 loop must eliminate all i32 pack/unpack bitcasts and shifts"
         );
+    }
+
+    #[test]
+    fn place_descriptors_skips_nonuniform_and_mixed_heap_indices() {
+        let make = |left_uniform: bool, left_nonuniform: bool, right_uniform: bool, right_nonuniform: bool| {
+            let Diamond {
+                k: Kit {
+                    mut m,
+                    b: entry,
+                    writes,
+                    ..
+                },
+                then: left,
+                other: right,
+                ..
+            } = diamond();
+            let i1t = m.int(1);
+            let i32t = m.int(32);
+            let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+            let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+            let (k218, k10, k22, k1) = (m.i32(218), m.i32(10), m.i32(22), m.i32(1));
+            let f_false = m.bool(false);
+            let f_true = m.bool(true);
+            let mut idxs = Vec::new();
+            for (b, want_u, want_nu) in [(left, left_uniform, left_nonuniform), (right, right_uniform, right_nonuniform)] {
+                // `base` is not directly passed to `createHandleFromHeap` (index_kind == 0).
+                let base = m.bin(b, Bin::Add, k10, k22);
+                let idx = m.bin(b, Bin::Add, base, k1);
+                idxs.push((base, idx));
+                let bk = m.i32(b as u32);
+                if want_u {
+                    let hu = m.call(b, heap, vec![k218, idx, f_false, f_false]);
+                    m.call(b, writes, vec![hu, bk]);
+                }
+                if want_nu {
+                    let hnu = m.call(b, heap, vec![k218, idx, f_false, f_true]);
+                    m.call(b, writes, vec![hnu, bk]);
+                }
+            }
+            (m, entry, left, right, idxs)
+        };
+        let count_handles = |m: &Module, blk: usize| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"))
+                .count()
+        };
+        let has_inst = |m: &Module, blk: usize, v: V| match v {
+            V::Inst(id) => m.blocks[blk].body.contains(&id),
+            _ => false,
+        };
+
+        // `0` (intermediate `base`) and `1` (uniform-only `idx`) remain eligible and hoist to `entry`.
+        let (mut m, entry, left, right, idxs) = make(true, false, true, false);
+        let kinds = m.heap_index_kinds();
+        let V::Inst(base_l) = idxs[0].0 else { panic!() };
+        let V::Inst(idx_l) = idxs[0].1 else { panic!() };
+        let V::Inst(idx_r) = idxs[1].1 else { panic!() };
+        assert_eq!(kinds[base_l as usize], 0);
+        assert_eq!(kinds[idx_l as usize], 1);
+        assert_eq!(kinds[idx_r as usize], 1);
+        m.place_descriptors(DescMode::Full);
+        assert!(
+            has_inst(&m, entry, idxs[0].0) || has_inst(&m, entry, idxs[1].0),
+            "kind-0 helper must remain hoistable (entry={:?} left={:?} right={:?} idxs={:?})",
+            m.blocks[entry].body,
+            m.blocks[left].body,
+            m.blocks[right].body,
+            idxs,
+        );
+        assert!(
+            has_inst(&m, entry, idxs[0].1) || has_inst(&m, entry, idxs[1].1),
+            "kind-1 uniform index must remain hoistable",
+        );
+        assert_eq!(count_handles(&m, entry), 1);
+        assert_eq!(count_handles(&m, left), 0);
+        assert_eq!(count_handles(&m, right), 0);
+
+        // `2` (non-uniform-only `idx`) is skipped and neither hoisted nor merged.
+        let (mut m, entry, left, right, idxs) = make(false, true, false, true);
+        let kinds = m.heap_index_kinds();
+        let V::Inst(idx_l) = idxs[0].1 else { panic!() };
+        assert_eq!(kinds[idx_l as usize], 2);
+        m.place_descriptors(DescMode::Full);
+        assert!(!has_inst(&m, entry, idxs[0].1) && !has_inst(&m, entry, idxs[1].1));
+        assert!(has_inst(&m, left, idxs[0].1));
+        assert!(has_inst(&m, right, idxs[1].1));
+        assert_eq!(count_handles(&m, entry), 0);
+
+        // `3` (mixed uniform+non-uniform `idx`) paired with `1` (uniform) must NOT merge/hoist.
+        let (mut m, entry, left, right, idxs) = make(true, true, true, false);
+        let kinds = m.heap_index_kinds();
+        let V::Inst(idx_l) = idxs[0].1 else { panic!() };
+        let V::Inst(idx_r) = idxs[1].1 else { panic!() };
+        assert_eq!(kinds[idx_l as usize], 3);
+        assert_eq!(kinds[idx_r as usize], 1);
+        m.place_descriptors(DescMode::Full);
+        assert!(
+            !has_inst(&m, entry, idxs[0].1) && !has_inst(&m, entry, idxs[1].1),
+            "kind-3 mixed index must not hoist"
+        );
+        assert!(has_inst(&m, left, idxs[0].1), "kind-3 mixed index must stay in left");
+        assert!(has_inst(&m, right, idxs[1].1), "kind-1 index must not merge with kind-3");
+        assert_eq!(count_handles(&m, entry), 0);
+        assert_eq!(count_handles(&m, left), 2);
+        assert_eq!(count_handles(&m, right), 1);
+
+        // `3` paired with `3` must also stay separate and unhoisted.
+        let (mut m, entry, left, right, idxs) = make(true, true, true, true);
+        m.place_descriptors(DescMode::Full);
+        assert!(!has_inst(&m, entry, idxs[0].1) && !has_inst(&m, entry, idxs[1].1));
+        assert!(has_inst(&m, left, idxs[0].1));
+        assert!(has_inst(&m, right, idxs[1].1));
+        assert_eq!(count_handles(&m, entry), 0);
+        assert_eq!(count_handles(&m, left), 2);
+        assert_eq!(count_handles(&m, right), 2);
     }
 }
