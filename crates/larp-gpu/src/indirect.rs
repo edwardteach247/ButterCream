@@ -2075,6 +2075,164 @@ pub(crate) struct MdeiDispatchBatch {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for MdeiDispatchBatch {}
 
+const MDEI_INLINE_BARRIER_CAP: usize = 16;
+
+/// Collects unique non-zero buffer raw pointers from `raws` into `stack`
+/// (zero heap allocation for `<= MDEI_INLINE_BARRIER_CAP`), spilling into
+/// `overflow` only when more than `MDEI_INLINE_BARRIER_CAP` distinct buffers exist.
+#[inline]
+fn collect_unique_buffer_raws(
+    raws: impl IntoIterator<Item = usize>,
+    stack: &mut [usize; MDEI_INLINE_BARRIER_CAP],
+    overflow: &mut Vec<usize>,
+) -> usize {
+    let mut n = 0usize;
+    for raw in raws {
+        if raw == 0 {
+            continue;
+        }
+        if overflow.is_empty() {
+            if stack[..n].contains(&raw) {
+                continue;
+            }
+            if n < MDEI_INLINE_BARRIER_CAP {
+                stack[n] = raw;
+                n += 1;
+            } else {
+                overflow.reserve(MDEI_INLINE_BARRIER_CAP * 2);
+                overflow.extend_from_slice(&stack[..n]);
+                overflow.push(raw);
+            }
+        } else if !overflow.contains(&raw) {
+            overflow.push(raw);
+        }
+    }
+    if overflow.is_empty() { n } else { overflow.len() }
+}
+
+/// Emits one `D3D12_BARRIER_TYPE_BUFFER` group across `raws` using stack storage
+/// for `<= MDEI_INLINE_BARRIER_CAP` entries and borrowed `ManuallyDrop` COM
+/// pointers (zero heap allocations and zero `AddRef`/`Release` atomics).
+///
+/// # Safety
+/// `list7` must be open for recording and every entry in `raws` must be a live,
+/// non-null `ID3D12Resource` pointer for the duration of the call.
+unsafe fn emit_borrowed_buffer_barriers(
+    list7: &ID3D12GraphicsCommandList7,
+    raws: &[usize],
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) {
+    use windows::core::Interface;
+
+    if raws.is_empty() {
+        return;
+    }
+    let make = |raw: usize| {
+        // SAFETY: caller guarantees `raw` is a live `ID3D12Resource`; never dropped via `ManuallyDrop`.
+        let borrowed = unsafe { ID3D12Resource::from_raw(raw as *mut std::ffi::c_void) };
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+            pResource: std::mem::ManuallyDrop::new(Some(borrowed)),
+            Offset: 0,
+            Size: u64::MAX,
+        }
+    };
+    if raws.len() <= MDEI_INLINE_BARRIER_CAP {
+        let mut buf = [const { std::mem::MaybeUninit::<D3D12_BUFFER_BARRIER>::uninit() }; MDEI_INLINE_BARRIER_CAP];
+        for (dst, &raw) in buf.iter_mut().zip(raws) {
+            dst.write(make(raw));
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: raws.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: buf.as_ptr().cast::<D3D12_BUFFER_BARRIER>(),
+            },
+        };
+        // SAFETY: `buf[..raws.len()]` is initialized with live borrowed resources.
+        unsafe { list7.Barrier(&[group]) };
+    } else {
+        let buf: Vec<D3D12_BUFFER_BARRIER> = raws.iter().copied().map(make).collect();
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buf.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: buf.as_ptr(),
+            },
+        };
+        // SAFETY: `buf` contains live borrowed resources wrapped in `ManuallyDrop`.
+        unsafe { list7.Barrier(&[group]) };
+    }
+}
+
+/// Records multiple hoisted MDEI gather groups (each from a contiguous read-only
+/// `HostList` in `Host::submit`'s prelude, writing disjoint `MdeiRings::dst_buf`
+/// slices) in ONE fused pass: ONE deduplicated pre-barrier across all unique
+/// `src_buf`s, ONE Work Graph / CS program bind, batches sorted by
+/// `(src_buf, dst_buf, upload_gpu)` to maximize root-descriptor dedup and
+/// `MdeiGatherNode` inline record batching, and ONE deduplicated post-barrier
+/// across all unique `dst_buf`s (eliminating `groups.len() - 1` redundant
+/// pre/post Enhanced Barriers and RS/PSO rebinds with zero mid-pass WFI).
+pub(crate) fn record_mdei_gather_groups(
+    list: &ID3D12GraphicsCommandList,
+    list7: &ID3D12GraphicsCommandList7,
+    list10: Option<&ID3D12GraphicsCommandList10>,
+    is_compute_queue: bool,
+    groups: &[std::sync::Arc<Vec<MdeiDispatchBatch>>],
+) {
+    use windows::core::Interface;
+
+    match groups {
+        [] => return,
+        [single] => {
+            record_mdei_gather_batches(list, list7, list10, is_compute_queue, single);
+            return;
+        }
+        _ => {}
+    }
+    thread_local! {
+        static FLAT: std::cell::RefCell<Vec<MdeiDispatchBatch>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct ClearGuard(Vec<MdeiDispatchBatch>);
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            self.0.clear();
+            if self.0.capacity() > 128 {
+                self.0.shrink_to(32);
+            }
+            let taken = std::mem::take(&mut self.0);
+            let _ = FLAT.try_with(|c| {
+                if let Ok(mut slot) = c.try_borrow_mut() {
+                    *slot = taken;
+                }
+            });
+        }
+    }
+    let mut flat = FLAT.try_with(|c| std::mem::take(&mut *c.borrow_mut())).unwrap_or_default();
+    let total: usize = groups.iter().map(|g| g.len()).sum();
+    flat.reserve(total);
+    let mut guard = ClearGuard(flat);
+    for g in groups {
+        for b in g.iter() {
+            if b.job_count > 0 {
+                guard.0.push(b.clone());
+            }
+        }
+    }
+    if guard.0.len() > 1 {
+        guard.0.sort_unstable_by_key(|b| {
+            (b.src_buf.as_raw() as usize, b.dst_buf.as_raw() as usize, b.upload_gpu)
+        });
+    }
+    record_mdei_gather_batches(list, list7, list10, is_compute_queue, &guard.0);
+}
+
 /// Records all MDEI gather dispatches in `batches` onto `list` / `list7` with
 /// ONE batched `clamp_before` barrier across all unique `src_buf`s, ONE Work Graph
 /// (`MdeiGatherNode`) or CS RS+PSO bind, and ONE batched `clamp_after`
@@ -2088,7 +2246,7 @@ pub(crate) fn record_mdei_gather_batches(
 ) {
     use windows::core::Interface;
 
-    if batches.is_empty() {
+    if !batches.iter().any(|b| b.job_count > 0) {
         return;
     }
     let wg_ready = crate::host::workgraphs::ready() && list10.is_some();
@@ -2098,54 +2256,28 @@ pub(crate) fn record_mdei_gather_batches(
     }
 
     // 1. Batched pre-barrier on all unique source indirect-argument buffers.
-    let mut seen_src: [usize; 16] = [0; 16];
-    let mut seen_src_n = 0usize;
-    let mut pre_barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(batches.len().min(8));
+    let mut src_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
+    let mut src_overflow = Vec::new();
+    let src_n = collect_unique_buffer_raws(
+        batches.iter().filter(|b| b.job_count > 0).map(|b| b.src_buf.as_raw() as usize),
+        &mut src_stack,
+        &mut src_overflow,
+    );
+    let src_raws = if src_overflow.is_empty() { &src_stack[..src_n] } else { &src_overflow };
     let sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING
         | D3D12_BARRIER_SYNC_COPY
         | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
     let access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST;
-    for b in batches {
-        let raw = b.src_buf.as_raw() as usize;
-        let dup = if seen_src_n <= seen_src.len() {
-            seen_src[..seen_src_n].contains(&raw)
-        } else {
-            pre_barriers.iter().any(|x| {
-                x.pResource
-                    .as_ref()
-                    .is_some_and(|r| r.as_raw() as usize == raw)
-            })
-        };
-        if !dup {
-            if seen_src_n < seen_src.len() {
-                seen_src[seen_src_n] = raw;
-            }
-            seen_src_n += 1;
-            pre_barriers.push(D3D12_BUFFER_BARRIER {
-                SyncBefore: sync_before,
-                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                AccessBefore: access_before,
-                AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-                pResource: std::mem::ManuallyDrop::new(Some(b.src_buf.clone())),
-                Offset: 0,
-                Size: u64::MAX,
-            });
-        }
-    }
-    if !pre_barriers.is_empty() {
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: pre_barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pBufferBarriers: pre_barriers.as_ptr(),
-            },
-        };
-        // SAFETY: open command list; all `pResource` refs live inside `batches` and `pre_barriers`.
-        unsafe { list7.Barrier(&[group]) };
-        for b in &mut pre_barriers {
-            // SAFETY: drops the cloned COM reference inside ManuallyDrop.
-            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
-        }
+    // SAFETY: open command list; every `src_buf` stays alive inside `batches`.
+    unsafe {
+        emit_borrowed_buffer_barriers(
+            list7,
+            src_raws,
+            sync_before,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        );
     }
 
     // 2. Dispatch all batches via D3D12 Work Graphs 1.0 (`MdeiGatherNode`) when
@@ -2160,6 +2292,7 @@ pub(crate) fn record_mdei_gather_batches(
             list.SetComputeRootSignature(&g.root);
             list.SetPipelineState(&g.pso);
             let mut last_src_gpu = u64::MAX;
+            let mut last_upload_gpu = u64::MAX;
             let mut last_dst_gpu = u64::MAX;
             for b in batches {
                 if b.job_count == 0 {
@@ -2173,7 +2306,10 @@ pub(crate) fn record_mdei_gather_batches(
                     list.SetComputeRootShaderResourceView(1, src_gpu);
                     last_src_gpu = src_gpu;
                 }
-                list.SetComputeRootShaderResourceView(2, b.upload_gpu);
+                if b.upload_gpu != last_upload_gpu {
+                    list.SetComputeRootShaderResourceView(2, b.upload_gpu);
+                    last_upload_gpu = b.upload_gpu;
+                }
                 if dst_gpu != last_dst_gpu {
                     list.SetComputeRootUnorderedAccessView(3, dst_gpu);
                     last_dst_gpu = dst_gpu;
@@ -2185,50 +2321,24 @@ pub(crate) fn record_mdei_gather_batches(
 
     // 3. Batched post-barrier (`COMPUTE_SHADING UAV -> EXECUTE_INDIRECT INDIRECT_ARGUMENT`)
     //    across all unique destination scratch buffers.
-    let mut seen_dst: [usize; 16] = [0; 16];
-    let mut seen_dst_n = 0usize;
-    let mut post_barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(batches.len().min(8));
-    for b in batches {
-        let raw = b.dst_buf.as_raw() as usize;
-        let dup = if seen_dst_n <= seen_dst.len() {
-            seen_dst[..seen_dst_n].contains(&raw)
-        } else {
-            post_barriers.iter().any(|x| {
-                x.pResource
-                    .as_ref()
-                    .is_some_and(|r| r.as_raw() as usize == raw)
-            })
-        };
-        if !dup {
-            if seen_dst_n < seen_dst.len() {
-                seen_dst[seen_dst_n] = raw;
-            }
-            seen_dst_n += 1;
-            post_barriers.push(D3D12_BUFFER_BARRIER {
-                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-                pResource: std::mem::ManuallyDrop::new(Some(b.dst_buf.clone())),
-                Offset: 0,
-                Size: u64::MAX,
-            });
-        }
-    }
-    if !post_barriers.is_empty() {
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: post_barriers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pBufferBarriers: post_barriers.as_ptr(),
-            },
-        };
-        // SAFETY: open command list; all `pResource` refs live inside `batches` and `post_barriers`.
-        unsafe { list7.Barrier(&[group]) };
-        for b in &mut post_barriers {
-            // SAFETY: drops the cloned COM reference inside ManuallyDrop.
-            unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
-        }
+    let mut dst_stack = [0usize; MDEI_INLINE_BARRIER_CAP];
+    let mut dst_overflow = Vec::new();
+    let dst_n = collect_unique_buffer_raws(
+        batches.iter().filter(|b| b.job_count > 0).map(|b| b.dst_buf.as_raw() as usize),
+        &mut dst_stack,
+        &mut dst_overflow,
+    );
+    let dst_raws = if dst_overflow.is_empty() { &dst_stack[..dst_n] } else { &dst_overflow };
+    // SAFETY: open command list; every `dst_buf` stays alive inside `batches`.
+    unsafe {
+        emit_borrowed_buffer_barriers(
+            list7,
+            dst_raws,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        );
     }
 }
 
@@ -2660,5 +2770,30 @@ mod tests {
         assert!(workgraph_clamp_eligible(32));
         assert!(!workgraph_clamp_eligible(8));
         assert!(!workgraph_clamp_eligible(IN_PARTS | 8));
+    }
+
+    #[test]
+    fn collect_unique_buffer_raws_dedups_inline_and_spills_past_cap() {
+        let mut stack = [0usize; MDEI_INLINE_BARRIER_CAP];
+        let mut overflow = Vec::new();
+        let n = collect_unique_buffer_raws([0, 0x10, 0x20, 0x10, 0, 0x30, 0x20], &mut stack, &mut overflow);
+        assert_eq!(n, 3);
+        assert!(overflow.is_empty());
+        assert_eq!(&stack[..n], &[0x10, 0x20, 0x30]);
+
+        // Exactly at cap stays strictly on stack (zero heap allocation).
+        let mut stack_cap = [0usize; MDEI_INLINE_BARRIER_CAP];
+        let mut overflow_cap = Vec::new();
+        let n_cap = collect_unique_buffer_raws(1..=MDEI_INLINE_BARRIER_CAP, &mut stack_cap, &mut overflow_cap);
+        assert_eq!(n_cap, MDEI_INLINE_BARRIER_CAP);
+        assert!(overflow_cap.is_empty());
+
+        // Past cap spills cleanly without duplicates or losing earlier entries.
+        let mut stack_big = [0usize; MDEI_INLINE_BARRIER_CAP];
+        let mut overflow_big = Vec::new();
+        let input = (1..=20).chain([1, 5, 16, 17, 20, 0, 21]);
+        let n_big = collect_unique_buffer_raws(input, &mut stack_big, &mut overflow_big);
+        assert_eq!(n_big, 21);
+        assert_eq!(overflow_big, (1..=21).collect::<Vec<_>>());
     }
 }
