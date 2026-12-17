@@ -4658,26 +4658,25 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// `(resource, desc)` without constructing `View::Placed` or running `range()`,
 /// and returns `(carried_words, precomputed_stride_and_kind)` so the caller's
 /// host-slot mirror avoids re-parsing the descriptor.
-#[inline]
-pub(crate) fn carry_placed_buffer_srv(
-    words24: &[u32; 24],
-    address: u64,
+#[inline(always)]
+fn carry_placed_buffer_srv_classify(
     i: u32,
     generation: u32,
-) -> ([u32; 5], Option<u32>) {
+    fed: impl FnOnce() -> Result<(u64, u32, u32), super::host::NotFed>,
+) -> Result<([u32; 5], Option<u32>), (u32, Way)> {
     let kind = generation >> KIND_SHIFT;
     let guard = if kind == PLACED {
         super::bound::Guard::On
     } else if kind == 0 {
         let g = super::bound::guard();
         if g == super::bound::Guard::Off {
-            return ([0; 5], None);
+            return Ok(([0; 5], None));
         }
         g
     } else {
-        return ([0; 5], None);
+        return Ok(([0; 5], None));
     };
-    let way = match super::host::fed_bytes_with_stride_words(words24, address) {
+    let way = match fed() {
         Ok((at, len, stride_val)) => {
             if !crate::pieces::holds(at, 1) {
                 if kind == PLACED || guard == super::bound::Guard::On {
@@ -4685,10 +4684,10 @@ pub(crate) fn carry_placed_buffer_srv(
                     if kind == 0 {
                         super::bound::add(super::bound::C::GuardBytes);
                     }
-                    return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val));
+                    return Ok((bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val)));
                 }
                 super::bound::add(super::bound::C::GuardBytesWould);
-                return ([0; 5], Some(stride_val));
+                return Ok(([0; 5], Some(stride_val)));
             }
             // Pieces address inside fed range (rare): handle directly below.
             Way::Outside
@@ -4696,7 +4695,59 @@ pub(crate) fn carry_placed_buffer_srv(
         Err(super::host::NotFed::Typed) => Way::Typed,
         Err(super::host::NotFed::Outside) => Way::Outside,
     };
-    carry_placed_buffer_srv_non_fed(words24, address, i, generation, kind, way)
+    Err((kind, way))
+}
+
+#[inline]
+pub(crate) fn carry_placed_buffer_srv(
+    words24: &[u32; 24],
+    address: u64,
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    match carry_placed_buffer_srv_classify(i, generation, || {
+        super::host::fed_bytes_with_stride_words(words24, address)
+    }) {
+        Ok(res) => res,
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed(words24, address, i, generation, kind, way),
+    }
+}
+
+/// Like [`carry_placed_buffer_srv`], reading descriptor fields directly from
+/// 12 `u64` lanes (`create_placed_srv` fast path) without constructing `[u32; 24]`.
+#[inline(always)]
+pub(super) fn carry_placed_buffer_srv_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    match carry_placed_buffer_srv_classify(i, generation, || {
+        let width = lanes[2];
+        let format = lanes[7] as u32;
+        let first_element = lanes[9];
+        let num_elements = lanes[10] as u32;
+        let stride = (lanes[10] >> 32) as u32;
+        let flags = (lanes[11] as u32) as i32;
+        super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
+    }) {
+        Ok(res) => res,
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed_lanes(lanes, address, i, generation, kind, way),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_srv_non_fed_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+    kind: u32,
+    way: Way,
+) -> ([u32; 5], Option<u32>) {
+    let words24 = super::lanes_to_words24(lanes);
+    carry_placed_buffer_srv_non_fed(&words24, address, i, generation, kind, way)
 }
 
 #[cold]
