@@ -463,6 +463,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FSR_VERSION",
     "LARP_DSTORAGE_OVERLAPPED",
     "LARP_HOST_RAM_FLOOR_MB",
+    "LARP_VIEWS_TABLE_TRIM",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -959,6 +960,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     }
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
+    }
+    if larp_shader::emit::scene_opt_enabled() {
+        hash.update(b"scene_opt");
+    }
+    if larp_shader::emit::exchange_pair_enabled() {
+        hash.update(b"exchange_pair");
     }
     if let Some(key) = larp_shader::emit::no_live_quads_key() {
         hash.update(b"no_live_quads=");

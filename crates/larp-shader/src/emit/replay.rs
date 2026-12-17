@@ -48,6 +48,8 @@ pub(super) fn host() -> Option<u8> {
         || loop_report()
         || host_intel_windows()
         || host_ultra_gi_reflections()
+        || bitcode::opt::scene_opt_enabled()
+        || lower::exchange_pair_enabled()
     {
         return None;
     }
