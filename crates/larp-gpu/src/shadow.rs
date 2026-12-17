@@ -55,93 +55,49 @@ pub(crate) mod wide_small;
 
 use crate::watch::PAGE;
 
+/// Zero-sized 64-byte alignment marker used to isolate write-hot fields of
+/// [`Shadow`] onto distinct cache lines without wasting an extra trailing line.
+#[repr(C, align(64))]
+struct Align64;
+
 /// A title buffer's host copy.
+///
+/// Laid out as `#[repr(C, align(64))]` so:
+/// - `ArcInner<Shadow>`'s refcounts (`0..16 B`) sit on their own preceding cache
+///   line (never false-shared with `Shadow`'s read-mostly CL0/CL1).
+/// - CL0 (`0..64 B`) and CL1 (`64..128 B`) pack read-mostly hot fields accessed
+///   on every bind, `hold_copy`, `owned_use`, `tracks_inflight`, and view build.
+/// - Write-hot atomic groups (`held_lists`, submission/fence stamps, direct
+///   upload state, usage counters) each occupy a dedicated 64-byte cache line.
+/// - `buffer` stays first so D3D12 placed resources still drop before `slab`,
+///   `_owned_slab`, `card`, and `lines`.
+#[repr(C, align(64))]
 pub(crate) struct Shadow {
+    // --- CL0 (0..64 B): immutable / read-mostly bind & tracking hot fields ---
     pub(crate) buffer: ID3D12Resource,
-    /// `buffer`'s bytes and creation flags, asked of the host once
-    /// ([`Shadow::host_shape`]).
-    host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
-    /// Byte offset of this shadow inside `buffer` (0 for standalone buffers,
-    /// `1536`-byte aligned for sub-allocated small-buffer slabs).
-    base: u64,
-    /// Sub-allocated slab slot capacity in bytes (0 for standalone buffers).
-    slot_len: u64,
-    /// Slab lease returned via `retire_release` when this `Shadow` drops.
-    slab: Option<slab::Lease>,
-    /// Shared 16 MiB owned-copy heap accounting guard (`crate::ownedslab`, #6276).
-    _owned_slab: Option<crate::ownedslab::Placed>,
-    /// Recycled non-virgin slab slot for `owned_copy` that requires a GPU zero-fill
-    /// if no initial title-memory upload overwrites it.
-    needs_zero: bool,
-    /// Backing memory was placed in a recycled card heap (not guaranteed zeroed, `#5119`):
-    /// its first upload must zero the tail `[len .. host_shape().0]` and OOM must fall back
-    /// to a committed zeroed buffer instead of publishing an unfilled copy.
-    unzeroed: bool,
-    /// For an `unzeroed` copy: whether the tail zero-fill has already been queued/written.
-    tail_zeroed: AtomicBool,
-    data: *mut u8,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
-    /// Per page of title memory from `start`'s on: the write-watch asking
-    /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
-    /// Per-4KiB-page 256-bit fingerprints of the last full/partial upload for
-    /// non-direct buffer objects (`LARP_OBJECT_PAGES`, `17-revive` `d64150f` /
-    /// `30-port-gellhorn` `44c001c`, GPL-3.0).
-    sent: Mutex<Option<Vec<[u64; 4]>>>,
-    /// Per 2 MiB chunk (`cold_skip::CHUNK_PAGES`) from `start`: last journal
-    /// mark seen when a walk left every page fresh.
-    verified: Mutex<Vec<u64>>,
-    /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
-    /// skip checks without scanning `copied`.
-    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
-    /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
-    watched: AtomicU8,
-    /// Ranges shaders of a submission not yet copied back may be writing:
-    /// title memory there is older than the copy.
-    pending: Mutex<Pending>,
-    /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
-    /// lock.
-    flights: Mutex<Flights>,
-    /// The copy's bytes before the submission ran, for the ranges its
-    /// shaders write (`pending`), each at its offset in the copy: what the
-    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
-    /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
-    /// When the copy was last asked for (`crate::host::moment`): a window
-    /// outside buffers nothing asked for in a while, and nothing holds, is
-    /// let go ([`let_go_idle`]).
-    used: AtomicU64,
-    /// Last frame stamp (`frame + 1`) when an unwatched copy was refreshed in
-    /// `HostList::heap_pass_refresh` (`Shadow::whole_due`, OceanDrive `740f0a7`).
-    whole_at: AtomicU64,
-    /// The lowest and highest title address asked for in the copy (a
-    /// window is 4 MiB whatever was asked: measured for the memory line).
-    asked: [AtomicU64; 2],
-    /// Asks for the copy that gave no length (root views: they read from
-    /// their address to the copy's end, whatever lies there).
-    unsized_asks: AtomicU64,
-    /// A number no other copy has had. Its address is no name for a copy:
-    /// one let go and another made may share it.
-    id: u64,
-    /// With [`cards`], for a big title buffer: `buffer` is in the card's
-    /// own memory, and this is the rest of the copy.
-    card: Option<Card>,
-    /// The frame a title buffer's copy was last asked for in (for the
-    /// count of small copies asked for per frame, [`SMALL`]).
-    seen: AtomicU64,
-    /// A window of title memory outside buffers, not a title buffer's copy.
-    window: bool,
-    /// For a loose window clamped clear of taken buffers (`#392`): skip any
-    /// later-taken sub-ranges in [`Shadow::copy`] so title-memory mirrors never
-    /// read stale bytes inside a taken buffer.
-    skip_taken: bool,
-    /// `buffer` is in the card's memory and `data` maps it there
-    /// (write-combined, over the bus): the CPU writes it and must not read
-    /// it ([`WINDOW_MAPPED_MOST`]).
-    mapped: bool,
+    /// Byte offset of this shadow inside `buffer` (0 for standalone buffers,
+    /// `1536`-byte aligned for sub-allocated small-buffer slabs).
+    base: u64,
+    /// When [`Shadow::uploaded_copy`] (`bufobj`) is backed by a `GPU_UPLOAD`
+    /// ReBAR heap (standalone or `DIRECT_SLABS`) or AMD APU UMA `CUSTOM
+    /// WRITE_BACK L0`, its persistent CPU mapping at `self.base` so safe
+    /// updates write directly without staging buffer allocation or copy-queue traffic.
+    direct: *mut u8,
+    /// Of such a copy: a buffer object the CPU writes and the GPU only
+    /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
+    /// but its truth is title memory, whose bytes go up to it at its first
+    /// use and at each close of a write lock on it.
+    uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy: the title's graphics heap fed in the card's memory
+    /// (`crate::heapfeed`, [`Shadow::fed_copy`]). Shaped as the copy of
+    /// memory the GPU owns, but its truth is title memory, whose bytes go
+    /// up to it at its making and at each range the title announces
+    /// written; what shaders write stays in it.
+    fed: bool,
     /// The memory is the GPU's
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
@@ -149,44 +105,66 @@ pub(crate) struct Shadow {
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
-    /// For a read-only view spanning allocations (`W9C-6` / `50-larp-nerr 8952554`):
-    /// immutable taken sources in ascending address order.
-    gather: Box<[Arc<Shadow>]>,
     /// Of such a copy: a buffer of pieces (`crate::pieces`), over the
     /// pieces' addresses of its slots, not a title buffer's.
     pieces: bool,
-    /// Of such a copy: the title's graphics heap fed in the card's memory
-    /// (`crate::heapfeed`, [`Shadow::fed_copy`]). Shaped as the copy of
-    /// memory the GPU owns, but its truth is title memory, whose bytes go
-    /// up to it at its making and at each range the title announces
-    /// written; what shaders write stays in it.
-    fed: bool,
+    /// A window of title memory outside buffers, not a title buffer's copy.
+    window: bool,
+    /// Cached `!self.gather.is_empty()` so [`Shadow::gathered`] and
+    /// [`Shadow::tracks_inflight`] stay strictly inside CL0.
+    has_gather: bool,
+    /// `buffer` is in the card's memory and `data` maps it there
+    /// (write-combined, over the bus): the CPU writes it and must not read
+    /// it ([`WINDOW_MAPPED_MOST`]).
+    mapped: bool,
+    /// For a loose window clamped clear of taken buffers (`#392`): skip any
+    /// later-taken sub-ranges in [`Shadow::copy`] so title-memory mirrors never
+    /// read stale bytes inside a taken buffer.
+    skip_taken: bool,
+
+    // --- CL1 (64..128 B): secondary read-mostly metadata & write-once flags ---
+    /// Sub-allocated slab slot capacity in bytes (0 for standalone buffers).
+    slot_len: u64,
+    data: *mut u8,
     /// When [`Shadow::fed_copy`] is backed by a `GPU_UPLOAD` ReBAR heap, its
     /// persistent write-combined CPU mapping for direct `heapfeed::written`
     /// copies (kept separate from `self.data`, which remains null so no
     /// readback/refresh path ever reads WC VRAM).
     fed_direct: *mut u8,
-    /// When [`Shadow::uploaded_copy`] (`bufobj`) is backed by a `GPU_UPLOAD`
-    /// ReBAR heap (standalone or `DIRECT_SLABS`) or AMD APU UMA `CUSTOM
-    /// WRITE_BACK L0`, its persistent CPU mapping at `self.base` so safe
-    /// updates write directly without staging buffer allocation or copy-queue traffic.
-    direct: *mut u8,
+    /// Of a taken buffer's copy: a readback object (`crate::copyback`),
+    /// whose ranges the lists declare written are copied back into title
+    /// memory behind their submission.
+    readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// `buffer`'s bytes and creation flags, asked of the host once
+    /// ([`Shadow::host_shape`]).
+    host_shape: std::sync::OnceLock<(u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)>,
     /// True only when `self.direct` maps an AMD APU UMA `CUSTOM WRITE_BACK L0`
     /// buffer (CPU-cached system RAM safe to read/diff via [`diff_copy_wb`];
     /// always `false` for discrete `GPU_UPLOAD` WC heaps).
     wb_l0: bool,
-    /// Last fresh `watch::writes_fresh` asking number synced for large
-    /// (`>= 256 KiB`) AMD APU UMA `wb_l0` buffer objects (`17-revive` `1e63a6f`).
-    watch_since: AtomicU64,
-    /// Serializes `Upload::First`, `direct_bufobj_upload`, and `OWNED_SENDS`
-    /// enqueue for this `direct` shadow (lock order: `direct_lock` -> `OWNED_SENDS`).
-    direct_lock: Mutex<()>,
+    /// Recycled non-virgin slab slot for `owned_copy` that requires a GPU zero-fill
+    /// if no initial title-memory upload overwrites it.
+    needs_zero: bool,
+    /// Backing memory was placed in a recycled card heap (not guaranteed zeroed, `#5119`):
+    /// its first upload must zero the tail `[len .. host_shape().0]` and OOM must fall back
+    /// to a committed zeroed buffer instead of publishing an unfilled copy.
+    unzeroed: bool,
+    /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
+    watched: AtomicU8,
+    /// For an `unzeroed` copy: whether the tail zero-fill has already been queued/written.
+    tail_zeroed: AtomicBool,
     /// False while `lookup()` is completing `Upload::First` directly into
     /// `self.direct`; concurrent lookups wait on `direct_lock` before returning.
     direct_ready: AtomicBool,
+
+    // --- CL2 (128..192 B): recording/retirement hold counter ---
+    _cl_held: Align64,
     /// Number of `HostList`s currently holding this `direct` shadow in
     /// `Deferred::copies_held` (from recording until GPU retirement & clear).
     held_lists: AtomicU32,
+
+    // --- CL3 (192..256 B): submission & per-queue reader fence stamps (`V4-B4b`) ---
+    _cl_submit: Align64,
     /// Highest submission number that referenced this tracked buffer shadow
     /// (including a submission currently being prepared in `Host::submit`, before
     /// `send_groups`). Covers `direct` shadows plus non-direct `uploaded`/`taken`
@@ -211,6 +189,18 @@ pub(crate) struct Shadow {
     /// Highest `[GRAPHICS, COMPUTE]` host fence values signalled behind tracked
     /// submissions that held this shadow (`Release`-ordered before `last_fence_sub`).
     last_fence: [AtomicU64; 2],
+    /// True once this `direct` shadow has been placed in a descriptor-heap
+    /// `HeapPassSpans::direct_bufobjs` list. Shadows never placed in a heap
+    /// (`VB`/`IB`/`CBV`/root views/direct-bound taken rings) are fully guarded
+    /// by `held_lists` + `last_sub` and do not need the global
+    /// `HEAP_PASS_UNSUBMITTED` gate.
+    in_heap_spans: AtomicBool,
+
+    // --- CL4 (256..320 B): direct upload & copy-queue synchronization ---
+    _cl_direct: Align64,
+    /// Serializes `Upload::First`, `direct_bufobj_upload`, and `OWNED_SENDS`
+    /// enqueue for this `direct` shadow (lock order: `direct_lock` -> `OWNED_SENDS`).
+    direct_lock: Mutex<()>,
     /// Highest submission number that queued a graphics-queue upload (`PreBatch`
     /// for slabs/readbacks) into this `direct` shadow; direct CPU writes must
     /// wait until this submission completes (`last_copy_sub <= submissions().1`).
@@ -221,34 +211,84 @@ pub(crate) struct Shadow {
     /// `<0.2 ms` of copy-queue completion instead of waiting ~20-30 ms for a
     /// graphics submission fence.
     last_copy_fence: AtomicU64,
-    /// True once this `direct` shadow has been placed in a descriptor-heap
-    /// `HeapPassSpans::direct_bufobjs` list. Shadows never placed in a heap
-    /// (`VB`/`IB`/`CBV`/root views/direct-bound taken rings) are fully guarded
-    /// by `held_lists` + `last_sub` and do not need the global
-    /// `HEAP_PASS_UNSUBMITTED` gate.
-    in_heap_spans: AtomicBool,
+    /// Last fresh `watch::writes_fresh` asking number synced for large
+    /// (`>= 256 KiB`) AMD APU UMA `wb_l0` buffer objects (`17-revive` `1e63a6f`).
+    watch_since: AtomicU64,
     /// Number of queued staging/copy-queue uploads currently pending in
     /// `OWNED_SENDS` for this `direct` shadow (prevents newer direct writes from
     /// being overwritten by an older queued copy).
     queued_copies: AtomicU32,
+
+    // --- CL5 (320..384 B): relaxed usage & diagnostics counters ---
+    _cl_counters: Align64,
+    /// When the copy was last asked for (`crate::host::moment`): a window
+    /// outside buffers nothing asked for in a while, and nothing holds, is
+    /// let go ([`let_go_idle`]).
+    used: AtomicU64,
+    /// Last frame stamp (`frame + 1`) when an unwatched copy was refreshed in
+    /// `HostList::heap_pass_refresh` (`Shadow::whole_due`, OceanDrive `740f0a7`).
+    whole_at: AtomicU64,
+    /// The frame a title buffer's copy was last asked for in (for the
+    /// count of small copies asked for per frame, [`SMALL`]).
+    seen: AtomicU64,
+    /// Asks for the copy that gave no length (root views: they read from
+    /// their address to the copy's end, whatever lies there).
+    unsized_asks: AtomicU64,
+    /// The lowest and highest title address asked for in the copy (a
+    /// window is 4 MiB whatever was asked: measured for the memory line).
+    asked: [AtomicU64; 2],
+
+    // --- CL6+ (384..): cold read-only backing guards & drop-ordered resources ---
+    _cl_cold_ro: Align64,
+    /// A number no other copy has had. Its address is no name for a copy:
+    /// one let go and another made may share it.
+    id: u64,
+    /// Opt-in `LARP_PLACE_MOVE` mark (zero-cost when unset).
+    pub(crate) place: crate::cardmem::placeline::Mark,
+    /// For a read-only view spanning allocations (`W9C-6` / `50-larp-nerr 8952554`):
+    /// immutable taken sources in ascending address order.
+    gather: Box<[Arc<Shadow>]>,
+    /// Slab lease returned via `retire_release` when this `Shadow` drops.
+    slab: Option<slab::Lease>,
+    /// Shared 16 MiB owned-copy heap accounting guard (`crate::ownedslab`, #6276).
+    _owned_slab: Option<crate::ownedslab::Placed>,
+    /// With [`cards`], for a big title buffer: `buffer` is in the card's
+    /// own memory, and this is the rest of the copy.
+    card: Option<Card>,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
-    /// Of such a copy: a buffer object the CPU writes and the GPU only
-    /// reads (`crate::bufobj`). Shaped as the copy of memory the GPU owns,
-    /// but its truth is title memory, whose bytes go up to it at its first
-    /// use and at each close of a write lock on it.
-    uploaded: Option<Arc<crate::bufobj::Object>>,
-    /// Of a taken buffer's copy: a readback object (`crate::copyback`),
-    /// whose ranges the lists declare written are copied back into title
-    /// memory behind their submission.
-    readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+
+    // --- Mirror-refresh & tracking mutexes (isolated from cold RO & atomics) ---
+    _cl_mutexes: Align64,
+    /// Per page of title memory from `start`'s on: the write-watch asking
+    /// after which it was last copied (0: never).
+    copied: Mutex<Vec<u64>>,
+    /// Per-4KiB-page 256-bit fingerprints of the last full/partial upload for
+    /// non-direct buffer objects (`LARP_OBJECT_PAGES`, `17-revive` `d64150f` /
+    /// `30-port-gellhorn` `44c001c`, GPL-3.0).
+    sent: Mutex<Option<Vec<[u64; 4]>>>,
+    /// Per 2 MiB chunk (`cold_skip::CHUNK_PAGES`) from `start`: last journal
+    /// mark seen when a walk left every page fresh.
+    verified: Mutex<Vec<u64>>,
+    /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
+    /// skip checks without scanning `copied`.
+    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
+    /// Ranges shaders of a submission not yet copied back may be writing:
+    /// title memory there is older than the copy.
+    pending: Mutex<Pending>,
+    /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
+    /// lock.
+    flights: Mutex<Flights>,
+    /// The copy's bytes before the submission ran, for the ranges its
+    /// shaders write (`pending`), each at its offset in the copy: what the
+    /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
+    /// are set (and read).
+    before: Mutex<Option<Vec<u8>>>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
-    /// Opt-in `LARP_PLACE_MOVE` mark (zero-cost when unset).
-    pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
 /// The host heap a copy's buffer is placed over (at `origin`), and the buffers
@@ -2495,6 +2535,7 @@ fn classify_inflight_read(
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    #[inline(always)]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }
@@ -2506,13 +2547,60 @@ impl Shadow {
         self.gpu.wrapping_sub(self.base)
     }
 
+    /// Prefetches `Shadow`'s read-mostly CL0 (`0..64 B`) into L1D ahead of
+    /// batched lookups or retirement loops.
+    #[inline(always)]
+    pub(crate) fn prefetch_cl0(&self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `self` is a valid live `Shadow` and `prefetcht0` is a non-faulting hint.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                std::ptr::from_ref(self).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+
+    /// Prefetches `Shadow`'s dedicated `held_lists` cache line (CL2) ahead of
+    /// `note_held` / `note_unheld`.
+    #[inline(always)]
+    pub(crate) fn prefetch_held(&self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `self.held_lists` is inside a live `Shadow` and `prefetcht0` is a non-faulting hint.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                std::ptr::from_ref(&self.held_lists).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+
+    /// Prefetches `Shadow`'s CL0 (`tracks_inflight`) and CL3 (`last_sub` /
+    /// `last_fence`) ahead of batched submission stamping.
+    #[inline(always)]
+    pub(crate) fn prefetch_submit(&self) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `self` and `self.last_sub` are inside a live `Shadow`.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(
+                std::ptr::from_ref(self).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+            std::arch::x86_64::_mm_prefetch(
+                std::ptr::from_ref(&self.last_sub).cast::<i8>(),
+                std::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+
     /// The title memory the copy is of: its start and length.
+    #[inline(always)]
     pub(crate) fn span(&self) -> (u64, u64) {
         (self.start, self.len)
     }
 
     /// Whether this `bufobj` shadow has a direct ReBAR `GPU_UPLOAD` CPU mapping.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn has_direct(&self) -> bool {
         !self.direct.is_null()
     }
@@ -2522,13 +2610,14 @@ impl Shadow {
     /// shadows plus non-direct `uploaded`/`taken` shadows (excluding `fed`,
     /// `pieces`, and `gather` views), i.e. the shadows that enter `OWNED_SENDS`.
     /// Immutable after construction.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn tracks_inflight(&self) -> bool {
+        debug_assert_eq!(self.has_gather, !self.gather.is_empty());
         !self.direct.is_null()
             || ((self.uploaded.is_some() || self.taken)
                 && !self.fed
                 && !self.pieces
-                && self.gather.is_empty())
+                && !self.has_gather)
     }
 
     /// Blocks until `lookup()` finishes the initial `Upload::First` direct write
@@ -2543,7 +2632,7 @@ impl Shadow {
     /// Notes that a `HostList` recorded a reference to this `direct` shadow
     /// (`Deferred::copies_held`), blocking in-place direct CPU overwrites until
     /// that list retires and clears.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn note_held(&self) {
         if !self.direct.is_null() {
             self.held_lists.fetch_add(1, Ordering::SeqCst);
@@ -2552,7 +2641,7 @@ impl Shadow {
 
     /// Releases a `HostList`'s recorded hold on this `direct` shadow after GPU
     /// retirement (called from `Deferred::clear` / `Drop`).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn note_unheld(&self) {
         if !self.direct.is_null() {
             let prev = self.held_lists.fetch_sub(1, Ordering::Release);
@@ -2565,7 +2654,7 @@ impl Shadow {
     /// copies while it is being prepared or in flight. Does not advance
     /// [`Shadow::submitted_sub`] until the submission actually enters a host
     /// GPU queue ([`Shadow::note_read_fence`] / [`Shadow::note_unfenced_submitted`]).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn note_submitted(&self, number: u64) {
         if self.tracks_inflight() && self.last_sub.load(Ordering::Relaxed) < number {
             self.last_sub.fetch_max(number, Ordering::Release);
@@ -2720,7 +2809,7 @@ impl Shadow {
     }
 
     /// Whether this shadow is sub-allocated inside a shared small-buffer slab.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn is_slab(&self) -> bool {
         self.slot_len != 0
     }
@@ -2813,6 +2902,7 @@ impl Shadow {
     }
 
     /// Offset of a title address in the host `buffer`.
+    #[inline(always)]
     pub(crate) fn offset(&self, address: u64) -> u64 {
         self.base + (address - self.start)
     }
@@ -2865,9 +2955,10 @@ impl Shadow {
 
     /// Whether this shadow is a mixed GPU/CPU read-only gather view
     /// (`W9C-6` / `50-larp-nerr 8952554`).
-    #[inline]
+    #[inline(always)]
     pub(crate) fn gathered(&self) -> bool {
-        !self.gather.is_empty()
+        debug_assert_eq!(self.has_gather, !self.gather.is_empty());
+        self.has_gather
     }
 
     /// Record at the use, not in a submission prelude: an earlier dispatch
@@ -2985,65 +3076,72 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
             buffer,
-            host_shape: std::sync::OnceLock::new(),
-            base: 0,
-            slot_len: 0,
-            slab: None,
-            _owned_slab: None,
-            needs_zero: false,
-            unzeroed: false,
-            tail_zeroed: AtomicBool::new(false),
-            data,
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
-            sent: Mutex::new(None),
-            verified: Mutex::new(vec![0; chunks]),
-            clean_spans: Mutex::default(),
-            watched: AtomicU8::new(0),
-            pending: Mutex::default(),
-            flights: Mutex::default(),
-            before: Mutex::default(),
-            used: AtomicU64::new(crate::host::moment()),
-            whole_at: AtomicU64::new(0),
-            asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
-            unsized_asks: AtomicU64::new(0),
-            id: {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            },
-            card: None,
-            seen: AtomicU64::new(u64::MAX),
-            window: false,
-            skip_taken: false,
-            mapped: false,
+            base: 0,
+            direct: std::ptr::null_mut(),
+            uploaded: None,
+            fed: false,
             owned: false,
             taken: false,
-            gather: Box::default(),
             pieces: false,
-            fed: false,
+            window: false,
+            has_gather: false,
+            mapped: false,
+            skip_taken: false,
+            slot_len: 0,
+            data,
             fed_direct: std::ptr::null_mut(),
-            direct: std::ptr::null_mut(),
+            readback: None,
+            host_shape: std::sync::OnceLock::new(),
             wb_l0: false,
-            watch_since: AtomicU64::new(0),
-            direct_lock: Mutex::new(()),
+            needs_zero: false,
+            unzeroed: false,
+            watched: AtomicU8::new(0),
+            tail_zeroed: AtomicBool::new(false),
             direct_ready: AtomicBool::new(true),
+            _cl_held: Align64,
             held_lists: AtomicU32::new(0),
+            _cl_submit: Align64,
             last_sub: AtomicU64::new(0),
             submitted_sub: AtomicU64::new(0),
             last_fence_sub: AtomicU64::new(0),
             unfenced_sub: AtomicU64::new(0),
             last_fence: [const { AtomicU64::new(0) }; 2],
+            in_heap_spans: AtomicBool::new(false),
+            _cl_direct: Align64,
+            direct_lock: Mutex::new(()),
             last_copy_sub: AtomicU64::new(0),
             last_copy_fence: AtomicU64::new(0),
-            in_heap_spans: AtomicBool::new(false),
+            watch_since: AtomicU64::new(0),
             queued_copies: AtomicU32::new(0),
-            lines: None,
-            uploaded: None,
-            readback: None,
-            held: Default::default(),
+            _cl_counters: Align64,
+            used: AtomicU64::new(crate::host::moment()),
+            whole_at: AtomicU64::new(0),
+            seen: AtomicU64::new(u64::MAX),
+            unsized_asks: AtomicU64::new(0),
+            asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
+            _cl_cold_ro: Align64,
+            id: {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            },
             place: crate::cardmem::placeline::Mark::new(),
+            gather: Box::default(),
+            slab: None,
+            _owned_slab: None,
+            card: None,
+            lines: None,
+            _cl_mutexes: Align64,
+            copied: Mutex::new(vec![0; pages as usize]),
+            sent: Mutex::new(None),
+            verified: Mutex::new(vec![0; chunks]),
+            clean_spans: Mutex::default(),
+            pending: Mutex::default(),
+            flights: Mutex::default(),
+            before: Mutex::default(),
+            held: Default::default(),
         }
     }
 
@@ -4261,7 +4359,13 @@ impl Shadow {
         #[cfg(not(feature = "diagnostics"))]
         let _ = why;
         let mut bytes = 0;
-        for (a, b) in runs {
+        for (i, &(a, b)) in runs.iter().enumerate() {
+            if let Some(&(na, nb)) = runs.get(i + 1) {
+                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+            }
+            if let Some(&(na, nb)) = runs.get(i + 2) {
+                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+            }
             bytes += self.copy(a, b);
         }
         bytes
@@ -4462,7 +4566,13 @@ impl Shadow {
             crate::askwhy::said(y - x);
         }
         let mut bytes = 0;
-        for (a, b) in plan.runs {
+        for (i, &(a, b)) in plan.runs.iter().enumerate() {
+            if let Some(&(na, nb)) = plan.runs.get(i + 1) {
+                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+            }
+            if let Some(&(na, nb)) = plan.runs.get(i + 2) {
+                crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+            }
             bytes += self.copy(a, b);
         }
         if marks.is_some() {
@@ -4479,6 +4589,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        crate::safecopy::prefetch_read_nta(from as *const u8, to - from);
         // One read of the region map both decides and drives the copy: a
         // buffer taken or let go after it is seen at the next copy, never
         // half in this one (`taken_in` is empty, without allocating, when
@@ -4494,7 +4605,14 @@ impl Shadow {
         }
         if !taken.is_empty() {
             let mut copied = 0;
-            for (lo, hi) in outside(from, to, taken) {
+            let spans = outside(from, to, taken);
+            for (i, &(lo, hi)) in spans.iter().enumerate() {
+                if let Some(&(nlo, nhi)) = spans.get(i + 1) {
+                    crate::safecopy::prefetch_read_nta(nlo as *const u8, nhi.saturating_sub(nlo));
+                }
+                if let Some(&(nlo, nhi)) = spans.get(i + 2) {
+                    crate::safecopy::prefetch_read_nta(nlo as *const u8, nhi.saturating_sub(nlo));
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::regions::read(lo, hi);
                 // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
@@ -4547,7 +4665,13 @@ impl Shadow {
                 }
                 None => vec![(lo, hi)],
             };
-            for (a, b) in plain {
+            for (i, &(a, b)) in plain.iter().enumerate() {
+                if let Some(&(na, nb)) = plain.get(i + 1) {
+                    crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                }
+                if let Some(&(na, nb)) = plain.get(i + 2) {
+                    crate::safecopy::prefetch_read_nta(na as *const u8, nb.saturating_sub(na));
+                }
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
             }
@@ -8096,7 +8220,28 @@ fn changed_pages(
     (runs, bytes, updates)
 }
 
+/// Copies `len` committed host bytes from `src` into write-combined staging
+/// memory `dst` using `safecopy::copy_known` (aligned 64B WC bursts + bounded
+/// `prefetchnta`), falling back to `copy_nonoverlapping` on non-x86_64 or an
+/// unexpected VEH signal.
+#[inline]
+unsafe fn copy_to_wc(src: *const u8, dst: *mut u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if !crate::safecopy::copy_known(src, dst, len) {
+        // SAFETY: caller guarantees `src` and `dst` are valid, non-overlapping,
+        // and span `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        }
+    }
+}
+
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if shadow.len > 0 && shadow.readback.is_none() {
+        crate::safecopy::prefetch_read_nta(shadow.start as *const u8, shadow.len as usize);
+    }
     let by_pages = matches!(why, Upload::Written)
         && shadow.uploaded.is_some()
         && !shadow.has_direct()
@@ -8196,7 +8341,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                     // SAFETY: `piece` holds `total == bytes.len()` bytes of mapped upload memory;
                     // `OwnedFlightGuard` keeps `owned_sends()` from submitting until this copy finishes.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+                        copy_to_wc(bytes.as_ptr(), data, bytes.len());
                     }
                     drop(_flight);
                     for (idx, fp) in updates {
@@ -8355,7 +8500,10 @@ fn fill_owned_upload(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                // SAFETY: `beside` and `into` are distinct slices of identical length `len`.
+                unsafe {
+                    copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
+                }
                 drop(_flight);
                 crate::bufobj::sent(object, why, &beside);
             }
@@ -8365,7 +8513,10 @@ fn fill_owned_upload(
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
+                // SAFETY: `beside` and `into` are distinct slices of identical length `len`.
+                unsafe {
+                    copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
+                }
                 drop(_flight);
                 *sent_slot = Some(beside.chunks(SENT_PAGE).map(fingerprint).collect());
                 crate::bufobj::sent(object, why, &beside);
@@ -8382,7 +8533,10 @@ fn fill_owned_upload(
             if let Some(rb) = &shadow.readback {
                 let mut beside = vec![0u8; len as usize];
                 crate::copyback::readbacks::upload_snapshot(rb, &mut beside);
-                into.copy_from_slice(&beside);
+                // SAFETY: `beside` and `into` are distinct slices of identical length `len`.
+                unsafe {
+                    copy_to_wc(beside.as_ptr(), into.as_mut_ptr(), beside.len());
+                }
                 drop(_flight);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
@@ -10530,6 +10684,7 @@ pub(crate) fn gather_view(start: usize, end: usize) -> Option<Found> {
         drop(map);
         let mut view = Shadow::owned_copy(start as u64, (end - start) as u64, true, false)?;
         view.gather = sources.clone().into_boxed_slice();
+        view.has_gather = !view.gather.is_empty();
         made = Some(Arc::new(view));
     }
 }
@@ -11578,6 +11733,85 @@ mod cold_skip_and_dirty4k_tests {
             classify_inflight_read(true, false, 11, 0, 11, [125, 0], 10, [120, 0]),
             InflightRead::Fences([125, 0])
         );
+    }
+
+    #[test]
+    fn shadow_cache_line_layout() {
+        use std::mem::{align_of, offset_of, size_of};
+        use super::Shadow;
+
+        assert_eq!(align_of::<Shadow>(), 64);
+        assert_eq!(size_of::<Shadow>() % 64, 0);
+        assert!(size_of::<Shadow>() <= 1024, "unexpected Shadow size: {}", size_of::<Shadow>());
+
+        // CL0 (0..64): immutable / read-mostly hot fields, `buffer` first for drop order.
+        assert_eq!(offset_of!(Shadow, buffer), 0);
+        assert!(offset_of!(Shadow, gpu) < 64);
+        assert!(offset_of!(Shadow, start) < 64);
+        assert!(offset_of!(Shadow, len) < 64);
+        assert!(offset_of!(Shadow, base) < 64);
+        assert!(offset_of!(Shadow, direct) < 64);
+        assert!(offset_of!(Shadow, uploaded) < 64);
+        assert!(offset_of!(Shadow, fed) < 64);
+        assert!(offset_of!(Shadow, owned) < 64);
+        assert!(offset_of!(Shadow, taken) < 64);
+        assert!(offset_of!(Shadow, pieces) < 64);
+        assert!(offset_of!(Shadow, window) < 64);
+        assert!(offset_of!(Shadow, has_gather) < 64);
+        assert!(offset_of!(Shadow, mapped) < 64);
+        assert!(offset_of!(Shadow, skip_taken) < 64);
+
+        // CL1 (64..128): secondary read-mostly metadata & write-once flags.
+        assert_eq!(offset_of!(Shadow, slot_len), 64);
+        assert!((64..128).contains(&offset_of!(Shadow, data)));
+        assert!((64..128).contains(&offset_of!(Shadow, fed_direct)));
+        assert!((64..128).contains(&offset_of!(Shadow, readback)));
+        assert!((64..128).contains(&offset_of!(Shadow, host_shape)));
+        assert!((64..128).contains(&offset_of!(Shadow, direct_ready)));
+
+        // CL2 (128..192): hold counter isolated from CL0/CL1 and submit stamps.
+        assert_eq!(offset_of!(Shadow, held_lists), 128);
+
+        // CL3 (192..256): submission & per-queue reader fence stamps (`V4-B4b`).
+        assert_eq!(offset_of!(Shadow, last_sub), 192);
+        assert!((192..256).contains(&offset_of!(Shadow, submitted_sub)));
+        assert!((192..256).contains(&offset_of!(Shadow, last_fence_sub)));
+        assert!((192..256).contains(&offset_of!(Shadow, unfenced_sub)));
+        assert!((192..256).contains(&offset_of!(Shadow, last_fence)));
+        assert!((192..256).contains(&offset_of!(Shadow, in_heap_spans)));
+
+        // CL4 (256..320): direct upload & copy-queue synchronization.
+        assert_eq!(offset_of!(Shadow, direct_lock), 256);
+        assert!((256..320).contains(&offset_of!(Shadow, last_copy_sub)));
+        assert!((256..320).contains(&offset_of!(Shadow, last_copy_fence)));
+        assert!((256..320).contains(&offset_of!(Shadow, watch_since)));
+        assert!((256..320).contains(&offset_of!(Shadow, queued_copies)));
+
+        // CL5 (320..384): relaxed usage counters.
+        assert_eq!(offset_of!(Shadow, used), 320);
+        assert!((320..384).contains(&offset_of!(Shadow, whole_at)));
+        assert!((320..384).contains(&offset_of!(Shadow, seen)));
+        assert!((320..384).contains(&offset_of!(Shadow, unsized_asks)));
+        assert!((320..384).contains(&offset_of!(Shadow, asked)));
+
+        // CL6+ (384..): cold read-only fields (`place` before all mirror mutexes on a separate CL).
+        assert_eq!(offset_of!(Shadow, id), 384);
+        let place_off = offset_of!(Shadow, place);
+        assert!(place_off >= 384);
+        let place_cl = place_off / 64;
+        for mutex_off in [
+            offset_of!(Shadow, copied),
+            offset_of!(Shadow, sent),
+            offset_of!(Shadow, verified),
+            offset_of!(Shadow, clean_spans),
+            offset_of!(Shadow, pending),
+            offset_of!(Shadow, flights),
+            offset_of!(Shadow, before),
+            offset_of!(Shadow, held),
+        ] {
+            assert!(mutex_off > place_off && mutex_off / 64 > place_cl);
+        }
+        assert_eq!(offset_of!(Shadow, copied) % 64, 0);
     }
 
     #[test]
