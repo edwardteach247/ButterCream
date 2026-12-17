@@ -340,6 +340,10 @@ fn dsp_pool() -> &'static DspPool {
             let _ = std::thread::Builder::new()
                 .name(format!("larp-dsp-{i}"))
                 .spawn(move || {
+                    // Enable FTZ+DAZ (0x8040) once at worker spawn (matching `audio.rs` and
+                    // `convolve::FtzDazGuard`) so decaying reverb tails skip both cold `ldmxcsr`
+                    // writes per block and FFT/IFFT/gain-ramp stages avoid subnormal assists.
+                    super::placement::console_float_mode();
                     #[cfg(windows)]
                     {
                         use windows_sys::Win32::System::Threading::{
@@ -964,5 +968,24 @@ mod tests {
         let desc_mod = make_desc(CONVOLUTION, BLOCK_512 as u32, 1, &modified);
         let c = ConvolutionState::from_desc(&desc_mod).expect("distinct parse");
         assert_ne!(a.left.spectrum_ptr(), c.left.spectrum_ptr());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn worker_spawn_console_float_mode_enables_ftz_daz() {
+        if std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep")) {
+            return;
+        }
+        const FTZ_DAZ: u32 = 0x8040;
+        let csr = std::thread::spawn(|| {
+            crate::modules::placement::console_float_mode();
+            let mut v = 0u32;
+            // SAFETY: reads this thread's own MXCSR register.
+            unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags)) };
+            v
+        })
+        .join()
+        .expect("dsp ftz/daz probe thread");
+        assert_eq!(csr & FTZ_DAZ, FTZ_DAZ, "expected FTZ+DAZ (0x8040), got {csr:#x}");
     }
 }
