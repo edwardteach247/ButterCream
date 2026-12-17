@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, PCWSTR};
 
 use super::HostList;
@@ -150,14 +152,21 @@ pub(crate) struct IndirectClampRecord {
     pub count_offset: u32,
     pub max_mesh_1d: u32,
     pub budget_limit: u32,
-    pub _pad: u32,
+    pub max_1d_dispatch_x: u32,
 }
 
 const _: () = {
     assert!(size_of::<IndirectClampRecord>() == 48);
     assert!(std::mem::offset_of!(IndirectClampRecord, dispatch_grid) == 0);
     assert!(std::mem::offset_of!(IndirectClampRecord, kind) == 12);
+    assert!(std::mem::offset_of!(IndirectClampRecord, stride) == 16);
+    assert!(std::mem::offset_of!(IndirectClampRecord, records) == 20);
+    assert!(std::mem::offset_of!(IndirectClampRecord, args_offset) == 24);
+    assert!(std::mem::offset_of!(IndirectClampRecord, has_count) == 28);
+    assert!(std::mem::offset_of!(IndirectClampRecord, count_offset) == 32);
     assert!(std::mem::offset_of!(IndirectClampRecord, max_mesh_1d) == 36);
+    assert!(std::mem::offset_of!(IndirectClampRecord, budget_limit) == 40);
+    assert!(std::mem::offset_of!(IndirectClampRecord, max_1d_dispatch_x) == 44);
 };
 
 /// Input record for `CullMeshBridgeNode` (32 bytes, `SV_DispatchGrid` at offset 0).
@@ -407,26 +416,51 @@ struct EntrypointInfo {
     valid: bool,
 }
 
+struct OwnedEvent(HANDLE);
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: owns the Win32 event created by `CreateEventW`.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Timeout (ms) when waiting for the one-shot Work Graph backing-memory init fence.
+const BACKING_INIT_TIMEOUT_MS: u32 = 5_000;
+
+/// Per-lane Work Graph backing memory with strictly race-free initialization.
+///
+/// `confirmed_initialized` is monotonic (`false -> true`) and is **never**
+/// mutated during command-list recording. It transitions to `true` only via
+/// [`BackingSlot::mark_initialized`] after a GPU fence confirms a
+/// `D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE` submission has completed.
 struct BackingSlot {
-    _resource: Option<ID3D12Resource>,
+    resource: Option<ID3D12Resource>,
     gpu_va: u64,
     size_bytes: u64,
-    initialized: AtomicBool,
+    confirmed_initialized: AtomicBool,
 }
 
 impl BackingSlot {
+    #[cfg(test)]
     fn empty() -> Self {
+        Self::new_unbacked(0)
+    }
+
+    fn new_unbacked(size_bytes: u64) -> Self {
         Self {
-            _resource: None,
+            resource: None,
             gpu_va: 0,
-            size_bytes: 0,
-            initialized: AtomicBool::new(false),
+            size_bytes,
+            confirmed_initialized: AtomicBool::new(size_bytes == 0),
         }
     }
 
     fn allocate(device: &ID3D12Device, size_bytes: u64) -> windows::core::Result<Self> {
         if size_bytes == 0 {
-            return Ok(Self::empty());
+            return Ok(Self::new_unbacked(0));
         }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
@@ -444,11 +478,13 @@ impl BackingSlot {
             ..Default::default()
         };
         let mut res: Option<ID3D12Resource> = None;
+        // Allocate zeroed (`D3D12_HEAP_FLAG_NONE`, never `CREATE_NOT_ZEROED`) and still
+        // execute `D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE` because driver metadata is opaque.
         // SAFETY: valid default-heap UAV buffer descriptor for Work Graph backing memory.
         unsafe {
             device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+                D3D12_HEAP_FLAG_NONE,
                 &desc,
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
@@ -459,19 +495,175 @@ impl BackingSlot {
         // SAFETY: live D3D12 buffer resource.
         let gpu_va = unsafe { resource.GetGPUVirtualAddress() };
         Ok(Self {
-            _resource: Some(resource),
+            resource: Some(resource),
             gpu_va,
             size_bytes,
-            initialized: AtomicBool::new(false),
+            confirmed_initialized: AtomicBool::new(false),
         })
     }
 
-    /// Consumes the first-time `INITIALIZE` bit atomically; subsequent binds on
-    /// the same queue lane omit `D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE`.
+    /// Read-only check returning whether a `SetProgram` on this slot must carry
+    /// `D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE`.
+    ///
+    /// Never clears the bit on read: if multiple command lists are recorded in
+    /// parallel before [`Self::mark_initialized`] runs, *every* recording emits
+    /// `INITIALIZE`, so arbitrary out-of-order GPU execution is strictly safe.
     #[inline]
-    fn take_needs_initialize(&self) -> bool {
-        !self.initialized.swap(true, Ordering::AcqRel)
+    fn needs_initialize(&self) -> bool {
+        self.size_bytes > 0 && !self.confirmed_initialized.load(Ordering::Acquire)
     }
+
+    /// Publishes that a GPU fence has confirmed `D3D12_SET_WORK_GRAPH_FLAG_INITIALIZE`
+    /// completed for this slot so subsequent recordings may pass `FLAG_NONE`.
+    #[inline]
+    fn mark_initialized(&self) {
+        self.confirmed_initialized.store(true, Ordering::Release);
+    }
+
+    /// Emits a resource-scoped UAV barrier on this backing buffer (used before
+    /// `SetProgram(INITIALIZE)` and after the one-shot prime dispatch).
+    unsafe fn emit_uav_barrier(&self, list: &ID3D12GraphicsCommandList) {
+        let Some(ref res) = self.resource else {
+            return;
+        };
+        let mut barrier = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                }),
+            },
+        };
+        // SAFETY: open command list; cloned COM reference stays live across `ResourceBarrier`.
+        unsafe {
+            list.ResourceBarrier(std::slice::from_ref(&barrier));
+            let uav = &mut *barrier.Anonymous.UAV;
+            std::mem::ManuallyDrop::drop(&mut uav.pResource);
+        }
+    }
+}
+
+/// Allocates a tiny 256-byte default-heap buffer in `COMMON` state (optionally
+/// `ALLOW_UNORDERED_ACCESS`) for one-shot backing-memory priming so every global
+/// root descriptor is bound cleanly for D3D12 Debug Layer validation.
+fn alloc_dummy_buffer(device: &ID3D12Device, uav: bool) -> windows::core::Result<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if uav {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        },
+        ..Default::default()
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    // SAFETY: valid 256-byte default-heap buffer descriptor.
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut res,
+        )?;
+    }
+    res.ok_or_else(windows::core::Error::empty)
+}
+
+/// Executes a one-shot `SetProgram(INITIALIZE)` + zero-work `DispatchGraph` on
+/// a temporary queue matching `list_type`, waits for the GPU fence, and marks
+/// `slot` initialized strictly after completion (prior to publishing `READY_FLAG`).
+#[allow(clippy::too_many_arguments)]
+fn prime_backing_slot<T>(
+    device: &ID3D12Device,
+    list_type: D3D12_COMMAND_LIST_TYPE,
+    state_object: &ID3D12StateObject,
+    root_sig: &ID3D12RootSignature,
+    program_id: D3D12_PROGRAM_IDENTIFIER,
+    noop_entrypoint: u32,
+    noop_record: &T,
+    slot: &BackingSlot,
+) -> windows::core::Result<()> {
+    if slot.size_bytes == 0 {
+        slot.mark_initialized();
+        return Ok(());
+    }
+    let dummy_srv = alloc_dummy_buffer(device, false)?;
+    let dummy_uav = alloc_dummy_buffer(device, true)?;
+    // SAFETY: all created D3D12 objects stay alive until the fence completes (or are
+    // intentionally leaked on timeout while still in-flight to prevent GPU UAF).
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: list_type,
+            ..Default::default()
+        })?;
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(list_type)?;
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, list_type, &alloc, None)?;
+        let list10: ID3D12GraphicsCommandList10 = list.cast()?;
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let event = OwnedEvent(CreateEventW(None, false, false, None)?);
+
+        let srv_va = dummy_srv.GetGPUVirtualAddress();
+        let uav_va = dummy_uav.GetGPUVirtualAddress();
+        list.SetComputeRootSignature(root_sig);
+        list.SetComputeRootShaderResourceView(1, srv_va);
+        list.SetComputeRootShaderResourceView(2, srv_va);
+        list.SetComputeRootShaderResourceView(3, srv_va);
+        list.SetComputeRootShaderResourceView(4, srv_va);
+        list.SetComputeRootUnorderedAccessView(5, uav_va);
+        list.SetComputeRootUnorderedAccessView(6, uav_va);
+
+        let set_desc = build_set_program_desc(program_id, slot.gpu_va, slot.size_bytes, true);
+        list10.SetProgram(&set_desc);
+        let dispatch_desc = build_single_node_dispatch(noop_entrypoint, std::slice::from_ref(noop_record));
+        list10.DispatchGraph(&dispatch_desc);
+        slot.emit_uav_barrier(&list);
+        list.Close()?;
+
+        let cmd_list: ID3D12CommandList = list.cast()?;
+        queue.ExecuteCommandLists(&[Some(cmd_list)]);
+        queue.Signal(&fence, 1)?;
+        if fence.GetCompletedValue() < 1 {
+            fence.SetEventOnCompletion(1, event.0)?;
+            let _ = WaitForSingleObject(event.0, BACKING_INIT_TIMEOUT_MS);
+        }
+        let completed = fence.GetCompletedValue();
+        if completed == u64::MAX {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        if completed < 1 {
+            // GPU work may still be in flight after timeout; avoid dropping live objects.
+            if let Some(ref res) = slot.resource {
+                std::mem::forget(res.clone());
+            }
+            std::mem::forget((
+                state_object.clone(),
+                root_sig.clone(),
+                dummy_srv,
+                dummy_uav,
+                list10,
+                list,
+                alloc,
+                queue,
+                fence,
+            ));
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+    }
+    slot.mark_initialized();
+    Ok(())
 }
 
 pub(crate) struct WorkGraphRuntime {
@@ -799,7 +991,7 @@ fn build_runtime(
         let idx = unsafe { wg_props.GetEntrypointIndex(wg_index, ep_id) };
         if idx != u32::MAX {
             let rec_bytes = unsafe { wg_props.GetEntrypointRecordSizeInBytes(wg_index, idx) };
-            let ok = rec_bytes == 0 || rec_bytes == kind.expected_record_bytes();
+            let ok = rec_bytes == kind.expected_record_bytes();
             tracing::debug!(
                 node = kind.export_name(),
                 entrypoint = idx,
@@ -817,6 +1009,36 @@ fn build_runtime(
 
     let backing_gfx = BackingSlot::allocate(device, backing_bytes)?;
     let backing_cmp = BackingSlot::allocate(device, backing_bytes)?;
+    if backing_bytes > 0 {
+        let init_ep = entrypoints[NodeKind::MdeiGather as usize];
+        if !init_ep.valid {
+            return Err(windows::core::Error::from(E_FAIL));
+        }
+        let noop = MdeiGatherRecord {
+            dispatch_grid: [1, 1, 1],
+            ..MdeiGatherRecord::default()
+        };
+        prime_backing_slot(
+            device,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &state_object,
+            &root_sig,
+            program_id,
+            init_ep.index,
+            &noop,
+            &backing_gfx,
+        )?;
+        prime_backing_slot(
+            device,
+            crate::queues::compute_type(),
+            &state_object,
+            &root_sig,
+            program_id,
+            init_ep.index,
+            &noop,
+            &backing_cmp,
+        )?;
+    }
 
     Ok(WorkGraphRuntime {
         _state_object: state_object,
@@ -844,8 +1066,8 @@ impl WorkGraphRuntime {
     }
 
     /// Binds the global root signature and sets the Work Graph executable program
-    /// on `list` / `list10`, automatically attaching `INITIALIZE` on the first
-    /// execution for `lane`.
+    /// on `list` / `list10`. Passes `INITIALIZE` (preceded by a backing-slot UAV
+    /// barrier) only if the slot has not yet been confirmed initialized by a fence.
     unsafe fn bind_program(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -853,13 +1075,12 @@ impl WorkGraphRuntime {
         lane: QueueLane,
     ) {
         let slot = &self.backing[lane as usize];
-        let set_desc = build_set_program_desc(
-            self.program_id,
-            slot.gpu_va,
-            slot.size_bytes,
-            slot.take_needs_initialize(),
-        );
+        let needs_init = slot.needs_initialize();
+        let set_desc = build_set_program_desc(self.program_id, slot.gpu_va, slot.size_bytes, needs_init);
         unsafe {
+            if needs_init {
+                slot.emit_uav_barrier(list);
+            }
             list.SetComputeRootSignature(&self.root_sig);
             list10.SetProgram(&set_desc);
         }
@@ -886,6 +1107,10 @@ pub(crate) fn dispatch_mdei_gather(
     };
     if batches.is_empty() {
         return true;
+    }
+    if batches.iter().any(|b| b.job_count.div_ceil(64) > crate::indirect::PART) {
+        note_fallback(NodeKind::MdeiGather);
+        return false;
     }
     let lane = QueueLane::from_compute(is_compute_queue);
     let mut dispatches = 0u64;
@@ -963,6 +1188,7 @@ pub(crate) fn dispatch_indirect_clamp(
     args_offset: u32,
     has_count: u32,
     count_offset: u32,
+    max_1d_dispatch_x: u32,
     src_gpu: u64,
     count_gpu: u64,
     dst_gpu: u64,
@@ -971,13 +1197,18 @@ pub(crate) fn dispatch_indirect_clamp(
     let Some(rt) = WorkGraphRuntime::get() else {
         return false;
     };
+    let groups_x = records.div_ceil(64).max(1);
+    if groups_x > crate::indirect::PART {
+        note_fallback(NodeKind::IndirectClampSplit);
+        return false;
+    }
     let (Some(list10), Some(ep_idx)) = (list.list10.as_ref(), rt.entrypoint(NodeKind::IndirectClampSplit)) else {
         note_fallback(NodeKind::IndirectClampSplit);
         return false;
     };
     let max_mesh_1d = crate::hostcaps::max_1d_dispatch_mesh_size().max(crate::indirect::PART);
     let rec = IndirectClampRecord {
-        dispatch_grid: [records.div_ceil(64).max(1), 1, 1],
+        dispatch_grid: [groups_x, 1, 1],
         kind,
         stride,
         records,
@@ -986,7 +1217,7 @@ pub(crate) fn dispatch_indirect_clamp(
         count_offset,
         max_mesh_1d,
         budget_limit: 1u32 << 29,
-        _pad: 0,
+        max_1d_dispatch_x: max_1d_dispatch_x.max(crate::indirect::PART),
     };
     let lane = QueueLane::from_compute(list.is_compute_list());
     // SAFETY: open list, immortal `rt`, live caller buffers kept on `list`.
@@ -1023,6 +1254,10 @@ pub(crate) fn dispatch_cull_mesh_bridge(
         note_fallback(NodeKind::CullMeshBridge);
         return false;
     };
+    if (read_gpu_count && src_count_gpu == 0) || dst_args_gpu == 0 {
+        note_fallback(NodeKind::CullMeshBridge);
+        return false;
+    }
     let mut flags = 0u32;
     if read_gpu_count {
         flags |= CULL_FLAG_READ_GPU_COUNT;
@@ -1042,7 +1277,9 @@ pub(crate) fn dispatch_cull_mesh_bridge(
     // SAFETY: open list, immortal `rt`, live caller buffers.
     unsafe {
         rt.bind_program(&list.list, list10, lane);
-        list.list.SetComputeRootShaderResourceView(1, src_count_gpu);
+        if src_count_gpu != 0 {
+            list.list.SetComputeRootShaderResourceView(1, src_count_gpu);
+        }
         list.list.SetComputeRootUnorderedAccessView(5, dst_args_gpu);
         let desc = build_single_node_dispatch(ep_idx, std::slice::from_ref(&rec));
         list10.DispatchGraph(&desc);
@@ -1104,6 +1341,17 @@ pub(crate) fn dispatch_rt_decode_and_positions(
     };
     if decode_batches.is_empty() && pos_batches.is_empty() {
         return true;
+    }
+    if decode_batches.iter().any(|b| b.total_groups > crate::indirect::PART)
+        || pos_batches.iter().any(|b| b.total_groups > crate::indirect::PART)
+    {
+        if !decode_batches.is_empty() {
+            note_fallback(NodeKind::RtDecode);
+        }
+        if !pos_batches.is_empty() {
+            note_fallback(NodeKind::RtPositions);
+        }
+        return false;
     }
 
     let lane = QueueLane::from_compute(list.is_compute_list());
@@ -1238,6 +1486,10 @@ pub(crate) fn dispatch_rt_triangles(list: &HostList, batches: &[RtTrianglesDispa
     };
     if batches.is_empty() {
         return true;
+    }
+    if batches.iter().any(|b| b.total_groups > crate::indirect::PART) {
+        note_fallback(NodeKind::RtTriangles);
+        return false;
     }
     let lane = QueueLane::from_compute(list.is_compute_list());
     // SAFETY: open list, immortal `rt`, live geometry & position-pool buffers kept by `list`.
@@ -1463,11 +1715,28 @@ mod tests {
     }
 
     #[test]
-    fn backing_slot_initializes_once_and_hlsl_declares_all_six_nodes() {
-        let slot = BackingSlot::empty();
-        assert!(slot.take_needs_initialize());
-        assert!(!slot.take_needs_initialize());
-        assert!(!slot.take_needs_initialize());
+    fn backing_slot_is_race_free_under_parallel_recording_and_hlsl_declares_all_nodes() {
+        let empty = BackingSlot::empty();
+        assert!(!empty.needs_initialize());
+
+        let slot = std::sync::Arc::new(BackingSlot::new_unbacked(65_536));
+        // Before `mark_initialized()`, every parallel recording thread must observe `true`.
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let slot = std::sync::Arc::clone(&slot);
+                    s.spawn(move || (0..64).all(|_| slot.needs_initialize()))
+                })
+                .collect();
+            for h in handles {
+                assert!(h.join().unwrap());
+            }
+        });
+        assert!(slot.needs_initialize());
+
+        // Only after fence-confirmed `mark_initialized()` do recordings switch to `FLAG_NONE`.
+        slot.mark_initialized();
+        assert!(!slot.needs_initialize());
 
         for kind in NodeKind::ALL {
             assert!(
