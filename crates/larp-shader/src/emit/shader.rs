@@ -672,39 +672,49 @@ impl Shader {
         self.heap_handle(self.entry, idx, false, false, (11, 0))
     }
 
+    /// DXIL 1.10 (SM 6.10) opcode for `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
+    /// (`DirectXShaderCompiler` `DxilConstants.h` / `utils/hct/hctdb.py`: overload `f`,
+    /// `ro`, returns `$vec9` = `<9 x float>` `[p0.xyz, p1.xyz, p2.xyz]`).
+    #[allow(dead_code)]
+    pub(super) const DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION: u32 = 320;
+
     /// Effective DXIL shader model minor version (`6`..=`10`, `V3-5.3`).
     /// Auto defaults stay clamped `<= 9` (matching bundled `dxil.dll 1.9`) unless
-    /// an SM 6.10 op (`min_sm_minor >= 10`) is emitted on an SM 6.10 host or
-    /// `LARP_TARGET_SM=6.10` is explicitly requested.
+    /// an SM 6.10 op (`min_sm_minor >= 10`) is emitted or `LARP_TARGET_SM=6.10` is
+    /// explicitly requested.
     pub fn effective_sm_minor(&self) -> u32 {
         let target = super::lower::target_shader_model() & 0xF;
-        let sm = target.max(self.min_sm_minor);
-        if self.min_sm_minor >= 10 && super::lower::host_supports_sm610() {
-            10
-        } else {
-            sm.clamp(6, 10)
-        }
+        target.max(self.min_sm_minor).clamp(6, 10)
     }
 
-    /// SM 6.10 `dx.op.rayQuery_CommittedTrianglePositions` (op `260`, `V3-5.3`):
-    /// fetches the 3 world/object-space vertex positions (`[f32; 9]` / 3x float3)
-    /// directly from BLAS geometry without a manual vertex buffer read.
+    fn sm610_posfetch_allowed_for(target_sm: u32, host_sm610: bool) -> bool {
+        host_sm610 || (target_sm & 0xF) >= 10
+    }
+
+    /// Fail-closed gate for SM 6.10 `dx.op.rayQuery_CommittedTriangleObjectPosition.f32`
+    /// (opcode [`Self::DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION`] = `320`,
+    /// `V3-5.3` / `V4-C5`).
+    ///
+    /// Returns `None` without bumping `min_sm_minor` or `flags` (preserving SM 6.6–6.9
+    /// output bit-for-bit) until `emit::bitcode::Module` gains `<9 x float>` vector
+    /// emission (`TypeDef::Vector` + `Op::ExtractElement` for `hctdb.py`'s `$vec9`) and
+    /// `dxil.dll 1.10` / `DXC_6_10` validation is available (current SDK ships `1.9`).
+    /// The prior stub emitted reserved opcode `260` with an invented
+    /// `%dx.types.TrianglePositions` struct; all live `posfetch` paths instead use
+    /// precompiled `cs_6_10` HLSL replacements (`6_10/*.dxil`).
     #[allow(dead_code)]
-    pub(super) fn ray_query_committed_triangle_positions(&mut self, block: usize, rq: V) -> V {
-        self.min_sm_minor = self.min_sm_minor.max(10);
-        self.flags |= flags::RAYTRACING_TIER_1_1;
-        let f32t = self.t.f32;
-        let ret = self
-            .m
-            .named_struct("dx.types.TrianglePositions", vec![f32t; 9]);
-        self.op(
-            block,
-            "rayQuery_CommittedTrianglePositions",
-            Attr::ReadOnly,
-            ret,
-            260,
-            &[rq],
-        )
+    pub(super) fn ray_query_committed_triangle_positions(
+        &mut self,
+        _block: usize,
+        _rq: V,
+    ) -> Option<[V; 9]> {
+        if !Self::sm610_posfetch_allowed_for(
+            super::lower::target_shader_model(),
+            super::lower::host_supports_sm610(),
+        ) {
+            return None;
+        }
+        None
     }
 
     /// A compute shader written for waves of 64 lanes, rewritten for host waves of 32 whose
@@ -2544,6 +2554,33 @@ mod tests {
         if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
             v.validate(&mut container).expect("pre-remat simplified shader failed dxil.dll validation");
         }
+    }
+
+    #[test]
+    fn sm610_posfetch_gate_is_fail_closed_and_preserves_sm66_output() {
+        assert_eq!(Shader::DXOP_RAY_QUERY_COMMITTED_TRIANGLE_OBJECT_POSITION, 320);
+        assert!(!Shader::sm610_posfetch_allowed_for(0x66, false));
+        assert!(!Shader::sm610_posfetch_allowed_for(0x69, false));
+        assert!(Shader::sm610_posfetch_allowed_for(0x6a, false));
+        assert!(Shader::sm610_posfetch_allowed_for(0x66, true));
+        assert!(Shader::sm610_posfetch_allowed_for(0x6a, true));
+
+        let build = |probe: bool| {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let rq = s.m.i32(0);
+            if probe {
+                let before_insts = s.m.inst_count();
+                assert!(s.ray_query_committed_triangle_positions(b, rq).is_none());
+                assert_eq!(s.m.inst_count(), before_insts);
+                assert_eq!(s.min_sm_minor, 6);
+                assert_eq!(s.flags, 0);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+        assert_eq!(build(false), build(true), "fail-closed posfetch probe must not alter SM 6.6 DXIL");
     }
 
     #[test]
