@@ -2798,14 +2798,21 @@ pub(crate) fn make_waiting() {
     if WAITING_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
     }
-    for resource in made {
-        let handles = {
-            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-            let handles = waiting.remove(&resource);
-            WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
-            handles
-        };
-        for handle in handles.into_iter().flatten() {
+    let mut drained = Vec::new();
+    {
+        let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        for resource in made {
+            if waiting.is_empty() {
+                break;
+            }
+            if let Some(handles) = waiting.remove(&resource) {
+                drained.push((resource, handles));
+            }
+        }
+        WAITING_LEN.store(waiting.len(), std::sync::atomic::Ordering::Release);
+    }
+    for (resource, handles) in drained {
+        for handle in handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).

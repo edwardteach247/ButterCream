@@ -9,7 +9,7 @@
 //! and finds the slot changed.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -45,6 +45,14 @@ const fn made_stripe(index: u32) -> usize {
 }
 
 #[repr(align(64))]
+struct CacheAlignedU64(AtomicU64);
+
+const FAST_CLOSED: u64 = 1 << 63;
+const FAST_GEN_SHIFT: u32 = 32;
+const FAST_GEN_MASK: u64 = (1 << 31) - 1;
+const FAST_COUNT_MASK: u64 = (1 << 32) - 1;
+
+#[repr(align(64))]
 struct KeptStripe(Mutex<()>);
 
 /// Only live buffer slots need a shadow (`W9A-6` / `02-larpcity #6873`). Store it
@@ -66,7 +74,17 @@ impl<T> Default for Installed<T> {
 }
 
 impl<T> Installed<T> {
+    #[inline]
     fn refused(&mut self, index: u32, key: u64, wanted: Option<*const T>) -> bool {
+        if self.refused.is_empty() {
+            return false;
+        }
+        self.refused_slow(index, key, wanted)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refused_slow(&mut self, index: u32, key: u64, wanted: Option<*const T>) -> bool {
         let Some((record, backing)) = self.refused.get(&index) else {
             return false;
         };
@@ -80,6 +98,22 @@ impl<T> Installed<T> {
     fn current(&mut self, index: u32, key: u64, wanted: Option<&Arc<T>>) -> bool {
         let wanted = wanted.map(Arc::as_ptr);
         self.refused(index, key, wanted) || self.shown.get(&index).map(Arc::as_ptr) == wanted
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn record_refused_cold(
+    installed: &mut Installed<Shadow>,
+    index: u32,
+    key: u64,
+    copy: Arc<Shadow>,
+    #[cfg(feature = "diagnostics")] pending_rebind: bool,
+) {
+    installed.refused.insert(index, (key, Arc::downgrade(&copy)));
+    #[cfg(feature = "diagnostics")]
+    if pending_rebind {
+        drawstat::add(drawstat::REBIND_REFUSED, 1);
     }
 }
 
@@ -126,9 +160,19 @@ struct Access<T> {
 }
 
 struct BufferUsers<T = Shadow> {
+    /// Lock-free reader tracking when no replacement or swap is active:
+    /// bit 63 = `FAST_CLOSED`, bits 62..32 = fast generation, bits 31..0 = active
+    /// fast reader count. Only a holder of `state` sets/clears `FAST_CLOSED` or
+    /// changes the generation (only when `FAST_CLOSED` and count == 0).
+    fast_readers: CacheAlignedU64,
+    /// Keeps the host heap's shared `KeptSlots` alive alongside every `BufferRead`
+    /// so `HostHeap::hold_buffers` avoids a per-list `Box<Arc<KeptSlots>>` heap
+    /// allocation and `Deferred::held` entry.
+    _kept: Option<Arc<KeptSlots>>,
     state: Mutex<Access<T>>,
     ready: Condvar,
     pending_rebinds: Mutex<BTreeMap<u32, Pending>>,
+    has_pending: AtomicBool,
     swap_gen: AtomicU64,
     live_swaps: AtomicBool,
     #[cfg(test)]
@@ -137,20 +181,7 @@ struct BufferUsers<T = Shadow> {
 
 impl<T> Default for BufferUsers<T> {
     fn default() -> Self {
-        Self {
-            state: Mutex::new(Access {
-                lists: 0,
-                replacing: false,
-                readers: BTreeMap::new(),
-                swaps: BTreeMap::new(),
-            }),
-            ready: Condvar::new(),
-            pending_rebinds: Mutex::default(),
-            swap_gen: AtomicU64::new(0),
-            live_swaps: AtomicBool::new(false),
-            #[cfg(test)]
-            write_state_locks: AtomicU64::new(0),
-        }
+        Self::new(None)
     }
 }
 
@@ -158,6 +189,7 @@ impl<T> Default for BufferUsers<T> {
 pub(crate) struct BufferRead<T = Shadow> {
     users: Arc<BufferUsers<T>>,
     generation: u64,
+    fast: bool,
 }
 
 struct Replacement<'a, T>(&'a BufferUsers<T>);
@@ -168,40 +200,111 @@ enum Selection<'a, T> {
 }
 
 impl<T> BufferUsers<T> {
+    fn new(kept: Option<Arc<KeptSlots>>) -> Self {
+        Self {
+            fast_readers: CacheAlignedU64(AtomicU64::new(0)),
+            _kept: kept,
+            state: Mutex::new(Access {
+                lists: 0,
+                replacing: false,
+                readers: BTreeMap::new(),
+                swaps: BTreeMap::new(),
+            }),
+            ready: Condvar::new(),
+            pending_rebinds: Mutex::default(),
+            has_pending: AtomicBool::new(false),
+            swap_gen: AtomicU64::new(0),
+            live_swaps: AtomicBool::new(false),
+            #[cfg(test)]
+            write_state_locks: AtomicU64::new(0),
+        }
+    }
+
+    #[cfg(test)]
+    fn active_lists(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lists + (self.fast_readers.0.load(Acquire) & FAST_COUNT_MASK) as usize
+    }
+
+    #[inline]
     fn read(self: &Arc<Self>) -> BufferRead<T> {
+        let mut w = self.fast_readers.0.load(Acquire);
+        while (w & FAST_CLOSED) == 0 && (w & FAST_COUNT_MASK) < FAST_COUNT_MASK {
+            match self.fast_readers.0.compare_exchange_weak(w, w + 1, AcqRel, Acquire) {
+                Ok(_) => {
+                    let generation = (w >> FAST_GEN_SHIFT) & FAST_GEN_MASK;
+                    return BufferRead { users: self.clone(), generation, fast: true };
+                }
+                Err(actual) => w = actual,
+            }
+        }
+        self.read_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_slow(self: &Arc<Self>) -> BufferRead<T> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.ready.wait_while(state, |s| s.replacing).unwrap_or_else(|e| e.into_inner());
         let generation = self.swap_gen.load(Relaxed);
         *state.readers.entry(generation).or_default() += 1;
         state.lists += 1;
-        BufferRead { users: self.clone(), generation }
+        BufferRead { users: self.clone(), generation, fast: false }
     }
 
+    #[inline]
     fn select<'a>(&'a self, installed: Option<&Arc<T>>, wanted: Option<Arc<T>>) -> Selection<'a, T> {
         let changed = installed.map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr);
-        if changed && let Some(permit) = self.try_replace(1) {
+        if !changed {
+            // Identical backing: forward the caller's owned `Arc` without an
+            // extra clone + drop pair.
+            return Selection::Keep { shadow: wanted, retry: false };
+        }
+        if let Some(permit) = self.try_replace(1) {
             return Selection::Replace(permit, wanted);
         }
-        Selection::Keep { shadow: installed.cloned(), retry: changed }
+        Selection::Keep { shadow: installed.cloned(), retry: true }
     }
 
+    #[cold]
+    #[inline(never)]
     fn try_replace(&self, own_reads: usize) -> Option<Replacement<'_, T>> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.lists != own_reads || state.replacing {
+        if state.replacing {
+            return None;
+        }
+        let peek = self.fast_readers.0.load(Acquire);
+        if state.lists + (peek & FAST_COUNT_MASK) as usize != own_reads {
+            return None;
+        }
+        let was_closed = (peek & FAST_CLOSED) != 0;
+        let prev = if was_closed { peek } else { self.fast_readers.0.fetch_or(FAST_CLOSED, AcqRel) };
+        if state.lists + (prev & FAST_COUNT_MASK) as usize != own_reads {
+            if !was_closed {
+                self.maybe_reopen_fast(&state, self.fast_readers.0.load(Acquire));
+            }
             return None;
         }
         state.replacing = true;
         Some(Replacement(self))
     }
 
+    #[cold]
+    #[inline(never)]
     fn queue(&self, index: u32, pending: Pending, flag: &AtomicBool) {
         let mut queued = self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner());
         if queued.insert(index, pending).is_some() {
             return;
         }
+        self.has_pending.store(true, Release);
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::REBIND_QUEUED, 1);
-        flag.store(true, Relaxed);
+        flag.store(true, Release);
+    }
+
+    #[inline]
+    fn has_pending_rebinds(&self) -> bool {
+        self.has_pending.load(Acquire)
     }
 
     fn pick(
@@ -223,12 +326,20 @@ impl<T> BufferUsers<T> {
     }
 
     fn pending(&self) -> BTreeMap<u32, Pending> {
-        let pending = std::mem::take(&mut *self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner()));
+        if !self.has_pending.load(Acquire) {
+            return BTreeMap::new();
+        }
+        let pending = {
+            let mut queued = self.pending_rebinds.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_pending.store(false, Release);
+            std::mem::take(&mut *queued)
+        };
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::REBIND_DRAINED, pending.len() as u64);
         pending
     }
 
+    #[inline]
     fn has_swaps(&self) -> bool {
         self.live_swaps.load(Acquire)
     }
@@ -237,6 +348,63 @@ impl<T> BufferUsers<T> {
         self.live_swaps.store(!state.swaps.is_empty(), Release);
     }
 
+    fn prune_swaps(&self, state: &mut Access<T>, fast_word: u64) {
+        if state.swaps.is_empty() {
+            return;
+        }
+        let fast_oldest = if (fast_word & FAST_COUNT_MASK) != 0 {
+            (fast_word >> FAST_GEN_SHIFT) & FAST_GEN_MASK
+        } else {
+            u64::MAX
+        };
+        let oldest = state.readers.keys().next().copied().unwrap_or(u64::MAX).min(fast_oldest);
+        state.swaps.retain(|_, swap| swap.generation > oldest);
+        self.note_swaps(state);
+    }
+
+    fn maybe_reopen_fast(&self, state: &Access<T>, fast_word: u64) {
+        if (fast_word & FAST_CLOSED) == 0 || state.replacing || !state.swaps.is_empty() {
+            return;
+        }
+        let cur_gen = self.swap_gen.load(Relaxed);
+        if cur_gen > FAST_GEN_MASK {
+            return;
+        }
+        if (fast_word & FAST_COUNT_MASK) == 0 {
+            // `FAST_CLOSED` is set and we hold `state`, so no fast reader can
+            // enter and none is active to leave.
+            self.fast_readers.0.store(cur_gen << FAST_GEN_SHIFT, Release);
+        } else if ((fast_word >> FAST_GEN_SHIFT) & FAST_GEN_MASK) == cur_gen {
+            self.fast_readers.0.fetch_and(!FAST_CLOSED, Release);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_fast_drained(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let w = self.fast_readers.0.load(Acquire);
+        self.prune_swaps(&mut state, w);
+        self.maybe_reopen_fast(&state, w);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn drop_slow(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.lists -= 1;
+        if let Some(count) = state.readers.get_mut(&generation) {
+            *count -= 1;
+            if *count == 0 {
+                state.readers.remove(&generation);
+                let w = self.fast_readers.0.load(Acquire);
+                self.prune_swaps(&mut state, w);
+                self.maybe_reopen_fast(&state, w);
+            }
+        }
+    }
+
+    #[inline]
     fn publish(
         &self,
         installed: &mut Installed<T>,
@@ -245,40 +413,72 @@ impl<T> BufferUsers<T> {
         batch: Option<&mut Refreshes<T>>,
         read: Option<(u64, u64)>,
     ) {
-        installed.refused.remove(&index);
+        if !installed.refused.is_empty() {
+            installed.refused.remove(&index);
+        }
         let old = match shown {
             Some(shadow) => installed.shown.insert(index, shadow),
+            None if installed.shown.is_empty() => None,
             None => installed.shown.remove(&index),
         };
         let Some(batch) = batch else {
             if old.is_some() && self.has_swaps() {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                #[cfg(test)]
-                self.write_state_locks.fetch_add(1, Relaxed);
-                state.swaps.remove(&index);
-                self.note_swaps(&state);
+                self.publish_clear_swap_cold(index);
             }
             return;
         };
+        self.publish_swap_cold(installed, index, batch, read);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn publish_clear_swap_cold(&self, index: u32) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let generation = self.swap_gen.fetch_add(1, Relaxed) + 1;
+        #[cfg(test)]
+        self.write_state_locks.fetch_add(1, Relaxed);
+        state.swaps.remove(&index);
+        self.note_swaps(&state);
+        self.maybe_reopen_fast(&state, self.fast_readers.0.load(Acquire));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn publish_swap_cold(
+        &self,
+        installed: &Installed<T>,
+        index: u32,
+        batch: &mut Refreshes<T>,
+        read: Option<(u64, u64)>,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self.fast_readers.0.fetch_or(FAST_CLOSED, AcqRel);
+        let fast_count = (prev & FAST_COUNT_MASK) as usize;
+        let generation = self.swap_gen.fetch_add(1, Release) + 1;
         state.swaps.remove(&index);
         if let (Some(shadow), Some(read)) = (installed.shown.get(&index), read) {
             batch.push((shadow.clone(), read.0, read.1));
-            if state.lists != 0 {
+            if state.lists + fast_count != 0 {
                 state.swaps.insert(index, Swap { generation, shadow: shadow.clone(), read });
             }
         }
         self.note_swaps(&state);
+        self.maybe_reopen_fast(&state, self.fast_readers.0.load(Acquire));
     }
 }
 
 impl<T> BufferRead<T> {
     /// Append the slots swapped after this recording sampled the heap.
+    #[inline]
     pub(crate) fn refreshes(&self, out: &mut Refreshes<T>) {
-        if self.generation == self.users.swap_gen.load(Relaxed) || !self.users.has_swaps() {
+        if self.generation == self.users.swap_gen.load(Acquire) || !self.users.has_swaps() {
             return;
         }
+        self.refreshes_slow(out);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn refreshes_slow(&self, out: &mut Refreshes<T>) {
         let state = self.users.state.lock().unwrap_or_else(|e| e.into_inner());
         for swap in state.swaps.values().filter(|s| s.generation > self.generation) {
             out.push((swap.shadow.clone(), swap.read.0, swap.read.1));
@@ -290,24 +490,24 @@ impl<T> BufferRead<T> {
 
 impl<T> Drop for Replacement<'_, T> {
     fn drop(&mut self) {
-        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).replacing = false;
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.replacing = false;
+        self.0.maybe_reopen_fast(&state, self.0.fast_readers.0.load(Acquire));
         self.0.ready.notify_all();
     }
 }
 
 impl<T> Drop for BufferRead<T> {
+    #[inline]
     fn drop(&mut self) {
-        let mut state = self.users.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.lists -= 1;
-        if let Some(count) = state.readers.get_mut(&self.generation) {
-            *count -= 1;
-            if *count == 0 {
-                state.readers.remove(&self.generation);
-                let oldest = state.readers.keys().next().copied().unwrap_or(u64::MAX);
-                state.swaps.retain(|_, swap| swap.generation > oldest);
-                self.users.note_swaps(&state);
+        if self.fast {
+            let prev = self.users.fast_readers.0.fetch_sub(1, AcqRel);
+            if (prev & FAST_CLOSED) != 0 && (prev & FAST_COUNT_MASK) == 1 {
+                self.users.on_fast_drained();
             }
+            return;
         }
+        self.users.drop_slow(self.generation);
     }
 }
 
@@ -619,14 +819,24 @@ thread_local! {
     static HEAP_PASS_WALK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-#[inline]
+#[inline(always)]
 fn pass_echo_enabled() -> bool {
-    static ECHO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ECHO.get_or_init(|| {
-        std::env::var("LARP_PASS_ECHO").is_ok_and(|v| {
+    use std::sync::atomic::AtomicU8;
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let s = STATE.load(Relaxed);
+    if s != 0 {
+        return s == 2;
+    }
+    #[cold]
+    #[inline(never)]
+    fn init() -> bool {
+        let on = std::env::var("LARP_PASS_ECHO").is_ok_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        })
-    })
+        });
+        STATE.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    init()
 }
 
 /// RAII guard marking a thread as actively walking heap buffer views during
@@ -1529,6 +1739,15 @@ impl HostHeap {
         } else {
             std::sync::Arc::new([])
         };
+        // A view heap: [0, phys_cap) the title's physical slots, `title_null` null,
+        // the single slots, the staged views, null to the end.
+        let (dynamic, dynamic_base) = if sampler {
+            (0, phys_cap)
+        } else {
+            let end = if null == 0 { phys_cap } else { title_end(size) };
+            (SINGLES, end + 1)
+        };
+        let kept_end = if sampler { phys_cap } else { dynamic_base + dynamic };
         let shifts = table("raw view shifts by view heap slot").map(|(buffer, gpu, data)| {
             let s = match &strides {
                 Some((sbuf, _, sdata)) => Shifts::new_fused(
@@ -1540,17 +1759,10 @@ impl HostHeap {
                     phys_cap,
                 ),
                 None => Shifts::new(buffer, data as *mut u32, phys_cap),
-            };
+            }
+            .with_epoch_base(kept_end);
             (gpu, std::sync::Arc::new(s))
         });
-        // A view heap: [0, phys_cap) the title's physical slots, `title_null` null,
-        // the single slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, phys_cap)
-        } else {
-            let end = if null == 0 { phys_cap } else { title_end(size) };
-            (SINGLES, end + 1)
-        };
         let indirection = if !sampler && use_indirection {
             super::indirection::IndirectionTable::new(&host, count, phys_cap, dynamic_base - 1)
         } else {
@@ -1561,7 +1773,6 @@ impl HostHeap {
         } else {
             count
         };
-        let kept_end = if sampler { phys_cap } else { dynamic_base + dynamic };
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { phys_cap } else { dynamic_base + SINGLES + STAGED };
         // Fixed dynamic slots never handed out by `dynamic()`:
@@ -1571,6 +1782,8 @@ impl HostHeap {
         //   +3: `indirection_view` (permanent 4.75 MiB ReBAR `IndirectionTable` raw SRV)
         //   +4: `mesh_report` (when diagnostics + `LARP_MESH_EXACT=report`)
         let fixed = if sampler { 0 } else { 5 };
+        let kept = Arc::new(KeptSlots::new(kept_end as usize));
+        let buffer_users = Arc::new(BufferUsers::new(Some(Arc::clone(&kept))));
         let h = HostHeap {
             heap,
             directory_life: std::sync::Arc::new(()),
@@ -1599,8 +1812,8 @@ impl HostHeap {
             sweep_kind: (0..if super::keptsweep::on() && !sampler { count as usize } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_OTHER))
                 .collect(),
-            kept: Arc::new(KeptSlots::new(kept_end as usize)),
-            buffer_users: Arc::default(),
+            kept,
+            buffer_users,
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -2688,13 +2901,20 @@ impl HostHeap {
             .map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Acquire)))
     }
 
-    /// Monotonic epoch bumped whenever any dynamic/staged slot (`index >= phys_cap`)
+    /// Lock-free CPU shadow of raw-view shifts, for callers that hoist the
+    /// `Option` + `Arc` dereference outside a per-entry loop (load with `Acquire`).
+    #[inline(always)]
+    pub(crate) fn shift_slice(&self) -> &[std::sync::atomic::AtomicU8] {
+        self.shifts.as_ref().map_or(&[], |s| &s.1.held)
+    }
+
+    /// Monotonic epoch bumped whenever any shared staged slot (`index >= epoch_base`)
     /// changes its packed `t252` shift or structure bits (`#6436` / Phase 20B safety).
     #[inline(always)]
     pub(crate) fn table_shift_epoch(&self) -> u64 {
         self.shifts
             .as_ref()
-            .map_or(0, |s| s.1.table_shift_epoch.load(std::sync::atomic::Ordering::Acquire))
+            .map_or(0, |s| s.1.table_shift_epoch.0.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// The table's buffer, for a list to hold.
@@ -3117,16 +3337,29 @@ impl HostHeap {
     /// fed-heap `ID3D12Resource`, eliminating `made_locks` acquisition,
     /// `CreateShaderResourceView(NULL)` (`null_for`), and fed-heap COM
     /// `AddRef`/`Release` churn on the ~26k/frame placed-SRV write path.
-    #[inline]
+    #[inline(always)]
     fn fast_buf_mirror_enabled() -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = !std::env::var("LARP_FAST_BUF_MIRROR").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        use std::sync::atomic::AtomicU8;
+        static STATE: AtomicU8 = AtomicU8::new(0);
+        let s = STATE.load(Relaxed);
+        if s != 0 {
+            return s == 2;
+        }
+        #[cold]
+        #[inline(never)]
+        fn init() -> bool {
+            static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *INIT.get_or_init(|| {
+                let on = !std::env::var("LARP_FAST_BUF_MIRROR").is_ok_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+                });
+                tracing::info!(on, "views: lock-free fed-heap buffer mirror fast path (LARP_FAST_BUF_MIRROR)");
+                on
             });
-            tracing::info!(on, "views: lock-free fed-heap buffer mirror fast path (LARP_FAST_BUF_MIRROR)");
+            STATE.store(if on { 2 } else { 1 }, Relaxed);
             on
-        })
+        }
+        init()
     }
 
     #[inline]
@@ -3187,6 +3420,7 @@ impl HostHeap {
             return s == 2;
         }
         #[cold]
+        #[inline(never)]
         fn init() -> bool {
             static INIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let on = *INIT.get_or_init(|| {
@@ -3755,6 +3989,9 @@ impl HostHeap {
     /// Rebinds slots queued while an earlier list was still reading the heap
     /// (`W9A-6` / `02-larpcity #6873`). Flights must be settled first.
     pub(super) fn rebind_pending(&self, heap: &super::Heap, fresh: &mut Refreshes) {
+        if !self.buffer_users.has_pending_rebinds() {
+            return;
+        }
         // Release `pending_rebinds` before acquiring any making stripe.
         for (index, pending) in self.buffer_users.pending() {
             if let Some(handle) = heap.handle(index) {
@@ -3779,8 +4016,9 @@ impl HostHeap {
         if !list.first_use(Arc::as_ptr(&self.buffer_users) as usize) {
             return None;
         }
+        // `BufferUsers` owns a clone of `self.kept`, so `BufferRead` keeps both
+        // the generation pin and `KeptSlots` alive without a per-list `Box` alloc.
         list.hold_buffers(self.buffer_users.read());
-        list.hold(Box::new(self.kept.clone()));
         Some(BufferPass(self))
     }
 
@@ -3800,6 +4038,24 @@ impl HostHeap {
             None,
         );
         (view, pick)
+    }
+
+    /// Like [`Self::pick_buffer_slot`], without returning the ~128-byte `View`
+    /// across the call boundary for callers that discard it.
+    pub(crate) fn pick_buffer_slot_no_view(&self, index: u32, handle: u64) -> BufferPick {
+        let mut pick = BufferPick::default();
+        let _ = self.make_from_with(
+            index,
+            handle,
+            By::Draw,
+            Again::Pick(&mut pick),
+            false,
+            None,
+            None,
+            false,
+            None,
+        );
+        pick
     }
 
     fn lets_go(&self, index: u32, unchanged: bool, view: Option<&View>, heaps: &[usize]) -> Option<usize> {
@@ -4302,11 +4558,12 @@ impl HostHeap {
                 }
             }
         }
+        let ahead_again = again && !matches!(again_mode, Again::Pick(_));
         if crate::viewhold::before_lock() {
-            self.make_ahead(index, handle, again);
+            self.make_ahead(index, handle, ahead_again);
         }
         let _fetched_ahead = if crate::viewhold::outside_ahead() {
-            self.fetch_ahead(index, handle, by, again)
+            self.fetch_ahead(index, handle, by, ahead_again)
         } else {
             None
         };
@@ -4397,7 +4654,7 @@ impl HostHeap {
         {
             let wanted = watch.find_wanted();
             if !placed_pass && installed.current(index, key, wanted.as_ref()) {
-                return view;
+                return if need_view { view } else { None };
             }
             selected = Some(wanted);
         }
@@ -4405,24 +4662,9 @@ impl HostHeap {
         // A placed create forces a remake even for the same record (`#6873`).
         // Keep the live slot while lists read this heap and hand off to submit drain.
         if force && by == By::Write && prev_made == key && view.is_some() && self.is_buffer_bit(index) {
-            replacement = self.buffer_users.try_replace(0);
-            if (replacement.is_none() || installed.refused.contains_key(&index))
-                && let Some(watch) = view.as_ref().and_then(buffer_watch)
-                && watch.extent.is_some()
-            {
-                let wanted = watch.find_wanted();
-                if installed.refused(index, key, wanted.as_ref().map(Arc::as_ptr)) {
-                    return view;
-                }
-                if replacement.is_none()
-                    && installed.shown.get(&index).map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr)
-                {
-                    self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
-                }
-            }
-            if replacement.is_none() {
-                self.changed.mark(index);
-                return view;
+            match self.write_rebind_check_cold(&mut installed, index, key, view.as_ref().unwrap()) {
+                Some(permit) => replacement = Some(permit),
+                None => return if need_view { view } else { None },
             }
         }
         if let Some(out) = pick.as_deref_mut() {
@@ -4444,7 +4686,7 @@ impl HostHeap {
                     Selection::Keep { shadow, retry } => {
                         out.shadow = shadow;
                         out.retry = retry;
-                        return view;
+                        return if need_view { view } else { None };
                     }
                     Selection::Replace(permit, wanted) => {
                         replacement = Some(permit);
@@ -4479,7 +4721,7 @@ impl HostHeap {
             if let Some(out) = pick {
                 out.held = true;
             }
-            return view;
+            return if need_view { view } else { None };
         }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -4630,7 +4872,7 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Some(view);
+                        return need_view.then_some(view);
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
                 }
@@ -4718,10 +4960,10 @@ impl HostHeap {
             // `title_null()` (stride 0) — skip both physical freelist allocation
             // and `neutral_for()` until `By::Draw` / `heap_pass` materializes it!
             if later && self.indirection.is_some() && self.phys_slot(index).is_none() {
-                return Some(view);
+                return need_view.then_some(view);
             }
             let Some((phys, fresh_phys)) = self.ensure_phys_slot(index) else {
-                return Some(view);
+                return need_view.then_some(view);
             };
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -4788,11 +5030,13 @@ impl HostHeap {
                     &mut failure,
                     !self.sampler,
                 );
-                if let Some((ref found, _)) = local_shadow {
-                    shown = Some(Arc::clone(found));
-                }
                 if let Some(slot) = out_shadow.as_deref_mut() {
+                    if let Some((ref found, _)) = local_shadow {
+                        shown = Some(Arc::clone(found));
+                    }
                     *slot = local_shadow;
+                } else if let Some((found, _)) = local_shadow {
+                    shown = Some(found.shared());
                 }
                 res
             };
@@ -4839,18 +5083,10 @@ impl HostHeap {
             // A null slot shows no copy (`#6873`). Only a deterministic refusal
             // is cached weakly for this record and backing; transient placement
             // failures (`BufferFailure::Retry`) retry on the next pass or drain.
-            let refused = match failure {
-                Some(BufferFailure::Refused) => shown.take(),
-                Some(BufferFailure::Retry) => {
-                    shown = None;
-                    if let Some(out) = pick.as_deref_mut() {
-                        out.retry = true;
-                    } else if let Some(watch) = drain_watch {
-                        self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
-                    }
-                    None
-                }
-                None => None,
+            let refused = if let Some(failure) = failure {
+                self.handle_buffer_failure_cold(failure, &mut shown, pick.as_deref_mut(), drain_watch, index, key)
+            } else {
+                None
             };
             if !skip_keep_none {
                 let mut pinned_resource = false;
@@ -4906,14 +5142,73 @@ impl HostHeap {
             });
             self.buffer_users.publish(&mut installed, index, shown, fresh, read);
             if let Some(copy) = refused {
-                installed.refused.insert(index, (key, Arc::downgrade(&copy)));
-                #[cfg(feature = "diagnostics")]
-                if pending_rebind {
-                    drawstat::add(drawstat::REBIND_REFUSED, 1);
-                }
+                record_refused_cold(
+                    &mut installed,
+                    index,
+                    key,
+                    copy,
+                    #[cfg(feature = "diagnostics")]
+                    pending_rebind,
+                );
             }
         }
-        Some(view)
+        need_view.then_some(view)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_rebind_check_cold(
+        &self,
+        installed: &mut Installed<Shadow>,
+        index: u32,
+        key: u64,
+        view: &View,
+    ) -> Option<Replacement<'_, Shadow>> {
+        let replacement = self.buffer_users.try_replace(0);
+        if (replacement.is_none() || installed.refused.contains_key(&index))
+            && let Some(watch) = buffer_watch(view)
+            && watch.extent.is_some()
+        {
+            let wanted = watch.find_wanted();
+            if installed.refused(index, key, wanted.as_ref().map(Arc::as_ptr)) {
+                return None;
+            }
+            if replacement.is_none()
+                && installed.shown.get(&index).map(Arc::as_ptr) != wanted.as_ref().map(Arc::as_ptr)
+            {
+                self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+            }
+        }
+        if replacement.is_none() {
+            self.changed.mark(index);
+            return None;
+        }
+        replacement
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_buffer_failure_cold(
+        &self,
+        failure: BufferFailure,
+        shown: &mut Option<Arc<Shadow>>,
+        pick: Option<&mut BufferPick>,
+        drain_watch: Option<BufferWatch>,
+        index: u32,
+        key: u64,
+    ) -> Option<Arc<Shadow>> {
+        match failure {
+            BufferFailure::Refused => shown.take(),
+            BufferFailure::Retry => {
+                *shown = None;
+                if let Some(out) = pick {
+                    out.retry = true;
+                } else if let Some(watch) = drain_watch {
+                    self.buffer_users.queue(index, Pending { key, watch }, &HAS_PENDING_REBINDS);
+                }
+                None
+            }
+        }
     }
 
     /// Step 0 of `descriptor::mirror_batch` / `remake_batch` (`17A-2`): briefly
@@ -5634,17 +5929,23 @@ pub(crate) struct Shifts<B = ID3D12Resource> {
     card: *mut u32,
     /// The shift each dword holds (0, 4, 8, 12, or `SHIFT_STRUCTURE`).
     held: Box<[std::sync::atomic::AtomicU8]>,
-    /// Physical title-heap slot count: slots `>= title_count` are dynamic
-    /// (`SINGLES` / `STAGED`) and can appear in `SLOT_TABLES` (`t252`).
+    /// Physical title-heap slot count: slots `>= title_count` are single-writer
+    /// dynamic/staged slots (`SINGLES` / `STAGED`) in `fused_strides`.
     title_count: u32,
-    /// Monotonic epoch incremented with `Release` whenever any slot with
-    /// `index >= title_count` changes its packed `t252` shift/structure bits,
-    /// allowing `draw.rs` to detect and re-pack stale `Built` words (`#6436`).
-    table_shift_epoch: std::sync::atomic::AtomicU64,
+    /// First slot whose shift changes can invalidate another list's cached `t252`
+    /// table (`kept_end == dynamic_base + SINGLES`, i.e., shared `STAGED` slots).
+    /// Per-list private `SINGLES` slots below `epoch_base` are write-once per list
+    /// and never carried across lists, so recycling them must not bump the epoch.
+    epoch_base: u32,
     /// Phase 20B fused `SLOT_META` (`t255`) mirror: keeps `strides` buffer alive alongside
     /// `Shifts` so both `HostHeap::set_shift` and `stage::Heap` updates fuse bits 27..29
     /// (`VIEW_SHIFT_MASK | VIEW_STRUCTURE`) into `t255` atomically.
     fused_strides: Option<(B, *mut u32, std::sync::Arc<[std::sync::atomic::AtomicU32]>)>,
+    /// Monotonic epoch incremented with `Release` whenever any slot with
+    /// `index >= epoch_base` changes its packed `t252` shift/structure bits,
+    /// allowing `draw.rs` to detect and re-pack stale `Built` words (`#6436`).
+    /// Isolated on its own cache line to avoid false sharing with read-mostly fields.
+    table_shift_epoch: CacheAlignedU64,
 }
 // SAFETY: `buffer` (and `fused_strides.0`) own the mappings for as long as `Shifts` lives;
 // a slot's shift dword has one writer at a time and `fused_strides` uses atomic CAS.
@@ -5676,8 +5977,9 @@ impl<B> Shifts<B> {
             card,
             held,
             title_count,
-            table_shift_epoch: std::sync::atomic::AtomicU64::new(1),
+            epoch_base: title_count,
             fused_strides: None,
+            table_shift_epoch: CacheAlignedU64(std::sync::atomic::AtomicU64::new(1)),
         }
     }
 
@@ -5695,9 +5997,15 @@ impl<B> Shifts<B> {
             card,
             held,
             title_count,
-            table_shift_epoch: std::sync::atomic::AtomicU64::new(1),
+            epoch_base: title_count,
             fused_strides: Some((strides_buf, strides_card, strides_held)),
+            table_shift_epoch: CacheAlignedU64(std::sync::atomic::AtomicU64::new(1)),
         }
+    }
+
+    fn with_epoch_base(mut self, epoch_base: u32) -> Self {
+        self.epoch_base = epoch_base.max(self.title_count);
+        self
     }
 }
 
@@ -5765,8 +6073,8 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // Publish `table_shift_epoch` AFTER `held.store(..., Release)` so any reader that
     // loads `table_shift_epoch (Acquire)` before `shift_of (Acquire)` is guaranteed to
     // observe either the new shift or a subsequent epoch mismatch (`#6436`).
-    if index >= shifts.title_count && packed_table_shift_bits(old) != packed_table_shift_bits(shift) {
-        shifts.table_shift_epoch.fetch_add(1, Release);
+    if index >= shifts.epoch_base && packed_table_shift_bits(old) != packed_table_shift_bits(shift) {
+        shifts.table_shift_epoch.0.fetch_add(1, Release);
     }
 }
 
@@ -8358,27 +8666,47 @@ mod tests {
             Arc::clone(&held),
             64,
         );
-        let ep0 = shifts.table_shift_epoch.load(Ordering::Acquire);
+        let ep0 = shifts.table_shift_epoch.0.load(Ordering::Acquire);
         // Title-heap slots (< 64) never enter `t252` and must not bump `table_shift_epoch`.
         write_shift(Some(&shifts), 5, 12);
         write_shift(Some(&shifts), 63, SHIFT_STRUCTURE);
-        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep0);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep0);
 
         // Dynamic/staged slots (>= 64) bump `table_shift_epoch` on packed shift transitions.
         write_shift(Some(&shifts), 64, 0); // unchanged (already 0)
-        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep0);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep0);
         write_shift(Some(&shifts), 64, 4);
-        let ep1 = shifts.table_shift_epoch.load(Ordering::Acquire);
+        let ep1 = shifts.table_shift_epoch.0.load(Ordering::Acquire);
         assert_eq!(ep1, ep0 + 1);
         write_shift(Some(&shifts), 64, 4); // idempotent
-        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep1);
         write_shift(Some(&shifts), 64, 12);
-        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1 + 1);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep1 + 1);
         write_shift(Some(&shifts), 64, SHIFT_STRUCTURE);
-        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1 + 2);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep1 + 2);
         write_shift(Some(&shifts), 64, 0);
-        assert_eq!(shifts.table_shift_epoch.load(Ordering::Acquire), ep1 + 3);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep1 + 3);
         assert_eq!(shifts.held[64].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn table_shift_epoch_ignores_private_singles_below_epoch_base() {
+        use std::sync::atomic::Ordering;
+        use larp_shader::emit::SHIFT_STRUCTURE;
+
+        let mut shift_mem = vec![0u32; 128].into_boxed_slice();
+        let shifts = Shifts::new((), shift_mem.as_mut_ptr(), 64).with_epoch_base(96);
+        let ep0 = shifts.table_shift_epoch.0.load(Ordering::Acquire);
+        // Per-list private `SINGLES` slots [64, 96) still record their shift in `held`,
+        // but must not bump `table_shift_epoch` for unrelated cached lists.
+        write_shift(Some(&shifts), 64, 4);
+        write_shift(Some(&shifts), 95, SHIFT_STRUCTURE);
+        assert_eq!(shifts.held[64].load(Ordering::Acquire), 4);
+        assert_eq!(shifts.held[95].load(Ordering::Acquire), SHIFT_STRUCTURE as u8);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep0);
+        // Shared `STAGED` slots (>= 96) continue bumping `table_shift_epoch`.
+        write_shift(Some(&shifts), 96, 8);
+        assert_eq!(shifts.table_shift_epoch.0.load(Ordering::Acquire), ep0 + 1);
     }
 
     #[test]
@@ -8503,7 +8831,7 @@ mod tests {
             },
             || {
                 assert!(settled.get());
-                assert_eq!(users.state.lock().unwrap().lists, 2);
+                assert_eq!(users.active_lists(), 2);
                 let pending = users.pending();
                 assert_eq!(pending.len(), 1);
                 let mut slot = stripe.0.lock().unwrap();
@@ -8531,6 +8859,59 @@ mod tests {
         assert!(!flag.load(Relaxed));
         drop((l2, l3));
         assert!(users.state.lock().unwrap().swaps.is_empty());
+    }
+
+    #[test]
+    fn buffer_users_fast_path_closes_on_swap_prunes_and_reopens() {
+        let users = Arc::new(BufferUsers::default());
+        let mut installed = Installed::default();
+        let a = Arc::new(10u32);
+        let b = Arc::new(20u32);
+
+        // Uncontended reads/drops stay entirely on the lock-free fast path.
+        let r1 = users.read();
+        let r2 = users.read();
+        assert!(r1.fast && r2.fast);
+        assert_eq!(r1.generation, 0);
+        assert_eq!(users.state.lock().unwrap().lists, 0);
+        assert_eq!(users.active_lists(), 2);
+
+        // Replacing fails while two readers exist without closing the fast path.
+        assert!(users.try_replace(1).is_none());
+        assert_eq!(users.fast_readers.0.load(Acquire) & FAST_CLOSED, 0);
+
+        // Unchanged select forwards `wanted` without cloning `installed`.
+        match users.select(Some(&a), Some(a.clone())) {
+            Selection::Keep { shadow: Some(s), retry: false } => assert!(Arc::ptr_eq(&s, &a)),
+            _ => panic!("unchanged backing must keep"),
+        }
+
+        // Publishing a swap closes the fast path, keeping `r1`/`r2` on gen 0.
+        let mut batch = Vec::new();
+        users.publish(&mut installed, 3, Some(b.clone()), Some(&mut batch), Some((0x2000, 16)));
+        assert_ne!(users.fast_readers.0.load(Acquire) & FAST_CLOSED, 0);
+        assert!(users.has_swaps());
+
+        // New readers while closed take the slow path at gen 1.
+        let r3 = users.read();
+        assert!(!r3.fast);
+        assert_eq!(r3.generation, 1);
+
+        // Dropping gen-0 fast readers prunes the swap and reopens fast reads at gen 1.
+        drop(r1);
+        assert!(users.has_swaps());
+        drop(r2);
+        assert!(!users.has_swaps());
+        let w = users.fast_readers.0.load(Acquire);
+        assert_eq!(w & FAST_CLOSED, 0);
+        assert_eq!((w >> FAST_GEN_SHIFT) & FAST_GEN_MASK, 1);
+
+        let r4 = users.read();
+        assert!(r4.fast);
+        assert_eq!(r4.generation, 1);
+        drop(r3);
+        drop(r4);
+        assert_eq!(users.active_lists(), 0);
     }
 
     #[test]
