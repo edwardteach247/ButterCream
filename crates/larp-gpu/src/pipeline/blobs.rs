@@ -802,22 +802,43 @@ impl LibShardVault {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return;
         }
-        let id = self.next_id.fetch_add(1, Relaxed);
         let pid = std::process::id();
-        let lib_path = self.dir.join(format!("shard-{id:04}.lib"));
-        let idx_path = self.dir.join(format!("shard-{id:04}.idx"));
-        let lib_tmp = self.dir.join(format!("shard-{id:04}.lib.{pid}.tmp"));
-        let idx_tmp = self.dir.join(format!("shard-{id:04}.idx.{pid}.tmp"));
-
         let idx_bytes = Self::write_idx_bytes(&keys);
-        let wrote = std::fs::write(&lib_tmp, &buf)
-            .and_then(|()| std::fs::write(&idx_tmp, &idx_bytes))
-            .and_then(|()| std::fs::rename(&lib_tmp, &lib_path))
+        // Atomically claim a unique `shard-{id:04}.lib` via `CREATE_NEW` so concurrent
+        // multiprocess `precompile` workers never overwrite each other's shards.
+        // Readers require `shard-{id:04}.idx` to exist (`open()` line 456), so publishing
+        // `.idx` via atomic rename last keeps partially written shards invisible.
+        let mut claimed = None;
+        for _ in 0..65_536u32 {
+            let id = self.next_id.fetch_add(1, Relaxed);
+            let lib_path = self.dir.join(format!("shard-{id:04}.lib"));
+            let idx_path = self.dir.join(format!("shard-{id:04}.idx"));
+            if idx_path.exists() {
+                continue;
+            }
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lib_path) {
+                Ok(file) => {
+                    claimed = Some((id, file, lib_path, idx_path));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return,
+            }
+        }
+        let Some((id, mut lib_file, lib_path, idx_path)) = claimed else {
+            return;
+        };
+        let idx_tmp = self.dir.join(format!("shard-{id:04}.idx.{pid}.tmp"));
+        let wrote = std::io::Write::write_all(&mut lib_file, &buf)
+            .and_then(|()| {
+                drop(lib_file);
+                std::fs::write(&idx_tmp, &idx_bytes)
+            })
             .and_then(|()| std::fs::rename(&idx_tmp, &idx_path));
         drop(buf);
         if wrote.is_err() {
-            let _ = std::fs::remove_file(&lib_tmp);
             let _ = std::fs::remove_file(&idx_tmp);
+            let _ = std::fs::remove_file(&lib_path);
             return;
         }
         self.lib_sealed.fetch_add(1, Relaxed);
