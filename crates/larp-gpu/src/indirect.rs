@@ -1237,6 +1237,7 @@ fn record_clamp_at(
             args_offset,
             has_count | how,
             count_offset,
+            crate::hostcaps::max_1d_dispatch_size().max(PART),
             src_gpu,
             count_gpu,
             dst_gpu,
