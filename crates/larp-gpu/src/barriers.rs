@@ -105,8 +105,8 @@ mod s3_fastclear_test;
 
 pub(crate) use loom::ListState as LoomState;
 pub(crate) use loom::{
-    dispatch as loom_dispatch, layer as loom_layer, opened as loom_opened, second as loom_second,
-    work as loom_work,
+    dispatch as loom_dispatch, dispatch_raytracing as loom_dispatch_raytracing, layer as loom_layer,
+    opened as loom_opened, second as loom_second, work as loom_work,
 };
 pub(crate) use rtpar::{
     Prep as RtPrep, defer as rt_defer, on as rt_parallel, prepare as rt_prepare,
@@ -194,6 +194,10 @@ pub(crate) const STAGE_ALL: u8 = STAGE_COMPUTE | STAGE_GFX_READ | STAGE_GFX_UAV 
 const DRAINED_GFX_READ_TO_CS: u8 = 1 << 4;
 const DRAINED_GFX_UAV_TO_CS: u8 = 1 << 5;
 const DRAINED_CLEAR_TO_CS: u8 = 1 << 6;
+/// `V4-D4`: set only when DXR 1.2 SER `DispatchRays` executes on a list so
+/// `SyncBefore` narrowing/widening retains `SYNC_RAYTRACING` alongside
+/// `SYNC_COMPUTE_SHADING` (never set on regular compute lists; reset with `STAGE_ALL`).
+const STAGE_RAYTRACING: u8 = 1 << 7;
 
 /// Packed relaxed cache of hot barrier env switches (bit 15 = initialized).
 static BARRIER_FLAGS: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
@@ -333,6 +337,59 @@ pub(crate) fn stage_state_after_compute(mut st: u8) -> u8 {
     st | STAGE_COMPUTE
 }
 
+/// Stage mask after DXR 1.2 SER `DispatchRays`: sets `STAGE_RAYTRACING` (and
+/// `STAGE_COMPUTE`) while clearing unconsumed `DRAINED_*_TO_CS` bits without
+/// dropping `STAGE_GFX_*` (since `DispatchRays` executes in `SYNC_RAYTRACING`,
+/// not `SYNC_COMPUTE_SHADING`).
+#[inline]
+pub(crate) fn stage_state_after_raytracing(st: u8) -> u8 {
+    (st & !(DRAINED_GFX_READ_TO_CS | DRAINED_GFX_UAV_TO_CS | DRAINED_CLEAR_TO_CS))
+        | STAGE_COMPUTE
+        | STAGE_RAYTRACING
+}
+
+/// Widens a `SyncBefore` mask with `SYNC_RAYTRACING` when `STAGE_RAYTRACING` is
+/// active on the list and the barrier names compute-capable shading stages
+/// (excluding `SYNC_ALL` and `SYNC_SPLIT`, which must never be OR'd).
+#[inline(always)]
+fn widen_sync_for_raytracing(sync: u32, st: u8) -> u32 {
+    if (st & STAGE_RAYTRACING) != 0
+        && (sync & (SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) != 0
+        && (sync & (SYNC_ALL | SYNC_SPLIT)) == 0
+    {
+        sync | SYNC_RAYTRACING
+    } else {
+        sync
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn widen_batch_for_raytracing(
+    globals: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    st: u8,
+) {
+    for g in globals.iter_mut() {
+        g.sync[0] = widen_sync_for_raytracing(g.sync[0], st);
+    }
+    for b in buffers.iter_mut() {
+        b.sync[0] = widen_sync_for_raytracing(b.sync[0], st);
+    }
+    for t in textures.iter_mut() {
+        t.sync[0] = widen_sync_for_raytracing(t.sync[0], st);
+    }
+}
+
+/// Whether global barrier `g` drains all prior `DispatchRays` UAV writes to every stage.
+#[inline]
+pub(super) fn global_drains_raytracing_to_all(g: Global) -> bool {
+    let drains_rt = g.sync[0] & (SYNC_ALL | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING | SYNC_RAYTRACING) != 0;
+    let covers_uav = g.access[0] == ACCESS_COMMON || (g.access[0] & ACCESS_UNORDERED_ACCESS) != 0;
+    drains_rt && covers_uav && (g.sync[1] & SYNC_ALL) != 0
+}
+
 #[inline]
 pub(crate) fn stage_state_after_gfx(mut st: u8, writes_uav: bool) -> u8 {
     st |= STAGE_GFX_READ;
@@ -369,8 +426,13 @@ fn narrow_sync_before_raw(sync_before: u32, access_before: u32, st: u8) -> (u32,
     let mut s = sync_before;
     if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 {
         if s & (SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING) != 0 {
+            let cs_sync = if (st & STAGE_RAYTRACING) != 0 {
+                SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
+            } else {
+                SYNC_COMPUTE_SHADING
+            };
             // Preserve non-shader bits (e.g. `SYNC_COPY` added by `side()` on SRV textures).
-            s = (s & !(SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) | SYNC_COMPUTE_SHADING;
+            s = (s & !(SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) | cs_sync;
         }
         s &= !(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING);
     }
@@ -446,6 +508,9 @@ fn advance_stage_state_on_global(mut st: u8, g: Global) -> u8 {
         }
         if drains_clear && covers_uav {
             st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS);
+        }
+        if global_drains_raytracing_to_all(g) {
+            st &= !STAGE_RAYTRACING;
         }
         return st;
     }
@@ -2571,6 +2636,46 @@ pub(crate) fn compute_uav_sync(list: &crate::host::HostList) {
     );
 }
 
+/// `V4-D4`: Global UAV execution+memory barrier covering both `COMPUTE_SHADING`
+/// and `RAYTRACING` (`DispatchRays`) so prior compute writes are visible to
+/// `DispatchRays` and `DispatchRays` writes are visible to subsequent compute/RT
+/// passes (including SRV reads of UAV-written ray records).
+#[inline]
+pub(crate) const fn raytracing_uav_barrier() -> Global {
+    const CS_RT: u32 = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    Global {
+        sync: [CS_RT, CS_RT],
+        access: [
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE,
+        ],
+    }
+}
+
+/// `V4-D4`: Records [`raytracing_uav_barrier`] into `list`. Used strictly on
+/// the DXR 1.2 SER `DispatchRays` path so regular compute dispatches remain on
+/// narrow [`compute_uav_sync`].
+#[cold]
+#[inline(never)]
+pub(crate) fn raytracing_uav_sync(list: &crate::host::HostList) {
+    let g = raytracing_uav_barrier();
+    list.set_stage_state(advance_stage_state_on_global(list.stage_state(), g));
+    record(&list.list7, &[g], &[], &[]);
+}
+
+/// `V4-D4`: Records that DXR 1.2 SER `DispatchRays` ran on `list`, bumping
+/// `all_stages_gen` (via `note_all_stages`) so per-resource exact tracking does
+/// not elide or drop `SYNC_RAYTRACING`, setting `STAGE_RAYTRACING` in
+/// `stage_state`, and clearing active Loom compute chains.
+#[cold]
+#[inline(never)]
+pub(crate) fn note_raytracing_work(list: &HostList) {
+    let prev = list.stage_state();
+    list.note_all_stages();
+    list.set_stage_state(stage_state_after_raytracing(prev));
+    loom::note_raytracing(list);
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
@@ -3965,7 +4070,7 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
         return;
     }
     list.mark_gpu_clamp_work();
-    let (sync_before, access_before) = if exact_clamp_sync_enabled() {
+    let (mut sync_before, access_before) = if exact_clamp_sync_enabled() {
         (
             SYNC_COMPUTE_SHADING | SYNC_COPY | SYNC_CLEAR_UAV,
             ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST,
@@ -3973,6 +4078,9 @@ pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<
     } else {
         (SYNC_ALL, ACCESS_COMMON)
     };
+    if (list.stage_state() & STAGE_RAYTRACING) != 0 && (sync_before & SYNC_ALL) == 0 {
+        sync_before |= SYNC_RAYTRACING;
+    }
     let src_raw = src.as_raw();
     let mut barriers = [
         Buffer {
@@ -5323,9 +5431,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 if (bflags & BF_NARROW) != 0 {
                     let prev_st = list.stage_state();
                     let mut st = prev_st;
-                    if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 || (st & STAGE_CLEAR_UAV) == 0 {
+                    let has_rt = (st & STAGE_RAYTRACING) != 0;
+                    if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 || (st & STAGE_CLEAR_UAV) == 0 || has_rt {
                         for g in &mut read.kept {
-                            let (ng, _) = narrow_sync_before(*g, st);
+                            let (mut ng, _) = narrow_sync_before(*g, st);
+                            if has_rt {
+                                ng.sync[0] = widen_sync_for_raytracing(ng.sync[0], st);
+                            }
                             *g = ng;
                         }
                     }
@@ -5334,6 +5446,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     }
                     if st != prev_st {
                         list.set_stage_state(st);
+                    }
+                } else {
+                    let prev_st = list.stage_state();
+                    if (prev_st & STAGE_RAYTRACING) != 0 {
+                        widen_batch_for_raytracing(&mut read.kept, &mut [], &mut [], prev_st);
+                        if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
+                            list.set_stage_state(prev_st & !STAGE_RAYTRACING);
+                        }
                     }
                 }
             }
@@ -5480,18 +5600,28 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         {
             let prev_st = list.stage_state();
             let mut st = prev_st;
+            let has_rt = (st & STAGE_RAYTRACING) != 0;
             // `narrow_sync_before_raw` can only narrow when GFX stages or CLEAR_UAV are inactive.
-            if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 || (st & STAGE_CLEAR_UAV) == 0 {
+            if (st & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0 || (st & STAGE_CLEAR_UAV) == 0 || has_rt {
                 for g in &mut read.kept {
-                    let (ng, _) = narrow_sync_before(*g, st);
+                    let (mut ng, _) = narrow_sync_before(*g, st);
+                    if has_rt {
+                        ng.sync[0] = widen_sync_for_raytracing(ng.sync[0], st);
+                    }
                     *g = ng;
                 }
                 for b in &mut read.buffers {
-                    let (nb, _) = narrow_buffer_sync_before(*b, st);
+                    let (mut nb, _) = narrow_buffer_sync_before(*b, st);
+                    if has_rt {
+                        nb.sync[0] = widen_sync_for_raytracing(nb.sync[0], st);
+                    }
                     *b = nb;
                 }
                 for t in &mut read.textures {
-                    let (nt, _) = narrow_texture_sync_before(*t, st);
+                    let (mut nt, _) = narrow_texture_sync_before(*t, st);
+                    if has_rt {
+                        nt.sync[0] = widen_sync_for_raytracing(nt.sync[0], st);
+                    }
                     *t = nt;
                 }
             }
@@ -5500,6 +5630,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             if st != prev_st {
                 list.set_stage_state(st);
+            }
+        } else if !read.kept.is_empty() || !read.buffers.is_empty() || !read.textures.is_empty() {
+            let prev_st = list.stage_state();
+            if (prev_st & STAGE_RAYTRACING) != 0 {
+                widen_batch_for_raytracing(&mut read.kept, &mut read.buffers, &mut read.textures, prev_st);
+                if read.kept.iter().any(|g| global_drains_raytracing_to_all(*g)) {
+                    list.set_stage_state(prev_st & !STAGE_RAYTRACING);
+                }
             }
         }
         if !read.buffer_copies.is_empty() {
@@ -7565,6 +7703,58 @@ mod scoped_copy_tests {
         let (nb2, changed) = narrow_sync_before(b2, st);
         assert!(changed);
         assert_eq!(nb2.sync[0], SYNC_COMPUTE_SHADING);
+    }
+
+    #[test]
+    fn raytracing_uav_barrier_and_stage_tracking_preserve_sync_raytracing() {
+        const CS_RT: u32 = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        let rt_uav = raytracing_uav_barrier();
+        assert_eq!(rt_uav.sync, [CS_RT, CS_RT]);
+        assert_eq!(rt_uav.access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE]);
+        assert!(!global_subsumed_by(
+            rt_uav,
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            }
+        ));
+        assert!(global_subsumed_by(rt_uav, FULL));
+
+        // `STAGE_RAYTRACING` is clear in `STAGE_ALL` (zero impact on regular compute lists).
+        assert_eq!(STAGE_ALL & STAGE_RAYTRACING, 0);
+
+        // `stage_state_after_raytracing` does NOT clear un-transitively-drained `STAGE_GFX_*`.
+        let st_drained = advance_stage_state_on_global(
+            STAGE_ALL,
+            Global { sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
+        );
+        let st_rt_gfx = stage_state_after_raytracing(st_drained);
+        assert_ne!(st_rt_gfx & STAGE_RAYTRACING, 0);
+        assert_ne!(st_rt_gfx & STAGE_GFX_READ, 0);
+        assert_eq!(st_rt_gfx & DRAINED_GFX_READ_TO_CS, 0);
+
+        // Once GFX is inactive, `narrow_sync_before` narrows to `CS | RT` (not bare `CS`).
+        let st_rt_only = stage_state_after_raytracing(STAGE_COMPUTE);
+        let g = Global {
+            sync: [SYNC_ALL_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let (ng, changed) = narrow_sync_before(g, st_rt_only);
+        assert!(changed);
+        assert_eq!(ng.sync[0], CS_RT);
+
+        // `widen_sync_for_raytracing` widens bare `CS` and never ORs into `SYNC_ALL` or `SYNC_SPLIT`.
+        assert_eq!(widen_sync_for_raytracing(SYNC_COMPUTE_SHADING, STAGE_COMPUTE), SYNC_COMPUTE_SHADING);
+        assert_eq!(widen_sync_for_raytracing(SYNC_COMPUTE_SHADING, st_rt_only), CS_RT);
+        assert_eq!(widen_sync_for_raytracing(SYNC_ALL, st_rt_only), SYNC_ALL);
+        assert_eq!(widen_sync_for_raytracing(SYNC_SPLIT, st_rt_only), SYNC_SPLIT);
+        assert_eq!(widen_sync_for_raytracing(SYNC_COPY, st_rt_only), SYNC_COPY);
+
+        // A global barrier draining `RAYTRACING` UAVs to `SYNC_ALL` clears `STAGE_RAYTRACING`.
+        let st_after_cs_rt = advance_stage_state_on_global(st_rt_only, rt_uav);
+        assert_ne!(st_after_cs_rt & STAGE_RAYTRACING, 0, "CS|RT barrier must not clear before ALL");
+        let st_after_all = advance_stage_state_on_global(st_after_cs_rt, FULL);
+        assert_eq!(st_after_all & STAGE_RAYTRACING, 0);
     }
 
     #[test]

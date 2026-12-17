@@ -667,14 +667,45 @@ fn rt_ser_policy_for(override_val: Option<&str>, dxr12_ser: bool, actually_reord
     }
 }
 
-/// V3-6.1: whether DXR 1.2 RayGen SER (`lib_6_9` `ID3D12StateObject` + `DispatchRays`)
-/// is active for eligible RT compute shaders on this host.
+/// Pure `OnceLock`-backed evaluator for [`rt_ser_enabled`]: does NOT latch
+/// before `dxr12_ser` has been initialized by [`set_dxr12_ser`], and reads
+/// `LARP_RT_SER` at most once once hardware capability is known.
+fn rt_ser_cached_with<F: FnOnce() -> Option<String>>(
+    cell: &OnceLock<bool>,
+    dxr12_ser: Option<bool>,
+    actually_reorders: bool,
+    read_env: F,
+) -> bool {
+    if let Some(&cached) = cell.get() {
+        return cached;
+    }
+    let Some(dxr12_ser) = dxr12_ser else {
+        return false;
+    };
+    *cell.get_or_init(|| {
+        if !dxr12_ser || !actually_reorders {
+            return false;
+        }
+        let env = read_env();
+        rt_ser_policy_for(env.as_deref(), dxr12_ser, actually_reorders)
+    })
+}
+
+/// V3-6.1 / V4-D4: whether DXR 1.2 RayGen SER (`lib_6_9` `ID3D12StateObject` + `DispatchRays`)
+/// is active for eligible RT compute shaders on this host. Cached in a `OnceLock` once
+/// [`set_dxr12_ser`] publishes device support so `std::env::var("LARP_RT_SER")` and
+/// ASCII lowercasing never run repeatedly on hot/lookup paths.
 pub(crate) fn rt_ser_enabled() -> bool {
     if NO_HOST.load(Relaxed) {
         return false;
     }
-    let env = std::env::var("LARP_RT_SER").ok();
-    rt_ser_policy_for(env.as_deref(), dxr12_ser_supported(), crate::hostcaps::ser_actually_reorders())
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    rt_ser_cached_with(
+        &ENABLED,
+        DXR12_SER.get().copied(),
+        crate::hostcaps::ser_actually_reorders(),
+        || std::env::var("LARP_RT_SER").ok(),
+    )
 }
 
 /// Per-entry content identity for `(hash, stage)` used by `pipeline::manifest`
@@ -2143,6 +2174,78 @@ pub fn build_dispatch_rays_desc(
     }
 }
 
+/// Byte size of `D3D12_DISPATCH_RAYS_DESC` required by
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS` (`104` bytes on x64, vs the
+/// guest's 12-byte `[ThreadGroupCountX, Y, Z]` `ExecuteIndirect` dispatch args).
+#[allow(dead_code)]
+pub const DISPATCH_RAYS_DESC_BYTES: u32 =
+    std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DISPATCH_RAYS_DESC>() as u32;
+
+/// Reason an indirect compute dispatch (`ExecuteIndirect` with `[gx, gy, gz]`)
+/// declines the DXR 1.2 SER `DispatchRays` path and fails closed to the paired
+/// SM 6.6/6.9 compute PSO (`V4-D4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum IndirectSerSkipReason {
+    /// Pipeline has no compiled [`SerStateObject`].
+    NoSerStateObject,
+    /// A native compute override is already replacing this indirect dispatch.
+    NativeOverride,
+    /// Guest count is split into multiple `USER_GROUP_BASE` parts.
+    SplitInParts,
+    /// Guest `ExecuteIndirect` has `MaxCommandCount != 1`.
+    MultipleRecords,
+    /// Guest `ExecuteIndirect` supplies a GPU-side count buffer.
+    GpuCountBuffer,
+    /// No precompiled GPU-side compute shader is shipped to rewrite 12-byte
+    /// `[ThreadGroupCountX, Y, Z]` args into 104-byte `D3D12_DISPATCH_RAYS_DESC`
+    /// records (`Width = gx * threads_per_group[0]`), and runtime `dxc.exe`
+    /// compilation is forbidden.
+    NoArgConverter,
+}
+
+/// Fail-closed routing decision for indirect SER `DispatchRays` (`V4-D4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum IndirectSerDecision {
+    DispatchRays,
+    FallbackToCompute(IndirectSerSkipReason),
+}
+
+/// Pure fail-closed gate deciding whether a guest indirect `DISPATCH` can run
+/// as `ExecuteIndirect(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS)` or must
+/// fall back cleanly to the paired compute PSO without altering indirect counts.
+#[inline]
+#[allow(dead_code)]
+pub const fn plan_indirect_ser(
+    has_ser: bool,
+    max_commands: u32,
+    has_count_buffer: bool,
+    split_in_parts: bool,
+    native_override: bool,
+    has_gpu_arg_converter: bool,
+) -> IndirectSerDecision {
+    if !has_ser {
+        return IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::NoSerStateObject);
+    }
+    if native_override {
+        return IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::NativeOverride);
+    }
+    if split_in_parts {
+        return IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::SplitInParts);
+    }
+    if max_commands != 1 {
+        return IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::MultipleRecords);
+    }
+    if has_count_buffer {
+        return IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::GpuCountBuffer);
+    }
+    if !has_gpu_arg_converter {
+        return IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::NoArgConverter);
+    }
+    IndirectSerDecision::DispatchRays
+}
+
 /// V4-D1: Returns `D3D12_RAYTRACING_PIPELINE_FLAG_ALLOW_OPACITY_MICROMAPS` (`0x400`)
 /// strictly when OMM capture/linkage is active AND `rt_tier >= D3D12_RAYTRACING_TIER_1_2`
 /// (`12`), else `0` (`D3D12_RAYTRACING_PIPELINE_FLAG_NONE`). Never set `0x400` on
@@ -2315,6 +2418,11 @@ impl SerStateObject {
     /// GPU virtual address of the 64-byte aligned 1-entry RayGen SBT.
     pub fn sbt_gpu_va(&self) -> u64 {
         self.sbt_gpu_va
+    }
+
+    /// Compute threadgroup dimensions `[x, y, z]` mapped into `DispatchRays` `(Width, Height, Depth)`.
+    pub fn threads_per_group(&self) -> [u32; 3] {
+        self.threads_per_group
     }
 
     /// Builds the `D3D12_DISPATCH_RAYS_DESC` for compute group dimensions `(groups_x, groups_y, groups_z)`.
@@ -2910,6 +3018,77 @@ mod tests {
         assert_eq!(ser_pipeline_flags(false, 12), 0);
         assert_eq!(ser_pipeline_flags(true, 12), ALLOW_OMM);
         assert_eq!(ser_pipeline_flags(true, 13), ALLOW_OMM);
+
+        // V4-D4: OnceLock caching does not latch before `set_dxr12_ser` and reads env at most once.
+        let cell: OnceLock<bool> = OnceLock::new();
+        let mut env_reads = 0u32;
+        assert!(!rt_ser_cached_with(&cell, None, true, || {
+            env_reads += 1;
+            Some("1".to_owned())
+        }));
+        assert_eq!(env_reads, 0, "must not read env or latch before DXR12_SER is initialized");
+        assert!(rt_ser_cached_with(&cell, Some(true), true, || {
+            env_reads += 1;
+            Some("1".to_owned())
+        }));
+        assert_eq!(env_reads, 1);
+        assert!(rt_ser_cached_with(&cell, Some(false), false, || {
+            env_reads += 1;
+            Some("0".to_owned())
+        }));
+        assert_eq!(env_reads, 1, "subsequent calls must reuse OnceLock without re-reading env");
+
+        let off_cell: OnceLock<bool> = OnceLock::new();
+        let mut off_reads = 0u32;
+        assert!(!rt_ser_cached_with(&off_cell, Some(true), true, || {
+            off_reads += 1;
+            Some(" OFF ".to_owned())
+        }));
+        assert!(!rt_ser_cached_with(&off_cell, Some(true), true, || {
+            off_reads += 1;
+            Some("1".to_owned())
+        }));
+        assert_eq!(off_reads, 1);
+
+        // V4-D4: indirect DispatchRays descriptor size and fail-closed routing.
+        use windows::Win32::Graphics::Direct3D12::D3D12_DISPATCH_RAYS_DESC;
+        assert_eq!(DISPATCH_RAYS_DESC_BYTES, 104);
+        assert_eq!(std::mem::size_of::<D3D12_DISPATCH_RAYS_DESC>(), 104);
+        assert_eq!(std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, Width), 88);
+        assert_eq!(std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, Height), 92);
+        assert_eq!(std::mem::offset_of!(D3D12_DISPATCH_RAYS_DESC, Depth), 96);
+        assert_eq!(
+            plan_indirect_ser(false, 1, false, false, false, true),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::NoSerStateObject)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 1, false, false, true, true),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::NativeOverride)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 1, false, true, false, true),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::SplitInParts)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 2, false, false, false, true),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::MultipleRecords)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 0, false, false, false, true),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::MultipleRecords)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 1, true, false, false, true),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::GpuCountBuffer)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 1, false, false, false, false),
+            IndirectSerDecision::FallbackToCompute(IndirectSerSkipReason::NoArgConverter)
+        );
+        assert_eq!(
+            plan_indirect_ser(true, 1, false, false, false, true),
+            IndirectSerDecision::DispatchRays
+        );
 
         // RayGen filename key parsing.
         let (h, stage, kind) = key("645f920002a6a43f.raygen.dxil", ".dxil").expect("raygen key");

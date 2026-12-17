@@ -12466,7 +12466,12 @@ impl State {
             note_dropped();
             return;
         }
-        crate::barriers::loom_dispatch(list);
+        let rt_synced_before = if p.ser.is_some() {
+            crate::barriers::loom_dispatch_raytracing(list)
+        } else {
+            crate::barriers::loom_dispatch(list);
+            false
+        };
         self.observe_rr_dispatch(p);
         if let Some(trace) = crate::rrspec::trace_of(p) {
             self.rrspec_traced_cold(trace, p);
@@ -12507,7 +12512,7 @@ impl State {
         };
         let native = crate::native::any_on() && self.native_dispatch(list, p, dx, dy, dz);
         let ser_dispatched = if !native && let Some(ser) = p.ser.as_ref() {
-            self.dispatch_ser_cold(list, p, ser, dx, dy, dz)
+            self.dispatch_ser_cold(list, p, ser, dx, dy, dz, rt_synced_before)
         } else {
             false
         };
@@ -12538,7 +12543,11 @@ impl State {
             }
         }
         if p.post_temporal_barrier {
-            crate::barriers::compute_uav_sync(list);
+            if ser_dispatched {
+                crate::barriers::raytracing_uav_sync(list);
+            } else {
+                crate::barriers::compute_uav_sync(list);
+            }
         }
         if cull_chain && crate::cullfirst::cull_wait_chain() {
             crate::barriers::cull_chain_wait(list, true);
@@ -18968,6 +18977,15 @@ impl State {
         } else {
             crate::native::Indirect::No
         };
+        if kind == DISPATCH && p.ser.is_some() {
+            note_indirect_ser_fallback_cold(
+                p,
+                max,
+                count.is_some(),
+                parts.is_some(),
+                !matches!(nat, crate::native::Indirect::No),
+            );
+        }
         if matches!(nat, crate::native::Indirect::No)
             && parts.is_none()
             && infinite_gpu_sim() != InfiniteGpuSim::Tiny
@@ -19055,6 +19073,7 @@ impl State {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_ser_cold(
         &mut self,
         list: &HostList,
@@ -19063,9 +19082,14 @@ impl State {
         dx: u32,
         dy: u32,
         dz: u32,
+        rt_synced_before: bool,
     ) -> bool {
+        if !rt_synced_before {
+            crate::barriers::raytracing_uav_sync(list);
+        }
         match ser.dispatch_rays(&list.list, dx, dy, dz) {
             Ok(()) => {
+                crate::barriers::note_raytracing_work(list);
                 // `SetPipelineState1` replaces the active graphics/compute PSO on `list`.
                 self.host_pipeline = 0;
                 self.bump_draw_state();
@@ -23806,6 +23830,32 @@ fn omm_tls_vertex_hit(vertex_va: u64, generation: u64) -> bool {
 
 fn omm_tls_vertex_store(vertex_va: u64, generation: u64) {
     OMM_SEEN_VERTS.with_borrow_mut(|cache| cache[omm_tls_slot(vertex_va)] = (vertex_va, generation));
+}
+
+#[cold]
+#[inline(never)]
+fn note_indirect_ser_fallback_cold(
+    p: &HostPipeline,
+    max: u32,
+    has_count: bool,
+    split_in_parts: bool,
+    native_override: bool,
+) {
+    use crate::shader_replace::{IndirectSerDecision, plan_indirect_ser};
+    match plan_indirect_ser(true, max, has_count, split_in_parts, native_override, false) {
+        IndirectSerDecision::FallbackToCompute(reason) => {
+            tracing::debug_span!("ser_indirect").in_scope(|| {
+                once!(
+                    p.name_id,
+                    ?reason,
+                    "DXR 1.2 SER indirect dispatch failed closed to SM 6.6/6.9 compute PSO (guest [gx, gy, gz] args)"
+                );
+            });
+        }
+        IndirectSerDecision::DispatchRays => {
+            debug_assert!(false, "plan_indirect_ser returned DispatchRays without a GPU arg converter");
+        }
+    }
 }
 
 fn is_cull_chain_pipeline(p: &HostPipeline) -> bool {
