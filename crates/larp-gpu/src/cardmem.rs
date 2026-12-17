@@ -397,8 +397,62 @@ pub(crate) fn room() -> (u64, Option<u64>) {
 static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
 static LAST_SYSTEM: AtomicU64 = AtomicU64::new(0);
 static LAST_USED: AtomicU64 = AtomicU64::new(0);
+/// Raw DXGI local-segment `CurrentUsage` and `Budget` from the most recent
+/// [`look`], plus the monotonic millisecond timestamp of that look, so the
+/// 30 s VRAM reserve log (`L2-king-crimson` `19edb64`, W10D-3) never issues
+/// per-frame `QueryVideoMemoryInfo` calls.
+static LAST_RAW_USAGE: AtomicU64 = AtomicU64::new(0);
+static LAST_RAW_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LAST_LOOK_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_NON_LOCAL_TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_VALID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const RESERVE_LOG_INTERVAL_MS: u64 = 30_000;
+const RESERVE_LOG_STALE_MS: u64 = 1_000;
+static RESERVE_LOG_LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn try_claim_reserve_log(last_ms: &AtomicU64, now_ms: u64) -> bool {
+    let prev = last_ms.load(Relaxed);
+    now_ms.saturating_sub(prev) >= RESERVE_LOG_INTERVAL_MS
+        && last_ms
+            .compare_exchange(prev, now_ms, Relaxed, Relaxed)
+            .is_ok()
+}
+
+#[inline]
+fn reserve_untracked_bytes(driver_usage: u64, tracked_card: u64) -> u64 {
+    driver_usage.saturating_sub(tracked_card)
+}
+
+fn log_driver_reserve(driver_usage: u64, driver_budget: u64) {
+    let tracked = crate::hostmem::now().total(crate::hostmem::Place::Card);
+    let untracked = reserve_untracked_bytes(driver_usage, tracked);
+    let adapter_bytes = crate::host::host().map_or(0, |h| h.adapter_memory());
+    tracing::info!(
+        driver_usage_mib = driver_usage >> 20,
+        driver_budget_mib = driver_budget >> 20,
+        tracked_mib = tracked >> 20,
+        untracked_mib = untracked >> 20,
+        adapter_mib = adapter_bytes >> 20,
+        "card memory: driver usage {} MiB of budget {} MiB (adapter {} MiB); tracked {} MiB (untracked/reserve {} MiB)",
+        driver_usage >> 20,
+        driver_budget >> 20,
+        adapter_bytes >> 20,
+        tracked >> 20,
+        untracked >> 20,
+    );
+}
+
+fn maybe_log_driver_reserve(driver_usage: u64, driver_budget: u64, now_ms: u64) {
+    if driver_budget == 0
+        || !tracing::enabled!(tracing::Level::INFO)
+        || !try_claim_reserve_log(&RESERVE_LOG_LAST_MS, now_ms)
+    {
+        return;
+    }
+    log_driver_reserve(driver_usage, driver_budget);
+}
 
 /// Most recent cached card memory figures, lock-free and syscall-free.
 /// Returns `None` before the first [`figures`] query succeeds.
@@ -447,8 +501,10 @@ fn look() -> (Option<Snapshot>, u64) {
         (a, None) => Some(a),
         (a, Some(p)) => Some(a.min(p)),
     };
+    let mut raw_local: Option<(u64, u64)> = None;
     l.figures = crate::host::host().and_then(|h| {
         let [own_budget, own_used, shared_budget, shared_used] = h.video_memory()?;
+        raw_local = Some((own_used, own_budget));
         let uma_cls = h.uma_classification();
         let uma = crate::host::uma_opt() || crate::host::is_uma_if_ready();
         let full_uma = uma_mode();
@@ -473,6 +529,12 @@ fn look() -> (Option<Snapshot>, u64) {
         };
         Some(Snapshot::from_parts(local, shared_budget, shared_used, uma_cls))
     });
+    let look_now_ms = spike_now_ms();
+    if let Some((raw_used, raw_budget)) = raw_local {
+        LAST_RAW_USAGE.store(raw_used, Relaxed);
+        LAST_RAW_BUDGET.store(raw_budget, Relaxed);
+        LAST_LOOK_MS.store(look_now_ms, Relaxed);
+    }
     if let Some(s) = l.figures {
         LAST_BUDGET.store(s.local.budget, Relaxed);
         LAST_SYSTEM.store(s.local.system, Relaxed);
@@ -492,6 +554,9 @@ fn look() -> (Option<Snapshot>, u64) {
     }
     let out = (l.figures, l.heaps);
     drop(l);
+    if let Some((raw_used, raw_budget)) = raw_local {
+        maybe_log_driver_reserve(raw_used, raw_budget, look_now_ms);
+    }
     if let Some(s) = out.0 {
         let f = s.local;
         if f.budget != 0 {
@@ -737,6 +802,23 @@ pub(crate) fn pressure_tick() {
     if let Some(f) = fig {
         repromote_after_spill(f);
         let _ = crate::pager::elastic_tick(f.used, f.target());
+    }
+    if tracing::enabled!(tracing::Level::INFO) {
+        let now_ms = spike_now_ms();
+        let prev = RESERVE_LOG_LAST_MS.load(Relaxed);
+        if now_ms.saturating_sub(prev) >= RESERVE_LOG_INTERVAL_MS
+            && LAST_VALID.load(std::sync::atomic::Ordering::Acquire)
+            && try_claim_reserve_log(&RESERVE_LOG_LAST_MS, now_ms)
+        {
+            if now_ms.saturating_sub(LAST_LOOK_MS.load(Relaxed)) >= RESERVE_LOG_STALE_MS {
+                let _ = look();
+            }
+            let raw_used = LAST_RAW_USAGE.load(Relaxed);
+            let raw_budget = LAST_RAW_BUDGET.load(Relaxed);
+            if raw_budget != 0 {
+                log_driver_reserve(raw_used, raw_budget);
+            }
+        }
     }
     if !thin_far() {
         return;
@@ -1545,5 +1627,24 @@ mod tests {
         // u128 fits_growth never wraps on huge bytes.
         assert!(!fits_growth(u64::MAX - 10, 20, 5, u64::MAX));
         assert!(fits_growth(4 << 30, 1 << 30, 512 << 20, 6 << 30));
+    }
+
+    #[test]
+    fn driver_reserve_log_throttles_to_30s_and_computes_untracked_gap() {
+        use super::{RESERVE_LOG_INTERVAL_MS, reserve_untracked_bytes, try_claim_reserve_log};
+        let last = AtomicU64::new(0);
+        assert_eq!(RESERVE_LOG_INTERVAL_MS, 30_000);
+        assert!(!try_claim_reserve_log(&last, 0));
+        assert!(!try_claim_reserve_log(&last, 29_999));
+        assert!(try_claim_reserve_log(&last, 30_000));
+        assert!(!try_claim_reserve_log(&last, 30_000));
+        assert!(!try_claim_reserve_log(&last, 59_999));
+        assert!(try_claim_reserve_log(&last, 60_000));
+        assert!(try_claim_reserve_log(&last, 125_000));
+        assert!(!try_claim_reserve_log(&last, 154_999));
+        assert!(try_claim_reserve_log(&last, 155_000));
+
+        assert_eq!(reserve_untracked_bytes(10_500 << 20, 9_000 << 20), 1_500 << 20);
+        assert_eq!(reserve_untracked_bytes(8_000 << 20, 8_500 << 20), 0);
     }
 }
