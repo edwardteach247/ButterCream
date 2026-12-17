@@ -188,11 +188,18 @@ pub(crate) struct Shadow {
     /// `Deferred::copies_held` (from recording until GPU retirement & clear).
     held_lists: AtomicU32,
     /// Highest submission number that referenced this tracked buffer shadow
-    /// (`direct` shadows plus non-direct `uploaded`/`taken` shadows);
-    /// direct CPU writes run only when `held_lists == 0`, `HEAP_PASS_UNSUBMITTED == 0`,
-    /// `last_sub <= submissions().1`, `queued_copies == 0`, and
-    /// `last_copy_sub <= submissions().1`.
+    /// (including a submission currently being prepared in `Host::submit`, before
+    /// `send_groups`). Covers `direct` shadows plus non-direct `uploaded`/`taken`
+    /// shadows; direct CPU writes run only when `held_lists == 0`,
+    /// `HEAP_PASS_UNSUBMITTED == 0`, `last_sub <= submissions().1`,
+    /// `queued_copies == 0`, and `last_copy_sub <= submissions().1`.
     last_sub: AtomicU64,
+    /// Highest submission number already submitted to a host GPU queue and
+    /// finalized via [`Shadow::note_read_fence`] or [`Shadow::note_unfenced_submitted`].
+    /// Kept separate from [`Shadow::last_sub`] so `Host::small_and_heap_send`
+    /// (which executes on `COPY_FRAME` *before* `this_submission`) does not
+    /// self-classify against the submission currently being prepared.
+    submitted_sub: AtomicU64,
     /// Highest submission number whose exact per-queue host fences have been
     /// recorded into [`Shadow::last_fence`] (`V4-B4b`).
     last_fence_sub: AtomicU64,
@@ -2444,12 +2451,22 @@ pub(crate) enum InflightRead {
     Ahead,
 }
 
+/// Reason a [`Shadow`] returned [`InflightRead::Ahead`] (diagnostics only).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AheadReason {
+    Untracked,
+    InHeapSpans,
+    Unfenced,
+    Other,
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn classify_inflight_read(
     tracked: bool,
     in_heap_spans: bool,
-    last_sub: u64,
+    submitted_sub: u64,
     unfenced_sub: u64,
     last_fence_sub: u64,
     last_fence: [u64; 2],
@@ -2459,10 +2476,10 @@ fn classify_inflight_read(
     if !tracked || in_heap_spans {
         return InflightRead::Ahead;
     }
-    if last_sub <= finished {
+    if submitted_sub <= finished {
         return InflightRead::None;
     }
-    if unfenced_sub > finished || last_fence_sub < last_sub {
+    if unfenced_sub > finished || last_fence_sub < submitted_sub {
         return InflightRead::Ahead;
     }
     let need = [
@@ -2544,8 +2561,10 @@ impl Shadow {
     }
 
     /// Stamps the latest submission number that references this tracked shadow
-    /// so concurrent direct writes fall back to queued copies while in flight
-    /// and copy-queue frame-ahead barriers know whether it is still unread.
+    /// during preparation so concurrent direct CPU writes fall back to queued
+    /// copies while it is being prepared or in flight. Does not advance
+    /// [`Shadow::submitted_sub`] until the submission actually enters a host
+    /// GPU queue ([`Shadow::note_read_fence`] / [`Shadow::note_unfenced_submitted`]).
     #[inline]
     pub(crate) fn note_submitted(&self, number: u64) {
         if self.tracks_inflight() && self.last_sub.load(Ordering::Relaxed) < number {
@@ -2553,15 +2572,18 @@ impl Shadow {
         }
     }
 
-    /// Like [`Shadow::note_submitted`], for submissions that do not finalize an
-    /// exact per-queue host fence (async `rt_at` RT-build submissions, open-lock
-    /// `object_written_at_submit`, or slab/readback `PreBatch` uploads). Keeps
-    /// [`Shadow::inflight_read`] fail-closed (`Ahead`) until `finished >= number`.
+    /// Marks submission `number` as submitted to a host GPU queue without an
+    /// exact per-queue host fence (unwaited async `rt::buildq` launches or
+    /// slab/readback `PreBatch` uploads). Keeps [`Shadow::inflight_read`]
+    /// fail-closed (`Ahead`) until `finished >= number`.
     #[inline]
     pub(crate) fn note_unfenced_submitted(&self, number: u64) {
         if self.tracks_inflight() {
             if self.unfenced_sub.load(Ordering::Relaxed) < number {
                 self.unfenced_sub.fetch_max(number, Ordering::Release);
+            }
+            if self.submitted_sub.load(Ordering::Relaxed) < number {
+                self.submitted_sub.fetch_max(number, Ordering::Release);
             }
             if self.last_sub.load(Ordering::Relaxed) < number {
                 self.last_sub.fetch_max(number, Ordering::Release);
@@ -2570,7 +2592,8 @@ impl Shadow {
     }
 
     /// Records the exact host fence `fence` signalled behind submission `number`
-    /// on host queue `queue` (`0` = `GRAPHICS`, `1` = `COMPUTE`).
+    /// on host queue `queue` (`0` = `GRAPHICS`, `1` = `COMPUTE`) and publishes
+    /// [`Shadow::submitted_sub`] after the fence fields.
     #[inline]
     pub(crate) fn note_read_fence(&self, number: u64, queue: usize, fence: u64) {
         if !self.tracks_inflight() {
@@ -2585,6 +2608,12 @@ impl Shadow {
         }
         if self.last_fence_sub.load(Ordering::Relaxed) < number {
             self.last_fence_sub.fetch_max(number, Ordering::Release);
+        }
+        if self.submitted_sub.load(Ordering::Relaxed) < number {
+            self.submitted_sub.fetch_max(number, Ordering::Release);
+        }
+        if self.last_sub.load(Ordering::Relaxed) < number {
+            self.last_sub.fetch_max(number, Ordering::Release);
         }
     }
 
@@ -2604,17 +2633,18 @@ impl Shadow {
     }
 
     /// Checks whether any already-submitted GPU work may still be reading this
-    /// shadow buffer (`V4-B4b`). Does not check `held_lists` because unsubmitted
-    /// lists (the current or future submissions) are ordered behind the copy
-    /// queue by `Host::behind_copies`, while every already-submitted list has
-    /// stamped `last_sub` (and `last_fence` or `unfenced_sub`) under `Host::submitted`.
+    /// shadow buffer (`V4-B4b`). Does not check `held_lists` or prepare-only
+    /// [`Shadow::last_sub`] because unsubmitted lists (including the current
+    /// submission) are ordered behind the copy queue by `Host::behind_copies`,
+    /// while every already-submitted list has published `submitted_sub` (with
+    /// `last_fence` or `unfenced_sub`) under `Host::submitted`.
     #[inline]
     pub(crate) fn inflight_read(&self, finished: u64, completed: [u64; 2]) -> InflightRead {
         if !self.tracks_inflight() || self.is_in_heap_spans() {
             return InflightRead::Ahead;
         }
-        let last_sub = self.last_sub.load(Ordering::Acquire);
-        if last_sub <= finished {
+        let submitted_sub = self.submitted_sub.load(Ordering::Acquire);
+        if submitted_sub <= finished {
             return InflightRead::None;
         }
         let unfenced_sub = self.unfenced_sub.load(Ordering::Acquire);
@@ -2623,7 +2653,27 @@ impl Shadow {
             self.last_fence[0].load(Ordering::Acquire),
             self.last_fence[1].load(Ordering::Acquire),
         ];
-        classify_inflight_read(true, false, last_sub, unfenced_sub, last_fence_sub, last_fence, finished, completed)
+        classify_inflight_read(true, false, submitted_sub, unfenced_sub, last_fence_sub, last_fence, finished, completed)
+    }
+
+    /// Diagnostics attribution for why [`Shadow::inflight_read`] returned
+    /// [`InflightRead::Ahead`].
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn ahead_reason(&self, finished: u64) -> AheadReason {
+        if !self.tracks_inflight() {
+            AheadReason::Untracked
+        } else if self.is_in_heap_spans() {
+            AheadReason::InHeapSpans
+        } else {
+            let submitted_sub = self.submitted_sub.load(Ordering::Acquire);
+            if self.unfenced_sub.load(Ordering::Acquire) > finished
+                || self.last_fence_sub.load(Ordering::Acquire) < submitted_sub
+            {
+                AheadReason::Unfenced
+            } else {
+                AheadReason::Other
+            }
+        }
     }
 
     /// True if an in-flight frame-ahead submission (`> finished`) could still be
@@ -2981,6 +3031,7 @@ impl Shadow {
             direct_ready: AtomicBool::new(true),
             held_lists: AtomicU32::new(0),
             last_sub: AtomicU64::new(0),
+            submitted_sub: AtomicU64::new(0),
             last_fence_sub: AtomicU64::new(0),
             unfenced_sub: AtomicU64::new(0),
             last_fence: [const { AtomicU64::new(0) }; 2],
@@ -7170,20 +7221,38 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 }
 
 /// Submission-time upload of a buffer object used under an open write lock
-/// (`Host::submit` `open_uses`): stamps `note_submitted(this_submission)` and
-/// forces the copy-queue path whenever an earlier submission may still read it
-/// (even under `LARP_DIRECT_HEAP_TRUST=1`).
+/// (`Host::submit` `open_uses`): marks `note_unfenced_submitted(this_submission)`
+/// immediately. Prefer [`object_written_at_submit_deferred`] when the caller
+/// finalizes the exact queue fence right after `send_groups`.
+#[allow(dead_code)]
 pub(crate) fn object_written_at_submit(
     object: &Arc<crate::bufobj::Object>,
     this_submission: u64,
 ) -> crate::bufobj::Closed {
+    let (closed, shadow) = object_written_at_submit_deferred(object, this_submission);
+    if let Some(shadow) = shadow {
+        shadow.note_unfenced_submitted(this_submission);
+    }
+    closed
+}
+
+/// Submission-time upload of a buffer object used under an open write lock
+/// (`Host::submit` `open_uses`): queues the copy and stamps prepare-only
+/// [`Shadow::note_submitted`] (blocking concurrent direct CPU writes without
+/// poisoning `small_and_heap_send(this_submission)` into `InflightRead::Ahead`),
+/// returning the `Shadow` so `Host::submit` can finalize its exact reader fence
+/// (or `note_unfenced_submitted` on an unwaited RT launch) after `send_groups`.
+pub(crate) fn object_written_at_submit_deferred(
+    object: &Arc<crate::bufobj::Object>,
+    this_submission: u64,
+) -> (crate::bufobj::Closed, Option<Arc<Shadow>>) {
     if object.in_class() {
         match object.cached_shadow_fast() {
-            crate::bufobj::CachedShadow::BeforeUse => return crate::bufobj::Closed::BeforeUse,
+            crate::bufobj::CachedShadow::BeforeUse => return (crate::bufobj::Closed::BeforeUse, None),
             crate::bufobj::CachedShadow::Hit(shadow) => {
                 owned_upload(&shadow, Upload::Written);
-                shadow.note_unfenced_submitted(this_submission);
-                return crate::bufobj::Closed::Sent;
+                shadow.note_submitted(this_submission);
+                return (crate::bufobj::Closed::Sent, Some(shadow));
             }
             crate::bufobj::CachedShadow::Lookup => {}
         }
@@ -7199,10 +7268,10 @@ pub(crate) fn object_written_at_submit(
     match shadow {
         Some(shadow) => {
             owned_upload(&shadow, Upload::Written);
-            shadow.note_unfenced_submitted(this_submission);
-            crate::bufobj::Closed::Sent
+            shadow.note_submitted(this_submission);
+            (crate::bufobj::Closed::Sent, Some(shadow))
         }
-        None => crate::bufobj::Closed::BeforeUse,
+        None => (crate::bufobj::Closed::BeforeUse, None),
     }
 }
 
@@ -11488,6 +11557,26 @@ mod cold_skip_and_dirty4k_tests {
         assert_eq!(
             classify_inflight_read(true, false, 12, 0, 12, [110, 50], 10, [110, 50]),
             InflightRead::None
+        );
+    }
+
+    #[test]
+    fn inflight_read_ignores_preparing_submission_until_finalized() {
+        use super::{InflightRead, can_direct_bufobj_write, classify_inflight_read};
+        // Submission 10 completed at gfx fence 110; submission 12 is currently
+        // being prepared (`last_sub = 12`, `submitted_sub` still `10`, `last_fence_sub = 10`).
+        // Direct CPU writes stay blocked by `last_sub = 12 > finished = 10`.
+        assert!(!can_direct_bufobj_write(0, true, 0, 0, false, 12, 10));
+        // Meanwhile `small_and_heap_send(12)` checks `submitted_sub = 10 <= finished = 10`
+        // and does NOT self-poison into `Ahead`.
+        assert_eq!(
+            classify_inflight_read(true, false, 10, 0, 10, [110, 0], 10, [110, 0]),
+            InflightRead::None
+        );
+        // Same if prior submission 11 is still in flight at gfx fence 125: exact fence, not Ahead.
+        assert_eq!(
+            classify_inflight_read(true, false, 11, 0, 11, [125, 0], 10, [120, 0]),
+            InflightRead::Fences([125, 0])
         );
     }
 

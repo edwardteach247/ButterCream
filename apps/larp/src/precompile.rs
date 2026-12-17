@@ -13,6 +13,7 @@
 //! compilation.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +26,13 @@ use anyhow::{Context, Result, bail};
 pub(crate) const STARTUP_FAILURES: u32 = 3;
 pub(crate) const LINE_PREFIX: &str = "@pc ";
 const DEFAULT_RECIPE_TIMEOUT_SECS: u64 = 180;
+/// Maximum recipes compiled per `larp_hle::precompile::work` call inside a single
+/// worker process so resolved shader/job/marker buffers and pending offline blob
+/// writes are dropped and flushed between chunks instead of accumulating across
+/// the full shard.
+const WORKER_BATCH_SIZE: usize = 2048;
+const STAMP_PREFIX: &str = "v2";
+const STAMP_DOMAIN: &[u8] = b"larp-precompile-stamp-v2\0";
 
 /// Parent-side `larp precompile` options.
 #[derive(Clone, Debug)]
@@ -69,7 +77,8 @@ fn total_ram_gib() -> Option<u64> {
 }
 
 /// Runs a single precompile worker child process, compiling the ordinals from
-/// `opts.manifest` and emitting `@pc ` line-protocol events to stdout.
+/// `opts.manifest` in bounded batches and emitting `@pc ` line-protocol events
+/// to stdout.
 pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
@@ -80,28 +89,42 @@ pub(crate) fn run_worker(opts: WorkerOptions) -> Result<()> {
 
     let bytes = std::fs::read(&opts.manifest)
         .with_context(|| format!("reading worker manifest {}", opts.manifest.display()))?;
-    let ordinals = decode_manifest(&bytes)
+    let mut ordinals = decode_manifest(&bytes)
         .ok_or_else(|| anyhow::anyhow!("damaged precompile manifest {}", opts.manifest.display()))?;
+    drop(bytes);
 
-    let worker = larp_hle::precompile::Worker {
-        pipelines: &opts.pipelines,
-        shard: &opts.shard,
-        threads: opts.threads.max(1),
-        disable_disk_cache: !opts.keep_disk_cache,
-    };
-    let summary = larp_hle::precompile::work(&worker, &ordinals, &|event| {
-        let line = larp_hle::precompile::format_event(&event);
-        let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{line}");
-        let _ = out.flush();
-    })
-    .map_err(anyhow::Error::msg)?;
+    let total_batches = ordinals.len().div_ceil(WORKER_BATCH_SIZE).max(1);
+    let mut failed_writes = 0u64;
+    for batch_idx in 0..total_batches {
+        let take = ordinals.len().min(WORKER_BATCH_SIZE);
+        let mut chunk: Vec<u32> = ordinals.drain(..take).collect();
+        ordinals.shrink_to_fit();
+        let shard_tag = worker_batch_tag(&opts.shard, batch_idx, total_batches);
+        let worker = larp_hle::precompile::Worker {
+            pipelines: &opts.pipelines,
+            shard: &shard_tag,
+            threads: opts.threads.max(1),
+            disable_disk_cache: !opts.keep_disk_cache && batch_idx == 0,
+        };
+        let summary = larp_hle::precompile::work(&worker, &chunk, &|event| {
+            let line = larp_hle::precompile::format_event(&event);
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{line}");
+            let _ = out.flush();
+        })
+        .map_err(anyhow::Error::msg)?;
+        failed_writes = failed_writes.saturating_add(summary.failed_writes);
+        chunk.clear();
+        chunk.shrink_to_fit();
+    }
+    ordinals.clear();
+    ordinals.shrink_to_fit();
 
-    if summary.failed_writes > 0 {
+    if failed_writes > 0 {
         bail!(
             "precompile worker shard {} failed to publish {} marker write(s)",
             opts.shard,
-            summary.failed_writes
+            failed_writes
         );
     }
 
@@ -116,13 +139,35 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     let cfg = larp_core::Config::load()?;
     let shaders_dir = cfg.cache_subdir("shaders")?;
     let pipelines_dir = crate::run::resolve_pipelines_dir(&cfg, &shaders_dir);
+    let scope = larp_hle::precompile::probe_scope(&pipelines_dir);
+    let scope_name = scope
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let stamp_digest = precompile_stamp_digest(
+        env!("BC_BUILD_ID"),
+        larp_shader::SOURCES,
+        &pipelines_dir,
+        scope_name.as_deref(),
+        std::env::vars_os(),
+    );
     let stamp = shaders_dir.join(format!("precompiled-{}.stamp", env!("BC_BUILD_ID")));
-    if !opts.check && opts.if_needed && stamp.is_file() {
+    if !opts.check
+        && opts.if_needed
+        && opts.limit.is_none()
+        && scope.is_some()
+        && std::fs::read_to_string(&stamp)
+            .is_ok_and(|text| stamp_matches(&text, &stamp_digest, opts.used_only))
+    {
         if opts.progress {
             println!("progress 1/1 up-to-date 100");
             let _ = std::io::stdout().flush();
         }
-        println!("precompile: cache already warm for build {}", env!("BC_BUILD_ID"));
+        println!(
+            "precompile: cache already warm for build {} ({})",
+            env!("BC_BUILD_ID"),
+            &stamp_digest[..12]
+        );
         let _ = std::io::stdout().flush();
         return Ok(());
     }
@@ -138,7 +183,7 @@ pub(crate) fn run(opts: Options) -> Result<()> {
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
     let started = Instant::now();
-    let scope = larp_hle::precompile::probe_scope(&pipelines_dir).ok_or_else(|| {
+    let scope = scope.ok_or_else(|| {
         anyhow::anyhow!("precompile: no hardware D3D12 adapter and driver identity found")
     })?;
     let hold = larp_hle::precompile::hold_scope(&scope).map_err(anyhow::Error::msg)?;
@@ -190,7 +235,9 @@ pub(crate) fn run(opts: Options) -> Result<()> {
         }
         let merged = hold.merge().map_err(anyhow::Error::msg)?;
         verdict(&[], &[], merged.unmerged_shards)?;
-        let _ = std::fs::write(&stamp, format!("{total}\n"));
+        if opts.limit.is_none() {
+            write_stamp(&stamp, &stamp_digest, opts.used_only, total);
+        }
         driver_blobs::record_outcome(&pipelines_dir, own_exe.as_deref(), opts.used_only, Ok(()));
         if opts.progress {
             println!("progress {total}/{total} done 100");
@@ -323,7 +370,11 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                     attempt = attempt.wrapping_add(1);
 
                     let manifest_path = scope.join(format!("precompile-manifest-{tag}.bin"));
-                    if let Err(e) = std::fs::write(&manifest_path, encode_manifest(&batch)) {
+                    let encoded = encode_manifest(&batch);
+                    drop(batch);
+                    let write_res = std::fs::write(&manifest_path, &encoded);
+                    drop(encoded);
+                    if let Err(e) = write_res {
                         failures.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
                             "worker shard {bin} could not write manifest: {e}"
                         ));
@@ -342,8 +393,8 @@ pub(crate) fn run(opts: Options) -> Result<()> {
                         .arg(pipelines_dir)
                         .stdout(Stdio::piped())
                         .stderr(Stdio::inherit());
-                    if opts.keep_disk_cache {
-                        cmd.arg("--keep-disk-cache");
+                    if !opts.keep_disk_cache {
+                        cmd.arg("--no-keep-disk-cache");
                     }
 
                     let mut saw_end = false;
@@ -476,7 +527,9 @@ pub(crate) fn run(opts: Options) -> Result<()> {
 
     let made = made_count.into_inner();
     let faulty = faulty_count.into_inner();
-    let _ = std::fs::write(&stamp, format!("{total}\n"));
+    if opts.limit.is_none() {
+        write_stamp(&stamp, &stamp_digest, opts.used_only, total);
+    }
     if opts.progress {
         println!("progress {total}/{total} done 100");
         let _ = std::io::stdout().flush();
@@ -502,15 +555,236 @@ pub(crate) fn merge_worker_roots(private: &Path, main: &Path) -> Result<usize> {
     })
 }
 
+/// Default `(worker_procs, threads_per_proc)` split.
+///
+/// Caps default worker processes at `2` on `<= 36 GiB` RAM hosts to prevent the
+/// `~9.2 GiB` peak working-set spike observed with 4 concurrent D3D12/driver
+/// compiler processes on 32 GiB systems.
 pub(crate) fn default_split(logical: usize, ram_gib: Option<u64>) -> (usize, usize) {
     match ram_gib {
-        Some(ram) if ram <= 16 => (2, 4),
-        Some(ram) if ram <= 24 => (3, 4),
+        Some(ram) if ram <= 36 => (2, (logical / 2).clamp(2, 4)),
         _ => {
             let procs = (logical / 4).clamp(2, 8);
             (procs, (logical / procs).clamp(2, 4))
         }
     }
+}
+
+pub(crate) fn worker_batch_tag(shard: &str, batch_idx: usize, total_batches: usize) -> String {
+    if total_batches <= 1 {
+        shard.to_owned()
+    } else {
+        format!("{shard}-b{batch_idx}")
+    }
+}
+
+/// Runtime-only `LARP_*` prefixes ignored by the `--if-needed` stamp digest
+/// (mirrors `larp_gpu::pipeline::manifest::RUNTIME_ONLY_PREFIXES`; keep in sync
+/// until `manifest::affects_blobs` is re-exported through `larp_hle`).
+const STAMP_RUNTIME_ONLY_PREFIXES: &[&str] = &[
+    "LARP_W4_",
+    "LARP_PRELOAD_",
+    "LARP_LOG_",
+    "LARP_BENCH_",
+    "LARP_ZROX",
+    "LARP_NATIVE_",
+    "LARP_PARITY_",
+    "LARP_CAPTURE_",
+    "LARP_REFLEX_",
+    "LARP_APU_",
+    "LARP_DSP_",
+    "LARP_AUDIO_",
+    "LARP_SKIP_",
+    "LARP_FG_",
+    "LARP_MODS_",
+    "LARP_STREAM_BUDGET",
+    "LARP_SAVES_",
+    "LARP_DATA_",
+    "LARP_HDR_",
+    "LARP_FSR_REACTIVE_",
+    "LARP_RT_OMM_",
+];
+
+/// Path-only `LARP_*` variables ignored by the `--if-needed` stamp digest
+/// (`pipelines_dir` itself is hashed directly; mirrors `manifest::PLACES`).
+const STAMP_PLACES: &[&str] = &[
+    "LARP_GAME_DIR",
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_PIPELINE_CACHE_DIR",
+    "LARP_SAVES_DIR",
+    "LARP_F10_SYNC_PATH",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER_DLL",
+    "LARP_WRONGGPU_PATH",
+    "LARP_DLSSG_HOST_PATH",
+    "LARP_IGDEXT_PATH",
+    "LARP_AGS_PATH",
+    "LARP_NR",
+];
+
+/// Common runtime-only `LARP_*` switches excluded from the `--if-needed` stamp
+/// digest (fail-closed: any unknown `LARP_*`/`VKD3D_*` var stays included so a
+/// newly added shader-keyed switch never causes a stale `--if-needed` skip).
+const STAMP_RUNTIME_ONLY: &[&str] = &[
+    "LARP_WARM",
+    "LARP_WARM_START_S",
+    "LARP_WARM_LATER",
+    "LARP_WARM_LATER_IN_PLAY",
+    "LARP_WARM_MANIFEST",
+    "LARP_WARM_DRIVER_BLOBS",
+    "LARP_PRELOAD",
+    "LARP_PRECOMPILE_PROCS",
+    "LARP_PRECOMPILE_THREADS",
+    "LARP_PIPELINE_WORKERS",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_WORK_QUEUE_THREADS",
+    "LARP_D3D_BG_IDLE",
+    "LARP_D3D_BG_CORES",
+    "LARP_ECOQOS",
+    "LARP_CORES_BG",
+    "LARP_BG_ECORES",
+    "LARP_BULK_CORES",
+    "LARP_LOG",
+    "LARP_CARD_TIMES",
+    "LARP_TRACY_FINE",
+    "LARP_TRACY_WAIT",
+    "LARP_BENCH",
+    "LARP_HEADLESS",
+    "LARP_CONSOLE",
+    "LARP_TOUR",
+    "LARP_FRAME_CAP",
+    "LARP_FRAME_RATE",
+    "LARP_BACKGROUND_FPS",
+    "LARP_VSYNC",
+    "LARP_PRESENT_VSYNC",
+    "LARP_TEARING",
+    "LARP_PERF_OVERLAY",
+    "LARP_OVERLAY_SCALE",
+    "LARP_OVERLAY_THEME",
+    "LARP_PANEL_STYLE",
+    "LARP_F9_STYLE",
+    "LARP_F10_STAGED",
+    "LARP_LAUNCHER_SYNC",
+    "LARP_RESOLUTION",
+    "LARP_UPSCALER",
+    "LARP_UPSCALER_SCALE",
+    "LARP_REFLEX",
+    "LARP_FRAME_GENERATOR",
+    "LARP_FRAME_GENERATION",
+    "LARP_HDR",
+    "LARP_DLSS_PRESET",
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_GAME_LANGUAGE",
+    "LARP_PLAY_LOG",
+    "LARP_SAFE_MODE",
+    "LARP_SAFE_STRICT",
+    "LARP_NO_MODS",
+    "LARP_PIX",
+    "LARP_PIX_MARKERS",
+    "LARP_MEM",
+    "LARP_MEM_LINES",
+    "LARP_HITCH_MS",
+    "LARP_FRAME_TIMES_FILE",
+];
+
+pub(crate) fn stamp_env_affects_blobs(upper_key: &str) -> bool {
+    if larp_shader::SWITCHES.contains(&upper_key) {
+        return true;
+    }
+    (upper_key.starts_with("LARP_") || upper_key.starts_with("VKD3D_"))
+        && !STAMP_RUNTIME_ONLY.contains(&upper_key)
+        && !STAMP_PLACES.contains(&upper_key)
+        && !STAMP_RUNTIME_ONLY_PREFIXES.iter().any(|prefix| upper_key.starts_with(prefix))
+}
+
+/// Computes the deterministic `--if-needed` stamp digest covering build ID,
+/// shader translator sources, active pipeline directory & hardware scope
+/// (`probe_scope`), `diagnostics` feature, every `larp_shader::SWITCHES` value,
+/// and all non-runtime-only `LARP_*`/`VKD3D_*` environment variables.
+pub(crate) fn precompile_stamp_digest(
+    build_id: &str,
+    shader_sources: &str,
+    pipelines_dir: &Path,
+    scope_name: Option<&str>,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> String {
+    let mut normalized: Vec<(String, Vec<u8>)> = vars
+        .into_iter()
+        .map(|(k, v)| (k.to_string_lossy().to_ascii_uppercase(), v.as_encoded_bytes().to_vec()))
+        .collect();
+    normalized.sort();
+
+    let mut hash = blake3::Hasher::new();
+    let mut part = |bytes: &[u8]| {
+        hash.update(&(bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    part(STAMP_DOMAIN);
+    part(build_id.as_bytes());
+    part(shader_sources.as_bytes());
+    part(pipelines_dir.as_os_str().as_encoded_bytes());
+    match scope_name {
+        Some(name) => {
+            part(&[1]);
+            part(name.as_bytes());
+        }
+        None => part(&[0]),
+    }
+    part(&[u8::from(cfg!(feature = "diagnostics"))]);
+    part(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
+    for &name in larp_shader::SWITCHES {
+        part(name.as_bytes());
+        if let Some((_, val)) = normalized.iter().rev().find(|(k, _)| k == name) {
+            part(&[1]);
+            part(val);
+        } else {
+            part(&[0]);
+        }
+    }
+    let extras: Vec<&(String, Vec<u8>)> = normalized
+        .iter()
+        .filter(|(k, _)| !larp_shader::SWITCHES.contains(&k.as_str()) && stamp_env_affects_blobs(k))
+        .collect();
+    part(&(extras.len() as u64).to_le_bytes());
+    for (k, v) in extras {
+        part(k.as_bytes());
+        part(v);
+    }
+    hash.finalize().to_hex().to_string()
+}
+
+pub(crate) fn stamp_matches(contents: &str, expected_digest: &str, used_only: bool) -> bool {
+    let mut parts = contents.split_whitespace();
+    if parts.next() != Some(STAMP_PREFIX) {
+        return false;
+    }
+    let Some(mode) = parts.next() else {
+        return false;
+    };
+    let Some(digest) = parts.next() else {
+        return false;
+    };
+    digest == expected_digest && (mode == "all" || (used_only && mode == "used"))
+}
+
+fn write_stamp(path: &Path, digest: &str, used_only: bool, total: usize) {
+    if used_only
+        && std::fs::read_to_string(path).is_ok_and(|cur| stamp_matches(&cur, digest, false))
+    {
+        return;
+    }
+    let mode = if used_only { "used" } else { "all" };
+    let _ = std::fs::write(path, format!("{STAMP_PREFIX} {mode} {digest} {total}\n"));
 }
 
 pub(crate) fn translate_threads(logical: usize, ram_gib: Option<u64>) -> usize {
@@ -794,12 +1068,74 @@ mod tests {
     #[test]
     fn default_split_follows_ram_then_cores() {
         assert_eq!(default_split(16, Some(16)), (2, 4));
-        assert_eq!(default_split(32, Some(24)), (3, 4));
+        assert_eq!(default_split(32, Some(24)), (2, 4));
+        assert_eq!(default_split(16, Some(32)), (2, 4));
+        assert_eq!(default_split(12, Some(32)), (2, 4));
+        assert_eq!(default_split(32, Some(36)), (2, 4));
+        assert_eq!(default_split(4, Some(32)), (2, 2));
+        assert_eq!(default_split(16, Some(48)), (4, 4));
         assert_eq!(default_split(32, Some(64)), (8, 4));
-        assert_eq!(default_split(16, Some(32)), (4, 4));
         assert_eq!(default_split(4, None), (2, 2));
         assert_eq!(default_split(64, Some(128)), (8, 4));
-        assert_eq!(default_split(12, Some(32)), (3, 4));
+    }
+
+    #[test]
+    fn stamp_digest_tracks_shader_env_scope_and_mode() {
+        let dir = Path::new(r"C:\cache\pipelines");
+        let env = |pairs: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            pairs.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+        };
+        let base = precompile_stamp_digest("abc12345", "src1", dir, Some("blobs-a"), env(&[]));
+        // Runtime-only env vars do not invalidate the stamp.
+        let with_rt = precompile_stamp_digest(
+            "abc12345",
+            "src1",
+            dir,
+            Some("blobs-a"),
+            env(&[
+                ("LARP_WARM", "used_only"),
+                ("LARP_D3D_BG_CORES", "2"),
+                ("LARP_LOG", "debug"),
+                ("LARP_FRAME_CAP", "60"),
+                ("UNRELATED_VAR", "1"),
+            ]),
+        );
+        assert_eq!(base, with_rt);
+
+        // Shader switches and non-runtime-only LARP_*/VKD3D_* env vars DO invalidate it.
+        let switch_changed = precompile_stamp_digest(
+            "abc12345",
+            "src1",
+            dir,
+            Some("blobs-a"),
+            env(&[("LARP_INDIRECTION_TABLE", "0")]),
+        );
+        assert_ne!(base, switch_changed);
+        let heat_haze = precompile_stamp_digest(
+            "abc12345",
+            "src1",
+            dir,
+            Some("blobs-a"),
+            env(&[("LARP_HEAT_HAZE", "0")]),
+        );
+        assert_ne!(base, heat_haze);
+        let scope_changed = precompile_stamp_digest("abc12345", "src1", dir, Some("blobs-b"), env(&[]));
+        assert_ne!(base, scope_changed);
+        let src_changed = precompile_stamp_digest("abc12345", "src2", dir, Some("blobs-a"), env(&[]));
+        assert_ne!(base, src_changed);
+
+        // Legacy stamps do not match; `all` satisfies both `used_only` and full; `used` only satisfies `used_only`.
+        assert!(!stamp_matches("12345\n", &base, true));
+        assert!(stamp_matches(&format!("v2 all {base} 500\n"), &base, false));
+        assert!(stamp_matches(&format!("v2 all {base} 500\n"), &base, true));
+        assert!(stamp_matches(&format!("v2 used {base} 100\n"), &base, true));
+        assert!(!stamp_matches(&format!("v2 used {base} 100\n"), &base, false));
+        assert!(!stamp_matches(&format!("v2 all {switch_changed} 500\n"), &base, true));
+
+        // Worker batch tag stays unchanged for single-batch shards and unique for multi-batch.
+        assert_eq!(worker_batch_tag("w0-1-0", 0, 1), "w0-1-0");
+        assert_eq!(worker_batch_tag("w0-1-0", 0, 3), "w0-1-0-b0");
+        assert_eq!(worker_batch_tag("w0-1-0", 2, 3), "w0-1-0-b2");
     }
 
     #[test]
