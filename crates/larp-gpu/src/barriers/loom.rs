@@ -685,11 +685,14 @@ impl Pending {
         let is_compute = list.alloc_kind() == crate::allocators::COMPUTE;
         if super::graph::on() {
             if run_graph_opt {
-                super::graph::optimize_batch_for(
+                // Single-call pending batches were already narrowed in `barriers::title_groups`;
+                // only re-run `narrow_texture_side` after cross-call merges (`calls > 1`).
+                super::graph::optimize_batch_for_opts(
                     &mut self.globals,
                     &mut self.buffers,
                     &mut self.textures,
                     false,
+                    self.calls > 1,
                     is_compute,
                 );
             }
@@ -1078,11 +1081,7 @@ fn flush_slow_with(
             if !p.try_merge_incoming(tail_globals, tail_buffers, &[]) {
                 if !p.is_empty() || p.owed.is_some() {
                     if let Some(owed) = p.owed.take() {
-                        let wait = owed.global();
-                        if !p.globals.iter().any(|e| super::deep::subsumes(e, &wait)) {
-                            p.globals.push(wait);
-                            count(C_DEFERRED, 1);
-                        }
+                        push_owed_global(&mut p.globals, owed.global(), true);
                     }
                     p.record(list);
                 }
@@ -1095,14 +1094,23 @@ fn flush_slow_with(
         }
     }
     if let Some(owed) = p.owed.take() {
-        let wait = owed.global();
-        let covered = p.globals.iter().any(|e| super::deep::subsumes(e, &wait));
-        if !covered {
-            p.globals.push(wait);
-            count(C_DEFERRED, 1);
-        }
+        push_owed_global(&mut p.globals, owed.global(), super::graph::on());
     }
     p.record(list);
+}
+
+#[inline]
+fn push_owed_global(globals: &mut Vec<Global>, wait: Global, graph_on: bool) {
+    if graph_on {
+        if globals.iter().any(|e| super::graph::global_dominates(*e, wait)) {
+            super::graph::count(super::graph::C_GLOBALS_MERGED, 1);
+            return;
+        }
+    } else if globals.iter().any(|e| super::deep::subsumes(e, &wait)) {
+        return;
+    }
+    globals.push(wait);
+    count(C_DEFERRED, 1);
 }
 
 #[cold]
@@ -1133,11 +1141,12 @@ fn flush_dispatch_slow_for(
         if graph_on
             && (pb.calls > 1 || pb.globals.len() > 1 || pb.buffers.len() > 1 || pb.textures.len() > 1)
         {
-            super::graph::optimize_batch_for(
+            super::graph::optimize_batch_for_opts(
                 &mut pb.globals,
                 &mut pb.buffers,
                 &mut pb.textures,
                 false,
+                pb.calls > 1,
                 is_compute_list,
             );
             did_opt = true;
@@ -2208,6 +2217,29 @@ mod tests {
             assert!(p.try_merge_incoming(&[], &[b2], &[]));
             assert!(!p.try_merge_incoming(&[], &[b1_conflict], &[]));
             assert_eq!(p.buffers.len(), 2);
+
+            // `push_owed_global` absorbs covered globals via `graph::global_dominates` (honoring
+            // the NVIDIA `SYNC_COPY + ACCESS_COMMON` guard) instead of dropping silently.
+            let mut gs = vec![Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            }];
+            let covered_wait = Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            };
+            push_owed_global(&mut gs, covered_wait, true);
+            assert_eq!(gs.len(), 1);
+            let mut gs_common = vec![Global {
+                sync: [SYNC_ALL, SYNC_ALL_SHADING | SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            }];
+            let copy_wait = Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+                access: [ACCESS_UNORDERED_ACCESS, super::super::ACCESS_COPY_SOURCE],
+            };
+            push_owed_global(&mut gs_common, copy_wait, true);
+            assert_eq!(gs_common.len(), 2);
         }
     }
 }
