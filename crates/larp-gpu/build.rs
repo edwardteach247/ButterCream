@@ -1,7 +1,8 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
 //! `src/texheap.rs`, the plain-C SEH compiler guard (`d3d12ma/seh_guard.c`) for `pipeline/blobs.rs`,
 //! and Mangrove's native compute programs (`shaders/native/*.hlsl`) into `OUT_DIR/native_programs.rs`,
-//! plus batched RT megakernels (`src/rt/megakernel/*.hlsl`) into `OUT_DIR/rt_megakernels.rs`.
+//! plus batched RT megakernels (`src/rt/megakernel/*.hlsl`) into `OUT_DIR/rt_megakernels.rs`
+//! and optional Work Graphs (`src/host/workgraphs.hlsl`) into `OUT_DIR/workgraphs_dxil.rs`.
 //! Only a Windows target has D3D12.
 
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ fn main() {
     natives(&root);
     fgcar_passes(&here);
     rt_megakernels(&here);
+    workgraphs_dxil(&here);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -471,6 +473,187 @@ fn rt_megakernels(here: &Path) {
         ));
     }
     write_if_changed(&table, &text, "rt_megakernels table");
+}
+
+fn parse_sdk_version(name: &str) -> Option<[u32; 4]> {
+    let mut parts = name.split('.');
+    let ver = [
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ];
+    parts.next().is_none().then_some(ver)
+}
+
+fn supports_lib_6_8(dxc: &Path, probe_dir: &Path) -> bool {
+    const PROBE_HLSL: &str = "struct R { uint3 g : SV_DispatchGrid; };\n\
+[Shader(\"node\")]\n\
+[NodeLaunch(\"broadcasting\")]\n\
+[NodeMaxDispatchGrid(1, 1, 1)]\n\
+[NumThreads(1, 1, 1)]\n\
+void main(DispatchNodeInputRecord<R> input) {}\n";
+    let pid = std::process::id();
+    let probe = probe_dir.join(format!("probe_lib_6_8_{pid}.hlsl"));
+    let out = probe_dir.join(format!("probe_lib_6_8_{pid}.dxil"));
+    if std::fs::write(&probe, PROBE_HLSL).is_err() {
+        return false;
+    }
+    let ok = std::process::Command::new(dxc)
+        .args([
+            "-nologo",
+            "-T",
+            "lib_6_8",
+            "-HV",
+            "2021",
+            "-Qstrip_reflect",
+            "-Qstrip_debug",
+        ])
+        .arg(&probe)
+        .arg("-Fo")
+        .arg(&out)
+        .output()
+        .is_ok_and(|run| run.status.success())
+        && std::fs::read(&out).is_ok_and(|bytes| verify_signed_dxbc(&bytes, "probe_lib_6_8.dxil", dxc).is_ok());
+    let _ = std::fs::remove_file(&probe);
+    let _ = std::fs::remove_file(&out);
+    ok
+}
+
+fn find_dxc_lib_6_8(probe_dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |cand: PathBuf| {
+        if !candidates.contains(&cand) {
+            candidates.push(cand);
+        }
+    };
+    for var in ["DXC_6_8", "DXC_6_9"] {
+        if let Some(p) = std::env::var_os(var)
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
+            push_unique(p);
+        }
+    }
+    push_unique(native_dxc());
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
+        let preview = PathBuf::from(local).join(r"dilih\sm610-preview\dxc\bin\x64\dxc.exe");
+        if preview.is_file() {
+            push_unique(preview);
+        }
+    }
+    let mut kits: Vec<([u32; 4], PathBuf)> = Vec::new();
+    for root in [
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+        r"C:\Program Files\Windows Kits\10\bin",
+    ] {
+        for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let Some(name) = entry.file_name().into_string().ok() else { continue };
+            let Some(ver) = parse_sdk_version(&name) else { continue };
+            if ver < [10, 0, 26100, 0] {
+                continue;
+            }
+            let exe = entry.path().join("x64").join("dxc.exe");
+            if exe.is_file() {
+                kits.push((ver, exe));
+            }
+        }
+    }
+    kits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    for (_, exe) in kits {
+        push_unique(exe);
+    }
+    candidates.into_iter().find(|cand| supports_lib_6_8(cand, probe_dir))
+}
+
+/// `V4-D2`: compiles `src/host/workgraphs.hlsl` (when present) to SM 6.8 Work Graphs
+/// DXIL library (`lib_6_8`) with mtime caching into `OUT_DIR/workgraphs/workgraphs_6_8.dxil`
+/// and always emits `OUT_DIR/workgraphs_dxil.rs`.
+fn workgraphs_dxil(here: &Path) {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let table = out.join("workgraphs_dxil.rs");
+    let wg = here.join("src").join("host").join("workgraphs.hlsl");
+    println!("cargo:rerun-if-changed={}", wg.display());
+    println!("cargo:rerun-if-env-changed=DXC_6_8");
+    println!("cargo:rerun-if-env-changed=DXC_6_9");
+    println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=LOCALAPPDATA");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") || !wg.is_file() {
+        write_if_changed(
+            &table,
+            "pub(crate) const PRECOMPILED_LIB_6_8: Option<&[u8]> = None;\n",
+            "workgraphs_dxil table",
+        );
+        return;
+    }
+    let dir = out.join("workgraphs");
+    std::fs::create_dir_all(&dir).expect("OUT_DIR/workgraphs");
+    let to = dir.join("workgraphs_6_8.dxil");
+    let need_mtime = [mtime(&wg), mtime(&here.join("build.rs"))].into_iter().flatten().max();
+    let fresh = mtime(&to).is_some_and(|out_t| {
+        std::fs::metadata(&to).is_ok_and(|m| m.len() >= 28)
+            && need_mtime.is_none_or(|src_t| out_t >= src_t)
+    });
+    if !fresh {
+        let Some(compiler) = find_dxc_lib_6_8(&dir) else {
+            println!(
+                "cargo:warning=No lib_6_8-capable DXC found (DXC_6_8, DXC_6_9, DXC, sm610-preview, or Windows Kits 10.0.26100.0+); skipping precompiled Work Graphs lib_6_8 DXIL"
+            );
+            write_if_changed(
+                &table,
+                "pub(crate) const PRECOMPILED_LIB_6_8: Option<&[u8]> = None;\n",
+                "workgraphs_dxil table",
+            );
+            return;
+        };
+        let source = std::fs::read_to_string(&wg)
+            .unwrap_or_else(|e| panic!("src/host/workgraphs.hlsl: {e}"));
+        let part = to.with_extension("dxil.part");
+        let mut command = std::process::Command::new(&compiler);
+        command.current_dir(here).args([
+            "-nologo",
+            "-T",
+            "lib_6_8",
+            "-HV",
+            "2021",
+            "-O3",
+            "-Qstrip_reflect",
+            "-Qstrip_debug",
+        ]);
+        if hlsl_uses_native_16bit(&source) {
+            command.arg("-enable-16bit-types");
+        }
+        let run = command
+            .arg("src/host/workgraphs.hlsl")
+            .arg("-Fo")
+            .arg(&part)
+            .output()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "src/host/workgraphs.hlsl: dxc ({}) did not start: {e}",
+                    compiler.display()
+                )
+            });
+        if !run.status.success() {
+            let _ = std::fs::remove_file(&part);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let detail = if stderr.trim().is_empty() { stdout } else { stderr };
+            panic!("src/host/workgraphs.hlsl (lib_6_8):\n{detail}");
+        }
+        let bytes = std::fs::read(&part).expect("read workgraphs_6_8.dxil.part");
+        if let Err(err) = verify_signed_dxbc(&bytes, "workgraphs_6_8.dxil", &compiler) {
+            let _ = std::fs::remove_file(&part);
+            panic!("{err}");
+        }
+        std::fs::rename(&part, &to).expect("rename workgraphs_6_8.dxil");
+    }
+    write_if_changed(
+        &table,
+        "pub(crate) const PRECOMPILED_LIB_6_8: Option<&[u8]> = Some(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/workgraphs/workgraphs_6_8.dxil\")));\n",
+        "workgraphs_dxil table",
+    );
 }
 
 /// dxc: `DXC`, else the newest of the Windows Kits, else `dxc` on PATH.
