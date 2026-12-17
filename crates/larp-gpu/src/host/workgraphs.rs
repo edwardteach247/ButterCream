@@ -2160,7 +2160,13 @@ mod tests {
 
     #[test]
     fn record_layouts_and_chained_helpers_match_dxil_abi() {
-        assert_eq!(precompiled_lib_dxil(), None);
+        if let Some(bytes) = precompiled_lib_dxil() {
+            assert!(
+                bytes.len() > 20 && &bytes[..4] == b"DXBC" && bytes[4..20].iter().any(|&b| b != 0),
+                "precompiled Work Graphs lib_6_8 DXIL must be a signed DXBC container (len={})",
+                bytes.len()
+            );
+        }
         assert_eq!(NodeKind::MdeiGather.expected_record_bytes(), 32);
         assert_eq!(NodeKind::IndirectClampSplit.expected_record_bytes(), 48);
         assert_eq!(NodeKind::CullMeshBridge.expected_record_bytes(), 32);
