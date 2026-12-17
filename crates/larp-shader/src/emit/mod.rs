@@ -1591,8 +1591,9 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 
 /// What `LARP_NO_LIVE_QUADS` says of pixel programs whose killed lanes go on with their
 /// quad (`structure::live_quad_sources`, ported from `DropItLikeItsHot` / `larpcity/larp`
-/// AMD `release/amd-v1.2.4`): default ON on AMD under Windows to prevent 0x887A0006 page
-/// faults in weapons/alpha-tested PS, OFF on NVIDIA/Intel/Wine.
+/// AMD `release/amd-v1.2.4` and `#2246` for Intel): default ON on AMD and Intel under
+/// native Windows (preventing AMD `0x887A0006` page faults and Intel `igc-default64`
+/// compiler crashes), OFF on NVIDIA and under Wine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
     ByHost,
@@ -1648,18 +1649,18 @@ fn read_no_live_quads(value: Option<&str>) -> (NoLiveQuads, Vec<String>) {
 }
 
 impl NoLiveQuads {
-    fn takes(&self, host_amd: bool, hash: u64) -> bool {
+    fn takes(&self, host: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host,
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
         }
     }
 
-    fn key(&self, host_amd: bool) -> Option<String> {
+    fn key(&self, host: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host.then(|| "all".to_owned()),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => Some(
@@ -1676,14 +1677,15 @@ impl NoLiveQuads {
         let card = match vendor {
             AMD => "an AMD card",
             0x10DE => "an NVIDIA card",
-            0x8086 => "an Intel card",
+            INTEL => "an Intel card",
             _ => "this card",
         };
         let leave = "killed pixels leave at the kill, not with their quad";
         let stay = "killed pixels go on with their quad";
         match self {
             NoLiveQuads::ByHost if live_quads_host_for(vendor, wine) => {
-                format!("{leave} (default on AMD cards under Windows; LARP_NO_LIVE_QUADS=0 turns it off)")
+                let kind = if vendor == INTEL { "Intel" } else { "AMD" };
+                format!("{leave} (default on {kind} cards under Windows; LARP_NO_LIVE_QUADS=0 turns it off)")
             }
             NoLiveQuads::ByHost => format!(
                 "{stay} (default on {card}{}; LARP_NO_LIVE_QUADS=1 for the other form)",
@@ -1720,12 +1722,23 @@ pub fn no_live_quads_said() -> String {
     no_live_quads().said(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
 }
 
+/// Host default for `LARP_NO_LIVE_QUADS` (`W6A-5`, `larpcity/larp #2246`): AMD and Intel
+/// under native Windows; OFF on NVIDIA and under Wine/vkd3d-proton.
 fn live_quads_host_for(vendor: u32, wine: bool) -> bool {
-    amd_default(None, vendor, wine)
+    amd_default(None, vendor, wine) || (vendor == INTEL && !wine)
 }
 
 fn live_quads_host() -> bool {
     live_quads_host_for(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
+}
+
+/// Host default for `LARP_KILLS_GO_ON`: strictly AMD under native Windows (never Intel or Wine).
+fn kills_go_on_host_for(vendor: u32, wine: bool) -> bool {
+    amd_default(None, vendor, wine)
+}
+
+fn kills_go_on_host() -> bool {
+    kills_go_on_host_for(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed), on_wine())
 }
 
 /// `LARP_KILLS_GO_ON` (`27-cnf-kittygasm` / `larpcity/larp #3535`): on AMD under Windows,
@@ -1774,7 +1787,7 @@ fn kills_go_on_key_of(asked: &NoLiveQuads, host: bool, rdna2: bool) -> Option<St
 }
 
 pub fn kills_go_on_key() -> Option<String> {
-    kills_go_on_key_of(kills_go_on(), live_quads_host(), lower::host_rdna2())
+    kills_go_on_key_of(kills_go_on(), kills_go_on_host(), lower::host_rdna2())
 }
 
 pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -1793,7 +1806,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
     let hash = by_hash::hash(c);
     if no_live_quads().takes(live_quads_host(), hash) && !structure::live_quad_sources(p).is_empty() {
-        if kills_go_on_takes(kills_go_on(), live_quads_host(), hash) {
+        if kills_go_on_takes(kills_go_on(), kills_go_on_host(), hash) {
             return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
@@ -3489,5 +3502,56 @@ mod wave5b_tests {
                 res.dxil.len() as i64 - old_len as i64,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod live_quads_host_tests {
+    use super::*;
+
+    #[test]
+    fn live_quads_and_kills_go_on_host_defaults_split_intel_from_amd() {
+        const NVIDIA: u32 = 0x10DE;
+        const SAMPLE_HASH: u64 = 0x0123_4567_89ab_cdef;
+
+        // (vendor, wine, expect_no_live_quads, expect_kills_go_on)
+        let cases = [
+            (NVIDIA, false, false, false),
+            (NVIDIA, true, false, false),
+            (AMD, false, true, true),
+            (AMD, true, false, false),
+            (INTEL, false, true, false),
+            (INTEL, true, false, false),
+            (0, false, false, false),
+        ];
+        for (vendor, wine, want_nlq, want_kgo) in cases {
+            assert_eq!(
+                live_quads_host_for(vendor, wine),
+                want_nlq,
+                "live_quads_host_for({vendor:#06x}, wine={wine})"
+            );
+            assert_eq!(
+                kills_go_on_host_for(vendor, wine),
+                want_kgo,
+                "kills_go_on_host_for({vendor:#06x}, wine={wine})"
+            );
+        }
+
+        let intel_nlq = live_quads_host_for(INTEL, false);
+        let intel_kgo = kills_go_on_host_for(INTEL, false);
+        assert!(NoLiveQuads::ByHost.takes(intel_nlq, SAMPLE_HASH));
+        assert_eq!(NoLiveQuads::ByHost.key(intel_nlq).as_deref(), Some("all"));
+        assert!(!kills_go_on_takes_on(&NoLiveQuads::ByHost, intel_kgo, false, SAMPLE_HASH));
+        assert!(!kills_go_on_takes_on(&NoLiveQuads::All, intel_kgo, false, SAMPLE_HASH));
+        assert_eq!(kills_go_on_key_of(&NoLiveQuads::ByHost, intel_kgo, false), None);
+
+        let amd_kgo = kills_go_on_host_for(AMD, false);
+        assert!(kills_go_on_takes_on(&NoLiveQuads::ByHost, amd_kgo, false, SAMPLE_HASH));
+        assert!(!kills_go_on_takes_on(&NoLiveQuads::ByHost, amd_kgo, true, SAMPLE_HASH));
+        assert_eq!(kills_go_on_key_of(&NoLiveQuads::ByHost, amd_kgo, false).as_deref(), Some("all"));
+
+        assert!(NoLiveQuads::ByHost.said(INTEL, false).contains("Intel cards under Windows"));
+        assert!(NoLiveQuads::ByHost.said(AMD, false).contains("AMD cards under Windows"));
+        assert!(NoLiveQuads::ByHost.said(INTEL, true).contains("an Intel card under Wine"));
     }
 }
