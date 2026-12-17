@@ -65,10 +65,17 @@ fn register_block(
     registry.insert(user, layout);
     true
 }
+struct VallocRegion {
+    size: usize,
+    gpu_opt: bool,
+    generation: u64,
+}
+
 static VALLOC_COMMITTED: AtomicUsize = AtomicUsize::new(0);
 static VALLOC_GPU_OPT: AtomicUsize = AtomicUsize::new(0);
 static TITLE_USED_PEAK: AtomicUsize = AtomicUsize::new(0);
-static VALLOC_REGIONS: LazyLock<Mutex<BTreeMap<usize, (usize, bool)>>> =
+static VALLOC_NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+static VALLOC_REGIONS: LazyLock<Mutex<BTreeMap<usize, VallocRegion>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
 
@@ -83,11 +90,12 @@ fn track_valloc_commit(base: usize, size: usize, gpu_opt: bool) {
     if aligned == 0 {
         return;
     }
+    let generation = VALLOC_NEXT_GEN.fetch_add(1, Ordering::Relaxed);
     let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((old_size, old_gpu)) = regions.insert(base, (aligned, gpu_opt)) {
-        atomic_sub_sat(&VALLOC_COMMITTED, old_size);
-        if old_gpu {
-            atomic_sub_sat(&VALLOC_GPU_OPT, old_size);
+    if let Some(old) = regions.insert(base, VallocRegion { size: aligned, gpu_opt, generation }) {
+        atomic_sub_sat(&VALLOC_COMMITTED, old.size);
+        if old.gpu_opt {
+            atomic_sub_sat(&VALLOC_GPU_OPT, old.size);
         }
     }
     VALLOC_COMMITTED.fetch_add(aligned, Ordering::Relaxed);
@@ -98,15 +106,28 @@ fn track_valloc_commit(base: usize, size: usize, gpu_opt: bool) {
 
 fn untrack_valloc_commit(base: usize) {
     let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((old_size, old_gpu)) = regions.remove(&base) {
-        atomic_sub_sat(&VALLOC_COMMITTED, old_size);
-        if old_gpu {
-            atomic_sub_sat(&VALLOC_GPU_OPT, old_size);
+    if let Some(old) = regions.remove(&base) {
+        atomic_sub_sat(&VALLOC_COMMITTED, old.size);
+        if old.gpu_opt {
+            atomic_sub_sat(&VALLOC_GPU_OPT, old.size);
         }
     }
 }
 
 fn sweep_valloc_regions(force: bool) {
+    // SAFETY: pseudo-handle to our own process.
+    let proc = unsafe { GetCurrentProcess() };
+    sweep_valloc_regions_with(force, |base| {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: querying our own process's address space without holding `VALLOC_REGIONS`.
+        let got = unsafe {
+            VirtualQueryEx(proc, base as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        got != 0 && mbi.State == MEM_COMMIT
+    });
+}
+
+fn sweep_valloc_regions_with(force: bool, mut is_committed: impl FnMut(usize) -> bool) {
     static START: OnceLock<Instant> = OnceLock::new();
     let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
     if !force {
@@ -123,30 +144,34 @@ fn sweep_valloc_regions(force: bool) {
     } else {
         LAST_SWEEP_MS.store(now_ms, Ordering::Relaxed);
     }
-    let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut candidates: Vec<(usize, u64)> = {
+        let regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if regions.is_empty() {
+            return;
+        }
+        regions.iter().map(|(&base, r)| (base, r.generation)).collect()
+    };
+    candidates.retain(|&(base, _)| !is_committed(base));
+    if candidates.is_empty() {
+        return;
+    }
     let mut freed_total = 0usize;
     let mut freed_gpu = 0usize;
-    regions.retain(|&base, &mut (size, gpu_opt)| {
-        let mut mbi = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: querying our own process's address space.
-        let got = unsafe {
-            VirtualQueryEx(
-                GetCurrentProcess(),
-                base as *const c_void,
-                &mut mbi,
-                size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        let alive = got != 0 && mbi.State == MEM_COMMIT;
-        if !alive {
-            freed_total = freed_total.saturating_add(size);
-            if gpu_opt {
-                freed_gpu = freed_gpu.saturating_add(size);
+    {
+        let mut regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        for (base, generation) in candidates {
+            // Re-check presence and generation so a concurrently untracked or
+            // freed-and-reused region at the same VA is neither double-subtracted nor dropped.
+            if regions.get(&base).is_some_and(|r| r.generation == generation)
+                && let Some(removed) = regions.remove(&base)
+            {
+                freed_total = freed_total.saturating_add(removed.size);
+                if removed.gpu_opt {
+                    freed_gpu = freed_gpu.saturating_add(removed.size);
+                }
             }
         }
-        alive
-    });
-    drop(regions);
+    }
     if freed_total > 0 {
         atomic_sub_sat(&VALLOC_COMMITTED, freed_total);
     }
@@ -3167,6 +3192,52 @@ mod working_set_tests {
             after.game_used_peak >= before_free_peak,
             "peak must stay monotonic after frees"
         );
+    }
+
+    #[test]
+    fn sweep_valloc_regions_releases_lock_during_query_and_checks_generation() {
+        // Real committed pages keep concurrent tests' `VirtualQueryEx` sweeps from dropping them.
+        // SAFETY: private committed test pages released at the end of the test.
+        let p_reused = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        let p_stale = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        let p_untracked = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!p_reused.is_null() && !p_stale.is_null() && !p_untracked.is_null());
+        let (reused, stale, untracked) = (p_reused as usize, p_stale as usize, p_untracked as usize);
+
+        track_valloc_commit(reused, 4096, true);
+        track_valloc_commit(stale, 4096, false);
+        track_valloc_commit(untracked, 4096, false);
+
+        sweep_valloc_regions_with(true, |base| {
+            if base == reused {
+                // Re-acquiring `VALLOC_REGIONS` inside the query proves the lock is not held,
+                // and re-tracking at the same VA bumps the generation so prune skips it.
+                track_valloc_commit(reused, 4096, true);
+                false
+            } else if base == stale {
+                false
+            } else if base == untracked {
+                untrack_valloc_commit(untracked);
+                false
+            } else {
+                true
+            }
+        });
+
+        {
+            let regions = VALLOC_REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(regions.contains_key(&reused), "reused VA with newer generation must stay tracked");
+            assert!(!regions.contains_key(&stale), "stale VA must be pruned");
+            assert!(!regions.contains_key(&untracked), "untracked VA must stay absent");
+        }
+
+        untrack_valloc_commit(reused);
+        // SAFETY: freeing our own test pages above.
+        unsafe {
+            VirtualFree(p_reused, 0, MEM_RELEASE);
+            VirtualFree(p_stale, 0, MEM_RELEASE);
+            VirtualFree(p_untracked, 0, MEM_RELEASE);
+        }
     }
 
     #[test]
