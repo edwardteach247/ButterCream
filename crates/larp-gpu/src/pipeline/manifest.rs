@@ -462,6 +462,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEARING",
     "LARP_FSR_VERSION",
     "LARP_DSTORAGE_OVERLAPPED",
+    "LARP_DSTORAGE_UNBUFFERED",
+    "LARP_SCOPED_SENDS",
     "LARP_HOST_RAM_FLOOR_MB",
     "LARP_VIEWS_TABLE_TRIM",
     "LARP_D3D_BG_CORES",
@@ -1174,6 +1176,8 @@ mod tests {
             "LARP_CBV_COOLING",
             "LARP_QPC_PACE",
             "LARP_D3D_BG_CORES",
+            "LARP_DSTORAGE_UNBUFFERED",
+            "LARP_SCOPED_SENDS",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must be zero-cache runtime-only");
         }
