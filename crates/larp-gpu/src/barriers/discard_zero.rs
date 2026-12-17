@@ -1,0 +1,1057 @@
+//! Empirical `Act::Poison` discard-zero classifier, opt-in class whitelist,
+//! interval/exit telemetry, and non-overlapping `(heap/resource, start, end)`
+//! clear-batch grouping (W10B-3).
+//!
+//! Adapted from `PengVIn` (`rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`,
+//! `crates/pengvin-gpu/src/d3d12x/discard_zero.rs` and `discard_classes.txt`,
+//! GPL-3.0-or-later; verified outside `L1-pengvin/THIRD-PARTY.md`'s `Hufflez`
+//! carve-out `57ef5d039`).
+//!
+//! GNU GPL v3 §7(b) attribution notices (GPL-3.0-or-later):
+//! - Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later
+//! - Contains work from Larp-Lite (oplite/Larp-Lite), GPL-3.0-or-later.
+//! - Delusion Native Trial (9.6)
+//!
+//! # Default Behavior (Conservative)
+//! All three switches are **off** by default so Windows D3D12 discard zeroing
+//! behavior is unchanged until empirically verified with `LARP_DISCARD_POISON`:
+//! - `LARP_DISCARD_POISON` (default `none`): `1`/`on`/`true`/`yes`/`all`,
+//!   `skipped` (PengVIn `need=0` rows), `need` (PengVIn `need=1` rows), or
+//!   comma-separated row IDs/ranges (e.g. `13`, `3,7,20-40`). Auto-enables
+//!   class telemetry logging.
+//! - `LARP_DISCARD_CLASSIFY` (default `0`): `1`/`on`/`true`/`yes` logs per-class
+//!   discard summaries and full `(format, extent/divisor, depth, mips, layers,
+//!   layout_after)` tables periodically and on process exit.
+//! - `LARP_DISCARD_WHITELIST` (default `0`): `1`/`on`/`true`/`yes` skips zeroing
+//!   only for PengVIn's `need=0` rows whose clear color is zero when render and
+//!   output sizes are known; row 13 (`DXGI_FORMAT_R11G11B10_FLOAT` half-res
+//!   reflection radiance), unknown classes, unknown sizes, and non-zero clear
+//!   colors remain zeroed.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt;
+use std::ops::{Range, RangeInclusive};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+use windows::core::Interface;
+
+use crate::resource::HostTexture;
+
+/// Backing span `(space, start, end)` for parallel clear batching, or `None`
+/// when unknown (conservatively treated as overlapping every other span).
+pub(crate) type Span = Option<(u64, u64, u64)>;
+
+/// Namespace bit separating dedicated committed `ID3D12Resource` pointers from
+/// shared `poolheap` `ID3D12Heap` pointers (user-mode Win64 pointers leave bit 63 clear).
+const COMMITTED_SPACE_BIT: u64 = 1u64 << 63;
+
+/// Span for a dedicated committed texture (never aliased with another resource):
+/// distinct resources are always disjoint; contiguous single-slice or full-mip
+/// subresource ranges on the same resource get exact `[first, end)` subresource
+/// indices, while non-contiguous multi-slice partial mip ranges conservatively
+/// span `[0, total_subresources)`.
+pub(crate) fn committed_span(res_raw: u64, total_mips: u32, total_slices: u32, sub: [u32; 6]) -> Span {
+    if res_raw == 0 {
+        return None;
+    }
+    let total_mips = total_mips.max(1);
+    let total_slices = total_slices.max(1);
+    let (mips, first_slice, slice_count) = super::clear_subresource_bounds(sub, total_mips, total_slices);
+    let space = res_raw | COMMITTED_SPACE_BIT;
+    if slice_count == 1 || (mips.start == 0 && mips.end == total_mips) {
+        let start = u64::from(first_slice) * u64::from(total_mips) + u64::from(mips.start);
+        let count = u64::from(mips.end.saturating_sub(mips.start)) * u64::from(slice_count);
+        Some((space, start, start.saturating_add(count)))
+    } else {
+        Some((space, 0, u64::from(total_mips) * u64::from(total_slices)))
+    }
+}
+
+/// Span for a `poolheap`-placed texture. Textures on different `ID3D12Heap`s
+/// are guaranteed disjoint and batch in parallel. Because `poolheap` can map
+/// distinct guest VAs onto the same physical page (`by_page`) and does not yet
+/// expose per-resource `(heap, offset, size)` outside `poolheap.rs`, two placed
+/// textures sharing one `ID3D12Heap` conservatively overlap `[0, u64::MAX)`.
+pub(crate) fn pooled_span(heap_raw: Option<usize>) -> Span {
+    heap_raw.filter(|&h| h != 0).map(|h| ((h as u64) & !COMMITTED_SPACE_BIT, 0, u64::MAX))
+}
+
+/// Computes the backing `(heap/resource, start, end)` span of `host_tex` for
+/// subresource range `sub`.
+pub(crate) fn resource_span(host_tex: &HostTexture, sub: [u32; 6]) -> Span {
+    if !host_tex.aliased() {
+        let (_, _, _, _, mips, slices) = host_tex.desc_meta();
+        committed_span(host_tex.texture.as_raw() as u64, mips, slices, sub)
+    } else {
+        pooled_span(crate::poolheap::heap_of(&host_tex.texture))
+    }
+}
+
+/// Whether two spans may share backing bytes: unknown spans (`None`) always may;
+/// known spans meet iff they share `space` and their half-open ranges overlap.
+#[inline]
+pub(crate) fn meet(a: Span, b: Span) -> bool {
+    match (a, b) {
+        (Some((sa, a0, a1)), Some((sb, b0, b1))) => sa == sb && a0 < b1 && b0 < a1,
+        _ => true,
+    }
+}
+
+/// Splits `0..n` into order-preserving contiguous runs whose members do not
+/// `meet` each other: a member opens a new run when it meets any earlier member
+/// of the current run. Reuses `out`'s allocation.
+pub(crate) fn runs_apart_into(n: usize, meets: impl Fn(usize, usize) -> bool, out: &mut Vec<Range<usize>>) {
+    out.clear();
+    let mut start = 0;
+    for k in 1..=n {
+        if k == n || (start..k).any(|j| meets(j, k)) {
+            out.push(start..k);
+            start = k;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn runs_apart(n: usize, meets: impl Fn(usize, usize) -> bool) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    runs_apart_into(n, meets, &mut out);
+    out
+}
+
+/// What identifies "the same texture" across frames and runs (never its address).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Class {
+    pub(crate) format: u32,
+    pub(crate) extent: (u32, u32, u32),
+    pub(crate) mips: u32,
+    pub(crate) layers: u32,
+    pub(crate) layout_after: u32,
+}
+
+/// The divisors a side of a table row may be of the render or output size; anything else is absolute.
+const DIVISORS: [u32; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Round {
+    /// Exact division at the tallied size: both floor and ceil match elsewhere.
+    Either,
+    Floor,
+    Ceil,
+}
+
+/// One side (width or height) of a class-table row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Render(u32, Round),
+    Output(u32, Round),
+    Absolute(u32),
+}
+
+impl Side {
+    fn parse(text: &str) -> Option<Self> {
+        let (round, inner) = if let Some(rest) = text.strip_prefix("floor(") {
+            (Round::Floor, rest.strip_suffix(')')?)
+        } else if let Some(rest) = text.strip_prefix("ceil(") {
+            (Round::Ceil, rest.strip_suffix(')')?)
+        } else {
+            (Round::Either, text)
+        };
+        let (base, k) = inner.split_once('/').map_or((inner, Some(1)), |(b, k)| (b, k.parse().ok()));
+        let k: u32 = k.filter(|k| DIVISORS.contains(k))?;
+        match base {
+            "r" => Some(Self::Render(k, round)),
+            "o" => Some(Self::Output(k, round)),
+            n if round == Round::Either && k == 1 => n.parse().ok().map(Self::Absolute),
+            _ => None,
+        }
+    }
+
+    /// The one or two lengths this side represents at render side `r` and output side `o` (0 = unknown).
+    fn at(self, r: u32, o: u32) -> [Option<u32>; 2] {
+        let of = |base: u32, k: u32, round: Round| {
+            if base == 0 {
+                return [None, None];
+            }
+            let (floor, ceil) = (base / k, base.div_ceil(k));
+            match round {
+                Round::Either if floor != ceil => [Some(floor), Some(ceil)],
+                Round::Either | Round::Floor => [Some(floor), None],
+                Round::Ceil => [Some(ceil), None],
+            }
+        };
+        match self {
+            Self::Render(k, round) => of(r, k, round),
+            Self::Output(k, round) => of(o, k, round),
+            Self::Absolute(n) => [Some(n), None],
+        }
+    }
+
+    /// Expresses `length` as a share of `base` when it matches a divisor in [`DIVISORS`].
+    fn share(length: u32, base: u32, render: bool) -> Option<Self> {
+        if base == 0 {
+            return None;
+        }
+        DIVISORS.iter().find_map(|&k| {
+            let (floor, ceil) = (base / k, base.div_ceil(k));
+            let round = if floor == ceil && length == floor {
+                Round::Either
+            } else if length == floor {
+                Round::Floor
+            } else if length == ceil {
+                Round::Ceil
+            } else {
+                return None;
+            };
+            Some(if render { Self::Render(k, round) } else { Self::Output(k, round) })
+        })
+    }
+}
+
+impl fmt::Display for Side {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (base, k, round) = match *self {
+            Self::Absolute(n) => return write!(f, "{n}"),
+            Self::Render(k, round) => ("r", k, round),
+            Self::Output(k, round) => ("o", k, round),
+        };
+        let inner = if k == 1 { base.to_owned() } else { format!("{base}/{k}") };
+        match round {
+            Round::Either => f.write_str(&inner),
+            Round::Floor => write!(f, "floor({inner})"),
+            Round::Ceil => write!(f, "ceil({inner})"),
+        }
+    }
+}
+
+/// Applies the table's rule for an extent at `(render, output)`: both sides
+/// shares of render, else both of output, else both absolute.
+fn describe((width, height): (u32, u32), render: (u32, u32), output: (u32, u32)) -> (Side, Side) {
+    for (base, is_render) in [(render, true), (output, false)] {
+        if let (Some(w), Some(h)) = (Side::share(width, base.0, is_render), Side::share(height, base.1, is_render)) {
+            return (w, h);
+        }
+    }
+    (Side::Absolute(width), Side::Absolute(height))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Row {
+    id: u32,
+    need: bool,
+    format: u32,
+    width: Side,
+    height: Side,
+    depth: u32,
+    mips: u32,
+    layers: u32,
+    layout_after: u32,
+}
+
+/// Parses `id need dxgi width height depth mips layers layout_after ...` rows;
+/// `#` comment lines and blank/malformed lines are skipped.
+fn rows_from(text: &str) -> Vec<Row> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            Some(Row {
+                id: f.first()?.parse().ok()?,
+                need: *f.get(1)? != "0",
+                format: f.get(2)?.parse().ok()?,
+                width: Side::parse(f.get(3)?)?,
+                height: Side::parse(f.get(4)?)?,
+                depth: f.get(5)?.parse().ok()?,
+                mips: f.get(6)?.parse().ok()?,
+                layers: f.get(7)?.parse().ok()?,
+                layout_after: u32::from_str_radix(f.get(8)?.trim_start_matches("0x"), 16).ok()?,
+            })
+        })
+        .collect()
+}
+
+const PERFORMANCE: ((u32, u32), (u32, u32)) = ((1920, 1080), (3840, 2160));
+const PERFORMANCE_ROWS: RangeInclusive<u32> = 167..=245;
+
+fn built_in() -> &'static [Row] {
+    static ROWS: OnceLock<Vec<Row>> = OnceLock::new();
+    ROWS.get_or_init(|| rows_from(include_str!("discard_classes.txt")))
+}
+
+type Resolved = HashMap<Class, (u32, bool)>;
+
+/// Resolves `rows` at `(render, output)`. Any `need = true` row wins over a
+/// `need = false` row colliding on the same `Class`, regardless of row order.
+/// Unknown sizes (any side 0) yield an empty map.
+fn resolve(rows: &[Row], render: (u32, u32), output: (u32, u32)) -> Resolved {
+    let mut out: Resolved = HashMap::new();
+    if render.0 == 0 || render.1 == 0 || output.0 == 0 || output.1 == 0 {
+        return out;
+    }
+    for row in rows {
+        if PERFORMANCE_ROWS.contains(&row.id) && !row.need && (render, output) != PERFORMANCE {
+            continue;
+        }
+        for w in row.width.at(render.0, output.0).into_iter().flatten() {
+            for h in row.height.at(render.1, output.1).into_iter().flatten() {
+                let class = Class {
+                    format: row.format,
+                    extent: (w, h, row.depth),
+                    mips: row.mips,
+                    layers: row.layers,
+                    layout_after: row.layout_after,
+                };
+                let held = out.entry(class).or_insert((row.id, row.need));
+                if row.need && !held.1 {
+                    *held = (row.id, true);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Action taken for one aliased/discarded texture clear or zero-copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub(crate) enum Act {
+    Zero,
+    /// Cleared with [`POISON`] so any texel read before the title writes it shows visibly.
+    Poison,
+    /// Skipped (only possible when `LARP_DISCARD_WHITELIST=1` and row has `need = 0`).
+    Skip,
+}
+
+/// Loud, finite poison value (clamps to `1.0` in UNORM, raw float bits `0x4580_0000` in copy-fill).
+pub(crate) const POISON: f32 = 4096.0;
+
+/// Selector parsed from `LARP_DISCARD_POISON`.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub(crate) enum DiscardPoison {
+    #[default]
+    None,
+    /// Classes marked `need = 1` in `discard_classes.txt`.
+    Need,
+    /// Classes marked `need = 0` in `discard_classes.txt` (what the whitelist would skip).
+    Skipped,
+    /// Every aliased/discarded texture clear/copy.
+    All,
+    /// Specific inclusive row ID ranges from `discard_classes.txt` (e.g. `3,7,20-40`).
+    Ids(Vec<(u32, u32)>),
+}
+
+impl DiscardPoison {
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "0" | "off" | "false" | "no" | "none" => Some(Self::None),
+            "1" | "on" | "true" | "yes" | "all" => Some(Self::All),
+            "need" => Some(Self::Need),
+            "skipped" => Some(Self::Skipped),
+            _ => {
+                let mut ranges = Vec::new();
+                for part in s.split(',') {
+                    let tok = part.trim();
+                    if tok.is_empty() {
+                        return None;
+                    }
+                    let (lo, hi) = if let Some((a, b)) = tok.split_once('-') {
+                        let lo: u32 = a.trim().parse().ok()?;
+                        let hi: u32 = b.trim().parse().ok()?;
+                        if lo > hi {
+                            return None;
+                        }
+                        (lo, hi)
+                    } else {
+                        let id: u32 = tok.parse().ok()?;
+                        (id, id)
+                    };
+                    ranges.push((lo, hi));
+                }
+                (!ranges.is_empty()).then_some(Self::Ids(ranges))
+            }
+        }
+    }
+}
+
+/// Decides the discard action for a texture matching table row `at` (`None` = unlisted).
+/// Default (`whitelist = false, poison = None`) always returns [`Act::Zero`].
+pub(crate) fn decide(whitelist: bool, at: Option<(u32, bool)>, poison: &DiscardPoison, non_zero_clear: bool) -> Act {
+    let listed_skip = at.is_some_and(|(_, need)| !need);
+    let skipped = whitelist && listed_skip && !non_zero_clear;
+    let poisoned = match poison {
+        DiscardPoison::None => false,
+        DiscardPoison::All => true,
+        DiscardPoison::Need => at.is_some_and(|(_, need)| need),
+        DiscardPoison::Skipped => listed_skip,
+        DiscardPoison::Ids(ranges) => at.is_some_and(|(id, _)| ranges.iter().any(|&(lo, hi)| lo <= id && id <= hi)),
+    };
+    if poisoned {
+        Act::Poison
+    } else if skipped {
+        Act::Skip
+    } else {
+        Act::Zero
+    }
+}
+
+struct Config {
+    poison: DiscardPoison,
+    classify: bool,
+    whitelist: bool,
+}
+
+static STATE: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = inactive, 2 = active
+static CONFIG: OnceLock<Config> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+fn init_config() -> &'static Config {
+    CONFIG.get_or_init(|| {
+        let env_on = |name: &str| {
+            std::env::var(name).is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            })
+        };
+        let poison = match std::env::var("LARP_DISCARD_POISON").ok() {
+            Some(raw) => match DiscardPoison::parse(&raw) {
+                Some(p) => p,
+                None => {
+                    tracing::warn!(
+                        value = %raw,
+                        "discard_zero: invalid LARP_DISCARD_POISON (expected none/all/1/skipped/need or id ranges like 3,7,20-40); ignoring"
+                    );
+                    DiscardPoison::None
+                }
+            },
+            None => DiscardPoison::None,
+        };
+        let classify = env_on("LARP_DISCARD_CLASSIFY") || poison != DiscardPoison::None;
+        let whitelist = env_on("LARP_DISCARD_WHITELIST");
+        let is_active = classify || whitelist;
+        if is_active {
+            tracing::info!(
+                poison = ?poison,
+                classify,
+                whitelist,
+                rows = built_in().len(),
+                "discard_zero: active (LARP_DISCARD_POISON / LARP_DISCARD_CLASSIFY / LARP_DISCARD_WHITELIST)"
+            );
+        }
+        STATE.store(if is_active { 2 } else { 1 }, Ordering::Release);
+        Config { poison, classify, whitelist }
+    })
+}
+
+/// Fast-path gate: `false` (1 relaxed load) when all three discard switches are off.
+#[inline(always)]
+pub(crate) fn active() -> bool {
+    match STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let cfg = init_config();
+            cfg.classify || cfg.whitelist
+        }
+    }
+}
+
+fn config() -> &'static Config {
+    CONFIG.get().unwrap_or_else(init_config)
+}
+
+fn pack(render: (u32, u32), output: (u32, u32)) -> u64 {
+    let sides = [render.0, render.1, output.0, output.1];
+    if sides.iter().any(|&v| v == 0 || v > 0xffff) || render.0 > output.0 || render.1 > output.1 {
+        return 0;
+    }
+    sides.iter().fold(0, |packed, &v| (packed << 16) | u64::from(v))
+}
+
+fn unpack(v: u64) -> ((u32, u32), (u32, u32)) {
+    let s = |shift: u32| ((v >> shift) & 0xffff) as u32;
+    ((s(48), s(32)), (s(16), s(0)))
+}
+
+struct Extents {
+    sizes: AtomicU64,
+    display_output: AtomicU64,
+    resolved: Mutex<Option<(u64, Arc<Resolved>)>>,
+}
+
+impl Extents {
+    const fn new() -> Self {
+        Self {
+            sizes: AtomicU64::new(0),
+            display_output: AtomicU64::new(0),
+            resolved: Mutex::new(None),
+        }
+    }
+
+    fn publish(&self, render: (u32, u32), output: (u32, u32)) -> u64 {
+        let key = pack(render, output);
+        if self.sizes.load(Ordering::Relaxed) != key {
+            self.sizes.store(key, Ordering::Relaxed);
+        }
+        if output.0 > 0 && output.1 > 0 && output.0 <= 0xffff && output.1 <= 0xffff {
+            let out_key = (u64::from(output.0) << 16) | u64::from(output.1);
+            if self.display_output.load(Ordering::Relaxed) != out_key {
+                self.display_output.store(out_key, Ordering::Relaxed);
+            }
+        }
+        key
+    }
+
+    fn sizes(&self) -> ((u32, u32), (u32, u32)) {
+        let (r, o) = unpack(self.sizes.load(Ordering::Relaxed));
+        if o != (0, 0) {
+            return (r, o);
+        }
+        let d = self.display_output.load(Ordering::Relaxed);
+        (r, (((d >> 16) & 0xffff) as u32, (d & 0xffff) as u32))
+    }
+
+    fn resolved(&self) -> Arc<Resolved> {
+        let key = self.sizes.load(Ordering::Relaxed);
+        let mut held = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, map)) = held.as_ref()
+            && *at == key
+        {
+            return map.clone();
+        }
+        let (render, output) = unpack(key);
+        let map = Arc::new(resolve(built_in(), render, output));
+        let need: Vec<String> = map
+            .iter()
+            .filter(|(_, (_, need))| *need)
+            .map(|(c, (id, _))| format!("{id}: dxgi {} {}x{}", c.format, c.extent.0, c.extent.1))
+            .collect();
+        tracing::info!(
+            render = ?render,
+            output = ?output,
+            rows = built_in().len(),
+            classes = map.len(),
+            need = ?need,
+            "discard_zero: resolved class table at title sizes (unlisted classes remain zeroed)"
+        );
+        *held = Some((key, map.clone()));
+        map
+    }
+}
+
+static TITLE: Extents = Extents::new();
+
+/// Queries current `(render, output)` extents lock-free from upscaler/output state.
+/// Returns `render = (0, 0)` when the active render size is not explicitly known
+/// (e.g. title-managed dynamic resolution) so `LARP_DISCARD_WHITELIST` stays
+/// conservative and never skips an unverified extent.
+fn current_sizes() -> ((u32, u32), (u32, u32)) {
+    let (_, [rw, rh, uw, uh], _) = crate::dlss::perf_scaling();
+    if rw > 0 && rh > 0 && uw > 0 && uh > 0 {
+        return ((rw, rh), (uw, uh));
+    }
+    let output = crate::output_mode::selected()
+        .or_else(|| crate::host::shown_client_size().map(|[w, h]| (w, h)))
+        .unwrap_or((0, 0));
+    if output.0 == 0 || output.1 == 0 {
+        return ((0, 0), (0, 0));
+    }
+    if let Some(((rw, rh), (ow, oh))) = crate::dlss::own_sizes(output.0 as i32, output.1 as i32)
+        && rw > 0
+        && rh > 0
+        && ow > 0
+        && oh > 0
+    {
+        return ((rw as u32, rh as u32), (ow as u32, oh as u32));
+    }
+    if crate::dlss::answers() {
+        let (rw, rh) = crate::dlss::render_size(output.0 as i32, output.1 as i32);
+        if rw > 0 && rh > 0 {
+            return ((rw as u32, rh as u32), output);
+        }
+    }
+    ((0, 0), output)
+}
+
+fn resolved_cached(key: u64) -> Arc<Resolved> {
+    thread_local! {
+        static CACHE: RefCell<Option<(u64, Arc<Resolved>)>> = const { RefCell::new(None) };
+    }
+    CACHE.with(|cell| {
+        if let Some((at, map)) = cell.borrow().as_ref()
+            && *at == key
+        {
+            return map.clone();
+        }
+        let map = TITLE.resolved();
+        *cell.borrow_mut() = Some((key, map.clone()));
+        map
+    })
+}
+
+/// Estimated bytes of one mip level with `block`x`block` blocks of `element` bytes each.
+fn level_bytes((w, h, depth): (u32, u32, u32), block: u64, element: u64) -> u64 {
+    u64::from(w).div_ceil(block) * u64::from(h).div_ceil(block) * u64::from(depth) * element
+}
+
+fn texel_bytes(class: Class, samples: u32, sub: [u32; 6]) -> u64 {
+    let Some((element, block)) = crate::resource::element(class.format) else {
+        return 0;
+    };
+    let (mips, _, slice_count) = super::clear_subresource_bounds(sub, class.mips, class.layers);
+    let block = block.max(1);
+    mips.map(|mip| {
+        let w = (class.extent.0 >> mip.min(31)).max(1);
+        let h = (class.extent.1 >> mip.min(31)).max(1);
+        let d = (class.extent.2 >> mip.min(31)).max(1);
+        level_bytes((w, h, d), block, element) * u64::from(slice_count) * u64::from(samples.max(1))
+    })
+    .sum()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    class: Class,
+    act: Act,
+    row: Option<(u32, bool)>,
+    by_copy: bool,
+}
+
+struct Tally {
+    sizes: u64,
+    since: u64,
+    last: u64,
+    last_summary: Instant,
+    last_classes: Instant,
+    dirty: bool,
+    keys: HashMap<Key, (u64, u64)>,
+}
+
+static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+static ATEXIT_REG: Once = Once::new();
+
+static CNT_ZERO: AtomicU64 = AtomicU64::new(0);
+static CNT_POISON: AtomicU64 = AtomicU64::new(0);
+static CNT_SKIP: AtomicU64 = AtomicU64::new(0);
+static CNT_UNLISTED: AtomicU64 = AtomicU64::new(0);
+static CNT_BATCH_ITEMS: AtomicU64 = AtomicU64::new(0);
+static CNT_BATCH_RUNS: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" {
+    fn atexit(func: extern "C" fn()) -> core::ffi::c_int;
+}
+
+extern "C" fn flush_at_exit() {
+    // Non-blocking `try_lock` so process exit can never deadlock on a held tally mutex.
+    if let Ok(mut guard) = TALLY.try_lock()
+        && let Some(t) = guard.as_mut()
+        && t.dirty
+    {
+        let now = crate::frame::current().max(t.last);
+        t.dirty = false;
+        write(t, now, true, "exit");
+    }
+}
+
+/// Classifies one aliased/discarded texture clear or zero-copy and records
+/// telemetry when `LARP_DISCARD_CLASSIFY=1` or `LARP_DISCARD_POISON` is active.
+/// Callers should gate on [`active`] so the default path pays 1 relaxed load.
+#[cold]
+#[inline(never)]
+pub(crate) fn classify_and_record(
+    host_tex: &HostTexture,
+    sub: [u32; 6],
+    layout_after: u32,
+    non_zero_clear: bool,
+    by_copy: bool,
+) -> Act {
+    let cfg = config();
+    // SAFETY: plain cached descriptor query on a live `ID3D12Resource`.
+    let desc = unsafe { host_tex.texture.GetDesc() };
+    let (depth, layers) = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u32::from(desc.DepthOrArraySize).max(1), 1)
+    } else {
+        (1, u32::from(desc.DepthOrArraySize).max(1))
+    };
+    let class = Class {
+        format: desc.Format.0 as u32,
+        extent: (desc.Width.min(u64::from(u32::MAX)) as u32, desc.Height.max(1), depth),
+        mips: u32::from(desc.MipLevels).max(1),
+        layers,
+        layout_after,
+    };
+    let (render, output) = current_sizes();
+    let key = TITLE.publish(render, output);
+    let row = if key != 0 {
+        resolved_cached(key).get(&class).copied()
+    } else {
+        None
+    };
+    let act = decide(cfg.whitelist, row, &cfg.poison, non_zero_clear);
+    match act {
+        Act::Zero => CNT_ZERO.fetch_add(1, Ordering::Relaxed),
+        Act::Poison => CNT_POISON.fetch_add(1, Ordering::Relaxed),
+        Act::Skip => CNT_SKIP.fetch_add(1, Ordering::Relaxed),
+    };
+    if row.is_none() {
+        CNT_UNLISTED.fetch_add(1, Ordering::Relaxed);
+    }
+    if cfg.classify {
+        ATEXIT_REG.call_once(|| {
+            // SAFETY: `flush_at_exit` is a plain C-ABI function that uses only `try_lock`.
+            unsafe { atexit(flush_at_exit) };
+        });
+        let now_frame = crate::frame::current();
+        let bytes = texel_bytes(class, desc.SampleDesc.Count.max(1), sub);
+        let mut guard = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|t| t.sizes != key) {
+            if let Some(prev) = guard.as_mut()
+                && prev.dirty
+            {
+                prev.dirty = false;
+                write(prev, now_frame.max(prev.last), true, "resize");
+            }
+            *guard = None;
+        }
+        let t = guard.get_or_insert_with(|| {
+            let now = Instant::now();
+            Tally {
+                sizes: key,
+                since: now_frame,
+                last: now_frame,
+                last_summary: now,
+                last_classes: now,
+                dirty: false,
+                keys: HashMap::new(),
+            }
+        });
+        t.last = now_frame;
+        t.dirty = true;
+        let entry = t.keys.entry(Key { class, act, row, by_copy }).or_default();
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(bytes);
+    }
+    act
+}
+
+/// Notes one parallel clear/copy batch split (only records when [`active`]).
+#[inline]
+pub(crate) fn note_batch(items: usize, runs: usize) {
+    if active() {
+        CNT_BATCH_ITEMS.fetch_add(items as u64, Ordering::Relaxed);
+        CNT_BATCH_RUNS.fetch_add(runs as u64, Ordering::Relaxed);
+    }
+}
+
+/// Periodic telemetry hook invoked from `loom::second` (~every 5 s, even when Loom is off).
+pub(crate) fn poll(frames: f64) {
+    if !active() {
+        return;
+    }
+    let cfg = config();
+    if cfg.classify {
+        const SUMMARY_EVERY: Duration = Duration::from_secs(15);
+        const CLASSES_EVERY: Duration = Duration::from_secs(30);
+        let mut guard = TALLY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = guard.as_mut()
+            && t.dirty
+        {
+            let now = Instant::now();
+            if now.duration_since(t.last_summary) >= SUMMARY_EVERY {
+                let dump_classes = now.duration_since(t.last_classes) >= CLASSES_EVERY;
+                t.last_summary = now;
+                if dump_classes {
+                    t.last_classes = now;
+                }
+                t.dirty = !dump_classes;
+                let frame = crate::frame::current().max(t.last);
+                write(t, frame, dump_classes, "interval");
+            }
+        }
+        return;
+    }
+    // Whitelist-only periodic 30 s summary (zero mutex on hot path).
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static FRAMES: Mutex<f64> = Mutex::new(0.0);
+    let total = {
+        let mut f = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        *f += frames;
+        *f
+    };
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let t = last.get_or_insert_with(Instant::now);
+        if t.elapsed() < Duration::from_secs(30) {
+            return;
+        }
+        *t = Instant::now();
+    }
+    *FRAMES.lock().unwrap_or_else(|e| e.into_inner()) = 0.0;
+    let f = total.max(1.0);
+    let z = CNT_ZERO.swap(0, Ordering::Relaxed) as f64 / f;
+    let s = CNT_SKIP.swap(0, Ordering::Relaxed) as f64 / f;
+    let u = CNT_UNLISTED.swap(0, Ordering::Relaxed) as f64 / f;
+    let bi = CNT_BATCH_ITEMS.swap(0, Ordering::Relaxed) as f64 / f;
+    let br = CNT_BATCH_RUNS.swap(0, Ordering::Relaxed) as f64 / f;
+    if z + s > 0.0 {
+        let (render, output) = TITLE.sizes();
+        tracing::info!(
+            "discard_zero whitelist (30 s, render {}x{} output {}x{}): skipped {s:.1}/f, zeroed {z:.1}/f (unlisted {u:.1}/f); batched {bi:.1} items into {br:.1} parallel runs/f",
+            render.0,
+            render.1,
+            output.0,
+            output.1,
+        );
+    }
+}
+
+fn write(t: &Tally, now: u64, classes: bool, reason: &str) {
+    let frames = now.saturating_sub(t.since).max(1) as f64;
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64 / frames;
+    let per = |n: u64| n as f64 / frames;
+    let sum = |keep: &dyn Fn(&Key) -> bool| {
+        t.keys
+            .iter()
+            .filter(|(k, _)| keep(k))
+            .fold((0u64, 0u64), |a, (_, v)| (a.0 + v.0, a.1 + v.1))
+    };
+    let all = sum(&|_| true);
+    let skipped = sum(&|k| k.act == Act::Skip);
+    let poisoned = sum(&|k| k.act == Act::Poison);
+    let copied = sum(&|k| k.by_copy);
+    let unlisted = sum(&|k| k.row.is_none());
+    let (render, output) = TITLE.sizes();
+    let batch_items = CNT_BATCH_ITEMS.load(Ordering::Relaxed);
+    let batch_runs = CNT_BATCH_RUNS.load(Ordering::Relaxed);
+    tracing::info!(
+        "discard_zero tally ({reason}): frames {}..{now} render {}x{} output {}x{}: {:.1}/f ({:.1} MiB/f) across {} keys; skipped {:.1}/f ({:.1} MiB/f), poisoned {:.1}/f ({:.1} MiB/f), zeroed {:.1}/f ({:.1} MiB/f), by_copy {:.1}/f, unlisted {:.1}/f ({:.1} MiB/f); multi-clear batching: {batch_items} items -> {batch_runs} runs",
+        t.since,
+        render.0,
+        render.1,
+        output.0,
+        output.1,
+        per(all.0),
+        mib(all.1),
+        t.keys.len(),
+        per(skipped.0),
+        mib(skipped.1),
+        per(poisoned.0),
+        mib(poisoned.1),
+        per(all.0 - skipped.0 - poisoned.0),
+        mib(all.1 - skipped.1 - poisoned.1),
+        per(copied.0),
+        per(unlisted.0),
+        mib(unlisted.1),
+    );
+    if !classes {
+        return;
+    }
+    let mut keys: Vec<(&Key, &(u64, u64))> = t.keys.iter().collect();
+    keys.sort_unstable_by_key(|(_, v)| std::cmp::Reverse(v.1));
+    for (k, (n, bytes)) in keys {
+        let c = &k.class;
+        let (w, h) = describe((c.extent.0, c.extent.1), render, output);
+        let row = k
+            .row
+            .map_or_else(|| "none".to_owned(), |(id, need)| format!("{id} need {}", u8::from(need)));
+        tracing::info!(
+            "discard_zero class: row {row}, {:?}{}, dxgi {} {}x{}x{} ({w} x {h}), {} mips, {} layers, layout_after {:#x}: {:.3}/f, {:.3} MiB/f",
+            k.act,
+            if k.by_copy { " (copy)" } else { "" },
+            c.format,
+            c.extent.0,
+            c.extent.1,
+            c.extent.2,
+            c.mips,
+            c.layers,
+            c.layout_after,
+            per(*n),
+            mib(*bytes),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::barriers::WHOLE;
+
+    const BALANCED: ((u32, u32), (u32, u32)) = ((2258, 1270), (3840, 2160));
+    const QUALITY: ((u32, u32), (u32, u32)) = ((2560, 1440), (3840, 2160));
+
+    fn class(format: u32, (w, h): (u32, u32), mips: u32, layout_after: u32) -> Class {
+        Class { format, extent: (w, h, 1), mips, layers: 1, layout_after }
+    }
+
+    fn radiance(render: (u32, u32)) -> Class {
+        class(26, (render.0 / 2, render.1 / 2), 1, 0x3)
+    }
+
+    #[test]
+    fn discard_table_parses_roundtrips_and_has_single_need_row() {
+        let text = include_str!("discard_classes.txt");
+        let rows = rows_from(text);
+        let lines = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).count();
+        assert_eq!(rows.len(), lines, "every non-comment row parses");
+        assert_eq!(rows.len(), 246);
+        for line in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+            let f: Vec<&str> = line.split('\t').collect();
+            let row = rows_from(line)[0];
+            let (render, output) = if PERFORMANCE_ROWS.contains(&row.id) { PERFORMANCE } else { BALANCED };
+            let tallied: Vec<u32> = f[9].split('x').map(|v| v.parse().unwrap()).collect();
+            assert_eq!((row.width, row.height), describe((tallied[0], tallied[1]), render, output), "row {}", row.id);
+            let back = resolve(&[row], render, output);
+            let want = Class {
+                format: row.format,
+                extent: (tallied[0], tallied[1], tallied[2]),
+                mips: row.mips,
+                layers: row.layers,
+                layout_after: row.layout_after,
+            };
+            assert!(back.contains_key(&want), "row {} resolves back to tallied extent", row.id);
+        }
+        let need_rows: Vec<_> = rows.iter().filter(|r| r.need).collect();
+        assert_eq!(need_rows.len(), 1);
+        assert_eq!((need_rows[0].id, need_rows[0].format, need_rows[0].layout_after), (13, 26, 0x3));
+    }
+
+    #[test]
+    fn discard_sides_and_need_precedence() {
+        for (text, (r, o), want) in [
+            ("r/2", (2258, 3840), vec![1129]),
+            ("r/2", (2257, 3840), vec![1128, 1129]),
+            ("ceil(r/4)", (2258, 3840), vec![565]),
+            ("floor(r/4)", (2258, 3840), vec![564]),
+            ("floor(o/32)", (1270, 2160), vec![67]),
+            ("o", (1270, 2160), vec![2160]),
+            ("2048", (1270, 2160), vec![2048]),
+            ("r/2", (0, 2160), vec![]),
+        ] {
+            let side = Side::parse(text).expect(text);
+            assert_eq!(side.to_string(), text);
+            assert_eq!(side.at(r, o).into_iter().flatten().collect::<Vec<_>>(), want);
+        }
+        for bad in ["r/3", "ceil(17)", "x/2", "r/2)", "ceil(r/2", ""] {
+            assert_eq!(Side::parse(bad), None);
+        }
+
+        // At 1920x1080 -> 3840x2160, row 13 (r/2, need=1) collides with row 61 (o/4, need=0).
+        let map = resolve(built_in(), PERFORMANCE.0, PERFORMANCE.1);
+        assert_eq!(map.get(&radiance(PERFORMANCE.0)), Some(&(13, true)));
+        let mut rev = built_in().to_vec();
+        rev.reverse();
+        assert_eq!(resolve(&rev, PERFORMANCE.0, PERFORMANCE.1).get(&radiance(PERFORMANCE.0)), Some(&(13, true)));
+        assert_eq!(resolve(built_in(), QUALITY.0, QUALITY.1).get(&class(26, QUALITY.0, 1, 0x3)), Some(&(2, false)));
+        assert_eq!(resolve(built_in(), (0, 0), QUALITY.1).len(), 0);
+        assert_eq!(resolve(built_in(), QUALITY.0, (0, 0)).len(), 0);
+    }
+
+    #[test]
+    fn discard_decide_defaults_conservative_and_parses_poison() {
+        let skip_row = Some((2, false));
+        let need_row = Some((13, true));
+        let ids = DiscardPoison::Ids(vec![(2, 2)]);
+        // Default (whitelist=false, poison=None) never skips.
+        for row in [None, skip_row, need_row] {
+            for nz in [false, true] {
+                assert_eq!(decide(false, row, &DiscardPoison::None, nz), Act::Zero);
+            }
+        }
+        // Whitelist (opt-in) skips only need=0 with zero clear color; keeps need=1, unknown, non-zero clear zeroed.
+        assert_eq!(decide(true, skip_row, &DiscardPoison::None, false), Act::Skip);
+        assert_eq!(decide(true, skip_row, &DiscardPoison::None, true), Act::Zero);
+        assert_eq!(decide(true, need_row, &DiscardPoison::None, false), Act::Zero);
+        assert_eq!(decide(true, None, &DiscardPoison::None, false), Act::Zero);
+        // Poison overrides skip and zero according to selector.
+        assert_eq!(decide(false, None, &DiscardPoison::All, false), Act::Poison);
+        assert_eq!(decide(true, skip_row, &DiscardPoison::All, false), Act::Poison);
+        assert_eq!(decide(false, skip_row, &DiscardPoison::Skipped, false), Act::Poison);
+        assert_eq!(decide(false, need_row, &DiscardPoison::Skipped, false), Act::Zero);
+        assert_eq!(decide(false, need_row, &DiscardPoison::Need, false), Act::Poison);
+        assert_eq!(decide(true, skip_row, &ids, false), Act::Poison);
+        assert_eq!(decide(true, need_row, &ids, false), Act::Zero);
+
+        assert_eq!(DiscardPoison::parse("none"), Some(DiscardPoison::None));
+        assert_eq!(DiscardPoison::parse("0"), Some(DiscardPoison::None));
+        assert_eq!(DiscardPoison::parse("1"), Some(DiscardPoison::All));
+        assert_eq!(DiscardPoison::parse("all"), Some(DiscardPoison::All));
+        assert_eq!(DiscardPoison::parse("skipped"), Some(DiscardPoison::Skipped));
+        assert_eq!(DiscardPoison::parse("need"), Some(DiscardPoison::Need));
+        assert_eq!(DiscardPoison::parse("13"), Some(DiscardPoison::Ids(vec![(13, 13)])));
+        assert_eq!(DiscardPoison::parse("3, 7, 20-40"), Some(DiscardPoison::Ids(vec![(3, 3), (7, 7), (20, 40)])));
+        assert_eq!(DiscardPoison::parse("40-20"), None);
+        assert_eq!(DiscardPoison::parse("x"), None);
+        assert_eq!(DiscardPoison::parse("3,"), None);
+    }
+
+    #[test]
+    fn discard_parallel_batching_groups_disjoint_and_orders_overlapping() {
+        // Disjoint and touching intervals on the same heap/resource emit in a single parallel batch.
+        let disjoint: &[Span] = &[
+            Some((1, 0, 4096)),
+            Some((1, 4096, 8192)),
+            Some((1, 16384, 20480)),
+            Some((2, 0, 4096)),
+        ];
+        assert_eq!(runs_apart(disjoint.len(), |j, k| meet(disjoint[j], disjoint[k])), vec![0..4]);
+
+        // Overlapping intervals stay ordered in separate batches while disjoint tails share a batch.
+        let overlapping: &[Span] = &[
+            Some((1, 0, 4096)),
+            Some((1, 2048, 6144)),
+            Some((1, 6144, 8192)),
+            None,
+            Some((2, 0, 4096)),
+            Some((1, 8192, 12288)),
+        ];
+        let runs = runs_apart(overlapping.len(), |j, k| meet(overlapping[j], overlapping[k]));
+        assert_eq!(runs, vec![0..1, 1..3, 3..4, 4..6]);
+        for r in &runs {
+            for j in r.clone() {
+                for k in j + 1..r.end {
+                    assert!(!meet(overlapping[j], overlapping[k]), "{j} and {k} share bytes");
+                }
+            }
+        }
+        assert_eq!(runs_apart(0, |_, _| true), Vec::<Range<usize>>::new());
+
+        // Committed vs pooled namespaces never collide, and disjoint mips on one committed resource batch together.
+        let c_mip0 = committed_span(0x1000, 4, 2, [0, 1, 0, 1, 0, 1]);
+        let c_mip1 = committed_span(0x1000, 4, 2, [1, 1, 0, 1, 0, 1]);
+        let c_whole = committed_span(0x1000, 4, 2, WHOLE);
+        let c_other = committed_span(0x2000, 4, 2, WHOLE);
+        let p_heap0 = pooled_span(Some(0x1000));
+        let p_heap1 = pooled_span(Some(0x2000));
+        assert!(!meet(c_mip0, c_mip1));
+        assert!(meet(c_mip0, c_whole));
+        assert!(!meet(c_whole, c_other));
+        assert!(!meet(c_whole, p_heap0));
+        assert!(!meet(p_heap0, p_heap1));
+        assert!(meet(p_heap0, pooled_span(Some(0x1000))));
+        assert!(meet(p_heap0, pooled_span(None)));
+
+        // Non-contiguous multi-slice partial-mip range conservatively covers whole resource.
+        let non_contig = committed_span(0x1000, 4, 2, [0, 1, 0, 2, 0, 1]);
+        assert!(meet(non_contig, committed_span(0x1000, 4, 2, [3, 1, 1, 1, 0, 1])));
+
+        // `level_bytes` handles block-compressed and 3D formats.
+        assert_eq!(level_bytes((5, 5, 1), 4, 16), 64);
+        assert_eq!(level_bytes((2, 2, 3), 1, 4), 48);
+    }
+
+    #[test]
+    fn discard_extents_pack_unpack_and_reclassify() {
+        let ext = Extents::new();
+        assert_eq!(ext.resolved().len(), 0);
+        ext.publish(QUALITY.0, QUALITY.1);
+        assert_eq!(ext.sizes(), QUALITY);
+        assert!(ext.resolved().get(&class(26, QUALITY.0, 1, 0x3)).is_some_and(|&(_, need)| !need));
+        assert!(ext.resolved().get(&radiance(QUALITY.0)).is_some_and(|&(_, need)| need));
+        // Invalid render > output resets resolved map to empty.
+        ext.publish((4096, 1440), QUALITY.1);
+        assert!(ext.resolved().is_empty());
+        assert_eq!(unpack(pack(BALANCED.0, BALANCED.1)), BALANCED);
+    }
+}

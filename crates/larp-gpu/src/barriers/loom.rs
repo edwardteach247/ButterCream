@@ -1020,6 +1020,7 @@ fn split_gfx_only_for_dispatch(
 
 /// Periodic 30 s Loom telemetry summary (called from `Meter`).
 pub(crate) fn second(frames: f64) {
+    super::discard_zero::poll(frames);
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     static FRAMES: Mutex<f64> = Mutex::new(0.0);
     if !on() {
