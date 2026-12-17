@@ -29,7 +29,7 @@
 //! upscaler colour target).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -132,11 +132,75 @@ fn config() -> &'static Config {
     })
 }
 
-/// Whether automatic reactive mask capture/generation is enabled.
-#[inline]
+static ENABLED: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
+static DLSS_WANTED: AtomicU8 = AtomicU8::new(0); // 0 = uninit, 1 = off, 2 = on
+
+/// Whether automatic reactive mask capture/generation is enabled (`AtomicU8` fast-cache).
+#[inline(always)]
 #[allow(dead_code)]
 pub(crate) fn enabled() -> bool {
-    config().enabled
+    match ENABLED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => enabled_slow(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn enabled_slow() -> bool {
+    let on = config().enabled;
+    ENABLED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[inline(always)]
+fn dlss_wanted_fast() -> bool {
+    match DLSS_WANTED.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => dlss_wanted_slow(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dlss_wanted_slow() -> bool {
+    let on = crate::dlss::wanted();
+    DLSS_WANTED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+/// Only AMD FidelityFX FSR (`ffx::Library::Amd`) consumes `fsr_reactive` snapshots;
+/// when `OWN` is active without NGX, `dlss::create_context` can fall back to AMD FSR.
+#[inline(always)]
+const fn upscaler_needs_capture(upscaler: u32, has_ngx: bool, fsr_ready: bool) -> bool {
+    fsr_ready && (upscaler == crate::dlss::FSR || (upscaler == crate::dlss::OWN && !has_ngx))
+}
+
+/// True only when AMD FSR can actually run for the current upscaler choice
+/// (live-updates on F10 upscaler toggles; lock-free).
+#[inline(always)]
+pub(crate) fn amd_fsr_active() -> bool {
+    if !dlss_wanted_fast() {
+        return false;
+    }
+    let u = crate::dlss::upscaler();
+    if u != crate::dlss::FSR && u != crate::dlss::OWN {
+        return false;
+    }
+    upscaler_needs_capture(
+        u,
+        crate::dlss::ngx().is_some(),
+        crate::fsr::ready(crate::ffx::Library::Amd),
+    )
+}
+
+/// True only when `LARP_FSR_REACTIVE` is enabled AND AMD FSR is currently active.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn active() -> bool {
+    enabled() && amd_fsr_active()
 }
 
 /// Host `ID3D12Resource*` addresses recently seen as `color` (slot 0) in an AMD
@@ -152,14 +216,14 @@ fn note_upscale_color(host_addr: usize) {
     if !UPSCALE_COLORS.iter().any(|s| s.load(Ordering::Relaxed) == host_addr) {
         let idx = UPSCALE_COLORS_NEXT.fetch_add(1, Ordering::Relaxed) as usize % UPSCALE_COLORS.len();
         UPSCALE_COLORS[idx].store(host_addr, Ordering::Relaxed);
-        HAVE_UPSCALE_COLOR.store(true, Ordering::Relaxed);
+        HAVE_UPSCALE_COLOR.store(true, Ordering::Release);
     }
 }
 
 #[inline]
 fn is_upscale_color(host_addr: usize) -> bool {
     host_addr != 0
-        && HAVE_UPSCALE_COLOR.load(Ordering::Relaxed)
+        && HAVE_UPSCALE_COLOR.load(Ordering::Acquire)
         && UPSCALE_COLORS.iter().any(|s| s.load(Ordering::Relaxed) == host_addr)
 }
 
@@ -195,6 +259,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// Per-list reactive copy id keyed by `list.list.as_raw() as usize`, keeping
 /// `HostList` untouched outside this module.
 static LIST_COPIES: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+/// Mirrors `!LIST_COPIES.is_empty()`; written strictly under `LIST_COPIES` with
+/// `Ordering::Release` and read lock-free with `Ordering::Acquire` so hot calls
+/// never touch the mutex while idle and never miss a newly inserted copy (`V4-A2`).
+static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,7 +272,17 @@ fn list_key(list: &HostList) -> usize {
     list.list.as_raw() as usize
 }
 
+#[inline]
 fn list_reactive_copy(key: usize) -> u64 {
+    if !HAS_COPIES.load(Ordering::Acquire) {
+        return 0;
+    }
+    list_reactive_copy_slow(key)
+}
+
+#[cold]
+#[inline(never)]
+fn list_reactive_copy_slow(key: usize) -> u64 {
     let copies = lock(&LIST_COPIES);
     copies.iter().find(|&&(k, _)| k == key).map_or(0, |&(_, id)| id)
 }
@@ -219,15 +297,47 @@ fn mark_list_reactive_copy(key: usize, id: u64) {
         }
         copies.push((key, id));
     }
+    HAS_COPIES.store(true, Ordering::Release);
 }
 
+#[inline]
 fn take_list_reactive_copy(key: usize) -> u64 {
+    if !HAS_COPIES.load(Ordering::Acquire) {
+        return 0;
+    }
+    take_list_reactive_copy_slow(key)
+}
+
+#[cold]
+#[inline(never)]
+fn take_list_reactive_copy_slow(key: usize) -> u64 {
     let mut copies = lock(&LIST_COPIES);
     if let Some(i) = copies.iter().position(|&(k, _)| k == key) {
-        copies.swap_remove(i).1
+        let id = copies.swap_remove(i).1;
+        if copies.is_empty() {
+            HAS_COPIES.store(false, Ordering::Release);
+        }
+        id
     } else {
+        if copies.is_empty() {
+            HAS_COPIES.store(false, Ordering::Release);
+        }
         0
     }
+}
+
+/// Drops any leftover tracked copies when AMD FSR is switched off live (e.g. F10
+/// FSR -> DLSS) so `HAS_COPIES` returns to `false` without pinning stale captures.
+#[cold]
+#[inline(never)]
+fn clear_inactive_copies() {
+    {
+        let mut copies = lock(&LIST_COPIES);
+        copies.clear();
+        HAS_COPIES.store(false, Ordering::Release);
+    }
+    lock(&PENDING).clear();
+    lock(&SUBMITTED).clear();
 }
 
 const OPAQUE_RING: usize = 6;
@@ -384,10 +494,10 @@ fn already_captured(target_addr: usize) -> bool {
 /// ring using an explicit `LAYOUT_RENDER_TARGET` barrier.
 #[allow(dead_code)]
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, alpha_blend: bool) {
-    let cfg = config();
-    if !cfg.enabled || !HAVE_UPSCALE_COLOR.load(Ordering::Relaxed) {
+    if !HAVE_UPSCALE_COLOR.load(Ordering::Acquire) || !active() {
         return;
     }
+    let cfg = config();
     let lkey = list_key(list);
     if list_reactive_copy(lkey) != 0 {
         return;
@@ -508,10 +618,10 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// `from` -> `to`, while `from` is already in `COPY_SOURCE` layout.
 #[allow(dead_code)]
 pub(crate) fn after_title_copy(list: &HostList, src: This, from: &ID3D12Resource, to: &ID3D12Resource) {
-    let cfg = config();
-    if !cfg.enabled || !HAVE_UPSCALE_COLOR.load(Ordering::Relaxed) {
+    if !HAVE_UPSCALE_COLOR.load(Ordering::Acquire) || !active() {
         return;
     }
+    let cfg = config();
     let from_addr = from.as_raw() as usize;
     if !is_upscale_color(from_addr) {
         return;
@@ -589,10 +699,28 @@ pub(crate) fn after_title_copy(list: &HostList, src: This, from: &ID3D12Resource
 }
 
 /// Promotes any pending pre-alpha copy recorded on `list` from `PENDING` to `SUBMITTED`.
+/// Fast-paths on a single `Acquire` load of `HAS_COPIES` so idle lists (and all lists
+/// when AMD FSR is inactive) never lock `LIST_COPIES` (`V4-A2`).
+#[inline]
 #[allow(dead_code)]
 pub(crate) fn list_submitted(list: &HostList) {
+    if !HAS_COPIES.load(Ordering::Acquire) {
+        return;
+    }
+    list_submitted_slow(list);
+}
+
+#[cold]
+#[inline(never)]
+fn list_submitted_slow(list: &HostList) {
+    if !active() {
+        clear_inactive_copies();
+        return;
+    }
     let id = take_list_reactive_copy(list_key(list));
-    submitted(id);
+    if id != 0 {
+        submitted(id);
+    }
 }
 
 /// Called from `crate::host` when a command list is submitted: if it recorded
@@ -808,14 +936,63 @@ mod tests {
         assert!(parse_bool(Some("yes"), false));
     }
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn per_list_reactive_copy_tracking_marks_reads_and_takes_once() {
+        let _guard = lock(&TEST_LOCK);
+        clear_inactive_copies();
         let key = 0xDEAD_BEEF_1234;
+        let key2 = 0xDEAD_BEEF_5678;
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
         assert_eq!(list_reactive_copy(key), 0);
         mark_list_reactive_copy(key, 42);
+        assert!(HAS_COPIES.load(Ordering::Acquire));
         assert_eq!(list_reactive_copy(key), 42);
-        assert_eq!(take_list_reactive_copy(key), 42);
+        mark_list_reactive_copy(key, 43);
+        mark_list_reactive_copy(key2, 99);
+        assert_eq!(take_list_reactive_copy(key), 43);
+        assert!(HAS_COPIES.load(Ordering::Acquire));
         assert_eq!(list_reactive_copy(key), 0);
         assert_eq!(take_list_reactive_copy(key), 0);
+        assert_eq!(take_list_reactive_copy(key2), 99);
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn upscaler_needs_capture_only_for_amd_fsr_or_own_without_ngx() {
+        assert!(upscaler_needs_capture(crate::dlss::FSR, false, true));
+        assert!(upscaler_needs_capture(crate::dlss::FSR, true, true));
+        assert!(!upscaler_needs_capture(crate::dlss::FSR, false, false));
+        assert!(upscaler_needs_capture(crate::dlss::OWN, false, true));
+        assert!(!upscaler_needs_capture(crate::dlss::OWN, true, true));
+        assert!(!upscaler_needs_capture(crate::dlss::OWN, false, false));
+        // DLSS (1) and other non-FSR upscalers never need reactive capture.
+        assert!(!upscaler_needs_capture(1, true, true));
+        assert!(!upscaler_needs_capture(3, false, true));
+    }
+
+    #[test]
+    fn concurrent_mark_and_take_never_misses_a_copy() {
+        let _guard = lock(&TEST_LOCK);
+        clear_inactive_copies();
+        const THREADS: usize = 4;
+        const ITERS: usize = 512;
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                s.spawn(move || {
+                    let base = 0x10_0000 + t * 0x1000;
+                    for i in 1..=ITERS {
+                        let key = base + (i & 7);
+                        let id = ((t as u64 + 1) << 32) | i as u64;
+                        mark_list_reactive_copy(key, id);
+                        assert!(HAS_COPIES.load(Ordering::Acquire));
+                        assert_eq!(take_list_reactive_copy(key), id);
+                    }
+                });
+            }
+        });
+        assert!(!HAS_COPIES.load(Ordering::Acquire));
+        assert!(lock(&LIST_COPIES).is_empty());
     }
 }
