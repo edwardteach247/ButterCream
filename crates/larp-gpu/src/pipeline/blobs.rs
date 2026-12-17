@@ -1504,6 +1504,7 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    super::make::save_stall_history();
     if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
         pack.flush_index();
     }

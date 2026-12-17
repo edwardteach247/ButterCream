@@ -2,8 +2,10 @@
 //!
 //! Controlled by `LARP_GPU_DETILE`:
 //! - `0` / `off` / `false` / `no`: CPU 4x WC-burst detile.
-//! - unset / `auto`: CPU detile on `<= 20 GiB` cards (saves GPU cycles on GPU-bound cards),
-//!   auto-enabled GPU compute detile for `>= 256 KiB` mips on `>= 20 GiB` GPUs (RTX 4090/5090).
+//! - unset / `auto`: CPU detile on `< 20 GiB` cards (saves GPU cycles on GPU-bound cards),
+//!   auto-enabled GPU compute detile for `>= 16 KiB` mips on `>= 20 GiB` GPUs (RTX 4090/5090),
+//!   overridable in bytes via `LARP_AUTO_DETILE_BYTES` (e.g. `65536`–`262144`, `0` = all sizes;
+//!   `W10C-4`, after `extraSousacy` `0a0495e6`).
 //! - `1` / `on` / `true`: GPU compute detile for eligible textures `>= 64 KiB`.
 //! - `<N>` (positive integer in KiB, e.g. `256`): GPU compute detile for `>= N KiB`.
 
@@ -65,13 +67,39 @@ pub(crate) struct Batch {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Batch {}
 
-/// Minimum dedicated VRAM to auto-offload (`>= 16 KiB`) mip detiles to GPU compute (Wave D.4).
+/// Minimum dedicated VRAM to auto-offload mip detiles to GPU compute (Wave D.4).
 const AUTO_VRAM_THRESHOLD: u64 = 20 << 30;
+/// Default auto-offload floor (`16 KiB`) on `>= 20 GiB` GPUs until ABBA-profiled.
 const AUTO_DETILE_BYTES: u64 = 16 * 1024;
+/// Upper clamp for `LARP_AUTO_DETILE_BYTES` (above `MAX_OP_BYTES` disables GPU detile cleanly).
+const AUTO_DETILE_MAX_BYTES: u64 = MAX_OP_BYTES + 1;
 
-fn parse_threshold_for_vram(val: Option<&str>, adapter_vram: u64) -> Option<u64> {
+fn parse_auto_detile_bytes(val: Option<&str>) -> u64 {
+    let Some(raw) = val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AUTO_DETILE_BYTES;
+    };
+    match raw.parse::<u64>() {
+        Ok(bytes) => bytes.min(AUTO_DETILE_MAX_BYTES),
+        Err(_) => {
+            tracing::warn!(
+                value = raw,
+                "LARP_AUTO_DETILE_BYTES: expected byte count; using default {}",
+                AUTO_DETILE_BYTES
+            );
+            AUTO_DETILE_BYTES
+        }
+    }
+}
+
+/// VRAM-tier-aware auto-offload floor (`>= 20 GiB` GPUs only; `< 20 GiB` stays CPU
+/// unless `LARP_GPU_DETILE` explicitly opts in).
+fn auto_threshold_for_vram(adapter_vram: u64, auto_override: Option<&str>) -> Option<u64> {
+    (adapter_vram >= AUTO_VRAM_THRESHOLD).then(|| parse_auto_detile_bytes(auto_override))
+}
+
+fn parse_threshold_for_vram(val: Option<&str>, auto_override: Option<&str>, adapter_vram: u64) -> Option<u64> {
     match val.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "auto") => (adapter_vram >= AUTO_VRAM_THRESHOLD).then_some(AUTO_DETILE_BYTES),
+        None | Some("" | "auto") => auto_threshold_for_vram(adapter_vram, auto_override),
         Some("0" | "off" | "false" | "no") => None,
         Some("1" | "on" | "true" | "yes") => Some(64 * 1024),
         Some(s) => match s.parse::<u64>() {
@@ -91,10 +119,12 @@ pub(crate) fn threshold_bytes() -> Option<u64> {
     static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
         let env = std::env::var("LARP_GPU_DETILE").ok();
+        let auto_env = std::env::var("LARP_AUTO_DETILE_BYTES").ok();
         let vram = crate::host::host().map_or(0, |h| h.adapter_memory());
-        let t = parse_threshold_for_vram(env.as_deref(), vram);
+        let t = parse_threshold_for_vram(env.as_deref(), auto_env.as_deref(), vram);
         match t {
             Some(bytes) => tracing::info!(
+                threshold_bytes = bytes,
                 threshold_kib = bytes / 1024,
                 vram_gib = vram >> 30,
                 "gpu_detile: LARP_GPU_DETILE active (compute detiling for >= {} KiB streamed mips)",
@@ -792,14 +822,24 @@ mod tests {
 
     #[test]
     fn threshold_parsing_handles_all_modes() {
-        assert_eq!(parse_threshold_for_vram(None, 12 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("auto"), 12 << 30), None);
-        assert_eq!(parse_threshold_for_vram(None, 24 << 30), Some(16 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("auto"), 32 << 30), Some(16 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("0"), 32 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("off"), 32 << 30), None);
-        assert_eq!(parse_threshold_for_vram(Some("1"), 12 << 30), Some(64 * 1024));
-        assert_eq!(parse_threshold_for_vram(Some("512"), 12 << 30), Some(512 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, None, 12 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("auto"), None, 12 << 30), None);
+        // `< 20 GiB` stays CPU in auto mode even when `LARP_AUTO_DETILE_BYTES` is set.
+        assert_eq!(parse_threshold_for_vram(None, Some("262144"), 12 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("auto"), Some("65536"), (20 << 30) - 1), None);
+        // `>= 20 GiB` uses safe 16 KiB default and honors `LARP_AUTO_DETILE_BYTES` override.
+        assert_eq!(parse_threshold_for_vram(None, None, 20 << 30), Some(16 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, None, 24 << 30), Some(16 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("auto"), None, 32 << 30), Some(16 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, Some("65536"), 24 << 30), Some(64 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("auto"), Some(" 262144 "), 32 << 30), Some(256 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, Some("0"), 24 << 30), Some(0));
+        assert_eq!(parse_threshold_for_vram(None, Some("bogus"), 24 << 30), Some(16 * 1024));
+        assert_eq!(parse_threshold_for_vram(None, Some("999999999999"), 32 << 30), Some(AUTO_DETILE_MAX_BYTES));
+        assert_eq!(parse_threshold_for_vram(Some("0"), Some("65536"), 32 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("off"), Some("65536"), 32 << 30), None);
+        assert_eq!(parse_threshold_for_vram(Some("1"), None, 12 << 30), Some(64 * 1024));
+        assert_eq!(parse_threshold_for_vram(Some("512"), None, 12 << 30), Some(512 * 1024));
     }
 
     #[test]
