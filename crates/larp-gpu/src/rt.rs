@@ -3532,13 +3532,22 @@ fn range_at(dest: u64) -> Option<BlockRange> {
 /// acceleration structure invalidates its contents). Else refused and counted; the caller ends
 /// the record at `dest` in submission order (`#6887`).
 fn placed(dest: u64, need: u64, what: &'static str) -> Option<(BlockRange, Option<Arc<Span>>)> {
+    placed_from_block(dest, range_at(dest), need, what)
+}
+
+fn placed_from_block(
+    dest: u64,
+    block: Option<BlockRange>,
+    need: u64,
+    what: &'static str,
+) -> Option<(BlockRange, Option<Arc<Span>>)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
         }
         None
     };
-    match range_at(dest) {
+    match block {
         None | Some(BlockRange { range: 0, .. }) => refuse(Some(C_UNPLACED)),
         Some(block) if need > block.range => {
             let range = block.range;
@@ -4303,29 +4312,64 @@ fn refit_route_decide(
     Refit::Lease
 }
 
+/// Pre-fetched per-entry snapshot of `MAP[dest]` captured under `built()`'s single `map_read()`.
+struct Standing {
+    ready_source: Option<BuildSource>,
+    refit_lease: bool,
+    prebuilt_leased: bool,
+    reusable: Option<(BlockRange, Option<Arc<Span>>)>,
+}
+
+/// Returns `true` when an already-validated standing title `BlockRange` proves `Refit::Title`
+/// without re-querying `range_at(dest)` (which locks the title BVH arena and `BLOCKS`).
+#[inline]
+fn refit_can_skip_range_probe(
+    refit_lease: bool,
+    prebuilt_leased: bool,
+    updating: bool,
+    reusable_range: Option<u64>,
+    need: u64,
+) -> bool {
+    !refit_lease && !prebuilt_leased && updating && reusable_range.is_some_and(|r| r > 0 && need <= r)
+}
+
 /// Decides where a BLAS `PERFORM_UPDATE` goes under `LARP_RT_REFIT_LEASE`
-/// (`55-larp-lite`): called with NO `MAP` lock held (`range_at` may lock title arena).
-fn refit_route(dest: u64, job: &Job, standing: bool, need: u64) -> Refit {
-    let (already_refit_leased, prebuilt_leased) = {
-        let g = map_read();
-        let s = g.as_ref().and_then(|m| m.get(&dest));
-        let refit_compat = s.filter(|s| s.refit_lease).map(|s| {
-            structure_refit_ready(&s.abandoned)
-                && BuildSource::from(s).can_update(job.top, job.flags, job.geom_sig, s.gpu)
-        });
-        let prebuilt = s.is_some_and(|s| s.lease.is_some());
-        (refit_compat, prebuilt)
-    };
-    if let Some(in_place) = already_refit_leased {
-        REFIT[if in_place { R_LEASE_UPDATES } else { R_LEASE_REBUILDS }].fetch_add(1, Ordering::Relaxed);
-        return Refit::Lease;
+/// (`55-larp-lite`) using `built()`'s pre-fetched `standing` snapshot; called with NO `MAP`
+/// lock held (`range_at` may lock title arena). Returns `(decision, probed)` where `probed` is
+/// `Some(result)` when `range_at(dest)` was called so the caller can reuse it in `placed_from_block`.
+fn refit_route(
+    dest: u64,
+    job: &Job,
+    standing: Option<&Standing>,
+    updating: bool,
+    need: u64,
+) -> (Refit, Option<Option<BlockRange>>) {
+    if let Some(st) = standing {
+        if st.refit_lease {
+            let in_place = st
+                .ready_source
+                .is_some_and(|src| src.can_update(job.top, job.flags, job.geom_sig, src.gpu));
+            REFIT[if in_place { R_LEASE_UPDATES } else { R_LEASE_REBUILDS }].fetch_add(1, Ordering::Relaxed);
+            return (Refit::Lease, None);
+        }
+        if refit_can_skip_range_probe(
+            false,
+            st.prebuilt_leased,
+            updating,
+            st.reusable.as_ref().map(|(b, _)| b.range),
+            need,
+        ) {
+            return (Refit::Title, None);
+        }
     }
-    let title_range = range_at(dest).map(|b| b.range);
-    let decision = refit_route_decide(None, prebuilt_leased, title_range, standing, need);
+    let prebuilt_leased = standing.is_some_and(|st| st.prebuilt_leased);
+    let probed = range_at(dest);
+    let title_range = probed.as_ref().map(|b| b.range);
+    let decision = refit_route_decide(None, prebuilt_leased, title_range, updating, need);
     if decision == Refit::Lease {
         lease_said(dest, job.info.ResultDataMaxSizeInBytes, title_range.unwrap_or(0));
     }
-    decision
+    (decision, Some(probed))
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -4370,26 +4414,40 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     };
     let u64_w = |w: &[u32; 20], idx: usize| u64::from(w[idx]) | (u64::from(w[idx + 1]) << 32);
     // Every description's scratch address (+0x28 = words 10..12): each build's range
-    // ends where the next of the call begins.
-    let sorted_scratches: Vec<u64> = if count > 1 {
-        let mut s: Vec<u64> = raw_descs
-            .iter()
-            .map(|w| u64_w(w, 10))
-            .filter(|&a| a != 0)
-            .collect();
-        s.sort_unstable();
-        s.dedup();
-        s
+    // ends where the next of the call begins (stack-allocated for `n <= STACK_DESCS`).
+    let mut stack_scratches = [0u64; STACK_DESCS];
+    let mut heap_scratches: Vec<u64> = Vec::new();
+    let sorted_scratches: &[u64] = if count > 1 {
+        if n <= STACK_DESCS {
+            let mut len = 0usize;
+            for w in raw_descs {
+                let a = u64_w(w, 10);
+                if a != 0 {
+                    stack_scratches[len] = a;
+                    len += 1;
+                }
+            }
+            stack_scratches[..len].sort_unstable();
+            let mut uniq = 0usize;
+            for idx in 0..len {
+                if uniq == 0 || stack_scratches[idx] != stack_scratches[uniq - 1] {
+                    stack_scratches[uniq] = stack_scratches[idx];
+                    uniq += 1;
+                }
+            }
+            &stack_scratches[..uniq]
+        } else {
+            heap_scratches.extend(raw_descs.iter().map(|w| u64_w(w, 10)).filter(|&a| a != 0));
+            heap_scratches.sort_unstable();
+            heap_scratches.dedup();
+            &heap_scratches
+        }
     } else {
-        Vec::new()
+        &[]
     };
     let mut last_scratch: Option<Arc<crate::shadow::Shadow>> = None;
     let mut shadow_cache = ShadowCache::default();
     let mut jobs: Vec<Job> = Vec::with_capacity(count as usize);
-    // Pre-fetch standing-structure metadata for update jobs (`flags & 0x20`) under
-    // ONE short `map_read()` scope so `MAP` is NEVER held across `job_from_header`,
-    // `placed` (takes title arena locks), `title_scratch`, or `record`.
-    type Standing = (BuildSource, Option<(BlockRange, Option<Arc<Span>>)>);
     // Drain any colliding in-flight `larp-rt-record` destination BEFORE mutating `MAP`
     // (`reuse`/`clear_destination`/`placed`) or reading `standing_infos` (1-ns fast path
     // whenever `larp-rt-record` is caught up).
@@ -4400,6 +4458,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         }),
         WAIT_BUILT,
     );
+    // Pre-fetch standing-structure metadata (including `refit_route` flags) for update jobs
+    // (`flags & 0x20`) under ONE short `map_read()` scope so `MAP` is NEVER held across
+    // `job_from_header`, `placed` (takes title arena locks), `title_scratch`, or `record`,
+    // and `refit_route` / refused-update accounting never re-acquire `map_read()`.
     let any_update = raw_descs.iter().any(|w| u64_w(w, 0) != 0 && (w[3] & 0x20) != 0);
     let mut standing_infos: Vec<Option<Standing>> = if any_update {
         let guard = map_read();
@@ -4410,29 +4472,41 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 if dest == 0 || (w[3] & 0x20) == 0 {
                     return None;
                 }
-                guard
-                    .as_ref()
-                    .and_then(|m| m.get(&dest))
-                    .filter(|s| structure_refit_ready(&s.abandoned))
-                    .map(|s| {
-                        let source = BuildSource::from(s);
-                        let reusable = (s.lease.is_none() && s.block_range >= s.size).then(|| {
-                            (
-                                BlockRange {
-                                    resource: s.resource.clone(),
-                                    range: s.block_range,
-                                    sparse: s.sparse_loc.clone(),
-                                },
-                                s.span.clone(),
-                            )
-                        });
-                        (source, reusable)
-                    })
+                guard.as_ref().and_then(|m| m.get(&dest)).map(|s| {
+                    let ready_source = structure_refit_ready(&s.abandoned).then(|| BuildSource::from(s));
+                    let reusable = (ready_source.is_some() && s.lease.is_none() && s.block_range >= s.size).then(|| {
+                        (
+                            BlockRange {
+                                resource: s.resource.clone(),
+                                range: s.block_range,
+                                sparse: s.sparse_loc.clone(),
+                            },
+                            s.span.clone(),
+                        )
+                    });
+                    Standing {
+                        ready_source,
+                        refit_lease: s.refit_lease,
+                        prebuilt_leased: s.lease.is_some(),
+                        reusable,
+                    }
+                })
             })
             .collect()
     } else {
         Vec::new()
     };
+    let drop_later_standing = |infos: &mut [Option<Standing>], target: u64, from: usize| {
+        if infos.is_empty() {
+            return;
+        }
+        for (j, slot) in infos.iter_mut().enumerate().skip(from) {
+            if u64_w(&raw_descs[j], 0) == target {
+                *slot = None;
+            }
+        }
+    };
+    let refit_lease_on = refit_lease();
     // O(1) prior-dest lookup for batches > 8 entries (eliminates O(N^2) scans across 300+ item batches).
     let mut seen_dests: Option<crate::host::FastMap<u64, usize>> =
         (n > 8).then(|| crate::host::FastMap::with_capacity_and_hasher(n, Default::default()));
@@ -4472,25 +4546,28 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             reuse(dest, hit, None);
             continue;
         }
+        let mut standing = if (w[3] & 0x20) != 0 {
+            standing_infos.get_mut(i).and_then(Option::take)
+        } else {
+            None
+        };
         if let Some(mut job) = job_from_header(dest, hdr_words, Some(&mut shadow_cache)) {
             job.posts = posts;
             size_job(ready, &mut job);
-            let mut standing = if job.flags & 0x20 != 0 {
-                standing_infos.get_mut(i).and_then(Option::take)
-            } else {
-                None
-            };
             let has_prior_same_dest = prior_idx.is_some();
             let prior_job = prior_idx.map(|idx| &jobs[idx]);
-            let plan = job.reservation_with_prior(prior_job, || standing.as_ref().map(|(src, _)| *src));
+            let plan = job.reservation_with_prior(prior_job, || standing.as_ref().and_then(|st| st.ready_source));
             let need = plan.bytes;
             let update = !job.top && job.flags & 0x20 != 0;
-            let keep_update = update && refit_lease();
+            let keep_update = update && refit_lease_on;
+            let mut probed_block: Option<Option<BlockRange>> = None;
             if keep_update && !has_prior_same_dest && built_key.is_none() {
-                match refit_route(dest, &job, plan.updating(), need) {
+                let (decision, probed) = refit_route(dest, &job, standing.as_ref(), plan.updating(), need);
+                probed_block = probed;
+                match decision {
                     Refit::Lease => {
                         job.leased = true;
-                        let scratch = match title_scratch(u64_w(w, 10), &sorted_scratches, &mut last_scratch) {
+                        let scratch = match title_scratch(u64_w(w, 10), sorted_scratches, &mut last_scratch) {
                             Some(s) => Some(s),
                             None => {
                                 REFIT[R_LAYER_SCRATCH].fetch_add(1, Ordering::Relaxed);
@@ -4516,7 +4593,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 (None, None, 0)
             } else if plan.updating()
                 && !has_prior_same_dest
-                && let Some((blk, sp)) = standing.as_mut().and_then(|(_, r)| r.take())
+                && let Some((blk, sp)) = standing.as_mut().and_then(|st| st.reusable.take())
             {
                 (Some(blk), sp, need)
             } else {
@@ -4525,7 +4602,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                     (_, true) => "an incompatible update, a full build",
                     _ => "a build",
                 };
-                let Some((blk, sp)) = placed(dest, need, what) else {
+                let placed_res = match probed_block {
+                    Some(block) => placed_from_block(dest, block, need, what),
+                    None => placed(dest, need, what),
+                };
+                let Some((blk, sp)) = placed_res else {
                     if keep_update {
                         REFIT[R_ENDED].fetch_add(1, Ordering::Relaxed);
                     }
@@ -4537,12 +4618,13 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                         }
                     } else {
                         clear_destination(dest);
+                        drop_later_standing(&mut standing_infos, dest, i + 1);
                     }
                     continue;
                 };
                 (Some(blk), sp, need)
             };
-            let scratch = match title_scratch(u64_w(w, 10), &sorted_scratches, &mut last_scratch) {
+            let scratch = match title_scratch(u64_w(w, 10), sorted_scratches, &mut last_scratch) {
                 Some(s) => Some(s),
                 None if keep_update => {
                     REFIT[R_LAYER_SCRATCH].fetch_add(1, Ordering::Relaxed);
@@ -4557,6 +4639,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                         }
                     } else {
                         clear_destination(dest);
+                        drop_later_standing(&mut standing_infos, dest, i + 1);
                     }
                     continue;
                 }
@@ -4576,10 +4659,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             if let Some(map) = seen_dests.as_mut() {
                 map.insert(dest, idx);
             }
-        } else if refit_lease() && w[2] != 0 && (w[3] & 0x20) != 0 && prior_idx.is_none() {
+        } else if refit_lease_on && w[2] != 0 && (w[3] & 0x20) != 0 && prior_idx.is_none() {
             // `LARP_RT_REFIT_LEASE`: a BLAS update refused for its inputs leaves any
             // standing host structure untouched rather than deleting it for all future frames.
-            let is_standing = map_read().as_ref().is_some_and(|m| m.by_addr.contains_key(&dest));
+            let is_standing = standing.is_some();
             REFIT[if is_standing { R_KEPT } else { R_REFUSED_LEFT }].fetch_add(1, Ordering::Relaxed);
         } else if prior_idx.is_some() || any_instances {
             let idx = jobs.len();
@@ -4589,6 +4672,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             }
         } else {
             clear_destination(dest);
+            drop_later_standing(&mut standing_infos, dest, i + 1);
         }
     }
     if let Some(t0) = p78_t0 {
@@ -6656,6 +6740,15 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
         let _ = std::thread::Builder::new()
             .name("larp-rt-record".into())
             .spawn(|| {
+                // Match `subrender_lpt` (`p78: build_b`), `larp-encode`, and `larp-submit` so
+                // saturated frames cannot preempt `larp-rt-record` while sync TLAS waits on `done_cv`.
+                // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for this thread.
+                unsafe {
+                    let _ = windows::Win32::System::Threading::SetThreadPriority(
+                        windows::Win32::System::Threading::GetCurrentThread(),
+                        windows::Win32::System::Threading::THREAD_PRIORITY_ABOVE_NORMAL,
+                    );
+                }
                 let w = RT_RECORD_WORKER.wait();
                 loop {
                     let job = {
@@ -6668,7 +6761,10 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                     {
                         let _zone = larp_tracy::zone!("rt::async_record_batch");
                         let AsyncRecordJob { seq, ready, pending, payload, dests, post_dests } = job;
-                        match payload {
+                        // Defer dropping `jobs` / `pre_buf` / `dests` / `post_dests` / `pending`
+                        // until after `RT_RECORD_DONE` is published and waiters are woken.
+                        let mut drop_pre_post: Option<Arc<PostBuild>> = None;
+                        let drop_jobs = match payload {
                             AsyncRecordPayload::Builds { copies, mut jobs, rehydrate, pre_post, cache_after } => {
                                 let recorded = buildq::with_list(&pending, |c| {
                                     if !copies.is_empty() {
@@ -6690,6 +6786,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                             &mut pre_slots,
                                         );
                                     }
+                                    drop_pre_post = pre_buf;
                                 });
                                 if recorded.is_some() {
                                     if let Some((keyed, sent)) = cache_after {
@@ -6700,6 +6797,7 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                 } else {
                                     clear_refusals(&jobs);
                                 }
+                                Some(jobs)
                             }
                             AsyncRecordPayload::Copy { dest, source, compact, size, placement, span } => {
                                 let _ = buildq::with_list(&pending, |c| {
@@ -6716,34 +6814,43 @@ fn async_record_worker() -> &'static AsyncRecordWorker {
                                         Some(&pending),
                                     );
                                 });
+                                None
                             }
-                        }
-                        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-                        for d in dests {
-                            if let Some(cnt) = st.inflight_dests.get_mut(&d) {
-                                if *cnt <= 1 {
-                                    st.inflight_dests.remove(&d);
-                                } else {
-                                    *cnt -= 1;
-                                }
-                            }
-                        }
-                        if !post_dests.is_empty() {
-                            RT_RECORD_POST_INFLIGHT.fetch_sub(post_dests.len() as u64, Ordering::AcqRel);
-                            for pd in post_dests {
-                                if let Some(cnt) = st.inflight_post_dests.get_mut(&pd) {
+                        };
+                        let wake = {
+                            let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+                            for &d in &dests {
+                                if let Some(cnt) = st.inflight_dests.get_mut(&d) {
                                     if *cnt <= 1 {
-                                        st.inflight_post_dests.remove(&pd);
+                                        st.inflight_dests.remove(&d);
                                     } else {
                                         *cnt -= 1;
                                     }
                                 }
                             }
-                        }
-                        RT_RECORD_DONE.store(seq, Ordering::Release);
-                        if st.waiters > 0 {
+                            if !post_dests.is_empty() {
+                                RT_RECORD_POST_INFLIGHT.fetch_sub(post_dests.len() as u64, Ordering::AcqRel);
+                                for &pd in &post_dests {
+                                    if let Some(cnt) = st.inflight_post_dests.get_mut(&pd) {
+                                        if *cnt <= 1 {
+                                            st.inflight_post_dests.remove(&pd);
+                                        } else {
+                                            *cnt -= 1;
+                                        }
+                                    }
+                                }
+                            }
+                            RT_RECORD_DONE.store(seq, Ordering::Release);
+                            st.waiters > 0
+                        };
+                        if wake {
                             w.done_cv.notify_all();
                         }
+                        drop(drop_jobs);
+                        drop(drop_pre_post);
+                        drop(dests);
+                        drop(post_dests);
+                        drop(pending);
                     }
                 }
             });
@@ -6829,6 +6936,7 @@ fn enqueue_async_record(
         dests,
         post_dests,
     });
+    drop(st);
     if was_empty {
         w.work_cv.notify_one();
     }
@@ -6864,6 +6972,7 @@ fn enqueue_async_copy(
         dests,
         post_dests: Vec::new(),
     });
+    drop(st);
     if was_empty {
         w.work_cv.notify_one();
     }
@@ -12041,6 +12150,16 @@ mod live_parts_tests {
         assert_eq!(refit_route_decide(None, false, Some(8192), false, 4096), Refit::Title);
         assert_eq!(refit_route_decide(None, false, Some(2048), true, 4096), Refit::Keep);
         assert_eq!(refit_route_decide(None, false, Some(2048), false, 4096), Refit::Lease);
+        // Fast path skipping `range_at` only triggers for non-leased, updating, fitting ranges.
+        use super::refit_can_skip_range_probe;
+        assert!(refit_can_skip_range_probe(false, false, true, Some(4096), 4096));
+        assert!(refit_can_skip_range_probe(false, false, true, Some(8192), 4096));
+        assert!(!refit_can_skip_range_probe(true, false, true, Some(8192), 4096));
+        assert!(!refit_can_skip_range_probe(false, true, true, Some(8192), 4096));
+        assert!(!refit_can_skip_range_probe(false, false, false, Some(8192), 4096));
+        assert!(!refit_can_skip_range_probe(false, false, true, Some(2048), 4096));
+        assert!(!refit_can_skip_range_probe(false, false, true, Some(0), 0));
+        assert!(!refit_can_skip_range_probe(false, false, true, None, 4096));
     }
 
     #[test]
