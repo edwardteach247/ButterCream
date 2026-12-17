@@ -1,5 +1,12 @@
 //! Command allocators and command lists.
 //!
+//! GNU GPL v3 §7(b) attribution notices (GPL-3.0-or-later):
+//! - Includes Atlas Package (Atlas, Mid-Layer, Loom) — GPL-3.0-or-later
+//! - Contains work from Larp-Lite (https://git.gtahub.st/oplite/Larp-Lite), GPL-3.0-or-later.
+//! - Incorporates Scarlett sync-flag dispatch, metadata-only transition skip, and
+//!   legacy read-to-read buffer barrier elision adapted from `VIBox/VIBox`
+//!   (`c5f0031a`, `8f73d29e`, `7748fa50`, GPL-3.0-or-later) and `Delusion Native Trial`.
+//!
 //! The title's inlined code writes packets into a list only while its put
 //! pointer is below a limit, and calls the list's method otherwise. Our
 //! lists keep the pointer and every limit at zero, so every command reaches
@@ -2884,6 +2891,40 @@ fn resolve_legacy_barrier<T, H>(
     }
 }
 
+/// `D3D12_RESOURCE_BARRIER_FLAG` Xbox extension requesting no pipeline flush on
+/// metadata-only transitions (`VIBox/VIBox` `c5f0031a`, GPL-3.0-or-later).
+const PREVENT_PIPELINE_FLUSH: u32 = 0x10000;
+/// Xbox DCC/FMASK/HTILE metadata state bits (`d3d12_xs.h`).
+const XBOX_META_MASK: u32 = 0x7E00_0000;
+
+/// True when a legacy transition carries `PREVENT_PIPELINE_FLUSH` and only
+/// changes Xbox metadata bits (no host PC state change).
+#[inline]
+fn is_metadata_only_transition(flags: u32, before: u32, after: u32) -> bool {
+    (flags & PREVENT_PIPELINE_FLUSH != 0)
+        && (before & !XBOX_META_MASK) == (after & !XBOX_META_MASK)
+}
+
+/// True when a legacy buffer barrier (`kind == 0` transition or `kind == 2` UAV)
+/// requires a host UAV barrier; returns `false` only for pure read-to-read
+/// transitions (non-zero `D3D12_RESOURCE_STATES` consisting strictly of read-only
+/// bits after stripping `XBOX_META_MASK`, so `COMMON == 0`, all write states,
+/// `RAYTRACING_ACCELERATION_STRUCTURE`, and reserved/unknown bits stay conservative).
+#[inline]
+fn legacy_buffer_needs_uav(kind: u32, before: u32, after: u32) -> bool {
+    // D3D12_RESOURCE_STATES read-only bits (`d3d12.h`): VB/CBV, IB, DEPTH_READ,
+    // NON_PIXEL_SRV, PIXEL_SRV, INDIRECT_ARGUMENT/PREDICATION, COPY_SOURCE,
+    // RESOLVE_SOURCE, VIDEO_{DECODE,PROCESS,ENCODE}_READ, SHADING_RATE_SOURCE.
+    const READ_ONLY_STATES: u32 =
+        0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x1_0000 | 0x4_0000 | 0x20_0000 | 0x100_0000;
+    if kind != 0 {
+        return true;
+    }
+    let b = before & !XBOX_META_MASK;
+    let a = after & !XBOX_META_MASK;
+    b == 0 || a == 0 || ((b | a) & !READ_ONLY_STATES) != 0
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
@@ -2902,11 +2943,17 @@ fn host_barrier(
         }
         if crate::resource::host_side(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            let after = b.last as u32;
+            if crate::barriers::sync_decode_enabled()
+                && is_metadata_only_transition(b.flags, before, after)
+            {
+                return None;
+            }
             transitions.push(crate::barriers::Transition {
                 resource: b.first as usize,
                 sub: subresource,
                 before,
-                after: b.last as u32,
+                after,
             });
         }
         return None;
@@ -3013,11 +3060,17 @@ pub(crate) fn barrier_on(list: &crate::host::HostList, barriers: &[Barrier]) {
     let mut copy_scratch = Vec::new();
     let scoped_on = crate::barriers::scoped_buffer_barriers();
     let scoped_multi = scoped_on && crate::barriers::scoped_multi_barriers();
+    let sync_decode = crate::barriers::sync_decode_enabled();
     for b in barriers {
         if b.kind != 1
             && !b.first.is_null()
             && let Some((addr, len)) = crate::resource::buffer_bytes(b.first)
         {
+            if sync_decode
+                && !legacy_buffer_needs_uav(b.kind, (b.second >> 32) as u32, b.last as u32)
+            {
+                continue;
+            }
             saw_buffer = true;
             if scoped_on && !need_null_uav && len > 0 {
                 if scoped_multi {
@@ -4526,13 +4579,19 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
 }
 
 pub(crate) fn sync_wait_on(list: &crate::host::HostList, flags: u32, control: u32) {
-    list.note_barrier_after_write();
+    let recorded = crate::barriers::sync_wait_flags(list, flags, control);
+    if recorded.is_some() {
+        list.note_barrier_after_write();
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::title_ordered_indirect(list);
+    }
     #[cfg(feature = "diagnostics")]
-    crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
-    crate::barriers::sync_wait(list);
-    #[cfg(feature = "diagnostics")]
-    crate::barriers::title_ordered_indirect(list);
-    let _ = (flags, control);
+    if let Some(g) = recorded {
+        let desc = format!("a global barrier {}", g.text());
+        crate::barriers::sync_seen(list, false, flags, control, &desc);
+    } else {
+        crate::barriers::sync_seen(list, false, flags, control, "nothing recorded (RO_CACHE_ONLY)");
+    }
 }
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
@@ -6395,5 +6454,29 @@ mod spec_guard_tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 2);
         assert_eq!(take_idle_from(&shards, &count, &bytes, 0).map(|m| m.0), Some(10));
         assert_eq!(take_idle_from(&shards, &count, &bytes, 1).map(|m| m.0), Some(11));
+    }
+
+    #[test]
+    fn legacy_barrier_metadata_skip_and_rar_buffer_uav_filter() {
+        use super::{PREVENT_PIPELINE_FLUSH, XBOX_META_MASK, is_metadata_only_transition, legacy_buffer_needs_uav};
+        // Metadata-only transition skipped only when PREVENT_PIPELINE_FLUSH is set and PC bits match.
+        assert!(is_metadata_only_transition(PREVENT_PIPELINE_FLUSH, 0x80, 0x80 | 0x0400_0000));
+        assert!(is_metadata_only_transition(PREVENT_PIPELINE_FLUSH, 0x04 | XBOX_META_MASK, 0x04));
+        assert!(!is_metadata_only_transition(0, 0x80, 0x80 | 0x0400_0000));
+        assert!(!is_metadata_only_transition(PREVENT_PIPELINE_FLUSH, 0x80, 0x40));
+        // Pure read-to-read legacy buffer transitions need no UAV barrier.
+        assert!(!legacy_buffer_needs_uav(0, 0x40, 0x80)); // NON_PIXEL_SRV -> PIXEL_SRV
+        assert!(!legacy_buffer_needs_uav(0, 0xAC3, 0x800 | 0x0800_0000)); // GENERIC_READ -> COPY_SOURCE + meta
+        assert!(!legacy_buffer_needs_uav(0, 0x1 | 0x2, 0x200)); // VB/CBV/IB -> INDIRECT_ARG
+        // COMMON (0), write states, and UAV barriers (kind=2) must keep UAV fallback.
+        assert!(legacy_buffer_needs_uav(0, 0, 0x80));
+        assert!(legacy_buffer_needs_uav(0, 0x80, 0));
+        assert!(legacy_buffer_needs_uav(0, 0x0200_0000, 0x80)); // meta-only == COMMON after strip
+        assert!(legacy_buffer_needs_uav(0, 0x8, 0x80)); // UAV -> SRV
+        assert!(legacy_buffer_needs_uav(0, 0x80, 0x400)); // SRV -> COPY_DEST
+        assert!(legacy_buffer_needs_uav(0, 0x8_0000, 0x80)); // VIDEO_PROCESS_WRITE -> SRV
+        assert!(legacy_buffer_needs_uav(0, 0x10_0000, 0x80)); // RESERVED_INTERNAL_100000 -> SRV
+        assert!(legacy_buffer_needs_uav(0, 0x40_0000, 0x80)); // RTAS -> SRV
+        assert!(legacy_buffer_needs_uav(2, 0x80, 0x80)); // kind=2 UAV barrier
     }
 }
