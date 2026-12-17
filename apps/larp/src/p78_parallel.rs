@@ -2100,12 +2100,19 @@ fn worker_loop(w: usize) {
     }
 }
 
-/// Installs the `V3-2.1` parallel hook at `base + 0x016E_FAB6` (`call 0x143261FD0`).
+/// Installs `build_b` (`0x143260DB0`) opt-in native recompilation
+/// (`LARP_RECOMP_BUILD_B=1`) and/or sub-loop profiling (`LARP_P78_PROFILE=1` /
+/// Tracy), plus the `V3-2.1` parallel hook at `base + 0x016E_FAB6`
+/// (`call 0x143261FD0`).
 pub fn install(blake3_hex: &str, base: usize) -> bool {
-    if !enabled() || !blake3_hex.starts_with(BUILD_1021) {
+    if !blake3_hex.starts_with(BUILD_1021) {
         return false;
     }
     IMAGE_BASE.store(base, Ordering::Release);
+    install_build_b_recomp_and_prof(blake3_hex, base);
+    if !enabled() {
+        return false;
+    }
     match build_cloned_code(base) {
         Ok(entries) => {
             for (w, &e) in entries.iter().enumerate() {
@@ -2578,4 +2585,449 @@ mod tests {
             h.join().unwrap();
         }
     }
+
+    #[test]
+    fn build_b_prof_stubs_decode_with_exact_targets_and_balanced_stack() {
+        let base = 0x1_4000_0000usize;
+        let stub_base = 0x1_4B20_0000usize;
+        let probe_addr = 0x7FF6_1234_5678usize;
+        let mut buf = Vec::new();
+        let mut patches = Vec::new();
+
+        build_b_emit_all_stubs(base, stub_base, probe_addr, &mut buf, &mut patches).unwrap();
+        assert_eq!(patches.len(), BUILD_B_RIP_SITES.len() + BUILD_B_VTBL_SITES.len());
+        assert!(buf.len() <= BUILD_B_STUB_BYTES);
+
+        // Verify every RIP-relative boundary patch decodes cleanly and preserves its target VA.
+        for (i, site) in BUILD_B_RIP_SITES.iter().enumerate() {
+            let (site_va, ref patch_bytes) = patches[i];
+            assert_eq!(site_va, base + site.rva);
+            assert_eq!(patch_bytes.len(), site.orig.len());
+            assert_eq!(patch_bytes[0], 0xE9);
+            let rel = i32::from_le_bytes(patch_bytes[1..5].try_into().unwrap());
+            let stub_va = ((site_va + 5) as i64 + i64::from(rel)) as usize;
+            let off = stub_va - stub_base;
+
+            let mut dec = Decoder::with_ip(64, &buf[off..], stub_va as u64, DecoderOptions::NONE);
+            let mut found_rip_target = false;
+            let mut jumped_back = false;
+            let mut stack_delta: i64 = 0;
+            for _ in 0..32 {
+                let ins = dec.decode();
+                assert!(!ins.is_invalid(), "invalid insn at {:#x}", ins.ip());
+                match ins.flow_control() {
+                    FlowControl::UnconditionalBranch => {
+                        assert_eq!(ins.near_branch_target() as usize, base + site.rva + site.orig.len());
+                        assert_eq!(stack_delta, 0, "unbalanced stack in stub {i}");
+                        jumped_back = true;
+                        break;
+                    }
+                    _ => {
+                        if ins.is_ip_rel_memory_operand() {
+                            assert_eq!(ins.ip_rel_memory_address() as usize, base + site.target_rva);
+                            found_rip_target = true;
+                        }
+                        if ins.mnemonic() == iced_x86::Mnemonic::Push || ins.mnemonic() == iced_x86::Mnemonic::Pushfq {
+                            stack_delta -= 8;
+                        } else if ins.mnemonic() == iced_x86::Mnemonic::Pop || ins.mnemonic() == iced_x86::Mnemonic::Popfq {
+                            stack_delta += 8;
+                        } else if ins.mnemonic() == iced_x86::Mnemonic::Sub
+                            && ins.op0_register() == iced_x86::Register::RSP
+                        {
+                            stack_delta -= ins.immediate(1) as i64;
+                        } else if ins.mnemonic() == iced_x86::Mnemonic::Add
+                            && ins.op0_register() == iced_x86::Register::RSP
+                        {
+                            stack_delta += ins.immediate(1) as i64;
+                        } else if ins.mnemonic() == iced_x86::Mnemonic::Call {
+                            assert_eq!(stack_delta.rem_euclid(16), 0, "misaligned probe call in stub {i}");
+                        }
+                    }
+                }
+            }
+            assert!(found_rip_target && jumped_back, "stub {i} incomplete");
+        }
+
+        // Verify vtable call stubs restore `rsp` (stack_delta == 0) before the indirect call
+        // so Win64 stack args `[rsp+0x20..0x38]` remain untouched.
+        for (k, site) in BUILD_B_VTBL_SITES.iter().enumerate() {
+            let idx = BUILD_B_RIP_SITES.len() + k;
+            let (site_va, ref patch_bytes) = patches[idx];
+            assert_eq!(site_va, base + site.rva);
+            let rel = i32::from_le_bytes(patch_bytes[1..5].try_into().unwrap());
+            let stub_va = ((site_va + 5) as i64 + i64::from(rel)) as usize;
+            let off = stub_va - stub_base;
+
+            let mut dec = Decoder::with_ip(64, &buf[off..], stub_va as u64, DecoderOptions::NONE);
+            let mut stack_delta: i64 = 0;
+            let mut indirect_calls = 0usize;
+            let mut jumped_back = false;
+            for _ in 0..64 {
+                let ins = dec.decode();
+                assert!(!ins.is_invalid(), "invalid insn in vtbl stub {k} at {:#x}", ins.ip());
+                if ins.flow_control() == FlowControl::UnconditionalBranch {
+                    assert_eq!(ins.near_branch_target() as usize, base + site.rva + site.orig.len());
+                    assert_eq!(stack_delta, 0);
+                    jumped_back = true;
+                    break;
+                }
+                if ins.mnemonic() == iced_x86::Mnemonic::Push || ins.mnemonic() == iced_x86::Mnemonic::Pushfq {
+                    stack_delta -= 8;
+                } else if ins.mnemonic() == iced_x86::Mnemonic::Pop || ins.mnemonic() == iced_x86::Mnemonic::Popfq {
+                    stack_delta += 8;
+                } else if ins.mnemonic() == iced_x86::Mnemonic::Sub
+                    && ins.op0_register() == iced_x86::Register::RSP
+                {
+                    stack_delta -= ins.immediate(1) as i64;
+                } else if ins.mnemonic() == iced_x86::Mnemonic::Add
+                    && ins.op0_register() == iced_x86::Register::RSP
+                {
+                    stack_delta += ins.immediate(1) as i64;
+                } else if ins.mnemonic() == iced_x86::Mnemonic::Call && ins.op0_kind() == OpKind::Memory {
+                    assert_eq!(stack_delta, 0, "vtbl stub {k} shifted rsp before indirect call");
+                    indirect_calls += 1;
+                }
+            }
+            assert_eq!(indirect_calls, 1);
+            assert!(jumped_back);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `V4-E1`: `build_b` (`0x143260DB0`) sub-loop instrumentation & opt-in recomp
+// ---------------------------------------------------------------------------
+
+use larp_recomp::rt_build::{
+    STAGE_COUNT as BB_STAGE_COUNT, STAGE_L1 as BB_L1, STAGE_L2 as BB_L2, STAGE_L3 as BB_L3,
+    STAGE_L4 as BB_L4, STAGE_L5 as BB_L5, STAGE_PRE as BB_PRE, STAGE_RT_2E0_BLAS as BB_2E0_BLAS,
+    STAGE_RT_2E0_TLAS as BB_2E0_TLAS, STAGE_RT_2E8 as BB_2E8, STAGE_RT_2F0 as BB_2F0,
+};
+
+const BUILD_B_STUB_BYTES: usize = 2048;
+
+struct BuildBRipSite {
+    rva: usize,
+    orig: &'static [u8],
+    disp_off: usize,
+    target_rva: usize,
+    stage: u8,
+}
+
+struct BuildBVtblSite {
+    rva: usize,
+    orig: &'static [u8],
+    enter_stage: u8,
+    after_stage: u8,
+}
+
+const BUILD_B_RIP_SITES: [BuildBRipSite; 5] = [
+    // `mov ebx, dword ptr [rip + 0x51a5314]` -> `0x14840634c`
+    BuildBRipSite { rva: 0x0326_1032, orig: &[0x8B, 0x1D, 0x14, 0x53, 0x1A, 0x05], disp_off: 2, target_rva: 0x0840_634C, stage: BB_L1 },
+    // `mov r13d, dword ptr [rip + 0x51a4c38]` -> `0x14840635c`
+    BuildBRipSite { rva: 0x0326_171D, orig: &[0x44, 0x8B, 0x2D, 0x38, 0x4C, 0x1A, 0x05], disp_off: 3, target_rva: 0x0840_635C, stage: BB_L2 },
+    // `mov rax, qword ptr [rip + 0x51bef3b]` -> `0x1484207b0`
+    BuildBRipSite { rva: 0x0326_186E, orig: &[0x48, 0x8B, 0x05, 0x3B, 0xEF, 0x1B, 0x05], disp_off: 3, target_rva: 0x0842_07B0, stage: BB_L3 },
+    // `mov rax, qword ptr [rip + 0x51abf27]` -> `0x14840dac0`
+    BuildBRipSite { rva: 0x0326_1B92, orig: &[0x48, 0x8B, 0x05, 0x27, 0xBF, 0x1A, 0x05], disp_off: 3, target_rva: 0x0840_DAC0, stage: BB_L4 },
+    // `cmp byte ptr [rip + 0x51abbfa], 0x0` -> `0x14840d8e3`
+    BuildBRipSite { rva: 0x0326_1CE2, orig: &[0x80, 0x3D, 0xFA, 0xBB, 0x1A, 0x05, 0x00], disp_off: 2, target_rva: 0x0840_D8E3, stage: BB_L5 },
+];
+
+const BUILD_B_VTBL_SITES: [BuildBVtblSite; 4] = [
+    // `call qword ptr [rax + 0x2e8]`
+    BuildBVtblSite { rva: 0x0326_1864, orig: &[0xFF, 0x90, 0xE8, 0x02, 0x00, 0x00], enter_stage: BB_2E8, after_stage: BB_L2 },
+    // `call qword ptr [r10 + 0x2e0]` (BLAS, flag=1)
+    BuildBVtblSite { rva: 0x0326_1B0A, orig: &[0x41, 0xFF, 0x92, 0xE0, 0x02, 0x00, 0x00], enter_stage: BB_2E0_BLAS, after_stage: BB_L3 },
+    // `call qword ptr [rax + 0x2f0]` (rehydrate)
+    BuildBVtblSite { rva: 0x0326_1B32, orig: &[0xFF, 0x90, 0xF0, 0x02, 0x00, 0x00], enter_stage: BB_2F0, after_stage: BB_L3 },
+    // `call qword ptr [r11 + 0x2e0]` (TLAS, flag=0)
+    BuildBVtblSite { rva: 0x0326_1B87, orig: &[0x41, 0xFF, 0x93, 0xE0, 0x02, 0x00, 0x00], enter_stage: BB_2E0_TLAS, after_stage: BB_L3 },
+];
+
+static BUILD_B_PROF_HOOKED: AtomicBool = AtomicBool::new(false);
+static BUILD_B_PROF_CALLS: AtomicU64 = AtomicU64::new(0);
+static BUILD_B_STAGE_TSC: [AtomicU64; BB_STAGE_COUNT] = [const { AtomicU64::new(0) }; BB_STAGE_COUNT];
+
+struct BuildBProfTls {
+    active: bool,
+    stage: u8,
+    t0: u64,
+    #[cfg(feature = "tracy")]
+    zone: Option<larp_tracy::Zone>,
+}
+
+impl Default for BuildBProfTls {
+    fn default() -> Self {
+        Self {
+            active: false,
+            stage: BB_PRE,
+            t0: 0,
+            #[cfg(feature = "tracy")]
+            zone: None,
+        }
+    }
+}
+
+thread_local! {
+    static BUILD_B_PROF_TLS: std::cell::RefCell<BuildBProfTls> = std::cell::RefCell::new(BuildBProfTls::default());
+}
+
+#[cfg(feature = "tracy")]
+#[inline]
+fn open_build_b_zone(stage: u8) -> Option<larp_tracy::Zone> {
+    Some(match stage {
+        BB_PRE => larp_tracy::zone!("build_b: pre"),
+        BB_L1 => larp_tracy::zone!("build_b: loop1"),
+        BB_L2 => larp_tracy::zone!("build_b: loop2"),
+        BB_2E8 => larp_tracy::zone!("build_b: vtbl+0x2E8"),
+        BB_L3 => larp_tracy::zone!("build_b: loop3"),
+        BB_2E0_BLAS => larp_tracy::zone!("build_b: vtbl+0x2E0 BLAS"),
+        BB_2F0 => larp_tracy::zone!("build_b: vtbl+0x2F0 rehyd"),
+        BB_2E0_TLAS => larp_tracy::zone!("build_b: vtbl+0x2E0 TLAS"),
+        BB_L4 => larp_tracy::zone!("build_b: loop4"),
+        BB_L5 => larp_tracy::zone!("build_b: loop5"),
+        _ => return None,
+    })
+}
+
+#[inline]
+pub(crate) fn build_b_prof_begin() {
+    if !BUILD_B_PROF_HOOKED.load(Ordering::Relaxed) {
+        return;
+    }
+    let want_tsc = crate::subrender_lpt::p78_profile_enabled();
+    BUILD_B_PROF_TLS.with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            st.active = true;
+            st.stage = BB_PRE;
+            st.t0 = if want_tsc { crate::subrender_order::rdtsc_now() } else { 0 };
+            #[cfg(feature = "tracy")]
+            {
+                st.zone = None;
+                st.zone = open_build_b_zone(BB_PRE);
+            }
+        }
+    });
+}
+
+pub(crate) extern "win64" fn build_b_prof_stage(next: u8) {
+    if (next as usize) >= BB_STAGE_COUNT {
+        return;
+    }
+    let want_tsc = crate::subrender_lpt::p78_profile_enabled();
+    BUILD_B_PROF_TLS.with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            if !st.active || st.stage == next {
+                return;
+            }
+            if want_tsc {
+                let now = crate::subrender_order::rdtsc_now();
+                BUILD_B_STAGE_TSC[st.stage as usize].fetch_add(now.wrapping_sub(st.t0), Ordering::Relaxed);
+                st.t0 = now;
+            }
+            st.stage = next;
+            #[cfg(feature = "tracy")]
+            {
+                st.zone = None;
+                st.zone = open_build_b_zone(next);
+            }
+        }
+    });
+}
+
+#[inline]
+pub(crate) fn build_b_prof_end() {
+    if !BUILD_B_PROF_HOOKED.load(Ordering::Relaxed) {
+        return;
+    }
+    let want_tsc = crate::subrender_lpt::p78_profile_enabled();
+    BUILD_B_PROF_TLS.with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            if !st.active {
+                return;
+            }
+            st.active = false;
+            if want_tsc {
+                let now = crate::subrender_order::rdtsc_now();
+                BUILD_B_STAGE_TSC[st.stage as usize].fetch_add(now.wrapping_sub(st.t0), Ordering::Relaxed);
+                BUILD_B_PROF_CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+            #[cfg(feature = "tracy")]
+            {
+                st.zone = None;
+            }
+        }
+    });
+}
+
+/// Formats cumulative per-stage `build_b` averages in ms per frame (`frames`
+/// denominator matching `subrender_lpt::log_p78_breakdown_if_due`).
+pub(crate) fn build_b_prof_summary(frames: f64) -> Option<String> {
+    if frames <= 0.0 || BUILD_B_PROF_CALLS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    let us_per_gtick = crate::subrender_order::tsc_delta_us(1_000_000_000).max(1) as f64;
+    let ms = |idx: usize| -> f64 {
+        let ticks = BUILD_B_STAGE_TSC[idx].load(Ordering::Relaxed) as f64;
+        (ticks * us_per_gtick / 1e12) / frames
+    };
+    Some(format!(
+        "pre={:.2} l1={:.2} l2={:.2} 2e8={:.2} l3={:.2} 2e0b={:.2} 2f0={:.2} 2e0t={:.2} l4={:.2} l5={:.2}",
+        ms(BB_PRE as usize),
+        ms(BB_L1 as usize),
+        ms(BB_L2 as usize),
+        ms(BB_2E8 as usize),
+        ms(BB_L3 as usize),
+        ms(BB_2E0_BLAS as usize),
+        ms(BB_2F0 as usize),
+        ms(BB_2E0_TLAS as usize),
+        ms(BB_L4 as usize),
+        ms(BB_L5 as usize),
+    ))
+}
+
+fn emit_build_b_probe_call(buf: &mut Vec<u8>, stage: u8, probe_addr: usize) {
+    // Save all volatile GPRs + RFLAGS (8 qwords = 64 B) + 32 B shadow space -> keeps 16 B alignment.
+    buf.extend_from_slice(&[
+        0x50, 0x51, 0x52, // push rax, rcx, rdx
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push r8..r11
+        0x9C, // pushfq
+        0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+        0xB9, // mov ecx, imm32
+    ]);
+    buf.extend_from_slice(&u32::from(stage).to_le_bytes());
+    buf.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
+    buf.extend_from_slice(&(probe_addr as u64).to_le_bytes());
+    buf.extend_from_slice(&[
+        0xFF, 0xD0, // call rax
+        0x48, 0x83, 0xC4, 0x20, // add rsp, 0x20
+        0x9D, // popfq
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, // pop r11..r8
+        0x5A, 0x59, 0x58, // pop rdx, rcx, rax
+    ]);
+}
+
+fn emit_rel32_jmp(buf: &mut Vec<u8>, stub_base: usize, target: usize) -> Result<(), &'static str> {
+    let from = stub_base + buf.len();
+    let jmp = larp_recomp::rel32_jump(from, target).ok_or("build_b stub jmp out of rel32 range")?;
+    buf.extend_from_slice(&jmp);
+    Ok(())
+}
+
+fn build_b_emit_all_stubs(
+    base: usize,
+    stub_base: usize,
+    probe_addr: usize,
+    buf: &mut Vec<u8>,
+    patches: &mut Vec<(usize, Vec<u8>)>,
+) -> Result<(), &'static str> {
+    for site in &BUILD_B_RIP_SITES {
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0xCC);
+        }
+        let stub_va = stub_base + buf.len();
+        let site_va = base + site.rva;
+        let jmp = larp_recomp::rel32_jump(site_va, stub_va).ok_or("build_b site jmp out of rel32 range")?;
+        let mut patch = jmp.to_vec();
+        patch.resize(site.orig.len(), 0x90);
+        patches.push((site_va, patch));
+
+        emit_build_b_probe_call(buf, site.stage, probe_addr);
+        let ins_start = buf.len();
+        buf.extend_from_slice(site.orig);
+        let next_rip = stub_base + buf.len();
+        let target_va = base + site.target_rva;
+        let disp = i32::try_from((target_va as i128) - (next_rip as i128))
+            .map_err(|_| "build_b RIP operand out of rel32 range")?;
+        buf[ins_start + site.disp_off..ins_start + site.disp_off + 4].copy_from_slice(&disp.to_le_bytes());
+        emit_rel32_jmp(buf, stub_base, site_va + site.orig.len())?;
+    }
+    for site in &BUILD_B_VTBL_SITES {
+        while !buf.len().is_multiple_of(16) {
+            buf.push(0xCC);
+        }
+        let stub_va = stub_base + buf.len();
+        let site_va = base + site.rva;
+        let jmp = larp_recomp::rel32_jump(site_va, stub_va).ok_or("build_b vtbl site jmp out of rel32 range")?;
+        let mut patch = jmp.to_vec();
+        patch.resize(site.orig.len(), 0x90);
+        patches.push((site_va, patch));
+
+        emit_build_b_probe_call(buf, site.enter_stage, probe_addr);
+        // Execute the exact indirect `call [reg + disp32]` with original `rsp` intact.
+        buf.extend_from_slice(site.orig);
+        emit_build_b_probe_call(buf, site.after_stage, probe_addr);
+        emit_rel32_jmp(buf, stub_base, site_va + site.orig.len())?;
+    }
+    if buf.len() > BUILD_B_STUB_BYTES {
+        return Err("build_b profiling stubs exceeded slab");
+    }
+    Ok(())
+}
+
+fn install_build_b_recomp_and_prof(blake3_hex: &str, base: usize) {
+    // SAFETY: pre-launch single-threaded init before `spawn_main`.
+    let recomp_active = unsafe { larp_recomp::rt_build::install(blake3_hex, base) };
+    let want_prof = cfg!(feature = "tracy") || crate::subrender_lpt::p78_profile_enabled();
+    if !want_prof {
+        return;
+    }
+    if recomp_active {
+        larp_recomp::rt_build::set_stage_probe(Some(build_b_prof_stage));
+        BUILD_B_PROF_HOOKED.store(true, Ordering::Release);
+        tracing::info!("p78_parallel: attached build_b sub-loop stage probe to native rt_build");
+        return;
+    }
+    let bytes_ok = unsafe {
+        BUILD_B_RIP_SITES
+            .iter()
+            .all(|s| std::slice::from_raw_parts((base + s.rva) as *const u8, s.orig.len()) == s.orig)
+            && BUILD_B_VTBL_SITES
+                .iter()
+                .all(|s| std::slice::from_raw_parts((base + s.rva) as *const u8, s.orig.len()) == s.orig)
+    };
+    if !bytes_ok {
+        tracing::warn!("p78_parallel: build_b sub-loop probe byte mismatch, skipping interior hooks");
+        return;
+    }
+    let Some(stub_base) = larp_loader::alloc_from_stub_slab(BUILD_B_STUB_BYTES, 64) else {
+        tracing::warn!("p78_parallel: no stub_slab room for build_b sub-loop probe");
+        return;
+    };
+    let mut buf = Vec::with_capacity(BUILD_B_STUB_BYTES);
+    let mut patches = Vec::with_capacity(BUILD_B_RIP_SITES.len() + BUILD_B_VTBL_SITES.len());
+    if let Err(why) = build_b_emit_all_stubs(base, stub_base, build_b_prof_stage as *const () as usize, &mut buf, &mut patches) {
+        tracing::warn!(why, "p78_parallel: build_b sub-loop probe emission failed");
+        return;
+    }
+    let span_start = base + BUILD_B_RIP_SITES[0].rva;
+    let span_end = base + BUILD_B_RIP_SITES[BUILD_B_RIP_SITES.len() - 1].rva
+        + BUILD_B_RIP_SITES[BUILD_B_RIP_SITES.len() - 1].orig.len();
+    let span_len = span_end - span_start;
+    unsafe {
+        std::ptr::copy_nonoverlapping(buf.as_ptr(), stub_base as *mut u8, buf.len());
+        FlushInstructionCache(GetCurrentProcess(), stub_base as *const c_void, buf.len());
+        let mut old = 0u32;
+        if !larp_loader::protect_for_patch(
+            span_start,
+            span_len,
+            windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+            &mut old,
+        ) {
+            tracing::warn!("p78_parallel: protect_for_patch failed for build_b probe span");
+            return;
+        }
+        for (site_va, patch) in &patches {
+            std::ptr::copy_nonoverlapping(patch.as_ptr(), *site_va as *mut u8, patch.len());
+        }
+        larp_loader::restore_after_patch(span_start, span_len, old);
+        FlushInstructionCache(GetCurrentProcess(), span_start as *const c_void, span_len);
+    }
+    BUILD_B_PROF_HOOKED.store(true, Ordering::Release);
+    tracing::info!(
+        sites = patches.len(),
+        stub_bytes = buf.len(),
+        "p78_parallel: installed build_b (0x143260DB0) sub-loop profiling hooks"
+    );
 }
