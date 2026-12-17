@@ -448,6 +448,25 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REFLECTION_RATES",
     "LARP_FG_NOTICE",
     "LARP_DXCACHE_WARM",
+    // Cycle 7 & BuildWatch Wave 10 zero-cache runtime-only env vars
+    "LARP_FAST_BUF_MIRROR",
+    "LARP_STAGE_CACHE_WAYS",
+    "LARP_SYNC_DECODE",
+    "LARP_WAR_NO_ACCESS",
+    "LARP_DISCARD_POISON",
+    "LARP_DISCARD_CLASSIFY",
+    "LARP_DISCARD_WHITELIST",
+    "LARP_ASYNC_RESIDENT",
+    "LARP_AGS",
+    "LARP_FSR_CYBOMAN_PATH",
+    "LARP_FULL_SIZE_REFLECTIONS",
+    "LARP_TITLEFIXES",
+    "LARP_PSO_STALL_PRIORITY",
+    "LARP_MIP_POOL_PRESSURE",
+    "LARP_STAGING_KEEP_S",
+    "LARP_AUTO_DETILE_BYTES",
+    "LARP_CBV_COOLING",
+    "LARP_QPC_PACE",
 ];
 
 const RUNTIME_ONLY_PREFIXES: &[&str] = &[
@@ -764,7 +783,7 @@ fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// AV-safe rename with short exponential backoff (`25/50/100 ms`, `26-mandy 1520c8932`, W9A+-7).
-fn rename_retried(from: &Path, to: &Path) -> io::Result<()> {
+pub(super) fn rename_retried(from: &Path, to: &Path) -> io::Result<()> {
     let delays_ms = [25u64, 50, 100];
     let mut attempt = 0usize;
     loop {
@@ -1114,6 +1133,24 @@ mod tests {
             "LARP_WORK_GRAPHS",
             "LARP_REFLECTION_RATES",
             "LARP_FG_NOTICE",
+            "LARP_FAST_BUF_MIRROR",
+            "LARP_STAGE_CACHE_WAYS",
+            "LARP_SYNC_DECODE",
+            "LARP_WAR_NO_ACCESS",
+            "LARP_DISCARD_POISON",
+            "LARP_DISCARD_CLASSIFY",
+            "LARP_DISCARD_WHITELIST",
+            "LARP_ASYNC_RESIDENT",
+            "LARP_AGS",
+            "LARP_FSR_CYBOMAN_PATH",
+            "LARP_FULL_SIZE_REFLECTIONS",
+            "LARP_TITLEFIXES",
+            "LARP_PSO_STALL_PRIORITY",
+            "LARP_MIP_POOL_PRESSURE",
+            "LARP_STAGING_KEEP_S",
+            "LARP_AUTO_DETILE_BYTES",
+            "LARP_CBV_COOLING",
+            "LARP_QPC_PACE",
         ] {
             assert!(!affects_blobs(OsStr::new(var)), "{var} must be zero-cache runtime-only");
         }
