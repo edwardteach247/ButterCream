@@ -1026,12 +1026,15 @@ fn find_dxc_exe() -> Option<PathBuf> {
     None
 }
 
+mod precompiled {
+    include!(concat!(env!("OUT_DIR"), "/workgraphs_dxil.rs"));
+}
+
 /// Returns the build-time compiled SM 6.8 DXIL library for `workgraphs.hlsl`
 /// when available.
 #[inline]
 fn precompiled_lib_dxil() -> Option<&'static [u8]> {
-    // Orchestrator wires `include!(concat!(env!("OUT_DIR"), "/workgraphs_dxil.rs"))` after merging D2+D3.
-    None
+    precompiled::PRECOMPILED_LIB_6_8
 }
 
 /// Compiles [`WORK_GRAPH_HLSL`] to SM 6.8 DXIL library bytecode (`lib_6_8`) via `dxc.exe`.
