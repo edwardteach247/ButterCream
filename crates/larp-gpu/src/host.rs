@@ -3313,6 +3313,7 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle(now);
     over_budget_reclaim(now);
+    crate::memman::budget_tick();
 }
 
 /// Two-tier preemptive VRAM reclaim (`P8E` + `P6C`, adapted from `ReVIctory` `faa3fc5a`
@@ -15230,11 +15231,7 @@ impl Host {
             crate::cardzones::layer(list, false, name);
             match work {
                 PreludeWork::Sync => crate::barriers::sync_on(list7),
-                PreludeWork::TitleBarriers(batches) => {
-                    for batch in batches {
-                        batch.record(list7);
-                    }
-                }
+                PreludeWork::TitleBarriers(batches) => crate::barriers::record_batches(list7, &batches),
                 PreludeWork::MdeiGather(groups) => {
                     if crate::encode::coalesce_lists() {
                         crate::indirect::record_mdei_gather_groups(
