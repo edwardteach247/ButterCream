@@ -1233,23 +1233,32 @@ fn is_all_zero(samples: &[f32], vector: bool) -> bool {
 unsafe fn is_all_zero_avx2(samples: &[f32]) -> bool {
     use std::arch::x86_64::*;
     let mask = _mm256_set1_epi32(0x7fff_ffff_u32 as i32);
-    let mut acc0 = _mm256_setzero_si256();
-    let mut acc1 = _mm256_setzero_si256();
     let ptr = samples.as_ptr().cast::<__m256i>();
     let n = samples.len();
     let mut i = 0;
-    while i + 16 <= n {
+    // Early-exit every 32 floats (128 B) so active audio skips scanning all 4 KiB
+    // twice (once here and once in `deinterleave_finite_avx2`).
+    while i + 32 <= n {
         unsafe {
-            let v0 = _mm256_and_si256(_mm256_loadu_si256(ptr.add(i / 8)), mask);
-            let v1 = _mm256_and_si256(_mm256_loadu_si256(ptr.add(i / 8 + 1)), mask);
-            acc0 = _mm256_or_si256(acc0, v0);
-            acc1 = _mm256_or_si256(acc1, v1);
+            let v0 = _mm256_loadu_si256(ptr.add(i / 8));
+            let v1 = _mm256_loadu_si256(ptr.add(i / 8 + 1));
+            let v2 = _mm256_loadu_si256(ptr.add(i / 8 + 2));
+            let v3 = _mm256_loadu_si256(ptr.add(i / 8 + 3));
+            let acc = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+            if _mm256_testz_si256(acc, mask) == 0 {
+                return false;
+            }
         }
-        i += 16;
+        i += 32;
     }
-    let acc = _mm256_or_si256(acc0, acc1);
-    if _mm256_testz_si256(acc, acc) == 0 {
-        return false;
+    while i + 8 <= n {
+        unsafe {
+            let v = _mm256_loadu_si256(ptr.add(i / 8));
+            if _mm256_testz_si256(v, mask) == 0 {
+                return false;
+            }
+        }
+        i += 8;
     }
     samples[i..].iter().all(|&s| s == 0.0)
 }
@@ -1614,25 +1623,32 @@ unsafe fn mac_tiled_avx_fma(
     }
 }
 
-/// V3-1.1.9: Bin-tiled 256-bit AVX2+FMA complex MAC reading BOTH tile-major
-/// `h_tiled` AND tile-major `x_tiled` (`[tile][part][re_64, im_64]`, 64B-aligned!).
-/// Eliminates the 4,160B strided delay-line loads, 4K set aliasing, Zen 4 512-bit
-/// double-pump, and ZMM register spills that held `mac_tiled_avx512_fma` at `0.129 IPC`
-/// / `2,658 PTI` misaligned loads! Processes 32 bins per inner loop (8 YMM accumulators +
-/// 4 YMM temporaries = 12/16 YMMs, zero spills, full 4-chain FMA ILP).
+/// Bin-tiled 256-bit AVX2+FMA complex MAC reading BOTH tile-major `h_tiled`
+/// AND tile-major `x_tiled` in `[tile_32][part][re_32, im_32]` layout
+/// (256 B = 4 contiguous 64B cache lines per partition).
+///
+/// Matching the tile width to the 32-bin register file (8 YMM accumulators +
+/// 4 YMM temporaries = 12/16 YMMs, zero spills) eliminates the prior `tile_64`
+/// `for sub in [0, 32]` double-pass and 256B gaps (which drove a 43.4% L1D miss
+/// rate on long 119-partition IRs), halving the per-pass working set and adding
+/// 4-partition lookahead prefetching over compact `(u32, u32)` pair offsets.
+/// Preserves the exact FMA summation order of the prior AVX2+FMA kernel.
 #[cfg(target_arch = "x86_64")]
+#[inline(never)]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn mac_tiled_avx2_fma(
     h_tiled: &[f32],
     x_tiled: &[f32],
-    parts: usize,
-    pairs: &[(usize, usize, usize, usize)],
+    tile_stride: usize,
+    pairs: &[(u32, u32)],
     yr: &mut [f32],
     yi: &mut [f32],
     b: usize,
 ) {
     use std::arch::x86_64::*;
+
+    const PF_DIST: usize = 4;
 
     if pairs.is_empty() {
         zero_f32(yr);
@@ -1642,7 +1658,6 @@ unsafe fn mac_tiled_avx2_fma(
 
     let ht_base = h_tiled.as_ptr();
     let xt_base = x_tiled.as_ptr();
-    let tile_stride = parts * 128;
     let sr = yr.as_mut_ptr();
     let si = yi.as_mut_ptr();
     debug_assert_eq!(ht_base as usize & 63, 0);
@@ -1650,295 +1665,135 @@ unsafe fn mac_tiled_avx2_fma(
     debug_assert_eq!(sr as usize & 63, 0);
     debug_assert_eq!(si as usize & 63, 0);
 
-    let (_, _, ht_first, xt_first) = pairs[0];
+    let (ht_first, xt_first) = pairs[0];
     let rest = &pairs[1..];
     let rest_len = rest.len();
+    let steady = rest_len.saturating_sub(PF_DIST);
+    let prime = rest_len.min(PF_DIST);
+
+    macro_rules! mac32 {
+        ($hp:expr, $xp:expr, $ar0:ident, $ai0:ident, $ar1:ident, $ai1:ident, $ar2:ident, $ai2:ident, $ar3:ident, $ai3:ident) => {{
+            let hr0 = _mm256_load_ps($hp);
+            let hi0 = _mm256_load_ps($hp.add(32));
+            let xr0 = _mm256_load_ps($xp);
+            let xi0 = _mm256_load_ps($xp.add(32));
+            $ar0 = _mm256_fmadd_ps(xr0, hr0, $ar0);
+            $ai0 = _mm256_fmadd_ps(xr0, hi0, $ai0);
+            $ar0 = _mm256_fnmadd_ps(xi0, hi0, $ar0);
+            $ai0 = _mm256_fmadd_ps(xi0, hr0, $ai0);
+
+            let hr1 = _mm256_load_ps($hp.add(8));
+            let hi1 = _mm256_load_ps($hp.add(40));
+            let xr1 = _mm256_load_ps($xp.add(8));
+            let xi1 = _mm256_load_ps($xp.add(40));
+            $ar1 = _mm256_fmadd_ps(xr1, hr1, $ar1);
+            $ai1 = _mm256_fmadd_ps(xr1, hi1, $ai1);
+            $ar1 = _mm256_fnmadd_ps(xi1, hi1, $ar1);
+            $ai1 = _mm256_fmadd_ps(xi1, hr1, $ai1);
+
+            let hr2 = _mm256_load_ps($hp.add(16));
+            let hi2 = _mm256_load_ps($hp.add(48));
+            let xr2 = _mm256_load_ps($xp.add(16));
+            let xi2 = _mm256_load_ps($xp.add(48));
+            $ar2 = _mm256_fmadd_ps(xr2, hr2, $ar2);
+            $ai2 = _mm256_fmadd_ps(xr2, hi2, $ai2);
+            $ar2 = _mm256_fnmadd_ps(xi2, hi2, $ar2);
+            $ai2 = _mm256_fmadd_ps(xi2, hr2, $ai2);
+
+            let hr3 = _mm256_load_ps($hp.add(24));
+            let hi3 = _mm256_load_ps($hp.add(56));
+            let xr3 = _mm256_load_ps($xp.add(24));
+            let xi3 = _mm256_load_ps($xp.add(56));
+            $ar3 = _mm256_fmadd_ps(xr3, hr3, $ar3);
+            $ai3 = _mm256_fmadd_ps(xr3, hi3, $ai3);
+            $ar3 = _mm256_fnmadd_ps(xi3, hi3, $ar3);
+            $ai3 = _mm256_fmadd_ps(xi3, hr3, $ai3);
+        }};
+    }
+
+    macro_rules! pf_part {
+        ($ht_tile:expr, $xt_tile:expr, $pair:expr) => {{
+            let (htp, xtp) = $pair;
+            let hp = $ht_tile.add(htp as usize);
+            let xp = $xt_tile.add(xtp as usize);
+            _mm_prefetch(hp.cast(), _MM_HINT_T0);
+            _mm_prefetch(hp.add(16).cast(), _MM_HINT_T0);
+            _mm_prefetch(hp.add(32).cast(), _MM_HINT_T0);
+            _mm_prefetch(hp.add(48).cast(), _MM_HINT_T0);
+            _mm_prefetch(xp.cast(), _MM_HINT_T0);
+            _mm_prefetch(xp.add(16).cast(), _MM_HINT_T0);
+            _mm_prefetch(xp.add(32).cast(), _MM_HINT_T0);
+            _mm_prefetch(xp.add(48).cast(), _MM_HINT_T0);
+        }};
+    }
 
     let mut tile_idx = 0usize;
     let mut k = 0usize;
-    while k + 64 <= b {
+    while k + TILE_BINS <= b {
         unsafe {
             let ht_tile = ht_base.add(tile_idx * tile_stride);
             let xt_tile = xt_base.add(tile_idx * tile_stride);
 
-            for sub in [0usize, 32usize] {
-                let h0 = ht_tile.add(ht_first + sub);
-                let x0 = xt_tile.add(xt_first + sub);
-
-                let hr0 = _mm256_load_ps(h0);
-                let hi0 = _mm256_load_ps(h0.add(64));
-                let xr0 = _mm256_load_ps(x0);
-                let xi0 = _mm256_load_ps(x0.add(64));
-                let mut ar0 = _mm256_fmsub_ps(xr0, hr0, _mm256_mul_ps(xi0, hi0));
-                let mut ai0 = _mm256_fmadd_ps(xr0, hi0, _mm256_mul_ps(xi0, hr0));
-
-                let hr1 = _mm256_load_ps(h0.add(8));
-                let hi1 = _mm256_load_ps(h0.add(72));
-                let xr1 = _mm256_load_ps(x0.add(8));
-                let xi1 = _mm256_load_ps(x0.add(72));
-                let mut ar1 = _mm256_fmsub_ps(xr1, hr1, _mm256_mul_ps(xi1, hi1));
-                let mut ai1 = _mm256_fmadd_ps(xr1, hi1, _mm256_mul_ps(xi1, hr1));
-
-                let hr2 = _mm256_load_ps(h0.add(16));
-                let hi2 = _mm256_load_ps(h0.add(80));
-                let xr2 = _mm256_load_ps(x0.add(16));
-                let xi2 = _mm256_load_ps(x0.add(80));
-                let mut ar2 = _mm256_fmsub_ps(xr2, hr2, _mm256_mul_ps(xi2, hi2));
-                let mut ai2 = _mm256_fmadd_ps(xr2, hi2, _mm256_mul_ps(xi2, hr2));
-
-                let hr3 = _mm256_load_ps(h0.add(24));
-                let hi3 = _mm256_load_ps(h0.add(88));
-                let xr3 = _mm256_load_ps(x0.add(24));
-                let xi3 = _mm256_load_ps(x0.add(88));
-                let mut ar3 = _mm256_fmsub_ps(xr3, hr3, _mm256_mul_ps(xi3, hi3));
-                let mut ai3 = _mm256_fmadd_ps(xr3, hi3, _mm256_mul_ps(xi3, hr3));
-
-                for p in 0..rest_len {
-                    let (_, _, htp, xtp) = *rest.get_unchecked(p);
-                    let hp = ht_tile.add(htp + sub);
-                    let xp = xt_tile.add(xtp + sub);
-
-                    let hr0 = _mm256_load_ps(hp);
-                    let hi0 = _mm256_load_ps(hp.add(64));
-                    let xr0 = _mm256_load_ps(xp);
-                    let xi0 = _mm256_load_ps(xp.add(64));
-                    ar0 = _mm256_fmadd_ps(xr0, hr0, ar0);
-                    ai0 = _mm256_fmadd_ps(xr0, hi0, ai0);
-                    ar0 = _mm256_fnmadd_ps(xi0, hi0, ar0);
-                    ai0 = _mm256_fmadd_ps(xi0, hr0, ai0);
-
-                    let hr1 = _mm256_load_ps(hp.add(8));
-                    let hi1 = _mm256_load_ps(hp.add(72));
-                    let xr1 = _mm256_load_ps(xp.add(8));
-                    let xi1 = _mm256_load_ps(xp.add(72));
-                    ar1 = _mm256_fmadd_ps(xr1, hr1, ar1);
-                    ai1 = _mm256_fmadd_ps(xr1, hi1, ai1);
-                    ar1 = _mm256_fnmadd_ps(xi1, hi1, ar1);
-                    ai1 = _mm256_fmadd_ps(xi1, hr1, ai1);
-
-                    let hr2 = _mm256_load_ps(hp.add(16));
-                    let hi2 = _mm256_load_ps(hp.add(80));
-                    let xr2 = _mm256_load_ps(xp.add(16));
-                    let xi2 = _mm256_load_ps(xp.add(80));
-                    ar2 = _mm256_fmadd_ps(xr2, hr2, ar2);
-                    ai2 = _mm256_fmadd_ps(xr2, hi2, ai2);
-                    ar2 = _mm256_fnmadd_ps(xi2, hi2, ar2);
-                    ai2 = _mm256_fmadd_ps(xi2, hr2, ai2);
-
-                    let hr3 = _mm256_load_ps(hp.add(24));
-                    let hi3 = _mm256_load_ps(hp.add(88));
-                    let xr3 = _mm256_load_ps(xp.add(24));
-                    let xi3 = _mm256_load_ps(xp.add(88));
-                    ar3 = _mm256_fmadd_ps(xr3, hr3, ar3);
-                    ai3 = _mm256_fmadd_ps(xr3, hi3, ai3);
-                    ar3 = _mm256_fnmadd_ps(xi3, hi3, ar3);
-                    ai3 = _mm256_fmadd_ps(xi3, hr3, ai3);
-                }
-
-                _mm256_store_ps(sr.add(k + sub), ar0);
-                _mm256_store_ps(si.add(k + sub), ai0);
-                _mm256_store_ps(sr.add(k + sub + 8), ar1);
-                _mm256_store_ps(si.add(k + sub + 8), ai1);
-                _mm256_store_ps(sr.add(k + sub + 16), ar2);
-                _mm256_store_ps(si.add(k + sub + 16), ai2);
-                _mm256_store_ps(sr.add(k + sub + 24), ar3);
-                _mm256_store_ps(si.add(k + sub + 24), ai3);
+            for p in 0..prime {
+                pf_part!(ht_tile, xt_tile, *rest.get_unchecked(p));
             }
+
+            let h0 = ht_tile.add(ht_first as usize);
+            let x0 = xt_tile.add(xt_first as usize);
+
+            let hr0 = _mm256_load_ps(h0);
+            let hi0 = _mm256_load_ps(h0.add(32));
+            let xr0 = _mm256_load_ps(x0);
+            let xi0 = _mm256_load_ps(x0.add(32));
+            let mut ar0 = _mm256_fmsub_ps(xr0, hr0, _mm256_mul_ps(xi0, hi0));
+            let mut ai0 = _mm256_fmadd_ps(xr0, hi0, _mm256_mul_ps(xi0, hr0));
+
+            let hr1 = _mm256_load_ps(h0.add(8));
+            let hi1 = _mm256_load_ps(h0.add(40));
+            let xr1 = _mm256_load_ps(x0.add(8));
+            let xi1 = _mm256_load_ps(x0.add(40));
+            let mut ar1 = _mm256_fmsub_ps(xr1, hr1, _mm256_mul_ps(xi1, hi1));
+            let mut ai1 = _mm256_fmadd_ps(xr1, hi1, _mm256_mul_ps(xi1, hr1));
+
+            let hr2 = _mm256_load_ps(h0.add(16));
+            let hi2 = _mm256_load_ps(h0.add(48));
+            let xr2 = _mm256_load_ps(x0.add(16));
+            let xi2 = _mm256_load_ps(x0.add(48));
+            let mut ar2 = _mm256_fmsub_ps(xr2, hr2, _mm256_mul_ps(xi2, hi2));
+            let mut ai2 = _mm256_fmadd_ps(xr2, hi2, _mm256_mul_ps(xi2, hr2));
+
+            let hr3 = _mm256_load_ps(h0.add(24));
+            let hi3 = _mm256_load_ps(h0.add(56));
+            let xr3 = _mm256_load_ps(x0.add(24));
+            let xi3 = _mm256_load_ps(x0.add(56));
+            let mut ar3 = _mm256_fmsub_ps(xr3, hr3, _mm256_mul_ps(xi3, hi3));
+            let mut ai3 = _mm256_fmadd_ps(xr3, hi3, _mm256_mul_ps(xi3, hr3));
+
+            for p in 0..steady {
+                pf_part!(ht_tile, xt_tile, *rest.get_unchecked(p + PF_DIST));
+                let (htp, xtp) = *rest.get_unchecked(p);
+                let hp = ht_tile.add(htp as usize);
+                let xp = xt_tile.add(xtp as usize);
+                mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
+            }
+            for p in steady..rest_len {
+                let (htp, xtp) = *rest.get_unchecked(p);
+                let hp = ht_tile.add(htp as usize);
+                let xp = xt_tile.add(xtp as usize);
+                mac32!(hp, xp, ar0, ai0, ar1, ai1, ar2, ai2, ar3, ai3);
+            }
+
+            _mm256_store_ps(sr.add(k), ar0);
+            _mm256_store_ps(si.add(k), ai0);
+            _mm256_store_ps(sr.add(k + 8), ar1);
+            _mm256_store_ps(si.add(k + 8), ai1);
+            _mm256_store_ps(sr.add(k + 16), ar2);
+            _mm256_store_ps(si.add(k + 16), ai2);
+            _mm256_store_ps(sr.add(k + 24), ar3);
+            _mm256_store_ps(si.add(k + 24), ai3);
         }
         tile_idx += 1;
-        k += 64;
-    }
-}
-
-/// Bin-tiled fused AVX-512F+FMA complex MAC reading tile-major `h_tiled`
-/// (`[tile][part][re_64, im_64]` — 100% sequential 512B streams across partitions)
-/// with 16 split ZMM accumulators, 2x partition unroll, and lookahead X prefetch.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,fma")]
-#[allow(dead_code, clippy::too_many_arguments, clippy::incompatible_msrv)]
-unsafe fn mac_tiled_avx512_fma(
-    h_tiled: &[f32],
-    parts: usize,
-    x_re: &[f32],
-    x_im: &[f32],
-    pairs: &[(usize, usize, usize, usize)],
-    yr: &mut [f32],
-    yi: &mut [f32],
-    b: usize,
-) {
-    use std::arch::x86_64::*;
-
-    if pairs.is_empty() {
-        zero_f32(yr);
-        zero_f32(yi);
-        return;
-    }
-
-    let ht_base = h_tiled.as_ptr();
-    let tile_stride = parts * 128;
-    let xr_base = x_re.as_ptr();
-    let xi_base = x_im.as_ptr();
-    let sr = yr.as_mut_ptr();
-    let si = yi.as_mut_ptr();
-    debug_assert_eq!(ht_base as usize & 63, 0);
-    debug_assert_eq!(xr_base as usize & 63, 0);
-    debug_assert_eq!(xi_base as usize & 63, 0);
-    debug_assert_eq!(sr as usize & 63, 0);
-    debug_assert_eq!(si as usize & 63, 0);
-    let (_, x_first, ht_first, _) = pairs[0];
-    let rest = &pairs[1..];
-    let rest_len = rest.len();
-
-    let mut tile_idx = 0usize;
-    let mut k = 0usize;
-    while k + 64 <= b {
-        unsafe {
-            let ht_tile = ht_base.add(tile_idx * tile_stride);
-            let xr_k = xr_base.add(k);
-            let xi_k = xi_base.add(k);
-
-            let h0 = ht_tile.add(ht_first);
-            let hr0 = _mm512_load_ps(h0);
-            let hi0 = _mm512_load_ps(h0.add(64));
-            let xr0 = _mm512_load_ps(xr_k.add(x_first));
-            let xi0 = _mm512_load_ps(xi_k.add(x_first));
-            let mut ar0_p = _mm512_mul_ps(xr0, hr0);
-            let mut ar0_n = _mm512_mul_ps(xi0, hi0);
-            let mut ai0_p = _mm512_mul_ps(xr0, hi0);
-            let mut ai0_n = _mm512_mul_ps(xi0, hr0);
-
-            let hr1 = _mm512_load_ps(h0.add(16));
-            let hi1 = _mm512_load_ps(h0.add(80));
-            let xr1 = _mm512_load_ps(xr_k.add(x_first + 16));
-            let xi1 = _mm512_load_ps(xi_k.add(x_first + 16));
-            let mut ar1_p = _mm512_mul_ps(xr1, hr1);
-            let mut ar1_n = _mm512_mul_ps(xi1, hi1);
-            let mut ai1_p = _mm512_mul_ps(xr1, hi1);
-            let mut ai1_n = _mm512_mul_ps(xi1, hr1);
-
-            let hr2 = _mm512_load_ps(h0.add(32));
-            let hi2 = _mm512_load_ps(h0.add(96));
-            let xr2 = _mm512_load_ps(xr_k.add(x_first + 32));
-            let xi2 = _mm512_load_ps(xi_k.add(x_first + 32));
-            let mut ar2_p = _mm512_mul_ps(xr2, hr2);
-            let mut ar2_n = _mm512_mul_ps(xi2, hi2);
-            let mut ai2_p = _mm512_mul_ps(xr2, hi2);
-            let mut ai2_n = _mm512_mul_ps(xi2, hr2);
-
-            let hr3 = _mm512_load_ps(h0.add(48));
-            let hi3 = _mm512_load_ps(h0.add(112));
-            let xr3 = _mm512_load_ps(xr_k.add(x_first + 48));
-            let xi3 = _mm512_load_ps(xi_k.add(x_first + 48));
-            let mut ar3_p = _mm512_mul_ps(xr3, hr3);
-            let mut ar3_n = _mm512_mul_ps(xi3, hi3);
-            let mut ai3_p = _mm512_mul_ps(xr3, hi3);
-            let mut ai3_n = _mm512_mul_ps(xi3, hr3);
-
-            // 2x unrolled partition accumulation with complete staggered 4-line X prefetch.
-            let mut p = 0usize;
-            while p + 2 <= rest_len {
-                for off in 0..2usize {
-                    if p + 2 < rest_len {
-                        let (_, xp_pf, _, _) = *rest.get_unchecked(p + 2);
-                        let line_base = off * 32;
-                        _mm_prefetch(xr_k.add(xp_pf + line_base).cast(), _MM_HINT_T0);
-                        _mm_prefetch(xi_k.add(xp_pf + line_base).cast(), _MM_HINT_T0);
-                        _mm_prefetch(xr_k.add(xp_pf + line_base + 16).cast(), _MM_HINT_T0);
-                        _mm_prefetch(xi_k.add(xp_pf + line_base + 16).cast(), _MM_HINT_T0);
-                    }
-                    let (_, xp, htp, _) = *rest.get_unchecked(p + off);
-                    let hp = ht_tile.add(htp);
-
-                    let hr0 = _mm512_load_ps(hp);
-                    let hi0 = _mm512_load_ps(hp.add(64));
-                    let xr0 = _mm512_load_ps(xr_k.add(xp));
-                    let xi0 = _mm512_load_ps(xi_k.add(xp));
-                    ar0_p = _mm512_fmadd_ps(xr0, hr0, ar0_p);
-                    ar0_n = _mm512_fmadd_ps(xi0, hi0, ar0_n);
-                    ai0_p = _mm512_fmadd_ps(xr0, hi0, ai0_p);
-                    ai0_n = _mm512_fmadd_ps(xi0, hr0, ai0_n);
-
-                    let hr1 = _mm512_load_ps(hp.add(16));
-                    let hi1 = _mm512_load_ps(hp.add(80));
-                    let xr1 = _mm512_load_ps(xr_k.add(xp + 16));
-                    let xi1 = _mm512_load_ps(xi_k.add(xp + 16));
-                    ar1_p = _mm512_fmadd_ps(xr1, hr1, ar1_p);
-                    ar1_n = _mm512_fmadd_ps(xi1, hi1, ar1_n);
-                    ai1_p = _mm512_fmadd_ps(xr1, hi1, ai1_p);
-                    ai1_n = _mm512_fmadd_ps(xi1, hr1, ai1_n);
-
-                    let hr2 = _mm512_load_ps(hp.add(32));
-                    let hi2 = _mm512_load_ps(hp.add(96));
-                    let xr2 = _mm512_load_ps(xr_k.add(xp + 32));
-                    let xi2 = _mm512_load_ps(xi_k.add(xp + 32));
-                    ar2_p = _mm512_fmadd_ps(xr2, hr2, ar2_p);
-                    ar2_n = _mm512_fmadd_ps(xi2, hi2, ar2_n);
-                    ai2_p = _mm512_fmadd_ps(xr2, hi2, ai2_p);
-                    ai2_n = _mm512_fmadd_ps(xi2, hr2, ai2_n);
-
-                    let hr3 = _mm512_load_ps(hp.add(48));
-                    let hi3 = _mm512_load_ps(hp.add(112));
-                    let xr3 = _mm512_load_ps(xr_k.add(xp + 48));
-                    let xi3 = _mm512_load_ps(xi_k.add(xp + 48));
-                    ar3_p = _mm512_fmadd_ps(xr3, hr3, ar3_p);
-                    ar3_n = _mm512_fmadd_ps(xi3, hi3, ar3_n);
-                    ai3_p = _mm512_fmadd_ps(xr3, hi3, ai3_p);
-                    ai3_n = _mm512_fmadd_ps(xi3, hr3, ai3_n);
-                }
-                p += 2;
-            }
-            if p < rest_len {
-                let (_, xp, htp, _) = *rest.get_unchecked(p);
-                let hp = ht_tile.add(htp);
-
-                let hr0 = _mm512_load_ps(hp);
-                let hi0 = _mm512_load_ps(hp.add(64));
-                let xr0 = _mm512_load_ps(xr_k.add(xp));
-                let xi0 = _mm512_load_ps(xi_k.add(xp));
-                ar0_p = _mm512_fmadd_ps(xr0, hr0, ar0_p);
-                ar0_n = _mm512_fmadd_ps(xi0, hi0, ar0_n);
-                ai0_p = _mm512_fmadd_ps(xr0, hi0, ai0_p);
-                ai0_n = _mm512_fmadd_ps(xi0, hr0, ai0_n);
-
-                let hr1 = _mm512_load_ps(hp.add(16));
-                let hi1 = _mm512_load_ps(hp.add(80));
-                let xr1 = _mm512_load_ps(xr_k.add(xp + 16));
-                let xi1 = _mm512_load_ps(xi_k.add(xp + 16));
-                ar1_p = _mm512_fmadd_ps(xr1, hr1, ar1_p);
-                ar1_n = _mm512_fmadd_ps(xi1, hi1, ar1_n);
-                ai1_p = _mm512_fmadd_ps(xr1, hi1, ai1_p);
-                ai1_n = _mm512_fmadd_ps(xi1, hr1, ai1_n);
-
-                let hr2 = _mm512_load_ps(hp.add(32));
-                let hi2 = _mm512_load_ps(hp.add(96));
-                let xr2 = _mm512_load_ps(xr_k.add(xp + 32));
-                let xi2 = _mm512_load_ps(xi_k.add(xp + 32));
-                ar2_p = _mm512_fmadd_ps(xr2, hr2, ar2_p);
-                ar2_n = _mm512_fmadd_ps(xi2, hi2, ar2_n);
-                ai2_p = _mm512_fmadd_ps(xr2, hi2, ai2_p);
-                ai2_n = _mm512_fmadd_ps(xi2, hr2, ai2_n);
-
-                let hr3 = _mm512_load_ps(hp.add(48));
-                let hi3 = _mm512_load_ps(hp.add(112));
-                let xr3 = _mm512_load_ps(xr_k.add(xp + 48));
-                let xi3 = _mm512_load_ps(xi_k.add(xp + 48));
-                ar3_p = _mm512_fmadd_ps(xr3, hr3, ar3_p);
-                ar3_n = _mm512_fmadd_ps(xi3, hi3, ar3_n);
-                ai3_p = _mm512_fmadd_ps(xr3, hi3, ai3_p);
-                ai3_n = _mm512_fmadd_ps(xi3, hr3, ai3_n);
-            }
-
-            _mm512_store_ps(sr.add(k), _mm512_sub_ps(ar0_p, ar0_n));
-            _mm512_store_ps(si.add(k), _mm512_add_ps(ai0_p, ai0_n));
-            _mm512_store_ps(sr.add(k + 16), _mm512_sub_ps(ar1_p, ar1_n));
-            _mm512_store_ps(si.add(k + 16), _mm512_add_ps(ai1_p, ai1_n));
-            _mm512_store_ps(sr.add(k + 32), _mm512_sub_ps(ar2_p, ar2_n));
-            _mm512_store_ps(si.add(k + 32), _mm512_add_ps(ai2_p, ai2_n));
-            _mm512_store_ps(sr.add(k + 48), _mm512_sub_ps(ar3_p, ar3_n));
-            _mm512_store_ps(si.add(k + 48), _mm512_add_ps(ai3_p, ai3_n));
-        }
-        tile_idx += 1;
-        k += 64;
+        k += TILE_BINS;
     }
 }
 
@@ -2027,18 +1882,23 @@ fn plan(block: usize) -> &'static Plan {
 /// Per-partition padding (16 floats = 64B cache line) so `block == 1024`
 /// partitions (`1040 * 4 = 4160B`) never alias on the exact same 4 KiB L1D set.
 const PART_PAD: usize = 16;
+/// Tile width (`32` complex bins = `64` floats = 256 B = 4 adjacent 64B lines)
+/// matching `mac_tiled_avx2_fma`'s 4x8-float accumulator set in a single pass.
+const TILE_BINS: usize = 32;
+const TILE_PART_FLOATS: usize = TILE_BINS * 2;
 
 /// Immutable partitioned frequency-domain impulse response shared across channels
 /// and cached across repeated stream activations.
 pub(super) struct IrSpectrum {
     pub(super) block: usize,
     stride: usize,
+    tile_stride: usize,
     pub(super) parts: usize,
     #[cfg(test)]
     pub(super) valid_blocks: usize,
     h_re: Vec<f32>,
     h_im: Vec<f32>,
-    /// Tile-major `[tile][part][re_64, im_64]` 64B-aligned layout for sequential AVX-512F MAC streaming.
+    /// Tile-major `[tile_32][part][re_32, im_32]` 64B-aligned layout for single-pass AVX2+FMA MAC.
     h_tiled: AlignedF32Buf,
     nonzero: Vec<bool>,
 }
@@ -2073,8 +1933,11 @@ impl IrSpectrum {
         let stride = block + PART_PAD;
         let mut h_re = vec![0f32; parts * stride];
         let mut h_im = vec![0f32; parts * stride];
-        let tiles = block / 64;
-        let tile_stride = parts * 128;
+        let tiles = block / TILE_BINS;
+        // Pad by 1 partition when `parts` is a multiple of 16 (`16 * 256 B = 4 KiB`)
+        // so consecutive tiles do not alias the same 4 KiB L1D set during scatter.
+        let tile_parts = if parts.is_multiple_of(16) { parts + 1 } else { parts };
+        let tile_stride = tile_parts * TILE_PART_FLOATS;
         let mut h_tiled = AlignedF32Buf::zeroed(tiles * tile_stride);
         let mut nonzero = vec![false; parts];
         for k in 0..blocks {
@@ -2087,11 +1950,11 @@ impl IrSpectrum {
                 let fi = if i.is_finite() { i } else { 0.0 };
                 h_re[base + bin] = fr;
                 h_im[base + bin] = fi;
-                let tile = bin >> 6;
-                let lane = bin & 63;
-                let dst = tile * tile_stride + k * 128;
+                let tile = bin / TILE_BINS;
+                let lane = bin & (TILE_BINS - 1);
+                let dst = tile * tile_stride + k * TILE_PART_FLOATS;
                 h_tiled[dst + lane] = fr;
-                h_tiled[dst + 64 + lane] = fi;
+                h_tiled[dst + TILE_BINS + lane] = fi;
                 any |= fr != 0.0 || fi != 0.0;
             }
             nonzero[k] = any;
@@ -2099,6 +1962,7 @@ impl IrSpectrum {
         Some(Arc::new(Self {
             block,
             stride,
+            tile_stride,
             parts,
             #[cfg(test)]
             valid_blocks,
@@ -2113,37 +1977,76 @@ impl IrSpectrum {
 /// One channel's partitioned frequency-domain convolution state.
 pub(super) struct Convolver {
     ir: Arc<IrSpectrum>,
-    /// The last `parts` input spectra, a 64B-aligned ring (strided by `ir.stride`); `head` is the newest.
+    /// Lazily-allocated 64B-aligned dense ring (strided by `ir.stride`), populated
+    /// only when a non-tiled kernel (`mac_tiled_avx`, `mac_tiled_avx_fma`, or
+    /// `mac_scalar`) runs; stays empty on the AVX2+FMA tiled path.
     x_re: AlignedF32Buf,
     x_im: AlignedF32Buf,
-    /// V3-1.1.9: 64B-aligned tile-major mirror `[tile][part][re_64, im_64]` matching
-    /// `ir.h_tiled` so `mac_tiled_avx2_fma` streams BOTH `H` and `X` sequentially!
+    dense_synced: bool,
+    /// 64B-aligned tile-major ring `[tile_32][part][re_32, im_32]` matching
+    /// `ir.h_tiled` so `mac_tiled_avx2_fma` streams BOTH `H` and `X` sequentially.
     x_tiled: AlignedF32Buf,
     inputs_nonzero: Vec<bool>,
     active_inputs: usize,
     active_pairs: Vec<(usize, usize, usize, usize)>,
+    #[cfg(target_arch = "x86_64")]
+    active_tiled_pairs: Vec<(u32, u32)>,
     head: usize,
 }
 
 impl Convolver {
     pub(super) fn from_spectrum(ir: Arc<IrSpectrum>) -> Self {
         let parts = ir.parts;
-        let len = parts * ir.stride;
-        let tiled_len = if ir.block.is_multiple_of(64) && !ir.h_tiled.is_empty() {
-            (ir.block / 64) * parts * 128
+        let tiled_len = if ir.block.is_multiple_of(TILE_BINS) && !ir.h_tiled.is_empty() {
+            (ir.block / TILE_BINS) * ir.tile_stride
         } else {
             0
         };
+        let dense_len = if tiled_len == 0 { parts * ir.stride } else { 0 };
         Self {
             ir,
-            x_re: AlignedF32Buf::zeroed(len),
-            x_im: AlignedF32Buf::zeroed(len),
+            x_re: AlignedF32Buf::zeroed(dense_len),
+            x_im: AlignedF32Buf::zeroed(dense_len),
+            dense_synced: tiled_len == 0,
             x_tiled: AlignedF32Buf::zeroed(tiled_len),
             inputs_nonzero: vec![false; parts],
             active_inputs: 0,
-            active_pairs: Vec::with_capacity(parts),
+            active_pairs: Vec::with_capacity(if tiled_len == 0 { parts } else { 0 }),
+            #[cfg(target_arch = "x86_64")]
+            active_tiled_pairs: Vec::with_capacity(if tiled_len > 0 { parts } else { 0 }),
             head: 0,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_dense_synced(&mut self) {
+        let b = self.ir.block;
+        let stride = self.ir.stride;
+        let parts = self.ir.parts;
+        if self.x_re.is_empty() {
+            self.x_re = AlignedF32Buf::zeroed(parts * stride);
+            self.x_im = AlignedF32Buf::zeroed(parts * stride);
+        }
+        if !self.x_tiled.is_empty() && self.active_inputs != 0 {
+            let tile_stride = self.ir.tile_stride;
+            for p in 0..parts {
+                if !self.inputs_nonzero[p] {
+                    continue;
+                }
+                let dst_slot = p * stride;
+                let part_off = p * TILE_PART_FLOATS;
+                for t in 0..(b / TILE_BINS) {
+                    let src = t * tile_stride + part_off;
+                    let dst = dst_slot + t * TILE_BINS;
+                    self.x_re[dst..dst + TILE_BINS]
+                        .copy_from_slice(&self.x_tiled[src..src + TILE_BINS]);
+                    self.x_im[dst..dst + TILE_BINS]
+                        .copy_from_slice(&self.x_tiled[src + TILE_BINS..src + TILE_PART_FLOATS]);
+                }
+            }
+        }
+        self.dense_synced = true;
     }
 
     #[cfg(test)]
@@ -2174,22 +2077,41 @@ impl Convolver {
         let parts = self.ir.parts;
         let fft = plan(b);
 
+        #[cfg(target_arch = "x86_64")]
+        let use_tiled = kernels.vector
+            && kernels.fma
+            && !self.x_tiled.is_empty()
+            && larp_simd::cpu().avx2
+            && b.is_multiple_of(TILE_BINS);
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_tiled = false;
+
         let in_len = input.len().min(b);
         let silent = is_all_zero(&input[..in_len], kernels.vector);
-        self.head = (self.head + 1) % parts;
+        self.head += 1;
+        if self.head == parts {
+            self.head = 0;
+        }
         if self.inputs_nonzero[self.head] {
             self.active_inputs -= 1;
             self.inputs_nonzero[self.head] = false;
         }
-        let slot = self.head * stride;
+        if !use_tiled && !self.dense_synced {
+            self.ensure_dense_synced();
+        }
+        // Four 64B-aligned stack scratch buffers (16 KiB total, down from six unaligned
+        // 24 KiB buffers): `buf_a` holds `raw` -> `unpacked` -> `u`, `buf_b` holds `re/im` -> `y`.
+        let mut buf_a_re = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
+        let mut buf_a_im = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
+        let mut buf_b_re = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
+        let mut buf_b_im = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
+
         if !silent {
             // Pack real input `x[0..b]` (with zero-padded second half `x[b..2b] = 0`)
             // into a size-`b` complex array `z[m] = x[2m] + i*x[2m+1]` for `m < b/2`.
-            let mut raw_re_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
-            let mut raw_im_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
             // SAFETY: `[0..pairs]` is populated below and `[pairs..b]` is explicitly zeroed before reading.
-            let raw_re = unsafe { std::slice::from_raw_parts_mut(raw_re_u.as_mut_ptr().cast::<f32>(), b) };
-            let raw_im = unsafe { std::slice::from_raw_parts_mut(raw_im_u.as_mut_ptr().cast::<f32>(), b) };
+            let raw_re = unsafe { std::slice::from_raw_parts_mut(buf_a_re.0.as_mut_ptr().cast::<f32>(), b) };
+            let raw_im = unsafe { std::slice::from_raw_parts_mut(buf_a_im.0.as_mut_ptr().cast::<f32>(), b) };
             let pairs = in_len / 2;
             let (mut m, mut any_nonzero) = (0usize, false);
             #[cfg(target_arch = "x86_64")]
@@ -2221,28 +2143,46 @@ impl Convolver {
             if any_nonzero {
                 zero_f32(&mut raw_re[zero_re_from..b]);
                 zero_f32(&mut raw_im[pairs..b]);
-                let mut re_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
-                let mut im_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
                 // SAFETY: `fft.apply_perm` writes every `dst in 0..b` from initialized `raw_re/raw_im[0..b]`.
-                let re = unsafe { std::slice::from_raw_parts_mut(re_u.as_mut_ptr().cast::<f32>(), b) };
-                let im = unsafe { std::slice::from_raw_parts_mut(im_u.as_mut_ptr().cast::<f32>(), b) };
+                let re = unsafe { std::slice::from_raw_parts_mut(buf_b_re.0.as_mut_ptr().cast::<f32>(), b) };
+                let im = unsafe { std::slice::from_raw_parts_mut(buf_b_im.0.as_mut_ptr().cast::<f32>(), b) };
                 fft.apply_perm(raw_re, raw_im, re, im, kernels.vector);
                 fft.run_permuted(re, im, false, kernels);
-                fft.unpack_rfft(
-                    re,
-                    im,
-                    &mut self.x_re[slot..slot + b],
-                    &mut self.x_im[slot..slot + b],
-                    kernels,
-                );
-                if !self.x_tiled.is_empty() {
-                    let tile_stride = parts * 128;
-                    let head_off = self.head * 128;
-                    for t in 0..(b / 64) {
+                if use_tiled {
+                    // Unpack into L1-hot aligned scratch and scatter directly into `x_tiled`,
+                    // skipping the cold dense `x_re`/`x_im` ring entirely.
+                    fft.unpack_rfft(re, im, raw_re, raw_im, kernels);
+                    let tile_stride = self.ir.tile_stride;
+                    let head_off = self.head * TILE_PART_FLOATS;
+                    for t in 0..(b / TILE_BINS) {
                         let dst = t * tile_stride + head_off;
-                        let src = slot + t * 64;
-                        self.x_tiled[dst..dst + 64].copy_from_slice(&self.x_re[src..src + 64]);
-                        self.x_tiled[dst + 64..dst + 128].copy_from_slice(&self.x_im[src..src + 64]);
+                        let src = t * TILE_BINS;
+                        self.x_tiled[dst..dst + TILE_BINS]
+                            .copy_from_slice(&raw_re[src..src + TILE_BINS]);
+                        self.x_tiled[dst + TILE_BINS..dst + TILE_PART_FLOATS]
+                            .copy_from_slice(&raw_im[src..src + TILE_BINS]);
+                    }
+                    self.dense_synced = false;
+                } else {
+                    let slot = self.head * stride;
+                    fft.unpack_rfft(
+                        re,
+                        im,
+                        &mut self.x_re[slot..slot + b],
+                        &mut self.x_im[slot..slot + b],
+                        kernels,
+                    );
+                    if !self.x_tiled.is_empty() {
+                        let tile_stride = self.ir.tile_stride;
+                        let head_off = self.head * TILE_PART_FLOATS;
+                        for t in 0..(b / TILE_BINS) {
+                            let dst = t * tile_stride + head_off;
+                            let src = slot + t * TILE_BINS;
+                            self.x_tiled[dst..dst + TILE_BINS]
+                                .copy_from_slice(&self.x_re[src..src + TILE_BINS]);
+                            self.x_tiled[dst + TILE_BINS..dst + TILE_PART_FLOATS]
+                                .copy_from_slice(&self.x_im[src..src + TILE_BINS]);
+                        }
                     }
                 }
                 self.inputs_nonzero[self.head] = true;
@@ -2256,29 +2196,54 @@ impl Convolver {
             return;
         }
 
-        // Gather only `(H[k], X[t-k])` pairs where both partitions are non-zero.
-        self.active_pairs.clear();
-        for k in 0..parts {
-            if !self.ir.nonzero[k] {
-                continue;
+        // Gather only `(H[k], X[t-k])` pairs where both partitions are non-zero,
+        // stepping `x_slot` backward with a wrap branch instead of `% parts`.
+        #[cfg(target_arch = "x86_64")]
+        let has_pairs = if use_tiled {
+            self.active_tiled_pairs.clear();
+            let mut x_slot = self.head;
+            for k in 0..parts {
+                if self.ir.nonzero[k] && self.inputs_nonzero[x_slot] {
+                    self.active_tiled_pairs.push((
+                        (k * TILE_PART_FLOATS) as u32,
+                        (x_slot * TILE_PART_FLOATS) as u32,
+                    ));
+                }
+                x_slot = if x_slot == 0 { parts - 1 } else { x_slot - 1 };
             }
-            let x_slot = (self.head + parts - k) % parts;
-            if !self.inputs_nonzero[x_slot] {
-                continue;
+            !self.active_tiled_pairs.is_empty()
+        } else {
+            self.active_pairs.clear();
+            let mut x_slot = self.head;
+            for k in 0..parts {
+                if self.ir.nonzero[k] && self.inputs_nonzero[x_slot] {
+                    self.active_pairs.push((k * stride, x_slot * stride, 0, 0));
+                }
+                x_slot = if x_slot == 0 { parts - 1 } else { x_slot - 1 };
             }
-            self.active_pairs.push((k * stride, x_slot * stride, k * 128, x_slot * 128));
-        }
+            !self.active_pairs.is_empty()
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let has_pairs = {
+            self.active_pairs.clear();
+            let mut x_slot = self.head;
+            for k in 0..parts {
+                if self.ir.nonzero[k] && self.inputs_nonzero[x_slot] {
+                    self.active_pairs.push((k * stride, x_slot * stride, 0, 0));
+                }
+                x_slot = if x_slot == 0 { parts - 1 } else { x_slot - 1 };
+            }
+            !self.active_pairs.is_empty()
+        };
 
-        if self.active_pairs.is_empty() {
+        if !has_pairs {
             zero_f32(&mut output[..out_n]);
             return;
         }
 
-        let mut yr_u = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
-        let mut yi_u = AlignedHalfFft([std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT]);
         // SAFETY: `mac_*` unconditionally initializes all `0..b` elements of `yr` and `yi`.
-        let yr = unsafe { std::slice::from_raw_parts_mut(yr_u.0.as_mut_ptr().cast::<f32>(), b) };
-        let yi = unsafe { std::slice::from_raw_parts_mut(yi_u.0.as_mut_ptr().cast::<f32>(), b) };
+        let yr = unsafe { std::slice::from_raw_parts_mut(buf_b_re.0.as_mut_ptr().cast::<f32>(), b) };
+        let yi = unsafe { std::slice::from_raw_parts_mut(buf_b_im.0.as_mut_ptr().cast::<f32>(), b) };
         #[cfg(target_arch = "x86_64")]
         let used_vector = if kernels.vector && b >= 8 {
             if kernels.fma {
@@ -2286,14 +2251,14 @@ impl Convolver {
                 // `stmxcsr`/`ldmxcsr` stays out of AVX2/FMA codegen; skips `ldmxcsr` when
                 // FTZ+DAZ are already set and restores only if modified.
                 let _ftz = unsafe { FtzDazGuard::enter() };
-                if !self.x_tiled.is_empty() && larp_simd::cpu().avx2 && b.is_multiple_of(64) {
-                    // SAFETY: `avx2 + fma` verified; `b` is multiple of 64; `h_tiled` and `x_tiled` 64B-aligned.
+                if use_tiled {
+                    // SAFETY: `avx2 + fma` verified; `b` is multiple of 32; `h_tiled` and `x_tiled` 64B-aligned.
                     unsafe {
                         mac_tiled_avx2_fma(
                             &self.ir.h_tiled,
                             &self.x_tiled,
-                            parts,
-                            &self.active_pairs,
+                            self.ir.tile_stride,
+                            &self.active_tiled_pairs,
                             yr,
                             yi,
                             b,
@@ -2350,11 +2315,9 @@ impl Convolver {
 
         // Inverse half-size RFFT (exact scale; `Im(Y[0]) = 0`, Nyquist = 0).
         yi[0] = 0.0;
-        let mut ur_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
-        let mut ui_u = [std::mem::MaybeUninit::<f32>::uninit(); MAX_HALF_FFT];
-        // SAFETY: `pack_irfft_permuted` initializes all `0..b` elements of `ur` and `ui`.
-        let ur = unsafe { std::slice::from_raw_parts_mut(ur_u.as_mut_ptr().cast::<f32>(), b) };
-        let ui = unsafe { std::slice::from_raw_parts_mut(ui_u.as_mut_ptr().cast::<f32>(), b) };
+        // SAFETY: `pack_irfft_permuted` initializes all `0..b` elements of `ur` and `ui` (disjoint from `yr`/`yi`).
+        let ur = unsafe { std::slice::from_raw_parts_mut(buf_a_re.0.as_mut_ptr().cast::<f32>(), b) };
+        let ui = unsafe { std::slice::from_raw_parts_mut(buf_a_im.0.as_mut_ptr().cast::<f32>(), b) };
         fft.pack_irfft_permuted(yr, yi, ur, ui, kernels);
         fft.run_permuted(ur, ui, true, kernels);
         let scale = gain / n as f32;
@@ -2518,6 +2481,72 @@ mod tests {
             c.process(&[0.0; 1024], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn tiled_avx2_fma_long_sparse_and_dense_wraparound() {
+        let Some(fma) = larp_simd::float::vector_kernels(true) else { return };
+        let scalar = larp_simd::float::SCALAR;
+        // Exercise both 128 (multiple of 16 -> 4K-alias pad) and 130 (unpadded, > 119 retail max)
+        // across both 512 and 1024 block sizes, sparse+dense partitions, ring wraparound,
+        // silence, NaN/Inf/-0.0, non-unit gain, odd short slices, and dynamic kernel switch.
+        for &(block, parts, sparse) in &[(512usize, 130usize, true), (1024, 130, false), (512, 128, true)] {
+            let fft_size = 2 * block;
+            let mut laid = vec![0f32; (parts + 1) * fft_size];
+            for k in 0..parts {
+                if sparse && (k % 5 == 1 || k % 7 == 3) && k + 1 != parts {
+                    continue;
+                }
+                for bin in 0..block {
+                    let s = ((k * 37 + bin * 13) % 97) as f32 - 48.0;
+                    let c = ((k * 19 + bin * 29) % 89) as f32 - 44.0;
+                    let scale = 1.0 / ((block as f32) * (parts as f32) * 8.0);
+                    laid[k * fft_size + 2 * bin] = s * scale;
+                    laid[k * fft_size + 2 * bin + 1] = if bin == 0 { 0.0 } else { c * scale };
+                }
+            }
+            laid[parts * fft_size] = f32::from_bits(TRAILER);
+            let spec = IrSpectrum::parse(&laid, block).unwrap();
+            assert_eq!(spec.parts, parts);
+            let mut ref_c = Convolver::from_spectrum(Arc::clone(&spec));
+            let mut fast_c = Convolver::from_spectrum(spec);
+            assert!(fast_c.x_re.is_empty());
+
+            let total_blocks = parts + 12;
+            let mut input = vec![0f32; block];
+            let mut out_ref = vec![0f32; block];
+            let mut out_fast = vec![0f32; block];
+            for blk in 0..total_blocks {
+                let (in_len, out_len) = if blk == parts + 3 { (block - 7, block - 5) } else { (block, block) };
+                for (i, dst) in input[..in_len].iter_mut().enumerate() {
+                    *dst = if blk % 11 == 2 {
+                        0.0
+                    } else if blk == 5 && i == 31 {
+                        f32::NAN
+                    } else if blk == 9 && i == 0 {
+                        f32::INFINITY
+                    } else if blk == 13 && i == 64 {
+                        -0.0
+                    } else {
+                        (((blk * 41 + i * 17) % 101) as f32 - 50.0) / 50.0
+                    };
+                }
+                let k_fast = if blk == parts + 7 { scalar } else { fma };
+                ref_c.process_with(&input[..in_len], &mut out_ref[..out_len], 0.625, scalar);
+                fast_c.process_with(&input[..in_len], &mut out_fast[..out_len], 0.625, k_fast);
+                if blk < parts + 7 {
+                    assert!(fast_c.x_re.is_empty(), "dense ring allocated on pure tiled path");
+                }
+                for i in 0..out_len {
+                    assert!(
+                        (out_ref[i] - out_fast[i]).abs() < 1e-4,
+                        "block={block} parts={parts} sparse={sparse} blk={blk} i={i}: ref={} fast={}",
+                        out_ref[i],
+                        out_fast[i]
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
