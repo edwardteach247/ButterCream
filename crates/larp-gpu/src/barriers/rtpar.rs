@@ -256,56 +256,75 @@ pub(crate) fn merge_sorted_ranges(dst: &mut Vec<(u64, u64)>, incoming: &[(u64, u
         return;
     }
     // Large incoming batch into non-empty sorted `dst`: sort only `incoming` and
-    // do an O(K + M) linear two-pointer merge + coalesce instead of sorting K + M.
-    let mut inc: Vec<(u64, u64)> = Vec::with_capacity(incoming.len());
-    let mut inc_sorted = true;
-    let mut prev_s = 0u64;
-    for &(s, e) in incoming {
-        if s < e {
-            if !inc.is_empty() && s < prev_s {
-                inc_sorted = false;
+    // do an O(K + M) linear two-pointer merge + coalesce reusing TLS scratch vectors.
+    thread_local! {
+        static MERGE_INC: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static MERGE_OUT: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    const MAX_SCRATCH_CAP: usize = 4096;
+    MERGE_INC.with_borrow_mut(|inc| {
+        inc.clear();
+        inc.reserve(incoming.len());
+        let mut inc_sorted = true;
+        let mut prev_s = 0u64;
+        for &(s, e) in incoming {
+            if s < e {
+                if !inc.is_empty() && s < prev_s {
+                    inc_sorted = false;
+                }
+                prev_s = s;
+                inc.push((s, e));
             }
-            prev_s = s;
-            inc.push((s, e));
         }
-    }
-    if inc.is_empty() {
-        return;
-    }
-    if inc.len() > 1 && !inc_sorted {
-        inc.sort_unstable_by_key(|&(s, _)| s);
-    }
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(dst.len() + inc.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    let mut push_coalesced = |s: u64, e: u64| {
-        if let Some(last) = out.last_mut()
-            && s <= last.1
-        {
-            if e > last.1 {
-                last.1 = e;
-            }
+        if inc.is_empty() {
             return;
         }
-        out.push((s, e));
-    };
-    while i < dst.len() && j < inc.len() {
-        if dst[i].0 <= inc[j].0 {
-            push_coalesced(dst[i].0, dst[i].1);
-            i += 1;
-        } else {
-            push_coalesced(inc[j].0, inc[j].1);
-            j += 1;
+        if inc.len() > 1 && !inc_sorted {
+            inc.sort_unstable_by_key(|&(s, _)| s);
         }
-    }
-    while i < dst.len() {
-        push_coalesced(dst[i].0, dst[i].1);
-        i += 1;
-    }
-    while j < inc.len() {
-        push_coalesced(inc[j].0, inc[j].1);
-        j += 1;
-    }
-    *dst = out;
+        MERGE_OUT.with_borrow_mut(|out| {
+            out.clear();
+            out.reserve(dst.len() + inc.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            let mut push_coalesced = |s: u64, e: u64| {
+                if let Some(last) = out.last_mut()
+                    && s <= last.1
+                {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    return;
+                }
+                out.push((s, e));
+            };
+            while i < dst.len() && j < inc.len() {
+                if dst[i].0 <= inc[j].0 {
+                    push_coalesced(dst[i].0, dst[i].1);
+                    i += 1;
+                } else {
+                    push_coalesced(inc[j].0, inc[j].1);
+                    j += 1;
+                }
+            }
+            while i < dst.len() {
+                push_coalesced(dst[i].0, dst[i].1);
+                i += 1;
+            }
+            while j < inc.len() {
+                push_coalesced(inc[j].0, inc[j].1);
+                j += 1;
+            }
+            std::mem::swap(dst, out);
+            out.clear();
+            if out.capacity() > MAX_SCRATCH_CAP {
+                *out = Vec::new();
+            }
+        });
+        inc.clear();
+        if inc.capacity() > MAX_SCRATCH_CAP {
+            *inc = Vec::new();
+        }
+    });
 }
 
 fn decide(held: Option<(bool, &[(u64, u64)])>, top: bool, ranges: &[(u64, u64)], sorted: bool) -> Prep {

@@ -359,7 +359,7 @@ pub(super) fn compact_waiting(
         return;
     }
     let now = crate::frame::current();
-    if LOOKED.swap(now, Ordering::Relaxed) == now {
+    if LOOKED.load(Ordering::Relaxed) == now || LOOKED.swap(now, Ordering::Relaxed) == now {
         return;
     }
     let epoch = crate::host::submissions().0;
@@ -392,6 +392,8 @@ pub(super) fn compact_waiting(
     let mut jobs = Vec::new();
     let mut held = Vec::new();
     let (mut ended, mut unread, mut not_worth) = (0u64, 0u64, 0u64);
+    // Poll the RT build compute fence once outside `MAP.read()` instead of per waiting BLAS.
+    let done_fence = super::buildq::completed_value();
     let mut iter = taken.into_iter();
     {
         let m = super::map_read();
@@ -406,7 +408,7 @@ pub(super) fn compact_waiting(
                 continue;
             };
             // Non-blocking read: never stall under `MAP.read()` waiting for an in-flight compute build.
-            let written = s.compacted.as_ref().map_or(0, Structure::qword_nowait);
+            let written = s.compacted.as_ref().map_or(0, |slot| Structure::qword_nowait_at(slot, done_fence));
             match verdict(now.saturating_sub(w.at), s.size, written) {
                 Verdict::Young | Verdict::Unread => back.push(w),
                 Verdict::GiveUp => unread += 1,

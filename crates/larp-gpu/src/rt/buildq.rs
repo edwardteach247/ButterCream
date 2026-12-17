@@ -249,7 +249,7 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
     // Wave B.3 (Wall V2-11): in Release (`!d3d12_debug()`), elide redundant WDDM
     // `queue.Wait` packets when the GPU has already retired `value`; keep explicit
     // Wait under D3D12 debug layer so its cross-queue tracker observes every edge.
-    if !crate::host::d3d12_debug() && crate::host::fence_completed_value(&q.fence) >= value {
+    if !crate::host::d3d12_debug() && q.is_completed(value) {
         q.waited[slot].fetch_max(value, Ordering::AcqRel);
         return;
     }
@@ -281,6 +281,9 @@ struct Queue {
     /// eliminates a 2nd `COMPUTE` WDDM hardware queue & redundant same-queue `Wait` packets.
     shared_host_compute: bool,
     fence: ID3D12Fence,
+    /// Monotonic cached `GetCompletedValue()` watermark for `fence`, avoiding
+    /// repeated virtual COM calls on already-retired async-compute RT fences.
+    completed: AtomicU64,
     value: Mutex<u64>,
     signaled: AtomicU64,
     /// Highest RT-compute fence value that built/updated/copied any per-frame dynamic
@@ -314,6 +317,25 @@ struct Queue {
 // SAFETY: D3D12 command queues and fences are free-threaded.
 unsafe impl Send for Queue {}
 unsafe impl Sync for Queue {}
+
+impl Queue {
+    #[inline]
+    fn poll_completed(&self) -> u64 {
+        let done = crate::host::fence_completed_value(&self.fence);
+        let prev = self.completed.load(Ordering::Relaxed);
+        if done > prev {
+            self.completed.fetch_max(done, Ordering::Release);
+            done
+        } else {
+            prev
+        }
+    }
+
+    #[inline]
+    fn is_completed(&self, value: u64) -> bool {
+        self.completed.load(Ordering::Acquire) >= value || self.poll_completed() >= value
+    }
+}
 
 static QUEUE: OnceLock<Option<Queue>> = OnceLock::new();
 
@@ -349,6 +371,7 @@ fn queue() -> Option<&'static Queue> {
                         queue,
                         shared_host_compute,
                         fence,
+                        completed: AtomicU64::new(0),
                         value: Mutex::new(0),
                         signaled: AtomicU64::new(0),
                         frame_blas_fence: AtomicU64::new(0),
@@ -465,6 +488,20 @@ pub(super) fn fence_handle(p: &Pending) -> Arc<AtomicU64> {
     Arc::clone(&p.fence)
 }
 
+/// Polls the RT build compute queue fence once and returns the highest completed
+/// value (cached monotonically on `Queue::completed`). Returns `0` when uninitialized.
+#[inline]
+pub(super) fn completed_value() -> u64 {
+    QUEUE.get().and_then(|q| q.as_ref()).map_or(0, Queue::poll_completed)
+}
+
+/// Non-blocking check against a pre-polled `done` watermark (from [`completed_value`]).
+#[inline]
+pub(super) fn is_pending_done_at(p: &Pending, done: u64) -> bool {
+    let v = p.fence.load(Ordering::Acquire);
+    v != 0 && v != u64::MAX && v <= done
+}
+
 /// Non-blocking check: true iff the compute-queue work for `fence` was launched and has
 /// completed on the GPU. Never blocks or waits (safe under `rt::MAP` read locks).
 pub(super) fn is_fence_done(fence: &AtomicU64) -> bool {
@@ -475,8 +512,7 @@ pub(super) fn is_fence_done(fence: &AtomicU64) -> bool {
     let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
         return false;
     };
-    // SAFETY: plain fence query.
-    unsafe { q.fence.GetCompletedValue() >= v }
+    q.is_completed(v)
 }
 
 /// Non-blocking check: true iff `p`'s async-compute list was launched and has completed on the GPU.
@@ -509,8 +545,7 @@ pub(crate) fn wait_pending(p: &Pending) {
     let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
         return;
     };
-    // SAFETY: plain fence query.
-    if unsafe { q.fence.GetCompletedValue() } >= v {
+    if q.is_completed(v) {
         return;
     }
     WAIT_EVENT.with(|ev| {
@@ -739,7 +774,7 @@ pub(crate) fn boundary(
         );
         if target > 0 && target > q.waited[slot].load(Ordering::Acquire) {
             if (q.shared_host_compute && slot == crate::queues::COMPUTE)
-                || (!crate::host::d3d12_debug() && crate::host::fence_completed_value(&q.fence) >= target)
+                || (!crate::host::d3d12_debug() && q.is_completed(target))
             {
                 q.waited[slot].fetch_max(target, Ordering::AcqRel);
             } else {
@@ -851,8 +886,7 @@ fn retire(q: &Queue) {
     if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    // SAFETY: plain fence query.
-    let done = unsafe { q.fence.GetCompletedValue() };
+    let done = q.poll_completed();
     let ran: Vec<(u64, crate::cardzones::Sending, IdleList)> = {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let n = running.iter().take_while(|r| r.0 <= done).count();
