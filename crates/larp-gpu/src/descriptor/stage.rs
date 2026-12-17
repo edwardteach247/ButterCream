@@ -1301,32 +1301,53 @@ impl Hasher for KeyHasher {
 }
 
 /// A kept view: a record's staged view, the one all threads name.
+///
+/// Laid out with `#[repr(C, align(64))]` so hot immutable lookup/take/resolve
+/// fields sit in CL0 (`0..64 B`, covering buffer `Kept` views in a single line),
+/// `TextureUse::side` sits at the start of CL1 (`64..88 B`), cold `view`/`staged`/
+/// `range` follow, and mutable atomics (`used`/`met`) sit in a separate trailing
+/// cache line (`>= 384 B`) away from CL0–CL1 and `Arc`'s refcount header.
+#[repr(C, align(64))]
 pub(crate) struct Kept {
-    staged: Staged,
-    view: View,
+    // --- CL0 (0..64 B): hot immutable lookup, take, and buffer/texture header ---
     /// The record's words (generation above, `i` below).
     key: u64,
-    /// The addresses whose changes the view is made again for ([`range`]).
-    range: Option<(u64, u64)>,
-    /// [`SEQ`] when its making began: every change up to it was there for
-    /// the making to see.
-    stamp: u64,
-    /// Kept by address ([`SHARED`]): a change told since its making met
-    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
-    /// answers no more.
-    met: AtomicBool,
-    /// Cached `super::host::is_texture_view(&self.view)` (packs into padding
-    /// next to `met` with zero extra struct size).
-    is_texture: bool,
+    /// Copy of `staged.index` (heap slot index) so `kept_answers` / `Taken::index`
+    /// never touch the cold `Staged` drop payload.
+    index: u32,
     /// Precomputed fast-skip & texture flags in bits `28..31` (`KEY_FLAGS_MASK`)
     /// written into `Entry::key` when this view is published.
     flags: u32,
+    /// Cached `super::host::is_texture_view(&self.view)`.
+    is_texture: bool,
+    /// Cached `self.texture.is_some()` so `Taken::has_texture` / `resolve` skip CL1 when `None`.
+    has_texture: bool,
+    /// Cached `self.range.is_some()` so `Taken::resolve_fast` skips cold `range`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    has_range: bool,
+    /// Cached `matches!(resolved_view, View::Shader(..))` where `resolved_view` is
+    /// `texture.placed.as_ref().unwrap_or(&view)`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    resolved_is_shader: bool,
+    /// Cached `texture.as_ref().is_some_and(|t| t.placed.is_some())`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    texture_is_placed: bool,
+    _pad0: [u8; 3],
     /// Of a buffer view: the host copy it reads, resolved at its making
     /// after `stamp` was taken. It stands while the view answers. It holds
     /// the copy no longer than `staged` holds the copy's buffer (a window
     /// outside buffers goes only when nothing holds either,
     /// `crate::shadow::let_go_idle`).
     resolved: Option<Resolved>,
+    /// Resource handle extracted from `View::Shader(r, _)` when `resolved_is_shader`
+    /// is true (0 otherwise), letting `readable_staged` skip cold `view`/`placed`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    shader_resource: usize,
+    /// [`SEQ`] when its making began: every change up to it was there for
+    /// the making to see.
+    stamp: u64,
+
+    // --- CL1+ (64..216 B): `TextureUse` (`side` in 64..88 B, cold `placed` in 88..216 B) ---
     /// Of a texture view: what a use of it finds it to be
     /// (`super::host::TextureUse`), found at its making after `stamp` was
     /// taken and after its host view was made. It stands while the view
@@ -1336,26 +1357,100 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+
+    // --- Cold immutable / drop-only payload (216..392 B) ---
+    view: View,
+    staged: Staged,
+    /// The addresses whose changes the view is made again for ([`range`]).
+    range: Option<(u64, u64)>,
+
+    // --- Trailing mutable atomics (CL6+, isolated from CL0–CL1 and `view`/`staged`) ---
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+    /// Kept by address ([`SHARED`]): a change told since its making met
+    /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
+    /// answers no more.
+    met: AtomicBool,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    use super::host::{TextureSide, TextureUse};
+    assert!(align_of::<Kept>() == 64);
+    assert!(offset_of!(Kept, key) + size_of::<u64>() <= 64);
+    assert!(offset_of!(Kept, index) + size_of::<u32>() <= 64);
+    assert!(offset_of!(Kept, flags) + size_of::<u32>() <= 64);
+    assert!(offset_of!(Kept, is_texture) < 64);
+    assert!(offset_of!(Kept, has_texture) < 64);
+    assert!(offset_of!(Kept, has_range) < 64);
+    assert!(offset_of!(Kept, resolved_is_shader) < 64);
+    assert!(offset_of!(Kept, texture_is_placed) < 64);
+    assert!(offset_of!(Kept, resolved) + size_of::<Option<Resolved>>() <= 64);
+    assert!(offset_of!(Kept, shader_resource) + size_of::<usize>() <= 64);
+    assert!(offset_of!(Kept, stamp) + size_of::<u64>() <= 64);
+    assert!(offset_of!(Kept, texture) == 64);
+    assert!(size_of::<Option<TextureUse>>() == size_of::<TextureUse>());
+    assert!(offset_of!(TextureUse, side) == 0);
+    assert!(offset_of!(TextureSide, copy) == 0);
+    assert!(offset_of!(Kept, texture) + size_of::<TextureSide>() <= 128);
+    assert!(offset_of!(Kept, view) >= 128);
+    assert!(offset_of!(Kept, staged) >= 128);
+    assert!(offset_of!(Kept, used) >= 384);
+    assert!(offset_of!(Kept, met) >= 384);
+    assert!(offset_of!(Kept, used) / 64 != offset_of!(Kept, key) / 64);
+    assert!(offset_of!(Kept, used) / 64 != offset_of!(Kept, texture) / 64);
+    assert!(size_of::<Kept>() <= 448);
+};
+
+/// Prefetches the hot read-only cache lines (CL0–CL1, `0..128 B`) of a [`Kept`] view.
+#[inline(always)]
+pub(crate) fn prefetch_kept(kept: *const Kept) {
+    #[cfg(target_arch = "x86_64")]
+    if !kept.is_null() {
+        let base = kept.cast::<i8>();
+        // SAFETY: x86 `prefetcht0` is a non-faulting hint; `Kept` is 64-byte aligned
+        // with hot lookup/take/resolve fields packed into CL0..CL1 (`0..128 B`).
+        unsafe {
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base);
+            std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(base.wrapping_add(64));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kept;
+}
+
+/// Prefetches CL0–CL1 of the [`Kept`] referenced by `hint` right before
+/// `draw::State::list_entry_finish_take` dereferences it (covers `Kept` as well
+/// as `TableEntry` / `PlacedEntry` whose `Entry` is already hot in L1D).
+#[inline(always)]
+pub(crate) fn prefetch_quick_hint(hint: &QuickHint) {
+    match *hint {
+        QuickHint::Kept(k) => prefetch_kept(k),
+        QuickHint::TableEntry { entry, .. } | QuickHint::PlacedEntry { entry, .. } => {
+            prefetch_kept(entry.view.load(Relaxed));
+        }
+        QuickHint::None => {}
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
 /// their first use.
 #[derive(Default)]
+#[repr(C)]
 pub(crate) struct Entry {
     /// The record words it answers and its slot: the generation (with
     /// [`TEXTURE`] for what it views) above, the heap slot below; 0 none.
     key: AtomicU64,
+    /// Where `kept` is, for a bind to read with no lock ([`kept_answering`]):
+    /// stored before the key that names its slot, and cleared or replaced
+    /// before the view is let go ([`retire`]); null none. Kept adjacent to `key`.
+    view: AtomicPtr<Kept>,
     /// The frame of its last use plus one (written at most once a frame,
     /// [`touch`]); 0: it holds no view.
     used: AtomicU64,
     /// Its kept view, made and let go under this lock.
     kept: Mutex<Option<Arc<Kept>>>,
-    /// Where `kept` is, for a bind to read with no lock ([`kept_answering`]):
-    /// stored before the key that names its slot, and cleared or replaced
-    /// before the view is let go ([`retire`]); null none.
-    view: AtomicPtr<Kept>,
 }
 const PAGE: usize = 1 << 12;
 const PAGE_WORDS: usize = PAGE / 64;
@@ -2288,6 +2383,12 @@ impl Quick {
 
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     #[inline(always)]
+    pub(crate) fn has_fast_skip(self) -> bool {
+        self.flags & (OF_NOTHING | LIST_STEADY_TEX | FED_HELD_READ) != 0
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    #[inline(always)]
     pub(crate) fn of_nothing(self) -> bool {
         self.flags & OF_NOTHING != 0
     }
@@ -2519,9 +2620,10 @@ pub(crate) struct StageLookupCtx {
 impl StageLookupCtx {
     #[inline(always)]
     pub(crate) fn capture(moved_val: [u64; 3]) -> Self {
-        let frame_now = crate::frame::current();
+        let frame = crate::frame::current();
+        let frame_now = frame + 1;
         let (tls, heap_base, heap_slots) = if stage_tls_cache_enabled() {
-            let bucket = frame_now & STAGE_TLS_FRAME_MASK;
+            let bucket = frame & STAGE_TLS_FRAME_MASK;
             STAGE_TLS.with(|slot| {
                 let cache = slot.get_mut();
                 cache.sync_epoch(moved_val, bucket);
@@ -2559,7 +2661,7 @@ impl StageLookupCtx {
         if self.moved != moved_val {
             self.moved = moved_val;
             if !self.tls.is_null() {
-                let bucket = self.frame_now & STAGE_TLS_FRAME_MASK;
+                let bucket = (self.frame_now - 1) & STAGE_TLS_FRAME_MASK;
                 // SAFETY: `self.tls` belongs to the calling thread (`StageLookupCtx` is `!Send`).
                 unsafe { (&mut *self.tls).sync_epoch(moved_val, bucket) };
             }
@@ -2748,15 +2850,13 @@ impl StageTlsCache {
         }
         let ep = self.epoch_for(words);
         let s = &mut self.sets[Self::set_idx(words)];
-        if s.tag[0] == words && s.epoch[0] == ep {
-            s.lru = 1;
-            let p = s.packed[0];
-            return Some((p & !KEY_FLAGS_MASK, p & KEY_FLAGS_MASK, s.kept[0]));
-        }
-        if s.tag[1] == words && s.epoch[1] == ep {
-            s.lru = 0;
-            let p = s.packed[1];
-            return Some((p & !KEY_FLAGS_MASK, p & KEY_FLAGS_MASK, s.kept[1]));
+        let h0 = (s.tag[0] == words) & (s.epoch[0] == ep);
+        let h1 = (s.tag[1] == words) & (s.epoch[1] == ep);
+        if h0 | h1 {
+            let way = usize::from(h1);
+            s.lru = (way ^ 1) as u8;
+            let p = s.packed[way];
+            return Some((p & !KEY_FLAGS_MASK, p & KEY_FLAGS_MASK, s.kept[way]));
         }
         None
     }
@@ -2869,13 +2969,12 @@ impl StageTlsCache {
         }
         let ep = self.shared_epoch;
         let s = &mut self.shared[Self::shared_set_idx(key)];
-        if s.tag[0] == key && s.epoch[0] == ep {
-            s.lru = 1;
-            return Some(s.kept[0]);
-        }
-        if s.tag[1] == key && s.epoch[1] == ep {
-            s.lru = 0;
-            return Some(s.kept[1]);
+        let h0 = (s.tag[0] == key) & (s.epoch[0] == ep);
+        let h1 = (s.tag[1] == key) & (s.epoch[1] == ep);
+        if h0 | h1 {
+            let way = usize::from(h1);
+            s.lru = (way ^ 1) as u8;
+            return Some(s.kept[way]);
         }
         None
     }
@@ -3163,6 +3262,30 @@ pub(crate) enum StagedResolved<'a> {
     },
 }
 
+/// Compact hot-path classification of a [`Taken`] view for non-diagnostics
+/// `draw::readable_staged`: touches only CL0 for buffers and CL0–CL1 for plain
+/// sampled `View::Shader` textures (skipping cold `range`, `view`, and `placed`).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) enum StagedFast<'a> {
+    Buffer {
+        shadow: &'a Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+    },
+    ShaderTexture {
+        resource: usize,
+        copy: &'a Arc<crate::resource::HostTexture>,
+        placed: bool,
+    },
+    Texture {
+        view: &'a View,
+        texture: Option<&'a super::host::TextureUse>,
+    },
+    Other {
+        view: &'a View,
+    },
+}
+
 impl Taken {
     fn kept(kept: &Arc<Kept>, found: Found, made: bool, domain: u8) -> Self {
         Taken { shows: Shows::Kept(Arc::as_ptr(kept)), found, made, domain }
@@ -3188,7 +3311,9 @@ impl Taken {
                         answer: ((copy, *at, *len), k.stamp, range),
                     };
                 }
-                if let Some(tex) = k.texture.as_ref() {
+                if k.has_texture
+                    && let Some(tex) = k.texture.as_ref()
+                {
                     return StagedResolved::Texture {
                         view: &k.view,
                         texture: Some(tex),
@@ -3216,12 +3341,59 @@ impl Taken {
         }
     }
 
+    /// Fast non-diagnostics resolution for `draw::readable_staged`: avoids loading
+    /// cold `k.range` on buffers and avoids loading cold `k.view` / `kept.placed`
+    /// on non-aliased, non-cast sampled `View::Shader` textures.
+    #[cfg(not(feature = "diagnostics"))]
+    #[inline(always)]
+    pub(crate) fn resolve_fast(&self, is_srv: bool) -> StagedFast<'_> {
+        match &self.shows {
+            Shows::Kept(k) => {
+                let k: &Kept = live_ref(*k);
+                if k.has_range
+                    && let Some((shadow, address, len)) = &k.resolved
+                {
+                    return StagedFast::Buffer { shadow, address: *address, len: *len };
+                }
+                if k.has_texture
+                    && let Some(tex) = k.texture.as_ref()
+                {
+                    if is_srv
+                        && k.resolved_is_shader
+                        && !tex.side.alias
+                        && !tex.side.cast
+                        && let Some(copy) = tex.side.copy.as_ref()
+                    {
+                        return StagedFast::ShaderTexture {
+                            resource: k.shader_resource,
+                            copy,
+                            placed: k.texture_is_placed,
+                        };
+                    }
+                    return StagedFast::Texture { view: &k.view, texture: Some(tex) };
+                }
+                if k.is_texture {
+                    return StagedFast::Texture { view: &k.view, texture: None };
+                }
+                StagedFast::Other { view: &k.view }
+            }
+            Shows::Framed(f) => {
+                let f: &Framed = live_ref(*f);
+                if let Some((shadow, address, len)) = &f.resolved {
+                    StagedFast::Buffer { shadow, address: *address, len: *len }
+                } else {
+                    StagedFast::Other { view: &f.view }
+                }
+            }
+        }
+    }
+
     /// The slot's index in the shader-visible view heap, which a list
     /// names.
     #[inline(always)]
     pub(crate) fn index(&self) -> u32 {
         match &self.shows {
-            Shows::Kept(k) => live_ref(*k).staged.index,
+            Shows::Kept(k) => live_ref(*k).index,
             Shows::Framed(f) => live_ref(*f).index,
         }
     }
@@ -3285,7 +3457,7 @@ impl Taken {
         match &self.shows {
             Shows::Kept(k) => {
                 let k = live_ref(*k);
-                k.is_texture || k.texture.is_some()
+                k.is_texture || k.has_texture
             }
             Shows::Framed(_) => false,
         }
@@ -3900,7 +4072,7 @@ fn now() -> u64 {
 /// frame's, so a view's word is written once a frame, not at every use.
 #[inline(always)]
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
+    if used.load(Relaxed) < now {
         used.store(now, Relaxed);
     }
 }
@@ -3911,7 +4083,7 @@ fn touch(used: &AtomicU64, now: u64) {
 #[inline(always)]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
-        && k.staged.index == key as u32
+        && k.index == key as u32
         && match words {
             Some(words) => k.key == words,
             None => (k.key >> 32) as u32 == generation,
@@ -4440,18 +4612,33 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why,
     };
+    let has_texture = texture.is_some();
+    let has_range = range.is_some();
+    let texture_is_placed = texture.as_ref().is_some_and(|t| t.placed.is_some());
+    let (resolved_is_shader, shader_resource) =
+        match texture.as_ref().and_then(|t| t.placed.as_ref()).unwrap_or(&view) {
+            View::Shader(resource, _) => (true, *resource),
+            _ => (false, 0),
+        };
     Ok(Arc::new(Kept {
-        staged,
-        view,
         key,
-        range,
-        stamp,
-        met: AtomicBool::new(false),
-        is_texture,
+        index: staged.index,
         flags,
+        is_texture,
+        has_texture,
+        has_range,
+        resolved_is_shader,
+        texture_is_placed,
+        _pad0: [0; 3],
         resolved,
+        shader_resource,
+        stamp,
         texture,
+        view,
+        staged,
+        range,
         used: AtomicU64::new(0),
+        met: AtomicBool::new(false),
     }))
 }
 
@@ -4471,26 +4658,25 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
 /// `(resource, desc)` without constructing `View::Placed` or running `range()`,
 /// and returns `(carried_words, precomputed_stride_and_kind)` so the caller's
 /// host-slot mirror avoids re-parsing the descriptor.
-#[inline]
-pub(crate) fn carry_placed_buffer_srv(
-    words24: &[u32; 24],
-    address: u64,
+#[inline(always)]
+fn carry_placed_buffer_srv_classify(
     i: u32,
     generation: u32,
-) -> ([u32; 5], Option<u32>) {
+    fed: impl FnOnce() -> Result<(u64, u32, u32), super::host::NotFed>,
+) -> Result<([u32; 5], Option<u32>), (u32, Way)> {
     let kind = generation >> KIND_SHIFT;
     let guard = if kind == PLACED {
         super::bound::Guard::On
     } else if kind == 0 {
         let g = super::bound::guard();
         if g == super::bound::Guard::Off {
-            return ([0; 5], None);
+            return Ok(([0; 5], None));
         }
         g
     } else {
-        return ([0; 5], None);
+        return Ok(([0; 5], None));
     };
-    let way = match super::host::fed_bytes_with_stride_words(words24, address) {
+    let way = match fed() {
         Ok((at, len, stride_val)) => {
             if !crate::pieces::holds(at, 1) {
                 if kind == PLACED || guard == super::bound::Guard::On {
@@ -4498,10 +4684,10 @@ pub(crate) fn carry_placed_buffer_srv(
                     if kind == 0 {
                         super::bound::add(super::bound::C::GuardBytes);
                     }
-                    return (bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val));
+                    return Ok((bytes_words(&Record { i, generation, carried: [0; 5] }, at, len), Some(stride_val)));
                 }
                 super::bound::add(super::bound::C::GuardBytesWould);
-                return ([0; 5], Some(stride_val));
+                return Ok(([0; 5], Some(stride_val)));
             }
             // Pieces address inside fed range (rare): handle directly below.
             Way::Outside
@@ -4509,7 +4695,59 @@ pub(crate) fn carry_placed_buffer_srv(
         Err(super::host::NotFed::Typed) => Way::Typed,
         Err(super::host::NotFed::Outside) => Way::Outside,
     };
-    carry_placed_buffer_srv_non_fed(words24, address, i, generation, kind, way)
+    Err((kind, way))
+}
+
+#[inline]
+pub(crate) fn carry_placed_buffer_srv(
+    words24: &[u32; 24],
+    address: u64,
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    match carry_placed_buffer_srv_classify(i, generation, || {
+        super::host::fed_bytes_with_stride_words(words24, address)
+    }) {
+        Ok(res) => res,
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed(words24, address, i, generation, kind, way),
+    }
+}
+
+/// Like [`carry_placed_buffer_srv`], reading descriptor fields directly from
+/// 12 `u64` lanes (`create_placed_srv` fast path) without constructing `[u32; 24]`.
+#[inline(always)]
+pub(super) fn carry_placed_buffer_srv_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+) -> ([u32; 5], Option<u32>) {
+    match carry_placed_buffer_srv_classify(i, generation, || {
+        let width = lanes[2];
+        let format = lanes[7] as u32;
+        let first_element = lanes[9];
+        let num_elements = lanes[10] as u32;
+        let stride = (lanes[10] >> 32) as u32;
+        let flags = (lanes[11] as u32) as i32;
+        super::host::fed_bytes_with_stride_inner(format, stride, flags, first_element, num_elements, address, width)
+    }) {
+        Ok(res) => res,
+        Err((kind, way)) => carry_placed_buffer_srv_non_fed_lanes(lanes, address, i, generation, kind, way),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn carry_placed_buffer_srv_non_fed_lanes(
+    lanes: &[u64; 12],
+    address: u64,
+    i: u32,
+    generation: u32,
+    kind: u32,
+    way: Way,
+) -> ([u32; 5], Option<u32>) {
+    let words24 = super::lanes_to_words24(lanes);
+    carry_placed_buffer_srv_non_fed(&words24, address, i, generation, kind, way)
 }
 
 #[cold]
@@ -5763,7 +6001,29 @@ mod ranged_tests {
         use std::sync::atomic::{AtomicBool, AtomicU64};
 
         let make = |view: View, is_texture: bool, has_tex_use: bool| {
+            let texture = has_tex_use.then(|| TextureUse {
+                placed: None,
+                side: TextureSide::default(),
+            });
+            let (resolved_is_shader, shader_resource) = match &view {
+                View::Shader(resource, _) => (true, *resource),
+                _ => (false, 0),
+            };
             ManuallyDrop::new(Kept {
+                key: 1,
+                index: 1007,
+                flags: 0,
+                is_texture,
+                has_texture: has_tex_use,
+                has_range: false,
+                resolved_is_shader,
+                texture_is_placed: false,
+                _pad0: [0; 3],
+                resolved: None,
+                shader_resource,
+                stamp: 0,
+                texture,
+                view,
                 staged: Staged {
                     slot: 7,
                     index: 1007,
@@ -5772,19 +6032,9 @@ mod ranged_tests {
                     #[cfg(feature = "diagnostics")]
                     why: 0,
                 },
-                view,
-                key: 1,
                 range: None,
-                stamp: 0,
-                met: AtomicBool::new(false),
-                is_texture,
-                flags: 0,
-                resolved: None,
-                texture: has_tex_use.then(|| TextureUse {
-                    placed: None,
-                    side: TextureSide::default(),
-                }),
                 used: AtomicU64::new(0),
+                met: AtomicBool::new(false),
             })
         };
 
@@ -5828,6 +6078,49 @@ mod ranged_tests {
         };
         assert!(!taken_other.has_texture());
         assert!(matches!(taken_other.resolve(), StagedResolved::Other { .. }));
+    }
+
+    #[test]
+    fn kept_layout_and_touch_monotonic_and_frame_now() {
+        use super::{Entry, Kept, Resolved, StageLookupCtx, now, touch};
+        use crate::descriptor::host::{TextureSide, TextureUse};
+        use std::mem::{align_of, offset_of, size_of};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        assert_eq!(align_of::<Kept>(), 64);
+        assert!(offset_of!(Kept, key) + size_of::<u64>() <= 64);
+        assert!(offset_of!(Kept, index) + size_of::<u32>() <= 64);
+        assert!(offset_of!(Kept, resolved) + size_of::<Option<Resolved>>() <= 64);
+        assert!(offset_of!(Kept, stamp) + size_of::<u64>() <= 64);
+        assert_eq!(offset_of!(Kept, texture), 64);
+        assert_eq!(size_of::<Option<TextureUse>>(), size_of::<TextureUse>());
+        assert_eq!(offset_of!(TextureUse, side), 0);
+        assert_eq!(offset_of!(TextureSide, copy), 0);
+        assert!(offset_of!(Kept, texture) + size_of::<TextureSide>() <= 128);
+        assert!(offset_of!(Kept, view) >= 128);
+        assert!(offset_of!(Kept, used) >= 384);
+        assert!(offset_of!(Kept, met) >= 384);
+        assert_ne!(offset_of!(Kept, used) / 64, offset_of!(Kept, key) / 64);
+        assert_ne!(offset_of!(Kept, used) / 64, offset_of!(Kept, texture) / 64);
+        assert!(size_of::<Kept>() <= 448);
+        assert_eq!(offset_of!(Entry, key), 0);
+        assert_eq!(offset_of!(Entry, view), 8);
+
+        // `touch` advances monotonically and never rewinds to an older overlapping frame.
+        let used = AtomicU64::new(0);
+        touch(&used, 5);
+        assert_eq!(used.load(Relaxed), 5);
+        touch(&used, 4);
+        assert_eq!(used.load(Relaxed), 5);
+        touch(&used, 5);
+        assert_eq!(used.load(Relaxed), 5);
+        touch(&used, 9);
+        assert_eq!(used.load(Relaxed), 9);
+
+        // `StageLookupCtx::frame_now` matches `now()` (`frame + 1`, never 0).
+        let ctx = StageLookupCtx::capture([0; 3]);
+        assert!(ctx.frame_now >= 1);
+        assert_eq!(ctx.frame_now, now());
     }
 
     #[test]
