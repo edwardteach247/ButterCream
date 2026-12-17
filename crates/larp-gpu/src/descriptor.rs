@@ -1256,21 +1256,22 @@ impl ViewIndex {
     }
 
     #[inline]
-    fn get(&self, hash: u64, view: &View, list: &[(View, u32)]) -> Option<u32> {
+    fn get(&self, hash: u64, view: &View, list: &ViewList) -> Option<u32> {
         match self.0.as_ref()?.get(&hash)? {
             ViewIndexEntry::Single(index) => {
-                (list[*index as usize].0 == *view).then_some(*index)
+                list.get(*index).is_some_and(|(v, _)| v == view).then_some(*index)
             }
             ViewIndexEntry::Collisions(indices) => indices
                 .iter()
                 .copied()
-                .find(|&index| list[index as usize].0 == *view),
+                .find(|&index| list.get(index).is_some_and(|(v, _)| v == view)),
         }
     }
 
-    fn insert(&mut self, hash: u64, index: u32, list: &[(View, u32)]) {
+    fn insert(&mut self, hash: u64, index: u32, list: &ViewList) {
         use std::collections::hash_map::Entry;
 
+        let target = list.get(index).map(|(v, _)| v);
         let map = self.0.get_or_insert_with(Default::default);
         match map.entry(hash) {
             Entry::Vacant(entry) => {
@@ -1281,7 +1282,7 @@ impl ViewIndex {
                 match value {
                     ViewIndexEntry::Single(existing) => {
                         let previous = *existing;
-                        if list[previous as usize].0 == list[index as usize].0 {
+                        if list.get(previous).map(|(v, _)| v) == target {
                             debug_assert_eq!(previous, index);
                         } else {
                             *value = ViewIndexEntry::Collisions(
@@ -1292,7 +1293,7 @@ impl ViewIndex {
                     ViewIndexEntry::Collisions(indices) => {
                         if indices
                             .iter()
-                            .any(|&existing| list[existing as usize].0 == list[index as usize].0)
+                            .any(|&existing| list.get(existing).map(|(v, _)| v) == target)
                         {
                             return;
                         }
@@ -1335,6 +1336,16 @@ impl ViewIndex {
         }
     }
 
+    fn maybe_shrink(&mut self) {
+        if let Some(map) = self.0.as_mut() {
+            let cap = map.capacity();
+            let len = map.len();
+            if cap >= 32_768 && len.saturating_mul(4) <= cap {
+                map.shrink_to(len.saturating_mul(2));
+            }
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |map| {
@@ -1374,13 +1385,458 @@ fn view_hash(view: &View) -> u64 {
     std::hash::Hasher::finish(&hasher)
 }
 
+/// Entries per [`ViewList`] page (`W6A-20`, adapted from `05-larp-dilih` `2409bb1`,
+/// GPL-3.0-or-later): caps each allocation to ~0.5 MiB instead of a single
+/// ever-growing `Vec<(View, u32)>` and releases emptied pages back to the
+/// allocator while preserving live indices and monotonic generations (0 ABA).
+const VIEW_PAGE: usize = 1 << 12;
+const VIEW_PAGE_WORDS: usize = VIEW_PAGE / 64;
+const VIEW_PAGE_SUMMARY: usize = VIEW_PAGE_WORDS.div_ceil(64);
+/// First entries whose pages stay allocated (never given back).
+const VIEW_TABLE_KEEP: usize = 1 << 14;
+/// Empty pages past [`VIEW_TABLE_KEEP`] held as hysteresis spares before release.
+const VIEW_TABLE_SPARE: usize = 4;
+
+/// Whether `LARP_VIEWS_TABLE_TRIM` is enabled (default ON; `0`/`off`/`false`/`no`
+/// disables releasing emptied [`ViewList`] pages).
+fn views_table_trim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_VIEWS_TABLE_TRIM").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        });
+        tracing::info!(
+            on,
+            "views' table: release emptied pages past {VIEW_TABLE_KEEP} kept + {VIEW_TABLE_SPARE} spare (LARP_VIEWS_TABLE_TRIM, default ON)"
+        );
+        on
+    })
+}
+
+#[inline]
+fn next_view_generation(g: u32) -> u32 {
+    ((g + 1) & GENERATIONS).max(1)
+}
+
+struct ViewPageFree {
+    summary: [u64; VIEW_PAGE_SUMMARY],
+    words: [u64; VIEW_PAGE_WORDS],
+}
+
+impl ViewPageFree {
+    fn none() -> Box<Self> {
+        Box::new(Self {
+            summary: [0; VIEW_PAGE_SUMMARY],
+            words: [0; VIEW_PAGE_WORDS],
+        })
+    }
+
+    fn first(n: usize) -> Box<Self> {
+        let mut free = Self::none();
+        for w in 0..n.div_ceil(64) {
+            let bits = n - w * 64;
+            free.words[w] = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+            free.summary[w / 64] |= 1u64 << (w % 64);
+        }
+        free
+    }
+
+    fn set(&mut self, k: usize) {
+        let w = k / 64;
+        self.words[w] |= 1u64 << (k % 64);
+        self.summary[w / 64] |= 1u64 << (w % 64);
+    }
+
+    fn take_lowest(&mut self) -> Option<usize> {
+        let s = self.summary.iter().position(|&s| s != 0)?;
+        let w = s * 64 + self.summary[s].trailing_zeros() as usize;
+        let k = w * 64 + self.words[w].trailing_zeros() as usize;
+        self.words[w] &= self.words[w] - 1;
+        if self.words[w] == 0 {
+            self.summary[s] &= !(1u64 << (w % 64));
+        }
+        Some(k)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.summary.iter().all(|&s| s == 0)
+    }
+}
+
+enum ViewPage {
+    Made {
+        slots: Box<[(Option<View>, u32)]>,
+        free: Box<ViewPageFree>,
+        /// Live entries currently holding `Some(View)`.
+        live: u32,
+        /// Freed entries currently owned by `Views::placed_free` (not in `free`).
+        /// Keeps the page pinned until `placed_free` recycles them so indices
+        /// cannot be double-allocated between `free` and `placed_free`.
+        held_placed: u32,
+        /// Highest generation ever written to any slot in this page.
+        top: u32,
+        /// True while queued in `ViewList::emptied`.
+        held: bool,
+        /// True if any slot wrapped past `GENERATIONS`; prevents `Given`
+        /// collapse so a wrapped slot cannot alias an older generation.
+        wrapped: bool,
+    },
+    /// Backing storage released; carries `(None, top)` so `ViewListIter` yields
+    /// `&(Option<View>, u32)` with the elevated generation for `keptsweep`.
+    Given((Option<View>, u32)),
+}
+
+struct ViewListIter<'a> {
+    pages: &'a [ViewPage],
+    index: usize,
+    len: usize,
+}
+
+impl<'a> Iterator for ViewListIter<'a> {
+    type Item = &'a (Option<View>, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index >= self.len {
+            return None;
+        }
+        let i = self.index;
+        self.index = i + 1;
+        match &self.pages[i / VIEW_PAGE] {
+            ViewPage::Made { slots, .. } => Some(&slots[i % VIEW_PAGE]),
+            ViewPage::Given(empty) => Some(empty),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.len.saturating_sub(self.index);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ViewListIter<'_> {}
+
+struct ViewList {
+    pages: Vec<ViewPage>,
+    len: u32,
+    with_free: Vec<u64>,
+    low: usize,
+    free_len: usize,
+    emptied: std::collections::VecDeque<u32>,
+    #[cfg(test)]
+    give_back: Option<bool>,
+    #[cfg(test)]
+    spare: Option<usize>,
+    #[cfg(test)]
+    keep: Option<usize>,
+}
+
+impl ViewList {
+    const fn new() -> Self {
+        Self {
+            pages: Vec::new(),
+            len: 0,
+            with_free: Vec::new(),
+            low: 0,
+            free_len: 0,
+            emptied: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            give_back: None,
+            #[cfg(test)]
+            spare: None,
+            #[cfg(test)]
+            keep: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_policy(give_back: bool, spare: usize, keep: usize) -> Self {
+        Self {
+            give_back: Some(give_back),
+            spare: Some(spare),
+            keep: Some(keep),
+            ..Self::new()
+        }
+    }
+
+    #[inline]
+    fn gives_back(&self) -> bool {
+        #[cfg(test)]
+        if let Some(v) = self.give_back {
+            return v;
+        }
+        views_table_trim()
+    }
+
+    #[inline]
+    fn spare_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(v) = self.spare {
+            return v;
+        }
+        VIEW_TABLE_SPARE
+    }
+
+    #[inline]
+    fn keep_entries(&self) -> usize {
+        #[cfg(test)]
+        if let Some(v) = self.keep {
+            return v;
+        }
+        VIEW_TABLE_KEEP
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    #[cfg(any(feature = "diagnostics", test))]
+    fn free_len(&self) -> usize {
+        self.free_len
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn pages_held(&self) -> usize {
+        self.pages.iter().filter(|p| matches!(p, ViewPage::Made { .. })).count()
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> ViewListIter<'_> {
+        ViewListIter {
+            pages: &self.pages,
+            index: 0,
+            len: self.len as usize,
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: u32) -> Option<(&View, u32)> {
+        if i >= self.len {
+            return None;
+        }
+        match self.pages.get(i as usize / VIEW_PAGE)? {
+            ViewPage::Made { slots, .. } => {
+                let (view, gen_val) = &slots[i as usize % VIEW_PAGE];
+                Some((view.as_ref()?, *gen_val))
+            }
+            ViewPage::Given(_) => None,
+        }
+    }
+
+    #[inline]
+    fn generation(&self, i: u32) -> Option<u32> {
+        if i >= self.len {
+            return None;
+        }
+        match self.pages.get(i as usize / VIEW_PAGE)? {
+            ViewPage::Made { slots, .. } => Some(slots[i as usize % VIEW_PAGE].1),
+            ViewPage::Given((_, start)) => Some(*start),
+        }
+    }
+
+    fn make_page(start: u32, free: Box<ViewPageFree>) -> ViewPage {
+        let slots = (0..VIEW_PAGE)
+            .map(|_| (None, start))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        ViewPage::Made {
+            slots,
+            free,
+            live: 0,
+            held_placed: 0,
+            top: start,
+            held: false,
+            wrapped: false,
+        }
+    }
+
+    fn take_free(&mut self) -> Option<u32> {
+        while let Some(&bits) = self.with_free.get(self.low) {
+            if bits == 0 {
+                self.low += 1;
+                continue;
+            }
+            let p = self.low * 64 + bits.trailing_zeros() as usize;
+            if let ViewPage::Given((_, start)) = self.pages[p] {
+                let used_in_page = (self.len as usize - p * VIEW_PAGE).min(VIEW_PAGE);
+                self.pages[p] = Self::make_page(start, ViewPageFree::first(used_in_page));
+            }
+            let ViewPage::Made { free, .. } = &mut self.pages[p] else {
+                unreachable!("page made above");
+            };
+            let k = free.take_lowest().expect("page marked with free entry");
+            if free.is_empty() {
+                self.with_free[p / 64] &= !(1u64 << (p % 64));
+            }
+            self.free_len -= 1;
+            return Some((p * VIEW_PAGE + k) as u32);
+        }
+        None
+    }
+
+    fn add(&mut self, view: View) -> (u32, u32) {
+        let i = match self.take_free() {
+            Some(i) => i,
+            None => {
+                let i = self.len;
+                if i as usize / VIEW_PAGE == self.pages.len() {
+                    self.pages.push(Self::make_page(1, ViewPageFree::none()));
+                    if self.with_free.len() * 64 < self.pages.len() {
+                        self.with_free.push(0);
+                    }
+                }
+                self.len += 1;
+                i
+            }
+        };
+        let ViewPage::Made { slots, live, .. } = &mut self.pages[i as usize / VIEW_PAGE] else {
+            unreachable!("target page is made");
+        };
+        let slot = &mut slots[i as usize % VIEW_PAGE];
+        debug_assert!(slot.0.is_none(), "view entry {i} allocated twice");
+        slot.0 = Some(view);
+        *live += 1;
+        (i, slot.1)
+    }
+
+    fn reuse_held(&mut self, i: u32, view: View) -> (u32, u32) {
+        let ViewPage::Made { slots, live, held_placed, .. } = &mut self.pages[i as usize / VIEW_PAGE] else {
+            unreachable!("page with held_placed entry cannot be given back");
+        };
+        let slot = &mut slots[i as usize % VIEW_PAGE];
+        debug_assert!(slot.0.is_none(), "held view entry {i} allocated twice");
+        debug_assert!(*held_placed > 0, "held_placed underflow");
+        slot.0 = Some(view);
+        *live += 1;
+        *held_placed -= 1;
+        (i, slot.1)
+    }
+
+    /// Frees entry `i` into the lowest-first free bitmap, returning `true` if
+    /// at least one emptied page was given back to the allocator.
+    fn remove(&mut self, i: u32) -> bool {
+        if i >= self.len {
+            return false;
+        }
+        let p = i as usize / VIEW_PAGE;
+        let Some(ViewPage::Made { slots, free, live, held_placed, top, held, wrapped }) =
+            self.pages.get_mut(p)
+        else {
+            return false;
+        };
+        let k = i as usize % VIEW_PAGE;
+        let slot = &mut slots[k];
+        if slot.0.take().is_none() {
+            return false;
+        }
+        let prev = slot.1;
+        let next = next_view_generation(prev);
+        slot.1 = next;
+        if next <= prev {
+            *wrapped = true;
+        } else {
+            *top = (*top).max(next);
+        }
+        *live -= 1;
+        free.set(k);
+        let emptied = *live == 0 && *held_placed == 0 && !*held && !*wrapped;
+        self.with_free[p / 64] |= 1u64 << (p % 64);
+        self.low = self.low.min(p / 64);
+        self.free_len += 1;
+        let mut released = false;
+        if emptied && self.gives_back() && p >= self.keep_entries().div_ceil(VIEW_PAGE) {
+            let spare = self.spare_limit();
+            if spare == 0 {
+                released = self.give_back_page(p);
+            } else {
+                if let ViewPage::Made { held, .. } = &mut self.pages[p] {
+                    *held = true;
+                }
+                self.emptied.push_back(p as u32);
+                while self.emptied.len() > spare {
+                    let q = self.emptied.pop_front().expect("longer than spare");
+                    released |= self.give_back_page(q as usize);
+                }
+            }
+        }
+        released
+    }
+
+    /// Frees entry `i` while transferring ownership to `Views::placed_free`.
+    fn remove_held(&mut self, i: u32) {
+        if i >= self.len {
+            return;
+        }
+        let p = i as usize / VIEW_PAGE;
+        let Some(ViewPage::Made { slots, live, held_placed, top, wrapped, .. }) =
+            self.pages.get_mut(p)
+        else {
+            return;
+        };
+        let slot = &mut slots[i as usize % VIEW_PAGE];
+        if slot.0.take().is_none() {
+            return;
+        }
+        let prev = slot.1;
+        let next = next_view_generation(prev);
+        slot.1 = next;
+        if next <= prev {
+            *wrapped = true;
+        } else {
+            *top = (*top).max(next);
+        }
+        *live -= 1;
+        *held_placed += 1;
+    }
+
+    fn give_back_page(&mut self, p: usize) -> bool {
+        if let ViewPage::Made { live, held_placed, top, held, wrapped, .. } = &mut self.pages[p] {
+            *held = false;
+            if *live == 0 && *held_placed == 0 && !*wrapped {
+                let start = *top;
+                self.pages[p] = ViewPage::Given((None, start));
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn count_kinds(&self) -> (u64, u64) {
+        let (mut constants, mut placed) = (0u64, 0u64);
+        for page in &self.pages {
+            if let ViewPage::Made { slots, live, .. } = page
+                && *live > 0
+            {
+                for (view, _) in slots.iter() {
+                    match view {
+                        Some(View::Constant(..)) => constants += 1,
+                        Some(View::Placed(..)) => placed += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (constants, placed)
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn bytes(&self) -> u64 {
+        let page_bytes = (VIEW_PAGE * size_of::<(Option<View>, u32)>() + size_of::<ViewPageFree>()) as u64;
+        self.pages_held() as u64 * page_bytes
+            + (self.pages.capacity() * size_of::<ViewPage>()) as u64
+            + (self.with_free.capacity() * size_of::<u64>()) as u64
+    }
+}
+
 struct Views {
-    /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    /// Each entry's view and generation, stored in reclaimable 4,096-entry pages (`W6A-20`).
+    list: ViewList,
     index: ViewIndex,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
-    free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). Constant views (and placed views when `LARP_CAP_GUARD=0`)
     /// use this second-chance (clock) cap (`#3237`).
@@ -1406,10 +1862,9 @@ struct Views {
 }
 
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    list: Vec::new(),
+    list: ViewList::new(),
     index: ViewIndex::new(),
     by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     asked_again: Vec::new(),
     shapes: 0,
@@ -2239,7 +2694,7 @@ impl Views {
         while cap != 0 && self.ownerless.len() >= cap {
             let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
             let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
-            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            let current = self.list.get(i).is_some_and(|(_, g)| g == generation);
             if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
                 self.asked_again[word] &= !bit;
                 self.ownerless.push_back((i, generation));
@@ -2260,10 +2715,10 @@ impl Views {
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
         let hash = {
-            let Some((view, current)) = self.list.get(i as usize) else {
+            let Some((view, current)) = self.list.get(i) else {
                 return;
             };
-            if *current != generation {
+            if current != generation {
                 return;
             }
             let hash = view_hash(view);
@@ -2273,8 +2728,9 @@ impl Views {
             hash
         };
         self.index.remove(hash, i);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
+        if self.list.remove(i) {
+            self.index.maybe_shrink();
+        }
     }
 
     fn entry_made(
@@ -2294,20 +2750,13 @@ impl Views {
             }
             None => {
                 let resources = view.resources();
-                let freed = if placed_guarded {
-                    self.placed_free.pop_front()
+                let (i, _) = if placed_guarded {
+                    match self.placed_free.pop_front() {
+                        Some(i) => self.list.reuse_held(i, view),
+                        None => self.list.add(view),
+                    }
                 } else {
-                    self.free.pop()
-                };
-                let i = match freed {
-                    Some(i) => {
-                        self.list[i as usize].0 = view;
-                        i
-                    }
-                    None => {
-                        self.list.push((view, 1));
-                        self.list.len() as u32 - 1
-                    }
+                    self.list.add(view)
                 };
                 for r in resources.into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
@@ -2319,7 +2768,7 @@ impl Views {
                 i
             }
         };
-        let words = [i, self.list[i as usize].1];
+        let words = [i, self.list.generation(i).expect("live view entry")];
         if placed_guarded {
             self.bound_placed(guard);
         }
@@ -2328,7 +2777,7 @@ impl Views {
 
     fn placed_made(&mut self, i: u32) {
         bound::note_placed_active();
-        let generation = self.list[i as usize].1;
+        let generation = self.list.generation(i).expect("live placed entry");
         if self.used.len() < self.list.len() {
             self.used.resize(self.list.len(), 0);
         }
@@ -2346,9 +2795,12 @@ impl Views {
         if let Some(used) = self.used.get_mut(i as usize) {
             *used = crate::frame::current() + 1;
         }
-        if guard == bound::Guard::Verify && bound::marked(i).0 == self.list[i as usize].1 {
+        if guard == bound::Guard::Verify
+            && let Some(generation) = self.list.generation(i)
+            && bound::marked(i).0 == generation
+        {
             bound::mark(i, 0);
-            self.placed_queue.push_back((i, self.list[i as usize].1));
+            self.placed_queue.push_back((i, generation));
             self.placed_live += 1;
         }
     }
@@ -2399,10 +2851,10 @@ impl Views {
                 break;
             };
             looked += 1;
-            let Some((view, current)) = self.list.get(i as usize) else {
+            let Some((view, current)) = self.list.get(i) else {
                 continue;
             };
-            if *current != generation || !matches!(view, View::Placed(..)) {
+            if current != generation || !matches!(view, View::Placed(..)) {
                 continue;
             }
             let last = self
@@ -2434,7 +2886,7 @@ impl Views {
             let hash = view_hash(&view);
             self.index.remove(hash, i);
             self.bury(i, generation, view, now);
-            self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+            self.list.remove_held(i);
             self.placed_free.push_back(i);
             let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
             if ended.len() == ENDED_LOG {
@@ -2591,22 +3043,14 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     debug_assert_eq!(
         views.index.len(),
-        views.list.len() - views.free.len() - views.placed_free.len()
+        views.list.len() - views.list.free_len() - views.placed_free.len()
     );
-    let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<std::sync::OnceLock<Shape>>() as u64;
-    let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
-        match view {
-            View::Constant(..) => constants += 1,
-            View::Placed(..) => placed += 1,
-            _ => {}
-        }
-    }
+    let (constants, placed) = views.list.count_kinds();
     [
         views.list.len() as u64,
-        (views.free.len() + views.placed_free.len()) as u64,
-        views.list.capacity() as u64 * each
+        (views.list.free_len() + views.placed_free.len()) as u64,
+        views.list.bytes()
             + views.index.memory_bytes()
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
@@ -3143,7 +3587,7 @@ pub(crate) fn forget(resource: usize) {
     let mut staged = Vec::new();
     for i in entries {
         let (hash, generation, other_resources) = {
-            let Some((view, generation)) = views.list.get(i as usize) else {
+            let Some((view, generation)) = views.list.get(i) else {
                 continue;
             };
             let resources = view.resources();
@@ -3154,7 +3598,7 @@ pub(crate) fn forget(resource: usize) {
             if views.index.get(hash, view, &views.list) != Some(i) {
                 continue;
             }
-            (hash, *generation, resources)
+            (hash, generation, resources)
         };
         // Entries freed through a view's other resource may hold another
         // view by now.
@@ -3176,8 +3620,9 @@ pub(crate) fn forget(resource: usize) {
             }
         }
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        views.free.push(i);
+        if views.list.remove(i) {
+            views.index.maybe_shrink();
+        }
         let consumed = ENDED_CONSUMED.load(std::sync::atomic::Ordering::Relaxed);
         while ended.len() >= ENDED_LOG_CAP
             || (ended.len() >= ENDED_LOG && ended.front().is_some_and(|e| e.0 <= consumed))
@@ -3209,30 +3654,36 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             // in `HeapMirrorPool` during `heap_pass` bursts.
             if !bound::placed_active() {
                 let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-                let (view, current) = views.list.get(i as usize)?;
-                return (*current == generation).then(|| view.clone());
+                let (view, current) = views.list.get(i)?;
+                return (current == generation).then(|| view.clone());
             }
             let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            if *current != generation {
-                if bound::guard() == bound::Guard::On && bound::marked(i).0 != 0 {
-                    if let Some(view) = views.grave_view(i, generation) {
-                        bound::add(bound::C::BoundRecovered);
-                        return Some(view);
-                    }
-                    bound::add(bound::C::BoundRead);
-                }
+            if (i as usize) >= views.list.len() {
                 return None;
             }
-            if matches!(view, View::Placed(..)) {
-                let guard = bound::guard();
-                if guard != bound::Guard::Off {
-                    let view = view.clone();
-                    views.placed_used(i, guard);
-                    return Some(view);
+            match views.list.get(i) {
+                Some((view, current)) if current == generation => {
+                    if matches!(view, View::Placed(..)) {
+                        let guard = bound::guard();
+                        if guard != bound::Guard::Off {
+                            let view = view.clone();
+                            views.placed_used(i, guard);
+                            return Some(view);
+                        }
+                    }
+                    Some(view.clone())
+                }
+                _ => {
+                    if bound::guard() == bound::Guard::On && bound::marked(i).0 != 0 {
+                        if let Some(view) = views.grave_view(i, generation) {
+                            bound::add(bound::C::BoundRecovered);
+                            return Some(view);
+                        }
+                        bound::add(bound::C::BoundRead);
+                    }
+                    None
                 }
             }
-            Some(view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),
@@ -4208,5 +4659,90 @@ mod null_view_tests {
             assert_eq!(hot_shape_lookup(h, &shape), Some(42));
             assert_eq!(hot_shape_lookup_aligned(h, !unordered, &words), None);
         }
+    }
+
+    #[test]
+    fn view_list_reclaims_empty_pages_lowest_first_without_aba() {
+        let mk = |n: u64| View::Constant(n << 50, 256);
+        let mut list = ViewList::with_policy(true, 1, VIEW_PAGE);
+        let total = VIEW_PAGE * 4 + 3;
+        let made: Vec<(u32, u32)> = (0..total as u64).map(|n| list.add(mk(n))).collect();
+        assert_eq!(list.pages_held(), 5);
+        assert_eq!(list.len(), total);
+        let peak_bytes = list.bytes();
+
+        // Double-bump slot 0 on page 2 before freeing pages 1 and 2.
+        let p2 = VIEW_PAGE * 2;
+        assert!(!list.remove(made[p2].0));
+        let (reused, g_reused) = list.add(mk(99_999));
+        assert_eq!(reused, p2 as u32);
+        assert_eq!(g_reused, 2);
+
+        // Free page 0 (kept), page 1 (becomes 1st spare), page 2 (evicts page 1 to Given).
+        for &(i, _) in &made[..VIEW_PAGE * 3] {
+            list.remove(i);
+        }
+        assert_eq!(list.pages_held(), 4, "page 0 kept, page 2 spare, page 1 given back, pages 3-4 live");
+        assert!(list.bytes() < peak_bytes);
+        assert!(matches!(list.pages[1], ViewPage::Given(_)));
+        assert!(matches!(list.pages[2], ViewPage::Made { live: 0, held: true, .. }));
+
+        // Freeing page 3 evicts page 2 (whose top generation is 3 > 2).
+        for &(i, _) in &made[VIEW_PAGE * 3..VIEW_PAGE * 4] {
+            list.remove(i);
+        }
+        assert_eq!(list.pages_held(), 3);
+        assert!(matches!(list.pages[2], ViewPage::Given((_, 3))));
+
+        // Tail live entries on page 4 remain untouched at original indices/generations.
+        for &(i, g) in &made[VIEW_PAGE * 4..] {
+            assert_eq!(list.get(i).map(|(_, cg)| cg), Some(g));
+        }
+
+        // Iterator matches `keptsweep`'s `|&(_, g)| g` contract and exposes elevated generations.
+        let gens: Vec<u32> = list.iter().map(|&(_, g)| g).collect();
+        assert_eq!(gens.len(), total);
+        assert_eq!(gens[p2], 3);
+        assert_ne!(gens[p2], made[p2].1);
+        assert_ne!(gens[p2], g_reused);
+
+        // Page with a `placed_free` held entry stays pinned until `reuse_held` restores it.
+        let mut held_list = ViewList::with_policy(true, 0, 0);
+        let (a, ga) = held_list.add(mk(1));
+        held_list.remove_held(a);
+        assert!(held_list.get(a).is_none());
+        assert_eq!(held_list.free_len(), 0);
+        assert_eq!(held_list.pages_held(), 1);
+        // Normal `add` must not hand out `a` while owned by `placed_free`.
+        let (b, _) = held_list.add(mk(2));
+        assert_eq!(b, 1);
+        let (ra, gra) = held_list.reuse_held(a, mk(3));
+        assert_eq!(ra, a);
+        assert_ne!(gra, ga);
+        assert!(!held_list.remove(ra));
+        assert!(held_list.remove(b));
+        assert_eq!(held_list.pages_held(), 0);
+
+        // Re-allocating after `Given` starts at or above the page's prior max generation (0 ABA).
+        let (na, gna) = held_list.add(mk(4));
+        assert_eq!(na, 0);
+        assert!(gna > gra);
+        assert_ne!(gna, ga);
+
+        // `give_back = false` keeps emptied pages allocated.
+        let mut keep_list = ViewList::with_policy(false, 0, 0);
+        let (k0, _) = keep_list.add(mk(5));
+        assert!(!keep_list.remove(k0));
+        assert_eq!(keep_list.pages_held(), 1);
+
+        // Generation wrap-around pins the page instead of collapsing to `Given`.
+        let mut wrap_list = ViewList::with_policy(true, 0, 0);
+        let (w, _) = wrap_list.add(mk(10));
+        if let ViewPage::Made { slots, top, .. } = &mut wrap_list.pages[0] {
+            slots[w as usize].1 = GENERATIONS;
+            *top = GENERATIONS;
+        }
+        assert!(!wrap_list.remove(w));
+        assert_eq!(wrap_list.pages_held(), 1);
     }
 }
