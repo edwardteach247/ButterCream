@@ -201,6 +201,7 @@ const BF_SCOPED_BUFFER: u16 = 1 << 4;
 const BF_SCOPED_MULTI: u16 = 1 << 5;
 const BF_EXACT_BARRIER_SYNC: u16 = 1 << 6;
 const BF_SYNC_DECODE: u16 = 1 << 7;
+const BF_WAR_NO_ACCESS: u16 = 1 << 8;
 const BF_INIT: u16 = 1 << 15;
 
 #[cold]
@@ -231,6 +232,8 @@ fn init_barrier_flags() -> u16 {
         tracing::info!(on = exact_sync, "barriers: per-resource exact SyncBefore narrowing & UAV elision (LARP_EXACT_BARRIER_SYNC)");
         let sync_decode = env_default_on("LARP_SYNC_DECODE");
         tracing::info!(on = sync_decode, "barriers: Scarlett D3D12XBOX_SYNC_FLAGS decode, metadata-only & legacy RAR buffer skip (LARP_SYNC_DECODE)");
+        let war_no_access = env_default_on("LARP_WAR_NO_ACCESS");
+        tracing::info!(on = war_no_access, "barriers: enhanced buffer barrier WAR execution-only NO_ACCESS narrowing (LARP_WAR_NO_ACCESS)");
         let mut bits = BF_INIT;
         if dedup { bits |= BF_DEDUP_GLOBAL; }
         if narrow { bits |= BF_NARROW; }
@@ -240,6 +243,7 @@ fn init_barrier_flags() -> u16 {
         if scoped_multi { bits |= BF_SCOPED_MULTI; }
         if exact_sync { bits |= BF_EXACT_BARRIER_SYNC; }
         if sync_decode { bits |= BF_SYNC_DECODE; }
+        if war_no_access { bits |= BF_WAR_NO_ACCESS; }
         BARRIER_FLAGS.store(bits, std::sync::atomic::Ordering::Release);
         bits
     })
@@ -1710,7 +1714,85 @@ pub(crate) fn scoped_multi_barriers() -> bool {
     (barrier_flags() & BF_SCOPED_MULTI) != 0
 }
 
-/// Whether `(sync, access)` can be emitted safely as a `D3D12_BUFFER_BARRIER`.
+/// Combines two `D3D12_BARRIER_ACCESS` masks sharing identical sync scopes.
+/// `ACCESS_COMMON` (0) absorbs any mask; `ACCESS_NO_ACCESS` (`0x8000_0000`) is
+/// exclusive and must never be OR'd with other access bits (D3D12 Debug Layer id=1332).
+#[inline]
+fn merge_access(a: u32, b: u32) -> u32 {
+    if a == ACCESS_COMMON || b == ACCESS_COMMON {
+        ACCESS_COMMON
+    } else if a == ACCESS_NO_ACCESS {
+        b
+    } else if b == ACCESS_NO_ACCESS {
+        a
+    } else {
+        a | b
+    }
+}
+
+/// Write access bits on a `D3D12_BUFFER_BARRIER` (used by [`classify_buffer_barrier`]).
+const BUFFER_WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_DEPTH_STENCIL_WRITE
+    | ACCESS_STREAM_OUTPUT
+    | ACCESS_COPY_DEST
+    | ACCESS_RESOLVE_DEST
+    | ACCESS_RTAS_WRITE;
+
+#[inline]
+fn is_buffer_readonly_access(a: u32) -> bool {
+    a != ACCESS_COMMON && a != ACCESS_NO_ACCESS && (a & BUFFER_WRITE_ACCESS) == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferBarrierKind {
+    /// Pure Read->Read buffer barrier (buffers have no layout): safe to elide.
+    ElideRar,
+    /// Pure Read->Write (WAR, non-indirect): narrow `D3D12_GLOBAL_BARRIER` to
+    /// `[ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]`, and narrow scoped
+    /// `D3D12_BUFFER_BARRIER` to `[ACCESS_NO_ACCESS, after]` (preserving `after`
+    /// because `AccessAfter = NO_ACCESS` on a `D3D12_BUFFER_BARRIER` deactivates
+    /// the resource in `d3d12SDKLayers` and triggers error id=1332 on the next write).
+    NarrowWar,
+    /// Keep original access pair unchanged.
+    Keep,
+}
+
+/// Classifies an enhanced `GROUP_BUFFER` entry for RAR elision and WAR
+/// `ACCESS_NO_ACCESS` narrowing (W10A-2, adapted from `VIBox/VIBox` `b493b51d`,
+/// GPL-3.0-or-later, and verified against Windows `d3d12SDKLayers.dll`).
+#[inline]
+fn classify_buffer_barrier(g: Global, war_no_access: bool) -> BufferBarrierKind {
+    if !g.known()
+        || g.sync[0] == SYNC_NONE
+        || g.sync[1] == SYNC_NONE
+        || g.sync[0] == SYNC_SPLIT
+        || g.sync[1] == SYNC_SPLIT
+    {
+        return BufferBarrierKind::Keep;
+    }
+    let [before, after] = g.access;
+    let before_ro = is_buffer_readonly_access(before);
+    let after_ro = is_buffer_readonly_access(after);
+    if before_ro && after_ro {
+        return BufferBarrierKind::ElideRar;
+    }
+    if war_no_access
+        && before_ro
+        && after != ACCESS_COMMON
+        && after != ACCESS_NO_ACCESS
+        && !g.orders_indirect()
+    {
+        return BufferBarrierKind::NarrowWar;
+    }
+    BufferBarrierKind::Keep
+}
+
+/// Whether a raw title `(sync, access)` can be emitted safely as a `D3D12_BUFFER_BARRIER`.
+/// Raw `ACCESS_NO_ACCESS` entries stay on the global path (in particular, `AccessAfter =
+/// ACCESS_NO_ACCESS` on a `D3D12_BUFFER_BARRIER` deactivates the host buffer and causes
+/// D3D12 Debug Layer error id=1332 on subsequent writes); WAR-narrowed scoped buffers
+/// explicitly substitute `[ACCESS_NO_ACCESS, after]` only after this check succeeds.
 #[inline(always)]
 fn buffer_barrier_eligible(sync: [u32; 2], access: [u32; 2]) -> bool {
     let s = sync[0] | sync[1];
@@ -2541,10 +2623,19 @@ impl Global {
     /// is read from its two refusals, DEPTH_STENCIL_WRITE to
     /// SHADER_RESOURCE and the rule for COMMON, not from the
     /// specification). Any access before (COMMON) goes with any after
-    /// alone, and NO_ACCESS is no global barrier's.
+    /// alone; execution-only `[NO_ACCESS, NO_ACCESS]` is accepted when both sync
+    /// scopes are non-`NONE` (verified clean against `d3d12SDKLayers.dll` without
+    /// deactivating individual resources), while one-sided or mixed `NO_ACCESS` is
+    /// rejected.
     #[inline]
     fn global_takes(&self) -> bool {
         let [before, after] = self.access;
+        if before == ACCESS_NO_ACCESS && after == ACCESS_NO_ACCESS {
+            return self.sync[0] != SYNC_NONE
+                && self.sync[1] != SYNC_NONE
+                && self.sync[0] != SYNC_SPLIT
+                && self.sync[1] != SYNC_SPLIT;
+        }
         if (before & ACCESS_NO_ACCESS) != 0 || (after & ACCESS_NO_ACCESS) != 0 {
             return false;
         }
@@ -2814,6 +2905,7 @@ fn read_buffer_single_copy(
     read: &mut Read,
     r: &BufferRecord,
     g: Global,
+    buf_access: [u32; 2],
     ptr: u64,
     len: u64,
 ) -> bool {
@@ -2835,7 +2927,7 @@ fn read_buffer_single_copy(
     }
     read.buffers.push(Buffer {
         sync: r.sync,
-        access: r.access,
+        access: buf_access,
         resource: raw,
         offset: 0,
         size: u64::MAX,
@@ -2911,6 +3003,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
         let objects = objects.get_or_insert_with(Default::default);
         let scoped_buf = (bflags & BF_SCOPED_BUFFER) != 0;
         let scoped_multi = scoped_buf && (bflags & BF_SCOPED_MULTI) != 0;
+        let war_no_access = (bflags & BF_WAR_NO_ACCESS) != 0;
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -2942,6 +3035,22 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                             continue;
                         }
                         last_key = (r.resource, r.sync, r.access);
+                        let (global_g, buf_access) = match classify_buffer_barrier(g, war_no_access) {
+                            BufferBarrierKind::ElideRar => {
+                                #[cfg(feature = "diagnostics")]
+                                stats::add(stats::BUFFER_RAR_ELIDED, 1);
+                                continue;
+                            }
+                            BufferBarrierKind::NarrowWar => {
+                                #[cfg(feature = "diagnostics")]
+                                stats::add(stats::BUFFER_WAR_NARROWED, 1);
+                                (
+                                    Global { sync: r.sync, access: [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS] },
+                                    [ACCESS_NO_ACCESS, r.access[1]],
+                                )
+                            }
+                            BufferBarrierKind::Keep => (g, r.access),
+                        };
                         let bytes = if scoped_buf
                             && r.resource != 0
                             && r.sync[0] != SYNC_NONE
@@ -2981,7 +3090,7 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                         }
                                         read.buffers.push(Buffer {
                                             sync: r.sync,
-                                            access: r.access,
+                                            access: buf_access,
                                             resource: raw,
                                             offset: 0,
                                             size: u64::MAX,
@@ -3000,11 +3109,11 @@ fn read_into(list: Option<&HostList>, count: u32, groups: *const u8, read: &mut 
                                     }
                                     crate::shadow::ExistingCopies::Fallback => {}
                                 }
-                            } else if read_buffer_single_copy(list, read, r, g, ptr as u64, len) {
+                            } else if read_buffer_single_copy(list, read, r, g, buf_access, ptr as u64, len) {
                                 continue;
                             }
                         }
-                        read.take(g);
+                        read.take(global_g);
                     }
                 }
                 GROUP_TEXTURE => {
@@ -3128,16 +3237,8 @@ impl Read {
                     break;
                 }
                 if dst.sync == g.sync {
-                    let a0 = if dst.access[0] == ACCESS_COMMON || g.access[0] == ACCESS_COMMON {
-                        ACCESS_COMMON
-                    } else {
-                        dst.access[0] | g.access[0]
-                    };
-                    let a1 = if dst.access[1] == ACCESS_COMMON || g.access[1] == ACCESS_COMMON {
-                        ACCESS_COMMON
-                    } else {
-                        dst.access[1] | g.access[1]
-                    };
+                    let a0 = merge_access(dst.access[0], g.access[0]);
+                    let a1 = merge_access(dst.access[1], g.access[1]);
                     let candidate = Global { sync: dst.sync, access: [a0, a1] };
                     if candidate.global_takes() {
                         *dst = candidate;
@@ -3195,17 +3296,10 @@ impl Read {
                         break;
                     }
                     if dst.sync == b.sync {
-                        let a0 = if dst.access[0] == ACCESS_COMMON || b.access[0] == ACCESS_COMMON {
-                            ACCESS_COMMON
-                        } else {
-                            dst.access[0] | b.access[0]
-                        };
-                        let a1 = if dst.access[1] == ACCESS_COMMON || b.access[1] == ACCESS_COMMON {
-                            ACCESS_COMMON
-                        } else {
-                            dst.access[1] | b.access[1]
-                        };
-                        dst.access = [a0, a1];
+                        dst.access = [
+                            merge_access(dst.access[0], b.access[0]),
+                            merge_access(dst.access[1], b.access[1]),
+                        ];
                         merged = true;
                         break;
                     }
@@ -3240,17 +3334,10 @@ impl Read {
                     break;
                 }
                 if dst.sync == b.sync {
-                    let a0 = if dst.access[0] == ACCESS_COMMON || b.access[0] == ACCESS_COMMON {
-                        ACCESS_COMMON
-                    } else {
-                        dst.access[0] | b.access[0]
-                    };
-                    let a1 = if dst.access[1] == ACCESS_COMMON || b.access[1] == ACCESS_COMMON {
-                        ACCESS_COMMON
-                    } else {
-                        dst.access[1] | b.access[1]
-                    };
-                    dst.access = [a0, a1];
+                    dst.access = [
+                        merge_access(dst.access[0], b.access[0]),
+                        merge_access(dst.access[1], b.access[1]),
+                    ];
                     merged = true;
                     break;
                 }
@@ -4366,6 +4453,11 @@ fn sanitize_compute_global(g: &Global) -> Option<Global> {
     let (sa, aa) = compute_global_side(g.sync[1], g.access[1]);
     if sb == SYNC_NONE && sa == SYNC_NONE {
         return None;
+    }
+    // W10A-2: execution-only `[NO_ACCESS, NO_ACCESS]` global barriers remain valid on
+    // compute queues when both surviving sync scopes are non-`NONE`.
+    if ab == ACCESS_NO_ACCESS && aa == ACCESS_NO_ACCESS && sb != SYNC_NONE && sa != SYNC_NONE {
+        return Some(Global { sync: [sb, sa], access: [ACCESS_NO_ACCESS; 2] });
     }
     // W8A-11 (`37-legend 64bbb11`): A global barrier cannot deactivate an individual
     // subresource with `ACCESS_NO_ACCESS`; preserve the surviving compute dependency
@@ -6930,7 +7022,9 @@ pub(crate) mod stats {
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SYNC_DECODED_SKIPPED: usize = 34;
     pub(crate) const SYNC_DECODED_NARROWED: usize = 35;
-    const COUNTERS: usize = 36;
+    pub(crate) const BUFFER_RAR_ELIDED: usize = 36;
+    pub(crate) const BUFFER_WAR_NARROWED: usize = 37;
+    const COUNTERS: usize = 38;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -7016,13 +7110,16 @@ pub(crate) mod stats {
              a submission (uploads, the copy back, the capture, the present); at the title's barriers of depth \
              textures with a colour twin, {:.1} twins given what the depth texture holds (entering UNORDERED_ACCESS) \
              and {:.1} depth textures what the twin holds (leaving it), {:.1} not given (a range of a depth texture \
-             with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed",
+             with a stencil plane; must be 0); sync_wait 0x420 decoded: {:.1} skipped (RO_CACHE_ONLY), {:.1} narrowed; \
+             buffer barriers: {:.1} RAR elided, {:.1} WAR narrowed",
             c[BRACKETS],
             c[TWINS_IN],
             c[TWINS_OUT],
             c[TWINS_NOT],
             c[SYNC_DECODED_SKIPPED],
             c[SYNC_DECODED_NARROWED],
+            c[BUFFER_RAR_ELIDED],
+            c[BUFFER_WAR_NARROWED],
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -8193,6 +8290,92 @@ mod scoped_copy_tests {
         ] {
             assert_eq!(decode_sync_wait_flags(flags, control), Some(FULL), "flags={flags:#x} control={control:#x}");
         }
+    }
+
+    #[test]
+    fn buffer_barrier_rar_elision_and_war_no_access_narrowing() {
+        let mk = |sync, access| Global { sync, access };
+        let sh = [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING];
+        // Pure RAR buffer barriers are elided regardless of `war_no_access`.
+        for war in [false, true] {
+            for access in [
+                [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER],
+                [ACCESS_VERTEX_BUFFER | ACCESS_INDEX_BUFFER, ACCESS_COPY_SOURCE],
+                [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT],
+            ] {
+                assert_eq!(classify_buffer_barrier(mk(sh, access), war), BufferBarrierKind::ElideRar);
+            }
+        }
+        // Pure WAR (non-indirect) narrows only when `war_no_access` is enabled.
+        for (sync, access) in [
+            (sh, [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]),
+            ([SYNC_COPY, SYNC_COPY], [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST]),
+            ([SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING], [ACCESS_INDIRECT_ARGUMENT, ACCESS_UNORDERED_ACCESS]),
+            (sh, [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE]),
+        ] {
+            assert_eq!(classify_buffer_barrier(mk(sync, access), true), BufferBarrierKind::NarrowWar);
+            assert_eq!(classify_buffer_barrier(mk(sync, access), false), BufferBarrierKind::Keep);
+        }
+        // Indirect-ordering WAR, COMMON, NO_ACCESS, RAW, WAW, SYNC_NONE, SYNC_SPLIT, unknown stay Keep.
+        for (sync, access) in [
+            ([SYNC_ALL_SHADING, SYNC_ALL], [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_INDIRECT_ARGUMENT]),
+            ([SYNC_ALL_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS | ACCESS_INDIRECT_ARGUMENT]),
+            (sh, [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS]),
+            (sh, [ACCESS_SHADER_RESOURCE, ACCESS_COMMON]),
+            (sh, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]),
+            (sh, [ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS]),
+            (sh, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]),
+            (sh, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]),
+            (sh, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]),
+            ([SYNC_NONE, SYNC_COMPUTE_SHADING], [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]),
+            ([SYNC_ALL_SHADING, SYNC_SPLIT], [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]),
+            (sh, [ACCESS_SHADER_RESOURCE, 0x0040_0000]), // outside ACCESS_IMAGE
+        ] {
+            assert_eq!(classify_buffer_barrier(mk(sync, access), true), BufferBarrierKind::Keep);
+        }
+
+        // `global_takes` accepts execution-only `[NO_ACCESS, NO_ACCESS]` with non-NONE syncs only.
+        assert!(mk(sh, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]).global_takes());
+        assert!(!mk([SYNC_NONE, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]).global_takes());
+        assert!(!mk([SYNC_SPLIT, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]).global_takes());
+        assert!(!mk([SYNC_COMPUTE_SHADING, SYNC_SPLIT], [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS]).global_takes());
+        assert!(!mk(sh, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]).global_takes());
+        assert!(!mk(sh, [ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS]).global_takes());
+        assert!(!mk(sh, [ACCESS_NO_ACCESS | ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS]).global_takes());
+
+        // `merge_access` never ORs `ACCESS_NO_ACCESS` with other bits (D3D12 id=1332).
+        assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS), ACCESS_NO_ACCESS);
+        assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS), ACCESS_UNORDERED_ACCESS);
+        assert_eq!(merge_access(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS), ACCESS_UNORDERED_ACCESS);
+        assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_COMMON), ACCESS_COMMON);
+        assert_eq!(merge_access(ACCESS_COMMON, ACCESS_NO_ACCESS), ACCESS_COMMON);
+
+        // End-to-end `read_into` + `host_access` + `coalesce_globals` with unresolved buffer (`resource = 0`).
+        let recs = [
+            BufferRecord { sync: sh, access: [ACCESS_SHADER_RESOURCE, ACCESS_CONSTANT_BUFFER], resource: 0, offset: 0, size: u64::MAX },
+            BufferRecord { sync: sh, access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS], resource: 0, offset: 0, size: u64::MAX },
+        ];
+        let grp = Group { kind: GROUP_BUFFER, count: recs.len() as u32, records: recs.as_ptr().cast() };
+        let mut r = Read::default();
+        read_into(None, 1, std::ptr::from_ref(&grp).cast(), &mut r, BF_INIT | BF_WAR_NO_ACCESS);
+        assert_eq!(r.dropped, [0, 0]);
+        assert_eq!(r.kept, vec![mk(sh, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS])]);
+        r.host_access();
+        assert_eq!(r.kept, vec![mk(sh, [ACCESS_NO_ACCESS, ACCESS_NO_ACCESS])]);
+
+        // Coalescing a WAR `[NO_ACCESS, UAV]` scoped buffer barrier with `[UAV, SRV]` yields `[UAV, UAV|SRV]`.
+        let res = 0x4000usize as *mut core::ffi::c_void;
+        r.buffers.push(Buffer { sync: sh, access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], resource: res, offset: 0, size: u64::MAX });
+        r.buffers.push(Buffer { sync: sh, access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], resource: res, offset: 0, size: u64::MAX });
+        r.coalesce_buffers();
+        assert_eq!(r.buffers.len(), 1);
+        assert_eq!(r.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE]);
+
+        // Compute-queue sanitization preserves `[NO_ACCESS, NO_ACCESS]` when both syncs survive.
+        let cmp_ok = sanitize_compute_global(&mk([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS; 2]));
+        assert_eq!(cmp_ok, Some(mk([SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS; 2])));
+        let cmp_drop = sanitize_compute_global(&mk([SYNC_INDEX_INPUT, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS; 2]));
+        assert_eq!(cmp_drop, Some(mk([SYNC_ALL, SYNC_COMPUTE_SHADING], [ACCESS_COMMON; 2])));
     }
 }
 
