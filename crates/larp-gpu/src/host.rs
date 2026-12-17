@@ -665,6 +665,7 @@ pub(crate) unsafe fn queue_execute(queue: &ID3D12CommandQueue, lists: &[Option<I
         NULL_EXEC_CALLS.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    crate::residency::gate_queue(queue);
     // SAFETY: caller upholds D3D12 ExecuteCommandLists contract.
     unsafe { queue.ExecuteCommandLists(lists) };
 }
@@ -19678,13 +19679,13 @@ impl Host {
                 crate::sendjoin::called(filtered.len());
                 let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
                 // SAFETY: closed lists matching `queue`'s D3D12 command list type.
-                unsafe { self.queues[queue].ExecuteCommandLists(&filtered) };
+                unsafe { queue_execute(&self.queues[queue], &filtered) };
                 return;
             }
             crate::sendjoin::called(lists.len());
             let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            unsafe { queue_execute(&self.queues[queue], lists) };
             return;
         }
         let now = !crate::sendjoin::in_submission()
@@ -19700,13 +19701,13 @@ impl Host {
                 crate::sendjoin::called(filtered.len());
                 let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
                 // SAFETY: closed lists matching `queue`'s D3D12 command list type.
-                unsafe { self.queues[queue].ExecuteCommandLists(&filtered) };
+                unsafe { queue_execute(&self.queues[queue], &filtered) };
                 return;
             }
             crate::sendjoin::called(all.len());
             let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
             // SAFETY: closed lists and our queue, in the order they were sent.
-            unsafe { self.queues[queue].ExecuteCommandLists(all) };
+            unsafe { queue_execute(&self.queues[queue], all) };
         };
         joined.send(lists, shut, now, call, || self.clock_signal(queue));
     }
@@ -19727,13 +19728,13 @@ impl Host {
                 crate::sendjoin::called(filtered.len());
                 let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
                 // SAFETY: closed lists matching `queue`'s D3D12 command list type.
-                unsafe { self.queues[queue].ExecuteCommandLists(&filtered) };
+                unsafe { queue_execute(&self.queues[queue], &filtered) };
                 return;
             }
             crate::sendjoin::called(all.len());
             let _qlock = if queue == crate::queues::GRAPHICS { lock_graphics_queue() } else { None };
             // SAFETY: closed lists and our queue, in the order they were sent.
-            unsafe { self.queues[queue].ExecuteCommandLists(all) };
+            unsafe { queue_execute(&self.queues[queue], all) };
         };
         joined.flush(call, || self.clock_signal(queue));
     }
