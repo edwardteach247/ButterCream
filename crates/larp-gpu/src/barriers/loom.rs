@@ -26,7 +26,7 @@ use super::{
     LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, SYNC_ALL, SYNC_ALL_SHADING,
     SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_DRAW,
     SYNC_INDEX_INPUT, SYNC_NONE, SYNC_NON_PIXEL_SHADING, SYNC_PIXEL_SHADING,
-    SYNC_RENDER_TARGET, SYNC_SPLIT, SYNC_VERTEX_SHADING, Texture,
+    SYNC_RAYTRACING, SYNC_RENDER_TARGET, SYNC_SPLIT, SYNC_VERTEX_SHADING, Texture,
 };
 use crate::host::{FastMutex, HostList};
 
@@ -161,6 +161,10 @@ pub(crate) struct ListState {
     /// with `Release` and read lock-free with `Acquire` so `work`/`layer` skip
     /// `FastMutex` `CMPXCHG`+`XCHG` when no per-resource chains exist (`V4-A4`).
     has_res_chains: AtomicBool,
+    /// `V4-D4`: set when a DXR 1.2 SER `DispatchRays` executes on this list so
+    /// subsequent Loom chain narrowings preserve `SYNC_RAYTRACING` alongside
+    /// `SYNC_COMPUTE_SHADING` until drained or reset.
+    has_raytracing: AtomicBool,
     /// `LARP_RT_PARALLEL_BUILDS`: held post-build RT barrier on this list.
     pub(super) rt: super::rtpar::RtState,
 }
@@ -540,6 +544,7 @@ pub(crate) fn opened(list: &HostList) {
     s.chain.store(0, Relaxed);
     s.chain_access.store(0, Relaxed);
     s.chain_any.store(false, Relaxed);
+    s.has_raytracing.store(false, Relaxed);
     let mut p = s.pending.lock();
     let had = s.has_pending.load(Relaxed)
         || s.has_deferred_gfx.load(Relaxed)
@@ -627,6 +632,43 @@ pub(crate) fn dispatch(list: &HostList) {
     flush_dispatch_slow(list);
 }
 
+/// `V4-D4`: DXR 1.2 SER `DispatchRays` about to be recorded: settles any held RT
+/// build barrier and flushes buffered barriers while preserving and widening
+/// `SYNC_RAYTRACING` on `SyncAfter` (leaving regular compute [`dispatch`] untouched).
+/// Returns `true` if a flushed pending global barrier already subsumes
+/// [`super::raytracing_uav_barrier`].
+#[cold]
+#[inline(never)]
+pub(crate) fn dispatch_raytracing(list: &HostList) -> bool {
+    if !on() {
+        return false;
+    }
+    super::rtpar::settle(list);
+    if !list.loom.has_pending.load(Acquire) {
+        return false;
+    }
+    flush_dispatch_slow_for(list, true)
+}
+
+/// `V4-D4`: Marks that `DispatchRays` executed on `list`: ends any pure-compute
+/// chain / per-resource chains and sets `has_raytracing` so subsequent Loom
+/// narrowings retain `SYNC_RAYTRACING` alongside `SYNC_COMPUTE_SHADING`.
+#[cold]
+#[inline(never)]
+pub(super) fn note_raytracing(list: &HostList) {
+    if !on() {
+        return;
+    }
+    let s = &list.loom;
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    if s.has_res_chains.load(Acquire) {
+        s.clear_res_chains_slow();
+    }
+    s.has_raytracing.store(true, Release);
+}
+
 #[cold]
 fn flush_slow(list: &HostList, clear_res_chains: bool) {
     let s = &list.loom;
@@ -652,18 +694,30 @@ fn flush_slow(list: &HostList, clear_res_chains: bool) {
 
 #[cold]
 fn flush_dispatch_slow(list: &HostList) {
+    let _ = flush_dispatch_slow_for(list, false);
+}
+
+#[cold]
+fn flush_dispatch_slow_for(list: &HostList, for_raytracing: bool) -> bool {
     let s = &list.loom;
     let mut p = s.pending.lock();
     s.has_pending.store(false, Release);
     let is_compute_list = list.alloc_kind() == crate::allocators::COMPUTE;
+    let target_sync = if for_raytracing {
+        SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
+    } else {
+        SYNC_COMPUTE_SHADING
+    };
+    let mut rt_global_covered = false;
     if !p.is_empty() {
         let pb = &mut *p;
         if sync_after_compute() {
-            let (n, owed) = narrow_sync_after_for_dispatch(
+            let (n, owed) = narrow_sync_after_for_dispatch_target(
                 &mut pb.globals,
                 &mut pb.buffers,
                 &mut pb.textures,
                 sync_after_copy(),
+                target_sync,
             );
             if n > 0 {
                 count(C_SYNC_AFTER, u64::from(n));
@@ -675,6 +729,14 @@ fn flush_dispatch_slow(list: &HostList) {
                     s.has_deferred_gfx.store(true, Release);
                 }
             }
+        }
+        if for_raytracing {
+            widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 1);
+            if s.has_raytracing.load(Acquire) {
+                widen_sync_for_raytracing_side(&mut pb.globals, &mut pb.buffers, &mut pb.textures, 0);
+            }
+            let req = super::raytracing_uav_barrier();
+            rt_global_covered = pb.globals.iter().any(|g| super::global_subsumed_by(req, *g));
         }
         // `V3-4.4`: split graphics-only-consumer Buffer & Texture barriers into
         // true D3D12 `SYNC_SPLIT` pairs across intervening compute dispatches.
@@ -694,6 +756,7 @@ fn flush_dispatch_slow(list: &HostList) {
         }
     }
     p.record(list);
+    rt_global_covered
 }
 
 /// Processes a title `BarrierX` call's `(kept, buffers, textures)`.
@@ -716,6 +779,12 @@ pub(crate) fn title(
         return false;
     }
     let s = &list.loom;
+    let has_rt = s.has_raytracing.load(Acquire);
+    let target_before = if has_rt {
+        SYNC_COMPUTE_SHADING | SYNC_RAYTRACING
+    } else {
+        SYNC_COMPUTE_SHADING
+    };
     if (!kept.is_empty() || s.chain.load(Relaxed) != 0) && (compute_chain() || compute_chain_tex()) {
         let chain_tex = compute_chain_tex();
         let start = kept.iter().map(|g| entry_level(g.sync)).max().unwrap_or(0);
@@ -727,10 +796,10 @@ pub(crate) fn title(
         };
         let tex_ok = textures.is_empty() || (chain_tex && all_compute_tex);
         if chain.level > 0 && tex_ok {
-            let mut n = narrow_to_compute(kept, chain);
-            n += narrow_buffers_to_compute(buffers, chain);
+            let mut n = narrow_to_compute_target(kept, chain, target_before);
+            n += narrow_buffers_to_compute_target(buffers, chain, target_before);
             if chain_tex {
-                n += narrow_textures_to_compute(textures, chain);
+                n += narrow_textures_to_compute_target(textures, chain, target_before);
             }
             count(C_CHAIN_CALLS, u64::from(n > 0));
             count(C_CHAIN_ENTRIES, u64::from(n));
@@ -765,6 +834,9 @@ pub(crate) fn title(
             }
         }
     }
+    if has_rt && kept.iter().any(|g| super::global_drains_raytracing_to_all(*g)) {
+        s.has_raytracing.store(false, Release);
+    }
     if !(barrier_coalesce() || sync_after_compute() || sync_split()) {
         return false;
     }
@@ -787,8 +859,8 @@ pub(crate) fn title(
             let orig_sync = b.sync;
             let orig_a0 = b.access[0];
             if let Some(rc) = p.get_res_chain(b.resource) {
-                if narrows_before(b.sync[0], b.sync[1], b.access[0], rc, false) {
-                    b.sync[0] = SYNC_COMPUTE_SHADING;
+                if narrows_before_target(b.sync[0], b.sync[1], b.access[0], rc, false, target_before) {
+                    b.sync[0] = target_before;
                     rn += 1;
                 }
             }
@@ -810,14 +882,15 @@ pub(crate) fn title(
                 let orig_a0 = t.access[0];
                 if compute_layout(t.layout[0]) {
                     if let Some(rc) = p.get_res_chain(t.resource) {
-                        if narrows_before(
+                        if narrows_before_target(
                             t.sync[0],
                             t.sync[1],
                             t.access[0],
                             rc,
                             t.layout[1] == LAYOUT_GENERIC_READ,
+                            target_before,
                         ) {
-                            t.sync[0] = SYNC_COMPUTE_SHADING;
+                            t.sync[0] = target_before;
                             rn += 1;
                         }
                     }
@@ -864,8 +937,15 @@ fn entry_level(sync: [u32; 2]) -> u8 {
 }
 
 #[inline]
-fn narrows_before(before: u32, after: u32, access: u32, chain: Chain, copy_after: bool) -> bool {
-    let wider = before & !SYNC_COMPUTE_SHADING != 0 && before & SYNC_HAS_COMPUTE != 0;
+fn narrows_before_target(
+    before: u32,
+    after: u32,
+    access: u32,
+    chain: Chain,
+    copy_after: bool,
+    target_before: u32,
+) -> bool {
+    let wider = before & !target_before != 0 && before & SYNC_HAS_COMPUTE != 0;
     let compute_access = access & !ACCESS_COMPUTE == 0 && chain.covers_access(access);
     let after_ok =
         after & !SYNC_SHADING == 0 || (copy_after && after & !(SYNC_SHADING | SYNC_COPY) == 0);
@@ -873,22 +953,27 @@ fn narrows_before(before: u32, after: u32, access: u32, chain: Chain, copy_after
     wider && compute_access && covered
 }
 
+#[cfg(test)]
 fn narrow_to_compute(kept: &mut [Global], chain: Chain) -> u32 {
+    narrow_to_compute_target(kept, chain, SYNC_COMPUTE_SHADING)
+}
+
+fn narrow_to_compute_target(kept: &mut [Global], chain: Chain, target_before: u32) -> u32 {
     let mut n = 0;
     for g in kept.iter_mut() {
-        if narrows_before(g.sync[0], g.sync[1], g.access[0], chain, false) {
-            g.sync[0] = SYNC_COMPUTE_SHADING;
+        if narrows_before_target(g.sync[0], g.sync[1], g.access[0], chain, false, target_before) {
+            g.sync[0] = target_before;
             n += 1;
         }
     }
     n
 }
 
-fn narrow_buffers_to_compute(buffers: &mut [Buffer], chain: Chain) -> u32 {
+fn narrow_buffers_to_compute_target(buffers: &mut [Buffer], chain: Chain, target_before: u32) -> u32 {
     let mut n = 0;
     for b in buffers.iter_mut() {
-        if narrows_before(b.sync[0], b.sync[1], b.access[0], chain, false) {
-            b.sync[0] = SYNC_COMPUTE_SHADING;
+        if narrows_before_target(b.sync[0], b.sync[1], b.access[0], chain, false, target_before) {
+            b.sync[0] = target_before;
             n += 1;
         }
     }
@@ -906,23 +991,54 @@ fn compute_layout(layout: u32) -> bool {
     )
 }
 
-fn narrow_textures_to_compute(textures: &mut [Texture], chain: Chain) -> u32 {
+fn narrow_textures_to_compute_target(textures: &mut [Texture], chain: Chain, target_before: u32) -> u32 {
     let mut n = 0;
     for t in textures.iter_mut() {
         if compute_layout(t.layout[0])
-            && narrows_before(
+            && narrows_before_target(
                 t.sync[0],
                 t.sync[1],
                 t.access[0],
                 chain,
                 t.layout[1] == LAYOUT_GENERIC_READ,
+                target_before,
             )
         {
-            t.sync[0] = SYNC_COMPUTE_SHADING;
+            t.sync[0] = target_before;
             n += 1;
         }
     }
     n
+}
+
+#[inline]
+fn widen_sync_side_rt(sync: u32) -> u32 {
+    if (sync & (SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | SYNC_NON_PIXEL_SHADING)) != 0
+        && (sync & (SYNC_ALL | SYNC_SPLIT)) == 0
+    {
+        sync | SYNC_RAYTRACING
+    } else {
+        sync
+    }
+}
+
+/// Adds `SYNC_RAYTRACING` onto `sync[side]` for every buffered barrier touching
+/// compute-capable shading stages (excluding `SYNC_ALL` and `SYNC_SPLIT`).
+fn widen_sync_for_raytracing_side(
+    globals: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    side: usize,
+) {
+    for g in globals.iter_mut() {
+        g.sync[side] = widen_sync_side_rt(g.sync[side]);
+    }
+    for b in buffers.iter_mut() {
+        b.sync[side] = widen_sync_side_rt(b.sync[side]);
+    }
+    for t in textures.iter_mut() {
+        t.sync[side] = widen_sync_side_rt(t.sync[side]);
+    }
 }
 
 /// Right before a compute dispatch: narrows `SyncAfter` on pure compute-UAV global,
@@ -934,14 +1050,25 @@ fn narrow_textures_to_compute(textures: &mut [Texture], chain: Chain) -> u32 {
 /// (Loop 9 triage: `SRV -> UAV` WAR narrowing was tested and rejected — turning scoped
 /// `SRV -> UAV` barriers into +15..23 extra `Owed` global barriers/frame stalled
 /// interleaved graphics draws in Beach Night / Panorama by -0.5..-0.8 FPS.)
+#[cfg(test)]
 fn narrow_sync_after_for_dispatch(
     globals: &mut [Global],
     buffers: &mut [Buffer],
     textures: &mut [Texture],
     allow_copy_after: bool,
 ) -> (u32, Owed) {
+    narrow_sync_after_for_dispatch_target(globals, buffers, textures, allow_copy_after, SYNC_COMPUTE_SHADING)
+}
+
+fn narrow_sync_after_for_dispatch_target(
+    globals: &mut [Global],
+    buffers: &mut [Buffer],
+    textures: &mut [Texture],
+    allow_copy_after: bool,
+    target_sync: u32,
+) -> (u32, Owed) {
     let narrows = |after: u32, access: u32| {
-        after & !SYNC_COMPUTE_SHADING != 0
+        after & !target_sync != 0
             && after & SYNC_HAS_COMPUTE != 0
             && after & !SYNC_SHADING == 0
             && (access == ACCESS_COMMON || access & !ACCESS_COMPUTE == 0)
@@ -950,7 +1077,7 @@ fn narrow_sync_after_for_dispatch(
         allow_copy_after
             && after & SYNC_HAS_COMPUTE != 0
             && after & !(SYNC_SHADING | SYNC_COPY) == 0
-            && after & SYNC_SHADING & !SYNC_COMPUTE_SHADING != 0
+            && after & SYNC_SHADING & !target_sync != 0
             && access != ACCESS_COMMON
             && access & !(ACCESS_COMPUTE | ACCESS_COPY_SOURCE) == 0
     };
@@ -962,11 +1089,11 @@ fn narrow_sync_after_for_dispatch(
             continue;
         }
         if narrows(g.sync[1], g.access[1]) {
-            g.sync[1] = SYNC_COMPUTE_SHADING;
+            g.sync[1] = target_sync;
             owed.add(g.sync[0], g.access[0], g.access[1]);
             n += 1;
         } else if narrows_copy(g.sync[1], g.access[1]) {
-            g.sync[1] = SYNC_COMPUTE_SHADING | (g.sync[1] & SYNC_COPY);
+            g.sync[1] = target_sync | (g.sync[1] & SYNC_COPY);
             owed.add(g.sync[0], g.access[0], g.access[1] & !ACCESS_COPY_SOURCE);
             n += 1;
         }
@@ -978,11 +1105,11 @@ fn narrow_sync_after_for_dispatch(
             continue;
         }
         if narrows(b.sync[1], b.access[1]) {
-            b.sync[1] = SYNC_COMPUTE_SHADING;
+            b.sync[1] = target_sync;
             owed.add(b.sync[0], b.access[0], b.access[1]);
             n += 1;
         } else if narrows_copy(b.sync[1], b.access[1]) {
-            b.sync[1] = SYNC_COMPUTE_SHADING | (b.sync[1] & SYNC_COPY);
+            b.sync[1] = target_sync | (b.sync[1] & SYNC_COPY);
             owed.add(b.sync[0], b.access[0], b.access[1] & !ACCESS_COPY_SOURCE);
             n += 1;
         }
@@ -996,7 +1123,7 @@ fn narrow_sync_after_for_dispatch(
             continue;
         }
         if narrows(t.sync[1], t.access[1]) && compute_layout(t.layout[1]) {
-            t.sync[1] = SYNC_COMPUTE_SHADING;
+            t.sync[1] = target_sync;
             owed.add(t.sync[0], t.access[0], t.access[1]);
             n += 1;
         } else if deep
@@ -1007,6 +1134,7 @@ fn narrow_sync_after_for_dispatch(
                 ACCESS_COMPUTE,
             )
         {
+            t.sync[1] |= target_sync;
             owed.add(t.sync[0], t.access[0], owed_access);
             n += 1;
         }
@@ -1408,5 +1536,62 @@ mod tests {
         state.clear_res_chains();
         assert!(!state.has_res_chains.load(Acquire));
         assert!(state.pending.lock().res_chains.is_empty());
+    }
+
+    #[test]
+    fn raytracing_dispatch_preserves_and_widens_sync_raytracing() {
+        const CS_RT: u32 = SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+        let mut globals = [
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
+            Global {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            },
+        ];
+        let mut buffers = [buf(
+            [SYNC_COMPUTE_SHADING, SYNC_NON_PIXEL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            0x100,
+        )];
+        let mut textures = [tex(
+            [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING | SYNC_COPY],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ],
+            0x200,
+        )];
+
+        let (n, owed) =
+            narrow_sync_after_for_dispatch_target(&mut globals, &mut buffers, &mut textures, true, CS_RT);
+        assert_eq!(n, 3);
+        assert_eq!(globals[0].sync[1], CS_RT);
+        assert_eq!(buffers[0].sync[1], CS_RT);
+        assert_eq!(textures[0].sync[1], CS_RT | SYNC_COPY);
+        assert_eq!(owed.global().sync, [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING]);
+
+        widen_sync_for_raytracing_side(&mut globals, &mut buffers, &mut textures, 1);
+        assert_eq!(globals[1].sync[1], CS_RT);
+        assert_eq!(globals[2].sync[1], SYNC_ALL, "SYNC_ALL must never be OR'd");
+        assert_eq!(globals[3].sync[1], SYNC_SPLIT, "SYNC_SPLIT must never be OR'd");
+
+        // Chain narrowing after DispatchRays preserves SYNC_RAYTRACING alongside SYNC_COMPUTE_SHADING.
+        let c1 = Chain { level: 1, access: ACCESS_UNORDERED_ACCESS, any: false };
+        let mut chain_g = [Global {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        }];
+        assert_eq!(narrow_to_compute_target(&mut chain_g, c1, CS_RT), 1);
+        assert_eq!(chain_g[0].sync[0], CS_RT);
+        assert_eq!(narrow_to_compute_target(&mut chain_g, c1, CS_RT), 0);
     }
 }
