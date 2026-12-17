@@ -411,11 +411,11 @@ fn dxc_6_10(primary: &Path) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_file())
     {
-        return Some(p);
+        return supports_cs_6_10(&p).then_some(p);
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
         let preview = PathBuf::from(local).join(r"dilih\sm610-preview\dxc\bin\x64\dxc.exe");
-        if preview.is_file() {
+        if preview.is_file() && supports_cs_6_10(&preview) {
             return Some(preview);
         }
     }
@@ -736,6 +736,7 @@ fn replacements() {
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=DXC_6_9");
     println!("cargo:rerun-if-env-changed=DXC_6_10");
+    println!("cargo:rerun-if-env-changed=LOCALAPPDATA");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
