@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
-static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
 static SYSDEP_FUTEX_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SYSDEP_LINKED_RECHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const SYSDEP_WAIT_TIMEOUT_MS: u32 = 50;
 
 #[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
@@ -36,7 +36,7 @@ fn job_futex_enabled() -> bool {
 /// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
 /// `WakeByAddressSingle` on `[slot + 0x10]` using Dekker-fenced exact wake.
 extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
-    if !job_futex_enabled() || !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
+    if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
         let orig: extern "system" fn(usize, i32) =
             unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
         orig(pool, count);
@@ -90,40 +90,76 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
     }
 }
 
-/// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
-/// in `SysDependency` worker sleep with phase-aware spin + linked-pool recheck + `WaitOnAddress`.
-extern "system" fn sysdep_worker_wait(slot: usize) {
-    if !job_futex_enabled() {
-        let base = SYSDEP_BASE.load(Ordering::Relaxed);
-        unsafe {
-            let ev = ((slot + 0x18) as *const usize).read();
-            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
-            wait_fn(ev);
+/// Spins up to `iters` `PAUSE` iterations after the caller already observed `awake == 0`.
+/// Returns `true` (with an `Acquire` fence) as soon as `awake` becomes non-zero.
+#[inline(always)]
+fn sysdep_spin_wait(awake: &std::sync::atomic::AtomicU32, iters: u32) -> bool {
+    let mut rem = iters;
+    while rem != 0 {
+        std::hint::spin_loop();
+        if awake.load(Ordering::Relaxed) != 0 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            return true;
         }
+        rem -= 1;
+    }
+    false
+}
+
+/// Outlined 2-argument sleep path (linked-pool Dekker recheck + `WaitOnAddress`) so
+/// `sysdep_worker_wait` tail-calls it and stays a minimal leaf on fast/spin wakes.
+#[inline(never)]
+unsafe fn sysdep_worker_park(slot: usize, awake: &std::sync::atomic::AtomicU32) {
+    if SYSDEP_LINKED_RECHECK.load(Ordering::Relaxed)
+        && unsafe { crate::thread_policy::linked_job_waiting(slot) }
+    {
+        awake.store(1, Ordering::SeqCst);
+        crate::thread_policy::note_linked_recheck_hit();
         return;
     }
-    unsafe {
-        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
-        for _ in 0..crate::thread_policy::sysdep_spin_iters() {
-            if awake.load(Ordering::Acquire) != 0 {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-        if crate::thread_policy::linked_recheck_enabled()
-            && crate::thread_policy::linked_job_waiting(slot)
-        {
-            awake.store(1, Ordering::SeqCst);
-            crate::thread_policy::note_linked_recheck_hit();
-            return;
-        }
-        let zero: u32 = 0;
-        let _ = WaitOnAddress(
+    let zero: u32 = 0;
+    // SAFETY: `awake` is an aligned live `AtomicU32` in the worker slot; `zero` is stack-live.
+    let _ = unsafe {
+        WaitOnAddress(
             (awake as *const std::sync::atomic::AtomicU32).cast(),
             (&zero as *const u32).cast(),
             4,
             SYSDEP_WAIT_TIMEOUT_MS,
-        );
+        )
+    };
+}
+
+/// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
+/// in `SysDependency` worker sleep with phase-aware spin + linked-pool recheck + `WaitOnAddress`.
+/// Only installed by [`install_sysdep_futex`] when `job_futex_enabled()` is `true`.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    // SAFETY: `slot` is a 64-byte-aligned `SysDependency` worker slot with `pool` at
+    // `+0x08` and `awake` at `+0x10` (same cache line).
+    unsafe {
+        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
+        // Check `awake` BEFORE querying `sysdep_spin_iters()` or `linked_job_waiting()`:
+        // avoids `OnceLock`s, cross-core `RUN_PHASES_DEPTH`, and `MFENCE` when already woken
+        // (including during `run_phases` where `iters == 0` previously skipped checking `awake`).
+        if awake.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let iters = crate::thread_policy::sysdep_spin_iters();
+        if iters != 0 {
+            #[cfg(target_arch = "x86_64")]
+            if SYSDEP_LINKED_RECHECK.load(Ordering::Relaxed) {
+                let pool = ((slot + 0x08) as *const usize).read();
+                if pool != 0 {
+                    std::arch::x86_64::_mm_prefetch(
+                        (pool + 0x30) as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
+            if sysdep_spin_wait(awake, iters) {
+                return;
+            }
+        }
+        sysdep_worker_park(slot, awake);
     }
 }
 
@@ -134,7 +170,7 @@ pub fn install_sysdep_futex(blake3_hex: &str, base: usize) {
     if larp_game::hooks::hooks(blake3_hex).is_none() || !job_futex_enabled() {
         return;
     }
-    SYSDEP_BASE.store(base, Ordering::Release);
+    SYSDEP_LINKED_RECHECK.store(crate::thread_policy::linked_recheck_enabled(), Ordering::Relaxed);
     const WAKE_ENTRY: &[u8] = &[
         0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85,
         0xF6,
@@ -682,6 +718,17 @@ mod ui_pool_tests {
         assert_eq!(super::effective_ui_pool_bytes(true, true, (3840, 2160)), 0x0520_0000);
         assert_eq!(super::effective_ui_pool_bytes(true, false, (2560, 1440)), 0x05E0_0000);
         assert_eq!(super::effective_ui_pool_bytes(true, false, (1280, 720)), 0x0480_0000);
+    }
+
+    #[test]
+    fn sysdep_spin_wait_handles_zero_timeout_and_wake() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let awake = AtomicU32::new(0);
+        assert!(!super::sysdep_spin_wait(&awake, 0));
+        assert!(!super::sysdep_spin_wait(&awake, 4));
+        awake.store(1, Ordering::Release);
+        assert!(!super::sysdep_spin_wait(&awake, 0));
+        assert!(super::sysdep_spin_wait(&awake, 4));
     }
 }
 

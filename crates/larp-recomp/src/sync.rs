@@ -627,6 +627,21 @@ fn murmur3_write_unlock_cold() {
 type InitTlsTidFn = unsafe extern "win64" fn() -> u32;
 type CritSectionWaitFn = unsafe extern "win64" fn(*mut u8, u32, u64) -> u8;
 
+#[cold]
+#[inline(never)]
+unsafe fn current_title_tls_block_fallback() -> *mut u8 {
+    let tls_array: *const *mut u8;
+    // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) tls_array,
+            options(nostack, pure, readonly),
+        );
+        *tls_array.add(TITLE_TLS_INDEX.load(Relaxed))
+    }
+}
+
 #[inline(always)]
 pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
     // Fast path: single `gs:[offset]` read via `larp_loader::current_title_tls_block()`
@@ -639,16 +654,7 @@ pub(crate) unsafe fn current_title_tls_block() -> *mut u8 {
             return block as *mut u8;
         }
     }
-    let tls_array: *const *mut u8;
-    // SAFETY: Windows x64 TEB `gs:[0x58]` always holds `ThreadLocalStoragePointer`.
-    unsafe {
-        core::arch::asm!(
-            "mov {}, gs:[0x58]",
-            out(reg) tls_array,
-            options(nostack, pure, readonly),
-        );
-        *tls_array.add(TITLE_TLS_INDEX.load(Relaxed))
-    }
+    unsafe { current_title_tls_block_fallback() }
 }
 
 #[cold]
@@ -826,59 +832,58 @@ unsafe fn critical_section_lock_inner(
     slow_wait: CritSectionWaitFn,
 ) {
     let state_atomic = unsafe { &*(lock as *const AtomicU64) };
-    let state = state_atomic.load(Relaxed);
-
     let mut tid = unsafe { tid_slot.read() };
     if tid == u32::MAX {
         tid = unsafe { init_tid_cold(tid_slot, init_tid) };
     }
 
-    // Uncontended fast path first (94.2% of calls): test `UNLOCKED_STATE`
-    // before reentrant owner check (4.2%) and forward `Err(actual)` on CAS
-    // failure so the contended helper never retries a stale `UNLOCKED_STATE`.
-    let desired = ((tid as u64) << 32) | 1;
-    if state == UNLOCKED_STATE {
-        match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
-            Ok(_) => {
-                unsafe { (lock.add(0x10) as *mut u32).write(1) };
-                return;
-            }
-            Err(actual) => {
-                unsafe { critical_section_lock_contended(lock, state_atomic, actual, tid, desired, slow_wait) };
-                return;
-            }
+    // Direct CAS on the 94.2% uncontended fast path avoids the `RdBlkS -> RdBlkM`
+    // two-step coherency upgrade on migrating locks; `Err(actual)` immediately
+    // handles reentrant ownership (4.2%) before entering the TTAS contended path.
+    let desired = (u64::from(tid) << 32) | 1;
+    match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+        Ok(_) => {
+            unsafe { (lock.add(0x10) as *mut u32).write(1) };
+        }
+        Err(actual) if (actual >> 32) as u32 == tid => {
+            let depth = unsafe { lock.add(0x10) as *mut u32 };
+            unsafe { depth.write(depth.read().wrapping_add(1)) };
+        }
+        Err(actual) => {
+            unsafe { critical_section_lock_contended(lock, state_atomic, actual, tid, desired, slow_wait) };
         }
     }
-
-    // Reentrant fast path: current thread already owns the lock.
-    if (state >> 32) as u32 == tid {
-        let depth = unsafe { lock.add(0x10) as *mut u32 };
-        unsafe { depth.write(depth.read().wrapping_add(1)) };
-        return;
-    }
-
-    unsafe { critical_section_lock_contended(lock, state_atomic, state, tid, desired, slow_wait) };
 }
 
+/// 3-argument cold contended entry (fits entirely in Win64 `rcx/rdx/r8` so
+/// `recomp_critical_section_lock` can tail-call it with zero stack frame).
 #[cold]
 #[inline(never)]
-unsafe fn recomp_critical_section_init_tid_cold(tid_slot: *mut u32) -> u32 {
-    let init_tid: InitTlsTidFn = unsafe { std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed)) };
-    unsafe { init_tid_cold(tid_slot, init_tid) }
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn recomp_critical_section_contended_cold(
-    lock: *mut u8,
-    state_atomic: &AtomicU64,
-    state: u64,
-    tid: u32,
-    desired: u64,
-) {
+unsafe fn recomp_critical_section_contended_cold(lock: *mut u8, state: u64, tid: u32) {
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    let desired = (u64::from(tid) << 32) | 1;
     let slow_wait: CritSectionWaitFn =
         unsafe { std::mem::transmute(CRIT_SECTION_WAIT_ADDR.load(Relaxed)) };
     unsafe { critical_section_lock_contended_impl(lock, state_atomic, state, tid, desired, slow_wait) };
+}
+
+/// 2-argument cold lazy-TID init + lock completion so `recomp_critical_section_lock`
+/// remains a zero-stack-frame tail-calling leaf on the 98.4% uncontended/reentrant paths.
+#[cold]
+#[inline(never)]
+unsafe fn recomp_critical_section_init_and_lock_cold(lock: *mut u8, tid_slot: *mut u32) {
+    let init_tid: InitTlsTidFn = unsafe { std::mem::transmute(INIT_TLS_TID_ADDR.load(Relaxed)) };
+    let tid = unsafe { init_tid_cold(tid_slot, init_tid) };
+    let desired = (u64::from(tid) << 32) | 1;
+    let state_atomic = unsafe { &*(lock as *const AtomicU64) };
+    match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+        Ok(_) => unsafe { (lock.add(0x10) as *mut u32).write(1) },
+        Err(actual) if (actual >> 32) as u32 == tid => unsafe {
+            let depth = lock.add(0x10) as *mut u32;
+            depth.write(depth.read().wrapping_add(1));
+        },
+        Err(actual) => unsafe { recomp_critical_section_contended_cold(lock, actual, tid) },
+    }
 }
 
 pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
@@ -889,36 +894,27 @@ pub extern "win64" fn recomp_critical_section_lock(lock: *mut u8) {
     }
     // SAFETY: globals initialized once at install before any title thread runs.
     unsafe {
-        let state_atomic = &*(lock as *const AtomicU64);
-        let state = state_atomic.load(Relaxed);
         let tls = current_title_tls_block();
         let tid_slot = tls.add(TLS_TID_OFFSET) as *mut u32;
-        let mut tid = tid_slot.read();
+        let tid = tid_slot.read();
         if tid == u32::MAX {
-            tid = recomp_critical_section_init_tid_cold(tid_slot);
-        }
-
-        let desired = ((tid as u64) << 32) | 1;
-        if state == UNLOCKED_STATE {
-            match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
-                Ok(_) => {
-                    (lock.add(0x10) as *mut u32).write(1);
-                    return;
-                }
-                Err(actual) => {
-                    recomp_critical_section_contended_cold(lock, state_atomic, actual, tid, desired);
-                    return;
-                }
-            }
-        }
-
-        if (state >> 32) as u32 == tid {
-            let depth = lock.add(0x10) as *mut u32;
-            depth.write(depth.read().wrapping_add(1));
+            recomp_critical_section_init_and_lock_cold(lock, tid_slot);
             return;
         }
-
-        recomp_critical_section_contended_cold(lock, state_atomic, state, tid, desired);
+        let desired = (u64::from(tid) << 32) | 1;
+        let state_atomic = &*(lock as *const AtomicU64);
+        match state_atomic.compare_exchange(UNLOCKED_STATE, desired, Acquire, Relaxed) {
+            Ok(_) => {
+                (lock.add(0x10) as *mut u32).write(1);
+            }
+            Err(actual) if (actual >> 32) as u32 == tid => {
+                let depth = lock.add(0x10) as *mut u32;
+                depth.write(depth.read().wrapping_add(1));
+            }
+            Err(actual) => {
+                recomp_critical_section_contended_cold(lock, actual, tid);
+            }
+        }
     }
 }
 
@@ -1019,17 +1015,25 @@ pub extern "win64" fn recomp_mpmc_priority_pop(pool: *const u8) -> usize {
 // ---------------------------------------------------------------------------
 // 3. `vic_MarkStreamingBit` (`+0x4d9ed60`) & `vic_MarkStreamingBitRaw` (`+0x4d9edf0`).
 
+#[cold]
+#[inline(never)]
+unsafe fn mark_streaming_sentinel_cold(mgr: *const u8) {
+    unsafe {
+        let base = (mgr.add(0x7678) as *const *const u8).read();
+        let slot = &*(base.add(0x10_4948) as *const AtomicU32);
+        if (slot.load(Relaxed) & 0x4000) == 0 {
+            slot.fetch_or(0x4000, Relaxed);
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn mark_streaming_bit_raw_inner(mgr: *const u8, id: u32) {
     let idx = id & 0x0fff_ffff;
     // SAFETY: `mgr` points to the title's initialized streaming residency table.
     unsafe {
         if idx == 0x0fff_ffff {
-            let base = (mgr.add(0x7678) as *const *const u8).read();
-            let slot = &*(base.add(0x10_4948) as *const AtomicU32);
-            if (slot.load(Relaxed) & 0x4000) == 0 {
-                slot.fetch_or(0x4000, Relaxed);
-            }
+            mark_streaming_sentinel_cold(mgr);
             return;
         }
 
