@@ -2578,13 +2578,6 @@ pub(crate) fn lookup(view: &View) -> Result<(Arc<Hosted>, [u32; 10]), Miss> {
     with_registry(|r| find(r, view)).take()
 }
 
-/// `LARP_TEX_BEFORE_LOCK=1`: returns the registry texture for `view` if it has
-/// not been created yet, without counting a lookup miss or holding the registry lock.
-pub(crate) fn unmade_for(view: &View) -> Option<Arc<Hosted>> {
-    let hosted = with_registry(|r| find(r, view).texture.ok().map(|(hosted, _)| hosted))?;
-    hosted.not_made_yet().then_some(hosted)
-}
-
 /// What the registry has for a record ([`find`]): the texture and the view
 /// words, or why none; counted when a slot or a view is made from it
 /// ([`Found::take`]), not when it is only judged ([`hold`]).

@@ -23,9 +23,10 @@ const FREE_EMPTY: u32 = u32::MAX;
 /// Number of cache-line-padded freelist shards (`virt & 15`).
 const FREELIST_SHARDS: usize = 16;
 
-/// `LARP_INDIRECTION_TABLE` (default OFF in Wave 4 so zero shader/PSO cache
-/// bump while shaders still index `ResourceDescriptorHeap[virt]` directly;
-/// enabled together with the 3-line `lower.rs:16669` shader hook in Wave 5).
+/// `LARP_INDIRECTION_TABLE` (default ON since Wave C `V4-C3`; set `0`/`off` to
+/// fall back to direct `ResourceDescriptorHeap[virt]` indexing). Eliminates the
+/// 474,562 truncated NVIDIA slots above `PORTABLE_VIEWS` while saving ~354 MiB
+/// VRAM and ~568 MB private commit.
 #[inline(always)]
 pub(crate) fn indirection_table_enabled() -> bool {
     static STATE: AtomicU8 = AtomicU8::new(0);
@@ -37,13 +38,13 @@ pub(crate) fn indirection_table_enabled() -> bool {
     fn init() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_INDIRECTION_TABLE").is_ok_and(|v| {
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+            let on = !std::env::var("LARP_INDIRECTION_TABLE").is_ok_and(|v| {
+                matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
             });
             if on {
                 tracing::info!(
                     virtual_max = VIRTUAL_VIEWS_MAX,
-                    "views: 4.75 MiB ReBAR IndirectionTable enabled (LARP_INDIRECTION_TABLE=1)"
+                    "views: 4.75 MiB ReBAR IndirectionTable enabled (default ON; LARP_INDIRECTION_TABLE=0 disables)"
                 );
             }
             on

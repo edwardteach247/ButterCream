@@ -685,26 +685,26 @@ pub(crate) fn sink_forms() -> u32 {
     })
 }
 
-/// Opt-in `Mangrove` `LARP_LOAD_SPEC` (`0`=off [default], `1`=speculate read-only heap loads).
+/// `Mangrove` `LARP_LOAD_SPEC` (`1`=speculate read-only heap loads [default], `0`=off).
 pub(crate) fn load_spec_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("LARP_LOAD_SPEC").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "true")
+            Some("0" | "off" | "false" | "OFF" | "FALSE")
         )
     })
 }
 
-/// Opt-in `Mangrove` `LARP_LOOP_PREFETCH` (`0`=off [default], `1`|`2`|`3`).
+/// `Mangrove` `LARP_LOOP_PREFETCH` (`0`=off, `1` [default]|`2`|`3`).
 pub(crate) fn loop_prefetch_form() -> u8 {
     static FORM: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *FORM.get_or_init(|| {
         match std::env::var("LARP_LOOP_PREFETCH").ok().as_deref().map(str::trim) {
-            Some("1") => 1,
+            Some("0" | "off" | "false" | "OFF" | "FALSE") => 0,
             Some("2") => 2,
             Some("3") => 3,
-            _ => 0,
+            _ => 1,
         }
     })
 }

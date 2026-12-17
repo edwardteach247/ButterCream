@@ -42,7 +42,7 @@ pub(super) fn host() -> Option<u8> {
     const STAGED: u32 = 3 << 16;
     if view_heap_limit() != PORTABLE_VIEWS - 1
         || view_title_limit() != PORTABLE_VIEWS - 2 - SINGLES - STAGED
-        || shader::indirection_table_enabled()
+        || !shader::indirection_table_enabled()
         || shader_opt() != parse_shader_opt(None)
         || loop_limit() != lower::LOOP_LIMIT
         || loop_report()

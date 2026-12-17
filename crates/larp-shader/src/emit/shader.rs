@@ -301,7 +301,7 @@ pub mod mesh_report_cell {
 pub const VIRTUAL_VIEWS_MAX: u32 = 1_245_184;
 
 static INDIRECTION_TABLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+    std::sync::atomic::AtomicBool::new(true);
 
 /// Enables or disables virtual-to-physical `IndirectionTable` indirection in
 /// translated shaders (`V3-5.1` Option B, `dynamic_base + 3`, 0 root-sig dwords).
@@ -310,8 +310,8 @@ pub fn set_indirection_table(on: bool) {
 }
 
 /// Whether translated shaders indirect `RootType::ResourceHeap` virtual indices
-/// through [`indirection_view_slot`]. Defaults OFF unless `LARP_INDIRECTION_TABLE=1`
-/// or enabled by the host via [`set_indirection_table`].
+/// through [`indirection_view_slot`]. Defaults ON since Wave C (`V4-C3`) unless
+/// `LARP_INDIRECTION_TABLE=0` or disabled by the host via [`set_indirection_table`].
 pub fn indirection_table_enabled() -> bool {
     static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let ov = *ENV.get_or_init(|| {
