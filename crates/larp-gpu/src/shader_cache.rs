@@ -321,6 +321,12 @@ fn host_profile_hash(omit_rv_switches: bool) -> [u8; 32] {
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
     }
+    if larp_shader::emit::scene_opt_enabled() {
+        hash.update(b"scene_opt");
+    }
+    if larp_shader::emit::exchange_pair_enabled() {
+        hash.update(b"exchange_pair");
+    }
     if let Some(key) = larp_shader::emit::no_live_quads_key() {
         hash.update(b"no_live_quads=");
         hash.update(key.as_bytes());

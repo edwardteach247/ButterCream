@@ -210,16 +210,55 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-fn needs_ieee_strict(profile: &str, source: &str) -> bool {
-    if matches!(profile, "ms_6_6" | "vs_6_6") {
-        return true;
-    }
+fn source_needs_ieee_strict(source: &str) -> bool {
     source.lines().any(|line| {
         let code = line.split("//").next().unwrap_or("");
         code.contains("isnan(")
+            || code.contains("isinf(")
             || code.contains("precise ")
             || (code.contains("mul_legacy") && code.contains("== 0.0f"))
     })
+}
+
+fn tree_needs_ieee_strict(
+    path: &Path,
+    source: &str,
+    root: &Path,
+    visited: &mut std::collections::HashSet<PathBuf>,
+) -> bool {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return false;
+    }
+    if source_needs_ieee_strict(source) {
+        return true;
+    }
+    for line in source.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("#include") else {
+            continue;
+        };
+        let Some(rest) = rest.trim().strip_prefix('"') else {
+            continue;
+        };
+        let Some((inc, _)) = rest.split_once('"') else {
+            continue;
+        };
+        if let Some(child) = resolve_include(path, inc, root)
+            && let Ok(child_src) = std::fs::read_to_string(&child)
+            && tree_needs_ieee_strict(&child, &child_src, root, visited)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn needs_ieee_strict(profile: &str, path: &Path, source: &str, root: &Path) -> bool {
+    if matches!(profile, "ms_6_6" | "vs_6_6") {
+        return true;
+    }
+    tree_needs_ieee_strict(path, source, root, &mut std::collections::HashSet::new())
 }
 
 fn resolve_include(from: &Path, inc: &str, root: &Path) -> Option<PathBuf> {
@@ -782,7 +821,7 @@ fn replacements() {
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_min16 = source.contains("min16");
-        let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+        let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
         let enable_16bit = !uses_min16;
         let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
         let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
@@ -995,7 +1034,7 @@ fn replacements() {
             let from = modified(path);
             let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
             let enable_16bit = !uses_min16;
             let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
             let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
@@ -1050,7 +1089,7 @@ fn replacements() {
             let from = modified(path);
             let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
             let enable_16bit = !uses_min16;
             let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
             let defs = if source.contains("LARP_COMMITTED_GUARD") { INTEL_DEFINES } else { NONE_DEFINES };
@@ -1100,7 +1139,7 @@ fn replacements() {
             let from = modified(path);
             let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
             let enable_16bit = !uses_min16;
             let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
             let uses_indirection = uses_resolve_virt_slot(path, &sources, &mut std::collections::HashSet::new());
@@ -1153,7 +1192,7 @@ fn replacements() {
             let from = modified(path);
             let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let uses_min16 = source.contains("min16");
-            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, &source);
+            let ieee_strict = !uses_min16 && needs_ieee_strict(profile, path, &source, &sources);
             let enable_16bit = !uses_min16;
             let uses_layout = uses_view_heap_layout(path, &sources, &mut std::collections::HashSet::new());
             let out_name = format!("{base}.hdr.dxil");

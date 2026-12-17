@@ -144,6 +144,7 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bitcode::opt::scene_opt_enabled;
 pub use by_hash::{
     glass_rays, glass_rays_refused, reflection_program, reflection_quality,
     reflection_quality_refused,
@@ -154,7 +155,8 @@ pub use dxc_opt::{
 };
 pub use sampler::{CANONICAL_SAMPLERS, StaticSampler};
 pub use lower::{
-    direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views, f16_carry_free,
+    direct_alone, direct_buffers, direct_buffers_srv, direct_cbv, direct_views,
+    exchange_pair_enabled, f16_carry_free,
     flag_gates_lowered, global_gfx_rs_enabled, global_root_sig_enabled, hdr_clamp_on,
     heap_nonuniform_programs, host_amd, host_amd_windows, host_float_bits, host_max_wave, host_native_16bit,
     host_native_amd, host_nvidia, host_rdna2, host_rt_tier, host_shader_model, host_supports_dxr12,
