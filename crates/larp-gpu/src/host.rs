@@ -5902,6 +5902,10 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<bool> {
 /// the unused upper 16 bits of x64 user-mode pointers makes list reset O(1) (0
 /// zeroing loops) while eliminating the 74.6% capacity-eviction miss rate of 128 slots.
 const HELD_LATELY: usize = 512;
+/// Places of a list's lock-free generation-tagged `held_lately` shadow cache
+/// (256 sets x 4 ways = 1024 slots = 8 KiB), cutting 4-way conflict misses at
+/// 400-512 held shadows/list without adding hit-path instructions.
+const COPIES_HELD_LATELY: usize = 1024;
 /// Ring slots of interned `u32` pipeline name IDs stored lock-free on each `HostList`
 /// (power of two; 64 x 4 B = 256 B, zero `Mutex`, zero `Vec`, zero `Arc` refcount bouncing).
 const PIPE_RING: usize = 64;
@@ -5928,6 +5932,11 @@ fn lately_slot_for<const N: usize>(ptr: usize) -> usize {
 #[inline]
 fn lately_slot(ptr: usize) -> usize {
     lately_slot_for::<HELD_LATELY>(ptr)
+}
+
+#[inline]
+fn held_lately_slot(ptr: usize) -> usize {
+    lately_slot_for::<COPIES_HELD_LATELY>(ptr)
 }
 
 /// 4-way set-associative lookup on an aligned 4-slot set (32 B, half cache line)
@@ -6043,12 +6052,13 @@ const RECORD_CACHE_POOL_MAX: usize = 32;
 /// `close()` / `close_title()` / `clear_into()` / `release_owned_with_id()` / `Drop`.
 /// Recycling bumps `lately_gen` in O(1); all four `*_lately` arrays are zeroed
 /// only when `lately_gen` wraps from `u16::MAX` back to `0` -> `1`.
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct RecordCache {
     lately_gen: std::sync::atomic::AtomicU16,
     written_ranges_len: std::sync::atomic::AtomicU8,
     pipe_count: std::sync::atomic::AtomicU32,
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    _pad_cl0: [u8; 56],
+    held_lately: [std::sync::atomic::AtomicUsize; COPIES_HELD_LATELY],
     kept_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     textures_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
     uses_read_lately: [std::sync::atomic::AtomicUsize; USES_LATELY],
@@ -6103,7 +6113,7 @@ impl RecordCache {
     fn zero_lately_arrays(&mut self) {
         // SAFETY: `AtomicUsize` is `#[repr(transparent)]` over `usize` and all-zero is `0`.
         unsafe {
-            std::ptr::write_bytes(self.held_lately.as_mut_ptr(), 0, HELD_LATELY);
+            std::ptr::write_bytes(self.held_lately.as_mut_ptr(), 0, COPIES_HELD_LATELY);
             std::ptr::write_bytes(self.kept_lately.as_mut_ptr(), 0, HELD_LATELY);
             std::ptr::write_bytes(self.textures_lately.as_mut_ptr(), 0, HELD_LATELY);
             std::ptr::write_bytes(self.uses_read_lately.as_mut_ptr(), 0, USES_LATELY);
@@ -6362,6 +6372,14 @@ impl<T> Drop for FastMutexGuard<'_, T> {
 }
 
 impl<T> FastMutex<T> {
+    #[inline(always)]
+    pub(crate) const fn new(data: T) -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU32::new(0),
+            data: std::cell::UnsafeCell::new(data),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn lock(&self) -> FastMutexGuard<'_, T> {
         if self
@@ -6967,7 +6985,11 @@ pub(crate) struct HostList {
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
     /// is opened again, given back ([`HostList::release`]) or dropped. The
     /// list's is `None` once given back: it holds nothing to run then.
-    leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
+    leases: FastMutex<[Option<crate::allocators::Lease>; 3]>,
+    /// Bitmask (`1 << side`) of currently populated slots in [`HostList::leases`],
+    /// allowing `release_into` / `closed_side` / `release_owned_with_id` to skip
+    /// empty lease arrays without locking or scanning.
+    lease_mask: std::sync::atomic::AtomicU8,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -9482,7 +9504,14 @@ impl Deferred {
         kept_ids.reuse();
         if flags.has_copies_held {
             if !copies_held.is_empty() {
-                for (_, shadow) in copies_held.drain() {
+                let mut drain = copies_held.drain();
+                while let Some((_, shadow)) = drain.next() {
+                    if let Some((_, next)) = drain.as_slice().get(1) {
+                        next.prefetch_cl0();
+                        if flags.has_direct_held {
+                            next.prefetch_held();
+                        }
+                    }
                     if flags.has_direct_held {
                         shadow.note_unheld();
                     }
@@ -9490,6 +9519,7 @@ impl Deferred {
                         reap.shadows.push(shadow);
                     }
                 }
+                drop(drain);
                 copies_held.reuse();
             }
             if !refresh_holds.is_empty() {
@@ -9955,6 +9985,11 @@ impl<K: std::hash::Hash + Eq + Copy, V> GenIndexMap<K, V> {
     #[inline(always)]
     pub(crate) fn len(&self) -> usize {
         self.items.len()
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[(K, V)] {
+        &self.items
     }
 
     #[inline(always)]
@@ -14941,7 +14976,8 @@ impl Host {
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
                 behind: OnceLock::new(),
-                leases: Mutex::new([lease, None, None]),
+                lease_mask: std::sync::atomic::AtomicU8::new(if lease.is_some() { 1 << LEASE_LIST } else { 0 }),
+                leases: FastMutex::new([lease, None, None]),
                 budget: OnceLock::new(),
                 twin_kept: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
@@ -23045,7 +23081,7 @@ impl Host {
                     if !list.has_watched_refreshes.load(Ordering::Relaxed) {
                         continue;
                     }
-                    for step in &list.deferred().copies {
+                    for step in &list.deferred_ro().copies {
                         if let Step::Refresh(shadow, address, len, _) = step
                             && !shadow.unwatched()
                         {
@@ -23461,7 +23497,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
+            for (idx, object) in used.iter().enumerate() {
+                if !object.in_class() {
+                    continue;
+                }
+                if let Some(next) = used.get(idx + 1)
+                    && next.in_class()
+                {
+                    crate::safecopy::prefetch_read_nta(next.start as *const u8, next.len);
+                }
                 let seen = sent_objects.get_or_insert_with(FastSet::default);
                 if !seen.insert(std::sync::Arc::as_ptr(object)) {
                     continue;
@@ -23836,8 +23880,17 @@ impl Host {
                     continue;
                 }
                 let deferred = l.deferred_ro();
-                for shadow in deferred.copies_held.values().chain(deferred.refresh_holds.values()) {
+                let held_items = deferred.copies_held.as_slice();
+                for (i, (_, shadow)) in held_items.iter().enumerate() {
+                    if let Some((_, next)) = held_items.get(i + 2) {
+                        next.prefetch_submit();
+                    }
                     record_shadow_read(shadow);
+                }
+                if l.has_rebound.load(Ordering::Relaxed) {
+                    for shadow in deferred.refresh_holds.values() {
+                        record_shadow_read(shadow);
+                    }
                 }
             }
             for shadow in &open_shadows {
@@ -24645,10 +24698,14 @@ impl HostList {
     pub(crate) fn release_into(&self, reap: &mut DeferredReap) {
         self.clear_into(reap);
         self.list_open.store(false, Ordering::Relaxed);
-        let old = std::mem::replace(
-            &mut *self.leases.lock().unwrap_or_else(|e| e.into_inner()),
-            [None, None, None],
-        );
+        if self.lease_mask.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let old = {
+            let mut leases = self.leases.lock();
+            self.lease_mask.store(0, Ordering::Release);
+            std::mem::replace(&mut *leases, [None, None, None])
+        };
         for lease in old.into_iter().flatten() {
             reap.leases.push(lease);
         }
@@ -24860,10 +24917,12 @@ impl HostList {
         *self.has_watched_refreshes.get_mut() = false;
         *self.fed_held_ptr.get_mut() = 0;
         *self.heap_pass_stamp.get_mut() = 0;
-        let leases = self.leases.get_mut().unwrap_or_else(|e| e.into_inner());
-        for slot in leases.iter_mut() {
-            if let Some(lease) = slot.take() {
-                reap.leases.push(lease);
+        if std::mem::replace(self.lease_mask.get_mut(), 0) != 0 {
+            let leases = self.leases.get_mut();
+            for slot in leases.iter_mut() {
+                if let Some(lease) = slot.take() {
+                    reap.leases.push(lease);
+                }
             }
         }
     }
@@ -24991,7 +25050,10 @@ impl HostList {
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let mut leases = self.leases.lock();
+        let bit = 1u8 << side;
+        let cleared_mask = self.lease_mask.load(Ordering::Relaxed) & !bit;
+        self.lease_mask.store(cleared_mask, Ordering::Release);
         leases[side] = None;
         if side == LEASE_LIST {
             self.list_open.store(false, Ordering::Relaxed);
@@ -24999,6 +25061,7 @@ impl HostList {
         let kind = if side == LEASE_BEHIND { crate::allocators::DIRECT } else { self.alloc_kind };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        self.lease_mask.store(cleared_mask | bit, Ordering::Release);
         if side == LEASE_LIST {
             self.list_open.store(true, Ordering::Relaxed);
             self.dirty.store(true, Ordering::Relaxed);
@@ -25008,7 +25071,10 @@ impl HostList {
 
     /// The side `side` was closed ([`HostList::open_side`]).
     fn closed_side(&self, side: usize) {
-        if let Some(lease) = &self.leases.lock().unwrap_or_else(|e| e.into_inner())[side] {
+        if (self.lease_mask.load(Ordering::Acquire) & (1u8 << side)) == 0 {
+            return;
+        }
+        if let Some(lease) = &self.leases.lock()[side] {
             lease.closed();
         }
     }
@@ -28303,6 +28369,7 @@ impl HostList {
     /// `len` bytes at `address` of `shadow` since `refreshed` was last
     /// emptied.
     #[cfg(any(test, feature = "diagnostics"))]
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) fn refresh_asked(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
         self.deferred().refreshed.contains(&(std::sync::Arc::as_ptr(shadow) as usize, address, len))
     }
@@ -28330,7 +28397,7 @@ impl HostList {
             }
             return first;
         }
-        let slot = lately_slot(copy);
+        let slot = held_lately_slot(copy);
         let cache_tag = self
             .record_cache
             .get()
@@ -28371,7 +28438,10 @@ impl HostList {
         let mut deferred_guard = None;
         let cache = self.record_cache.get();
         let epoch = cache.map_or(0, RecordCache::epoch);
-        for shadow in shadows {
+        for (i, shadow) in shadows.iter().enumerate() {
+            if let Some(next) = shadows.get(i + 2) {
+                next.prefetch_cl0();
+            }
             let copy = std::sync::Arc::as_ptr(shadow) as usize;
             if shadow.fed() {
                 if self.fed_held_ptr.load(Ordering::Relaxed) == 0 {
@@ -28384,7 +28454,7 @@ impl HostList {
                 }
                 continue;
             }
-            let slot = lately_slot(copy);
+            let slot = held_lately_slot(copy);
             let tagged = cache.and_then(|_| lately_tag(copy, epoch));
             if let (Some(cache), Some(t)) = (cache, tagged)
                 && lately_has(&cache.held_lately, slot, t)
@@ -28433,26 +28503,31 @@ impl HostList {
         slot: usize,
         cache_tag: Option<(&RecordCache, usize)>,
     ) -> bool {
-        let first = {
+        if shadow.has_direct() {
+            shadow.prefetch_held();
+        }
+        let (first, put_cache) = {
             let mut deferred = self.deferred();
             // Only recording holds may populate `held_lately`. A replay hold
             // in `refresh_holds` is dropped when a closed list is re-executed.
             // While holding `deferred`, `has_rebound` matches `deferred.rebound_from.is_some()`.
             if self.has_rebound.load(Ordering::Relaxed) {
                 match self.hold_copy_miss_replay(&mut deferred, shadow, copy) {
-                    Some(first) => first,
+                    Some(first) => (first, false),
                     None => return false,
                 }
             } else {
                 let (_, first) = deferred
                     .copies_held
                     .get_or_insert_with(copy, || self.note_shadow_held(shadow));
-                if let Some((cache, t)) = cache_tag {
-                    lately_put(&cache.held_lately, slot, t);
-                }
-                first
+                (first, true)
             }
         };
+        if put_cache
+            && let Some((cache, t)) = cache_tag
+        {
+            lately_put(&cache.held_lately, slot, t);
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -28722,7 +28797,11 @@ impl HostList {
     /// during Pass 1 of `Host::submit` (skipping `refresh_holds` unless rebounded).
     fn stamp_tracked_held(&self, this_submission: u64) {
         let deferred = self.deferred_ro();
-        for shadow in deferred.copies_held.values() {
+        let held_items = deferred.copies_held.as_slice();
+        for (i, (_, shadow)) in held_items.iter().enumerate() {
+            if let Some((_, next)) = held_items.get(i + 2) {
+                next.prefetch_submit();
+            }
             if shadow.tracks_inflight() {
                 shadow.note_submitted(this_submission);
             }
@@ -28777,7 +28856,11 @@ impl HostList {
                 && deferred.backs.is_empty()
                 && deferred.at_close.is_empty();
             if self.has_tracked_held.load(Ordering::Relaxed) {
-                for shadow in deferred.copies_held.values() {
+                let held_items = deferred.copies_held.as_slice();
+                for (i, (_, shadow)) in held_items.iter().enumerate() {
+                    if let Some((_, next)) = held_items.get(i + 2) {
+                        next.prefetch_submit();
+                    }
                     if shadow.tracks_inflight() {
                         shadow.note_submitted(this_submission);
                     }
@@ -28826,7 +28909,7 @@ impl HostList {
                 // copies are sent.
                 deferred.fed_reads.check();
             }
-            for step in &deferred.copies {
+            for (step_idx, step) in deferred.copies.iter().enumerate() {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -28859,6 +28942,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
+                    crate::safecopy::prefetch_read_nta(src as *const u8, len);
+                    if let Some(&Step::Copy(_, nsrc, nlen, _) | &Step::Fill(_, nsrc, nlen, _)) =
+                        deferred.copies.get(step_idx + 1)
+                    {
+                        crate::safecopy::prefetch_read_nta(nsrc as *const u8, nlen);
+                    }
                     if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
                         _ => None,
@@ -28896,6 +28985,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
+                    crate::safecopy::prefetch_read_nta(src as *const u8, len);
+                    if let Some(&Step::Copy(_, nsrc, nlen, _) | &Step::Fill(_, nsrc, nlen, _)) =
+                        deferred.copies.get(step_idx + 1)
+                    {
+                        crate::safecopy::prefetch_read_nta(nsrc as *const u8, nlen);
+                    }
                     if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
                         Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
                         _ => None,
@@ -29249,6 +29344,14 @@ impl Batch {
                 let ctx = unsafe { &*(base as *const RefreshCtx) };
                 for idx in lo..hi {
                     if let Some(gathered) = unsafe { (*ctx.items.add(idx)).take() } {
+                        if idx + 1 < hi
+                            && let Some(next) = unsafe { (&*ctx.items.add(idx + 1)).as_ref() }
+                        {
+                            next.shadow.prefetch_cl0();
+                            if next.from < next.to {
+                                crate::safecopy::prefetch_read_nta(next.from as *const u8, next.to - next.from);
+                            }
+                        }
                         let at = std::time::Instant::now();
                         Batch::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
@@ -29285,7 +29388,14 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
-            for gathered in self.refreshes.drain(..) {
+            let mut drain = self.refreshes.drain(..);
+            while let Some(gathered) = drain.next() {
+                if let Some(next) = drain.as_slice().first() {
+                    next.shadow.prefetch_cl0();
+                    if next.from < next.to {
+                        crate::safecopy::prefetch_read_nta(next.from as *const u8, next.to - next.from);
+                    }
+                }
                 Self::update(gathered);
             }
         }
@@ -36217,8 +36327,9 @@ mod lately_slot_tests {
     fn hostlist_record_cache_shrinks_pools_wraps_and_is_send_sync() {
         use std::sync::atomic::Ordering;
         use super::{
-            HostList, RecordCache, RecordCachePool, RecordCacheSlot, TLS_RECORD_CACHE, lately_has, lately_put,
-            lately_slot, lately_tag, take_record_cache, return_record_cache,
+            COPIES_HELD_LATELY, FastMutex, HostList, RecordCache, RecordCachePool, RecordCacheSlot,
+            TLS_RECORD_CACHE, held_lately_slot, lately_has, lately_put, lately_tag, return_record_cache,
+            take_record_cache,
         };
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<HostList>();
@@ -36231,6 +36342,12 @@ mod lately_slot_tests {
         // Baseline `HostList` was 19,696 B with ~16.6 KiB of inline recording caches.
         assert!(hl_size <= 4096, "HostList should be compact without inline RecordCache, got {hl_size}");
         assert!(rc_size >= 16_384 + 256 + 384, "RecordCache should hold all moved arrays, got {rc_size}");
+        assert_eq!(std::mem::offset_of!(RecordCache, held_lately) % 64, 0);
+        let spread: std::collections::HashSet<usize> = (0..64)
+            .map(|i| held_lately_slot(0x0000_7FF0_0000_0000usize + i * 64) & !3)
+            .collect();
+        assert!(spread.len() > 32, "held_lately_slot should spread across {COPIES_HELD_LATELY} slots");
+        assert!(spread.iter().any(|&s| s >= 512), "held_lately_slot should address upper half of {COPIES_HELD_LATELY}");
 
         // Clear any leftover TLS slab so reuse pointer check is deterministic.
         let _ = TLS_RECORD_CACHE.with(std::cell::Cell::take);
@@ -36254,7 +36371,7 @@ mod lately_slot_tests {
             assert_ne!(g, 0);
             let k = 0x0000_7FF0_0000_1230usize;
             let t = lately_tag(k, g).unwrap();
-            lately_put(&c.held_lately, lately_slot(k), t);
+            lately_put(&c.held_lately, held_lately_slot(k), t);
             c.pipe_count.store(5, Ordering::Relaxed);
             c.written_ranges_len.store(3, Ordering::Relaxed);
             (std::ptr::from_ref(c) as usize, g)
@@ -36276,7 +36393,7 @@ mod lately_slot_tests {
             assert_eq!(c2.written_ranges_len.load(Ordering::Relaxed), 0);
             let k = 0x0000_7FF0_0000_1230usize;
             let t2 = lately_tag(k, c2.epoch()).unwrap();
-            assert!(!lately_has(&c2.held_lately, lately_slot(k), t2));
+            assert!(!lately_has(&c2.held_lately, held_lately_slot(k), t2));
         }
 
         // Dropping an attached slot also returns its cache to the pool.
@@ -36294,6 +36411,7 @@ mod lately_slot_tests {
         let mut wrap_cache = RecordCache::new_boxed();
         *wrap_cache.lately_gen.get_mut() = u16::MAX;
         wrap_cache.held_lately[0].store(usize::MAX, Ordering::Relaxed);
+        wrap_cache.held_lately[COPIES_HELD_LATELY - 1].store(usize::MAX, Ordering::Relaxed);
         wrap_cache.kept_lately[1].store(usize::MAX, Ordering::Relaxed);
         wrap_cache.textures_lately[2].store(usize::MAX, Ordering::Relaxed);
         wrap_cache.uses_read_lately[3].store(usize::MAX, Ordering::Relaxed);
@@ -36302,6 +36420,7 @@ mod lately_slot_tests {
         wrap_cache.reset_for_reuse();
         assert_eq!(wrap_cache.epoch(), 1);
         assert_eq!(wrap_cache.held_lately[0].load(Ordering::Relaxed), 0);
+        assert_eq!(wrap_cache.held_lately[COPIES_HELD_LATELY - 1].load(Ordering::Relaxed), 0);
         assert_eq!(wrap_cache.kept_lately[1].load(Ordering::Relaxed), 0);
         assert_eq!(wrap_cache.textures_lately[2].load(Ordering::Relaxed), 0);
         assert_eq!(wrap_cache.uses_read_lately[3].load(Ordering::Relaxed), 0);
@@ -36318,6 +36437,16 @@ mod lately_slot_tests {
         assert!(pool.take().is_some());
         assert!(pool.take().is_some());
         assert!(pool.take().is_none());
+
+        // `FastMutex::new` initializes unlocked and supports `lock` and `get_mut`.
+        let mut fm = FastMutex::new([Some(1u32), None, None]);
+        {
+            let mut g = fm.lock();
+            assert_eq!(*g, [Some(1), None, None]);
+            g[2] = Some(7);
+        }
+        assert_eq!(fm.get_mut()[2].take(), Some(7));
+        assert_eq!(*fm.lock(), [Some(1), None, None]);
     }
 
     #[test]
