@@ -25,7 +25,6 @@
 //! the call that centres the map's cursor (kept where the mouse is). Every
 //! hook and helper waits for its prologue to match that build's bytes.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -61,6 +60,7 @@ const MAP_DTOR_ENTRY: usize = 0x0232_2dc0;
 const MAP_DTOR_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28];
 const MAP_GET_CAM_SITE: usize = 0x0232_2ec3;
 const MAP_GET_CAM_TARGET: usize = 0x0232_4020;
+const MAP_GET_CAM_OLD: [u8; 5] = [0xE8, 0x58, 0x11, 0x00, 0x00];
 const MAP_CENTER_CURSOR_SITE: usize = 0x0232_3392;
 const MAP_ADD_TARGET_DELTA: usize = 0x022d_aac0;
 const MAP_ADD_TARGET_DELTA_PROLOGUE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x60];
@@ -120,7 +120,6 @@ static DRAG_SENS: LazyLock<f32> = LazyLock::new(|| {
 
 /// The image, once the map hooks are in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static MAP_CAM_AFTER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static LIVE_MAP_CAM: AtomicUsize = AtomicUsize::new(0);
 static LAST_MAP_UPDATE_US: AtomicU64 = AtomicU64::new(0);
@@ -139,11 +138,6 @@ static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
-
-thread_local! {
-    /// Calls of the `MapCam` getter under way on this thread: their real return.
-    static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -383,15 +377,17 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers and stack return slot.
-    let regs = unsafe { &mut *regs };
-    let after = MAP_CAM_AFTER.load(Ordering::Relaxed);
-    if after == 0 {
-        return;
-    }
-    MAP_CAM_CALLS.with(|c| c.borrow_mut().push(regs.ret));
-    regs.ret = after as u64;
+/// Direct Win64 call-site wrapper for `MAP_GET_CAM_SITE`
+/// (`0x142322EC3 -> 0x142324020`): verified 1-arg ABI `(rcx = holder) -> rax`
+/// with no `rdx`/`r8`/`r9`/`xmm0..xmm5`/stack args; keeps balanced `CALL`/`RET`.
+unsafe extern "win64" fn map_get_cam_wrapper(holder: u64) -> u64 {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: verified target `0x142324020` with matching 1-GPR Win64 ABI.
+    let orig: unsafe extern "win64" fn(u64) -> u64 =
+        unsafe { std::mem::transmute(base + MAP_GET_CAM_TARGET) };
+    let cam = unsafe { orig(holder) };
+    map_cam_returned(cam);
+    cam
 }
 
 /// Client-pixel drag to a world delta for `MapCam::AddTargetDelta`, turned
@@ -535,13 +531,7 @@ fn take_map_inputs() -> (Option<DragStep>, i32) {
 
 /// The map's `MapCam` getter returned (on the title's map thread): put the
 /// map's cursor where the mouse is, and apply the drag and the wheel.
-unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
-    let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: `after_code`'s return-address slot on the stack.
-    unsafe { *slot = ret };
-
+fn map_cam_returned(rax: u64) {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || !ptr_ok(rax) || (rax & 0x0f) != 0 {
         let _ = take_map_inputs();
@@ -1045,16 +1035,15 @@ pub unsafe fn install(base: usize) {
         tracing::warn!("mouse and keyboard: the map's pan call differs: clicks only, no cursor, drag or wheel zoom");
         return;
     }
-    let stub = match callhook::after_stub(map_cam_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!(error = %e, "mouse and keyboard: map cursor, drag and zoom off (after_stub failed)");
-            return;
-        }
-    };
-    MAP_CAM_AFTER.store(stub, Ordering::Relaxed);
-    // SAFETY: the caller's promise; `redirect_call` checks the call's target.
-    if let Err(e) = unsafe { callhook::redirect_call(base + MAP_GET_CAM_SITE, base + MAP_GET_CAM_TARGET, map_get_cam_before) } {
+    // SAFETY: the caller's promise; `call_site` checks the exact 5-byte call
+    // encoding before patching, and `BASE` is already stored with `Release`.
+    if let Err(e) = unsafe {
+        larp_loader::call_site(
+            base + MAP_GET_CAM_SITE,
+            &MAP_GET_CAM_OLD,
+            map_get_cam_wrapper as *const () as usize,
+        )
+    } {
         tracing::warn!(error = %e, "mouse and keyboard: map cursor, drag and zoom off (call site differs)");
         return;
     }

@@ -18,12 +18,9 @@
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
 //! title's entity / component state, and the auto-center bypass.
 
-use std::cell::RefCell;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
-
-use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse::{self, AutoCenterMode};
 
@@ -39,6 +36,7 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 /// The follow camera's call to its auto-center update
 /// (`0x1407c5ee1: call 0x140b69900`).
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
+const AUTO_CENTER_CALL_OLD: [u8; 5] = [0xE8, 0x1A, 0x3A, 0x3A, 0x00];
 const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
 /// `camInterface` camera director globals (`0x145715680`, `0x144e747b0`, `0x1450ea1c0`):
 /// - `CAM_GAMEPLAY_DIRECTOR` (`0x099f_ece8`): `camGameplayDirector` (`0x3e9ed27f`)
@@ -96,7 +94,6 @@ const CLOCK_MINUTE_OFF: usize = 0x14;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
-static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 static AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
@@ -167,12 +164,6 @@ pub fn cycle_auto_center() -> AutoCenterMode {
     next
 }
 
-thread_local! {
-    /// Auto-center updates under way on this thread, bypassed:
-    /// `(real_ret, auto_center, heading, pitch)`.
-    static AC_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };
-}
-
 /// Where the local player sits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Seat {
@@ -236,21 +227,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
-    let stub = match callhook::after_stub(ac_returned) {
-        Ok(stub) => stub,
-        Err(e) => {
-            tracing::warn!(error = %e, "vehicle controls: auto-center not hooked (after_stub failed)");
-            return;
-        }
-    };
-    AC_AFTER.store(stub, Ordering::Relaxed);
-    // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are
-    // that call before it writes anything.
+    // SAFETY: the caller's promise; `call_site` checks the exact 5-byte call
+    // encoding before it writes anything, and `BASE` is already stored.
     match unsafe {
-        callhook::redirect_call(
+        larp_loader::call_site(
             base + AUTO_CENTER_CALL_SITE,
-            base + AUTO_CENTER_UPDATE,
-            ac_entered,
+            &AUTO_CENTER_CALL_OLD,
+            ac_wrapper as *const () as usize,
         )
     } {
         Ok(()) => {
@@ -266,30 +249,26 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
     }
 }
 
-/// Before the auto-center update `(rcx = auto_center, dl = flag)`: when it is
-/// to be bypassed, the heading / pitch it follows now are kept and its
-/// return taken, so [`ac_returned`] can put them back.
-unsafe extern "C" fn ac_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved volatile registers and stack return slot.
-    let regs = unsafe { &mut *regs };
-    let Ok(Some((h, p))) = std::panic::catch_unwind(|| auto_center_state(regs.rcx, regs.rdx))
-    else {
-        return;
-    };
-    AC_CALLS.with(|c| c.borrow_mut().push((regs.ret, regs.rcx, h, p)));
-    regs.ret = AC_AFTER.load(Ordering::Relaxed) as u64;
-}
-
-unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
-    let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
-        std::process::abort();
-    };
-    // SAFETY: the after stub's return-address slot on the stack.
-    unsafe { *slot = ret };
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: `ac` was checked in `auto_center_state` for this call.
-        unsafe { hold(ac, h, p) };
-    });
+/// Direct Win64 call-site wrapper for the auto-center update
+/// (`0x1407C5EE1 -> 0x140B69900`): verified 2-GPR ABI `(rcx = auto_center, dl = flag)`
+/// with no `r8`/`r9`/`xmm0..xmm5`/stack args; returns `u64` to preserve `rax` and
+/// keeps balanced `CALL`/`RET` (zero Zen 4 RSB poisoning).
+unsafe extern "win64" fn ac_wrapper(ac: u64, flag: u64) -> u64 {
+    let saved = std::panic::catch_unwind(|| auto_center_state(ac, flag))
+        .ok()
+        .flatten();
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: verified target `0x140B69900` with matching 2-GPR Win64 ABI.
+    let orig: unsafe extern "win64" fn(u64, u64) -> u64 =
+        unsafe { std::mem::transmute(base + AUTO_CENTER_UPDATE) };
+    let ret = unsafe { orig(ac, flag) };
+    if let Some((h, p)) = saved {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: `ac` was checked in `auto_center_state` for this call.
+            unsafe { hold(ac, h, p) };
+        });
+    }
+    ret
 }
 
 /// The heading / pitch the auto-center at `ac` follows, when its update is
