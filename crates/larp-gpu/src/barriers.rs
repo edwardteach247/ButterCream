@@ -236,8 +236,16 @@ fn init_barrier_flags() -> u16 {
         tracing::info!(on = exact_sync, "barriers: per-resource exact SyncBefore narrowing & UAV elision (LARP_EXACT_BARRIER_SYNC)");
         let sync_decode = env_default_on("LARP_SYNC_DECODE");
         tracing::info!(on = sync_decode, "barriers: Scarlett D3D12XBOX_SYNC_FLAGS decode, metadata-only & legacy RAR buffer skip (LARP_SYNC_DECODE)");
-        let war_no_access = env_default_on("LARP_WAR_NO_ACCESS");
-        tracing::info!(on = war_no_access, "barriers: enhanced buffer barrier WAR execution-only NO_ACCESS narrowing (LARP_WAR_NO_ACCESS)");
+        // W10A-2 triage (Bucket 4/1 on Windows NVIDIA D3D12): narrowing WAR `SRV -> UAV`
+        // buffer barriers to `ACCESS_NO_ACCESS` (`[NO_ACCESS, NO_ACCESS]` global or
+        // `[NO_ACCESS, after]` scoped) blows out auto-exposure (solid grey noon `scene-00`,
+        // over-exposed night `scene-01`) even with `SCOPED_BUFFER_BARRIER=0`, `EXPOSURE_WAIT=1`,
+        // and `NARROW=EXACT=LOOM=DEEP=0`. Pure RAR elision remains ON; keep `LARP_WAR_NO_ACCESS`
+        // opt-in (`=1`) until a safe per-driver/per-resource contract is proven.
+        let war_no_access = std::env::var("LARP_WAR_NO_ACCESS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        });
+        tracing::info!(on = war_no_access, "barriers: enhanced buffer barrier WAR execution-only NO_ACCESS narrowing (LARP_WAR_NO_ACCESS, opt-in)");
         let mut bits = BF_INIT;
         if dedup { bits |= BF_DEDUP_GLOBAL; }
         if narrow { bits |= BF_NARROW; }
