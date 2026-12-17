@@ -195,10 +195,15 @@ pub(crate) fn has_any_work() -> bool {
     })
 }
 
-/// True when the RT build compute queue has signaled work that `queue_idx`
-/// has not yet issued a GPU `Wait` on.
+/// True when the RT build compute queue has deferred (not-yet-launched) work or
+/// signaled work that `queue_idx` has not yet issued a GPU `Wait` on.
 #[inline]
 pub(crate) fn has_unwaited_on(queue_idx: usize) -> bool {
+    // Load `DEFERRED.count` (Acquire) BEFORE `q.signaled` (Acquire) to pair with
+    // `launch_ready`'s `q.signaled.store(Release)` -> `DEFERRED.finish_one(Release)`.
+    if !DEFERRED.is_empty() {
+        return true;
+    }
     QUEUE.get().and_then(|q| q.as_ref()).is_some_and(|q| {
         let sig = q.signaled.load(Ordering::Acquire);
         sig > 0 && sig > q.waited[queue_idx.min(1)].load(Ordering::Acquire)
@@ -235,6 +240,7 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
     let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) else {
         return;
     };
+    ensure_deferred_visible(q);
     let value = q.signaled.load(Ordering::Acquire);
     let slot = queue_idx.min(1);
     if value == 0 || value <= q.waited[slot].load(Ordering::Acquire) {
@@ -268,6 +274,7 @@ pub(crate) fn wait_queue(queue_idx: usize, queue: &ID3D12CommandQueue) {
 /// resources (`Extra-5A-15` `id=1047` Invariant #1).
 pub(crate) fn current_fence_for_wait() -> Option<(&'static ID3D12Fence, u64)> {
     let q = QUEUE.get().and_then(|q| q.as_ref())?;
+    ensure_deferred_visible(q);
     let val = q.signaled.load(Ordering::Acquire);
     if val == 0 {
         return None;
@@ -394,15 +401,20 @@ fn queue() -> Option<&'static Queue> {
 /// Pending compute command list recorded for moved RT builds/copies at a title-list boundary.
 pub(crate) struct Pending {
     list: Mutex<Option<Box<HostList>>>,
+    /// Set `true` (`AcqRel`) once claimed for immediate or deferred launch, so a `Pending`
+    /// is never submitted twice or appended to after being deferred.
+    claimed: AtomicBool,
+    /// Set `true` (`Release`) only once `queue_execute` + `queue_signal` + `q.signaled` have
+    /// actually published (strictly after any deferred launch finishes).
     launched: AtomicBool,
     /// Highest `larp-rt-record` sequence number enqueued onto this `Pending` (`0` = none).
     /// `launch()` waits until `RT_RECORD_DONE >= record_seq` before closing & submitting `list`.
     record_seq: AtomicU64,
-    /// Deferred post-launch callbacks (e.g. `rt::cache` `sent = true` publication,
-    /// `shown_built` `Remake` `LaunchGate` arming)
-    /// executed inside `launch()` ONLY AFTER `queue_execute`, dual-lane BLAS fences, and
-    /// `q.signaled` have all published so any cache hit is strictly GPU-ordered behind `p`.
-    after_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Shared post-launch completion flag (e.g. `rt::cache` `sent = true` publication,
+    /// `shown_built` `Remake` `LaunchGate` arming), set `true` (`Release`) inside `launch()`
+    /// ONLY AFTER `queue_execute`, dual-lane BLAS fences, `p.fence`, and `q.signaled` have all
+    /// published so any cache hit or `Remake` is strictly GPU-ordered behind `p`.
+    post_launched: Arc<AtomicBool>,
     /// Compute-queue fence value signaled when this list launched (`0` = not yet launched,
     /// `u64::MAX` = dropped without launch). Shared via `Arc` so deferred compactions held
     /// by the compute `HostList` can inspect completion without creating a reference cycle.
@@ -424,21 +436,9 @@ impl Pending {
         self.record_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
-    pub(super) fn defer_after_launch(&self, f: impl FnOnce() + Send + 'static) {
-        self.after_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    }
-
-    fn run_after_launch(&self) {
-        let callbacks = {
-            let mut guard = self.after_launch.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *guard)
-        };
-        for cb in callbacks {
-            cb();
-        }
+    #[inline]
+    pub(super) fn post_launched_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.post_launched)
     }
 }
 
@@ -538,7 +538,13 @@ thread_local! {
 /// Ensures the compute-queue work for `p` has completed on the GPU so CPU-mapped
 /// post-build readback slots written by `p` are visible.
 pub(crate) fn wait_pending(p: &Pending) {
-    let v = p.fence.load(Ordering::Acquire);
+    let mut v = p.fence.load(Ordering::Acquire);
+    if v == 0 && !DEFERRED.is_empty() && !super::on_async_record_thread() {
+        if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
+            flush_deferred_blocking(q);
+            v = p.fence.load(Ordering::Acquire);
+        }
+    }
     if v == 0 || v == u64::MAX {
         return;
     }
@@ -617,16 +623,27 @@ unsafe impl Send for IdleList {}
 static IDLE: Mutex<Vec<IdleList>> = Mutex::new(Vec::new());
 const IDLE_MOST: usize = 32;
 static RUNNING: Mutex<VecDeque<(u64, crate::cardzones::Sending, IdleList)>> = Mutex::new(VecDeque::new());
-static RUNNING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Fence value of `RUNNING.front()` (`0` when `RUNNING` is empty). Updated strictly under
+/// `RUNNING`'s lock so `retire()` skips locking whenever `RUNNING` is empty or `done < front`.
+static RUNNING_FRONT: AtomicU64 = AtomicU64::new(0);
 
 fn take_list() -> Option<Box<HostList>> {
     let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner()).pop();
     let list = match idle {
         Some(IdleList(list)) => {
+            // Recycled lists were already verified `D3D12_COMMAND_LIST_TYPE_COMPUTE` at creation.
             list.open();
             Some(list)
         }
-        None => crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok().map(Box::new),
+        None => {
+            let list = Box::new(crate::host::host()?.new_list_of(crate::allocators::COMPUTE).ok()?);
+            // SAFETY: plain query on our newly created list.
+            if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                guard(WRONG_QUEUE);
+                return None;
+            }
+            Some(list)
+        }
     }?;
     crate::cardzones::own(&list, "layer: ray tracing BLAS build (async compute)");
     Some(list)
@@ -634,21 +651,17 @@ fn take_list() -> Option<Box<HostList>> {
 
 pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
     let _q = queue()?;
-    if let Some(p) = after.rt_last_launch().filter(|p| !p.launched.load(Ordering::Acquire)) {
+    if let Some(p) = after.rt_last_launch().filter(|p| !p.claimed.load(Ordering::Acquire)) {
         return Some(p);
     }
     let list = take_list()?;
-    // SAFETY: plain query on our list.
-    if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        guard(WRONG_QUEUE);
-        return None;
-    }
     PENDING_UNLAUNCHED.fetch_add(1, Ordering::AcqRel);
     let p = Arc::new(Pending {
         list: Mutex::new(Some(list)),
+        claimed: AtomicBool::new(false),
         launched: AtomicBool::new(false),
         record_seq: AtomicU64::new(0),
-        after_launch: Mutex::new(Vec::new()),
+        post_launched: Arc::new(AtomicBool::new(false)),
         fence: Arc::new(AtomicU64::new(0)),
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
         abandoned: Arc::new(AtomicBool::new(false)),
@@ -727,6 +740,185 @@ fn compute_wait_target(
     target
 }
 
+/// Returns `true` when an unready `Pending` at a `boundary()` may be deferred to
+/// `larp-rt-record` (or a later flush) instead of stalling `larp-submit` in
+/// `wait_async_record`:
+/// - `wait` must be `false` (the following title list does not wait on `buildq`);
+/// - must not be on the shared host `COMPUTE` queue (preserves `host.rs`'s
+///   `rt_boundaries_leave_unwaited_launch` same-queue FIFO assumption);
+/// - disabled under `d3d12_debug()` so cross-queue validation stays lockstep.
+#[inline]
+fn can_defer_launch(wait: bool, shared_host_compute: bool, slot: usize, d3d12_debug: bool) -> bool {
+    !wait && !(shared_host_compute && slot == crate::queues::COMPUTE) && !d3d12_debug
+}
+
+struct DeferredLaunch {
+    pending: Arc<Pending>,
+    rec_seq: u64,
+    fences: [ID3D12Fence; 2],
+    wait_vals: [u64; 2],
+    rt_tiles: Option<(ID3D12Fence, u64)>,
+}
+
+/// FIFO queue of deferred launches serialized by `launch_lock` (which is NEVER held across
+/// `wait_async_record`, so `larp-rt-record` can drain ready items without deadlocking).
+/// `count` stays elevated until the caller invokes `finish_one()` AFTER publishing the
+/// launched item's completion (`q.signaled`, `p.launched`, `p.post_launched`), preserving
+/// strict FIFO ordering against inline launches and `has_unwaited_on()`.
+struct DeferredQueue<T> {
+    queue: Mutex<VecDeque<T>>,
+    count: std::sync::atomic::AtomicUsize,
+    launch_lock: Mutex<()>,
+}
+
+impl<T> DeferredQueue<T> {
+    const fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            launch_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    fn is_empty_seqcst(&self) -> bool {
+        self.count.load(Ordering::SeqCst) == 0
+    }
+
+    #[inline]
+    fn push_and_peek_front_seq(&self, item: T, rec_seq: impl Fn(&T) -> u64) -> u64 {
+        let mut dq = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        dq.push_back(item);
+        // `SeqCst` pairs with `RT_RECORD_DONE.store(seq, SeqCst)` + `is_empty_seqcst()`
+        // (Dekker barrier: at least one side observes the other's update).
+        self.count.fetch_add(1, Ordering::SeqCst);
+        dq.front().map_or(u64::MAX, rec_seq)
+    }
+
+    #[inline]
+    fn finish_one(&self) {
+        self.count.fetch_sub(1, Ordering::Release);
+    }
+
+    fn drain_ready(&self, rec_seq: impl Fn(&T) -> u64, is_done_seqcst: impl Fn(u64) -> bool, mut run: impl FnMut(T)) {
+        loop {
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let _serial = self.launch_lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                let item = {
+                    let mut dq = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    match dq.front() {
+                        Some(front) if is_done_seqcst(rec_seq(front)) => dq.pop_front(),
+                        _ => None,
+                    }
+                };
+                let Some(item) = item else { break };
+                run(item);
+            }
+            drop(_serial);
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let ready = {
+                let dq = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                dq.front().is_some_and(|f| is_done_seqcst(rec_seq(f)))
+            };
+            if !ready {
+                return;
+            }
+        }
+    }
+
+    fn flush_blocking(
+        &self,
+        rec_seq: impl Fn(&T) -> u64,
+        is_done_seqcst: impl Fn(u64) -> bool,
+        mut wait_seq: impl FnMut(u64),
+        mut run: impl FnMut(T),
+    ) {
+        loop {
+            if self.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            self.drain_ready(&rec_seq, &is_done_seqcst, &mut run);
+            let next = {
+                let dq = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                dq.front().map(&rec_seq)
+            };
+            let Some(seq) = next else {
+                // Another thread popped the last item and is finishing `run` under `launch_lock`.
+                let _serial = self.launch_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self.count.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                continue;
+            };
+            wait_seq(seq);
+        }
+    }
+}
+
+static DEFERRED: DeferredQueue<DeferredLaunch> = DeferredQueue::new();
+
+#[inline]
+fn run_deferred_item(q: &Queue, item: DeferredLaunch) {
+    let rt_tiles = item.rt_tiles.as_ref().map(|(f, v)| (f, *v));
+    launch_ready(q, &item.pending, &item.fences, item.wait_vals, rt_tiles, true);
+}
+
+#[cold]
+#[inline(never)]
+fn drain_deferred_ready_inner(q: &Queue) {
+    DEFERRED.drain_ready(
+        |item| item.rec_seq,
+        super::is_async_record_done_seqcst,
+        |item| run_deferred_item(q, item),
+    );
+}
+
+#[cold]
+#[inline(never)]
+fn flush_deferred_blocking(q: &Queue) {
+    debug_assert!(!super::on_async_record_thread());
+    DEFERRED.flush_blocking(
+        |item| item.rec_seq,
+        super::is_async_record_done_seqcst,
+        super::wait_async_record,
+        |item| run_deferred_item(q, item),
+    );
+}
+
+#[inline]
+fn ensure_deferred_visible(q: &Queue) {
+    if !DEFERRED.is_empty() {
+        if super::on_async_record_thread() {
+            drain_deferred_ready_inner(q);
+        } else {
+            flush_deferred_blocking(q);
+        }
+    }
+}
+
+/// Called by `larp-rt-record` right after advancing `RT_RECORD_DONE` (`SeqCst`) and
+/// unlocking `AsyncRecordWorker::state`, draining any deferred launches whose
+/// `rec_seq <= RT_RECORD_DONE` without ever waiting on unfinished sequences.
+#[inline]
+pub(super) fn drain_deferred_ready() {
+    if DEFERRED.is_empty_seqcst() {
+        return;
+    }
+    if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
+        drain_deferred_ready_inner(q);
+    }
+}
+
 /// Executes launches and/or places the wait at a submission boundary on `queue`.
 ///
 /// Launch waits cover:
@@ -751,9 +943,17 @@ pub(crate) fn boundary(
         return;
     };
     let slot = queue_idx.min(1);
+    let can_defer = can_defer_launch(b.wait, q.shared_host_compute, slot, crate::host::d3d12_debug());
+    if !can_defer {
+        ensure_deferred_visible(q);
+    }
     let wait_vals = compute_launch_wait_vals(slot, mark, other_rt_touch);
     for p in &b.launches {
-        launch(q, p, fences, wait_vals, rt_tiles);
+        if can_defer {
+            launch_or_defer(q, p, fences, wait_vals, rt_tiles);
+        } else {
+            launch(q, p, fences, wait_vals, rt_tiles);
+        }
     }
     if b.wait {
         let own_unlaunched = b.own.iter().any(|p| !p.launched.load(Ordering::Acquire));
@@ -792,6 +992,37 @@ pub(crate) fn boundary(
     retire(q);
 }
 
+fn launch_or_defer(
+    q: &Queue,
+    p: &Arc<Pending>,
+    fences: &[ID3D12Fence; 2],
+    wait_vals: [u64; 2],
+    rt_tiles: Option<(&ID3D12Fence, u64)>,
+) {
+    if p.claimed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let rec_seq = p.record_seq.load(Ordering::Acquire);
+    if DEFERRED.is_empty() && super::is_async_record_done(rec_seq) {
+        if rec_seq > 0 {
+            super::note_wait_rec_fast();
+        }
+        launch_ready(q, p, fences, wait_vals, rt_tiles, false);
+        return;
+    }
+    let item = DeferredLaunch {
+        pending: Arc::clone(p),
+        rec_seq,
+        fences: fences.clone(),
+        wait_vals,
+        rt_tiles: rt_tiles.map(|(f, v)| (f.clone(), v)),
+    };
+    let front_seq = DEFERRED.push_and_peek_front_seq(item, |i| i.rec_seq);
+    if super::is_async_record_done_seqcst(front_seq) {
+        drain_deferred_ready_inner(q);
+    }
+}
+
 fn launch(
     q: &Queue,
     p: &Pending,
@@ -799,22 +1030,33 @@ fn launch(
     wait_vals: [u64; 2],
     rt_tiles: Option<(&ID3D12Fence, u64)>,
 ) {
-    if p.launched.swap(true, Ordering::AcqRel) {
+    if p.claimed.swap(true, Ordering::AcqRel) {
         return;
     }
     let rec_seq = p.record_seq.load(Ordering::Acquire);
     if rec_seq > 0 {
         super::wait_async_record(rec_seq);
     }
+    launch_ready(q, p, fences, wait_vals, rt_tiles, false);
+}
+
+fn launch_ready(
+    q: &Queue,
+    p: &Pending,
+    fences: &[ID3D12Fence; 2],
+    wait_vals: [u64; 2],
+    rt_tiles: Option<(&ID3D12Fence, u64)>,
+    was_deferred: bool,
+) {
     let Some(list) = p.list.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        p.launched.store(true, Ordering::Release);
+        if was_deferred {
+            DEFERRED.finish_one();
+        }
         PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
         return;
     };
     list.close();
-    // SAFETY: plain query on our closed list.
-    if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
-        guard(WRONG_QUEUE);
-    }
     let mut value = q.value.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: closed compute list; `wait_vals` and `rt_tiles` were signalled ahead of this call.
     let mut sending = crate::cardzones::Sending::default();
@@ -865,16 +1107,26 @@ fn launch(
     p.fence.store(sig, Ordering::Release);
     q.signaled.store(sig, Ordering::Release);
     drop(value);
-    p.run_after_launch();
+    p.launched.store(true, Ordering::Release);
+    p.post_launched.store(true, Ordering::Release);
+    if was_deferred {
+        DEFERRED.finish_one();
+    }
     PENDING_UNLAUNCHED.fetch_sub(1, Ordering::AcqRel);
-    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push_back((sig, sending, IdleList(list)));
-    RUNNING_COUNT.fetch_add(1, Ordering::Release);
+    {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = running.is_empty();
+        running.push_back((sig, sending, IdleList(list)));
+        if was_empty {
+            RUNNING_FRONT.store(sig, Ordering::Release);
+        }
+    }
 }
 
 /// Retires any completed async-compute RT lists (running their deferred post-build
 /// CPU writes and recycling their command lists). Safe to call from `larp-land`.
 pub(crate) fn retire_completed() {
-    if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
+    if RUNNING_FRONT.load(Ordering::Acquire) == 0 {
         return;
     }
     if let Some(q) = QUEUE.get().and_then(|q| q.as_ref()) {
@@ -883,15 +1135,20 @@ pub(crate) fn retire_completed() {
 }
 
 fn retire(q: &Queue) {
-    if RUNNING_COUNT.load(Ordering::Acquire) == 0 {
+    let front = RUNNING_FRONT.load(Ordering::Acquire);
+    if front == 0 {
         return;
     }
     let done = q.poll_completed();
+    if done < front {
+        return;
+    }
     let ran: Vec<(u64, crate::cardzones::Sending, IdleList)> = {
         let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let n = running.iter().take_while(|r| r.0 <= done).count();
         if n > 0 {
-            RUNNING_COUNT.fetch_sub(n, Ordering::Release);
+            let next_front = running.get(n).map_or(0, |r| r.0);
+            RUNNING_FRONT.store(next_front, Ordering::Release);
         }
         running.drain(..n).collect()
     };
@@ -920,6 +1177,7 @@ fn retire(q: &Queue) {
 /// Fallback if a synchronous submission ever carries RT build boundaries.
 pub(crate) fn sync_sent(fence: &ID3D12Fence, value: u64, boundaries: &[(usize, Boundary)]) {
     let Some(q) = queue() else { return };
+    ensure_deferred_visible(q);
     let fences = [fence.clone(), fence.clone()];
     for (_, b) in boundaries {
         for p in &b.launches {
@@ -1074,5 +1332,109 @@ mod tests {
         // If a dynamic per-frame BLAS updates in-place at sig 19 (`frame_blas_fence = 19`),
         // even Frame N's TLAS trace waits for 19 (preserving `id=1047` BLAS-under-TLAS immunity).
         assert_eq!(compute_wait_target(true, full_value, 19, false, &[0x1000], lookup), 19);
+    }
+
+    #[test]
+    fn can_defer_launch_respects_wait_shared_compute_and_debug() {
+        assert!(can_defer_launch(false, true, crate::queues::GRAPHICS, false));
+        assert!(can_defer_launch(false, false, crate::queues::COMPUTE, false));
+        assert!(can_defer_launch(false, false, crate::queues::GRAPHICS, false));
+        assert!(!can_defer_launch(true, false, crate::queues::GRAPHICS, false));
+        assert!(!can_defer_launch(false, true, crate::queues::COMPUTE, false));
+        assert!(!can_defer_launch(false, false, crate::queues::GRAPHICS, true));
+    }
+
+    #[test]
+    fn deferred_queue_preserves_fifo_and_dekker_handoff_under_concurrency() {
+        use std::sync::Condvar;
+
+        // 1. Sequential FIFO: ready item (seq 0) pushed behind unready item (seq 2) stays behind it.
+        let dq: DeferredQueue<(u64, u32)> = DeferredQueue::new();
+        let done = AtomicU64::new(1);
+        let launched = Mutex::new(Vec::new());
+        let is_done = |s: u64| s == 0 || done.load(Ordering::SeqCst) >= s;
+        let run = |item: (u64, u32)| {
+            launched.lock().unwrap().push(item.1);
+            dq.finish_one();
+        };
+        assert_eq!(dq.push_and_peek_front_seq((2, 10), |i| i.0), 2);
+        assert_eq!(dq.push_and_peek_front_seq((0, 20), |i| i.0), 2);
+        dq.drain_ready(|i| i.0, is_done, run);
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(!dq.is_empty());
+        done.store(2, Ordering::SeqCst);
+        dq.drain_ready(|i| i.0, is_done, run);
+        assert_eq!(*launched.lock().unwrap(), vec![10, 20]);
+        assert!(dq.is_empty());
+
+        // 2. Concurrent Dekker handoff + periodic flush_blocking across producer and worker threads.
+        let dq = Arc::new(DeferredQueue::<(u64, u64)>::new());
+        let done = Arc::new((AtomicU64::new(0), Mutex::new(()), Condvar::new()));
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        const N: u64 = 2000;
+
+        let dq_w = Arc::clone(&dq);
+        let done_w = Arc::clone(&done);
+        let launched_w = Arc::clone(&launched);
+        let worker = std::thread::spawn(move || {
+            for seq in 1..=N {
+                if seq % 37 == 0 {
+                    std::thread::yield_now();
+                }
+                {
+                    let _g = done_w.1.lock().unwrap();
+                    done_w.0.store(seq, Ordering::SeqCst);
+                    done_w.2.notify_all();
+                }
+                if !dq_w.is_empty_seqcst() {
+                    dq_w.drain_ready(
+                        |i| i.0,
+                        |s| s == 0 || done_w.0.load(Ordering::SeqCst) >= s,
+                        |item| {
+                            launched_w.lock().unwrap().push(item.1);
+                            dq_w.finish_one();
+                        },
+                    );
+                }
+            }
+        });
+
+        for seq in 1..=N {
+            if seq % 29 == 0 {
+                std::thread::yield_now();
+            }
+            let front = dq.push_and_peek_front_seq((seq, seq), |i| i.0);
+            if front == 0 || done.0.load(Ordering::SeqCst) >= front {
+                dq.drain_ready(
+                    |i| i.0,
+                    |s| s == 0 || done.0.load(Ordering::SeqCst) >= s,
+                    |item| {
+                        launched.lock().unwrap().push(item.1);
+                        dq.finish_one();
+                    },
+                );
+            }
+            if seq % 113 == 0 {
+                dq.flush_blocking(
+                    |i| i.0,
+                    |s| s == 0 || done.0.load(Ordering::SeqCst) >= s,
+                    |target| {
+                        let mut g = done.1.lock().unwrap();
+                        while done.0.load(Ordering::Acquire) < target {
+                            g = done.2.wait(g).unwrap();
+                        }
+                    },
+                    |item| {
+                        launched.lock().unwrap().push(item.1);
+                        dq.finish_one();
+                    },
+                );
+            }
+        }
+        worker.join().unwrap();
+        assert!(dq.is_empty(), "Dekker handoff must never strand a deferred launch");
+        let got = launched.lock().unwrap();
+        assert_eq!(got.len(), N as usize);
+        assert!(got.iter().copied().eq(1..=N), "FIFO order must be preserved");
     }
 }
