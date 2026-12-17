@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated profile-first diagnostic harness for ButterCreme (Dev + Tester Portable).
     Works in BOTH a development repo (`target\<profile>\`) and a packaged tester zip (`bin\`).
@@ -30,7 +30,7 @@
 param(
     [ValidateSet("auto", "inventory", "tester", "nsys", "etw", "cardtimes", "tracy", "pix", "presentmon", "uprof", "ngfx", "renderdoc", "rgp")]
     [string]$Tool = "inventory",
-    [ValidateSet("maxfps", "ultrahighfps", "1440p", "default")]
+    [ValidateSet("maxfps", "ultrahighfps", "infgpu", "1440p", "default")]
     [string]$Mode = "maxfps",
     [ValidateSet("release", "diag", "tracy", "tracy-fast", "fast-rel", "diag-fast")]
     [string]$Profile = "release",
@@ -600,6 +600,18 @@ if ($Mode -eq "maxfps") {
     $envMap["LARP_UPSCALER"] = "dlss"
     $envMap["LARP_UPSCALER_SCALE"] = "0.333"
     $envMap["LARP_REFLEX"] = "off"
+} elseif ($Mode -eq "infgpu") {
+    # Synthetic Infinite-GPU / RTX 5090 Simulator v2 (NullExec v2, TEST-ONLY):
+    # Runs the EXACT same Series S / 1280x720 / full-RT workload and draw counts as
+    # `maxfps` (NO `LARP_ULTRA_HIGH_FPS_TEST=1` or `LARP_RAY_TRACING=reduced` confounding!)
+    # while short-circuiting all 15 GPU queues via CPU-side fence completion and routing
+    # ReBAR GPU_UPLOAD to system-RAM WB heaps so GPU time drops to 0.00 ms with zero
+    # 210 MHz P8 PCIe Gen 1.1 distortion.
+    $envMap["LARP_INFINITE_GPU_SIM"] = if ($env:LARP_INFINITE_GPU_SIM) { $env:LARP_INFINITE_GPU_SIM } else { "null_exec" }
+    $envMap["LARP_RESOLUTION"] = "1280x720"
+    $envMap["LARP_FRAME_RATE"] = "1000"
+    $envMap["LARP_UPSCALER"] = "off"
+    $envMap["LARP_REFLEX"] = "off"
 } elseif ($Mode -eq "ultrahighfps") {
     # TEST-ONLY CPU-ceiling mode: reduced RT (RTGI + RT reflections + BVH/TLAS/BLAS active) + ultra-low DLSS scale.
     $envMap["LARP_ULTRA_HIGH_FPS_TEST"] = "1"
@@ -668,7 +680,7 @@ foreach ($k in $envMap.Keys) {
 }
 
 $consoleArgs = @()
-if ($Mode -eq "maxfps" -or $Mode -eq "ultrahighfps") { $consoleArgs = @("--console", "series-s") }
+if ($Mode -eq "maxfps" -or $Mode -eq "ultrahighfps" -or $Mode -eq "infgpu") { $consoleArgs = @("--console", "series-s") }
 elseif ($Mode -eq "1440p") { $consoleArgs = @("--console", "series-x") }
 
 $larpArgList = @("run", ('"{0}"' -f $gameExe), "--execute") + $consoleArgs
@@ -870,7 +882,7 @@ try {
                 if ([Console]::KeyAvailable) {
                     $key = [Console]::ReadKey($true)
                     if ($key.Key -eq [ConsoleKey]::Enter) {
-                        Write-Host "[buttercreme-profile] Starting Windows ETW CPU+GPU trace for ${DurationSeconds}s — keep playing!" -ForegroundColor Cyan
+                        Write-Host "[buttercreme-profile] Starting Windows ETW CPU+GPU trace for ${DurationSeconds}s - keep playing!" -ForegroundColor Cyan
                         & $inv.Tools.wpr -start CPU -filemode
                         if ($LASTEXITCODE -eq 0) {
                             $wprActive = $true
@@ -1110,7 +1122,7 @@ public static class LarpWinShowBg {
                 Start-Sleep -Seconds 1
             }
             Write-Host ""
-            Write-Host "[buttercreme-profile] Capture complete — closing ButterCreme cleanly and generating profile_summary.md..." -ForegroundColor Green
+            Write-Host "[buttercreme-profile] Capture complete - closing ButterCreme cleanly and generating profile_summary.md..." -ForegroundColor Green
         }
         try { if (-not $proc.HasExited) { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } } catch {}
         try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
@@ -1131,7 +1143,7 @@ public static class LarpWinShowBg {
             } else {
                 Start-Sleep -Seconds 3
             }
-            Write-Host "[buttercreme-profile] World active — attaching tracy-capture for ${DurationSeconds}s -> $tracyOut"
+            Write-Host "[buttercreme-profile] World active - attaching tracy-capture for ${DurationSeconds}s -> $tracyOut"
             if (-not $tourMode) {
                 Append-Pad ("hold={0} rx=0.65" -f ($DurationSeconds + 4))
             }
