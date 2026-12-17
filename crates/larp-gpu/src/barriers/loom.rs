@@ -17,7 +17,7 @@
 //!      checks full `deep::subsumes` before eliding an owed graphics wait.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use super::{
     ACCESS_COMMON, ACCESS_CONSTANT_BUFFER, ACCESS_COPY_SOURCE, ACCESS_NO_ACCESS,
@@ -157,8 +157,47 @@ pub(crate) struct ListState {
     has_pending: AtomicBool,
     /// A graphics-side visibility wait is owed before the next non-dispatch command.
     has_deferred_gfx: AtomicBool,
+    /// Mirrors `!pending.res_chains.is_empty()`; written strictly under `pending`
+    /// with `Release` and read lock-free with `Acquire` so `work`/`layer` skip
+    /// `FastMutex` `CMPXCHG`+`XCHG` when no per-resource chains exist (`V4-A4`).
+    has_res_chains: AtomicBool,
     /// `LARP_RT_PARALLEL_BUILDS`: held post-build RT barrier on this list.
     pub(super) rt: super::rtpar::RtState,
+}
+
+impl ListState {
+    #[inline]
+    fn sync_res_chains_flag(&self, p: &Pending) {
+        let non_empty = !p.res_chains.is_empty();
+        if self.has_res_chains.load(Relaxed) != non_empty {
+            self.has_res_chains.store(non_empty, Release);
+        }
+    }
+
+    #[inline]
+    fn clear_res_chains_locked(&self, p: &mut Pending) {
+        if !p.res_chains.is_empty() {
+            p.clear_res_chains();
+        }
+        if self.has_res_chains.load(Relaxed) {
+            self.has_res_chains.store(false, Release);
+        }
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn clear_res_chains(&self) {
+        if self.has_res_chains.load(Acquire) {
+            self.clear_res_chains_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_res_chains_slow(&self) {
+        let mut p = self.pending.lock();
+        self.clear_res_chains_locked(&mut p);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,13 +511,13 @@ pub(super) fn hold_copy_after(list: &HostList, g: Global) -> bool {
     }
     p.push(&[g], &[], &[]);
     p.copy_after = true;
-    s.has_pending.store(true, Relaxed);
+    s.has_pending.store(true, Release);
     true
 }
 
 /// `LARP_COPY_BATCH_BARRIERS`: consumes a held copy-after wait when immediately followed by copy-before.
 pub(super) fn copy_before(list: &HostList) -> bool {
-    if !on() || !list.loom.has_pending.load(Relaxed) {
+    if !on() || !list.loom.has_pending.load(Acquire) {
         return false;
     }
     let s = &list.loom;
@@ -487,7 +526,7 @@ pub(super) fn copy_before(list: &HostList) -> bool {
         return false;
     }
     p.clear_pending();
-    s.has_pending.store(false, Relaxed);
+    s.has_pending.store(false, Release);
     true
 }
 
@@ -501,9 +540,16 @@ pub(crate) fn opened(list: &HostList) {
     s.chain.store(0, Relaxed);
     s.chain_access.store(0, Relaxed);
     s.chain_any.store(false, Relaxed);
-    let had = s.has_pending.swap(false, Relaxed) | s.has_deferred_gfx.swap(false, Relaxed);
     let mut p = s.pending.lock();
-    if had || p.has_splits() || !p.res_chains.is_empty() {
+    let had = s.has_pending.load(Relaxed)
+        || s.has_deferred_gfx.load(Relaxed)
+        || s.has_res_chains.load(Relaxed);
+    if had {
+        s.has_pending.store(false, Release);
+        s.has_deferred_gfx.store(false, Release);
+        s.has_res_chains.store(false, Release);
+    }
+    if had || p.has_splits() || !p.res_chains.is_empty() || !p.is_empty() || p.owed.is_some() {
         p.clear_pending();
         p.clear_splits();
         p.clear_res_chains();
@@ -512,52 +558,59 @@ pub(crate) fn opened(list: &HostList) {
 }
 
 /// Non-dispatch work or list close: ends compute chain, settles held RT barrier,
-/// and flushes buffered barriers + any owed graphics wait.
+/// clears per-resource compute chains, and flushes buffered barriers + any owed
+/// graphics wait. Lock-free when idle (`V4-A4`).
 #[inline]
 pub(crate) fn work(list: &HostList) {
     if !on() {
         return;
     }
     let s = &list.loom;
-    s.chain.store(0, Relaxed);
-    {
-        let mut p = s.pending.lock();
-        if !p.res_chains.is_empty() {
-            p.clear_res_chains();
-        }
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
     }
-    flush(list);
+    super::rtpar::settle(list);
+    if s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
+        flush_slow(list, true);
+    } else if s.has_res_chains.load(Acquire) {
+        s.clear_res_chains_slow();
+    }
 }
 
-/// Layer RT work entering via `list::with_recording`: ends compute chain and
-/// flushes buffered title barriers / owed graphics waits, but leaves a held
-/// `rtpar` post-build barrier intact if nothing was buffered (so back-to-back
-/// `rt::record_jobs` calls can overlap).
+/// Layer RT work entering via `list::with_recording`: ends compute chain, clears
+/// per-resource compute chains, and flushes buffered title barriers / owed graphics
+/// waits, while leaving a held `rtpar` post-build barrier intact if nothing was
+/// buffered (so back-to-back `rt::record_jobs` calls can overlap).
 #[inline]
 pub(crate) fn layer(list: &HostList) {
     if !on() {
         return;
     }
     let s = &list.loom;
-    s.chain.store(0, Relaxed);
-    if s.has_pending.load(Relaxed) || s.has_deferred_gfx.load(Relaxed) {
+    if s.chain.load(Relaxed) != 0 {
+        s.chain.store(0, Relaxed);
+    }
+    if s.has_pending.load(Acquire) || s.has_deferred_gfx.load(Acquire) {
         super::rtpar::settle(list);
-        flush_slow(list);
+        flush_slow(list, true);
+    } else if s.has_res_chains.load(Acquire) {
+        s.clear_res_chains_slow();
     }
 }
 
 /// Flushes held RT barrier, buffered barriers, and any owed graphics wait.
 #[inline]
+#[allow(dead_code)]
 pub(crate) fn flush(list: &HostList) {
     if !on() {
         return;
     }
     super::rtpar::settle(list);
     let s = &list.loom;
-    if !s.has_pending.load(Relaxed) && !s.has_deferred_gfx.load(Relaxed) {
+    if !s.has_pending.load(Acquire) && !s.has_deferred_gfx.load(Acquire) {
         return;
     }
-    flush_slow(list);
+    flush_slow(list, false);
 }
 
 /// Compute dispatch about to be recorded: settles any held RT barrier and flushes
@@ -568,18 +621,21 @@ pub(crate) fn dispatch(list: &HostList) {
         return;
     }
     super::rtpar::settle(list);
-    if !list.loom.has_pending.load(Relaxed) {
+    if !list.loom.has_pending.load(Acquire) {
         return;
     }
     flush_dispatch_slow(list);
 }
 
 #[cold]
-fn flush_slow(list: &HostList) {
+fn flush_slow(list: &HostList, clear_res_chains: bool) {
     let s = &list.loom;
     let mut p = s.pending.lock();
-    s.has_pending.store(false, Relaxed);
-    s.has_deferred_gfx.store(false, Relaxed);
+    if clear_res_chains {
+        s.clear_res_chains_locked(&mut p);
+    }
+    s.has_pending.store(false, Release);
+    s.has_deferred_gfx.store(false, Release);
     if p.has_splits() {
         p.record_splits(list);
     }
@@ -598,7 +654,7 @@ fn flush_slow(list: &HostList) {
 fn flush_dispatch_slow(list: &HostList) {
     let s = &list.loom;
     let mut p = s.pending.lock();
-    s.has_pending.store(false, Relaxed);
+    s.has_pending.store(false, Release);
     let is_compute_list = list.alloc_kind() == crate::allocators::COMPUTE;
     if !p.is_empty() {
         let pb = &mut *p;
@@ -616,7 +672,7 @@ fn flush_dispatch_slow(list: &HostList) {
                         Some(existing) => existing.join(owed),
                         none => *none = Some(owed),
                     }
-                    s.has_deferred_gfx.store(true, Relaxed);
+                    s.has_deferred_gfx.store(true, Release);
                 }
             }
         }
@@ -633,7 +689,7 @@ fn flush_dispatch_slow(list: &HostList) {
             );
             if split_n > 0 {
                 count(C_SYNC_SPLIT, u64::from(split_n));
-                s.has_deferred_gfx.store(true, Relaxed);
+                s.has_deferred_gfx.store(true, Release);
             }
         }
     }
@@ -718,7 +774,7 @@ pub(crate) fn title(
     if p.split_conflicts(buffers, textures) {
         p.record_splits(list);
         if p.owed.is_none() {
-            s.has_deferred_gfx.store(false, Relaxed);
+            s.has_deferred_gfx.store(false, Release);
         }
     }
     // `V3-4.4`: per-resource scoped compute chain revival (`read.buffers` & `read.textures`).
@@ -787,12 +843,13 @@ pub(crate) fn title(
             count(C_CHAIN_CALLS, 1);
             count(C_CHAIN_ENTRIES, u64::from(rn));
         }
+        s.sync_res_chains_flag(&p);
     }
     if p.copy_after || p.conflicts(buffers, textures) {
         p.record(list);
     }
     p.push(kept, buffers, textures);
-    s.has_pending.store(true, Relaxed);
+    s.has_pending.store(true, Release);
     true
 }
 
@@ -1265,5 +1322,91 @@ mod tests {
         assert!(p.get_res_chain(r2).is_none());
         p.remove_res_chain(r1);
         assert!(p.get_res_chain(r1).is_none());
+    }
+
+    #[test]
+    fn has_res_chains_tracks_upsert_remove_and_clear() {
+        let s = ListState::default();
+        let r1 = 0x1000 as *mut std::ffi::c_void;
+        let r2 = 0x2000 as *mut std::ffi::c_void;
+        let c = Chain { level: 1, access: ACCESS_UNORDERED_ACCESS, any: false };
+        assert!(!s.has_res_chains.load(Acquire));
+        s.clear_res_chains();
+        assert!(!s.has_res_chains.load(Acquire));
+
+        {
+            let mut p = s.pending.lock();
+            p.upsert_res_chain(r1, c);
+            p.upsert_res_chain(r2, c);
+            s.sync_res_chains_flag(&p);
+        }
+        assert!(s.has_res_chains.load(Acquire));
+
+        {
+            let mut p = s.pending.lock();
+            p.remove_res_chain(r1);
+            s.sync_res_chains_flag(&p);
+        }
+        assert!(s.has_res_chains.load(Acquire));
+
+        {
+            let mut p = s.pending.lock();
+            p.remove_res_chain(r2);
+            s.sync_res_chains_flag(&p);
+        }
+        assert!(!s.has_res_chains.load(Acquire));
+
+        // `clear_res_chains` (and `clear_res_chains_locked` used by `layer`/`work`/`flush_slow`)
+        // drops entries and resets `has_res_chains` together under `pending`.
+        {
+            let mut p = s.pending.lock();
+            p.upsert_res_chain(r1, c);
+            s.sync_res_chains_flag(&p);
+        }
+        s.clear_res_chains();
+        assert!(!s.has_res_chains.load(Acquire));
+        assert!(s.pending.lock().res_chains.is_empty());
+
+        {
+            let mut p = s.pending.lock();
+            p.upsert_res_chain(r2, c);
+            s.sync_res_chains_flag(&p);
+            s.clear_res_chains_locked(&mut p);
+            assert!(p.res_chains.is_empty());
+        }
+        assert!(!s.has_res_chains.load(Acquire));
+    }
+
+    #[test]
+    fn concurrent_res_chain_writers_and_clearers_preserve_flag_invariant() {
+        let state = &ListState::default();
+        let c = Chain { level: 2, access: ACCESS_UNORDERED_ACCESS, any: false };
+        const ITERS: usize = 2_000;
+        std::thread::scope(|scope| {
+            for t in 0..2usize {
+                scope.spawn(move || {
+                    for i in 0..ITERS {
+                        let r = (0x10000 + t * 0x1000 + (i & 15) * 0x10) as *mut std::ffi::c_void;
+                        let mut p = state.pending.lock();
+                        if i % 3 == 2 {
+                            p.remove_res_chain(r);
+                        } else {
+                            p.upsert_res_chain(r, c);
+                        }
+                        state.sync_res_chains_flag(&p);
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..ITERS {
+                    state.clear_res_chains();
+                    let p = state.pending.lock();
+                    assert_eq!(state.has_res_chains.load(Acquire), !p.res_chains.is_empty());
+                }
+            });
+        });
+        state.clear_res_chains();
+        assert!(!state.has_res_chains.load(Acquire));
+        assert!(state.pending.lock().res_chains.is_empty());
     }
 }
