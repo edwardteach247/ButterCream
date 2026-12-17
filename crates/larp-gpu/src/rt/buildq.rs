@@ -375,10 +375,8 @@ pub(crate) struct Pending {
     /// Highest `larp-rt-record` sequence number enqueued onto this `Pending` (`0` = none).
     /// `launch()` waits until `RT_RECORD_DONE >= record_seq` before closing & submitting `list`.
     record_seq: AtomicU64,
-    /// Deferred submission-time callbacks (e.g. `shown_built` `Remake` retirements)
-    /// queued by `larp-rt-record` and executed inside `launch()` right before `queue_execute`.
-    on_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
-    /// Deferred post-launch callbacks (e.g. `rt::cache` `sent = true` publication)
+    /// Deferred post-launch callbacks (e.g. `rt::cache` `sent = true` publication,
+    /// `shown_built` `Remake` `LaunchGate` arming)
     /// executed inside `launch()` ONLY AFTER `queue_execute`, dual-lane BLAS fences, and
     /// `q.signaled` have all published so any cache hit is strictly GPU-ordered behind `p`.
     after_launch: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
@@ -403,25 +401,8 @@ impl Pending {
         self.record_seq.fetch_max(seq, Ordering::AcqRel);
     }
 
-    pub(super) fn defer_on_launch(&self, f: impl FnOnce() + Send + 'static) {
-        self.on_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    }
-
     pub(super) fn defer_after_launch(&self, f: impl FnOnce() + Send + 'static) {
         self.after_launch.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(f));
-    }
-
-    fn run_on_launch(&self) {
-        let callbacks = {
-            let mut guard = self.on_launch.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_empty() {
-                return;
-            }
-            std::mem::take(&mut *guard)
-        };
-        for cb in callbacks {
-            cb();
-        }
     }
 
     fn run_after_launch(&self) {
@@ -632,7 +613,6 @@ pub(super) fn pending_at(after: &HostList) -> Option<Arc<Pending>> {
         list: Mutex::new(Some(list)),
         launched: AtomicBool::new(false),
         record_seq: AtomicU64::new(0),
-        on_launch: Mutex::new(Vec::new()),
         after_launch: Mutex::new(Vec::new()),
         fence: Arc::new(AtomicU64::new(0)),
         ready_fence: Arc::new(AtomicU64::new(READY_PENDING)),
@@ -796,7 +776,6 @@ fn launch(
         return;
     };
     list.close();
-    p.run_on_launch();
     // SAFETY: plain query on our closed list.
     if unsafe { list.list.GetType() } != D3D12_COMMAND_LIST_TYPE_COMPUTE {
         guard(WRONG_QUEUE);

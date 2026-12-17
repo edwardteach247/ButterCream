@@ -2039,6 +2039,9 @@ fn spawn_workers() {
 }
 
 fn worker_loop(w: usize) {
+    // Register with `recordside` (`larp-p78-*` -> `Class::Recorder`) so lockstep
+    // slice workers share CCD0 / reserved P-cores with Worker 0 before raising priority.
+    larp_hle::modules::placement::frame_thread();
     // Match `subrender_lpt` recording worker priority so `W0` (`ABOVE_NORMAL`) never
     // suffers OS priority inversion on spinlocks or slice joins during saturated city frames.
     unsafe {

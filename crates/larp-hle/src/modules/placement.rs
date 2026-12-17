@@ -777,7 +777,7 @@ pub fn title_thread() {
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
-fn frame_thread() {
+pub fn frame_thread() {
     let me = current_thread();
     let class = recordside::frame_thread_class();
     recordside::register(me, class);
