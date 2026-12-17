@@ -549,6 +549,10 @@ try {
             Write-Host "[2/6] Running Tier 2 build: Fat-LTO release (no PGO; no diag build for GitHub release)..." -ForegroundColor Cyan
             $sep = [char]0x1f
             $prevRustflags = [Environment]::GetEnvironmentVariable("CARGO_ENCODED_RUSTFLAGS", "Process")
+            $baseFlags = @(
+                "-C", "target-cpu=x86-64-v3",
+                "-C", "target-feature=+crt-static"
+            )
             $remapFlags = @(
                 "--remap-path-prefix=$($env:USERPROFILE)=~",
                 "--remap-path-prefix=$repoRoot=/src"
@@ -556,7 +560,7 @@ try {
             $combinedFlags = if ($prevRustflags) {
                 @($prevRustflags) + $remapFlags
             } else {
-                $remapFlags
+                $baseFlags + $remapFlags
             }
             [Environment]::SetEnvironmentVariable("CARGO_ENCODED_RUSTFLAGS", ($combinedFlags -join $sep), "Process")
             try {
