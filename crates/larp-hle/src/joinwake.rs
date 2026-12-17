@@ -7,7 +7,10 @@
 //! instead of leaving that work to the workers the title happened to signal.
 //!
 //! Ported from Gimzzy larp v4.0.4 (`joinwake.rs`) with ButterCreme hardening:
-//! - Uses ButterCreme's 256-bit YMM-safe `larp_loader::callhook::hook_entry`.
+//! - Uses a direct `larp_loader::detour` Win64 wrapper with a 2-instruction
+//!   naked trampoline on `TaskGraph_WaitAndReset` (`0x145098940`) so `CALL`/`RET`
+//!   stay balanced (zero RSB poisoning) while preserving exact caller return
+//!   address identity (`MAIN_JOIN_RET`) and nested `LARP_JOIN_WAKE_PENDING` depth.
 //! - Hooks ONLY `TaskGraph_WaitAndReset` function entry (`0x145098940`), never
 //!   the mid-function `WAIT_END` (`0x145098990`) whose 16-byte-aligned stack
 //!   caused 8-byte misalignment GPFs (`0xC0000005`) under `callhook::hook_entry`
@@ -15,8 +18,11 @@
 //! - Verifies the executable BLAKE3 hash and all 7 code sites byte-for-byte
 //!   before patching a single byte, and guards all pointer derefs inside `hookguard`.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::cell::Cell;
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::time::Duration;
 
 use larp_loader::callhook::{self, Regs};
@@ -146,12 +152,16 @@ static POOLS_OK: AtomicBool = AtomicBool::new(false);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static DESC_ACTIVE: AtomicBool = AtomicBool::new(false);
-static AFTER_WAIT: AtomicUsize = AtomicUsize::new(0);
+/// Trampoline to the original `TaskGraph_WaitAndReset` (`0x145098940`) placed via
+/// `larp_loader::detour` (balanced `CALL`/`RET`, zero RSB poisoning).
+static WAIT_RESET_ORIG: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
-    /// Return-address stack for `TaskGraph_WaitAndReset` when `LARP_JOIN_WAKE_PENDING=1`
-    /// intercepts function return via `after_stub_int` (never touches mid-function `WAIT_END`!).
-    static JOIN_RET_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// Active nested `TaskGraph_WaitAndReset` join depth on this thread when
+    /// `LARP_JOIN_WAKE_PENDING=1`; closes the join when the outermost call returns.
+    static JOIN_OPEN_DEPTH: Cell<u32> = const { Cell::new(0) };
+    #[cfg(test)]
+    static TEST_LAST_RET: Cell<u64> = const { Cell::new(0) };
 }
 static SEEN_MADE: [AtomicBool; 4] = [
     AtomicBool::new(false),
@@ -426,22 +436,30 @@ unsafe fn install_desc_wait(base: usize, hook: WaitThunk) {
     tracing::info!("join wake (LARP_JOINWAKE_5DF640=1): active on descriptor wait 0x1405df640 (main thread only)");
 }
 
-/// Safe function-return exit hook for `TaskGraph_WaitAndReset` (replaces
-/// `(*regs).ret` only when `LARP_JOIN_WAKE_PENDING=1`; never touches mid-function `WAIT_END`).
-unsafe extern "C" fn wait_exited(_rax: u64, slot: *mut u64) {
-    let saved = JOIN_RET_STACK.with(|s| {
-        let mut s = s.borrow_mut();
-        let ret = s.pop();
-        if s.is_empty() {
-            crate::joinpending::join_closed();
-        }
-        ret
-    });
-    let Some(ret) = saved else {
-        std::process::abort();
-    };
-    // SAFETY: `after_stub_int`'s return-address slot.
-    unsafe { *slot = ret };
+/// Records entry into a tracked `LARP_JOIN_WAKE_PENDING` join on this thread.
+fn enter_pending_join() -> bool {
+    JOIN_OPEN_DEPTH
+        .try_with(|d| {
+            d.set(d.get().saturating_add(1));
+            true
+        })
+        .unwrap_or(false)
+}
+
+/// Records exit from a tracked `LARP_JOIN_WAKE_PENDING` join on this thread,
+/// returning `true` when the outermost nested join finished.
+fn leave_pending_join() -> bool {
+    JOIN_OPEN_DEPTH
+        .try_with(|d| {
+            let cur = d.get();
+            if cur == 0 {
+                return false;
+            }
+            let next = cur - 1;
+            d.set(next);
+            next == 0
+        })
+        .unwrap_or(false)
 }
 
 fn compute_pool_plan(m: Mode, track: bool) -> [(usize, u32); 5] {
@@ -626,25 +644,16 @@ unsafe extern "C" fn on_create_pool(regs: *mut Regs) {
 
 // ---- hooks ----
 
-unsafe extern "C" fn wait_entered(regs: *mut Regs) {
-    // SAFETY: `callhook`'s saved registers.
-    let (graph, ret) = unsafe { ((*regs).rcx, (*regs).ret) };
-    // Reject null, kernel/non-canonical, or unaligned graph pointers before any dereference.
-    if !(0x1_0000..0x0000_8000_0000_0000).contains(&graph) || (graph & 7) != 0 {
-        return;
-    }
-    // SAFETY: a plain Win32 query.
-    let tid = unsafe { GetCurrentThreadId() };
-    let main = MAIN_TID.load(Relaxed);
+fn wait_pre(graph: u64, ret: u64, tid: u32, main: u32) -> (bool, bool, [(usize, u32); 5]) {
     if main == 0 {
-        let ret_off = ret.wrapping_sub(BASE.load(Relaxed) as u64);
+        let ret_off = ret.wrapping_sub(BASE.load(Acquire) as u64);
         if ret_off == MAIN_JOIN_RET {
             if MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed).is_ok() {
                 identify_main();
             }
         } else {
             crate::hookguard::guard("join wake (LARP_JOIN_WAKE) before main", || {
-                // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
+                // SAFETY: `graph` validated by caller; title is about to read graph+0x48 and +0xb0.
                 let (count, nodes) = unsafe {
                     (
                         ((graph + 0x48) as *const u32).read_volatile(),
@@ -655,10 +664,8 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
                     C.before_main.fetch_add(1, Relaxed);
                 }
             });
-            return;
+            return (false, false, [(0usize, 0u32); 5]);
         }
-    } else if main != tid {
-        return;
     }
 
     let track = TRACK_STATS.load(Relaxed);
@@ -667,7 +674,7 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     // Guard our Rust inspection (including graph+0x48/+0xb0 reads); invoke the title's wake loop outside catch_unwind.
     let (active_join, plan): (bool, [(usize, u32); 5]) =
         crate::hookguard::guard("join wake (LARP_JOIN_WAKE) at a join", || {
-            // SAFETY: `graph` validated above; title is about to read graph+0x48 and +0xb0.
+            // SAFETY: `graph` validated by caller; title is about to read graph+0x48 and +0xb0.
             let (count, nodes) = unsafe {
                 (
                     ((graph + 0x48) as *const u32).read_volatile(),
@@ -683,21 +690,70 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
             (true, compute_pool_plan(m, track))
         });
 
-    if active_join && crate::joinpending::active() {
-        let after = AFTER_WAIT.load(Relaxed);
-        if after != 0 {
-            JOIN_RET_STACK.with(|s| s.borrow_mut().push(ret));
-            // SAFETY: `callhook::before_thunk_int` stack return slot.
-            unsafe { (*regs).ret = after as u64 };
+    let entered_pending = active_join && crate::joinpending::active() && enter_pending_join();
+    (entered_pending, m.wakes(), plan)
+}
+
+/// Thin naked entry trampoline for `TaskGraph_WaitAndReset` (`0x145098940..0x1450989a1`).
+///
+/// Verified against `game_scarlett_master.exe` 1.0.2.1 (`UNWIND_INFO` `flags = 0`):
+/// 1-arg Win64 ABI `(rcx = TaskGraph *) -> void`; `rdx` is overwritten at
+/// `0x145098953` (`lea rdx, [rip + 0x56]`) and neither `r8`/`r9`/`xmm0..xmm5` nor
+/// stack args are read (and the wait path calls `WaitForSingleObject` at
+/// `0x145098988` before tail-jumping `[rcx] + 0x40`). Captures the caller's exact
+/// return address from `[rsp]` into `rdx` without mutating the stack so `CALL`/`RET`
+/// remain paired (zero RSB poisoning) and `MAIN_JOIN_RET` (`+0x67b779`) stays intact.
+#[unsafe(naked)]
+unsafe extern "win64" fn wait_reset_detour(_graph: u64) -> u64 {
+    core::arch::naked_asm!(
+        "mov rdx, [rsp]",
+        "jmp {inner}",
+        inner = sym wait_reset_wrapper,
+    )
+}
+
+/// Direct Win64 wrapper for `TaskGraph_WaitAndReset` (`rcx = graph`, `rdx = caller ret`).
+unsafe extern "win64" fn wait_reset_wrapper(graph: u64, ret: u64) -> u64 {
+    #[cfg(test)]
+    let _ = TEST_LAST_RET.try_with(|c| c.set(ret));
+    let orig_addr = WAIT_RESET_ORIG.load(Acquire);
+    if orig_addr == 0 {
+        std::process::abort();
+    }
+    // SAFETY: `WAIT_RESET_ORIG` is published with `Release` by `larp_loader::detour` before patching.
+    let orig: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(orig_addr) };
+
+    // Reject null, kernel/non-canonical, or unaligned graph pointers before any dereference,
+    // and skip worker threads immediately once `MAIN_TID` is known.
+    let mut entered_pending = false;
+    if (0x1_0000..0x0000_8000_0000_0000).contains(&graph) && (graph & 7) == 0 {
+        // SAFETY: a plain Win32 query.
+        let tid = unsafe { GetCurrentThreadId() };
+        let main = MAIN_TID.load(Relaxed);
+        if main == 0 || main == tid {
+            let (pending, wakes, plan) = std::panic::catch_unwind(|| wait_pre(graph, ret, tid, main))
+                .unwrap_or((false, false, [(0usize, 0u32); 5]));
+            entered_pending = pending;
+            if wakes {
+                for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
+                    C.wake_calls.fetch_add(1, Relaxed);
+                    title_wake(pool, ask);
+                }
+            }
         }
     }
 
-    if m.wakes() {
-        for &(pool, ask) in plan.iter().filter(|p| p.0 != 0) {
-            C.wake_calls.fetch_add(1, Relaxed);
-            title_wake(pool, ask);
-        }
+    // SAFETY: verified 1-arg `TaskGraph_WaitAndReset`; invoked outside `catch_unwind`
+    // with balanced `CALL`/`RET` (preserves `rax`).
+    let retval = unsafe { orig(graph) };
+    if entered_pending {
+        let _ = std::panic::catch_unwind(|| {
+            if leave_pending_join() {
+                crate::joinpending::join_closed();
+            }
+        });
     }
+    retval
 }
 
 // ---- install & reporting ----
@@ -747,25 +803,25 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::debug!("join wake: unknown build hash {blake3_hex}; nothing placed");
         return;
     }
-    BASE.store(base, Relaxed);
+    BASE.store(base, Release);
     // SAFETY: mapped image at `base`, no title threads running.
     if !unsafe { verify_all_sites(base) } {
         return;
     }
     let track = stats_requested(m) || want_pending;
-    if want_pending {
-        match callhook::after_stub_int(wait_exited) {
-            Ok(stub) => AFTER_WAIT.store(stub, Relaxed),
-            Err(e) => {
-                tracing::warn!("join wake pending: failed to allocate return stub ({e}); pending disabled");
-            }
-        }
-    }
     // Only hook function entry `TaskGraph_WaitAndReset` (`WAIT_RESET`); never hook
     // mid-function `WAIT_END` (its 16B-aligned stack caused 8B misalignment GPFs, `b856123`).
-    // Uses thin integer-ABI `hook_entry_int` (`rcx = graph` only, zero YMM spills!).
-    // SAFETY: bytes verified above; no title threads running.
-    if let Err(e) = unsafe { callhook::hook_entry_int(base + WAIT_RESET, &WAIT_RESET_PROLOGUE, wait_entered) } {
+    // `WAIT_RESET_PROLOGUE` is `push rsi; sub rsp, 0x20` (5 whole bytes, zero RIP-relative).
+    // SAFETY: bytes verified above; no title threads running; `BASE` is already published.
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + WAIT_RESET,
+            &WAIT_RESET_PROLOGUE,
+            &[],
+            wait_reset_detour as *const () as usize,
+            &WAIT_RESET_ORIG,
+        )
+    } {
         tracing::warn!("join wake: failed to hook TaskGraph_WaitAndReset ({e}); nothing placed");
         return;
     }
@@ -779,7 +835,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     // and `LARP_JOIN_WAKE_PENDING` is off): retail `Job_PoolSignalPending` (`+0x4da4200`)
     // computes `ask = (pending + 15) >> 4`. When `LARP_JOIN_WAKE_PENDING=1`, keep the
     // retail divisor so `joinpending`'s exact `16 * want` scaling matches unmodified bytes.
-    let pending_ready = want_pending && AFTER_WAIT.load(Relaxed) != 0;
+    let pending_ready = want_pending;
     let proactive = m.wakes()
         && !pending_ready
         && !matches!(
@@ -1065,5 +1121,69 @@ mod tests {
         assert_eq!(DESC_WAIT_BODY[at..at + 5], DESC_WAIT_CALL_BYTES);
         let rel = i32::from_le_bytes(DESC_WAIT_CALL_BYTES[1..].try_into().unwrap());
         assert_eq!((DESC_WAIT_CALL as i64 + 5 + i64::from(rel)) as usize, WAIT_THUNK);
+    }
+
+    #[test]
+    fn pending_join_depth_closes_only_on_outermost_exit() {
+        JOIN_OPEN_DEPTH.with(|d| d.set(0));
+        assert!(!leave_pending_join());
+        assert!(enter_pending_join());
+        assert!(enter_pending_join());
+        assert!(!leave_pending_join());
+        assert!(leave_pending_join());
+        assert!(!leave_pending_join());
+    }
+
+    #[test]
+    fn wait_reset_detour_preserves_caller_ret_and_return_value() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // SAFETY: isolated RWX scratch page; never mutates `BASE` or `MAIN_TID` so it
+        // cannot race with `joinpending::tests::with_the_titles_code`.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)
+        } as usize;
+        assert_ne!(page, 0);
+        let caller = page;
+        let target = page + 0x40;
+        let rel = i32::try_from((target as isize) - ((caller + 4 + 5) as isize)).unwrap();
+        let mut caller_bytes = [
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0xE8, 0, 0, 0, 0,       // call target
+            0x48, 0x83, 0xC4, 0x28, // add rsp, 0x28
+            0xC3,                   // ret
+        ];
+        caller_bytes[5..9].copy_from_slice(&rel.to_le_bytes());
+        // `push rsi; sub rsp, 0x20` (WAIT_RESET_PROLOGUE) + `lea rax, [rcx + 0x55]; add rsp, 0x20; pop rsi; ret`
+        let target_bytes: [u8; 14] = [
+            0x56, 0x48, 0x83, 0xEC, 0x20,
+            0x48, 0x8D, 0x41, 0x55,
+            0x48, 0x83, 0xC4, 0x20,
+            0x5E,
+        ];
+        let prev_orig = WAIT_RESET_ORIG.load(Acquire);
+        unsafe {
+            std::ptr::copy_nonoverlapping(caller_bytes.as_ptr(), caller as *mut u8, caller_bytes.len());
+            std::ptr::copy_nonoverlapping(target_bytes.as_ptr(), target as *mut u8, target_bytes.len());
+            (target as *mut u8).add(target_bytes.len()).write(0xC3); // ret
+            larp_loader::detour(
+                target,
+                &WAIT_RESET_PROLOGUE,
+                &[],
+                wait_reset_detour as *const () as usize,
+                &WAIT_RESET_ORIG,
+            )
+            .expect("detour");
+            TEST_LAST_RET.with(|c| c.set(0));
+            let f: unsafe extern "win64" fn(u64) -> u64 = std::mem::transmute(caller);
+            // `0x100` is below `0x1_0000`, so `wait_reset_wrapper` skips guest derefs and `BASE`/`MAIN_TID`.
+            let got = f(0x100);
+            assert_eq!(got, 0x155);
+            assert_eq!(TEST_LAST_RET.with(Cell::get), (caller + 9) as u64);
+            WAIT_RESET_ORIG.store(prev_orig, Release);
+            let _ = VirtualFree(page as _, 0, MEM_RELEASE);
+        }
     }
 }
