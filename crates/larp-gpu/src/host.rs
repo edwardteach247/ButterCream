@@ -4953,7 +4953,7 @@ fn create() -> windows::core::Result<Host> {
         // Shader Model 6.10 triangle position fetch probe (preview or GA).
         crate::posfetch::after_device(&device);
         // DXR 1.2 Hardware Opacity Micromap (OMM) capability probe (`W8C-1`).
-        crate::rt::omm::note_device(&device, None);
+        crate::rt::omm::note_device(&device, Some(crate::hostcaps::of(&device).rt_tier));
         // Before Streamline, built-in passes, or title pipelines create static samplers.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
