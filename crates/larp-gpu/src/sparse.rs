@@ -361,6 +361,34 @@ fn geometry_whole(vram: u64, physical_ram: u64, is_uma: bool, uma_auto: bool) ->
     ov.unwrap_or_else(|| geometry_whole_fits(vram, physical_ram, is_uma, uma_auto))
 }
 
+/// Matches `crate::rt::enhanced_barriers` (`LARP_RT_ENHANCED_BARRIERS`, on by default).
+#[inline]
+fn parse_rt_enhanced_barriers(val: Option<&str>) -> bool {
+    !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn rt_enhanced_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_rt_enhanced_barriers(std::env::var("LARP_RT_ENHANCED_BARRIERS").ok().as_deref()))
+}
+
+/// Returns `(use_enhanced_create, resource_flags)` for a reserved buffer (`V4-A14b`).
+/// Under enhanced barriers, RTAS reserved buffers created via `ID3D12Device10::CreateReservedResource2`
+/// (`D3D12_BARRIER_LAYOUT_UNDEFINED`) carry `D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE |
+/// D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS` so enhanced RTAS barriers satisfy D3D12 debug layer
+/// validation (`id=1332`).
+#[inline]
+fn rtas_reserved_flags(state: D3D12_RESOURCE_STATES, enhanced: bool) -> (bool, D3D12_RESOURCE_FLAGS) {
+    if enhanced && state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE {
+        (
+            true,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+        )
+    } else {
+        (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -392,26 +420,61 @@ impl Sparse {
         if width / chunk > u64::from(u32::MAX) {
             return None;
         }
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: width,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
-        let Some(resource) = r.as_ref().ok().and(made) else {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(error = ?r.err(), size, "a reserved buffer could not be made: made whole instead (said once)");
-            });
-            return None;
+        let (use_enhanced_rtas, rtas_flags) = rtas_reserved_flags(state, rt_enhanced_barriers());
+        let mut enhanced_made: Option<ID3D12Resource> = None;
+        if use_enhanced_rtas
+            && let Some(device10) = host.device10()
+        {
+            let enhanced_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: rtas_flags,
+                ..Default::default()
+            };
+            let mut candidate: Option<ID3D12Resource> = None;
+            // SAFETY: plain enhanced-barrier RTAS reserved buffer creation; fails closed to legacy below.
+            let r = unsafe {
+                device10.CreateReservedResource2(
+                    &enhanced_desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut candidate,
+                )
+            };
+            enhanced_made = r.ok().and(candidate);
+        }
+        let resource = if let Some(resource) = enhanced_made {
+            resource
+        } else {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: width,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a buffer.
+            let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
+            let Some(resource) = r.as_ref().ok().and(made) else {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = ?r.err(), size, "a reserved buffer could not be made: made whole instead (said once)");
+                });
+                return None;
+            };
+            resource
         };
         if class == Class::Geometry
             && vram >= GEOMETRY_WHOLE_VRAM
@@ -1183,5 +1246,35 @@ mod tests {
             .collect();
         assert_eq!(move_from(&near, false), None);
         assert_eq!(move_from(&near, true).map(|from| from.len()), Some(8));
+    }
+
+    #[test]
+    fn rtas_reserved_flags_and_env_parsing() {
+        assert_eq!(
+            rtas_reserved_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, true),
+            (
+                true,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+        );
+        assert_eq!(
+            rtas_reserved_flags(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, false),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            rtas_reserved_flags(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert_eq!(
+            rtas_reserved_flags(D3D12_RESOURCE_STATE_COMMON, true),
+            (false, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        );
+        assert!(parse_rt_enhanced_barriers(None));
+        assert!(parse_rt_enhanced_barriers(Some("1")));
+        assert!(parse_rt_enhanced_barriers(Some("on")));
+        assert!(!parse_rt_enhanced_barriers(Some("0")));
+        assert!(!parse_rt_enhanced_barriers(Some(" false ")));
+        assert!(!parse_rt_enhanced_barriers(Some("OFF")));
+        assert!(!parse_rt_enhanced_barriers(Some("no")));
     }
 }
