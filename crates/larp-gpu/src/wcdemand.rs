@@ -76,6 +76,12 @@ pub fn committed_bytes() -> usize {
     COUNTS[0].load(Relaxed) as usize
 }
 
+/// Lock-free snapshot of `(committed_live_bytes, kept_freed_bytes)` for `crate::memman`.
+#[inline]
+pub(crate) fn live_bytes() -> (u64, u64) {
+    (COUNTS[0].load(Relaxed), KEPT_BYTES.load(Relaxed))
+}
+
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
 /// committed. Call before the title runs.
@@ -506,7 +512,8 @@ fn keep_budget() -> usize {
 
 struct Kept {
     bits: Vec<u64>,
-    ranges: BTreeMap<usize, (usize, u64)>,
+    /// `start -> (end, monotonic_seq_age, kept_at_secs)`.
+    ranges: BTreeMap<usize, (usize, u64, u32)>,
     ages: BTreeSet<(u64, usize)>,
     bytes: usize,
     next: u64,
@@ -519,6 +526,9 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept {
     bytes: 0,
     next: 0,
 });
+
+/// Lock-free mirror of `KEPT.bytes` updated after each global `KEPT` mutation.
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn kept() -> std::sync::MutexGuard<'static, Kept> {
     KEPT.lock().unwrap_or_else(|e| e.into_inner())
@@ -555,45 +565,77 @@ impl Kept {
         pages.len() == (to - from) / PAGE && pages.into_iter().all(|i| (self.bits[i / 64] >> (i % 64)) & 1 != 0)
     }
 
-    fn insert(&mut self, start: usize, end: usize, age: u64) {
-        self.ranges.insert(start, (end, age));
+    fn insert(&mut self, start: usize, end: usize, age: u64, kept_s: u32) {
+        self.ranges.insert(start, (end, age, kept_s));
         self.ages.insert((age, start));
         self.bytes += end - start;
     }
 
     fn take(&mut self, from: usize, to: usize) {
-        let mut hit: Vec<(usize, usize, u64)> = Vec::new();
-        if let Some((&s, &(e, age))) = self.ranges.range(..from).next_back()
+        let mut hit: Vec<(usize, usize, u64, u32)> = Vec::new();
+        if let Some((&s, &(e, age, kept_s))) = self.ranges.range(..from).next_back()
             && e > from
         {
-            hit.push((s, e, age));
+            hit.push((s, e, age, kept_s));
         }
-        hit.extend(self.ranges.range(from..to).map(|(&s, &(e, age))| (s, e, age)));
-        for (s, e, age) in hit {
+        hit.extend(self.ranges.range(from..to).map(|(&s, &(e, age, kept_s))| (s, e, age, kept_s)));
+        for (s, e, age, kept_s) in hit {
             self.ranges.remove(&s);
             self.ages.remove(&(age, s));
             self.bytes -= e - s;
             if s < from {
-                self.insert(s, from, age);
+                self.insert(s, from, age, kept_s);
             }
             if e > to {
-                self.insert(to, e, age);
+                self.insert(to, e, age, kept_s);
             }
         }
     }
 
-    fn keep(&mut self, from: usize, to: usize) {
+    fn keep_at(&mut self, from: usize, to: usize, now_s: u32) {
         self.take(from, to);
         let age = self.next;
         self.next += 1;
-        self.insert(from, to, age);
+        self.insert(from, to, age, now_s);
+    }
+
+    fn keep(&mut self, from: usize, to: usize) {
+        self.keep_at(from, to, crate::memman::now_s());
     }
 
     fn oldest(&mut self) -> Option<(usize, usize)> {
         let &(age, start) = self.ages.iter().next()?;
         self.ages.remove(&(age, start));
-        let (end, _) = self.ranges.remove(&start)?;
+        let (end, _, _) = self.ranges.remove(&start)?;
         self.bytes -= end - start;
+        Some((start, end))
+    }
+
+    /// Pops the oldest kept range (or its page-aligned prefix) only when `self.bytes > target_budget`
+    /// and the range has been idle for at least `min_age_s` seconds, splitting a large slab so
+    /// retained bytes never dip below `target_budget`.
+    fn oldest_if_aged(&mut self, target_budget: usize, min_age_s: u32, now_s: u32) -> Option<(usize, usize)> {
+        if self.bytes <= target_budget {
+            return None;
+        }
+        let &(age, start) = self.ages.iter().next()?;
+        let &(end, _, kept_s) = self.ranges.get(&start)?;
+        if now_s.saturating_sub(kept_s) < min_age_s {
+            return None;
+        }
+        self.ages.remove(&(age, start));
+        self.ranges.remove(&start);
+        self.bytes -= end - start;
+        if self.bytes < target_budget {
+            let keep_back = (target_budget - self.bytes).next_multiple_of(PAGE);
+            if end - start > keep_back {
+                let evict_end = end - keep_back;
+                self.insert(evict_end, end, age, kept_s);
+                return Some((start, evict_end));
+            }
+            self.insert(start, end, age, kept_s);
+            return None;
+        }
         Some((start, end))
     }
 }
@@ -601,6 +643,7 @@ impl Kept {
 fn kept_take(from: usize, to: usize) -> bool {
     let mut k = kept();
     k.take(from, to);
+    KEPT_BYTES.store(k.bytes as u64, Relaxed);
     k.all(from, to)
 }
 
@@ -610,6 +653,7 @@ fn keep_range(live: &BTreeMap<usize, LiveEntry>, from: usize, to: usize) {
     k.keep(from, to);
     while k.bytes > budget {
         let Some((s, e)) = k.oldest() else { break };
+        KEPT_BYTES.store(k.bytes as u64, Relaxed);
         if live.range(..e).next_back().is_some_and(|(&a, e)| (a + e.len).next_multiple_of(PAGE) > s) {
             tracing::error!(
                 start = format_args!("{s:#x}"),
@@ -625,6 +669,7 @@ fn keep_range(live: &BTreeMap<usize, LiveEntry>, from: usize, to: usize) {
         COUNTS[DECOMMITS].fetch_add(1, Relaxed);
         k.mark(s, e, false);
     }
+    KEPT_BYTES.store(k.bytes as u64, Relaxed);
 }
 
 /// Decommits oldest kept write-combined pages down to `target_budget` bytes
@@ -644,11 +689,56 @@ pub(crate) fn ram_trim_keep(target_budget: usize, max_bytes: u64, budget: std::t
             break;
         }
         let Some((s, e)) = k.oldest() else { break };
+        KEPT_BYTES.store(k.bytes as u64, Relaxed);
         if live.range(..e).next_back().is_some_and(|(&a, e)| (a + e.len).next_multiple_of(PAGE) > s) {
             tracing::error!(
                 start = format_args!("{s:#x}"),
                 end = format_args!("{e:#x}"),
                 "write-combined keep (LARP_WC_KEEP=1): kept range overlapped live allocation during ram_trim_keep; left committed"
+            );
+            continue;
+        }
+        let started = std::time::Instant::now();
+        // SAFETY: whole pages of the heap's reservation outside all live allocations (checked under `live` lock).
+        unsafe { VirtualFree(s as *mut _, e - s, MEM_DECOMMIT) };
+        COUNTS[DECOMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        COUNTS[DECOMMITS].fetch_add(1, Relaxed);
+        k.mark(s, e, false);
+        released += (e - s) as u64;
+    }
+    released
+}
+
+/// Like [`ram_trim_keep`], but only decommits kept ranges idle for at least
+/// `min_age_s` seconds and splits oversized slabs so the `target_budget` warm
+/// headroom floor is strictly preserved (`crate::memman` soft-LRU budgeter).
+pub(crate) fn ram_trim_keep_aged(
+    target_budget: usize,
+    min_age_s: u32,
+    max_bytes: u64,
+    budget: std::time::Duration,
+) -> u64 {
+    if !keep_on() || RANGE[0].load(Relaxed) == 0 || max_bytes == 0 {
+        return 0;
+    }
+    if KEPT_BYTES.load(Relaxed) as usize <= target_budget {
+        return 0;
+    }
+    let now_s = crate::memman::now_s();
+    let t0 = std::time::Instant::now();
+    let mut released = 0u64;
+    while released < max_bytes && t0.elapsed() < budget {
+        let live = live();
+        let mut k = kept();
+        let Some((s, e)) = k.oldest_if_aged(target_budget, min_age_s, now_s) else {
+            break;
+        };
+        KEPT_BYTES.store(k.bytes as u64, Relaxed);
+        if live.range(..e).next_back().is_some_and(|(&a, e)| (a + e.len).next_multiple_of(PAGE) > s) {
+            tracing::error!(
+                start = format_args!("{s:#x}"),
+                end = format_args!("{e:#x}"),
+                "write-combined keep (LARP_WC_KEEP=1): kept range overlapped live allocation during ram_trim_keep_aged; left committed"
             );
             continue;
         }
@@ -681,6 +771,26 @@ mod tests {
         assert_eq!(k.oldest(), Some((0x8000, 0xa000)));
         assert_eq!(k.oldest(), None);
         assert_eq!(k.bytes, 0);
+    }
+
+    #[test]
+    fn kept_oldest_if_aged_respects_idle_age_and_warm_floor_split() {
+        let mut k = Kept { bits: Vec::new(), ranges: BTreeMap::new(), ages: BTreeSet::new(), bytes: 0, next: 0 };
+        k.keep_at(0x10_0000, 0x10_8000, 10); // 32 KiB, kept at t=10s
+        k.keep_at(0x20_0000, 0x20_4000, 22); // 16 KiB, kept at t=22s (total 48 KiB)
+        // Too young at t=19s (age 9 < 10).
+        assert_eq!(k.oldest_if_aged(0x4000, 10, 19), None);
+        assert_eq!(k.bytes, 0xC000);
+        // At t=25s with floor 32 KiB (0x8000), splits the 32 KiB slab to evict only 16 KiB prefix.
+        assert_eq!(k.oldest_if_aged(0x8000, 10, 25), Some((0x10_0000, 0x10_4000)));
+        assert_eq!(k.bytes, 0x8000);
+        assert_eq!(k.oldest_if_aged(0x8000, 10, 25), None);
+        // Lower floor to 8 KiB at t=25s: remaining 16 KiB at t=10s is aged, 16 KiB at t=22s is still fresh!
+        assert_eq!(k.oldest_if_aged(0x2000, 10, 25), Some((0x10_4000, 0x10_8000)));
+        assert_eq!(k.oldest_if_aged(0x2000, 10, 25), None);
+        // At t=32s, the second entry ages out and splits down to the 8 KiB floor.
+        assert_eq!(k.oldest_if_aged(0x2000, 10, 32), Some((0x20_0000, 0x20_2000)));
+        assert_eq!(k.bytes, 0x2000);
     }
 
     #[test]
