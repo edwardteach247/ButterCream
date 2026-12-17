@@ -49,6 +49,12 @@ const MIN_PRESSURE_GAIN_BYTES: u64 = 8 << 20;
 const MAX_PRESSURE_BACKOFF_SECS: u64 = 600;
 /// Idle poll period once initial warmup views are handled (seconds).
 const IDLE_POLL_SECS: u64 = 300;
+/// Gentle inter-chunk pause (`PIECE` = 4 MiB) during post-warmup early trim so
+/// multi-GiB `VirtualUnlock` loops release `WorkingSetMutex` between chunks
+/// instead of running back-to-back (`Duration::ZERO`) during world entry.
+const EARLY_TRIM_PAUSE: Duration = Duration::from_millis(1);
+/// Inter-chunk pause during periodic / low-RAM background trims.
+const TRIM_PAUSE: Duration = Duration::from_millis(2);
 /// Reuse a recent VAS scan result across `drivercache::run()` and `LARP_MEM`
 /// (`trim_now`) so low-RAM pressure ticks never re-walk the 128 TB VAS every
 /// 10s burning `ntoskrnl!MiGetPageProtection`.
@@ -77,6 +83,36 @@ fn should_keep_warm(available: u64) -> bool {
     static ENV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| std::env::var("LARP_DRIVER_CACHE_KEEP_WARM").ok());
     keep_warm_for(crate::host::total_physical_ram(), available, env.as_deref())
+}
+
+fn trim_pause(is_early: bool) -> Duration {
+    if is_early { EARLY_TRIM_PAUSE } else { TRIM_PAUSE }
+}
+
+/// Whether `run()` should skip a VAS scan on this tick (`V4-A12`):
+/// - Always scans on explicit `long_wait()` retrims or when physical RAM is tight.
+/// - Skips periodic ticks once initial views were already trimmed (`has_done`).
+/// - Skips periodic ticks when no views are known (`!has_done && !warm_mapped`)
+///   and either no cold pipelines compiled yet (`blobs_made == 0` on non-early ticks)
+///   or an earlier scan at this exact `blobs_made` already returned empty.
+fn should_skip_scan(
+    is_early: bool,
+    is_retrim: bool,
+    short_mem: bool,
+    has_done: bool,
+    warm_mapped: bool,
+    blobs_made: u64,
+    last_empty_made: Option<u64>,
+) -> bool {
+    if is_retrim || short_mem {
+        return false;
+    }
+    if !is_early && has_done {
+        return true;
+    }
+    !has_done
+        && !warm_mapped
+        && ((!is_early && blobs_made == 0) || last_empty_made == Some(blobs_made))
 }
 
 fn pressure_backoff(base_period: Duration, zero_gain_streak: u32) -> Duration {
@@ -328,6 +364,7 @@ fn run(every: u64) {
     let mut period = base_period;
     let mut zero_gain_streak = 0u32;
     let mut next_pressure_at: Option<Instant> = None;
+    let mut last_empty_made: Option<u64> = None;
     loop {
         {
             let (lock, cv) = &WAKE;
@@ -365,10 +402,23 @@ fn run(every: u64) {
             continue;
         }
         // Once the initial `*.nvph` view has already been found and trimmed at boot,
-        // skip full-VAS scans completely during gameplay unless physical RAM is
-        // actually under `low_mb` pressure or `long_wait()` requested a retrim.
-        if !is_early && !is_retrim && !done.is_empty() && !short_of_memory(available, low_mb) {
-            period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+        // or when no cold pipelines have compiled (`blobs::MADE == 0` / unchanged since
+        // the last empty scan), skip VAS walks unless RAM is under `low_mb` pressure or
+        // `long_wait()` requested a retrim (`V4-A12`).
+        let blobs_made = crate::pipeline::blobs::MADE.load(Ordering::Relaxed);
+        let short_mem = short_of_memory(available, low_mb);
+        if should_skip_scan(
+            is_early,
+            is_retrim,
+            short_mem,
+            !done.is_empty(),
+            WARM_MAPPED.load(Ordering::Relaxed),
+            blobs_made,
+            last_empty_made,
+        ) {
+            if !done.is_empty() || last_empty_made == Some(blobs_made) {
+                period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
+            }
             continue;
         }
         let t_find = Instant::now();
@@ -387,14 +437,16 @@ fn run(every: u64) {
             WARM_MAPPED.store(true, Ordering::Relaxed);
         }
         if found.is_empty() {
-            // Once post-warmup + 1 follow-up look find no large (>= 32 MiB)
-            // driver cache mapped, back off immediately to 300s to avoid
-            // repeated VAS scans during gameplay.
-            if looks >= 2 {
+            last_empty_made = Some(blobs_made);
+            // Once post-warmup (or a follow-up look) finds no large (>= 32 MiB)
+            // driver cache mapped, back off immediately to 300s until `blobs::MADE`
+            // advances or memory pressure triggers a scan.
+            if is_early || looks >= 2 {
                 period = base_period.max(Duration::from_secs(IDLE_POLL_SECS));
             }
             continue;
         }
+        last_empty_made = None;
         let views = fresh(found.clone(), &done);
         let now = Instant::now();
         let pressure_ready = next_pressure_at.is_none_or(|at| now >= at);
@@ -416,7 +468,7 @@ fn run(every: u64) {
         }
         let before = working_set();
         let t_unlock = Instant::now();
-        let pause = if is_early { Duration::ZERO } else { Duration::from_millis(2) };
+        let pause = trim_pause(is_early);
         for &(base, len) in &views {
             take_out(base, len, pause);
         }
@@ -1083,6 +1135,28 @@ mod tests {
         assert!(!keep_warm_for(g64, avail_high, Some("0")));
         assert!(keep_warm_for(g32, avail_high, Some("1")));
         assert!(!keep_warm_for(g32, avail_low, Some("1")));
+    }
+
+    #[test]
+    fn skip_scan_and_early_trim_pause_rules() {
+        // Early post-warmup trim never spins with `Duration::ZERO`.
+        assert!(!trim_pause(true).is_zero());
+        assert!(trim_pause(true) <= trim_pause(false));
+        // Periodic tick with `blobs::MADE == 0` and no mapped views is skipped.
+        assert!(should_skip_scan(false, false, false, false, false, 0, None));
+        // One-time early post-warmup scan still runs once even when `MADE == 0` (catches DLSS/internal PSOs),
+        // then skips once recorded empty at `MADE == 0`.
+        assert!(!should_skip_scan(true, false, false, false, false, 0, None));
+        assert!(should_skip_scan(true, false, false, false, false, 0, Some(0)));
+        // Once `MADE` advances past the last empty scan, periodic scan resumes.
+        assert!(!should_skip_scan(false, false, false, false, false, 5, Some(0)));
+        assert!(should_skip_scan(false, false, false, false, false, 5, Some(5)));
+        // Already-trimmed views skip periodic ticks, unless low RAM or explicit retrim.
+        assert!(should_skip_scan(false, false, false, true, true, 5, None));
+        assert!(!should_skip_scan(false, true, false, true, true, 5, None));
+        assert!(!should_skip_scan(false, false, true, true, true, 5, None));
+        // A warm-mapped view (e.g. forced probe) is not skipped on periodic tick before being trimmed.
+        assert!(!should_skip_scan(false, false, false, false, true, 0, Some(0)));
     }
 
     /// A touched view of a section is in the working set, and out of it

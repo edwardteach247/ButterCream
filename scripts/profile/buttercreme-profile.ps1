@@ -581,10 +581,18 @@ $envMap = @{
 if ($selectedTool -ne "tester") {
     $envMap["LARP_PAD_FILE"] = $padFile
 }
-# Portable CNF package data/cache folders when present
-if (Test-Path -LiteralPath (Join-Path $repoRoot "data") -PathType Container) {
-    if (-not $env:LARP_DATA_DIR) { $envMap["LARP_DATA_DIR"] = (Join-Path $repoRoot "data") }
-    if (-not $env:LARP_CACHE_DIR) { $envMap["LARP_CACHE_DIR"] = (Join-Path $repoRoot "cache") }
+# Portable CNF package data/cache folders when present outside a git repo;
+# otherwise unify LARP_CACHE_DIR to %LOCALAPPDATA%\larp\cache (matching larp.exe & buttercreme-bench.ps1)
+# unless the caller already set LARP_CACHE_DIR (or overrides it via -ExtraEnv below).
+$inGitRepo = Test-Path -LiteralPath (Join-Path $repoRoot ".git")
+if (-not $inGitRepo -and (Test-Path -LiteralPath (Join-Path $repoRoot "data") -PathType Container)) {
+    if ([string]::IsNullOrWhiteSpace($env:LARP_DATA_DIR)) { $envMap["LARP_DATA_DIR"] = (Join-Path $repoRoot "data") }
+    if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR) -and (Test-Path -LiteralPath (Join-Path $repoRoot "cache") -PathType Container)) {
+        $envMap["LARP_CACHE_DIR"] = (Join-Path $repoRoot "cache")
+    }
+}
+if (-not $envMap.ContainsKey("LARP_CACHE_DIR") -and [string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR) -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $envMap["LARP_CACHE_DIR"] = (Join-Path $env:LOCALAPPDATA "larp\cache")
 }
 if ($Mode -eq "maxfps") {
     $envMap["LARP_RESOLUTION"] = "1280x720"

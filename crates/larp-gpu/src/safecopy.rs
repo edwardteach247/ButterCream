@@ -222,25 +222,27 @@ std::arch::global_asm!(
     "ret",
     ".seh_endproc",
 
-    // V3-2.8: VEH-safe 256B/iter aligned-WC AVX2 copy (`dst=rcx, src=rdx, len=r8`).
+    // V3-2.8 / V4-E2: VEH-safe 256B/iter aligned-WC AVX2 copy (`dst=rcx, src=rdx, len=r8`).
     // Replaces 64B `vmovdqu64 zmm0..3` (which suffered 1,457 PTI misaligned 64B cache-line
     // splits + Zen 4 256-bit ZMM double-pump + 112.9 PTI DRAM latency at 0.138 IPC) with
-    // 64B-aligned WC store bursts using 256-bit `ymm0..ymm3` (Win64 volatile only!) +
-    // `prefetchnta` 512B ahead (prefetch instructions never raise #PF on unmapped/guard pages).
+    // 64B-aligned WC store bursts using 256-bit `ymm0..ymm3` (Win64 volatile only!).
+    // Prefetches 2048 B ahead via `prefetchnta` ONLY while `r8 >= 2304` (`2048 + 256`) so
+    // prefetches stay strictly inside `[rdx, rdx + r8)` and never waste DTLB/MAB entries
+    // past the end of the source buffer.
     ".p2align 4",
-    ".globl larp_read_in_place_avx512",
-    ".def larp_read_in_place_avx512; .scl 2; .type 32; .endef",
-    ".seh_proc larp_read_in_place_avx512",
-    "larp_read_in_place_avx512:",
+    ".globl larp_read_in_place_avx2_wide",
+    ".def larp_read_in_place_avx2_wide; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx2_wide",
+    "larp_read_in_place_avx2_wide:",
     ".seh_endprologue",
     "cmp r8, 256",
     "jb larp_read_in_place_avx2",
-    ".globl larp_read_in_place_avx512_start",
-    "larp_read_in_place_avx512_start:",
+    ".globl larp_read_in_place_avx2_wide_start",
+    "larp_read_in_place_avx2_wide_start:",
     // Align `dst` (`rcx`) to 64 bytes so every 256B loop iteration emits 4 aligned 64B WC bursts.
     "mov rax, rcx",
     "and rax, 63",
-    "jz 11f",
+    "jz 10f",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymmword ptr [rcx], ymm0",
@@ -250,14 +252,17 @@ std::arch::global_asm!(
     "add rcx, r9",
     "add rdx, r9",
     "sub r8, r9",
+    "10:",
+    // Guard `r8 >= 2048 + 256` before prefetching so all four `prefetchnta` lines
+    // (`[rdx + 2048 .. rdx + 2240]`) remain strictly within `[rdx, rdx + r8)`.
+    "cmp r8, 2304",
+    "jb 101f",
     ".p2align 4",
-    "11:",
-    "cmp r8, 256",
-    "jb 12f",
-    "prefetchnta [rdx + 512]",
-    "prefetchnta [rdx + 576]",
-    "prefetchnta [rdx + 640]",
-    "prefetchnta [rdx + 704]",
+    "100:",
+    "prefetchnta [rdx + 2048]",
+    "prefetchnta [rdx + 2112]",
+    "prefetchnta [rdx + 2176]",
+    "prefetchnta [rdx + 2240]",
     "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymm1, ymmword ptr [rdx + 32]",
     "vmovdqu ymm2, ymmword ptr [rdx + 64]",
@@ -277,7 +282,34 @@ std::arch::global_asm!(
     "add rdx, 256",
     "add rcx, 256",
     "sub r8, 256",
-    "jmp 11b",
+    "cmp r8, 2304",
+    "jae 100b",
+    "101:",
+    "cmp r8, 256",
+    "jb 12f",
+    ".p2align 4",
+    "11:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovdqa ymmword ptr [rcx + 128], ymm0",
+    "vmovdqa ymmword ptr [rcx + 160], ymm1",
+    "vmovdqa ymmword ptr [rcx + 192], ymm2",
+    "vmovdqa ymmword ptr [rcx + 224], ymm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "cmp r8, 256",
+    "jae 11b",
     "12:",
     "cmp r8, 128",
     "jb 13f",
@@ -310,14 +342,14 @@ std::arch::global_asm!(
     "vmovdqu ymm1, ymmword ptr [rdx + r8 - 32]",
     "vmovdqu ymmword ptr [rcx + r8 - 64], ymm0",
     "vmovdqu ymmword ptr [rcx + r8 - 32], ymm1",
-    ".globl larp_read_in_place_avx512_end",
-    "larp_read_in_place_avx512_end:",
+    ".globl larp_read_in_place_avx2_wide_end",
+    "larp_read_in_place_avx2_wide_end:",
     "15:",
     "vzeroupper",
     "xor eax, eax",
     "ret",
-    ".globl larp_read_in_place_avx512_fault",
-    "larp_read_in_place_avx512_fault:",
+    ".globl larp_read_in_place_avx2_wide_fault",
+    "larp_read_in_place_avx2_wide_fault:",
     "vzeroupper",
     "mov eax, 1",
     "ret",
@@ -329,23 +361,24 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// AVX2 + branchless-small variant of [`larp_read_in_place`].
+    /// AVX2 + branchless-small 128B/iter variant of [`larp_read_in_place`].
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// AVX-512 256B/iter variant of [`larp_read_in_place`].
-    fn larp_read_in_place_avx512(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// AVX2 256B/iter aligned-WC + bounded-prefetch variant of [`larp_read_in_place`].
+    fn larp_read_in_place_avx2_wide(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The copy instruction(s), and where a fault in them goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
     static larp_read_in_place_avx2_start: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
-    static larp_read_in_place_avx512_start: u8;
-    static larp_read_in_place_avx512_end: u8;
-    static larp_read_in_place_avx512_fault: u8;
+    static larp_read_in_place_avx2_wide_start: u8;
+    static larp_read_in_place_avx2_wide_end: u8;
+    static larp_read_in_place_avx2_wide_fault: u8;
 }
 
 /// Combined VEH-installed + copy ISA mode: `0` = uninitialized, `1` = `rep movsb`,
-/// `2` = AVX2 (`larp_read_in_place_avx2`), `3` = AVX-512 (`larp_read_in_place_avx512`).
+/// `2` = AVX2 128B/iter (`larp_read_in_place_avx2`), `3` = AVX2 256B/iter wide-WC
+/// (`larp_read_in_place_avx2_wide`). Write-once (`0 -> {1, 2, 3}`) after `install()`.
 /// Eliminates separate `Once::call_once` + `OnceLock::get_or_init` checks on `136M` calls.
 #[cfg(target_arch = "x86_64")]
 static COPY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -367,15 +400,19 @@ fn init_copy_mode() -> u8 {
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn read_in_place_raw(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    let mut mode = COPY_MODE.load(std::sync::atomic::Ordering::Acquire);
+    // Write-once after `install()` registers the VEH via `Once::call_once` + ntdll's
+    // locked handler list and publishes with `Release`; on x86_64 TSO, `Relaxed`
+    // avoids pinning a compiler acquire barrier on the hot copy path while preserving
+    // load-load order and `0 -> init_copy_mode()` once-initialization.
+    let mut mode = COPY_MODE.load(std::sync::atomic::Ordering::Relaxed);
     if mode == 0 {
         mode = init_copy_mode();
     }
     if mode == 3 {
-        // SAFETY: VEH installed & CPU supports AVX-512F (checked in `init_copy_mode`),
-        // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx512_start, avx512_end)`
+        // SAFETY: VEH installed & CPU supports AVX2 (checked in `init_copy_mode`),
+        // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx2_wide_start, avx2_wide_end)`
         // and `[avx2_start, avx2_end)` (for `< 256` tail-jump).
-        unsafe { larp_read_in_place_avx512(dst, src, len) }
+        unsafe { larp_read_in_place_avx2_wide(dst, src, len) }
     } else if mode == 2 {
         // SAFETY: VEH installed & CPU supports AVX2 (checked in `init_copy_mode`),
         // caller upholds `dst`/`len`, VEH catches AV/in-page errors in `[avx2_start, avx2_end)`.
@@ -415,10 +452,10 @@ fn install() {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            let avx512_start = std::ptr::addr_of!(larp_read_in_place_avx512_start) as usize;
-            let avx512_end = std::ptr::addr_of!(larp_read_in_place_avx512_end) as usize;
-            if rip >= avx512_start && rip < avx512_end {
-                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_fault) as u64;
+            let wide_start = std::ptr::addr_of!(larp_read_in_place_avx2_wide_start) as usize;
+            let wide_end = std::ptr::addr_of!(larp_read_in_place_avx2_wide_end) as usize;
+            if rip >= wide_start && rip < wide_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_wide_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -640,7 +677,7 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        // VEH installation is handled once on the first `read_in_place_raw` call via `COPY_MODE`.
         // A heap the title committed at its reservation holds no thread stack,
         // `PAGE_GUARD` page, runtime view, or uncommitted page: sub-64B reads
         // take Wave 4's branchless AVX2 path (`crate::w4::copy_sub64_avx2`) when
@@ -753,32 +790,80 @@ mod tests {
 
         // Test every small/medium size 0..=300 and key large/page-boundary sizes across unaligned offsets.
         let mut sizes: Vec<usize> = (0..=300).collect();
-        sizes.extend([319, 320, 321, 383, 384, 511, 512, 513, 1023, 1024, 4095, 4096, 4097, 16384, 65536]);
+        sizes.extend([
+            319, 320, 321, 383, 384, 511, 512, 513, 1023, 1024, 2047, 2048, 2049, 2303, 2304, 2305, 2367, 2368, 2369,
+            2559, 2560, 2561, 4095, 4096, 4097, 16384, 65536,
+        ]);
+        let mut fns: Vec<(&str, unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32)> =
+            vec![("rep_movsb", larp_read_in_place)];
+        if std::is_x86_feature_detected!("avx2") {
+            fns.push(("avx2", larp_read_in_place_avx2));
+            fns.push(("avx2_wide", larp_read_in_place_avx2_wide));
+        }
         for &len in &sizes {
             for &dst_off in &[0usize, 1, 7, 15, 16, 31, 32, 63] {
                 let src_off = (dst_off * 3 + 5) & 63;
-                dst[dst_off..dst_off + len + 2].fill(0x55);
-                let rc = unsafe { read_in_place_raw(dst.as_mut_ptr().add(dst_off), src.as_ptr().add(src_off), len) };
-                assert_eq!(rc, 0, "len={len} dst_off={dst_off}");
-                assert_eq!(
-                    &dst[dst_off..dst_off + len],
-                    &src[src_off..src_off + len],
-                    "mismatch at len={len} dst_off={dst_off}"
-                );
-                // Ensure zero overrun past `len`.
-                assert_eq!(dst[dst_off + len], 0x55, "overrun at len={len} dst_off={dst_off}");
+                for &(name, copy_fn) in &fns {
+                    dst[dst_off..dst_off + len + 2].fill(0x55);
+                    let rc = unsafe { copy_fn(dst.as_mut_ptr().add(dst_off), src.as_ptr().add(src_off), len) };
+                    assert_eq!(rc, 0, "fn={name} len={len} dst_off={dst_off}");
+                    assert_eq!(
+                        &dst[dst_off..dst_off + len],
+                        &src[src_off..src_off + len],
+                        "mismatch fn={name} len={len} dst_off={dst_off}"
+                    );
+                    // Ensure zero overrun past `len`.
+                    assert_eq!(dst[dst_off + len], 0x55, "overrun fn={name} len={len} dst_off={dst_off}");
+                }
             }
         }
+        // Exercise the dispatch wrapper (`read_in_place_raw`) across key lengths including `Relaxed` fast path.
+        for &len in &[0usize, 1, 15, 31, 32, 63, 64, 512, 2048, 2304, 4096, 65536] {
+            dst[3..3 + len + 1].fill(0x33);
+            let rc = unsafe { read_in_place_raw(dst.as_mut_ptr().add(3), src.as_ptr().add(5), len) };
+            assert_eq!(rc, 0, "raw len={len}");
+            assert_eq!(&dst[3..3 + len], &src[5..5 + len], "raw mismatch len={len}");
+            assert_eq!(dst[3 + len], 0x33, "raw overrun len={len}");
+        }
 
-        // Verify VEH fault recovery on a reserved (uncommitted) page across small and large lengths.
-        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // Verify VEH fault recovery on a reserved (uncommitted) page AND exact end-of-page boundary
+        // (adjacent uncommitted page immediately after committed buffer, covering prefetch boundary).
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
         unsafe {
             let guard = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_NOACCESS) as *const u8;
             assert!(!guard.is_null());
-            for &len in &[1usize, 3, 7, 15, 31, 32, 63, 64, 127, 128, 256, 4096] {
+            for &len in &[1usize, 3, 7, 15, 31, 32, 63, 64, 127, 128, 256, 2048, 2304, 4096] {
                 assert_eq!(read_in_place_raw(dst.as_mut_ptr(), guard, len), 1, "expected fault for len={len}");
             }
             VirtualFree(guard as *mut _, 0, MEM_RELEASE);
+
+            // 8 KiB reserved: first 4 KiB committed, second 4 KiB uncommitted (`PAGE_NOACCESS`).
+            let region = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_NOACCESS) as *mut u8;
+            assert!(!region.is_null());
+            let page0 = VirtualAlloc(region as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) as *mut u8;
+            assert_eq!(page0, region);
+            let committed = std::slice::from_raw_parts_mut(page0, 4096);
+            for (i, b) in committed.iter_mut().enumerate() {
+                *b = ((i * 73 + 29) & 0xFF) as u8;
+            }
+            for &len in &[0usize, 1, 15, 31, 32, 63, 64, 256, 512, 2048, 2303, 2304, 2305, 2368, 4095, 4096] {
+                let start = 4096 - len;
+                for &dst_off in &[0usize, 1, 31, 63] {
+                    dst[dst_off..dst_off + len + 1].fill(0x77);
+                    let rc = read_in_place_raw(dst.as_mut_ptr().add(dst_off), page0.add(start), len);
+                    assert_eq!(rc, 0, "tail boundary len={len} dst_off={dst_off}");
+                    assert_eq!(&dst[dst_off..dst_off + len], &committed[start..4096]);
+                    assert_eq!(dst[dst_off + len], 0x77);
+                }
+                if len > 0 {
+                    // Crossing 1 byte into the uncommitted guard page must cleanly return 1.
+                    let rc = read_in_place_raw(dst.as_mut_ptr(), page0.add(start), len + 1);
+                    assert_eq!(rc, 1, "expected guard fault len={}", len + 1);
+                }
+            }
+            VirtualFree(region as *mut _, 0, MEM_RELEASE);
         }
     }
 }
