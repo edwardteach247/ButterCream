@@ -176,6 +176,8 @@ fn graphics_section(key: &str) -> usize {
         || key.starts_with("tessellation")
         || key.starts_with("pom_")
         || key.starts_with("timecycle")
+        || key.starts_with("ai_")
+        || key.starts_with("physics_")
     {
         3
     } else {
@@ -2260,6 +2262,8 @@ mod tests {
         assert_eq!(graphics_section("water_quality"), 2);
         assert_eq!(graphics_section("tex_lod_scale_hd"), 4);
         assert_eq!(graphics_section("grass_quality"), 3);
+        assert_eq!(graphics_section("ai_behavior_quality"), 3);
+        assert_eq!(graphics_section("physics_quality"), 3);
         assert_eq!(graphics_section("lighting_quality"), 0);
         assert!(hidden_untested("desired_fps"));
         assert!(!hidden_untested("shadow_soft_shadows"));

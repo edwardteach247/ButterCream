@@ -341,6 +341,9 @@ pub fn run(
     } else if matches!(console, Console::SeriesS) {
         // Stock Series S default (1920x1080) requires no pool enlargement for DLAA.
         larp_hle::dlss::render_pools_ready(1920, 1080);
+    } else if larp_hle::settings::low_preset() {
+        // Series X default 4K with Low preset: enforce the 82 MiB UI pool floor (W10D-2).
+        crate::hooks::ui_pool_for_resolution(&hash, image.base(), false, (3840, 2160));
     }
     let original_for_zrox = if want_zrox {
         let _ = load_verified_original(&mut original_cache, exe, source_hash)?;
@@ -469,6 +472,8 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base(), image.info().size_of_image as usize);
+    // 13 non-weather retail 1.0.2.1 logic fixes (default ON; LARP_TITLEFIXES=0 disables).
+    crate::titlefixes::install(&hash, image.base(), image.info().size_of_image as usize);
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
