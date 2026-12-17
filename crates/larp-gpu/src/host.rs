@@ -4909,9 +4909,9 @@ fn create() -> windows::core::Result<Host> {
         // Skodar (`LARP_FRAME_GENERATOR=skodar`): Streamline loaded before the
         // device only when opted in; not chosen, nothing of it is loaded or run.
         crate::skodar::init();
-        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline`):
-        // loaded before the device. Unset, nothing of it is loaded or run.
-        if crate::slfg::backend_streamline() {
+        // Streamline, only on explicit opt-in (`LARP_FG_BACKEND=streamline` or `LARP_SL_PRELOAD=1`):
+        // loaded before the device. Unset (or `LARP_FG_BACKEND=ngx`), nothing is loaded or run.
+        if crate::slfg::backend_streamline() || crate::slfg::preload_asked() {
             crate::slfg::init();
         }
         let native = !on_wine();

@@ -2147,7 +2147,7 @@ mod manifest;
 pub(crate) mod opening;
 pub mod precompile;
 pub(crate) mod roots;
-pub use make::{on_preload_exit, preload_done, set_distant_rt_shadows};
+pub use make::{making_on_this_thread, on_preload_exit, preload_done, set_distant_rt_shadows};
 pub(crate) use make::set_driver_version;
 pub(crate) mod samplers;
 pub(crate) mod spec;

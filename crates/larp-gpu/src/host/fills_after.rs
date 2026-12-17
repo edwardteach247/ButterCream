@@ -585,6 +585,7 @@ struct SubmitScratch {
     takes: Vec<Arc<Shadow>>,
     plan: PlanScratch,
     staged: Vec<super::CardFill>,
+    card_own: Vec<(u64, u64)>,
 }
 
 impl SubmitScratch {
@@ -609,6 +610,7 @@ impl SubmitScratch {
         trim_vec(&mut self.plan.taken.0);
         trim_vec(&mut self.plan.planned);
         trim_vec(&mut self.staged);
+        trim_vec(&mut self.card_own);
     }
 }
 
@@ -679,7 +681,8 @@ pub(crate) fn plan_for_submission(runs: &[&super::HostList]) {
     }
 
     let takes_on = over_takes_on();
-    let card_own = crate::heapfeed::card_owned_snapshot();
+    crate::heapfeed::card_owned_snapshot_into(&mut s.card_own);
+    let card_own = s.card_own.as_slice();
     let fed = if card_own.is_empty() {
         None
     } else {
@@ -740,7 +743,7 @@ pub(crate) fn plan_for_submission(runs: &[&super::HostList]) {
                 }
                 let against = Against {
                     through: &s.earlier,
-                    card_own: &card_own,
+                    card_own,
                     fed,
                     takes: &s.takes,
                 };
