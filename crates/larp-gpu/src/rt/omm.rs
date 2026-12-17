@@ -298,13 +298,16 @@ pub(crate) fn note_device(device: &ID3D12Device, tier: Option<i32>) {
 
 /// Whether the host device takes micromaps (tier 1.2, and a card they are on
 /// by default on or explicitly enabled via `LARP_RT_OMM=1`).
+#[inline]
 pub(crate) fn device_ok() -> bool {
     DEVICE_OK.load(Ordering::Relaxed)
 }
 
 /// Whether runtime OMM baking is enabled (`LARP_RT_OMM` not `0|off` on a supported device).
+/// Checks `device_ok()` first so unsupported cards (e.g. Ampere) pay a single relaxed atomic load.
+#[inline]
 pub(crate) fn bake_enabled() -> bool {
-    omm_mode() != OmmMode::Off && device_ok()
+    device_ok() && omm_mode() != OmmMode::Off
 }
 
 /// Whether ray-query compute pipelines should request `PIPELINE_FLAG_RAYQUERY_ALLOW_OMM_PRE_SM69` (`0x80`).
@@ -324,6 +327,7 @@ pub(crate) fn pipeline_flag() -> i32 {
 }
 
 /// Whether draw-time alpha-source capture should run (`LARP_RT_OMM` active on a supported device).
+#[inline]
 pub(crate) fn active() -> bool {
     bake_enabled()
 }
@@ -353,8 +357,9 @@ pub(crate) fn set_pipelines_allow(on: bool) {
 /// ray-query pipeline is made, and a BLAS built without OMMs would never get
 /// them — and only turned off when the runtime actually refuses the flag
 /// ([`set_pipelines_allow(false)`]).
+#[inline]
 pub(crate) fn linkable() -> bool {
-    linkable_with(bake_enabled(), PIPELINES_REFUSED.load(Ordering::Relaxed))
+    bake_enabled() && linkable_with(true, PIPELINES_REFUSED.load(Ordering::Relaxed))
 }
 
 fn linkable_with(device: bool, refused: bool) -> bool {

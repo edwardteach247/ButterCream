@@ -13,7 +13,8 @@ use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Holds, Lease, Range, RecycledRtIo, Structure};
+use super::{BatchWrites, CachedDecodes, DecodeKey, Holds, Lease, PostBuild, Range, RecycledRtIo, Structure};
+use super::megakernel::{DecodeSpec, PositionSpec, TriangleSpec};
 use crate::sparse::Span;
 
 /// Whether `LARP_RT_RECORD_SCRATCH` is enabled (on by default; `0`/`off`/`false`/`no` disables).
@@ -44,6 +45,20 @@ pub(super) struct Lists {
     pub(super) dropped_structures: Vec<Structure>,
     pub(super) held_leases: Vec<Arc<Lease>>,
     pub(super) held_tlas_ranges: Vec<Arc<Vec<Arc<Range>>>>,
+    pub(super) job_decoded: Vec<Option<Arc<CachedDecodes>>>,
+    pub(super) populate_indices: Vec<usize>,
+    pub(super) decode_offsets: Vec<(u64, bool)>,
+    pub(super) decode_seen: crate::host::FastMap<DecodeKey, u64>,
+    pub(super) decode_specs: Vec<DecodeSpec>,
+    pub(super) pos_specs: Vec<PositionSpec>,
+    pub(super) tri_specs: Vec<TriangleSpec>,
+    pub(super) copy_lens: Vec<(u64, u64)>,
+    pub(super) prealloc_ranges: Vec<Option<Arc<Range>>>,
+    pub(super) prealloc_leases: Vec<Option<Arc<Lease>>>,
+    pub(super) slim_waits: Vec<(u64, Arc<Lease>, (Arc<PostBuild>, u32))>,
+    pub(super) ranges: Vec<(u64, u64)>,
+    pub(super) active_scratch: BatchWrites,
+    pub(super) active_dest: BatchWrites,
 }
 
 thread_local! {
@@ -70,6 +85,23 @@ impl Drop for Guard {
     fn drop(&mut self) {
         let Some(mut lists) = self.0.take() else { return };
         // Clear in reverse order so no GPU resource or Arc lives past `record_jobs`.
+        lists.active_dest.clear();
+        lists.active_scratch.clear();
+        lists.ranges.clear();
+        lists.slim_waits.clear();
+        lists.prealloc_leases.clear();
+        lists.prealloc_ranges.clear();
+        lists.copy_lens.clear();
+        lists.tri_specs.clear();
+        lists.pos_specs.clear();
+        lists.decode_specs.clear();
+        lists.decode_seen.clear();
+        if lists.decode_seen.capacity() > 1024 {
+            lists.decode_seen.shrink_to(256);
+        }
+        lists.decode_offsets.clear();
+        lists.populate_indices.clear();
+        lists.job_decoded.clear();
         lists.held_tlas_ranges.clear();
         lists.held_leases.clear();
         lists.dropped_structures.clear();
