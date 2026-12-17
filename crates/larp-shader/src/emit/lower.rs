@@ -11967,6 +11967,19 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
+        // `LARP_SCENE_OPT=1` (`Delusion` `214f32a`, default OFF): for `COMPOSITE`,
+        // opposite finite normal bounds cannot tie either signed zero; keep the
+        // console's explicit `b` result for NaN `a` (bit-exact on non-NVIDIA or
+        // when `LARP_HOST_FLOAT` bit 2 is cleared).
+        if super::by_hash::current_hash() == super::bitcode::opt::scene::COMPOSITE
+            && super::bitcode::opt::scene_opt_enabled()
+            && self.s.m.ordered_bounds(b, third)
+        {
+            let bottom = self.binary(35, a, b);
+            let bounded = self.binary(36, bottom, third);
+            let nan = self.is_nan_f32(a);
+            return self.s.m.select(c, nan, b, bounded);
+        }
         let lo = self.binary(36, a, b);
         let median = self.median_with_pair_min(a, b, third, lo);
         if host_float_bit6_active(self.x.native.stage) {
@@ -23978,6 +23991,29 @@ impl<'a> Lower<'a> {
         };
         let at = self.begin_guarded(guard);
         let c = self.cur;
+        if self.mesh_counts.is_none()
+            && let Some(indices) = super::bitcode::opt::foliage_mesh::unpack(
+                &mut self.s.m,
+                c,
+                x,
+                self.s.mesh,
+                self.s.threads,
+                super::corner_index_mask(),
+            )
+        {
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[flat, indices[0], indices[1], indices[2]],
+            );
+            self.mesh_wrote(2);
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let z = self.s.m.i32(0);
         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one

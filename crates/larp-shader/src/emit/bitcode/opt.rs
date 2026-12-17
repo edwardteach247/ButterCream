@@ -55,15 +55,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 mod bounded_loops;
+mod cbv_remat;
+pub(crate) mod foliage_mesh;
 mod fpclass;
 mod gfx_flow;
 mod guarded_facts;
 mod half_lanes;
 mod mesh_fold_v2;
 pub(super) mod pressure;
+pub(crate) mod scene;
 mod signs;
-mod cbv_remat;
 mod trial;
+
+pub use scene::scene_opt_enabled;
 
 /// Resolves effective pressure-budgeted loop hoisting with strict precedence:
 /// explicit `sm_120` cliff cap > per-hash `ShaderTuneVec::pressure_hoist` > global switch (unless `GuaranteedReads`).
