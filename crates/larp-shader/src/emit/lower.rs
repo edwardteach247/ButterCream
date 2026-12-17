@@ -7248,6 +7248,43 @@ pub fn pingpong_exchange_enabled() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_EXCHANGE_PAIR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `LARP_EXCHANGE_PAIR=1|on|true|yes` (default OFF; `Mangrove` `origin/vir` `ced2818`,
+/// GPL-3.0-or-later): reserves at least 2 exchange lanes per console wave (within the
+/// 32 KiB LDS cap) for [`Lower::exchange_halves2`] whenever a split-wave64 compute shader
+/// emits `v_readfirstlane_b32` or `Shape::ActiveF64`, including when `LARP_WAVE32_NATIVE=0`
+/// or `ActiveF64` appears without `v_readfirstlane_b32`.
+pub fn exchange_pair_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXCHANGE_PAIR.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_switch_on("LARP_EXCHANGE_PAIR"))
+}
+
+#[inline]
+fn exchange_want_lanes(
+    native: bool,
+    pair_opt: bool,
+    has_readfirstlane: bool,
+    has_active_f64: bool,
+    max_active_secs: u32,
+) -> u32 {
+    let mut want_lanes: u32 = if native && has_readfirstlane { 2 } else { 1 };
+    if native && max_active_secs >= 2 {
+        want_lanes = want_lanes.max(max_active_secs.clamp(2, 8).next_power_of_two());
+    }
+    if pair_opt && (has_readfirstlane || has_active_f64) {
+        want_lanes = want_lanes.max(2);
+    }
+    want_lanes
+}
+
 /// Diagnostic switch `LARP_LDS_MEET_ALL=1|on` (default OFF, `14-minixs`):
 /// forces all wave64-on-wave32 LDS meeting barriers instead of eliding read-only meetings.
 pub fn lds_meet_all_enabled() -> bool {
@@ -8331,45 +8368,56 @@ impl<'a> Lower<'a> {
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers && !LOCAL_WAVES.get() && group > 32 {
                                     let waves = group.div_ceil(64);
-                                    let mut want_lanes: u32 = if wave32_native()
-                                        && insts().any(|i| i.name() == "v_readfirstlane_b32")
-                                    {
-                                        2
-                                    } else {
-                                        1
-                                    };
-                                    if wave32_native() {
+                                    let native = wave32_native();
+                                    let pair_opt = exchange_pair_enabled();
+                                    let has_readfirstlane = (native || pair_opt)
+                                        && insts().any(|i| i.name() == "v_readfirstlane_b32");
+                                    let mut max_secs: u32 = 0;
+                                    let mut has_active_f64 = false;
+                                    if native || (pair_opt && !has_readfirstlane) {
                                         // Size exchange slots (up to 8 pairs = 16 dwords/wave) for
-                                        // consecutive `Shape::Active` reduction batching in all-lane blocks.
-                                        let mut max_secs: u32 = 0;
+                                        // consecutive `Shape::Active` reduction batching in all-lane blocks,
+                                        // and detect `Shape::ActiveF64` when `LARP_EXCHANGE_PAIR` is enabled.
                                         for b_idx in 0..p.blocks.len() {
                                             let secs = super::wave::sections(p, b_idx);
                                             if !secs.is_empty() {
-                                                let active_cnt: u32 = secs
-                                                    .values()
-                                                    .map(|sec| {
-                                                        sec.shapes
-                                                            .values()
-                                                            .filter(|sh| {
-                                                                matches!(
-                                                                    sh,
-                                                                    super::wave::Shape::Active(
-                                                                        op,
-                                                                        ..
-                                                                    ) if *op != super::wave::Op::AddH
-                                                                )
-                                                            })
-                                                            .count() as u32
-                                                    })
-                                                    .sum();
-                                                max_secs = max_secs.max(active_cnt);
+                                                if native {
+                                                    let active_cnt: u32 = secs
+                                                        .values()
+                                                        .map(|sec| {
+                                                            sec.shapes
+                                                                .values()
+                                                                .filter(|sh| {
+                                                                    matches!(
+                                                                        sh,
+                                                                        super::wave::Shape::Active(
+                                                                            op,
+                                                                            ..
+                                                                        ) if *op != super::wave::Op::AddH
+                                                                    )
+                                                                })
+                                                                .count() as u32
+                                                        })
+                                                        .sum();
+                                                    max_secs = max_secs.max(active_cnt);
+                                                }
+                                                if pair_opt && !has_active_f64 {
+                                                    has_active_f64 = secs.values().any(|sec| {
+                                                        sec.shapes.values().any(|sh| {
+                                                            matches!(sh, super::wave::Shape::ActiveF64(..))
+                                                        })
+                                                    });
+                                                }
                                             }
                                         }
-                                        if max_secs >= 2 {
-                                            let target = max_secs.clamp(2, 8).next_power_of_two();
-                                            want_lanes = want_lanes.max(target);
-                                        }
                                     }
+                                    let mut want_lanes = exchange_want_lanes(
+                                        native,
+                                        pair_opt,
+                                        has_readfirstlane,
+                                        has_active_f64,
+                                        max_secs,
+                                    );
                                     while want_lanes > 1
                                         && s.lds_dwords.saturating_add(2 * want_lanes * waves) > 8192
                                     {
@@ -27730,5 +27778,22 @@ mod w9d_phase2_tests {
         let st = structure::structure(&p).expect("structure");
         let sites = lds_wave_ordered(&p, &st.exits);
         assert!(sites.is_empty(), "barrier-ordered exchange needs no wave fence");
+    }
+
+    #[test]
+    fn exchange_pair_default_off_and_lane_reservation() {
+        assert!(!exchange_pair_enabled());
+        let prev = TEST_EXCHANGE_PAIR.replace(Some(true));
+        assert!(exchange_pair_enabled());
+        TEST_EXCHANGE_PAIR.set(Some(false));
+        assert!(!exchange_pair_enabled());
+        TEST_EXCHANGE_PAIR.set(prev);
+
+        assert_eq!(exchange_want_lanes(true, false, false, true, 0), 1);
+        assert_eq!(exchange_want_lanes(true, true, false, true, 0), 2);
+        assert_eq!(exchange_want_lanes(false, false, true, false, 0), 1);
+        assert_eq!(exchange_want_lanes(false, true, true, false, 0), 2);
+        assert_eq!(exchange_want_lanes(false, true, false, false, 4), 1);
+        assert_eq!(exchange_want_lanes(true, true, false, true, 3), 4);
     }
 }
