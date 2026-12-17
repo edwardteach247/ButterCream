@@ -262,15 +262,17 @@ impl StateObjectBlueprint {
     }
 }
 
-/// Parses `LARP_WORK_GRAPHS=auto|on|off` (default `Mode::Auto`).
+/// Parses `LARP_WORK_GRAPHS=auto|on|off` (default `Mode::Off` until Wave D
+/// fixes `RtPositionsNode`/`RtTrianglesNode`/`RtDecodeNode` & `BackingSlot` init
+/// race, `V4-A8`; pass `auto` or `on` explicitly to test).
 pub(crate) fn parse_mode(raw: Option<&str>) -> Mode {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("off" | "0" | "false" | "no") => Mode::Off,
+        Some("off" | "0" | "false" | "no" | "") | None => Mode::Off,
         Some("on" | "1" | "true" | "yes" | "force") => Mode::On,
-        Some("auto" | "") | None => Mode::Auto,
+        Some("auto") => Mode::Auto,
         Some(other) => {
-            tracing::warn!(value = other, "LARP_WORK_GRAPHS: expected auto|on|off; using auto");
-            Mode::Auto
+            tracing::warn!(value = other, "LARP_WORK_GRAPHS: expected auto|on|off; using off");
+            Mode::Off
         }
     }
 }
@@ -1641,14 +1643,14 @@ mod tests {
 
     #[test]
     fn parse_mode_and_hardware_gating_respect_tier_blackwell_and_sm() {
-        assert_eq!(parse_mode(None), Mode::Auto);
-        assert_eq!(parse_mode(Some("")), Mode::Auto);
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(Some("")), Mode::Off);
         assert_eq!(parse_mode(Some("auto")), Mode::Auto);
         assert_eq!(parse_mode(Some("ON")), Mode::On);
         assert_eq!(parse_mode(Some("1")), Mode::On);
         assert_eq!(parse_mode(Some("off")), Mode::Off);
         assert_eq!(parse_mode(Some("0")), Mode::Off);
-        assert_eq!(parse_mode(Some("bogus")), Mode::Auto);
+        assert_eq!(parse_mode(Some("bogus")), Mode::Off);
 
         // Tier 0 never activates even under Mode::On.
         assert!(!should_activate(Mode::Auto, 0, 0x6a, true));
