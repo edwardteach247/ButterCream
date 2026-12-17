@@ -3304,13 +3304,16 @@ fn try_global_root_signature<'a>(
                 push_user_data(&mut params, &mut param_keys, CS_MAX_UD, 0, all);
                 if direct_srv_global || direct_cbv_global {
                     let direct_pt = if direct_cbv_global { cbv } else { srv };
+                    // Root CBVs must match bespoke RS (`DATA_STATIC_WHILE_SET_AT_EXECUTE`);
+                    // `DATA_VOLATILE` forces NVIDIA D3D12 `go_idle` WFIs (`472 -> 6,702`, `-50%` FPS).
+                    let direct_flags = if direct_cbv_global { stat } else { vol };
                     for k in 0..GLOBAL_CS_DIRECT_SRVS {
                         push_desc(
                             &mut params,
                             &mut param_keys,
                             direct_pt,
                             larp_shader::emit::SLOT_DIRECT_BASE + k,
-                            vol,
+                            direct_flags,
                             all,
                         );
                     }
@@ -3337,13 +3340,14 @@ fn try_global_root_signature<'a>(
                 );
                 if direct_srv_global || direct_cbv_global {
                     let direct_pt = if direct_cbv_global { cbv } else { srv };
+                    let direct_flags = if direct_cbv_global { stat } else { vol };
                     for k in 0..GLOBAL_GFX_PS_DIRECT_SRVS {
                         push_desc(
                             &mut params,
                             &mut param_keys,
                             direct_pt,
                             larp_shader::emit::SLOT_DIRECT_BASE + k,
-                            vol,
+                            direct_flags,
                             pvis,
                         );
                     }
