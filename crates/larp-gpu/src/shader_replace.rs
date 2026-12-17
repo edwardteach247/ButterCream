@@ -188,6 +188,12 @@ struct File {
     /// `DispatchRays` ONLY when `hostcaps::ser_actually_reorders()` and `LARP_RT_SER`
     /// are enabled (never fed to `CreateComputePipelineState`).
     raygen_6_9: Option<Box<File>>,
+    /// V4-C3: `IndirectionTable` variant of [`Self::raygen_6_9`] (`indirection/6_9/<hash>.raygen.dxil`),
+    /// loaded independently of [`Self::indirection`] so standalone indirection RayGen libraries work
+    /// even when the parent compute replacement has no `indirection/` variant.
+    raygen_6_9_indirection: Option<Box<File>>,
+    /// V4-C3: 2M-heap `IndirectionTable` variant (`indirection/heap-2097152/6_9/<hash>.raygen.dxil`).
+    raygen_6_9_indirection_wide: Option<Box<File>>,
     /// Same program compiled at shader model 6.10 (`6_10/` subdir), used where
     /// the host device runs that model with `CommittedTriangleObjectPositions()`.
     at_6_10: Option<Box<File>>,
@@ -1116,13 +1122,13 @@ fn read(dir: &Path) -> Result<Replacements, String> {
             }
         }
     };
-    let attach_raygen = |parent: &mut File, sub: &Path, key: ReplacementKey, label: &str, refused: &mut u64| {
+    let load_raygen = |parent: &File, sub: &Path, key: ReplacementKey, label: &str, refused: &mut u64| -> Option<Box<File>> {
         if key.1 != "compute" {
-            return;
+            return None;
         }
         let path = sub.join(format!("{}.raygen.dxil", key.0));
         if !path.is_file() {
-            return;
+            return None;
         }
         match load(&path) {
             Ok((_, mut rg)) => {
@@ -1130,7 +1136,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 rg.interface.clone_from(&parent.interface);
                 rg.heap = parent.heap;
                 rg.keep_translation_views = parent.keep_translation_views;
-                parent.raygen_6_9 = Some(Box::new(rg));
+                Some(Box::new(rg))
             }
             Err(why) => {
                 *refused += 1;
@@ -1138,6 +1144,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     file = %path.display(),
                     "DXR 1.2 RayGen SER shader ({label}) refused: {why}; the compute replacement is used"
                 );
+                None
             }
         }
     };
@@ -1161,7 +1168,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
     let t64_dir = tile64_enabled().then(|| dir.join(TILE64_DIR));
     for (&k, file) in &mut files {
         attach_model(file, &dir_6_9, "6.9", false, &mut refused);
-        attach_raygen(file, &dir_6_9, k, "6.9", &mut refused);
+        file.raygen_6_9 = load_raygen(file, &dir_6_9, k, "6.9", &mut refused);
         attach_model(file, &dir_6_10, "6.10", true, &mut refused);
         attach_quad(file, dir, k, &mut refused);
         let path = wide_dir.join(file.path.file_name().expect("loaded from the folder"));
@@ -1173,7 +1180,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                     wide.heap = file.heap;
                     wide.keep_translation_views = file.keep_translation_views;
                     attach_model(&mut wide, &wide_6_9, "6.9", false, &mut refused);
-                    attach_raygen(&mut wide, &wide_6_9, k, "6.9 wide", &mut refused);
+                    wide.raygen_6_9 = load_raygen(&wide, &wide_6_9, k, "6.9 wide", &mut refused);
                     attach_model(&mut wide, &wide_6_10, "6.10", true, &mut refused);
                     attach_quad(&mut wide, &wide_dir, k, &mut refused);
                     file.wide = Some(Box::new(wide));
@@ -1184,18 +1191,21 @@ fn read(dir: &Path) -> Result<Replacements, String> {
                 }
             }
         }
-        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.9 SER, SM 6.10, and quad sub-variants.
+        // V3-5.1: IndirectionTable variant (`indirection/`) with wide, SM 6.10, and quad sub-variants.
         if let Some(mut ind) = load_overlay(file, &ind_dir, "indirection", &mut refused) {
-            attach_raygen(&mut ind, &ind_6_9, k, "6.9 indirection", &mut refused);
             attach_model(&mut ind, &ind_6_10, "6.10 indirection", true, &mut refused);
             attach_quad(&mut ind, &ind_dir, k, &mut refused);
             if let Some(w) = ind.wide.as_deref_mut() {
-                attach_raygen(w, &ind_wide_6_9, k, "6.9 indirection wide", &mut refused);
                 attach_model(w, &ind_wide_6_10, "6.10 indirection wide", true, &mut refused);
                 attach_quad(w, &ind_wide_dir, k, &mut refused);
             }
             file.indirection = Some(ind);
         }
+        // V4-C3: Load `indirection/6_9/` and `indirection/heap-2097152/6_9/` independently of
+        // `file.indirection` so standalone indirection RayGen libraries load when the compute
+        // parent has no `indirection/` variant.
+        file.raygen_6_9_indirection = load_raygen(file, &ind_6_9, k, "6.9 indirection", &mut refused);
+        file.raygen_6_9_indirection_wide = load_raygen(file, &ind_wide_6_9, k, "6.9 indirection wide", &mut refused);
         if let Some(mut intel) = load_overlay(file, &intel_dir, "Intel", &mut refused) {
             intel.indirection = load_overlay(&intel, &intel_ind_dir, "Intel indirection", &mut refused);
             file.intel = Some(intel);
@@ -1441,6 +1451,8 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
         wide: None,
         at_6_9: None,
         raygen_6_9: None,
+        raygen_6_9_indirection: None,
+        raygen_6_9_indirection_wide: None,
         at_6_10: None,
         intel: None,
         intel_only: false,
@@ -2036,24 +2048,33 @@ const SER_MAX_PAYLOAD_BYTES: u32 = 4;
 const SER_MAX_ATTRIBUTE_BYTES: u32 = 8;
 
 /// Selects the active `lib_6_9` RayGen SER variant for a compute replacement `file`,
+/// matching the requested descriptor-heap width (`wide`: `2M` vs `1M`) and `IndirectionTable`
+/// mode. If any `indirection/6_9/` variant exists while `indirection_on` is true, it is used
+/// without silently downgrading to a non-indirection variant or mismatched heap width; when
+/// absent, selection falls back to the non-indirection `raygen_6_9` for that heap width.
+fn select_ser_raygen_for(file: &File, indirection_on: bool, wide: bool) -> Option<&File> {
+    if indirection_on && (file.raygen_6_9_indirection.is_some() || file.raygen_6_9_indirection_wide.is_some()) {
+        return if wide {
+            file.raygen_6_9_indirection_wide.as_deref()
+        } else {
+            file.raygen_6_9_indirection.as_deref()
+        };
+    }
+    let base = if wide { file.wide.as_deref()? } else { file };
+    base.raygen_6_9.as_deref()
+}
+
+/// Selects the active `lib_6_9` RayGen SER variant for a compute replacement `file`,
 /// matching the active descriptor-heap width (`1M` vs `2M`) and `IndirectionTable` mode.
 fn select_ser_raygen(file: &'static File) -> Option<&'static File> {
     if !rt_ser_enabled() {
         return None;
     }
-    let overlay = if larp_shader::emit::indirection_table_enabled()
-        && let Some(ind) = file.indirection.as_deref()
-    {
-        ind
-    } else {
-        file
-    };
-    let base = if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        overlay.wide.as_deref()?
-    } else {
-        overlay
-    };
-    base.raygen_6_9.as_deref()
+    select_ser_raygen_for(
+        file,
+        larp_shader::emit::indirection_table_enabled(),
+        larp_shader::emit::view_heap_limit() == (1 << 21) - 1,
+    )
 }
 
 /// V3-6.1: Returns the validated DXR 1.2 RayGen SER (`lib_6_9`) shader for compute
@@ -2948,5 +2969,131 @@ mod tests {
         assert!(!binds_rt_counts(&parsed));
         let u252 = [Binding { kind: 7, space: ROOT_CBV_SPACE, lower: 252, upper: 252, structure: false }];
         assert!(binds_rt_counts(&u252));
+    }
+
+    fn dummy_file(name: &str) -> File {
+        File {
+            path: PathBuf::from(name),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            keep_translation_views: false,
+            interface: None,
+            wide: None,
+            at_6_9: None,
+            raygen_6_9: None,
+            raygen_6_9_indirection: None,
+            raygen_6_9_indirection_wide: None,
+            at_6_10: None,
+            intel: None,
+            intel_only: false,
+            battlemage: None,
+            indirection: None,
+            quad: None,
+            shadow_history: None,
+            noise_shuffle: None,
+            tile64: None,
+        }
+    }
+
+    #[test]
+    fn select_ser_raygen_handles_standalone_indirection_variants() {
+        let pick = |f: &File, ind: bool, wide: bool| {
+            select_ser_raygen_for(f, ind, wide).map(|r| r.path.to_string_lossy().into_owned())
+        };
+
+        // Base compute with no `indirection/` compute overlay and no `indirection/6_9/`:
+        // falls back to non-indirection `raygen_6_9` for matching heap width.
+        let mut parent = dummy_file("base.compute.dxil");
+        parent.raygen_6_9 = Some(Box::new(dummy_file("6_9/base.raygen.dxil")));
+        let mut wide = dummy_file("heap-2097152/base.compute.dxil");
+        wide.raygen_6_9 = Some(Box::new(dummy_file("heap-2097152/6_9/base.raygen.dxil")));
+        parent.wide = Some(Box::new(wide));
+        assert_eq!(pick(&parent, false, false).as_deref(), Some("6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, true, false).as_deref(), Some("6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, false, true).as_deref(), Some("heap-2097152/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, true, true).as_deref(), Some("heap-2097152/6_9/base.raygen.dxil"));
+
+        // Standalone 1M `indirection/6_9/` with `parent.indirection == None`:
+        // selected when ON (1M), bypassed when OFF, and refuses to downgrade on 2M without wide copy.
+        parent.raygen_6_9_indirection = Some(Box::new(dummy_file("indirection/6_9/base.raygen.dxil")));
+        assert_eq!(pick(&parent, false, false).as_deref(), Some("6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, true, false).as_deref(), Some("indirection/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, false, true).as_deref(), Some("heap-2097152/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, true, true), None);
+
+        // Standalone 1M + 2M `indirection/6_9/` with `parent.indirection == None`.
+        parent.raygen_6_9_indirection_wide =
+            Some(Box::new(dummy_file("indirection/heap-2097152/6_9/base.raygen.dxil")));
+        assert_eq!(pick(&parent, true, false).as_deref(), Some("indirection/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, true, true).as_deref(), Some("indirection/heap-2097152/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, false, true).as_deref(), Some("heap-2097152/6_9/base.raygen.dxil"));
+
+        // Also works when `parent.indirection` IS present (compute also has an indirection variant).
+        parent.indirection = Some(Box::new(dummy_file("indirection/base.compute.dxil")));
+        assert_eq!(pick(&parent, true, false).as_deref(), Some("indirection/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, true, true).as_deref(), Some("indirection/heap-2097152/6_9/base.raygen.dxil"));
+        assert_eq!(pick(&parent, false, false).as_deref(), Some("6_9/base.raygen.dxil"));
+
+        // Wide-only indirection raygen refuses to downgrade on 1M.
+        parent.raygen_6_9_indirection = None;
+        assert_eq!(pick(&parent, true, false), None);
+        assert_eq!(pick(&parent, true, true).as_deref(), Some("indirection/heap-2097152/6_9/base.raygen.dxil"));
+
+        // Missing wide parent without any indirection raygen returns None on 2M (never mixes 1M).
+        parent.raygen_6_9_indirection_wide = None;
+        parent.wide = None;
+        assert_eq!(pick(&parent, false, true), None);
+        assert_eq!(pick(&parent, true, true), None);
+        assert_eq!(pick(&parent, true, false).as_deref(), Some("6_9/base.raygen.dxil"));
+
+        // End-to-end `read()` test when compiled DXIL fixtures exist in target/shader-replace.
+        let sr = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("target"))
+            .join("shader-replace");
+        let hash = "02737aba304c298a";
+        let src_cs = sr.join(format!("{hash}.compute.dxil"));
+        let src_rg = sr.join(AT_6_9).join(format!("{hash}.raygen.dxil"));
+        if src_cs.is_file() && src_rg.is_file() {
+            struct TempDir(PathBuf);
+            impl Drop for TempDir {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp = TempDir(std::env::temp_dir().join(format!("larp-sr-ind69-{}", std::process::id())));
+            let _ = std::fs::remove_dir_all(&tmp.0);
+            std::fs::create_dir_all(tmp.0.join(AT_6_9)).unwrap();
+            std::fs::create_dir_all(tmp.0.join(INDIRECTION_DIR).join(AT_6_9)).unwrap();
+            std::fs::create_dir_all(tmp.0.join(INDIRECTION_DIR).join("heap-2097152").join(AT_6_9)).unwrap();
+            std::fs::copy(&src_cs, tmp.0.join(format!("{hash}.compute.dxil"))).unwrap();
+            std::fs::copy(&src_rg, tmp.0.join(AT_6_9).join(format!("{hash}.raygen.dxil"))).unwrap();
+            std::fs::copy(&src_rg, tmp.0.join(INDIRECTION_DIR).join(AT_6_9).join(format!("{hash}.raygen.dxil")))
+                .unwrap();
+            std::fs::copy(
+                &src_rg,
+                tmp.0.join(INDIRECTION_DIR).join("heap-2097152").join(AT_6_9).join(format!("{hash}.raygen.dxil")),
+            )
+            .unwrap();
+            // Note: intentionally NO `indirection/<hash>.compute.dxil`.
+            let loaded = read(&tmp.0).expect("read temp shader-replace");
+            let key = (ReplacementHash::parse(hash).unwrap(), "compute");
+            let f = loaded.get(&key).expect("compute parent loaded");
+            assert!(f.indirection.is_none());
+            assert!(f.raygen_6_9.is_some());
+            assert!(f.raygen_6_9_indirection.is_some());
+            assert!(f.raygen_6_9_indirection_wide.is_some());
+            let sel_ind = select_ser_raygen_for(f, true, false).unwrap();
+            assert!(sel_ind.path.ends_with(Path::new(INDIRECTION_DIR).join(AT_6_9).join(format!("{hash}.raygen.dxil"))));
+            let sel_ind_w = select_ser_raygen_for(f, true, true).unwrap();
+            assert!(sel_ind_w.path.ends_with(
+                Path::new(INDIRECTION_DIR).join("heap-2097152").join(AT_6_9).join(format!("{hash}.raygen.dxil"))
+            ));
+            let sel_off = select_ser_raygen_for(f, false, false).unwrap();
+            assert_eq!(sel_off.path, tmp.0.join(AT_6_9).join(format!("{hash}.raygen.dxil")));
+        }
     }
 }
