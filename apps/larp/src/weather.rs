@@ -759,10 +759,10 @@ extern "system" fn hook_handoff_to_dynamic(type_idx: i32, allow_fallback: u8) {
     }
 }
 
-/// Fix 2c: Also clear `persist_after_over` when `CLEAR_WEATHER_TYPE_PERSIST`
-/// runs mid-overtime transition, and record explicit clear for scripted-weather guard.
-extern "system" fn hook_clear_weather_persist() {
-    let t = at();
+/// Updates the host-side `EXPLICIT_OVER_CLEAR` / `persist_after_over` flags for
+/// `CLEAR_WEATHER_TYPE_PERSIST` without invoking any guest function that acquires
+/// `script_mutex`. Safe to call while holding `script_mutex`.
+unsafe fn clear_weather_persist_state(t: &At) {
     unsafe {
         let g = &t.w.globals;
         let force = get::<i32>(t.g(g.force_type_idx));
@@ -776,9 +776,39 @@ extern "system" fn hook_clear_weather_persist() {
             tracing::debug!("weather: cleared mid-overtime persist flag for type #{over}");
         }
     }
-    let orig: extern "system" fn() =
-        unsafe { std::mem::transmute(ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire)) };
-    orig();
+}
+
+/// Calls the original guest `CLEAR_WEATHER_TYPE_PERSIST` (if detoured) and, if
+/// a forced weather remains with no active overtime transition, calls
+/// `clear_forced_weather()`. Caller MUST NOT hold `script_mutex` (both guest
+/// routines manage guest weather/script locking internally).
+unsafe fn clear_weather_persist_unlocked(t: &At) {
+    let orig_addr = ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire);
+    if orig_addr != 0 {
+        let orig: extern "system" fn() = unsafe { std::mem::transmute(orig_addr) };
+        orig();
+    }
+    unsafe {
+        let g = &t.w.globals;
+        if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
+            t.clear_forced_weather();
+        }
+    }
+}
+
+/// Fix 2c: Also clear `persist_after_over` when `CLEAR_WEATHER_TYPE_PERSIST`
+/// runs mid-overtime transition, and record explicit clear for scripted-weather guard.
+extern "system" fn hook_clear_weather_persist() {
+    let t = at();
+    if WEATHER_FIX_ON.load(Ordering::Acquire) {
+        // SAFETY: title script-thread call to `CLEAR_WEATHER_TYPE_PERSIST`.
+        unsafe { clear_weather_persist_state(t) };
+    }
+    let orig_addr = ORIG_CLEAR_WEATHER_PERSIST.load(Ordering::Acquire);
+    if orig_addr != 0 {
+        let orig: extern "system" fn() = unsafe { std::mem::transmute(orig_addr) };
+        orig();
+    }
 }
 
 /// Fix 5: Implement `_RESET_WEATHER_OVERRIDES` (empty lock/unlock stub in this build),
@@ -788,7 +818,7 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
     let orig: extern "system" fn(usize) -> i64 =
         unsafe { std::mem::transmute(ORIG_RESET_WEATHER_OVERRIDES.load(Ordering::Acquire)) };
     let ret = orig(ctx);
-    if ctx == 0 {
+    if ctx == 0 || !WEATHER_FIX_ON.load(Ordering::Acquire) {
         return ret;
     }
 
@@ -797,6 +827,7 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
         if arg_count < 0 {
             return ret;
         }
+        let mut need_clear_persist = false;
         t.lock_mutex();
         let g = &t.w.globals;
         let on_mission = get::<u8>(t.g(g.on_mission_flag));
@@ -811,14 +842,15 @@ extern "system" fn hook_reset_weather_overrides(ctx: usize) -> i64 {
                 if over != -1 && pers_after == 1 {
                     put::<u8>(t.g(g.persist_after_over), 0);
                 }
-                hook_clear_weather_persist();
-                if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                    t.clear_forced_weather();
-                }
-                tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
+                clear_weather_persist_state(t);
+                need_clear_persist = true;
             }
         }
         t.unlock_mutex();
+        if need_clear_persist {
+            clear_weather_persist_unlocked(t);
+            tracing::debug!("weather: _RESET_WEATHER_OVERRIDES cleared residual lock/freeze");
+        }
     }
     ret
 }
@@ -1089,13 +1121,14 @@ unsafe fn release_weather_lock_on_game_thread(t: &At, reason: &str) {
         if get::<i32>(t.g(g.over_type_idx)) != -1 && get::<u8>(t.g(g.persist_after_over)) == 1 {
             put::<u8>(t.g(g.persist_after_over), 0);
         }
-        if get::<i32>(t.g(g.force_type_idx)) >= 0 {
-            hook_clear_weather_persist();
-            if get::<i32>(t.g(g.force_type_idx)) >= 0 && get::<i32>(t.g(g.over_type_idx)) == -1 {
-                t.clear_forced_weather();
-            }
+        let need_clear_persist = get::<i32>(t.g(g.force_type_idx)) >= 0;
+        if need_clear_persist {
+            clear_weather_persist_state(t);
         }
         t.unlock_mutex();
+        if need_clear_persist {
+            clear_weather_persist_unlocked(t);
+        }
         tracing::info!("weather: released orphaned lock (force=#{old_force}, frozen={old_freeze}) — {reason}");
     }
 }
@@ -1135,7 +1168,7 @@ unsafe fn sync_season_on_game_thread(t: &At, target_rank: i32) {
 /// (free-roam orphaned-lock watchdog).
 extern "system" fn hook_update_dynamic() {
     let t = at();
-    if !WEATHER_FIX_ON.load(Ordering::Relaxed) {
+    if !WEATHER_FIX_ON.load(Ordering::Acquire) {
         let orig: extern "system" fn() =
             unsafe { std::mem::transmute(ORIG_UPDATE_DYNAMIC.load(Ordering::Acquire)) };
         orig();
@@ -1569,16 +1602,21 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         tracing::warn!("weather: a site does not match; nothing placed");
         return;
     }
-    WEATHER_FIX_ON.store(true, Ordering::Relaxed);
 
     // Fix 1: 3-byte surgical patch (`mov r8b, 1` -> `mov r8b, bl`).
     let mut placed = 0usize;
     // SAFETY: the table is for this exact image (its BLAKE3 hash), mapped at
     // `base`, and no title code runs yet; `patch` checks `p.old` before writing.
-    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
-        Ok(()) => placed += 1,
-        Err(e) => tracing::warn!("weather: overtime persist patch at title+{:#x} skipped: {e}", p.rva),
-    }
+    let patch_ok = match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => {
+            placed += 1;
+            true
+        }
+        Err(e) => {
+            tracing::warn!("weather: overtime persist patch at title+{:#x} skipped: {e}", p.rva);
+            false
+        }
+    };
 
     let detours: [(&str, Function, usize, &AtomicUsize); 10] = [
         (
@@ -1643,16 +1681,34 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         ),
     ];
 
+    let mut detours_ok = 0usize;
     for (name, f, hook, original) in detours {
         // SAFETY: exact build image mapped at `base`, before any title thread
         // starts; `detour` verifies `f.entry` before patching.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
-            Ok(()) => placed += 1,
+            Ok(()) => {
+                placed += 1;
+                detours_ok += 1;
+            }
             Err(e) => tracing::warn!("weather: {name} at title+{:#x} not detoured: {e}", f.rva),
         }
     }
 
-    tracing::info!("weather: dynamic weather & season fixes installed ({placed}/11 hooks)");
+    let expected = 1 + detours.len();
+    if should_activate_weather_fix(patch_ok, detours_ok, detours.len()) {
+        WEATHER_FIX_ON.store(true, Ordering::Release);
+        tracing::info!("weather: dynamic weather & season fixes installed ({placed}/{expected} hooks)");
+    } else {
+        tracing::warn!(
+            "weather: partial hook install ({placed}/{expected}; patch_ok={patch_ok}, detours={detours_ok}/{}); leaving weather fix disabled",
+            detours.len()
+        );
+    }
+}
+
+#[inline]
+fn should_activate_weather_fix(patch_ok: bool, detours_ok: usize, detours_total: usize) -> bool {
+    patch_ok && detours_ok == detours_total
 }
 
 #[cfg(test)]
@@ -1717,5 +1773,14 @@ mod tests {
         assert!(!plausible(0));
         assert!(plausible(0x1_4000_0000));
         assert!(!plausible(0x1_4000_0002));
+    }
+
+    #[test]
+    fn weather_fix_activation_requires_all_detours_and_patch() {
+        assert!(should_activate_weather_fix(true, 10, 10));
+        assert!(!should_activate_weather_fix(false, 10, 10));
+        assert!(!should_activate_weather_fix(true, 9, 10));
+        assert!(!should_activate_weather_fix(true, 0, 10));
+        assert!(!should_activate_weather_fix(false, 0, 10));
     }
 }
