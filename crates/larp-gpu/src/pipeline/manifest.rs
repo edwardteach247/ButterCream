@@ -655,6 +655,26 @@ pub(crate) fn expected(key: &str, scope: [u8; 16]) -> Option<String> {
     (stored_scope == scope).then(|| to_hex(&name))
 }
 
+/// Returns sorted, deduplicated 16-byte on-disk blob keys recorded in the loaded
+/// warm manifest for `pipeline_keys` (used by `blobs::warm_driver_blobs` in `Early` mode).
+pub(super) fn blob_keys_for(pipeline_keys: &std::collections::HashSet<String>) -> Vec<[u8; 16]> {
+    let Some(loaded) = MANIFEST.get() else {
+        return Vec::new();
+    };
+    let state = state_read(loaded);
+    let mut out = Vec::with_capacity(pipeline_keys.len().min(state.entries.len()));
+    for key in pipeline_keys {
+        if let Some(raw) = hex16(key)
+            && let Some(&(_, blob_name)) = state.entries.get(&raw)
+        {
+            out.push(blob_name);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 pub(crate) fn note(key: &str, scope: [u8; 16], name: Option<String>, run_own: bool) {
     let Some(loaded) = MANIFEST.get() else { return };
     if !run_own {

@@ -319,6 +319,11 @@ pub use draw::set_defer_heap_pass;
 
 /// Records asymmetric dual-CCD L3 physical-core masks for NVIDIA preload workers (`02-larpcity #6307`).
 pub use affinity::set_preload_cores;
+/// Resumable, bounded-duration `LARP_WARM_DRIVER_BLOBS` helpers (`pipeline::blobs`).
+pub use pipeline::blobs::{
+    WARM_DRIVER_BLOBS_BUDGET, WarmDriverBlobsReport, WarmDriverBlobsStatus,
+    spawn_warm_driver_blobs, warm_driver_blobs,
+};
 
 /// Enables or disables Q3-gated indirect dispatch splitting for full-res SR / 8 px ScreenProbes.
 /// Lightweight DXGI adapter probe returning the maximum dedicated hardware VRAM
